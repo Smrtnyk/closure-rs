@@ -22,8 +22,8 @@ __pycache__/
 .vscode/
 .DS_Store
 
-# D7 benchmark inputs (scripts/fetch_bench.sh)
-/bench-cache/
+# D7 benchmark inputs (scripts/fetch_bench.sh); no trailing slash: a worktree may hold a symlink
+/bench-cache
 # D7 benchmark results (scripts/run_bench.py); only the format README is tracked
 /bench/results/*
 !/bench/results/README.md

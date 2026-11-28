@@ -248,6 +248,10 @@ harness crashes.
 - **Performance (D7):** `bench/` pins real projects; `scripts/run_bench.py` compiles each with
   both compilers, each compile in a fresh process, and reports wall-clock time and peak RSS. The
   benchmarks also compare both compilers' output byte for byte (`bench/README.md`).
+- **`--debug`:** `gates/debug_gate.py check` compiles the same benchmark jobs with `--debug` (pseudo
+  and numbered names kept readable, which shows generated-name numbering that the default renaming
+  hides) with the Rust CLI and compares every output with the reference jar's. It keeps the jar's
+  results per reference and makes them again when the jar or a job's inputs change.
 
 ## 5. Structure: the Rust mirrors the Java
 
