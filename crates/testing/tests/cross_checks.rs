@@ -251,10 +251,10 @@ fn lone_surrogates_survive() {
         ("PeepholeReplaceKnownMethodsTest", 43),
         ("PeepholeReplaceKnownMethodsTest", 341),
         ("PeepholeReplaceKnownMethodsTest", 342),
-        ("PeepholeReplaceKnownMethodsTest", 668),
-        ("PeepholeReplaceKnownMethodsTest", 669),
-        ("PeepholeReplaceKnownMethodsTest", 670),
-        ("PeepholeReplaceKnownMethodsTest", 671),
+        ("PeepholeReplaceKnownMethodsTest", 672),
+        ("PeepholeReplaceKnownMethodsTest", 673),
+        ("PeepholeReplaceKnownMethodsTest", 674),
+        ("PeepholeReplaceKnownMethodsTest", 675),
         ("SerializeAndDeserializeAstTest", 62),
     ]
     .iter()

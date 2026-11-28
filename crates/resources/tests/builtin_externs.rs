@@ -69,7 +69,7 @@ fn get_builtin_externs_keeps_directory_entry() {
         .filter(|(_, f)| f.get_name() == "externs.zip//")
         .collect();
     assert_eq!(empty.len(), 1);
-    assert_eq!(empty[0].0, 29);
+    assert_eq!(empty[0].0, 30);
     assert_eq!(empty[0].1.get_code(), "");
 }
 

@@ -931,6 +931,8 @@ mod extern_only_propagation {
         }
         compiler.init_runtime_library_typed_asts(None);
         compiler.set_color_registry(Arc::new(relations.build()));
+        // DisambiguateProperties runs on a normalized AST (its process checks the stage).
+        compiler.set_life_cycle_stage(closure_jscomp::abstract_compiler::LifeCycleStage::NORMALIZED);
         let mut todo = vec![externs, source];
         let mut sites = Vec::new();
         while let Some(n) = todo.pop() {

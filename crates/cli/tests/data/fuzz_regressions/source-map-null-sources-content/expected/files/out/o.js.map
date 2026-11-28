@@ -2,7 +2,7 @@
 "version":3,
 "file":"out/o.js",
 "lineCount":1,
-"mappings":"AACAA,OAAAC,CAAAA,GAAA,CADA,CACA;",
+"mappings":"AACAA,OAAAC,IAAA,CADA,CACA;",
 "sources":["a.ts"],
 "names":["console","log"]
 }
