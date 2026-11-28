@@ -120,6 +120,10 @@ REF_JAR = os.path.join(ROOT, REF.jar)
 ORACLE_JAR = os.path.join(ROOT, REF.oracle_jar)
 
 if __name__ == "__main__":
+    import argparse
+    argparse.ArgumentParser(description="Prints the paths and the selected reference that scripts/paths.py "
+                                        "resolves (see its module docstring); warns on stderr while the registry "
+                                        "lists a reference newer than its default.").parse_args()
     for _k in ("ROOT", "REF_TAG", "REF_COMMIT", "REF_JAR_SHA256", "REF_GOLDEN_TAG", "REF_SRC",
                "REF_RECORDING_WS", "REF_JAR", "ORACLE_JAR"):
         print(f"{_k}={globals()[_k]}")
