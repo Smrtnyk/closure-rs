@@ -94,6 +94,30 @@
    "note": "Review round 4: asserts only isAssignedOnceInLifetime, isWellDefined and per-reference isDeclaration (IS_DECLARATION) of ReferenceCollection objects; t.getScope().is*Scope() calls are conditions, not assertions. postCall.pass.referenceMap (getAllSymbols()) encodes exactly these and replay compares it"
   },
   {
+   "method": "testDefaultValueWithNameTarget_defaultCollectedBeforeTarget",
+   "status": "captured",
+   "via": [
+    "postCall.pass.referenceMap"
+   ],
+   "note": "3a88211/655ec21: the Behavior lambda asserts per-reference isLvalue (IS_LVALUE) of x's ReferenceCollection in order. postCall.pass.referenceMap lists x's references in collection order with each one's node (token and source position, so its place in the unchanged input and thus its parent) and its isLvalue flag, and replay compares it; the replay helper Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget runs the same assertions. Source lines 137-147 (1 record)."
+  },
+  {
+   "method": "testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault",
+   "status": "captured",
+   "via": [
+    "postCall.pass.referenceMap"
+   ],
+   "note": "3a88211/655ec21: the Behavior lambda asserts the size of x's ReferenceCollection and that the second and third references' parents are a GETELEM and a DEFAULT_VALUE. postCall.pass.referenceMap lists x's references in collection order with each one's node (token and source position, so its place in the unchanged input and thus its parent) and its isLvalue flag, and replay compares it; the replay helper Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault runs the same assertions. Source lines 124-134 (1 record)."
+  },
+  {
+   "method": "testDestructuringAssign_rhsCollectedBeforePattern",
+   "status": "captured",
+   "via": [
+    "postCall.pass.referenceMap"
+   ],
+   "note": "3a88211/655ec21: the Behavior lambda asserts per-reference isLvalue (IS_LVALUE) of x's ReferenceCollection in order and that the second and third references' parents are an ARRAYLIT and an ARRAY_PATTERN. postCall.pass.referenceMap lists x's references in collection order with each one's node (token and source position, so its place in the unchanged input and thus its parent) and its isLvalue flag, and replay compares it; the replay helper Lambda_testDestructuringAssign_rhsCollectedBeforePattern runs the same assertions. Source lines 108-121 (1 record)."
+  },
+  {
    "method": "testImport1",
    "status": "captured",
    "via": [

@@ -36,6 +36,10 @@ UNORDERED = {
     # FORMAT.md "Neutral encodings": a Guava Table is {"table": [[row, column, value],
     # ...], "impl": ...}; HashBasedTable iterates rows and columns in hash order.
     "com.google.common.collect.HashBasedTable",
+    # Collections.newSetFromMap: iterates in its map's order. The records hold one, the
+    # identity-keyed `internedTypes` of JSTypeRegistry's BuiltinTypeInterner (an IdentityHashMap,
+    # in identity-hash order), in the registry dumps whose descriptors skip the registry.
+    "java.util.Collections$SetFromMap",
 }
 ORDERED |= {"com.google.common.collect.TreeBasedTable"}  # sorted rows and columns
 

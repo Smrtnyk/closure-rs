@@ -4,5 +4,4 @@ Methods of `com.google.javascript.jscomp.InlineSimpleMethodsTest` whose assertio
 
 The `_knownBug` methods (b/236744850) wrap the hooked call in `assertThrows(AssertionError.class, ...)` and check the message of the harness's Truth `Node tree inequality` diff; the Rust ports check the Rust harness's assertion message for the same text.
 
-- InlineSimpleMethodsTest#testNoInlineOfGetterThatReadsPrivateField_knownBug: testSame fails because `new C().getA()` is inlined to a read of the private field; the assertion message contains `var x = (new C()).#a;`
 - InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug: testSame fails because `o.#m()` is replaced by the value `#m` returns; the assertion message contains `+    return 2;`

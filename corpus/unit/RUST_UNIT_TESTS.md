@@ -328,20 +328,10 @@ Methods of `com.google.javascript.jscomp.CreateSyntheticBlocksTest` that, after 
 
 - CreateSyntheticBlocksTest#testSyntheticBlock_doesNotCreateNewScope: CreateSyntheticBlocks on `startMarker();var x=1;endMarker()` (with the processor's Normalize, peephole and Denormalize passes) leaves a SCRIPT whose only child is a BLOCK marked synthetic (Node.isSyntheticBlock), and NodeUtil.createsBlockScope returns false for that block (test lines 179-189; record 20)
 
-## CrossChunkMethodMotionTest (post-call assertions, gate 0.2 (a))
-
-Methods of `com.google.javascript.jscomp.CrossChunkMethodMotionTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and diagnostics replay) and the post-call checks below are ported as Rust unit tests next to the pass.
-
-The `_knownBug` methods (b/236744850) wrap the hooked call in `assertThrows(AssertionError.class, ...)` and check the message of the harness's Truth `Node tree inequality` diff; the Rust ports check the Rust harness's assertion message for the same text.
-
-- CrossChunkMethodMotionTest#doNotMoveClassMethodContainingPrivateName_knownBug: testSame on the two-chunk input fails because `getX`, which reads `this.#x`, is moved out of `Foo`; the assertion message contains `Foo.prototype.getX = JSCompiler_unstubMethod(0, function() {`
-- CrossChunkMethodMotionTest#doNotMovePrivateClassMethod_knownBug: testSame on the two-chunk input fails because the private method `#m` of `Foo` is moved to the second chunk; the assertion message contains `Foo.prototype.#m = JSCompiler_unstubMethod(0, function() {});`
-
 ## DevirtualizeMethodsTest (post-call assertions, gate 0.2 (a))
 
 Methods of `com.google.javascript.jscomp.DevirtualizeMethodsTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and diagnostics replay) and the post-call checks below are ported as Rust unit tests next to the pass.
 
-- DevirtualizeMethodsTest#testNoRewrite_privateMethod_knownBug: testSame fails because the private method `#m` and `bar` are moved out of `Foo` into global functions (b/236744850); the harness's assertion message contains `var JSCompiler_StaticMethods_#m = function(`
 - DevirtualizeMethodsTest#testRewritePrototypeMethodsWithCorrectColors: after rewriting A.prototype.{foo,bar,baz} to JSCompiler_StaticMethods_*, the rewritten call results keep their colors (NUMBER, NUMBER, NULL_OR_VOID) and the callee NAMEs have color TOP_FUNCTION (input and expected output are in the record; the colors are not)
 
 ## Es6ConvertSuperTest (post-call assertions, gate 0.2 (a))
@@ -422,7 +412,6 @@ Methods of `com.google.javascript.jscomp.InlineSimpleMethodsTest` whose assertio
 
 The `_knownBug` methods (b/236744850) wrap the hooked call in `assertThrows(AssertionError.class, ...)` and check the message of the harness's Truth `Node tree inequality` diff; the Rust ports check the Rust harness's assertion message for the same text.
 
-- InlineSimpleMethodsTest#testNoInlineOfGetterThatReadsPrivateField_knownBug: testSame fails because `new C().getA()` is inlined to a read of the private field; the assertion message contains `var x = (new C()).#a;`
 - InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug: testSame fails because `o.#m()` is replaced by the value `#m` returns; the assertion message contains `+    return 2;`
 
 ## IntegrationTest
@@ -482,14 +471,6 @@ Methods of `com.google.javascript.jscomp.OptimizeCallsTest` whose follow-up asse
 - OptimizeCallsTest#testReferenceCollection_findsClassFields: for the class-fields input of the record, the property references of a, b and e are each one MEMBER_FIELD_DEF node (the key sets {C} and {a, b, e} are already compared by replay).
 - OptimizeCallsTest#testReferenceCollection_reflectedProps: for the goog.reflect.objectProperty input of the record, the property reference list of m holds a MEMBER_FUNCTION_DEF node and then the CALL node, in order.
 - OptimizeCallsTest#testIsAllowedReference_taggedTemplateLiteral: for the tagged-template input of the record, the name references of obj exist and at least one of them is not an allowed reference under OptimizeCalls.isAllowedReference (the obj.tag`template` use).
-
-## OptimizeParametersTest (post-call assertions, gate 0.2 (a))
-
-Methods of `com.google.javascript.jscomp.OptimizeParametersTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and diagnostics replay) and the post-call checks below are ported as Rust unit tests next to the pass.
-
-The `_knownBug` methods (b/236744850) wrap the hooked call in `assertThrows(AssertionError.class, ...)` and check the message of the harness's Truth `Node tree inequality` diff; the Rust ports check the Rust harness's assertion message for the same text.
-
-- OptimizeParametersTest#testPrivateNameArgumentIsNotMoved_knownBug: testSame fails because the constant argument `C.#n` is moved into `fn`; the assertion message contains `var p1 = C.#n;`
 
 ## OptionalChainTypeCheckTest
 

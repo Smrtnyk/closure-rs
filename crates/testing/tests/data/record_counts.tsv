@@ -21,7 +21,6 @@ CachedTransformerTest	0	0	0	0
 CachingTranspilerTest	0	0	0	0
 ChangeTrackerTest	0	0	0	0
 ChangeVerifierTest	0	0	0	0
-CharRangesTest	0	0	0	0
 CheckAccessControlsOldSyntaxTest	215	215	0	0
 CheckAccessControlsPolymerTest	5	5	0	0
 CheckAccessControlsTest	233	233	0	0
@@ -112,7 +111,7 @@ CoverageInstrumentationPassTest	0	0	0	0
 CoverageInstrumenterTest	0	0	0	0
 CreateSyntheticBlocksTest	24	24	0	0
 CrossChunkCodeMotionTest	129	129	0	0
-CrossChunkMethodMotionTest	87	87	0	0
+CrossChunkMethodMotionTest	91	91	0	0
 CrossChunkReferenceCollectorTest	49	49	0	0
 DataFlowAnalysisTest	0	0	0	0
 DeadAssignmentsEliminationTest	262	262	0	0
@@ -125,7 +124,7 @@ DependencyInfoTest	0	0	0	0
 DependencyResolverTest	0	0	0	0
 DepsFileRegexParserTest	0	0	0	0
 DepsGeneratorTest	0	0	0	0
-DevirtualizeMethodsTest	116	116	0	0
+DevirtualizeMethodsTest	118	118	0	0
 DiagnosticGroupTest	0	0	0	0
 DiagnosticGroupsTest	0	0	0	0
 DiagnosticToSuppressionMapperTest	0	0	0	0
@@ -139,13 +138,13 @@ ErrorToFixMapperTest	0	0	0	0
 Es6CheckModuleTest	34	34	0	0
 Es6ConvertSuperTest	21	21	0	0
 Es6ExtractClassesTest	26	26	0	0
-Es6ForOfConverterTest	23	23	0	0
+Es6ForOfConverterTest	25	25	0	0
 Es6NormalizeShorthandPropertiesTest	1	1	0	0
 Es6RelativizeImportPathsTest	26	26	0	0
 Es6RewriteArrowFunctionTest	23	23	0	0
 Es6RewriteBlockScopedDeclarationTest	97	97	0	0
 Es6RewriteBlockScopedFunctionDeclarationTest	7	7	0	0
-Es6RewriteClassExtendsExpressionsTest	20	20	0	0
+Es6RewriteClassExtendsExpressionsTest	21	21	0	0
 Es6RewriteClassTest	153	153	0	0
 Es6RewriteDestructuringTest	146	146	0	0
 Es6RewriteGeneratorsTest	96	96	0	0
@@ -197,7 +196,7 @@ ImplicitNullabilityCheckTest	46	46	0	0
 InferConstsTest	92	92	0	0
 InferJSDocInfoTest	54	54	0	0
 InjectTranspilationRuntimeLibrariesTest	0	0	0	0
-InlineAliasesTest	54	54	0	0
+InlineAliasesTest	52	52	0	0
 InlineAndCollapsePropertiesTest	285	285	0	0
 InlineCostEstimatorTest	0	0	0	0
 InlineFunctionsTest	452	452	0	0
@@ -205,9 +204,9 @@ InlineObjectLiteralsTest	104	104	0	0
 InlinePropertiesTest	56	56	0	0
 InlineSimpleMethodsTest	84	84	0	0
 InlineVariablesConstantsTest	31	31	0	0
-InlineVariablesTest	283	283	0	0
-InstrumentAsyncContextTest	49	49	0	0
-IntegrationTest	356	0	356	0
+InlineVariablesTest	290	290	0	0
+InstrumentAsyncContextTest	50	50	0	0
+IntegrationTest	359	0	359	0
 InvalidatingTypesTest	0	0	0	0
 IsolatePolyfillsTest	57	57	0	0
 J2clAssertRemovalPassTest	3	3	0	0
@@ -290,7 +289,7 @@ PeepholeIntegrationTest	276	276	0	0
 PeepholeMinimizeConditionsTest	396	396	0	0
 PeepholeOptimizationsPassTest	12	12	0	0
 PeepholeRemoveDeadCodeTest	627	627	0	0
-PeepholeReplaceKnownMethodsTest	859	859	0	0
+PeepholeReplaceKnownMethodsTest	863	863	0	0
 PeepholeSubstituteAlternateSyntaxTest	255	255	0	0
 PerformanceTrackerTest	0	0	0	0
 PhaseOptimizerTest	0	0	0	0
@@ -316,7 +315,7 @@ PureFunctionIdentifierTest	477	477	0	0
 QualifiedNameTest	0	0	0	0
 RandomNameGeneratorTest	0	0	0	0
 RecordTypeTest	0	0	0	0
-ReferenceCollectorTest	35	35	0	0
+ReferenceCollectorTest	38	38	0	0
 RegExpTreeTest	0	0	0	0
 RemoveCastNodesTest	2	2	0	0
 RemovePropertyRenamingCallsTest	2	2	0	0
@@ -326,9 +325,9 @@ RemoveUnusedCodeNameAnalyzerTest	397	397	0	0
 RemoveUnusedCodePrototypePropertiesTest	119	119	0	0
 RemoveUnusedCodeTest	630	630	0	0
 RemoveWeakSourcesTest	2	2	0	0
-RenameLabelsTest	19	19	0	0
+RenameLabelsTest	22	22	0	0
 RenameLocalVarsTest	17	17	0	0
-RenamePropertiesTest	87	87	0	0
+RenamePropertiesTest	93	93	0	0
 RenameVarsTest	106	106	0	0
 ReplaceCssNamesTest	71	71	0	0
 ReplaceIdGeneratorsTest	102	102	0	0

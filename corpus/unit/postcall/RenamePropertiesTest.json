@@ -1,7 +1,7 @@
 {
   "v": 1,
   "class": "com.google.javascript.jscomp.RenamePropertiesTest",
-  "note": "classify batch 17 (FORMAT.md \"corpus/unit/postcall/<Class>.json\"). No method of RenamePropertiesTest is flagged by the static scan; these 59 methods (76 records) have replay post state 'unclassified' only because the test field renameProperties, which getProcessor (test lines 1105-1116) assigns the RenameProperties it builds, changed during the call. The only post-call reads of that field in the test are renameProperties.getPropertyMap() in testStableRenaming (line 522) and testStableWithTrickyExternsChanges (line 453); no method asserts anything else on it. getPropertyMap() is the snapshot key postCall.pass.propertyMap (producer RenameProperties, the replayed processor; recording side the test field), present in all 85 records of the class (1 repetition each) and compared by replay. testFieldsAfter.renameProperties is not opted in: the rest of its dump is pass-internal working state (Node refs in stringNodesToRename, callNodeToParentMap, toRemove, Property objects, the name generator) plus the propertyRenameEligibilityFilter lambda, which the verbatim helper filters cannot reproduce by class name (descriptor note).",
+  "note": "classify batch 17 (FORMAT.md \"corpus/unit/postcall/<Class>.json\"). No method of RenamePropertiesTest is flagged by the static scan; these methods (59 with 76 records at v20261028, and the seven fc37638 adds) have replay post state 'unclassified' only because the test field renameProperties, which getProcessor (test lines 1105-1116) assigns the RenameProperties it builds, changed during the call. The only post-call reads of that field in the test are renameProperties.getPropertyMap() in testStableRenaming (line 522) and testStableWithTrickyExternsChanges (line 453); no method asserts anything else on it. getPropertyMap() is the snapshot key postCall.pass.propertyMap (producer RenameProperties, the replayed processor; recording side the test field), present in all 85 records of the class (1 repetition each) and compared by replay. testFieldsAfter.renameProperties is not opted in: the rest of its dump is pass-internal working state (Node refs in stringNodesToRename, callNodeToParentMap, toRemove, Property objects, the name generator) plus the propertyRenameEligibilityFilter lambda, which the verbatim helper filters cannot reproduce by class name (descriptor note).",
   "methods": [
     {
       "method": "testArrayDestructuring",
@@ -190,10 +190,60 @@
       "note": "Reads renameProperties.getPropertyMap() after its first test() call and feeds it to the next call as prevUsedPropertyMap: that read is postCall.pass.propertyMap of the first record (RenameProperties.getPropertyMap(), compared by replay), and the value fed forward is the next record's testFields.prevUsedPropertyMap, which the descriptor decodes into the replayed RenameProperties."
     },
     {
-      "method": "testPrivateClassMembers_knownBug",
-      "status": "unclassified",
-      "pending": "rust_unit_test (category exception) once crates/ has a Rust port '// port: RenamePropertiesTest#testPrivateClassMembers_knownBug' of the check and the fragment line exists: assertThrows(AssertionError.class, () -> test(js, expected)) and hasMessageThat().contains(\"return #field in o ? this.b() : 0;\"): the asserted value is the message of the Truth AssertionError the CompilerTestCase harness throws (a 'Node tree inequality' JS diff), a Java test-framework exception that no snapshot key holds and that a non-Java harness does not reproduce (it reports its own assertion failure at the same check). postCall.pass.propertyMap (field -> a, method -> b, check -> c) does not hold it: the asserted text is the unrenamed '#field in o' of the printed output. No Rust port of this method exists at v20261028. The entry also resolves the record's replay post state 'unclassified' (field renameProperties changed) once it is a rust_unit_test.",
-      "note": "Source lines 1092-1123 (1 record, index 34; b/236744850 knownBug, new in v20261028)."
+      "method": "testPrivateClassMembers",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1092-1113 (1 record)."
+    },
+    {
+      "method": "testPrivateClassMembersAcrossClassesAndNested",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1116-1166 (1 record)."
+    },
+    {
+      "method": "testPrivateClassMembersWithPseudoNames",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1169-1186 (1 record)."
+    },
+    {
+      "method": "testPrivateClassMembers_externPrivateNamesDoNotBlockRenaming",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1189-1210 (1 record)."
+    },
+    {
+      "method": "testPrivateClassMembers_filteredOutNameIsKeptAndReservedInEnclosingClasses",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1268-1295 (1 record)."
+    },
+    {
+      "method": "testPrivateClassMembers_nestedClassExtendsResolvesOuterPrivateName",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1213-1245 (1 record)."
+    },
+    {
+      "method": "testPrivateClassMembers_privateAccessOnLhsOfInIsCountedOnce",
+      "status": "captured",
+      "via": [
+        "postCall.pass.propertyMap"
+      ],
+      "note": "Not flagged by the scan (fc37638); its record has replay post state 'unclassified' only because the test field renameProperties changed (file note). The method asserts nothing after its one test() call. Source lines 1248-1265 (1 record)."
     },
     {
       "method": "testPropertyAddedToFunction",
