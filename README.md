@@ -14,10 +14,10 @@ its [documentation](https://developers.google.com/closure/compiler) and the offi
 ## Status
 
 closure-rs is stable and matches Closure Compiler release
-[`v20261117`](https://github.com/google/closure-compiler/tree/v20261117) (commit
-[`143e31c`](https://github.com/google/closure-compiler/tree/143e31c0385a93c8de8bb81c9ada8db16c453b0a)),
+[`v20261123`](https://github.com/google/closure-compiler/tree/v20261123) (commit
+[`382240f`](https://github.com/google/closure-compiler/tree/382240f87d10355ae3ec22cb80f458c74271a067)),
 published on npm as
-[`google-closure-compiler@20261117.0.0`](https://www.npmjs.com/package/google-closure-compiler/v/20261117.0.0).
+[`google-closure-compiler@20261123.0.0`](https://www.npmjs.com/package/google-closure-compiler/v/20261123.0.0).
 It follows upstream *releases*, not master commits: each sync moves it to a newer npm release
 ([Versioning](#versioning)). Its output is deterministic;
 [How the port is checked](#how-the-port-is-checked) describes how it is compared with the Java
@@ -114,14 +114,14 @@ and peak RSS 3.6% and 5.2%. All runs produced identical output.
 
 Versions are `<upstream>.<minor>.<patch>`:
 
-- **major:** the upstream release whose output closure-rs matches (`20261117` is
-  `google-closure-compiler@20261117.0.0`). A sync to a newer upstream release starts a new major
+- **major:** the upstream release whose output closure-rs matches (`20261123` is
+  `google-closure-compiler@20261123.0.0`). A sync to a newer upstream release starts a new major
   version at `.0.0`.
 - **minor:** releases that leave the output unchanged: speed, the npm wrapper, new platforms.
 - **patch:** fixes: a difference from the Java compiler, a crash, a bug in the npm wrapper.
 
-So a range such as `^20261117.0.0` stays on one upstream release. `latest` is the stable release;
-experimental builds are prereleases (for example `20261117.1.0-exp.1`) under the dist-tag `exp`.
+So a range such as `^20261123.0.0` stays on one upstream release. `latest` is the stable release;
+experimental builds are prereleases (for example `20261123.1.0-exp.1`) under the dist-tag `exp`.
 
 ## Bugs and issues
 
