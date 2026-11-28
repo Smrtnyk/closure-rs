@@ -36,10 +36,13 @@ The Java tests of this package are ported in `tests/`; the 19 compiler-dependent
 SourceMapGeneratorV3Test methods are in `crates/jscomp/tests/source_map_generator_v3_test.rs`.
 `tests/sourcemap_diff_test.rs` replays the committed JVM fixtures (`tests/fixtures/`) without a JVM.
 
-The Java driver that produced the reference outputs (`SourcemapDiffDriver.java`) and its
-deterministic input requests (`.ndjson`; random scripts use seed 20261007) are not in the
-repository. Its JSONL outputs are cached under `corpus-cache/sourcemap/` of the main checkout
-(not tracked).
+The Java driver that produces the reference outputs is `tools/SourcemapDiffDriver.java`.
+`tools/generate_fixtures.py` rebuilds the requests from the fixture records, runs the driver
+against the selected reference jar and rewrites the expectations that changed (`--check` only
+lists them); the fixtures step of `scripts/upstream_sync.py` runs it. The complete input requests
+(`.ndjson`; random scripts use seed 20261007), from which the fixtures are a sample, are not in
+the repository; the driver's JSONL outputs for them are cached under `corpus-cache/sourcemap/` of
+the main checkout (not tracked).
 
 The driver runs against the pinned reference jar with `-Xmx768m` and
 `-XX:-OmitStackTraceInFastThrow`. The latter keeps runtime exception messages
