@@ -36,7 +36,7 @@ pub const BUILTIN_LANG_EXTERNS: [&str; 5] = [
 ];
 
 // Ordered browser externs. Externs not included in this list are added last.
-pub const BROWSER_EXTERN_DEP_ORDER: [&str; 23] = [
+pub const BROWSER_EXTERN_DEP_ORDER: [&str; 24] = [
     "intl.js",
     "w3c_event.js",
     "w3c_event3.js",
@@ -44,6 +44,7 @@ pub const BROWSER_EXTERN_DEP_ORDER: [&str; 23] = [
     "ie_event.js",
     "webkit_event.js",
     "w3c_device_sensor_event.js",
+    "w3c_aria_mixin.js",
     "w3c_dom1.js",
     "w3c_dom2.js",
     "w3c_dom3.js",
