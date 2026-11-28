@@ -140,6 +140,9 @@ pub fn entry(signature: &str) -> Option<Entry> {
         "com.google.javascript.jscomp.RenamePropertiesTest_Helpers$RenameFunctionsFilterOnFilename2#<init>()" => {
             filter_on_filename
         }
+        "com.google.javascript.jscomp.RenamePropertiesTest_Helpers$PrivateNameAFilter#<init>()" => {
+            private_name_a_filter
+        }
         _ => return None,
     })
 }
@@ -849,6 +852,13 @@ fn filter_on_filename(_ctx: &mut Ctx, _args: Vec<DslValue>) -> Result<DslValue, 
             let name = node.get_source_file_name(ast).unwrap_or_default();
             name == "foo.js"
         }),
+    ))
+}
+// port: RenamePropertiesTest_Helpers.PrivateNameAFilter#test
+fn private_name_a_filter(_ctx: &mut Ctx, _args: Vec<DslValue>) -> Result<DslValue, Throwable> {
+    Ok(predicate(
+        "com.google.javascript.jscomp.RenamePropertiesTest_Helpers$PrivateNameAFilter",
+        Box::new(|ast, n| n.get_string(ast) != "#a"),
     ))
 }
 // port: RenameProperties#RenameProperties

@@ -1,8 +1,8 @@
 /*
  * closure-rs unit-corpus helper (corpus/unit/DSL.md "helper"). The test field
  * `propertyNameFilter` (Predicate<Node>) of
- *   test/com/google/javascript/jscomp/RenamePropertiesTest.java (closure-compiler commit bb8c8e7)
- * holds one of five lambdas when getProcessor runs. The holder class and the nested classes'
+ *   test/com/google/javascript/jscomp/RenamePropertiesTest.java (closure-compiler commit 382240f)
+ * holds one of six lambdas when getProcessor runs. The holder class and the nested classes'
  * declarations and constructors are generated; each test() body is the lambda body copied
  * VERBATIM (lambda parameter names kept):
  *   DefaultFilter:                     line 46     (field initialiser `(Node name) -> true`)
@@ -10,6 +10,7 @@
  *   FilterOnFilename:                  lines 972-976 (testPrototypePropertiesUsingFilterOnFilename)
  *   RenameFunctionsFilterOnFilename:   lines 1014-1018 (testPrototypeAndRenameFunctionsFilterOnFilename)
  *   RenameFunctionsFilterOnFilename2:  lines 1054-1058 (testPrototypeAndRenameFunctionsFilterOnFilename2)
+ *   PrivateNameAFilter:                line 1271 (testPrivateClassMembers_filteredOutNameIsKeptAndReservedInEnclosingClasses)
  * DSL names: RenamePropertiesTest_Helpers.<Name>
  */
 package com.google.javascript.jscomp;
@@ -70,6 +71,15 @@ final class RenamePropertiesTest_Helpers {
       String name = node.getSourceFileName();
       name = nullToEmpty(name);
       return name.equals("foo.js");
+    }
+  }
+
+  private static class PrivateNameAFilter implements Predicate<Node> {
+    private PrivateNameAFilter() {}
+
+    @Override
+    public boolean test(Node n) {
+      return !n.getString().equals("#a");
     }
   }
 }

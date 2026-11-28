@@ -843,6 +843,96 @@
     },
     {
       "when": {
+        "method": "testDestructuringAssign_rhsCollectedBeforePattern"
+      },
+      "processor": {
+        "new": "com.google.javascript.jscomp.ReferenceCollector",
+        "args": [
+          {
+            "compiler": true
+          },
+          {
+            "helper": "ReferenceCollectorTest_Helpers.Lambda_testDestructuringAssign_rhsCollectedBeforePattern"
+          },
+          {
+            "new": "com.google.javascript.jscomp.SyntacticScopeCreator",
+            "args": [
+              {
+                "compiler": true
+              }
+            ]
+          },
+          {
+            "field": "varFilter"
+          },
+          {
+            "field": "collectHoistedFunctionsInReferenceOrder"
+          }
+        ]
+      }
+    },
+    {
+      "when": {
+        "method": "testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault"
+      },
+      "processor": {
+        "new": "com.google.javascript.jscomp.ReferenceCollector",
+        "args": [
+          {
+            "compiler": true
+          },
+          {
+            "helper": "ReferenceCollectorTest_Helpers.Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault"
+          },
+          {
+            "new": "com.google.javascript.jscomp.SyntacticScopeCreator",
+            "args": [
+              {
+                "compiler": true
+              }
+            ]
+          },
+          {
+            "field": "varFilter"
+          },
+          {
+            "field": "collectHoistedFunctionsInReferenceOrder"
+          }
+        ]
+      }
+    },
+    {
+      "when": {
+        "method": "testDefaultValueWithNameTarget_defaultCollectedBeforeTarget"
+      },
+      "processor": {
+        "new": "com.google.javascript.jscomp.ReferenceCollector",
+        "args": [
+          {
+            "compiler": true
+          },
+          {
+            "helper": "ReferenceCollectorTest_Helpers.Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget"
+          },
+          {
+            "new": "com.google.javascript.jscomp.SyntacticScopeCreator",
+            "args": [
+              {
+                "compiler": true
+              }
+            ]
+          },
+          {
+            "field": "varFilter"
+          },
+          {
+            "field": "collectHoistedFunctionsInReferenceOrder"
+          }
+        ]
+      }
+    },
+    {
+      "when": {
         "testFields.behavior.object": "com.google.javascript.jscomp.ReferenceCollectorTest$17"
       },
       "processor": {

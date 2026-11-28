@@ -704,8 +704,9 @@ impl CompilerPass for ModuleRewritingProcessor {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         use closure_jscomp::{
             gather_module_metadata::GatherModuleMetadata,
-            modules::module_map_creator::ModuleMapCreator, pass_list_builder::PassListBuilder,
-            pass_names, preprocessor_symbol_table::CachedInstanceFactory,
+            modules::module_map_creator::ModuleMapCreator, normalize::Normalize,
+            pass_list_builder::PassListBuilder, pass_names,
+            preprocessor_symbol_table::CachedInstanceFactory,
             rewrite_dynamic_imports::RewriteDynamicImports,
             transpilation_passes::TranspilationPasses,
         };
@@ -744,6 +745,14 @@ impl CompilerPass for ModuleRewritingProcessor {
                 }))
                 .build(),
         );
+        factories.maybe_add(
+            PassFactory::builder()
+                .set_name(pass_names::NORMALIZE)
+                .set_internal_factory(Arc::new(|x| {
+                    Box::new(Normalize::create_normalize_for_optimizations(x))
+                }))
+                .build(),
+        );
         TranspilationPasses::add_es6_module_pass(&mut factories, &CachedInstanceFactory::default());
         factories.maybe_add(
             PassFactory::builder()
@@ -754,6 +763,14 @@ impl CompilerPass for ModuleRewritingProcessor {
                         None,
                         ChunkOutputType::ES_MODULES,
                     ))
+                }))
+                .build(),
+        );
+        factories.maybe_add(
+            PassFactory::builder()
+                .set_name(pass_names::NORMALIZE)
+                .set_internal_factory(Arc::new(|x| {
+                    Box::new(Normalize::create_normalize_for_optimizations(x))
                 }))
                 .build(),
         );

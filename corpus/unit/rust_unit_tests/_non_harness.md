@@ -137,7 +137,6 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.parsing.ParserTest: @bug 19100575 / @Test public void testVarSourceLocations() { isIdeMode = true; Node n = parse("var x, y = 1;"); Node var = n.getFirstChild(); assertNode(var).hasType(Token.VAR); Node x = var.getFirstC [test-class Javadoc]
 - com.google.javascript.jscomp.parsing.ParsingUtilTest: Utility functions for parsing that don't depend on the compiler. [src com/google/javascript/jscomp/parsing/ParsingUtil.java]
 - com.google.javascript.jscomp.parsing.parser.FeatureSetTest: Represents various aspects of language version and support. [src com/google/javascript/jscomp/parsing/parser/FeatureSet.java]
-- com.google.javascript.jscomp.regex.CharRangesTest: An immutable sparse bitset that deals well where the data is chunky: where P(bit[x+1] == bit[x]). [src com/google/javascript/jscomp/regex/CharRanges.java]
 - com.google.javascript.jscomp.regex.RegExpTreeTest: An AST for JavaScript regular expressions. [src com/google/javascript/jscomp/regex/RegExpTree.java]
 - com.google.javascript.jscomp.serialization.ColorPoolTest: A set of Colors reconstructed from possibly many TypePool protos. [src com/google/javascript/jscomp/serialization/ColorPool.java]
 - com.google.javascript.jscomp.serialization.ColorSerializerTest: Serializes `Color`s and information about them into a `TypePool`. [src com/google/javascript/jscomp/serialization/ColorSerializer.java]

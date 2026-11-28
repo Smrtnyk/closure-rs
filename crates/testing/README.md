@@ -105,7 +105,7 @@ that need them.
 - `tests/records_load.rs`: all 25,773 records in 436 files (256 non-empty) load with 0 errors and
   round-trip; the counts per kind and per API are checked; `call` numbering per method is checked;
   the per-class table must equal `tests/data/record_counts.tsv`.
-- `tests/descriptors_load.rs`: all 256 descriptors (381 cases) load and round-trip, and their stems
+- `tests/descriptors_load.rs`: all 256 descriptors (385 cases) load and round-trip, and their stems
   equal the non-empty record files; `options_defaults.json` (206 fields) and `expected_pipeline`
   (22,257 lines) load and round-trip.
 - `tests/cross_checks.rs`: case selection for every record; descriptor `unrepresentable` entries

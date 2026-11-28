@@ -4,8 +4,8 @@
  * the record's testFields by the DSL "outer" list. The method getProcessor below is copied
  * VERBATIM (without its @Override line, since the holder has no superclass) from
  * test/com/google/javascript/jscomp/CollapsePropertiesAndModuleRewritingTest.java
- * (closure-compiler commit bb8c8e7):
- *   getProcessor (anonymous CompilerPass): lines 41-95
+ * (closure-compiler commit 382240f):
+ *   getProcessor (anonymous CompilerPass): lines 41-104
  * The generated inner class Processor only delegates to the pass that getProcessor returns, so
  * the anonymous class keeps its captured `compiler` and its outer-instance field reads.
  * DSL name: CollapsePropertiesAndModuleRewritingTestHelpers.Processor
@@ -35,7 +35,7 @@ final class CollapsePropertiesAndModuleRewritingTestHelpers {
     }
   }
 
-  // ---- verbatim from CollapsePropertiesAndModuleRewritingTest.java lines 41-95 ----
+  // ---- verbatim from CollapsePropertiesAndModuleRewritingTest.java lines 41-104 ----
   protected CompilerPass getProcessor(final Compiler compiler) {
     return new CompilerPass() {
       final CompilerOptions options = compiler.getOptions();
@@ -58,6 +58,11 @@ final class CollapsePropertiesAndModuleRewritingTestHelpers {
                 .setInternalFactory(
                     (x) -> new ModuleMapCreator(compiler, compiler.getModuleMetadataMap()))
                 .build());
+        factories.maybeAdd(
+            PassFactory.builder()
+                .setName(PassNames.NORMALIZE)
+                .setInternalFactory(Normalize::createNormalizeForOptimizations)
+                .build());
         TranspilationPasses.addEs6ModulePass(
             factories, new PreprocessorSymbolTable.CachedInstanceFactory());
         factories.maybeAdd(
@@ -68,6 +73,11 @@ final class CollapsePropertiesAndModuleRewritingTestHelpers {
                 .build());
         factories.maybeAdd(
             PassFactory.builder()
+                .setName(PassNames.NORMALIZE)
+                .setInternalFactory(x -> Normalize.createNormalizeForOptimizations(compiler))
+                .build());
+        factories.maybeAdd(
+            PassFactory.builder()
                 .setName(PassNames.ES6_NORMALIZE_CLASSES)
                 .setInternalFactory(Es6NormalizeClasses::new)
                 .build());
@@ -75,14 +85,13 @@ final class CollapsePropertiesAndModuleRewritingTestHelpers {
             PassFactory.builder()
                 .setName(PassNames.COLLAPSE_PROPERTIES)
                 .setRunInFixedPointLoop(true)
-                .setInternalFactory(
-                    (x) ->
-                        InlineAndCollapseProperties.builder(compiler)
-                            .setPropertyCollapseLevel(collapseLevel)
-                            .setChunkOutputType(chunkOutputType)
-                            .setHaveModulesBeenRewritten(true)
-                            .setModuleResolutionMode(options.getModuleResolutionMode())
-                            .build())
+                .setInternalFactory((x) ->
+                    InlineAndCollapseProperties.builder(compiler)
+                        .setPropertyCollapseLevel(collapseLevel)
+                        .setChunkOutputType(chunkOutputType)
+                        .setHaveModulesBeenRewritten(true)
+                        .setModuleResolutionMode(options.getModuleResolutionMode())
+                        .build())
                 .build());
 
         for (PassFactory factory : factories.build()) {

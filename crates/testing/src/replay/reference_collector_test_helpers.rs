@@ -495,7 +495,7 @@ fn anon18(t: &mut NodeTraversal<'_>, rm: &dyn ReferenceMap) -> Result<(), Throwa
     Ok(())
 }
 
-const BEHAVIORS: [(&str, crate::replay::registry::Entry); 32] = [
+const BEHAVIORS: [(&str, crate::replay::registry::Entry); 35] = [
     ("Anon1", |_, a| new_behavior(&a, "Anon1", anon1)),
     ("Anon2", |_, a| new_behavior(&a, "Anon2", anon2)),
     ("Anon3", |_, a| new_behavior(&a, "Anon3", anon3)),
@@ -603,6 +603,36 @@ const BEHAVIORS: [(&str, crate::replay::registry::Entry); 32] = [
             lambda_test_let_in_loop_assigned_once_in_lifetime,
         )
     }),
+    (
+        "Lambda_testDestructuringAssign_rhsCollectedBeforePattern",
+        |_, a| {
+            new_behavior(
+                &a,
+                "Lambda_testDestructuringAssign_rhsCollectedBeforePattern",
+                lambda_test_destructuring_assign_rhs_collected_before_pattern,
+            )
+        },
+    ),
+    (
+        "Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault",
+        |_, a| {
+            new_behavior(
+                &a,
+                "Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault",
+                lambda_test_default_value_with_property_target_target_collected_before_default,
+            )
+        },
+    ),
+    (
+        "Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget",
+        |_, a| {
+            new_behavior(
+                &a,
+                "Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget",
+                lambda_test_default_value_with_name_target_default_collected_before_target,
+            )
+        },
+    ),
 ];
 
 // port: java.lang.NullPointerException (dereferencing a null result)
@@ -674,6 +704,52 @@ fn block_root_has_type(
         root.get_token(t) == token,
         format!("expected node of type {token:?}"),
     )
+}
+
+// port: assertNode(x.references.get(i).getBasicBlock().getParent().getRoot()).hasType(token)
+fn block_parent_root_has_type(
+    t: &NodeTraversal<'_>,
+    x: &ReferenceCollection,
+    i: usize,
+    token: Token,
+) -> Result<(), Throwable> {
+    let reference = x.references.get(i).ok_or_else(|| Throwable::Exception {
+        class: "java.lang.IndexOutOfBoundsException".into(),
+        message: None,
+    })?;
+    let block = reference.get_basic_block().ok_or_else(npe)?;
+    let root = block.get_parent().ok_or_else(npe)?.get_root();
+    crate::throwable::assert_that(
+        root.get_token(t) == token,
+        format!("expected node of type {token:?}"),
+    )
+}
+
+// port: assertThat(x).comparingElementsUsing(IS_LVALUE).containsExactly(...).inOrder()
+fn lvalues_are(
+    t: &NodeTraversal<'_>,
+    x: &ReferenceCollection,
+    expected: &[bool],
+) -> Result<(), Throwable> {
+    let actual = x.iter().map(|r| r.is_lvalue(t)).collect::<Vec<_>>();
+    crate::throwable::assert_that(
+        actual == expected,
+        format!("isLvalue() is {actual:?}, expected {expected:?} in order"),
+    )
+}
+
+// port: assertThat(x.references.get(i).getParent().isX()).isTrue()
+fn parent_has_type(
+    t: &NodeTraversal<'_>,
+    x: &ReferenceCollection,
+    i: usize,
+    token: Token,
+) -> Result<(), Throwable> {
+    let reference = x.references.get(i).ok_or_else(|| Throwable::Exception {
+        class: "java.lang.IndexOutOfBoundsException".into(),
+        message: None,
+    })?;
+    assert_bool(reference.get_parent(t).get_token(t) == token, true)
 }
 
 // port: IterableSubject#hasSize
@@ -796,7 +872,10 @@ fn anon11(t: &mut NodeTraversal<'_>, rm: &dyn ReferenceMap) -> Result<(), Throwa
         has_size(x, 3)?;
         block_root_has_type(t, x, 0, Token::ROOT)?;
         block_root_has_type(t, x, 1, Token::ROOT)?;
-        block_root_has_type(t, x, 2, Token::CASE)?;
+        // The case body is its own block, nested in the CASE's block, because it can be
+        // reached by fallthrough without evaluating the case test.
+        block_root_has_type(t, x, 2, Token::BLOCK)?;
+        block_parent_root_has_type(t, x, 2, Token::CASE)?;
     }
     Ok(())
 }
@@ -868,6 +947,39 @@ fn lambda_test_iterable_rest_declaration(
 ) -> Result<(), Throwable> {
     let arr_reference_collection = refs(t, rm, "arr")?;
     declarations_are(t, arr_reference_collection, &[true, false])
+}
+
+// port: ReferenceCollectorTest_Helpers.Lambda_testDestructuringAssign_rhsCollectedBeforePattern#afterExitScope
+fn lambda_test_destructuring_assign_rhs_collected_before_pattern(
+    t: &mut NodeTraversal<'_>,
+    rm: &dyn ReferenceMap,
+) -> Result<(), Throwable> {
+    let x_refs = refs(t, rm, "x")?;
+    // declaration, read in the RHS, then write in the pattern
+    lvalues_are(t, x_refs, &[true, false, true])?;
+    parent_has_type(t, x_refs, 1, Token::ARRAYLIT)?;
+    parent_has_type(t, x_refs, 2, Token::ARRAY_PATTERN)
+}
+
+// port: ReferenceCollectorTest_Helpers.Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault#afterExitScope
+fn lambda_test_default_value_with_property_target_target_collected_before_default(
+    t: &mut NodeTraversal<'_>,
+    rm: &dyn ReferenceMap,
+) -> Result<(), Throwable> {
+    let x_refs = refs(t, rm, "x")?;
+    has_size(x_refs, 3)?;
+    // `o[x]` is evaluated before the default value `x`.
+    parent_has_type(t, x_refs, 1, Token::GETELEM)?;
+    parent_has_type(t, x_refs, 2, Token::DEFAULT_VALUE)
+}
+
+// port: ReferenceCollectorTest_Helpers.Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget#afterExitScope
+fn lambda_test_default_value_with_name_target_default_collected_before_target(
+    t: &mut NodeTraversal<'_>,
+    rm: &dyn ReferenceMap,
+) -> Result<(), Throwable> {
+    let x_refs = refs(t, rm, "x")?;
+    lvalues_are(t, x_refs, &[true, false, true])
 }
 
 // port: ReferenceCollectorTest_Helpers.Lambda_testObjectRest_declaration#afterExitScope
