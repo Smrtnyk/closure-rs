@@ -247,6 +247,10 @@ remain:
   adapter so the fixture can inspect it; reporter handles lock only during individual
   callbacks, allowing recursive type resolution; fixture teardown validates warnings and errors.
   Scope objects are shared `Arc<dyn StaticTypedScope>` when retained by a type.
+- `BuiltinTypeInterner` (`builtin_type_interner.rs`): its tables are a field of the registry and its
+  methods are registry methods, so that building a union inside it can re-enter
+  `createTemplatizedType` (Java's interner holds the registry). Its keys are `TypeId` lists, Java's
+  identities.
 
 ## Scopes and NodeTraversal (closure-jscomp)
 

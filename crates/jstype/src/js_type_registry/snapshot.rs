@@ -37,6 +37,7 @@ use crate::{
     arrow_type::ArrowTypeData,
     big_int_type::BigIntTypeData,
     boolean_type::BooleanTypeData,
+    builtin_type_interner::{BuiltinTypeInterner, IdentityKey},
     enum_element_type::EnumElementTypeData,
     enum_type::EnumTypeData,
     function_type::{ConstructorAmbiguity, FunctionTypeData, Kind, Parameter, PropAccess},
@@ -1965,6 +1966,7 @@ fn write_resolver(w: &mut Writer, resolver: &JSTypeResolver) {
         capture_stack,
         resolution_queue,
         state,
+        definition_epoch,
     } = resolver;
     w.u(capture_stack.len() as u64);
     for &t in capture_stack {
@@ -1979,6 +1981,66 @@ fn write_resolver(w: &mut Writer, resolver: &JSTypeResolver) {
         State::OPEN => 1,
         State::CLOSING => 2,
     });
+    w.i(i64::from(*definition_epoch));
+}
+
+/// The interner's tables are lookups only; they are written in insertion order, which a typing
+/// of the same inputs repeats.
+fn write_builtin_interner(w: &mut Writer, interner: &Option<BuiltinTypeInterner>) {
+    let Some(interner) = interner else {
+        w.b(false);
+        return;
+    };
+    w.b(true);
+    let BuiltinTypeInterner {
+        cache_epoch,
+        interned_types,
+        interned_templatized,
+        interned_unions,
+    } = interner;
+    w.i(i64::from(*cache_epoch));
+    w.u(interned_types.len() as u64);
+    for &t in interned_types {
+        w.ty(t);
+    }
+    for map in [interned_templatized, interned_unions] {
+        w.u(map.len() as u64);
+        for (IdentityKey { base_type, types }, &t) in map {
+            w.oty(*base_type);
+            w.tys(types);
+            w.ty(t);
+        }
+    }
+}
+
+fn read_builtin_interner(r: &mut Reader<'_>) -> Option<BuiltinTypeInterner> {
+    if !r.b() {
+        return None;
+    }
+    let cache_epoch = r.i() as i32;
+    let len = r.u() as usize;
+    let mut interned_types = IndexSet::with_capacity_and_hasher(len, Default::default());
+    for _ in 0..len {
+        interned_types.insert(r.ty());
+    }
+    let read_map = |r: &mut Reader<'_>| {
+        let len = r.u() as usize;
+        let mut map = IndexMap::with_capacity_and_hasher(len, Default::default());
+        for _ in 0..len {
+            let base_type = r.oty();
+            let types = r.tys().into_boxed_slice();
+            map.insert(IdentityKey { base_type, types }, r.ty());
+        }
+        map
+    };
+    let interned_templatized = read_map(r);
+    let interned_unions = read_map(r);
+    Some(BuiltinTypeInterner {
+        cache_epoch,
+        interned_types,
+        interned_templatized,
+        interned_unions,
+    })
 }
 
 fn read_resolver(r: &mut Reader<'_>) -> JSTypeResolver {
@@ -1991,10 +2053,12 @@ fn read_resolver(r: &mut Reader<'_>) -> JSTypeResolver {
         1 => State::OPEN,
         _ => State::CLOSING,
     };
+    let definition_epoch = r.i() as i32;
     JSTypeResolver {
         capture_stack,
         resolution_queue,
         state,
+        definition_epoch,
     }
 }
 
@@ -2195,6 +2259,7 @@ impl JSTypeRegistry {
             properties,
             property_access_annotations,
             resolver,
+            builtin_interner,
             empty_template_type_map,
             reporter: _,
             native_types,
@@ -2279,6 +2344,8 @@ impl JSTypeRegistry {
         }
         w.label(|| "registry: resolver".into());
         write_resolver(w, resolver);
+        w.label(|| "registry: builtin interner".into());
+        write_builtin_interner(w, builtin_interner);
         w.label(|| "registry: native types".into());
         w.u(native_types.len() as u64);
         for &t in native_types {
@@ -2403,6 +2470,7 @@ impl JSTypeRegistry {
         }
         self.property_access_annotations = annotations;
         self.resolver = read_resolver(r);
+        self.builtin_interner = read_builtin_interner(r);
         let len = r.u() as usize;
         self.native_types = (0..len).map(|_| r.oty()).collect();
         let len = r.u() as usize;

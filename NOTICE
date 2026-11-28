@@ -55,7 +55,7 @@ docs/PORTING.md and crates/DESIGN.md.
     All Rights Reserved.
   They are licensed under the Mozilla Public License 1.1 (LICENSES/MPL-1.1.txt), or alternatively
   under the GNU General Public License version 2 or later, as each file's license block states
-  (the block names the file's contributors). The 136 Rust files that translate them keep that
+  (the block names the file's contributors). The 137 Rust files that translate them keep that
   block verbatim and the same license; LICENSES/FILES.md lists them. Most are in
   crates/rhino/src and crates/jstype; where a port of Closure's Apache-2.0 code also translates a
   few methods of rhino classes, those methods are in a sibling *_rhino.rs module (for tests, under
@@ -108,7 +108,6 @@ docs/PORTING.md and crates/DESIGN.md.
   crates/resources/src/jar.rs, crates/resources/tests/resource_loader.rs: java.lang.Class
     (resource name resolution), java.util.zip.ZipFile (entry lookup)
   crates/testing/src/proto_neutral.rs: java.lang.String (UTF-8 decoding), java.util.Base64
-  crates/regex/tests/char_ranges_test.rs: java.util.Random
 
   3a. Apache Xerces (in OpenJDK's java.xml module)
 

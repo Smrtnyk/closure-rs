@@ -39,7 +39,7 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
 //   src/com/google/javascript/rhino/jstype/JSTypeIterations.java.
 
-use crate::{JSTypeRegistry, TypeId, union_type::UnionTypeBuilder};
+use crate::{JSTypeRegistry, TypeId};
 use closure_rhino::node::Ast;
 pub struct JSTypeIterations;
 impl JSTypeIterations {
@@ -108,6 +108,7 @@ impl JSTypeIterations {
         }
         builder
     }
+    /// Returns the union of applying `mapper` to all elements of `union`.
     // port: JSTypeIterations#mapTypes
     pub fn map_types_union(
         reg: &mut JSTypeRegistry,
@@ -122,8 +123,6 @@ impl JSTypeIterations {
         {
             mapped.push(mapper(reg, t));
         }
-        let mut builder = UnionTypeBuilder::new();
-        builder.add_alternates(reg, ast, &mapped);
-        builder.build(reg, ast)
+        reg.create_union_type(ast, &mapped)
     }
 }
