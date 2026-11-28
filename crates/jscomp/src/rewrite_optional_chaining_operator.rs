@@ -27,6 +27,7 @@ use crate::{
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::Feature;
+use closure_rhino::check_state;
 use closure_rhino::node::NodeId;
 use std::sync::Arc;
 
@@ -80,6 +81,7 @@ impl RewriteOptionalChainingOperator {
 impl CompilerPass for RewriteOptionalChainingOperator {
     // port: RewriteOptionalChainingOperator#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let mut callback = TranspilationCallback {
             get_tmp_var_name_creator_for_input: self.get_tmp_var_name_creator_for_input.clone(),
             rewriter_builder: OptionalChainRewriter::builder(compiler),

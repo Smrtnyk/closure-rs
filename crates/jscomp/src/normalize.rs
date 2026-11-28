@@ -83,6 +83,47 @@ impl Normalize {
         }
     }
 
+    /// Rewrites a compound assignment to a name (`x += 1`) into a plain assignment
+    /// (`x = x + 1`). Returns whether it did.
+    // port: Normalize#maybeNormalizeAssignShorthand
+    pub(crate) fn maybe_normalize_assign_shorthand(
+        compiler: &mut AbstractCompiler,
+        shorthand: NodeId,
+    ) -> bool {
+        if !NodeUtil::is_compound_assignment_op(compiler, shorthand)
+            || NodeUtil::is_logical_assignment_op(compiler, shorthand)
+            || !shorthand
+                .get_first_child(compiler)
+                .unwrap()
+                .is_name(compiler)
+        {
+            return false;
+        }
+
+        check_argument!(
+            shorthand.has_two_children(compiler),
+            "Expected two children for shorthand assignment."
+        );
+        let lhs = shorthand.get_first_child(compiler).unwrap();
+        let rhs = shorthand.get_second_child(compiler).unwrap();
+        lhs.detach(compiler);
+        rhs.detach(compiler);
+
+        let op = NodeUtil::get_op_from_assignment_op(compiler, shorthand);
+        let lhs_clone = lhs.clone_node(compiler).srcref(compiler, lhs);
+        let op_node = compiler
+            .new_node_with_children2(op, lhs_clone, rhs)
+            .srcref(compiler, shorthand)
+            .copy_type_from(compiler, shorthand);
+
+        // Change the original ASSIGN_X to an ASSIGN.
+        shorthand.set_token(compiler, Token::ASSIGN);
+        lhs.copy_type_from(compiler, shorthand);
+        shorthand.add_child_to_back(compiler, lhs);
+        shorthand.add_child_to_back(compiler, op_node);
+        true
+    }
+
     // port: Normalize#createNormalizeForOptimizations
     pub fn create_normalize_for_optimizations(compiler: &mut AbstractCompiler) -> Normalize {
         // The default option values are the right ones for optimizations
@@ -941,37 +982,9 @@ impl NormalizeStatements {
 
     // port: Normalize.NormalizeStatements#normalizeAssignShorthand
     fn normalize_assign_shorthand(&self, compiler: &mut AbstractCompiler, shorthand: NodeId) {
-        if !shorthand
-            .get_first_child(compiler)
-            .unwrap()
-            .is_name(compiler)
-        {
-            return;
+        if Normalize::maybe_normalize_assign_shorthand(compiler, shorthand) {
+            self.report_code_change(compiler, "assign shorthand", shorthand);
         }
-
-        check_argument!(
-            shorthand.has_two_children(compiler),
-            "Expected two children for shorthand assignment."
-        );
-        let lhs = shorthand.get_first_child(compiler).unwrap();
-        let rhs = shorthand.get_second_child(compiler).unwrap();
-        lhs.detach(compiler);
-        rhs.detach(compiler);
-
-        let op = NodeUtil::get_op_from_assignment_op(compiler, shorthand);
-        let lhs_clone = lhs.clone_node(compiler).srcref(compiler, lhs);
-        let op_node = compiler
-            .new_node_with_children2(op, lhs_clone, rhs)
-            .srcref(compiler, shorthand)
-            .copy_type_from(compiler, shorthand);
-
-        // Change the original ASSIGN_X to an ASSIGN.
-        shorthand.set_token(compiler, Token::ASSIGN);
-        lhs.copy_type_from(compiler, shorthand);
-        shorthand.add_child_to_back(compiler, lhs);
-        shorthand.add_child_to_back(compiler, op_node);
-
-        self.report_code_change(compiler, "assign shorthand", shorthand);
     }
 
     /// `after`: The child node to insert the newChild after, or null if newChild should be added

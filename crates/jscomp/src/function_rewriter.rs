@@ -40,6 +40,7 @@ use crate::compiler_pass::CompilerPass;
 use crate::inline_cost_estimator::InlineCostEstimator;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
+use closure_rhino::check_state;
 use closure_rhino::ir::IR;
 use closure_rhino::node::{Ast, NodeId, Prop};
 
@@ -58,6 +59,7 @@ impl FunctionRewriter {
 
     // port: FunctionRewriter#process
     pub fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let reducers: Vec<Box<dyn Reducer>> = vec![
             Box::new(ReturnConstantReducer),
             Box::new(GetterReducer),

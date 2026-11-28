@@ -181,6 +181,7 @@ impl ExtractPrototypeMemberDeclarations {
 
     // port: ExtractPrototypeMemberDeclarations#process
     pub fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let mut extraction_info = GatherExtractionInfo {
             pattern: self.pattern,
             instances_by_chunk: IndexMap::<_, _>::default(),

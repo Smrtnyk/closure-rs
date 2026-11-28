@@ -27,6 +27,7 @@ use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
 use closure_parsing::parser::feature_set::Feature;
+use closure_rhino::check_state;
 use closure_rhino::dtoa::d_to_a;
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::ir::IR;
@@ -288,6 +289,7 @@ impl ClosureOptimizePrimitives {
 impl CompilerPass for ClosureOptimizePrimitives {
     // port: ClosureOptimizePrimitives#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let mut pass = FindPrimitives { outer: self };
         NodeTraversal::traverse(compiler, root, &mut pass);
     }

@@ -408,6 +408,7 @@ impl Callback for Es6ConvertSuper {
 impl CompilerPass for Es6ConvertSuper {
     // port: Es6ConvertSuper#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // Might need to synthesize constructors for ambient classes in .d.ts externs
         TranspilationPasses::process_transpile(
             compiler,

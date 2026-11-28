@@ -696,6 +696,7 @@ impl CallGraphCompilerPass for DevirtualizeMethods {
         _root: NodeId,
         ref_map: &mut ReferenceMap,
     ) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         check_state!(!self.ref_map, "`process` should only be called once.");
 
         self.ref_map = true;

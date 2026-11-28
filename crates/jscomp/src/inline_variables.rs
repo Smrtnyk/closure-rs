@@ -356,6 +356,7 @@ impl InlineVariables {
 impl CompilerPass for InlineVariables {
     // port: InlineVariables#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let mode = self.mode;
         let mode_tag = match mode {
             Mode::CONSTANTS_ONLY => 0,

@@ -667,6 +667,7 @@ impl Es6RewriteClass {
 impl CompilerPass for Es6RewriteClass {
     // port: Es6RewriteClass#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // TODO(b/171853310): This transpilation should be turned off in externs
         TranspilationPasses::process_transpile(compiler, externs, *FEATURES, &mut [self]);
         TranspilationPasses::process_transpile(compiler, root, *FEATURES, &mut [self]);

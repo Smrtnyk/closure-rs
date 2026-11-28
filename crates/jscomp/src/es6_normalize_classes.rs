@@ -544,6 +544,7 @@ impl Es6NormalizeClasses {
 impl CompilerPass for Es6NormalizeClasses {
     // port: Es6NormalizeClasses#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         NodeTraversal::traverse_roots(compiler, self, externs, root);
 
         // We transpiled away class static blocks. We always do this, regardless of language out,

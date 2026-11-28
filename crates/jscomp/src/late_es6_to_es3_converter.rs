@@ -248,6 +248,7 @@ impl LateEs6ToEs3Converter {
 impl CompilerPass for LateEs6ToEs3Converter {
     // port: LateEs6ToEs3Converter#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,

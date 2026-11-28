@@ -816,6 +816,7 @@ impl CrossChunkMethodMotion {
 impl CompilerPass for CrossChunkMethodMotion {
     // port: CrossChunkMethodMotion#process
     fn process(&mut self, compiler: &mut AbstractCompiler, extern_root: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // If there are < 2 chunks, then we will never move anything,
         // so we're done.
         // Rust-only (performance divergence): ignore empty chunks (such as the empty `$weak$`

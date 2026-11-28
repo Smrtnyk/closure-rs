@@ -83,6 +83,7 @@ impl AliasStrings {
 
     // port: AliasStrings#process
     pub fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // logger.fine("Aliasing common strings");
 
         // Traverse the tree and collect strings

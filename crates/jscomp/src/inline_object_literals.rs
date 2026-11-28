@@ -381,6 +381,7 @@ impl CandidateNames {
 impl CompilerPass for InlineObjectLiterals {
     // port: InlineObjectLiterals#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let candidates = CandidateNames::collect(compiler, externs, root);
         if candidates
             .as_ref()

@@ -31,8 +31,11 @@ fn get_processor(_compiler: &mut Compiler) -> RewriteGlobalDeclarationsForTryCat
     RewriteGlobalDeclarationsForTryCatchWrapping::new()
 }
 
+// port: RewriteGlobalDeclarationsForTryCatchWrappingTest#setUp
 fn t() -> PassTestCase {
-    PassTestCase::new("")
+    let mut t = PassTestCase::new("");
+    t.enable_normalize();
+    t
 }
 
 fn test(js: &str, exp: &str) {

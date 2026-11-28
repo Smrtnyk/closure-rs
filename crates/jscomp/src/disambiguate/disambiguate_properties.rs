@@ -64,6 +64,7 @@ use crate::{
     },
     js_error::JSError,
 };
+use closure_rhino::check_state;
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{check_argument, js_string::JsString, node::NodeId};
 use closure_sourcemap::gson::stream::json_writer::JsonWriter;
@@ -99,6 +100,7 @@ impl DisambiguateProperties {
 impl CompilerPass for DisambiguateProperties {
     // port: DisambiguateProperties#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         check_argument!(externs.get_parent(compiler) == root.get_parent(compiler));
 
         let mut arena = DisambiguateArena::new();

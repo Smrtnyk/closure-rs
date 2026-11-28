@@ -63,6 +63,7 @@ impl DeadPropertyAssignmentElimination {
 impl CompilerPass for DeadPropertyAssignmentElimination {
     // port: DeadPropertyAssignmentElimination#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, _root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // GatherExternProperties must be enabled for this pass to safely know what property
         // writes are eligible for removal.
         let Some(extern_props) = compiler.get_extern_property_set_js().cloned() else {

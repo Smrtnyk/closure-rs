@@ -82,6 +82,7 @@ impl AliasStringsTest {
     fn new() -> Self {
         let mut harness = CompilerTestCase::new(EXTERNS);
         harness.set_up();
+        harness.enable_normalize().unwrap();
         Self {
             harness,
             hooks: Hooks {
@@ -259,7 +260,7 @@ fn test_strings_in_chunks() {
             // m1
             "var $$S_ciaociaociaociaociao = 'ciaociaociaociaociao';\nvar $$S_ffffffffffffffffffff = 'ffffffffffffffffffff';\nfunction f(a) {\n  alert($$S_ffffffffffffffffffff + $$S_ffffffffffffffffffff + a);\n}\nfunction g() { alert($$S_ciaociaociaociaociao); }\n",
             // m2
-            "var $$S_$2d$2d$2d$2d$2d$2d$2d$2d$2dhi$2d$2d$2d$2d$2d$2d$2d$2d$2d\n = '---------hi---------';\nvar $$S_$2d$2d$2d$2d$2d$2d$2d$2d_adios$2d$2d$2d$2d$2d$2d$2d\n = '--------adios-------';\nvar $$S_hhhhhhhhhhhhhhhhhhhh = 'hhhhhhhhhhhhhhhhhhhh';\nf($$S_$2d$2d$2d$2d$2d$2d$2d$2d$2dhi$2d$2d$2d$2d$2d$2d$2d$2d$2d);\nf('bye');\nfunction h(a) {\n  alert($$S_hhhhhhhhhhhhhhhhhhhh + $$S_hhhhhhhhhhhhhhhhhhhh + a);\n}\n",
+            "var $$S_$2d$2d$2d$2d$2d$2d$2d$2d$2dhi$2d$2d$2d$2d$2d$2d$2d$2d$2d\n = '---------hi---------';\nvar $$S_$2d$2d$2d$2d$2d$2d$2d$2d_adios$2d$2d$2d$2d$2d$2d$2d\n = '--------adios-------';\nvar $$S_hhhhhhhhhhhhhhhhhhhh = 'hhhhhhhhhhhhhhhhhhhh';\nf($$S_$2d$2d$2d$2d$2d$2d$2d$2d$2dhi$2d$2d$2d$2d$2d$2d$2d$2d$2d);\nf('bye');\nfunction h(a$jscomp$1) {\n  alert($$S_hhhhhhhhhhhhhhhhhhhh + $$S_hhhhhhhhhhhhhhhhhhhh + a$jscomp$1);\n}\n",
             // m3
             "var $$S_zzzzzzzzzzzzzzzzzzzz = 'zzzzzzzzzzzzzzzzzzzz';\nf($$S_$2d$2d$2d$2d$2d$2d$2d$2d$2dhi$2d$2d$2d$2d$2d$2d$2d$2d$2d);\nh($$S_ciaociaociaociaociao + \n$$S_$2d$2d$2d$2d$2d$2d$2d$2d_adios$2d$2d$2d$2d$2d$2d$2d);\n(function() { alert($$S_zzzzzzzzzzzzzzzzzzzz + $$S_zzzzzzzzzzzzzzzzzzzz)\n })();\n",
             // m4

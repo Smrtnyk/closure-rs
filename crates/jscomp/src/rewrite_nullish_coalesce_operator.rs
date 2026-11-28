@@ -26,6 +26,7 @@ use crate::{
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::Feature;
+use closure_rhino::check_state;
 use closure_rhino::{check_not_null, node::NodeId};
 
 const TEMP_VAR_NAME_PREFIX: &str = "$jscomp$nullish$tmp";
@@ -106,6 +107,7 @@ impl RewriteNullishCoalesceOperator {
 impl CompilerPass for RewriteNullishCoalesceOperator {
     // port: RewriteNullishCoalesceOperator#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         NodeTraversal::traverse(compiler, root, self);
         TranspilationPasses::maybe_mark_feature_as_transpiled_away(
             compiler,

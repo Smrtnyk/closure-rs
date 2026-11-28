@@ -415,6 +415,7 @@ impl CrossChunkCodeMotion {
 impl CompilerPass for CrossChunkCodeMotion {
     // port: CrossChunkCodeMotion#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let log_file =
             compiler.create_or_reopen_indexed_log("CrossChunkCodeMotion", "cccm.log", &[]);
         self.cccm_log = Some(log_file);

@@ -61,6 +61,7 @@ impl Test {
     fn new() -> Self {
         let mut harness = CompilerTestCase::new(EXTERNS);
         harness.set_up();
+        harness.enable_normalize().unwrap();
         Self {
             harness,
             hooks: Hooks {
@@ -101,11 +102,11 @@ fn test_function_movement1() {
 srcs(chunks),
 expected(&[
 // m1
-&"function f3(a) { alert(a); } function g() { alert('ciao'); }",
+&"function f3(a$jscomp$3) { alert(a$jscomp$3); } function g() { alert('ciao'); }",
 // m2
-&"function f1(a) { alert(a); }\nfunction f4() { alert(1); }\nf1('hi'); f3('bye'); var a = f4;\nfunction h(a) { alert('h:' + a); }\n",
+&"function f1(a$jscomp$1) { alert(a$jscomp$1); }\nfunction f4() { alert(1); }\nf1('hi'); f3('bye'); var a = f4;\nfunction h(a$jscomp$4) { alert('h:' + a$jscomp$4); }\n",
 // m3
-&"function f2(a) { alert(a); } f2('hi'); f2('hi'); f3('bye');",
+&"function f2(a$jscomp$2) { alert(a$jscomp$2); } f2('hi'); f2('hi'); f3('bye');",
 ]),
 ]);
 }
@@ -125,7 +126,7 @@ fn test_function_movement2() {
         srcs(chunks),
         expected(&[
             // m1
-            &"function g() {var f = 1; f++}",
+            &"function g() {var f$jscomp$1 = 1; f$jscomp$1++}",
             // m2
             &"function f(a) { alert(a); } f(1);",
         ]),
@@ -147,7 +148,7 @@ fn test_function_movement3() {
         srcs(chunks),
         expected(&[
             // m1
-            &"function g(f) {f++}",
+            &"function g(f$jscomp$1) {f$jscomp$1++}",
             // m2
             &"function f(a) { alert(a); } f(1);",
         ]),
@@ -171,7 +172,7 @@ fn test_function_movement4() {
             // m1
             &"",
             // m2
-            &"function f(){return function(a){}} var a = f();",
+            &"function f(){return function(a$jscomp$1){}} var a = f();",
         ]),
     ]);
 }
@@ -338,7 +339,7 @@ fn test_function_non_movement1() {
     // 3) if it's in an while statement, we can't move it [with some extra
     // block elements]
     t.test_same(vec![
-srcs(JSChunkGraphBuilder::for_star().add_chunk("function f(){};f.prototype.bar=new f;\nif(a)function f2(){}\n{{while(a)function f3(){}}}\n").add_chunk("var a = new f();f2();f3();").build()),
+srcs(JSChunkGraphBuilder::for_star().add_chunk("function f(){};f.prototype.bar=new f;\nif(a)function f2(){}\n{{for(;a;)function f3(){}}}\n").add_chunk("var a = new f();f2();f3();").build()),
 ]);
 }
 

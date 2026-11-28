@@ -394,6 +394,7 @@ impl Es6RewriteBlockScopedDeclaration {
 impl CompilerPass for Es6RewriteBlockScopedDeclaration {
     // port: Es6RewriteBlockScopedDeclaration#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // All declared names are already unique post normalize, so we can safely just switch
         // 'let' or 'const' to 'var' in all non-loop cases.
         // - Gather a list of let & const variables

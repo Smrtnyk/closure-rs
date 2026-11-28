@@ -27,6 +27,7 @@ use crate::{
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
+use closure_rhino::check_state;
 use closure_rhino::{check_not_null, ir::IR, node::NodeId, token::Token};
 
 // port: Es6RewriteBlockScopedFunctionDeclaration#transpiledFeatures
@@ -102,6 +103,7 @@ impl Es6RewriteBlockScopedFunctionDeclaration {
 impl CompilerPass for Es6RewriteBlockScopedFunctionDeclaration {
     // port: Es6RewriteBlockScopedFunctionDeclaration#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,

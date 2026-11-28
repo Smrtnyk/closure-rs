@@ -1244,6 +1244,7 @@ impl RewriteAsyncIteration {
 impl CompilerPass for RewriteAsyncIteration {
     // port: RewriteAsyncIteration#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         check_state!(self.context_stack.is_empty());
         let global_context = self.new_global_context(root);
         self.context_stack.push_front(global_context);

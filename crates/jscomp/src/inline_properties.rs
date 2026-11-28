@@ -189,6 +189,7 @@ struct GatherRecording {
 impl CompilerPass for InlineProperties {
     // port: InlineProperties#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let mode = *DIRECT_REPLACE_MODE;
         let cache_mode = *GATHER_CACHE_MODE;
         // The log keeps no JSType reads: with a registry, `inConstructor` reads them.

@@ -19,8 +19,10 @@
 #![allow(dead_code)] // Each test binary uses a different subset of the fixture.
 //! The part of CompilerTestCase#testInternal that a single-pass test with default settings
 //! exercises: getOptions defaults, createCompiler, init/initChunks, parseInputs, the processor run,
-//! ChangeVerifier, warning/error checks, validateCodeChangeReporting and the tree or string
-//! comparison against parseExpectedJs. closure-testing's full CompilerTestCase also runs
+//! ChangeVerifier, warning/error checks, validateCodeChangeReporting, the tree or string
+//! comparison against parseExpectedJs and validateNormalizationInvariants, plus enableNormalize's
+//! normalization of the input and of the clone (without its multistage compilation).
+//! closure-testing's full CompilerTestCase also runs
 //! AstValidator and SourceInfoCheck, which are stand-ins until port/harness-prereqs merges; the
 //! unit records replay through that harness once they land.
 use closure_jscomp::{
@@ -36,7 +38,9 @@ use closure_jscomp::{
     google_coding_convention::GoogleCodingConvention,
     js::runtime_js_lib_manager::RuntimeLibraryMode,
     js_chunk::JSChunk,
+    normalize::Normalize,
     source_file::SourceFile,
+    validity_check::VerifyConstants,
 };
 use closure_parsing::config::JsDocParsing;
 use closure_rhino::{
@@ -142,6 +146,7 @@ pub struct PassTestCase {
     pub compare_js_doc: bool,
     pub check_ast_change_marking: bool,
     pub allow_externs_changes: bool,
+    pub normalize_enabled: bool,
     pub ignored_warnings: Vec<&'static DiagnosticType>,
     pub default_externs_inputs: Vec<Arc<SourceFile>>,
 }
@@ -156,6 +161,7 @@ impl PassTestCase {
             compare_js_doc: true,
             check_ast_change_marking: true,
             allow_externs_changes: false,
+            normalize_enabled: false,
             ignored_warnings: Vec::new(),
             default_externs_inputs: vec![Arc::new(SourceFile::from_code(
                 GENERATED_EXTERNS_NAME,
@@ -174,6 +180,10 @@ impl PassTestCase {
     // port: CompilerTestCase#allowExternsChanges
     pub fn allow_externs_changes(&mut self) {
         self.allow_externs_changes = true;
+    }
+    // port: CompilerTestCase#enableNormalize (without the multistage compilation it also turns on)
+    pub fn enable_normalize(&mut self) {
+        self.normalize_enabled = true;
     }
     // port: CompilerTestCase#getOptions
     pub fn get_options(&self) -> CompilerOptions {
@@ -335,6 +345,11 @@ impl PassTestCase {
 
         let mut has_code_changed = false;
         if compiler.get_errors().is_empty() {
+            if self.normalize_enabled {
+                // An explicit normalize pass is necessary since it wasn't done as part of
+                // transpilation.
+                normalize_actual_code(&mut compiler, externs_root, main_root);
+            }
             compiler.reset_recent_change();
             let change_verifier = if self.check_ast_change_marking {
                 Some(ChangeVerifier::new(&compiler).snapshot(&mut compiler, main_root))
@@ -347,6 +362,13 @@ impl PassTestCase {
                 verifier.check_recorded_changes(&mut compiler, main_root);
             }
             has_code_changed |= compiler.has_code_changed();
+            if self.normalize_enabled {
+                VerifyConstants::new(&compiler, true).process(
+                    &mut compiler,
+                    externs_root,
+                    main_root,
+                );
+            }
         }
 
         if expected_errors.is_empty() {
@@ -356,6 +378,11 @@ impl PassTestCase {
                 descriptions(&compiler.get_errors())
             );
             check_diagnostics(&compiler.get_warnings(), &expected_warnings, "warnings");
+            // If we ran normalize on the AST, we must also run normalize on the clone before
+            // checking for changes.
+            if self.normalize_enabled {
+                normalize_actual_code(&mut compiler, externs_root_clone, main_root_clone);
+            }
             self.validate_code_change_reporting(
                 &compiler,
                 main_root,
@@ -389,6 +416,7 @@ impl PassTestCase {
                     );
                 }
             }
+            self.validate_normalization_invariants(&mut compiler, root);
         } else {
             check_diagnostics(&compiler.get_errors(), &expected_errors, "compile errors");
         }
@@ -442,6 +470,42 @@ impl PassTestCase {
         }
     }
 
+    // port: CompilerTestCase#validateNormalizationInvariants
+    fn validate_normalization_invariants(&self, compiler: &mut Compiler, root: NodeId) {
+        let main_root = root.get_last_child(compiler).unwrap();
+
+        // Verify normalization is not invalidated.
+        let normalize_check_root_clone = root.clone_tree(compiler);
+        let normalize_check_externs_root_clone = normalize_check_root_clone
+            .get_first_child(compiler)
+            .unwrap();
+        let normalize_check_main_root_clone =
+            normalize_check_root_clone.get_last_child(compiler).unwrap();
+
+        if let Err(message) =
+            assert_node(normalize_check_main_root_clone).check_equal_to(compiler, main_root, false)
+        {
+            panic!("{message}");
+        }
+
+        if self.normalize_enabled {
+            Normalize::builder(compiler)
+                .assert_on_change(true)
+                .build()
+                .process(
+                    compiler,
+                    normalize_check_externs_root_clone,
+                    normalize_check_main_root_clone,
+                );
+
+            if let Err(message) = assert_node(normalize_check_main_root_clone)
+                .check_equal_to(compiler, main_root, false)
+            {
+                panic!("{message}");
+            }
+        }
+    }
+
     // port: CompilerTestCase#parseExpectedJs
     fn parse_expected_js(&self, inputs: &[Arc<SourceFile>]) -> (Compiler, NodeId) {
         let mut compiler = self.create_compiler();
@@ -457,6 +521,12 @@ impl PassTestCase {
         let main_root = externs_root.get_next(&compiler).unwrap();
         (compiler, main_root)
     }
+}
+
+// port: CompilerTestCase#normalizeActualCode
+fn normalize_actual_code(compiler: &mut Compiler, externs_root: NodeId, main_root: NodeId) {
+    let mut normalize = Normalize::create_normalize_for_optimizations(compiler);
+    normalize.process(compiler, externs_root, main_root);
 }
 
 fn descriptions(errors: &[closure_jscomp::js_error::JSError]) -> Vec<String> {

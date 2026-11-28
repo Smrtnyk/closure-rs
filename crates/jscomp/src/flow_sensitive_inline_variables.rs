@@ -979,6 +979,7 @@ impl PreparedFlowJob {
 impl CompilerPass for FlowSensitiveInlineVariables {
     // port: FlowSensitiveInlineVariables#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         if compiler.get_life_cycle_stage().is_normalized()
             && compiler.get_coding_convention().export_tests_are_pure()
         {
