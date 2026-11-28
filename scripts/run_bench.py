@@ -9,6 +9,10 @@
 docs/PORTING.md §3, D7: on every benchmark, the Rust CLI's wall-clock time <= Java's (a cold
 `java -jar closure-compiler.jar`, as users run it) and its peak RSS <= Java's. See bench/README.md.
 
+The jar is the selected reference's (scripts/paths.py: $CLOSURE_RS_REF, else the registry's
+default row, also during a sync) unless --jar names one. The run says which, and warns when the
+registry lists a reference newer than its default (a sync before switch-default).
+
 For every job x compilation level the compiler argv is built from bench/projects.json (globs are
 expanded here, sorted, into one --js flag per file, so both compilers see the same input list)
 and run with cwd = the repository root, a fixed minimal environment and stdin /dev/null (the
@@ -373,7 +377,12 @@ def main() -> int:
             return 2
         jv = subprocess.run([java, "-version"], capture_output=True, text=True, env=child_env())
         meta["java"] = {"java": java, "jar": jar, "jar_sha256": jsha,
+                        "reference": None if a.jar else paths.REF.tag,
                         "version": jv.stderr.strip().splitlines()[0] if jv.stderr else ""}
+        line, warning = paths.selection()
+        print(f"run_bench: Java runs {jar}" + (" (--jar)" if a.jar else f", {line}"), file=sys.stderr)
+        if warning and not a.jar:
+            print(f"run_bench: warning: {warning}", file=sys.stderr)
     if "rust" in impls:
         if not os.access(a.bin, os.X_OK):
             print(f"no Rust binary at {a.bin}: cargo build --release -p closure-cli",

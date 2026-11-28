@@ -13,7 +13,8 @@ and the commit, so they are not committed. Only this README is tracked.
   "commit": "<git HEAD of the checkout, short>",
   "reps": N,
   "host": {"machine", "kernel", "cpus", "loadavg_start": [1, 5, 15 min], "loadavg_end", "nice"},
-  "java": {"java": path, "jar": path, "jar_sha256", "version"},
+  "java": {"java": path, "jar": path, "jar_sha256", "reference": registry tag (null with --jar),
+           "version"},
   "rust": {"bin": path, "bin_sha256"},
   "jobs": [
     {

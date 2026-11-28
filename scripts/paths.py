@@ -10,11 +10,14 @@ the same values as paths.sh exports (paths absolute under ROOT): REF_TAG, REF_CO
 REF_JAR_SHA256 ("-" = not pinned yet), REF_GOLDEN_TAG ("ref-<sha8>" or "-"), REF_SRC,
 REF_RECORDING_WS, REF_JAR, ORACLE_JAR.
 Scripts outside scripts/ import it with sys.path.insert(0, <repo>/scripts).
-`python3 scripts/paths.py` prints the resolved values."""
+newer_than_default() and selection() tell whether a sync is in progress (a registry row newer than
+the default) and say which reference a run uses (gates/d2_rust.py and scripts/run_bench.py print
+it). `python3 scripts/paths.py` prints the resolved values."""
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from typing import NamedTuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -79,6 +82,33 @@ def reference(tag: str | None = None) -> Reference:
     return refs[tag]
 
 
+def newer_than_default(path: str = REGISTRY) -> list[str]:
+    """The tags of the registry rows after the default reference's row. A sync adds the new
+    reference's row there and moves the default row to it only at the end (switch-default), so a
+    non-empty list means a sync is in progress on this checkout."""
+    refs, default = load_registry(path)
+    tags = list(refs)
+    return tags[tags.index(default) + 1:] if default in tags else []
+
+
+def selection() -> tuple[str, str | None]:
+    """(which reference the scripts use and why, a warning or None). The selection never changes on
+    its own: $CLOSURE_RS_REF, else the registry's default row, also while a sync is in progress. The
+    warning says so when $CLOSURE_RS_REF is unset and the registry lists a newer reference, so a
+    sync branch that compares against the old reference by mistake is told how to select the new
+    one."""
+    env = os.environ.get("CLOSURE_RS_REF")
+    why = "CLOSURE_RS_REF" if env else "the default of scripts/references.tsv"
+    line = f"reference {REF.tag} ({why})"
+    newer = [] if env else newer_than_default()
+    warning = None
+    if newer:
+        warning = (f"scripts/references.tsv also lists {', '.join(newer)}, newer than its default {REF.tag} "
+                   f"(a sync before switch-default): this run uses {REF.tag}; set CLOSURE_RS_REF={newer[-1]} "
+                   "to use the new reference")
+    return line, warning
+
+
 REF = reference()
 REF_TAG = REF.tag
 REF_COMMIT = REF.commit
@@ -93,3 +123,6 @@ if __name__ == "__main__":
     for _k in ("ROOT", "REF_TAG", "REF_COMMIT", "REF_JAR_SHA256", "REF_GOLDEN_TAG", "REF_SRC",
                "REF_RECORDING_WS", "REF_JAR", "ORACLE_JAR"):
         print(f"{_k}={globals()[_k]}")
+    _warning = selection()[1]
+    if _warning:
+        print(f"warning: {_warning}", file=sys.stderr)
