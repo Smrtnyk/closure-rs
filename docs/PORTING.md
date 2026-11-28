@@ -19,10 +19,10 @@ It is a faithful port, not a redesign: the Java code is ported as it is, the out
 identical, and the port does not "improve" the optimizer or its output. A difference from the Java
 compiler at the pinned commit is a porting defect.
 
-**Reference:** `github.com/google/closure-compiler` release `v20261117`, commit
-`143e31c0385a93c8de8bb81c9ada8db16c453b0a` (2026-11-17), the release published on npm as
-`google-closure-compiler@20261117.0.0` (registry tag `v20261117` in `scripts/references.tsv`).
-`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261117` (gitignored);
+**Reference:** `github.com/google/closure-compiler` release `v20261123`, commit
+`382240f87d10355ae3ec22cb80f458c74271a067` (2026-11-23), the release published on npm as
+`google-closure-compiler@20261123.0.0` (registry tag `v20261123` in `scripts/references.tsv`).
+`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261123` (gitignored);
 `oracle/REFERENCE.md` describes how the reference jar is built. The pin moves only when the port
 is synced with upstream (§9), and only to an upstream release that is published on npm.
 
@@ -316,8 +316,8 @@ in `DefaultPassConfig` order. `crates/DESIGN.md` gives the detailed Java-to-Rust
   encodes these.
 - **Number to string:** `rhino/dtoa` is ported exactly. Numbers are parsed exactly the way Java
   does, including `Double.parseDouble` edge cases on hex, octal and BigInt literals.
-- **Regex:** `jscomp/regex` (`RegExpTree`, `CharRanges`, `CaseCanonicalize`) is ported
-  faithfully. The `regex` crate is never used to evaluate JS regex semantics.
+- **Regex:** `jscomp/regex` (`RegExpTree`) is ported faithfully. The `regex` crate is never used
+  to evaluate JS regex semantics.
 - **Ordering:** Java's `String.hashCode` is deterministic, so Java output can silently depend on
   the iteration order of a `HashMap` or `HashSet` keyed by `String`. At output-affecting sites
   the port reproduces Java's exact `HashMap` iteration order (hash spreading, table resizing,
@@ -348,11 +348,11 @@ checkout it is run from (a branch for the sync, also a git worktree):
 
 ```sh
 python3 scripts/upstream_sync.py --list                    # the steps
-python3 scripts/upstream_sync.py v20261117 --dry-run       # what each step would do
-mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261117 \
+python3 scripts/upstream_sync.py v20261123 --dry-run       # what each step would do
+mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261123 \
   > build/logs/upstream-sync.log 2>&1 &                     # the whole sync, detached
-python3 scripts/upstream_sync.py v20261117 --from unit-record   # resume at a step
-python3 scripts/upstream_sync.py v20261117 --only flags,license-headers
+python3 scripts/upstream_sync.py v20261123 --from unit-record   # resume at a step
+python3 scripts/upstream_sync.py v20261123 --only flags,license-headers
 ```
 
 Every step first checks whether its result is already there and then only says so, so the command

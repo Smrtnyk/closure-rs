@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/CrossChunkMethodMotion.java.
 
 //! Port of CrossChunkMethodMotion.java: move prototype methods into later chunks.
@@ -225,6 +225,10 @@ impl CrossChunkMethodMotion {
             // of a GET instead of the function itself.
             || value_parent.is_getter_def(compiler)
             || value_parent.is_setter_def(compiler)
+            // A function or assignment referencing `#private` must stay inside the declaring class
+            // body. For `Foo.#x.prototype = {m() {}}`, the private name is only in the prototype.
+            || NodeUtil::references_private_name(compiler, value_parent)
+            || NodeUtil::references_private_name(compiler, symbol.get_prototype(compiler))
         {
             return;
         }
@@ -589,6 +593,8 @@ impl CrossChunkMethodMotion {
         //    or the class constructor.
         // 3) and it does not refer to `super`, which would be invalid outside of the class.
         // 4) and the class is available in the global scope.
+        // 5) and it is not private and does not refer to a private name, which would also be
+        //    invalid outside of the class.
         let info = self.analyzer.get_name_info(name_info);
         let Symbol::ClassMemberFunction(member) = &info.get_declarations()[class_member_function]
         else {
@@ -613,9 +619,10 @@ impl CrossChunkMethodMotion {
             return;
         }
 
-        if info.references_super() {
+        if info.references_super() || NodeUtil::references_private_name(compiler, definition_node) {
             // Do not move methods containing `super`, because it doesn't work outside of a
-            // class method or object literal method.
+            // class method or object literal method. Private methods and methods containing a
+            // private name are valid only inside the class body.
             return;
         }
 
@@ -816,6 +823,7 @@ impl CrossChunkMethodMotion {
 impl CompilerPass for CrossChunkMethodMotion {
     // port: CrossChunkMethodMotion#process
     fn process(&mut self, compiler: &mut AbstractCompiler, extern_root: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // If there are < 2 chunks, then we will never move anything,
         // so we're done.
         // Rust-only (performance divergence): ignore empty chunks (such as the empty `$weak$`

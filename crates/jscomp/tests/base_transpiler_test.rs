@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/transpile/BaseTranspiler.java,
 //   test/com/google/javascript/jscomp/transpile/BaseTranspilerTest.java.
 
@@ -139,7 +139,7 @@ fn test_compiler_supplier_compile_changed() {
         result
             .source_map
             .to_string_lossy()
-            .contains("\"mappings\":\"AAAA,IAAMA,IAAIA,QAAA,EAAM;AAAA,SAAA,EAAA;AAAA,CAAhB;;\""),
+            .contains("\"mappings\":\"AAAA,IAAMA,IAAIA,QAAA,EAAM;AAAA;AAAA,CAAhB;;\""),
         "{}",
         result.source_map
     );
@@ -215,7 +215,7 @@ fn test_compiler_supplier_inline_source_map() {
             "\"version\":3,\n",
             "\"file\":\"/source.js\",\n",
             "\"lineCount\":4,\n",
-            "\"mappings\":\"AAAA,IAAMA,IAAIA,QAAA,EAAM;AAAA,SAAA,EAAA;AAAA,CAAhB;;\",\n",
+            "\"mappings\":\"AAAA,IAAMA,IAAIA,QAAA,EAAM;AAAA;AAAA,CAAhB;;\",\n",
             "\"sources\":[\"/source.ts\"],\n",
             "\"sourcesContent\":[\"const x = () => 42;\\n\"],\n",
             "\"names\":[\"x\"]\n",

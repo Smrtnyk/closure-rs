@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/CrossChunkReferenceCollector.java,
 //   src/com/google/javascript/jscomp/ReferenceCollection.java,
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
@@ -290,7 +290,10 @@ switch (x) {
 }
 ",
     );
-    assert_x_basic_block_roots(&t, &[Token::ROOT, Token::ROOT, Token::CASE]);
+    let x_refs = assert_x_basic_block_roots(&t, &[Token::ROOT, Token::ROOT, Token::BLOCK]);
+    let case_body_block = x_refs.references[2].get_basic_block().unwrap();
+    let case_block_root = case_body_block.get_parent().unwrap().get_root();
+    assert_eq!(case_block_root.get_token(&t.compiler()), Token::CASE);
 }
 
 // port: CrossChunkReferenceCollectorTest#testClassStaticBlock

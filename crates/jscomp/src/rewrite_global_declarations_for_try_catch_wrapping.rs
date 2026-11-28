@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/RewriteGlobalDeclarationsForTryCatchWrapping.java.
 
 // Identity keys are immutable even though the associated Java objects are mutable.
@@ -25,6 +25,7 @@ use crate::{
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
 };
+use closure_rhino::check_state;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{ir::IR, node::NodeId, token::Token};
 
@@ -56,6 +57,7 @@ impl Default for RewriteGlobalDeclarationsForTryCatchWrapping {
 impl CompilerPass for RewriteGlobalDeclarationsForTryCatchWrapping {
     // port: RewriteGlobalDeclarationsForTryCatchWrapping#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         NodeTraversal::traverse(compiler, root, self);
         let functions: Vec<(Option<JSChunk>, Vec<NodeId>)> = self
             .functions

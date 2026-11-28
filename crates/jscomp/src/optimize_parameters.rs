@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/OptimizeParameters.java.
 
 use crate::{
@@ -1290,6 +1290,10 @@ impl OptimizeParameters {
     /// Returns whether the expression can be safely moved to another function in another scope.
     // port: OptimizeParameters#isMovableValue
     fn is_movable_value(compiler: &mut AbstractCompiler, n: NodeId, global_scope: ScopeId) -> bool {
+        // A private name is valid only inside the body of the class that declares it.
+        if n.is_private_identifier(compiler) {
+            return false;
+        }
         // Things that can change value or are inaccessible can't be moved, these
         // are "this", "arguments", local names, and functions that capture local
         // values.

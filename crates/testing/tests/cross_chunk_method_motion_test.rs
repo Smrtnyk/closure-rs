@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/CrossChunkMethodMotionTest.java.
 
@@ -32,7 +32,7 @@ use closure_testing::{
     throwable::Throwable,
 };
 use support::cross_chunk_fixture::{
-    JSChunkGraphBuilder, assertion_message, check, expected, externs, native_ctx, pass, srcs,
+    JSChunkGraphBuilder, check, expected, externs, native_ctx, pass, srcs,
 };
 
 // port: CrossChunkMethodMotionTest#STUB_DECLARATIONS
@@ -279,9 +279,9 @@ expected(&[
 ]);
 }
 
-// port: CrossChunkMethodMotionTest#doNotMoveClassMethodContainingPrivateName_knownBug
+// port: CrossChunkMethodMotionTest#doNotMoveClassMethodContainingPrivateName
 #[test]
-fn do_not_move_class_method_containing_private_name_known_bug() {
+fn do_not_move_class_method_containing_private_name() {
     let mut t = Test::new();
     // Expected behavior: `CrossChunkMethodMotion` leaves this code unchanged. `getX` uses `#x`,
     // which is valid only inside the body of `Foo`, so `getX` can't be moved out of `Foo`.
@@ -297,23 +297,12 @@ fn do_not_move_class_method_containing_private_name_known_bug() {
             .add_chunk("(new Foo).getX()")
             .build(),
     );
-    // TODO(b/236744850): A method that uses a private name is moved out of its class.
-    // Current behavior: `getX` is moved to the second chunk. The first chunk has
-    //   `Foo.prototype.getX = JSCompiler_stubMethod(0);` after `Foo`, and the second chunk starts
-    //   with `Foo.prototype.getX = JSCompiler_unstubMethod(0, function() { return this.#x; });`.
-    //   So `testSame(srcs)` fails.
-    // Why it's a bug: `this.#x` outside the body of `Foo` is a SyntaxError, so the second chunk
-    //   fails to load.
-    let ex = assertion_message(t.harness.test_same(&mut t.hooks, vec![srcs]));
-    assert!(
-        ex.contains("Foo.prototype.getX = JSCompiler_unstubMethod(0, function() {"),
-        "{ex}"
-    );
+    t.test_same(vec![srcs]);
 }
 
-// port: CrossChunkMethodMotionTest#doNotMovePrivateClassMethod_knownBug
+// port: CrossChunkMethodMotionTest#doNotMovePrivateClassMethod
 #[test]
-fn do_not_move_private_class_method_known_bug() {
+fn do_not_move_private_class_method() {
     let mut t = Test::new();
     // Expected behavior: `CrossChunkMethodMotion` leaves this code unchanged. A private method can
     // be defined only inside the body of its class, so `#m` of `Foo` can't be moved out of `Foo`,
@@ -332,21 +321,7 @@ fn do_not_move_private_class_method_known_bug() {
             ))
             .build(),
     );
-    // TODO(b/236744850): A private method is moved out of its class.
-    // Current behavior: `#m` of `Foo` is moved to the second chunk, where its name is used. The
-    //   first chunk has `class Foo {}` and `Foo.prototype.#m = JSCompiler_stubMethod(0);`, and
-    //   the second chunk starts with
-    //   `Foo.prototype.#m = JSCompiler_unstubMethod(0, function() {});`. So `testSame(srcs)` fails.
-    // Why it's a bug: `Foo.prototype.#m` outside the body of `Foo` is a SyntaxError, so both
-    //   chunks fail to load.
-    // In a full build: with property renaming, as in ADVANCED builds, the moved `#m` is renamed
-    //   like a public property, so both chunks load, but `Foo` gets a public method instead of
-    //   `#m`.
-    let ex = assertion_message(t.harness.test_same(&mut t.hooks, vec![srcs]));
-    assert!(
-        ex.contains("Foo.prototype.#m = JSCompiler_unstubMethod(0, function() {});"),
-        "{ex}"
-    );
+    t.test_same(vec![srcs]);
 }
 
 // port: CrossChunkMethodMotionTest#moveClassMethodContainingObjLitContainingSuper
@@ -1430,6 +1405,91 @@ fn test_destructuring_with_computed_prop() {
                 "/** @constructor */\nfunction F() {}\nF.prototype['foo'] = function() {};\n",
             )
             .add_chunk("const {['foo']: foo} = new F();")
+            .build(),
+    )]);
+}
+
+// port: CrossChunkMethodMotionTest#testNoMovePrototypeMethodReferencingPrivateField
+#[test]
+fn test_no_move_prototype_method_referencing_private_field() {
+    let mut t = Test::new();
+    t.test_same(vec![srcs(
+        JSChunkGraphBuilder::for_chain()
+            .add_chunk(concat!(
+                "/** @constructor */\n",
+                "function Foo() {}\n",
+                "class C {\n",
+                "  #x = 1;\n",
+                "  static init() {\n",
+                "    Foo.prototype.getX = function(c) { return c.#x; };\n",
+                "  }\n",
+                "}\n",
+                "C.init();\n"
+            ))
+            .add_chunk("new Foo().getX(new C());")
+            .build(),
+    )]);
+}
+
+// port: CrossChunkMethodMotionTest#testNoMovePrototypeAssignmentOnPrivateName
+#[test]
+fn test_no_move_prototype_assignment_on_private_name() {
+    let mut t = Test::new();
+    t.test_same(vec![srcs(
+        JSChunkGraphBuilder::for_chain()
+            .add_chunk(concat!(
+                "class Foo {\n",
+                "  static #x = class {};\n",
+                "  static init() {\n",
+                "    Foo.#x.prototype.m = function() { return 1; };\n",
+                "  }\n",
+                "  static make() { return new Foo.#x(); }\n",
+                "}\n",
+                "Foo.init();\n"
+            ))
+            .add_chunk("Foo.make().m();")
+            .build(),
+    )]);
+}
+
+// port: CrossChunkMethodMotionTest#testNoMoveLiteralPrototypeMethodOnPrivateName
+#[test]
+fn test_no_move_literal_prototype_method_on_private_name() {
+    let mut t = Test::new();
+    t.test_same(vec![srcs(
+        JSChunkGraphBuilder::for_chain()
+            .add_chunk(concat!(
+                "class Foo {\n",
+                "  static #x = class {};\n",
+                "  static init() {\n",
+                "    Foo.#x.prototype = { m() { return 1; } };\n",
+                "  }\n",
+                "  static make() { return new Foo.#x(); }\n",
+                "}\n",
+                "Foo.init();\n"
+            ))
+            .add_chunk("Foo.make().m();")
+            .build(),
+    )]);
+}
+
+// port: CrossChunkMethodMotionTest#testNoMoveLiteralPrototypeFunctionOnPrivateName
+#[test]
+fn test_no_move_literal_prototype_function_on_private_name() {
+    let mut t = Test::new();
+    t.test_same(vec![srcs(
+        JSChunkGraphBuilder::for_chain()
+            .add_chunk(concat!(
+                "class Foo {\n",
+                "  static #x = class {};\n",
+                "  static init() {\n",
+                "    Foo.#x.prototype = { m: function() { return 1; } };\n",
+                "  }\n",
+                "  static make() { return new Foo.#x(); }\n",
+                "}\n",
+                "Foo.init();\n"
+            ))
+            .add_chunk("Foo.make().m();")
             .build(),
     )]);
 }

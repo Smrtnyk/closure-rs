@@ -36,7 +36,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/rhino/jstype/JSTypeResolver.java.
 
 use crate::{
@@ -57,6 +57,7 @@ pub struct JSTypeResolver {
     pub(crate) capture_stack: VecDeque<TypeId>,
     pub(crate) resolution_queue: VecDeque<TypeId>,
     pub(crate) state: State,
+    pub(crate) definition_epoch: i32,
 }
 pub struct Closer {
     has_run: bool,
@@ -80,6 +81,7 @@ impl JSTypeResolver {
             capture_stack: VecDeque::new(),
             resolution_queue: VecDeque::new(),
             state: State::CLOSED,
+            definition_epoch: 0,
         }
     }
     // port: JSTypeResolver#addUnresolved
@@ -120,8 +122,25 @@ impl JSTypeResolver {
     pub fn open_for_definition(&mut self) -> Closer {
         check_state!(self.state == State::CLOSED);
         check_state!(self.capture_stack.is_empty());
+        self.definition_epoch = self.definition_epoch.wrapping_add(1);
         self.state = State::OPEN;
         Closer { has_run: false }
+    }
+    // port: JSTypeResolver#isOpen
+    pub(crate) fn is_open(&self) -> bool {
+        self.state == State::OPEN
+    }
+    // port: JSTypeResolver#isClosed
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state == State::CLOSED
+    }
+    // port: JSTypeResolver#isOpenOrClosed
+    pub(crate) fn is_open_or_closed(&self) -> bool {
+        self.state != State::CLOSING
+    }
+    // port: JSTypeResolver#getDefinitionEpoch
+    pub(crate) fn get_definition_epoch(&self) -> i32 {
+        self.definition_epoch
     }
     // port: JSTypeResolver#resolveAll
     fn resolve_all(reg: &mut JSTypeRegistry, ast: &Ast) {
@@ -133,6 +152,7 @@ impl JSTypeResolver {
         }
         reg.resolver.resolution_queue = VecDeque::new();
         reg.resolver.state = State::CLOSED;
+        reg.resolver.definition_epoch = reg.resolver.definition_epoch.wrapping_add(1);
         let global_this = reg.get_native_type(JSTypeNative::GLOBAL_THIS);
         let window_type = reg.get_global_type(ast, "Window");
         if global_this.is_unknown_type(reg, ast) {

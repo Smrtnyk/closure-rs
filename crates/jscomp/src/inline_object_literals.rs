@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/InlineObjectLiterals.java.
 
 use crate::{
@@ -381,6 +381,7 @@ impl CandidateNames {
 impl CompilerPass for InlineObjectLiterals {
     // port: InlineObjectLiterals#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let candidates = CandidateNames::collect(compiler, externs, root);
         if candidates
             .as_ref()

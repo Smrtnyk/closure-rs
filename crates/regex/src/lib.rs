@@ -14,11 +14,9 @@
  * limitations under the License.
  */
 
-//! Port of com.google.javascript.jscomp.regex (RegExpTree, CharRanges, CaseCanonicalize).
+//! Port of com.google.javascript.jscomp.regex (RegExpTree).
 #![forbid(unsafe_code)]
 #![allow(non_camel_case_types, clippy::upper_case_acronyms)]
 // Java writes range tests as `a <= x && x <= b` / `x < a || x >= b`; ports keep that shape.
 #![allow(clippy::manual_range_contains)]
-pub mod case_canonicalize;
-pub mod char_ranges;
 pub mod reg_exp_tree;

@@ -35,25 +35,30 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/rhino/jstype/JSTypeRegistryTest.java.
 
 use closure_jstype::{
     TypeId,
     function_type::{FunctionType, FunctionTypeBuilder},
-    js_type::{JSType, Nullability},
+    js_type::{JSType, Nullability, UnitTestingJSType, UnitTestingJSTypeData},
+    js_type_class::JSTypeClass,
     js_type_native::JSTypeNative,
     js_type_registry::JSTypeRegistry,
+    js_type_resolver::JSTypeResolver,
+    named_type::NamedType,
     object_type::ObjectType,
     simple_slot::SimpleSlot,
     static_typed_ref::StaticTypedRef,
     static_typed_scope::StaticTypedScope,
     static_typed_slot::StaticTypedSlot,
+    templatized_type::TemplatizedType,
     testing::{
         abstract_static_scope::AbstractStaticScope,
         base_js_type_test_case::SharedTestErrorReporter, map_based_scope::MapBasedScope,
         type_subject::TypeSubject,
     },
+    union_type::UnionType,
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{
@@ -64,6 +69,8 @@ use closure_rhino::{
     testing::test_error_reporter::TestErrorReporter,
     token::Token,
 };
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // port: JSTypeRegistryTest#setUp
@@ -451,6 +458,45 @@ impl StaticTypedSlot for ScopedSlot {
     // port: JSTypeRegistryTest#getScope
     fn get_scope(&self, _reg: &JSTypeRegistry) -> Option<&dyn StaticTypedScope> {
         Some(self.scope.as_ref())
+    }
+}
+
+/// The anonymous AbstractStaticScope of createScopeWithTypeOfThis.
+struct TypeOfThisScope {
+    // Java's getRootNode returns a new IR.block() on each call. Nothing is registered under this
+    // scope's root, so one detached BLOCK answers the same lookups.
+    root: NodeId,
+    parent: Arc<dyn StaticTypedScope>,
+    type_of_this: Box<dyn Fn() -> Option<TypeId> + Send + Sync>,
+}
+// port: JSTypeRegistryTest#createScopeWithTypeOfThis
+fn create_scope_with_type_of_this(
+    ast: &mut Ast,
+    parent_scope: Arc<dyn StaticTypedScope>,
+    type_of_this: impl Fn() -> Option<TypeId> + Send + Sync + 'static,
+) -> Arc<dyn StaticTypedScope> {
+    Arc::new(TypeOfThisScope {
+        root: ast.new_node(Token::BLOCK),
+        parent: parent_scope,
+        type_of_this: Box::new(type_of_this),
+    })
+}
+impl AbstractStaticScope for TypeOfThisScope {
+    // port: JSTypeRegistryTest#getRootNode
+    fn get_root_node(&self) -> Option<NodeId> {
+        Some(self.root)
+    }
+    // port: JSTypeRegistryTest#getParentScope
+    fn get_parent_scope(&self) -> Option<&dyn StaticTypedScope> {
+        Some(self.parent.as_ref())
+    }
+    // port: JSTypeRegistryTest#getSlot
+    fn get_slot(&self, _name: &JsString) -> Option<&dyn StaticTypedSlot> {
+        None
+    }
+    // port: JSTypeRegistryTest#getTypeOfThis
+    fn get_type_of_this(&self, _reg: &JSTypeRegistry, _ast: &Ast) -> Option<TypeId> {
+        (self.type_of_this)()
     }
 }
 
@@ -916,34 +962,6 @@ fn test_create_type_from_comment_node_interned_builtin_types_and_templates_close
         .verify_has_encountered_all_warnings_and_errors();
 }
 
-/// The anonymous AbstractStaticScope of
-/// testCreateTypeFromCommentNode_templateScopeShadowing_doesNotLeakCachedBuiltins.
-struct TypeOfThisScope {
-    // Java's getRootNode returns a new IR.block() on each call. Nothing is registered under this
-    // scope's root, so one detached BLOCK answers the same lookups.
-    root: NodeId,
-    parent: Arc<dyn StaticTypedScope>,
-    owner_this: TypeId,
-}
-impl AbstractStaticScope for TypeOfThisScope {
-    // port: JSTypeRegistryTest#getRootNode
-    fn get_root_node(&self) -> Option<NodeId> {
-        Some(self.root)
-    }
-    // port: JSTypeRegistryTest#getParentScope
-    fn get_parent_scope(&self) -> Option<&dyn StaticTypedScope> {
-        Some(self.parent.as_ref())
-    }
-    // port: JSTypeRegistryTest#getSlot
-    fn get_slot(&self, _name: &JsString) -> Option<&dyn StaticTypedSlot> {
-        None
-    }
-    // port: JSTypeRegistryTest#getTypeOfThis
-    fn get_type_of_this(&self, _reg: &JSTypeRegistry, _ast: &Ast) -> Option<TypeId> {
-        Some(self.owner_this)
-    }
-}
-
 // port: JSTypeRegistryTest#testCreateTypeFromCommentNode_templateScopeShadowing_doesNotLeakCachedBuiltins
 #[test]
 fn test_create_type_from_comment_node_template_scope_shadowing_does_not_leak_cached_builtins() {
@@ -1010,11 +1028,8 @@ fn test_create_type_from_comment_node_template_scope_shadowing_does_not_leak_cac
             .unwrap();
         closer.close(&mut closed_registry, &ast);
     }
-    let this_scope: Arc<dyn StaticTypedScope> = Arc::new(TypeOfThisScope {
-        root: ast.new_node(Token::BLOCK),
-        parent: global_scope.clone(),
-        owner_this,
-    });
+    let this_scope =
+        create_scope_with_type_of_this(&mut ast, global_scope.clone(), move || Some(owner_this));
     let arg = ast.new_string("string");
     let promise = templatized_comment_node(&mut ast, "Promise", &[arg]);
     let n = bang_node(&mut ast, promise);
@@ -1224,6 +1239,1178 @@ fn test_create_type_from_comment_node_record_type_preserves_distinct_property_no
         .lock()
         .unwrap()
         .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_unionPreservesInsertionOrder
+#[test]
+fn test_create_type_from_comment_node_union_preserves_insertion_order() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+
+    let void_type = closed_registry.get_native_type(JSTypeNative::VOID_TYPE);
+    let null_type = closed_registry.get_native_type(JSTypeNative::NULL_TYPE);
+    let string_type = closed_registry.get_native_type(JSTypeNative::STRING_TYPE);
+    let number_type = closed_registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let boolean_type = closed_registry.get_native_type(JSTypeNative::BOOLEAN_TYPE);
+    let big_int_type = closed_registry.get_native_type(JSTypeNative::BIGINT_TYPE);
+
+    // 2-way, 3-way, and 4-way permutations preserve exact alternate insertion order.
+    assert_ordered_union_pair(
+        &mut closed_registry,
+        &mut ast,
+        |ast| {
+            let void = ast.new_node(Token::VOID);
+            let string = ast.new_string("string");
+            pipe_node(ast, &[void, string])
+        },
+        |ast| {
+            let string = ast.new_string("string");
+            let void = ast.new_node(Token::VOID);
+            pipe_node(ast, &[string, void])
+        },
+        &[void_type, string_type],
+        &[string_type, void_type],
+    );
+    assert_ordered_union_pair(
+        &mut closed_registry,
+        &mut ast,
+        |ast| {
+            let null = ast.new_string("null");
+            let void = ast.new_node(Token::VOID);
+            pipe_node(ast, &[null, void])
+        },
+        |ast| {
+            let void = ast.new_node(Token::VOID);
+            let null = ast.new_string("null");
+            pipe_node(ast, &[void, null])
+        },
+        &[null_type, void_type],
+        &[void_type, null_type],
+    );
+    let null = ast.new_string("null");
+    let void = ast.new_node(Token::VOID);
+    let n = pipe_node(&mut ast, &[null, void]);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        closed_registry.get_native_type(JSTypeNative::NULL_VOID)
+    );
+
+    assert_ordered_union_pair(
+        &mut closed_registry,
+        &mut ast,
+        |ast| pipe_strings(ast, &["string", "number", "boolean"]),
+        |ast| pipe_strings(ast, &["boolean", "number", "string"]),
+        &[string_type, number_type, boolean_type],
+        &[boolean_type, number_type, string_type],
+    );
+    assert_ordered_union_pair(
+        &mut closed_registry,
+        &mut ast,
+        |ast| pipe_strings(ast, &["string", "number", "boolean", "bigint"]),
+        |ast| pipe_strings(ast, &["bigint", "boolean", "number", "string"]),
+        &[string_type, number_type, boolean_type, big_int_type],
+        &[big_int_type, boolean_type, number_type, string_type],
+    );
+
+    // Non-adjacent duplicate templatized types match UnionType.Builder Case 7a exact order.
+    let array_of_string = bang_generic(&mut ast, "Array", &["string"]);
+    let array_of_number = bang_generic(&mut ast, "Array", &["number"]);
+    let string = ast.new_string("string");
+    let array_of_string_again = bang_generic(&mut ast, "Array", &["string"]);
+    let case7a_node = pipe_node(
+        &mut ast,
+        &[
+            array_of_string,
+            array_of_number,
+            string,
+            array_of_string_again,
+        ],
+    );
+    let array_type = closed_registry.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let unknown_type = closed_registry.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+    let array_unknown = closed_registry.create_templatized_type(&ast, array_type, &[unknown_type]);
+    let case7a_type = eval_comment(&mut closed_registry, &ast, case7a_node);
+    let alternates = alternates_of(&mut closed_registry, &ast, case7a_type);
+    assert_contains_exactly_in_order(
+        &mut closed_registry,
+        &ast,
+        &alternates,
+        &[string_type, array_unknown],
+    );
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, case7a_node),
+        case7a_type
+    );
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#assertOrderedUnionPair
+fn assert_ordered_union_pair(
+    registry: &mut JSTypeRegistry,
+    ast: &mut Ast,
+    forward_node: impl Fn(&mut Ast) -> NodeId,
+    reverse_node: impl Fn(&mut Ast) -> NodeId,
+    expected_forward_alts: &[TypeId],
+    expected_reverse_alts: &[TypeId],
+) {
+    let n = forward_node(ast);
+    let forward = eval_comment(registry, ast, n);
+    let n = reverse_node(ast);
+    let reverse = eval_comment(registry, ast, n);
+    let alternates = alternates_of(registry, ast, forward);
+    assert_contains_exactly_in_order(registry, ast, &alternates, expected_forward_alts);
+    let alternates = alternates_of(registry, ast, reverse);
+    assert_contains_exactly_in_order(registry, ast, &alternates, expected_reverse_alts);
+    assert_ne!(reverse, forward);
+    let n = forward_node(ast);
+    assert_eq!(eval_comment(registry, ast, n), forward);
+    let n = reverse_node(ast);
+    assert_eq!(eval_comment(registry, ast, n), reverse);
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_openEpochDefersResolutionUntilClose
+#[test]
+fn test_create_type_from_comment_node_open_epoch_defers_resolution_until_close() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+
+    // 1. Pre-open CLOSED epoch evaluates built-in generics and unions in resolved state.
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let pre_open_array_str = eval_comment(&mut closed_registry, &ast, n);
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    let pre_open_union = eval_comment(&mut closed_registry, &ast, n);
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    let pre_open_map = eval_comment(&mut closed_registry, &ast, n);
+    assert!(pre_open_array_str.is_resolved(&closed_registry));
+    assert!(pre_open_union.is_resolved(&closed_registry));
+    assert!(pre_open_map.is_resolved(&closed_registry));
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        pre_open_array_str
+    );
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    assert_eq!(eval_comment(&mut closed_registry, &ast, n), pre_open_union);
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    assert_eq!(eval_comment(&mut closed_registry, &ast, n), pre_open_map);
+
+    // 2. Inside openForDefinition(), newly constructed types remain unresolved until Closer.close()
+    // and are distinct instances from pre-open CLOSED types.
+    let open_array_str;
+    let open_union;
+    let open_map;
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        let n = bang_generic(&mut ast, "Array", &["string"]);
+        open_array_str = eval_comment(&mut closed_registry, &ast, n);
+        let n = pipe_strings(&mut ast, &["string", "number"]);
+        open_union = eval_comment(&mut closed_registry, &ast, n);
+        let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+        open_map = eval_comment(&mut closed_registry, &ast, n);
+
+        assert!(!open_array_str.is_resolved(&closed_registry));
+        assert!(!open_union.is_resolved(&closed_registry));
+        assert!(!open_map.is_resolved(&closed_registry));
+        assert_ne!(open_array_str, pre_open_array_str);
+        assert_ne!(open_union, pre_open_union);
+        assert_ne!(open_map, pre_open_map);
+
+        let n = bang_generic(&mut ast, "Array", &["string"]);
+        assert_eq!(eval_comment(&mut closed_registry, &ast, n), open_array_str);
+        let n = pipe_strings(&mut ast, &["string", "number"]);
+        assert_eq!(eval_comment(&mut closed_registry, &ast, n), open_union);
+        let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+        assert_eq!(eval_comment(&mut closed_registry, &ast, n), open_map);
+        closer.close(&mut closed_registry, &ast);
+    }
+
+    // 3. Completing Closer.close() resolves the OPEN types, and subsequent CLOSED evaluations
+    // construct resolved instances distinct from the OPEN-epoch instances.
+    assert!(open_array_str.is_resolved(&closed_registry));
+    assert!(open_union.is_resolved(&closed_registry));
+    assert!(open_map.is_resolved(&closed_registry));
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let post_close_array_str = eval_comment(&mut closed_registry, &ast, n);
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    let post_close_union = eval_comment(&mut closed_registry, &ast, n);
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    let post_close_map = eval_comment(&mut closed_registry, &ast, n);
+
+    assert!(post_close_array_str.is_resolved(&closed_registry));
+    assert_ne!(post_close_array_str, open_array_str);
+    assert_ne!(post_close_array_str, pre_open_array_str);
+    assert_ne!(post_close_union, open_union);
+    assert_ne!(post_close_union, pre_open_union);
+    assert_ne!(post_close_map, open_map);
+    assert_ne!(post_close_map, pre_open_map);
+
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        post_close_array_str
+    );
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        post_close_union
+    );
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    assert_eq!(eval_comment(&mut closed_registry, &ast, n), post_close_map);
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_scopeShadowingOverridesBuiltinsWithoutLeaking
+#[test]
+fn test_create_type_from_comment_node_scope_shadowing_overrides_builtins_without_leaking() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+    let global_scope: Arc<dyn StaticTypedScope> = create_static_typed_scope(
+        ast.new_node(Token::ROOT),
+        None,
+        IndexMap::<_, _>::default(),
+        IndexSet::<_>::default(),
+    );
+
+    // Define a distinct nominal type to shadow built-in Array in a local type scope.
+    let local_nominal_array;
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        let template_e = closed_registry.create_template_type(&ast, "E");
+        local_nominal_array = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("LocalArrayClass")
+            .with_template_keys(&mut closed_registry, &ast, vec![template_e])
+            .build(&mut closed_registry, &ast)
+            .get_instance_type(&closed_registry)
+            .unwrap();
+        closer.close(&mut closed_registry, &ast);
+    }
+
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let global_array_str =
+        eval_comment_in_scope(&mut closed_registry, &ast, n, Some(global_scope.clone()));
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    assert_eq!(
+        eval_comment_in_scope(&mut closed_registry, &ast, n, Some(global_scope.clone())),
+        global_array_str
+    );
+
+    // Local nominal type declaration shadowing Array resolves to the local nominal type.
+    let local_type_scope = create_static_typed_scope(
+        ast.new_node(Token::BLOCK),
+        Some(global_scope.clone()),
+        IndexMap::<_, _>::default(),
+        IndexSet::<_>::from_iter(["Array".into()]),
+    );
+    closed_registry.declare_type_for_exact_scope(
+        &ast,
+        Some(local_type_scope.as_ref()),
+        "Array",
+        local_nominal_array,
+    );
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let from_local_type_scope =
+        eval_comment_in_scope(&mut closed_registry, &ast, n, Some(local_type_scope));
+    assert_eq!(
+        from_local_type_scope.to_string(&mut closed_registry, &ast),
+        "LocalArrayClass<string>"
+    );
+    assert_eq!(
+        TemplatizedType::get_referenced_type(
+            from_local_type_scope
+                .to_maybe_templatized_type(&closed_registry)
+                .unwrap(),
+            &closed_registry
+        ),
+        local_nominal_array
+    );
+    assert_ne!(from_local_type_scope, global_array_str);
+
+    // Clean globalScope continues resolving to built-in types without contamination.
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    assert_eq!(
+        eval_comment_in_scope(&mut closed_registry, &ast, n, Some(global_scope)),
+        global_array_str
+    );
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_excessTemplateArgumentsEmitWarningsAndTruncateType
+#[test]
+fn test_create_type_from_comment_node_excess_template_arguments_emit_warnings_and_truncate_type() {
+    let mut ast = Ast::new();
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    reporter.lock().unwrap().expect_all_warnings(&[
+        "Too many template parameters\nFound 2, required at most 1",
+        "Too many template parameters\nFound 2, required at most 1",
+        "Too many template parameters\nFound 3, required at most 2",
+    ]);
+    let mut closed_registry = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let canonical_array_str = eval_comment(&mut closed_registry, &ast, n);
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    let canonical_map_str_num = eval_comment(&mut closed_registry, &ast, n);
+
+    let extra_arg1 = ast.new_string("number");
+    extra_arg1.set_lineno_charno(&mut ast, 10, 15);
+    let extra_arg2 = ast.new_string("boolean");
+    extra_arg2.set_lineno_charno(&mut ast, 20, 15);
+    let extra_map_arg = ast.new_string("boolean");
+    extra_map_arg.set_lineno_charno(&mut ast, 30, 22);
+
+    let string = ast.new_string("string");
+    let array = templatized_comment_node(&mut ast, "Array", &[string, extra_arg1]);
+    let n = bang_node(&mut ast, array);
+    let extra_array1 = eval_comment(&mut closed_registry, &ast, n);
+    let string = ast.new_string("string");
+    let array = templatized_comment_node(&mut ast, "Array", &[string, extra_arg2]);
+    let n = bang_node(&mut ast, array);
+    let extra_array2 = eval_comment(&mut closed_registry, &ast, n);
+    let string = ast.new_string("string");
+    let number = ast.new_string("number");
+    let map = templatized_comment_node(&mut ast, "Map", &[string, number, extra_map_arg]);
+    let n = bang_node(&mut ast, map);
+    let extra_map = eval_comment(&mut closed_registry, &ast, n);
+
+    assert_eq!(extra_array1, canonical_array_str);
+    assert_eq!(extra_array2, canonical_array_str);
+    assert_eq!(extra_map, canonical_map_str_num);
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_optionalNullableApisAndDuplicateUnionsPreserveOrder
+#[test]
+fn test_create_type_from_comment_node_optional_nullable_apis_and_duplicate_unions_preserve_order() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+
+    let string_type = closed_registry.get_native_type(JSTypeNative::STRING_TYPE);
+    let number_type = closed_registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let void_type = closed_registry.get_native_type(JSTypeNative::VOID_TYPE);
+    let null_type = closed_registry.get_native_type(JSTypeNative::NULL_TYPE);
+    let array_type = closed_registry.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let array_of_string = closed_registry.create_templatized_type(&ast, array_type, &[string_type]);
+
+    // Direct createOptionalType, createNullableType, and createOptionalNullableType match
+    // equivalent JSDoc comment evaluations and alternate ordering.
+    let opt_str1 = closed_registry.create_optional_type(&ast, string_type);
+    let opt_str2 = closed_registry.create_optional_type(&ast, string_type);
+    let string = ast.new_string("string");
+    let n = ast.new_node_with_child(Token::EQUALS, string);
+    let opt_str_comment = eval_comment(&mut closed_registry, &ast, n);
+    assert_eq!(opt_str2, opt_str1);
+    assert_eq!(opt_str_comment, opt_str1);
+    let alternates = alternates_of(&mut closed_registry, &ast, opt_str_comment);
+    assert_contains_exactly_in_order(
+        &mut closed_registry,
+        &ast,
+        &alternates,
+        &[string_type, void_type],
+    );
+
+    let nullable_arr1 = closed_registry.create_nullable_type(&ast, array_of_string);
+    let nullable_arr2 = closed_registry.create_nullable_type(&ast, array_of_string);
+    let n = nullable_array_str_node(&mut ast);
+    let nullable_arr_comment = eval_comment(&mut closed_registry, &ast, n);
+    assert_eq!(nullable_arr2, nullable_arr1);
+    assert_eq!(nullable_arr_comment, nullable_arr1);
+
+    let opt_null_str1 = closed_registry.create_optional_nullable_type(&ast, string_type);
+    let opt_null_str2 = closed_registry.create_optional_nullable_type(&ast, string_type);
+    let string = ast.new_string("string");
+    let void = ast.new_node(Token::VOID);
+    let null = ast.new_string("null");
+    let n = pipe_node(&mut ast, &[string, void, null]);
+    let opt_null_str_comment = eval_comment(&mut closed_registry, &ast, n);
+    assert_eq!(opt_null_str2, opt_null_str1);
+    assert_eq!(opt_null_str_comment, opt_null_str1);
+    let alternates = alternates_of(&mut closed_registry, &ast, opt_null_str_comment);
+    assert_contains_exactly_in_order(
+        &mut closed_registry,
+        &ast,
+        &alternates,
+        &[string_type, void_type, null_type],
+    );
+
+    let opt_null_arr1 = closed_registry.create_optional_nullable_type(&ast, array_of_string);
+    let opt_null_arr2 = closed_registry.create_optional_nullable_type(&ast, array_of_string);
+    assert_eq!(opt_null_arr2, opt_null_arr1);
+
+    // 3-way unions with duplicate alternates collapse to exact 2-way insertion order (or the
+    // single alternate when all 3 are identical).
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    let str_or_num = eval_comment(&mut closed_registry, &ast, n);
+    assert_eq!(
+        closed_registry.create_union_type(&ast, &[string_type, number_type]),
+        str_or_num
+    );
+    let alternates = alternates_of(&mut closed_registry, &ast, str_or_num);
+    assert_contains_exactly_in_order(
+        &mut closed_registry,
+        &ast,
+        &alternates,
+        &[string_type, number_type],
+    );
+
+    let duplicate_union_nodes = [
+        pipe_strings(&mut ast, &["string", "string", "number"]),
+        pipe_strings(&mut ast, &["string", "number", "number"]),
+        pipe_strings(&mut ast, &["string", "number", "string"]),
+    ];
+    for duplicate_union_node in duplicate_union_nodes {
+        let collapsed = eval_comment(&mut closed_registry, &ast, duplicate_union_node);
+        assert_eq!(collapsed, str_or_num);
+        let alternates = alternates_of(&mut closed_registry, &ast, collapsed);
+        assert_contains_exactly_in_order(
+            &mut closed_registry,
+            &ast,
+            &alternates,
+            &[string_type, number_type],
+        );
+    }
+
+    let n = pipe_strings(&mut ast, &["string", "string", "string"]);
+    assert_eq!(eval_comment(&mut closed_registry, &ast, n), string_type);
+    assert_eq!(
+        closed_registry.create_union_type(&ast, &[string_type, number_type, number_type]),
+        str_or_num
+    );
+    assert_eq!(
+        closed_registry.create_union_type(&ast, &[string_type, number_type, string_type]),
+        str_or_num
+    );
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_multiParameterGenericsPreserveArgumentOrder
+#[test]
+fn test_create_type_from_comment_node_multi_parameter_generics_preserve_argument_order() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+
+    let map_base = closed_registry.get_native_object_type(JSTypeNative::MAP_TYPE);
+    let readonly_map_base = closed_registry.get_native_object_type(JSTypeNative::READONLY_MAP_TYPE);
+    let array_base = closed_registry.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let string_type = closed_registry.get_native_type(JSTypeNative::STRING_TYPE);
+    let number_type = closed_registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let unknown_type = closed_registry.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    let map_str_num_from_comment1 = eval_comment(&mut closed_registry, &ast, n);
+    let n = bang_generic(&mut ast, "Map", &["string", "number"]);
+    let map_str_num_from_comment2 = eval_comment(&mut closed_registry, &ast, n);
+    let map_str_num_from_api =
+        closed_registry.create_templatized_type(&ast, map_base, &[string_type, number_type]);
+    let n = bang_generic(&mut ast, "Map", &["number", "string"]);
+    let map_num_str_from_comment = eval_comment(&mut closed_registry, &ast, n);
+
+    assert_eq!(map_str_num_from_comment2, map_str_num_from_comment1);
+    assert_eq!(map_str_num_from_api, map_str_num_from_comment1);
+    TypeSubject::assert_type(map_num_str_from_comment).is_not_equal_to(
+        &mut closed_registry,
+        &ast,
+        map_str_num_from_comment1,
+    );
+    assert_ne!(map_num_str_from_comment, map_str_num_from_comment1);
+
+    // Nested 2-parameter ReadonlyMap<string, !Array<number>> and wildcard Map<?, ?>.
+    let array_of_number = closed_registry.create_templatized_type(&ast, array_base, &[number_type]);
+    let string = ast.new_string("string");
+    let array = bang_generic(&mut ast, "Array", &["number"]);
+    let readonly_map = templatized_comment_node(&mut ast, "ReadonlyMap", &[string, array]);
+    let n = bang_node(&mut ast, readonly_map);
+    let readonly_map_nested_comment = eval_comment(&mut closed_registry, &ast, n);
+    let readonly_map_nested_api = closed_registry.create_templatized_type(
+        &ast,
+        readonly_map_base,
+        &[string_type, array_of_number],
+    );
+    assert_eq!(readonly_map_nested_api, readonly_map_nested_comment);
+
+    let key = ast.new_node(Token::QMARK);
+    let value = ast.new_node(Token::QMARK);
+    let map = templatized_comment_node(&mut ast, "Map", &[key, value]);
+    let n = bang_node(&mut ast, map);
+    let map_wildcard_comment1 = eval_comment(&mut closed_registry, &ast, n);
+    let key = ast.new_node(Token::QMARK);
+    let value = ast.new_node(Token::QMARK);
+    let map = templatized_comment_node(&mut ast, "Map", &[key, value]);
+    let n = bang_node(&mut ast, map);
+    let map_wildcard_comment2 = eval_comment(&mut closed_registry, &ast, n);
+    let map_wildcard_api =
+        closed_registry.create_templatized_type(&ast, map_base, &[unknown_type, unknown_type]);
+    assert_eq!(map_wildcard_comment2, map_wildcard_comment1);
+    assert_eq!(map_wildcard_api, map_wildcard_comment1);
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_scalarNativeUnionsMatchCanonicalAlternates
+#[test]
+fn test_create_type_from_comment_node_scalar_native_unions_match_canonical_alternates() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+
+    let number_type = closed_registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let string_type = closed_registry.get_native_type(JSTypeNative::STRING_TYPE);
+    let boolean_type = closed_registry.get_native_type(JSTypeNative::BOOLEAN_TYPE);
+    let symbol_type = closed_registry.get_native_type(JSTypeNative::SYMBOL_TYPE);
+    let big_int_type = closed_registry.get_native_type(JSTypeNative::BIGINT_TYPE);
+    let null_type = closed_registry.get_native_type(JSTypeNative::NULL_TYPE);
+    let void_type = closed_registry.get_native_type(JSTypeNative::VOID_TYPE);
+
+    let null = ast.new_string("null");
+    let void = ast.new_node(Token::VOID);
+    let canonical = pipe_node(&mut ast, &[null, void]);
+    let void = ast.new_node(Token::VOID);
+    let null = ast.new_string("null");
+    let reordered = pipe_node(&mut ast, &[void, null]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::NULL_VOID,
+        canonical,
+        reordered,
+        &[null_type, void_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["number", "string"]);
+    let reordered = pipe_strings(&mut ast, &["string", "number"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::NUMBER_STRING,
+        canonical,
+        reordered,
+        &[number_type, string_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["number", "string", "boolean"]);
+    let reordered = pipe_strings(&mut ast, &["string", "number", "boolean"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::NUMBER_STRING_BOOLEAN,
+        canonical,
+        reordered,
+        &[number_type, string_type, boolean_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["number", "string", "boolean", "symbol"]);
+    let reordered = pipe_strings(&mut ast, &["string", "number", "boolean", "symbol"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::VALUE_TYPES,
+        canonical,
+        reordered,
+        &[number_type, string_type, boolean_type, symbol_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["number", "symbol"]);
+    let reordered = pipe_strings(&mut ast, &["symbol", "number"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::NUMBER_SYMBOL,
+        canonical,
+        reordered,
+        &[number_type, symbol_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["string", "symbol"]);
+    let reordered = pipe_strings(&mut ast, &["symbol", "string"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::STRING_SYMBOL,
+        canonical,
+        reordered,
+        &[string_type, symbol_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["bigint", "number"]);
+    let reordered = pipe_strings(&mut ast, &["number", "bigint"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::BIGINT_NUMBER,
+        canonical,
+        reordered,
+        &[big_int_type, number_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["bigint", "number", "string"]);
+    let reordered = pipe_strings(&mut ast, &["string", "number", "bigint"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::BIGINT_NUMBER_STRING,
+        canonical,
+        reordered,
+        &[big_int_type, number_type, string_type],
+    );
+    let canonical = pipe_strings(&mut ast, &["number", "string", "symbol"]);
+    let reordered = pipe_strings(&mut ast, &["string", "number", "symbol"]);
+    assert_scalar_native_union(
+        &mut closed_registry,
+        &ast,
+        JSTypeNative::NUMBER_STRING_SYMBOL,
+        canonical,
+        reordered,
+        &[number_type, string_type, symbol_type],
+    );
+
+    // In OPEN epochs, native-ordered unions construct unresolved OPEN-epoch UnionTypes queued on
+    // JSTypeResolver rather than returning pre-resolved native singletons.
+    let open_number_string;
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        let n = pipe_strings(&mut ast, &["number", "string"]);
+        open_number_string = eval_comment(&mut closed_registry, &ast, n);
+        assert!(!open_number_string.is_resolved(&closed_registry));
+        assert_ne!(
+            open_number_string,
+            closed_registry.get_native_type(JSTypeNative::NUMBER_STRING)
+        );
+        assert_eq!(
+            closed_registry.create_union_type(&ast, &[number_type, string_type]),
+            open_number_string
+        );
+        closer.close(&mut closed_registry, &ast);
+    }
+    assert!(open_number_string.is_resolved(&closed_registry));
+    let n = pipe_strings(&mut ast, &["number", "string"]);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        closed_registry.get_native_type(JSTypeNative::NUMBER_STRING)
+    );
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#assertScalarNativeUnion
+fn assert_scalar_native_union(
+    registry: &mut JSTypeRegistry,
+    ast: &Ast,
+    native_id: JSTypeNative,
+    canonical_comment: NodeId,
+    reordered_comment: NodeId,
+    canonical_alternates: &[TypeId],
+) {
+    let expected_native = registry.get_native_type(native_id);
+    let expected_alternates = alternates_of(registry, ast, expected_native);
+    let from_canonical_comment = eval_comment(registry, ast, canonical_comment);
+    let from_canonical_api = registry.create_union_type(ast, canonical_alternates);
+    let from_reordered_comment = eval_comment(registry, ast, reordered_comment);
+    assert_eq!(from_canonical_comment, expected_native);
+    let alternates = alternates_of(registry, ast, from_canonical_comment);
+    assert_contains_exactly_in_order(registry, ast, &alternates, &expected_alternates);
+    assert_eq!(from_canonical_api, expected_native);
+    let alternates = alternates_of(registry, ast, from_canonical_api);
+    assert_contains_exactly_in_order(registry, ast, &alternates, &expected_alternates);
+    TypeSubject::assert_type(from_reordered_comment).is_equal_to(registry, ast, expected_native);
+    assert_ne!(from_reordered_comment, expected_native);
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_bangRestrictionStripsNullAndUndefinedFromUnions
+#[test]
+fn test_create_type_from_comment_node_bang_restriction_strips_null_and_undefined_from_unions() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+
+    let string_type = closed_registry.get_native_type(JSTypeNative::STRING_TYPE);
+    let number_type = closed_registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    let str_or_num = eval_comment(&mut closed_registry, &ast, n);
+    let pipe = pipe_strings(&mut ast, &["string", "number", "null"]);
+    let n = bang_node(&mut ast, pipe);
+    let bang_str_num_null = eval_comment(&mut closed_registry, &ast, n);
+    let string = ast.new_string("string");
+    let number = ast.new_string("number");
+    let void = ast.new_node(Token::VOID);
+    let pipe = pipe_node(&mut ast, &[string, number, void]);
+    let n = bang_node(&mut ast, pipe);
+    let bang_str_num_void = eval_comment(&mut closed_registry, &ast, n);
+    let null = ast.new_string("null");
+    let string = ast.new_string("string");
+    let void = ast.new_node(Token::VOID);
+    let number = ast.new_string("number");
+    let pipe = pipe_node(&mut ast, &[null, string, void, number]);
+    let n = bang_node(&mut ast, pipe);
+    let bang_null_str_void_num = eval_comment(&mut closed_registry, &ast, n);
+
+    assert_eq!(bang_str_num_null, str_or_num);
+    assert_eq!(bang_str_num_void, str_or_num);
+    assert_eq!(bang_null_str_void_num, str_or_num);
+    let alternates = alternates_of(&mut closed_registry, &ast, bang_null_str_void_num);
+    assert_contains_exactly_in_order(
+        &mut closed_registry,
+        &ast,
+        &alternates,
+        &[string_type, number_type],
+    );
+
+    // Restricting (number|string|null) equals NUMBER_STRING, and !(null|undefined) is NO_TYPE.
+    let pipe = pipe_strings(&mut ast, &["number", "string", "null"]);
+    let n = bang_node(&mut ast, pipe);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        closed_registry.get_native_type(JSTypeNative::NUMBER_STRING)
+    );
+    let null = ast.new_string("null");
+    let void = ast.new_node(Token::VOID);
+    let pipe = pipe_node(&mut ast, &[null, void]);
+    let n = bang_node(&mut ast, pipe);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        closed_registry.get_native_type(JSTypeNative::NO_TYPE)
+    );
+
+    // Nested generics over !-restricted unions match the unrestricted non-null union generic.
+    let pipe = pipe_strings(&mut ast, &["string", "number"]);
+    let array = templatized_comment_node(&mut ast, "Array", &[pipe]);
+    let n = bang_node(&mut ast, array);
+    let array_of_str_or_num = eval_comment(&mut closed_registry, &ast, n);
+    let pipe = pipe_strings(&mut ast, &["string", "number", "null"]);
+    let bang_pipe = bang_node(&mut ast, pipe);
+    let array = templatized_comment_node(&mut ast, "Array", &[bang_pipe]);
+    let n = bang_node(&mut ast, array);
+    let array_of_bang_str_num_null = eval_comment(&mut closed_registry, &ast, n);
+    assert_eq!(array_of_bang_str_num_null, array_of_str_or_num);
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+/// The anonymous ProxyObjectType of
+/// testCreateTypeFromCommentNode_closingPhaseResolvesNewTypesEagerly, whose resolveInternal runs
+/// `on_resolve` and then resolves like a plain proxy. ProxyObjectType cannot be subclassed in the
+/// port; the unit-testing type with a resolve callback is queued on the resolver the same way
+/// while it is open, and resolves to itself.
+fn closing_probe(
+    reg: &mut JSTypeRegistry,
+    ast: &Ast,
+    on_resolve: impl Fn(&mut JSTypeRegistry, &Ast) + Send + Sync + 'static,
+) -> TypeId {
+    let data = UnitTestingJSTypeData {
+        type_class: Some(JSTypeClass::PROXY_OBJECT),
+        resolve: Some(Arc::new(move |t, reg, ast| {
+            // port: JSTypeRegistryTest#resolveInternal
+            on_resolve(reg, ast);
+            t
+        })),
+        ..UnitTestingJSTypeData::default()
+    };
+    let t = UnitTestingJSType::with_data(reg, data);
+    JSTypeResolver::resolve_if_closed(reg, ast, t, JSTypeClass::PROXY_OBJECT);
+    t
+}
+
+/// `JSTypeResolver#isOpenOrClosed`, which the port keeps crate-private (the Java test is in the
+/// same package). Observed through the public API: only OPEN makes `assertLegalToResolveTypes`
+/// throw, and only CLOSED lets `openForDefinition` succeed (it is closed again at once).
+fn resolver_is_open_or_closed(reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
+    if catch_unwind(AssertUnwindSafe(|| {
+        reg.get_resolver().assert_legal_to_resolve_types()
+    }))
+    .is_err()
+    {
+        return true;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        reg.get_resolver().open_for_definition()
+    })) {
+        Ok(mut closer) => {
+            closer.close(reg, ast);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_closingPhaseResolvesNewTypesEagerly
+#[test]
+fn test_create_type_from_comment_node_closing_phase_resolves_new_types_eagerly() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+    let global_scope: Arc<dyn StaticTypedScope> = create_static_typed_scope(
+        ast.new_node(Token::ROOT),
+        None,
+        IndexMap::<_, _>::default(),
+        IndexSet::<_>::default(),
+    );
+
+    let closing_evaluations: Arc<Mutex<Vec<TypeId>>> = Arc::default();
+    let observed_closing_state = Arc::new(AtomicBool::new(false));
+
+    let open_array_str;
+    let open_union;
+    let forward_alias_to_array;
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        let n = bang_generic(&mut ast, "Array", &["string"]);
+        open_array_str = eval_comment(&mut closed_registry, &ast, n);
+        let n = pipe_strings(&mut ast, &["string", "number"]);
+        open_union = eval_comment(&mut closed_registry, &ast, n);
+
+        let queued_after_probe: Arc<Mutex<Option<TypeId>>> = Arc::default();
+        // The resolve callback reads the AST only, so the nodes it evaluates are built here, still
+        // one fresh node per evaluation.
+        let closing_nodes = [
+            bang_generic(&mut ast, "Array", &["string"]),
+            bang_generic(&mut ast, "Array", &["string"]),
+            pipe_strings(&mut ast, &["string", "number"]),
+            pipe_strings(&mut ast, &["string", "number"]),
+        ];
+        let unused_probe = closing_probe(&mut closed_registry, &ast, {
+            let closing_evaluations = closing_evaluations.clone();
+            let observed_closing_state = observed_closing_state.clone();
+            let queued_after_probe = queued_after_probe.clone();
+            move |reg, ast| {
+                for n in closing_nodes {
+                    let evaluated = eval_comment(reg, ast, n);
+                    closing_evaluations.lock().unwrap().push(evaluated);
+                }
+                // Verify we are mid-drain inside CLOSING: later queue entries are still unresolved,
+                // whereas types synthesized during CLOSING resolve eagerly.
+                assert!(!resolver_is_open_or_closed(reg, ast));
+                let queued = queued_after_probe.lock().unwrap().unwrap();
+                assert!(!queued.is_resolved(reg));
+                let first = closing_evaluations.lock().unwrap()[0];
+                assert!(first.is_resolved(reg));
+                observed_closing_state.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(!unused_probe.is_resolved(&closed_registry));
+
+        let n = bang_generic(&mut ast, "AliasToArray", &["string"]);
+        forward_alias_to_array =
+            eval_comment_in_scope(&mut closed_registry, &ast, n, Some(global_scope.clone()));
+        *queued_after_probe.lock().unwrap() = Some(forward_alias_to_array);
+        let array_type = closed_registry.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+        closed_registry.declare_type(
+            &ast,
+            Some(global_scope.as_ref()),
+            "AliasToArray",
+            array_type,
+        );
+        closer.close(&mut closed_registry, &ast);
+    }
+
+    assert!(observed_closing_state.load(Ordering::SeqCst));
+    let closing_evaluations = closing_evaluations.lock().unwrap().clone();
+    assert_eq!(closing_evaluations.len(), 4);
+    for &evaluated_during_closing in &closing_evaluations {
+        assert!(evaluated_during_closing.is_resolved(&closed_registry));
+    }
+    assert_ne!(closing_evaluations[0], open_array_str);
+    assert_ne!(closing_evaluations[0], closing_evaluations[1]);
+    assert_ne!(closing_evaluations[2], open_union);
+    assert_ne!(closing_evaluations[2], closing_evaluations[3]);
+    assert!(forward_alias_to_array.is_resolved(&closed_registry));
+
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let post_close_array_str = eval_comment(&mut closed_registry, &ast, n);
+    let n = pipe_strings(&mut ast, &["string", "number"]);
+    let post_close_union = eval_comment(&mut closed_registry, &ast, n);
+    assert_ne!(post_close_array_str, closing_evaluations[0]);
+    assert_ne!(post_close_array_str, closing_evaluations[1]);
+    assert_ne!(
+        post_close_array_str,
+        NamedType::get_referenced_type(
+            forward_alias_to_array
+                .to_maybe_named_type(&closed_registry)
+                .unwrap(),
+            &closed_registry
+        )
+    );
+    assert_ne!(post_close_union, closing_evaluations[2]);
+    assert_ne!(post_close_union, closing_evaluations[3]);
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    assert_eq!(
+        eval_comment(&mut closed_registry, &ast, n),
+        post_close_array_str
+    );
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testCreateTypeFromCommentNode_mutatingTypeOfThisUpdatesTemplateResolution
+#[test]
+fn test_create_type_from_comment_node_mutating_type_of_this_updates_template_resolution() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+    let global_scope: Arc<dyn StaticTypedScope> = create_static_typed_scope(
+        ast.new_node(Token::ROOT),
+        None,
+        IndexMap::<_, _>::default(),
+        IndexSet::<_>::default(),
+    );
+
+    let this_template_array = closed_registry.create_template_type(&ast, "Array");
+    let array_this_owner;
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        array_this_owner = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("DynamicThisOwner")
+            .with_template_keys(&mut closed_registry, &ast, vec![this_template_array])
+            .build(&mut closed_registry, &ast)
+            .get_instance_type(&closed_registry)
+            .unwrap();
+        closer.close(&mut closed_registry, &ast);
+    }
+
+    let current_this_type: Arc<Mutex<Option<TypeId>>> = Arc::default();
+    let mutable_this_scope = create_scope_with_type_of_this(&mut ast, global_scope.clone(), {
+        let current_this_type = current_this_type.clone();
+        move || *current_this_type.lock().unwrap()
+    });
+
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let before_mutation = eval_comment_in_scope(
+        &mut closed_registry,
+        &ast,
+        n,
+        Some(mutable_this_scope.clone()),
+    );
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let canonical_array_str =
+        eval_comment_in_scope(&mut closed_registry, &ast, n, Some(global_scope));
+    assert_eq!(before_mutation, canonical_array_str);
+
+    // Mutating getTypeOfThis() on the same StaticTypedScope instance switches resolution to the
+    // owner's @template Array parameter.
+    *current_this_type.lock().unwrap() = Some(array_this_owner);
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let during_mutation = eval_comment_in_scope(
+        &mut closed_registry,
+        &ast,
+        n,
+        Some(mutable_this_scope.clone()),
+    );
+    assert_eq!(during_mutation, this_template_array);
+
+    // Restoring getTypeOfThis() to null resumes resolving to the built-in Array<string> type.
+    *current_this_type.lock().unwrap() = None;
+    let n = bang_generic(&mut ast, "Array", &["string"]);
+    let after_restore =
+        eval_comment_in_scope(&mut closed_registry, &ast, n, Some(mutable_this_scope));
+    assert_eq!(after_restore, canonical_array_str);
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testBuiltinTypeInterner_deepOpenEpochDagAndGenericSubclassInterning
+#[test]
+fn test_builtin_type_interner_deep_open_epoch_dag_and_generic_subclass_interning() {
+    let mut ast = Ast::new();
+    let (mut closed_registry, reporter) = closed_registry_with_reporter(&mut ast);
+    let array_base = closed_registry.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let readonly_array_base =
+        closed_registry.get_native_object_type(JSTypeNative::READONLY_ARRAY_TYPE);
+    let string_type = closed_registry.get_native_type(JSTypeNative::STRING_TYPE);
+    let number_type = closed_registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+
+    let super_param = closed_registry.create_template_type(&ast, "S");
+    let sub_param = closed_registry.create_template_type(&ast, "T");
+    let outer_param = closed_registry.create_template_type(&ast, "W");
+    let capturing_param = closed_registry.create_template_type(&ast, "U");
+    let sub_instance;
+    let capturing_sub_instance;
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        let super_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("GenericSuper")
+            .with_template_keys(&mut closed_registry, &ast, vec![super_param])
+            .build(&mut closed_registry, &ast);
+        let super_base = super_ctor.get_instance_type(&closed_registry).unwrap();
+
+        let sub_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("GenericSub")
+            .with_template_keys(&mut closed_registry, &ast, vec![sub_param])
+            .build(&mut closed_registry, &ast);
+        let super_with_sub_param =
+            closed_registry.create_templatized_type(&ast, super_base, &[sub_param]);
+        sub_ctor.set_prototype_based_on(&mut closed_registry, &ast, super_with_sub_param);
+        sub_instance = sub_ctor.get_instance_type(&closed_registry).unwrap();
+        sub_instance.merge_supertype_template_types(
+            &mut closed_registry,
+            &ast,
+            super_with_sub_param,
+        );
+
+        let capturing_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("CapturingSub")
+            .with_template_keys(&mut closed_registry, &ast, vec![capturing_param])
+            .build(&mut closed_registry, &ast);
+        let super_with_outer_param =
+            closed_registry.create_templatized_type(&ast, super_base, &[outer_param]);
+        capturing_ctor.set_prototype_based_on(&mut closed_registry, &ast, super_with_outer_param);
+        capturing_sub_instance = capturing_ctor.get_instance_type(&closed_registry).unwrap();
+        capturing_sub_instance.merge_supertype_template_types(
+            &mut closed_registry,
+            &ast,
+            super_with_outer_param,
+        );
+        closer.close(&mut closed_registry, &ast);
+    }
+
+    // A depth-16 shared (!Array<U>|!ReadonlyArray<U>|string) DAG (65,536 virtual paths) in an OPEN
+    // epoch interns into O(depth) shared instances without unmemoized hasAnyTemplateTypes() walks.
+    {
+        let mut closer = closed_registry.get_resolver().open_for_definition();
+        let mut current = string_type;
+        for _depth in 0..16 {
+            let arr = closed_registry.create_templatized_type(&ast, array_base, &[current]);
+            let ro_arr =
+                closed_registry.create_templatized_type(&ast, readonly_array_base, &[current]);
+            let union1 = closed_registry.create_union_type(&ast, &[arr, ro_arr, string_type]);
+            let arr = closed_registry.create_templatized_type(&ast, array_base, &[current]);
+            let ro_arr =
+                closed_registry.create_templatized_type(&ast, readonly_array_base, &[current]);
+            let union2 = closed_registry.create_union_type(&ast, &[arr, ro_arr, string_type]);
+            assert!(!union1.is_resolved(&closed_registry));
+            assert_eq!(union2, union1);
+            current = union1;
+        }
+        closer.close(&mut closed_registry, &ast);
+    }
+
+    // GenericSub<string> fills superclass binding [S -> string], so it is template-free and
+    // eligible as an interned union alternate.
+    let sub_str = closed_registry.create_templatized_type(&ast, sub_instance, &[string_type]);
+    assert!(!sub_str.has_any_template_types(&mut closed_registry, &ast));
+    let nullable_sub_str = closed_registry.create_nullable_type(&ast, sub_str);
+    assert_eq!(
+        nullable_sub_str,
+        closed_registry.create_nullable_type(&ast, sub_str)
+    );
+
+    // CapturingSub<string> retains unbound outer template parameter W in [S -> W], so it is not
+    // added to internedTypes.
+    let capturing_str =
+        closed_registry.create_templatized_type(&ast, capturing_sub_instance, &[string_type]);
+    assert!(capturing_str.has_any_template_types(&mut closed_registry, &ast));
+    let capturing_str_or_number =
+        closed_registry.create_union_type(&ast, &[capturing_str, number_type]);
+    assert_ne!(
+        capturing_str_or_number,
+        closed_registry.create_union_type(&ast, &[capturing_str, number_type])
+    );
+
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#evalComment
+fn eval_comment(registry: &mut JSTypeRegistry, ast: &Ast, comment_node: NodeId) -> TypeId {
+    registry.create_type_from_comment_node_with_location(ast, comment_node, "test.js", None)
+}
+
+// port: JSTypeRegistryTest#evalComment
+fn eval_comment_in_scope(
+    registry: &mut JSTypeRegistry,
+    ast: &Ast,
+    comment_node: NodeId,
+    scope: Option<Arc<dyn StaticTypedScope>>,
+) -> TypeId {
+    registry.create_type_from_comment_node_with_location(ast, comment_node, "test.js", scope)
+}
+
+// port: JSTypeRegistryTest#pipeStrings
+fn pipe_strings(ast: &mut Ast, names: &[&str]) -> NodeId {
+    let pipe = ast.new_node(Token::PIPE);
+    for &name in names {
+        let child = ast.new_string(name);
+        pipe.add_child_to_back(ast, child);
+    }
+    pipe
+}
+
+// port: JSTypeRegistryTest#bangGeneric
+fn bang_generic(ast: &mut Ast, name: &str, scalar_args: &[&str]) -> NodeId {
+    let args: Vec<NodeId> = scalar_args.iter().map(|&arg| ast.new_string(arg)).collect();
+    let node = templatized_comment_node(ast, name, &args);
+    bang_node(ast, node)
+}
+
+// port: JSTypeRegistryTest#pipeNode
+fn pipe_node(ast: &mut Ast, children: &[NodeId]) -> NodeId {
+    let pipe = ast.new_node(Token::PIPE);
+    for &child in children {
+        pipe.add_child_to_back(ast, child);
+    }
+    pipe
+}
+
+/// `type.toMaybeUnionType().getAlternates()`.
+fn alternates_of(registry: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> Arc<Vec<TypeId>> {
+    type_
+        .to_maybe_union_type(registry)
+        .unwrap()
+        .get_alternates(registry, ast)
+}
+
+/// Truth's `containsExactly(...).inOrder()` on a `List<JSType>`: element-wise JSType#equals, in
+/// order.
+fn assert_contains_exactly_in_order(
+    registry: &mut JSTypeRegistry,
+    ast: &Ast,
+    actual: &[TypeId],
+    expected: &[TypeId],
+) {
+    let matches = actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(&a, &e)| a.equals(registry, ast, e));
+    if !matches {
+        let actual: Vec<String> = actual.iter().map(|t| t.to_string(registry, ast)).collect();
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|t| t.to_string(registry, ast))
+            .collect();
+        panic!("expected exactly {expected:?} in order, got {actual:?}");
+    }
 }
 
 // port: JSTypeRegistryTest#nullableArrayStrNode

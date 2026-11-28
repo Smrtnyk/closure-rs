@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/disambiguate/ClusterPropagatorTest.java,
 //   test/com/google/javascript/jscomp/disambiguate/ColorGraphBuilderTest.java,
 //   test/com/google/javascript/jscomp/disambiguate/ColorGraphNodeFactoryTest.java,
@@ -931,6 +931,9 @@ mod extern_only_propagation {
         }
         compiler.init_runtime_library_typed_asts(None);
         compiler.set_color_registry(Arc::new(relations.build()));
+        // DisambiguateProperties runs on a normalized AST (its process checks the stage).
+        compiler
+            .set_life_cycle_stage(closure_jscomp::abstract_compiler::LifeCycleStage::NORMALIZED);
         let mut todo = vec![externs, source];
         let mut sites = Vec::new();
         while let Some(n) = todo.pop() {

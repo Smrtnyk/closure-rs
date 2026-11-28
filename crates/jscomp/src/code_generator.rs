@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/CodeGenerator.java.
 
 #![allow(
@@ -2874,7 +2874,14 @@ pub trait CodeGeneration<'a> {
                 NUL => sb.extend("\\x00".encode_utf16()),
                 VERTICAL_TAB => sb.extend(if !is_regexp { "\\v" } else { "\\x0B" }.encode_utf16()),
                 // From the SingleEscapeCharacter grammar production.
-                BACKSPACE => sb.extend("\\b".encode_utf16()),
+                BACKSPACE => {
+                    if !is_regexp {
+                        sb.extend("\\b".encode_utf16());
+                    } else {
+                        // \b is a word boundary in a regular expression.
+                        sb.extend("\\x08".encode_utf16());
+                    }
+                }
                 FORM_FEED => sb.extend("\\f".encode_utf16()),
                 NEWLINE => sb.extend("\\n".encode_utf16()),
                 CARRIAGE_RETURN => sb.extend("\\r".encode_utf16()),

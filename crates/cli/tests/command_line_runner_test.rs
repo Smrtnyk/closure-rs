@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/CommandLineRunnerTest.java.
 
 mod common;
@@ -705,7 +705,7 @@ fn test_source_map_merge_identical_segments_default() {
     let mut h = Harness::new();
     h.test_same(&["var x = 3;"]);
     assert!(
-        !h.get_compiler()
+        h.get_compiler()
             .get_options()
             .get_source_map_merge_identical_segments()
     );
@@ -715,10 +715,10 @@ fn test_source_map_merge_identical_segments_default() {
 fn test_source_map_merge_identical_segments_flag() {
     let mut h = Harness::new();
     h.args
-        .push("--source_map_merge_identical_segments".to_string());
+        .push("--source_map_merge_identical_segments=false".to_string());
     h.test_same(&["var x = 3;"]);
     assert!(
-        h.get_compiler()
+        !h.get_compiler()
             .get_options()
             .get_source_map_merge_identical_segments()
     );
@@ -1445,6 +1445,34 @@ fn test_duplicate_params() {
     h.test_diagnostic(&["function f(a, a) {}"], "JSC_DUPLICATE_PARAM");
     assert!(h.get_compiler().has_halting_errors());
 }
+// port: CommandLineRunnerTest#testVariableRenamingReportWithCreateRenamingReports
+#[test]
+fn test_variable_renaming_report_with_create_renaming_reports() {
+    let mut h = Harness::new();
+    h.args
+        .push("--variable_renaming_report=vars_map.out".into());
+    h.args.push("--create_renaming_reports".into());
+    let args = h.args.clone();
+    let error = h.compile("", &args).unwrap_err();
+    assert_eq!(
+        error.0,
+        "The flags variable_renaming_report and create_renaming_reports cannot both be used simultaneously."
+    );
+}
+// port: CommandLineRunnerTest#testPropertyRenamingReportWithCreateRenamingReports
+#[test]
+fn test_property_renaming_report_with_create_renaming_reports() {
+    let mut h = Harness::new();
+    h.args
+        .push("--property_renaming_report=props_map.out".into());
+    h.args.push("--create_renaming_reports".into());
+    let args = h.args.clone();
+    let error = h.compile("", &args).unwrap_err();
+    assert_eq!(
+        error.0,
+        "The flags property_renaming_report and create_renaming_reports cannot both be used simultaneously."
+    );
+}
 // port: CommandLineRunnerTest#googFeatureSetYearIsNotDefinedWhenBrowserFeaturesetYearFlagIsNotSupplied
 #[test]
 fn goog_feature_set_year_is_not_defined_when_browser_featureset_year_flag_is_not_supplied() {
@@ -2003,7 +2031,7 @@ fn test_json_stream_source_map() {
     runner.do_run().unwrap();
     assert_eq!(
         h.out_reader.text(),
-        "[{\"src\":\"function log(a){console.log(a)}log(\\\"one.js\\\");\\n\",\"path\":\"bar.js\",\"source_map\":\"{\\n\\\"version\\\":3,\\n\\\"file\\\":\\\"bar.js\\\",\\n\\\"lineCount\\\":1,\\n\\\"mappings\\\":\\\"AAAAA,QAASA,IAAG,CAACC,CAAD,CAAI,CACdC,OAAAF,CAAAA,GAAAE,CAAYD,CAAZC,CADc,CAGhBF,GAAAA,CAAI,QAAJA;\\\",\\n\\\"sources\\\":[\\\"one.js\\\"],\\n\\\"names\\\":[\\\"log\\\",\\\"a\\\",\\\"console\\\"]\\n}\\n\"}]"
+        "[{\"src\":\"function log(a){console.log(a)}log(\\\"one.js\\\");\\n\",\"path\":\"bar.js\",\"source_map\":\"{\\n\\\"version\\\":3,\\n\\\"file\\\":\\\"bar.js\\\",\\n\\\"lineCount\\\":1,\\n\\\"mappings\\\":\\\"AAAAA,QAASA,IAAG,CAACC,CAAD,CAAI,CACdC,OAAAF,IAAAE,CAAYD,CAAZC,CADc,CAGhBF,IAAI,QAAJA;\\\",\\n\\\"sources\\\":[\\\"one.js\\\"],\\n\\\"names\\\":[\\\"log\\\",\\\"a\\\",\\\"console\\\"]\\n}\\n\"}]"
     );
 }
 // port: CommandLineRunnerTest#testJsonStreamSourceMapUnderscore
@@ -2019,7 +2047,7 @@ fn test_json_stream_source_map_underscore() {
     runner.do_run().unwrap();
     assert_eq!(
         h.out_reader.text(),
-        "[{\"src\":\"function log(a){console.log(a)}log(\\\"one.js\\\");\\n\",\"path\":\"bar.js\",\"source_map\":\"{\\n\\\"version\\\":3,\\n\\\"file\\\":\\\"bar.js\\\",\\n\\\"lineCount\\\":1,\\n\\\"mappings\\\":\\\"AAAAA,QAASA,IAAG,CAACC,CAAD,CAAI,CACdC,OAAAF,CAAAA,GAAAE,CAAYD,CAAZC,CADc,CAGhBF,GAAAA,CAAI,QAAJA;\\\",\\n\\\"sources\\\":[\\\"one.js\\\"],\\n\\\"names\\\":[\\\"log\\\",\\\"a\\\",\\\"console\\\"]\\n}\\n\"}]"
+        "[{\"src\":\"function log(a){console.log(a)}log(\\\"one.js\\\");\\n\",\"path\":\"bar.js\",\"source_map\":\"{\\n\\\"version\\\":3,\\n\\\"file\\\":\\\"bar.js\\\",\\n\\\"lineCount\\\":1,\\n\\\"mappings\\\":\\\"AAAAA,QAASA,IAAG,CAACC,CAAD,CAAI,CACdC,OAAAF,IAAAE,CAAYD,CAAZC,CADc,CAGhBF,IAAI,QAAJA;\\\",\\n\\\"sources\\\":[\\\"one.js\\\"],\\n\\\"names\\\":[\\\"log\\\",\\\"a\\\",\\\"console\\\"]\\n}\\n\"}]"
     );
 }
 // port: CommandLineRunnerTest#testJsonStreamAllowsAnyChunkName
@@ -2589,7 +2617,7 @@ fn test3_stage_compile() {
         "version": 3,
         "file": std::path::absolute(&compiled_file).unwrap().display().to_string(),
         "lineCount": 1,
-        "mappings": "AAEAA,OAAQC,CAAAA,GAAR,CADkBC,MAClB;",
+        "mappings": "AAEAA,OAAQC,IAAR,CADkBC,MAClB;",
         "sources": [std::path::absolute(&src_file).unwrap().display().to_string()],
         "sourcesContent": [std::fs::read_to_string(&src_file).unwrap()],
         "names": ["console", "log", "MSG_HELLO"],
@@ -3485,7 +3513,7 @@ fn test_webpack_module_ids() {
     runner.do_run().unwrap();
     assert_eq!(
         h.out_reader.text(),
-        "[{\"src\":\"var module$bar={default:{}};console.log(\\\"bar\\\");var module$foo={default:{}};\\n\",\"path\":\"out.js\",\"source_map\":\"{\\n\\\"version\\\":3,\\n\\\"file\\\":\\\"out.js\\\",\\n\\\"lineCount\\\":1,\\n\\\"mappings\\\":\\\"AAAA,IAAA,WAAA,CAAA,QAAA,EAAA,CAAAA,QAAQC,CAAAA,GAAR,CAAY,KAAZ,C,CCAA,IAAA,WAAA,CAAA,QAAA,EAAA;\\\",\\n\\\"sources\\\":[\\\"bar.js\\\",\\\"foo.js\\\"],\\n\\\"names\\\":[\\\"console\\\",\\\"log\\\"]\\n}\\n\"}]"
+        "[{\"src\":\"var module$bar={default:{}};console.log(\\\"bar\\\");var module$foo={default:{}};\\n\",\"path\":\"out.js\",\"source_map\":\"{\\n\\\"version\\\":3,\\n\\\"file\\\":\\\"out.js\\\",\\n\\\"lineCount\\\":1,\\n\\\"mappings\\\":\\\"AAAA,2BAAAA,QAAQC,IAAR,CAAY,KAAZ,C,CCAA;\\\",\\n\\\"sources\\\":[\\\"bar.js\\\",\\\"foo.js\\\"],\\n\\\"names\\\":[\\\"console\\\",\\\"log\\\"]\\n}\\n\"}]"
     );
 }
 

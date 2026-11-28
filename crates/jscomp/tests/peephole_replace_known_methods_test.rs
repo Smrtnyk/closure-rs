@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/PeepholeReplaceKnownMethodsTest.java.
 
@@ -725,6 +725,13 @@ fn test_fold_string_substr() {
     t.fold_same("x = 'abcde'.substr(1, -2)");
     t.fold_same("x = 'abcde'.substr(1, 2, 3)");
     t.fold_same("x = 'a'.substr(0, 2)");
+
+    // start + length must not overflow int
+    t.fold_same("x = 'abcde'.substr(1, Infinity)");
+    t.fold_same("x = 'abcde'.substr(1, 2147483647)");
+    t.fold_same("x = 'abcde'.substr(2, 4294967296)");
+    t.fold_same("x = 'abcde'.substr(Infinity, Infinity)");
+
     // Template strings
     t.fold_same("x = `abcdef`.substr(0,2)");
     t.fold_same("x = `abc ${xyz} def`.substr(0,2)");

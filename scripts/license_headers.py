@@ -31,7 +31,7 @@ so the script is idempotent; the report says whether each replaced block was amo
 Inputs (defaults resolve against the main checkout, scripts/paths.py ROOT, as reference/, tools/
 and build/ are not tracked; $CLOSURE_RS_ROOT overrides it):
   reference/closure-compiler          Closure Compiler at the selected reference (paths.REF_SRC,
-                                      v20261117 by default; scripts/fetch_reference.sh)
+                                      v20261123 by default; scripts/fetch_reference.sh)
   tools/jdk-21/lib/src.zip            the pinned JDK 21 sources (oracle/REFERENCE.md, "Toolchain")
   protobuf v30.2 source tree          ~/.cache/bazel/_bazel_*/*/external/protobuf+ (Closure's
                                       Bazel build), or --protobuf DIR
@@ -531,7 +531,6 @@ TRANSLATED = {
     'crates/jscomp/src/protobuf/text_format_jdk.rs': {'Long'},  # parseLong's NumberFormatException text
     'crates/rhino/src/dtoa/d_to_a_jdk.rs': {'BigInteger'},     # multiplyToLen, shiftLeft, checkRange
     'crates/testing/src/proto_neutral_jdk.rs': {'String', 'Base64'},  # String#isMalformed3 etc.
-    'crates/regex/tests/jdk/java_util_random.rs': {'Random'},  # Random#initialScramble / #next
     'crates/resources/src/jar.rs': {'Class', 'ZipFile'},   # Class#resolveName, Source#getEntryPos
     'crates/jscomp/src/variable_map.rs': {'Hashing', 'ImmutableMap', 'JdkBackedImmutableBiMap',
                                           'JdkBackedImmutableMap'},

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/LateEs6ToEs3Converter.java.
 
 //! Port of `LateEs6ToEs3Converter.java`.
@@ -248,6 +248,7 @@ impl LateEs6ToEs3Converter {
 impl CompilerPass for LateEs6ToEs3Converter {
     // port: LateEs6ToEs3Converter#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,

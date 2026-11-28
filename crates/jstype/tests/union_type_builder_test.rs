@@ -35,13 +35,14 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/rhino/jstype/UnionTypeBuilderTest.java.
 
 use closure_jstype::{
     TypeId,
     enum_type::EnumTypeBuilder,
     function_type::FunctionTypeBuilder,
+    known_symbol_type::KnownSymbolType,
     prelude::*,
     record_type_builder::RecordTypeBuilder,
     testing::{
@@ -113,6 +114,22 @@ impl Fixture {
     fn list_contains(&mut self, list: &[TypeId], type_: TypeId) -> bool {
         list.iter()
             .any(|&element| type_.equals(&mut self.base.reg, &self.base.ast, element))
+    }
+
+    /// Truth's `containsExactly` on a `List<JSType>`: the same elements under JSType#equals, in
+    /// any order.
+    fn assert_contains_exactly(&mut self, list: &[TypeId], expected: &[TypeId]) {
+        assert_eq!(list.len(), expected.len());
+        let mut matched = vec![false; list.len()];
+        for &type_ in expected {
+            let found = (0..list.len()).find(|&i| {
+                !matched[i] && type_.equals(&mut self.base.reg, &self.base.ast, list[i])
+            });
+            match found {
+                Some(i) => matched[i] = true,
+                None => panic!("missing alternate {type_:?} in {list:?}"),
+            }
+        }
     }
 
     // port: UnionTypeBuilderTest#addRecordType
@@ -773,4 +790,324 @@ fn test_large_union_record_type_equality_and_non_structural_subtyping() {
     }
     assert!(f.list_contains(&alternates, sub_rec));
     assert_eq!(alternates.len(), 12);
+}
+
+// port: UnionTypeBuilderTest#testIdentitySetThreshold_growthReplacementsAndRemovalsMaintainIdentityDeduplication
+#[test]
+fn test_identity_set_threshold_growth_replacements_and_removals_maintain_identity_deduplication() {
+    let mut f = Fixture::set_up();
+    let classes = f.create_distinct_instance_types("ThreshCls", 9);
+    let fn_string = f.create_function_with_return(f.base.string_type);
+    let fn_number = f.create_function_with_return(f.base.number_type);
+    let fn_sub = f.create_function_with_return(f.sub);
+    let fn_base = f.create_function_with_return(f.base_type);
+
+    let mut builder = UnionTypeBuilder::new();
+    // Stay below IDENTITY_SET_THRESHOLD (7 alternates: sub, fnString, classes[0..4]).
+    builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.sub)
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_string);
+    for &cls in &classes[..5] {
+        builder.add_alternate(&mut f.base.reg, &f.base.ast, cls);
+    }
+    // Linear identity scan before threshold must drop exact duplicates.
+    builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.sub)
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_string)
+        .add_alternate(&mut f.base.reg, &f.base.ast, classes[0]);
+
+    // Cross IDENTITY_SET_THRESHOLD = 8 (7 -> 8 -> 9 -> 10 -> 11 alternates).
+    for &cls in &classes[5..] {
+        builder.add_alternate(&mut f.base.reg, &f.base.ast, cls);
+    }
+    // Lazy IdentityHashMap must contain alternates added both before and after crossing 8.
+    builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, classes[0])
+        .add_alternate(&mut f.base.reg, &f.base.ast, classes[8])
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_string);
+
+    // Function supremum replacement (`replaceAlternate`) updates alternateIdentitySet to hold
+    // `function(): (number|string)` and evict `fnString`.
+    builder.add_alternate(&mut f.base.reg, &f.base.ast, fn_number);
+    // Removing `sub` via `removeAlternateAt` shifts `functionTypePosition` down and evicts `sub`.
+    builder.add_alternate(&mut f.base.reg, &f.base.ast, f.base_type);
+    builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_string)
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_number);
+
+    let union = builder
+        .build(&mut f.base.reg, &f.base.ast)
+        .to_maybe_union_type(&f.base.reg);
+    assert!(union.is_some());
+    let union = union.unwrap();
+    let alternates = union.get_alternates(&mut f.base.reg, &f.base.ast);
+    // 9 classes + base + 1 merged function = 11 alternates.
+    assert_eq!(alternates.len(), 11);
+    for &cls in &classes {
+        assert!(f.list_contains(&alternates, cls));
+    }
+    assert!(f.list_contains(&alternates, f.base_type));
+    assert!(!f.list_contains(&alternates, f.sub));
+    assert_eq!(
+        alternates
+            .iter()
+            .filter(|t| t.is_function_type(&f.base.reg))
+            .count(),
+        1
+    );
+    let function_alternate = *alternates
+        .iter()
+        .find(|t| t.is_function_type(&f.base.reg))
+        .unwrap();
+    let number_or_string = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.number_type, f.base.string_type]);
+    let expected = f.create_function_with_return(number_or_string);
+    TypeSubject::assert_type(function_alternate).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        expected,
+    );
+
+    // Also verify `replaceAlternate` when supremum is reference-identical to the incoming function
+    // (`fnBase`), and `removeAlternateAt` when `OBJECT_TYPE` removes all classes and the function
+    // at `index == functionTypePosition`.
+    let mut collapse_builder = UnionTypeBuilder::new();
+    collapse_builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_sub);
+    for &cls in &classes {
+        collapse_builder.add_alternate(&mut f.base.reg, &f.base.ast, cls);
+    }
+    collapse_builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_base)
+        .add_alternate(&mut f.base.reg, &f.base.ast, fn_base);
+    collapse_builder
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_type);
+
+    let collapsed = collapse_builder
+        .build(&mut f.base.reg, &f.base.ast)
+        .to_maybe_union_type(&f.base.reg);
+    assert!(collapsed.is_some());
+    let alternates = collapsed
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    f.assert_contains_exactly(&alternates, &[f.base.string_type, f.base.object_type]);
+}
+
+// port: UnionTypeBuilderTest#testDisjointFastSkips_valueTypesKnownSymbolsAndCleanInstanceObjects
+#[test]
+fn test_disjoint_fast_skips_value_types_known_symbols_and_clean_instance_objects() {
+    let mut f = Fixture::set_up();
+    // All 7 pure ValueType singletons are mutually disjoint, while identical repeats short-circuit.
+    let all_pure_values = UnionTypeBuilder::new()
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.boolean_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.number_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.bigint_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.void_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.null_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.symbol_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.symbol_type)
+        .build(&mut f.base.reg, &f.base.ast)
+        .to_maybe_union_type(&f.base.reg);
+    assert!(all_pure_values.is_some());
+    let alternates = all_pure_values
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    f.assert_contains_exactly(
+        &alternates,
+        &[
+            f.base.boolean_type,
+            f.base.number_type,
+            f.base.bigint_type,
+            f.base.string_type,
+            f.base.void_type,
+            f.base.null_type,
+            f.base.symbol_type,
+        ],
+    );
+
+    // KnownSymbolType extends SymbolType (a ValueType) and is a subtype of `symbol`, so it must NOT
+    // be fast-skipped as disjoint from SYMBOL_TYPE, while distinct KnownSymbolTypes stay separate.
+    let sym_iterator = KnownSymbolType::new(&mut f.base.reg, &f.base.ast, "Symbol.iterator");
+    let sym_async_iterator =
+        KnownSymbolType::new(&mut f.base.reg, &f.base.ast, "Symbol.asyncIterator");
+    let distinct_known_symbols = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[sym_iterator, sym_async_iterator])
+        .to_maybe_union_type(&f.base.reg);
+    assert!(distinct_known_symbols.is_some());
+    let alternates = distinct_known_symbols
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    f.assert_contains_exactly(&alternates, &[sym_iterator, sym_async_iterator]);
+    assert_eq!(
+        f.base
+            .reg
+            .create_union_type(&f.base.ast, &[sym_iterator, f.base.symbol_type]),
+        f.base.symbol_type
+    );
+    assert_eq!(
+        f.base
+            .reg
+            .create_union_type(&f.base.ast, &[f.base.symbol_type, sym_iterator]),
+        f.base.symbol_type
+    );
+
+    // Pure ValueTypes and clean concrete InstanceObjectTypes (including boxed wrapper objects) are
+    // mutually disjoint regardless of insertion order.
+    let value_then_objects = UnionTypeBuilder::new()
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.number_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.boolean_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.number_object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.boolean_object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.date_type)
+        .build(&mut f.base.reg, &f.base.ast)
+        .to_maybe_union_type(&f.base.reg);
+    let objects_then_values = UnionTypeBuilder::new()
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.number_object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.boolean_object_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.date_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.string_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.number_type)
+        .add_alternate(&mut f.base.reg, &f.base.ast, f.base.boolean_type)
+        .build(&mut f.base.reg, &f.base.ast)
+        .to_maybe_union_type(&f.base.reg);
+    assert!(value_then_objects.is_some());
+    let value_then_objects = value_then_objects.unwrap();
+    assert_eq!(
+        value_then_objects
+            .get_alternates(&mut f.base.reg, &f.base.ast)
+            .len(),
+        8
+    );
+    TypeSubject::assert_type(value_then_objects).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        objects_then_values.unwrap(),
+    );
+}
+
+// port: UnionTypeBuilderTest#testHoistedLoopInvariants_unresolvedNamedTypesAndTemplateTypes
+#[test]
+fn test_hoisted_loop_invariants_unresolved_named_types_and_template_types() {
+    let mut f = Fixture::set_up();
+    let classes = f.create_distinct_instance_types("InvCls", 8);
+    let template_t = f.base.reg.create_template_type(&f.base.ast, "T");
+    let array_of_t1 =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, f.base.array_type, &[template_t]);
+    // Java constructs this one with `new TemplatizedType(...)`, which the port does not expose.
+    // createTemplatizedType constructs it the same way: the interner declines the template-bearing
+    // argument, so the two `Array<T>` stay distinct instances as in Java.
+    let array_of_t2 =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, f.base.array_type, &[template_t]);
+    assert_ne!(array_of_t2, array_of_t1);
+    let array_of_string =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, f.base.array_type, &[f.base.string_type]);
+    let array_of_number =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, f.base.array_type, &[f.base.number_type]);
+    let array_of_unknown =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, f.base.array_type, &[f.base.unknown_type]);
+
+    // `Array<T>` is not itself an unknown type, so `altHasTemplateTypes` must prevent Case 7a from
+    // merging `(Array<T> | Array<string>)` into `Array<?>`, while deduplicating equal `Array<T>`s.
+    let template_and_concrete = UnionTypeBuilder::new()
+        .add_alternate(&mut f.base.reg, &f.base.ast, array_of_string)
+        .add_alternate(&mut f.base.reg, &f.base.ast, array_of_t1)
+        .add_alternate(&mut f.base.reg, &f.base.ast, array_of_t2)
+        .add_alternate(&mut f.base.reg, &f.base.ast, template_t)
+        .add_alternate(&mut f.base.reg, &f.base.ast, template_t)
+        .build(&mut f.base.reg, &f.base.ast)
+        .to_maybe_union_type(&f.base.reg);
+    assert!(template_and_concrete.is_some());
+    let alternates = template_and_concrete
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    f.assert_contains_exactly(&alternates, &[array_of_string, array_of_t1, template_t]);
+
+    // Combine unresolved NamedTypes, template-bearing types, and Case 7a mid-loop rewrites across
+    // resolution.
+    f.base.reg.declare_type(
+        &f.base.ast,
+        Some(&MapBasedScope::empty_scope()),
+        "AliasArrayNum",
+        array_of_number,
+    );
+    let deferred_union;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        let unresolved_alias = f.base.reg.create_named_type(
+            &f.base.ast,
+            Some(Arc::new(MapBasedScope::empty_scope())),
+            "AliasArrayNum",
+            "test.js",
+            1,
+            1,
+        );
+
+        let mut builder = UnionTypeBuilder::new();
+        for &cls in &classes {
+            builder.add_alternate(&mut f.base.reg, &f.base.ast, cls);
+        }
+        builder
+            .add_alternate(&mut f.base.reg, &f.base.ast, unresolved_alias)
+            .add_alternate(&mut f.base.reg, &f.base.ast, unresolved_alias)
+            .add_alternate(&mut f.base.reg, &f.base.ast, array_of_string)
+            .add_alternate(&mut f.base.reg, &f.base.ast, array_of_t1)
+            .add_alternate(&mut f.base.reg, &f.base.ast, array_of_t2);
+
+        let built = builder
+            .build(&mut f.base.reg, &f.base.ast)
+            .to_maybe_union_type(&f.base.reg);
+        assert!(built.is_some());
+        deferred_union = built.unwrap();
+        assert!(!deferred_union.is_resolved(&f.base.reg));
+        // Duplicate `unresolvedAlias` (by identity) and `arrayOfT2` (by template equality) are
+        // dropped immediately; `unresolvedAlias` defers merging with `arrayOfString` until close.
+        assert_eq!(
+            deferred_union
+                .get_alternates(&mut f.base.reg, &f.base.ast)
+                .len(),
+            11
+        );
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    assert!(deferred_union.is_resolved(&f.base.reg));
+    // On resolution, `AliasArrayNum` resolves to `Array<number>` and merges with `Array<string>`
+    // into `Array<?>` via Case 7a (resetting hoisted invariants so `Array<T>` stays distinct).
+    let alternates = deferred_union.get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_eq!(alternates.len(), 10);
+    for &cls in &classes {
+        assert!(f.list_contains(&alternates, cls));
+    }
+    assert!(f.list_contains(&alternates, array_of_t1));
+    let expected = UnionTypeBuilder::new()
+        .add_alternates(&mut f.base.reg, &f.base.ast, &classes)
+        .add_alternate(&mut f.base.reg, &f.base.ast, array_of_unknown)
+        .add_alternate(&mut f.base.reg, &f.base.ast, array_of_t1)
+        .build(&mut f.base.reg, &f.base.ast);
+    TypeSubject::assert_type(deferred_union).is_equal_to(&mut f.base.reg, &f.base.ast, expected);
 }

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/Es7RewriteExponentialOperator.java.
 
 //! Port of `Es7RewriteExponentialOperator.java`.
@@ -297,6 +297,7 @@ impl Es7RewriteExponentialOperator {
 impl CompilerPass for Es7RewriteExponentialOperator {
     // port: Es7RewriteExponentialOperator#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         NodeTraversal::traverse(compiler, root, self);
         TranspilationPasses::maybe_mark_feature_as_transpiled_away(
             compiler,

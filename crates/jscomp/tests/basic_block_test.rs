@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/BasicBlockTest.java.
 
 //! Port of `BasicBlockTest.java`.
@@ -118,7 +118,9 @@ fn is_block_boundary_control_statements() {
     let case_node = switch_body.get_first_child(c).unwrap();
     assert!(!t.is_block_boundary(switch_cond, switch_node));
     assert!(t.is_block_boundary(Some(case_node), switch_body));
+    // The case body can be entered by fallthrough without evaluating the case test.
     assert!(!t.is_block_boundary(case_node.get_first_child(c), case_node));
+    assert!(t.is_block_boundary(case_node.get_last_child(c), case_node));
 
     let label_node = t
         .parse("label: { a(); }")
@@ -164,4 +166,37 @@ fn provably_executes_before_block_hierarchy() {
     assert!(then_block.provably_executes_before(&nested_then_block));
     assert!(!then_block.provably_executes_before(&else_block));
     assert!(!nested_then_block.provably_executes_before(&then_block));
+}
+
+// port: BasicBlockTest#provablyExecutesBefore_caseBodyNotDominatedByCaseTest
+#[test]
+fn provably_executes_before_case_body_not_dominated_by_case_test() {
+    let mut t = BasicBlockTest::set_up();
+    let script = t.parse("switch (x) { case 1: case 2: { if (a) {} } }");
+    let c = &t.compiler;
+    let switch_body = script
+        .get_first_child(c)
+        .unwrap()
+        .get_second_child(c)
+        .unwrap();
+    let second_case = switch_body.get_second_child(c).unwrap();
+    let case_body_node = second_case.get_last_child(c).unwrap();
+    let nested_if_block_node = case_body_node
+        .get_first_child(c)
+        .unwrap()
+        .get_first_child(c)
+        .unwrap()
+        .get_second_child(c)
+        .unwrap();
+
+    let root_block = BasicBlock::new(c, /* parent= */ None, script);
+    let case_block = BasicBlock::new(c, Some(root_block.clone()), second_case);
+    let case_body_block = BasicBlock::new(c, Some(case_block.clone()), case_body_node);
+    let nested_if_block = BasicBlock::new(c, Some(case_body_block.clone()), nested_if_block_node);
+
+    assert!(!case_block.provably_executes_before(&case_body_block));
+    assert!(!case_block.provably_executes_before(&nested_if_block));
+    assert!(case_body_block.provably_executes_before(&nested_if_block));
+    assert!(root_block.provably_executes_before(&case_body_block));
+    assert!(root_block.provably_executes_before(&nested_if_block));
 }

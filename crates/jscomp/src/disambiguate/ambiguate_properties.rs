@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/disambiguate/AmbiguateProperties.java.
 
@@ -751,7 +751,8 @@ impl ProcessPropertiesAndConstructors<'_> {
     // port: AmbiguateProperties.ProcessPropertiesAndConstructors#maybeMarkCandidate
     fn maybe_mark_candidate(&mut self, ast: &Ast, n: NodeId, r#type: &Color) {
         let name = n.get_string(ast);
-        if !self.outer.externed_names.contains(&name) {
+        // Private identifiers are lexically scoped and renamed per class by RenameProperties.
+        if !self.outer.externed_names.contains(&name) && !n.is_private_identifier(ast) {
             self.outer.string_nodes_to_rename.push(n);
             self.record_property(name, r#type);
         }

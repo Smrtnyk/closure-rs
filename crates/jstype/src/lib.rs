@@ -27,6 +27,7 @@ pub mod arrow_type;
 pub mod big_int_type;
 pub mod boolean_literal_set;
 pub mod boolean_type;
+pub(crate) mod builtin_type_interner;
 pub mod can_cast_to_visitor;
 pub mod contains_upper_bound_super_type_visitor;
 pub mod enum_element_type;

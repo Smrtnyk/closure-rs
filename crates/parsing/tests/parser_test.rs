@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/NodeUtil.java,
 //   test/com/google/javascript/jscomp/parsing/ParserTest.java.
 
@@ -916,6 +916,142 @@ fn test_continue_in_for_of() {
     h.expect_features(&[Feature::FOR_OF]);
     let tmp1 = h.parse("for (var x of [1, 2, 3]) {\n  if (x == 2) continue;\n}\n");
     let _ = tmp1;
+}
+
+// port: ParserTest#testContinueToOuterLabelOfStackedLabeledLoops
+#[test]
+fn test_continue_to_outer_label_of_stacked_labeled_loops() {
+    let mut h = Harness::new();
+    h.parse("a: b: for (;;) { continue a; continue b; }");
+    h.parse("a: b: for (;;) continue a;");
+    h.parse("a: b: for (var k in o) { continue a; continue b; }");
+    h.parse("a: b: while (1) { continue a; continue b; }");
+    h.parse("a: b: while (1) continue a;");
+    h.parse("a: b: do { continue a; continue b; } while (1);");
+    h.parse("a: b: c: while (1) { continue a; continue b; continue c; }");
+    h.parse("a: b: for (;;) { c: for (;;) { continue a; continue b; continue c; } }");
+    h.parse("a: { b: c: while (1) { continue b; continue c; } }");
+    h.parse("class C { static { a: b: while (true) { continue a; } } }");
+}
+
+// port: ParserTest#testContinueToOuterLabelOfStackedLabeledForOf
+#[test]
+fn test_continue_to_outer_label_of_stacked_labeled_for_of() {
+    let mut h = Harness::new();
+    h.expect_features(&[Feature::FOR_OF]);
+    h.parse("a: b: for (const x of xs) { if (x) continue a; break b; }");
+}
+
+// port: ParserTest#testContinueToOuterLabelOfStackedLabeledForAwaitOf
+#[test]
+fn test_continue_to_outer_label_of_stacked_labeled_for_await_of() {
+    let mut h = Harness::new();
+    h.expect_features(&[Feature::FOR_AWAIT_OF]);
+    h.parse(
+        "async function f(xs) {\n  a: b: for await (const x of xs) {\n    if (x) continue a;\n    break b;\n  }\n}\n",
+    );
+    h.parse(
+        "async function f(xs) {\n  a: b: c: for await (const x of xs) {\n    continue a;\n    continue b;\n    continue c;\n  }\n}\n",
+    );
+}
+
+// port: ParserTest#testContinueToOuterLabelOfStackedLabeledNonLoops_error
+#[test]
+fn test_continue_to_outer_label_of_stacked_labeled_non_loops_error() {
+    let mut h = Harness::new();
+    h.parse_error(
+        "a: b: { while (1) { continue a; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "a: b: { while (1) { continue b; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "a: b: c: { while (1) { continue a; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "a: { b: while (1) { continue a; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "while (1) { a: b: switch (1) { case 1: continue a; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "a: b: if (x) { while (1) { continue a; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "a: b: try { while (1) { continue a; } } finally {}",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "while (1) { a: b: continue a; }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+    h.parse_error(
+        "class C { static { a: b: { while (true) { continue a; } } } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+}
+
+// port: ParserTest#testContinueToOuterLabelOfStackedLabeledWith_error
+#[test]
+fn test_continue_to_outer_label_of_stacked_labeled_with_error() {
+    let mut h = Harness::new();
+    h.strict_mode = StrictMode::SLOPPY;
+    h.parse_error(
+        "a: b: with (o) { while (1) { continue a; } }",
+        &[UNEXPECTED_LABELLED_CONTINUE],
+    );
+}
+
+// port: ParserTest#testContinueToStackedLabel_duplicateLabels_error
+#[test]
+fn test_continue_to_stacked_label_duplicate_labels_error() {
+    let mut h = Harness::new();
+    h.parse_error(
+        "a: a: while (1) { continue a; }",
+        &["Duplicate label \"a\""],
+    );
+    h.parse_error(
+        "a: { a: b: while (1) { continue a; } }",
+        &["Duplicate label \"a\""],
+    );
+    h.parse_error(
+        "a: while (1) { a: b: { continue a; } }",
+        &["Duplicate label \"a\"", UNEXPECTED_LABELLED_CONTINUE],
+    );
+}
+
+// port: ParserTest#testContinueToStackedLabel_ideModeErrorRecovery
+#[test]
+fn test_continue_to_stacked_label_ide_mode_error_recovery() {
+    let mut h = Harness::new();
+    h.is_ide_mode = true;
+    h.parse_error("a: b:", &["primary expression expected"]);
+    h.parse_error("a: b: continue a;", &[UNEXPECTED_LABELLED_CONTINUE]);
+    h.parse_error("a: b: for (;;) { continue a;", &["'}' expected"]);
+}
+
+// port: ParserTest#testContinueToStackedLabelCrossingBoundary_error
+#[test]
+fn test_continue_to_stacked_label_crossing_boundary_error() {
+    let mut h = Harness::new();
+    h.parse_error(
+        "a: b: while (1) { var f = function() { continue a; }; }",
+        &[&format!("{}{}", UNDEFINED_LABEL, " \"a\"")],
+    );
+    h.parse_error(
+        "a: b: while (1) { () => { continue a; }; }",
+        &[&format!("{}{}", UNDEFINED_LABEL, " \"a\"")],
+    );
+    h.parse_error(
+        "a: b: while (1) { class C { static { continue a; } } }",
+        &[&format!("{}{}", UNDEFINED_LABEL, " \"a\"")],
+    );
 }
 
 // port: ParserTest#testVarSourceLocations

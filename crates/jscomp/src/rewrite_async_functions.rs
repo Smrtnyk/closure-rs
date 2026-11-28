@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/RewriteAsyncFunctions.java.
 
 //! Port of `RewriteAsyncFunctions.java`.
@@ -693,11 +693,7 @@ impl RewriteAsyncFunctions {
                                 self.contexts[async_context.0].unique_id
                             ),
                         );
-                        if compiler.get_life_cycle_stage().is_normalized() {
-                            // TODO: b/322009741 - Stop depending on lifeCycleStage.isNormalized()
-                            // to decide constness
-                            n.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
-                        }
+                        n.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
                         self.record_async_arguments_replacement_was_done(async_context);
                         compiler.report_change_to_change_scope(context_root_node);
                     }
@@ -998,6 +994,7 @@ impl RewriteAsyncFunctions {
 impl CompilerPass for RewriteAsyncFunctions {
     // port: RewriteAsyncFunctions#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         TranspilationPasses::process_transpile(compiler, root, transpiled_features(), &mut [self]);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,

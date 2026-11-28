@@ -34,7 +34,7 @@
 //   UnitRecorder.java (oracle/patches/0002-recording-hooks.patch),
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayDsl.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/AbstractVar.java,
 //   src/com/google/javascript/jscomp/BasicBlock.java,
 //   src/com/google/javascript/jscomp/CrossChunkReferenceCollector.java,
@@ -135,19 +135,30 @@ impl NativeObject for VarView {
     }
 }
 
-/// `com.google.javascript.jscomp.BasicBlock`, read through `getRoot`.
+/// `com.google.javascript.jscomp.BasicBlock`, read through `getRoot` and `getParent`.
 struct BasicBlockView {
-    root: NodeId,
+    block: Rc<closure_jscomp::basic_block::BasicBlock>,
+}
+impl BasicBlockView {
+    fn view(block: &Rc<closure_jscomp::basic_block::BasicBlock>) -> DslValue {
+        native(BasicBlockView {
+            block: block.clone(),
+        })
+    }
 }
 impl NativeObject for BasicBlockView {
     // port: Object#getClass
     fn class_name(&self) -> &str {
         "com.google.javascript.jscomp.BasicBlock"
     }
-    // port: BasicBlock#getRoot
+    // port: BasicBlock#getRoot / BasicBlock#getParent
     fn call(&mut self, method: &str, args: Vec<DslValue>) -> Result<DslValue, Throwable> {
         match (method, args.len()) {
-            ("getRoot", 0) => Ok(DslValue::Node(self.root)),
+            ("getRoot", 0) => Ok(DslValue::Node(self.block.get_root())),
+            ("getParent", 0) => Ok(self
+                .block
+                .get_parent()
+                .map_or(DslValue::Null, BasicBlockView::view)),
             _ => Err(Throwable::Unported(format!(
                 "{}#{method}",
                 self.class_name()
@@ -420,9 +431,9 @@ fn reference_view(
         .or_insert_with(|| {
             native(ReferenceView {
                 node: r.get_node(),
-                basic_block: r.get_basic_block().map_or(DslValue::Null, |b| {
-                    native(BasicBlockView { root: b.get_root() })
-                }),
+                basic_block: r
+                    .get_basic_block()
+                    .map_or(DslValue::Null, BasicBlockView::view),
                 is_declaration: r.is_declaration(compiler),
                 is_initializing_declaration: r.is_initializing_declaration(compiler),
                 is_lvalue: r.is_lvalue(compiler),

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/Es6NormalizeClasses.java.
 
 //! Port of `Es6NormalizeClasses.java`.
@@ -544,6 +544,7 @@ impl Es6NormalizeClasses {
 impl CompilerPass for Es6NormalizeClasses {
     // port: Es6NormalizeClasses#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         NodeTraversal::traverse_roots(compiler, self, externs, root);
 
         // We transpiled away class static blocks. We always do this, regardless of language out,
@@ -3040,7 +3041,8 @@ impl Es6NormalizeClasses {
         }
 
         // If there are no super references or private field references, place all the static
-        // initialization code after the class.
+        // initialization code after the class. Unlike `super`, a native private name inside a nested
+        // function or class can still refer to this class.
         if !has_priv
             && !NodeUtil::has(
                 t,
@@ -3049,6 +3051,8 @@ impl Es6NormalizeClasses {
                 /* traverse_children_pred= */
                 &|ast, n| !n.is_class(ast) && (!n.is_function(ast) || n.is_arrow_function(ast)),
             )
+            && (self.transpile_private_class_fields
+                || !NodeUtil::references_private_name(t, static_init_temp_parent))
         {
             while static_init_temp_parent.has_children(t) {
                 let last = static_init_temp_parent.get_last_child(t).unwrap().detach(t);

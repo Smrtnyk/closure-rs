@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/debugging/sourcemap/SourceMapTestCase.java.
 
 //! Compiler-dependent SourceMapTestCase helpers. Token discovery and mapping
@@ -66,7 +66,7 @@ impl Default for SourceMapTestCase {
         Self {
             detail_level: DetailLevel::ALL,
             source_map_include_sources_content: false,
-            source_map_merge_identical_segments: false,
+            source_map_merge_identical_segments: true,
             checks: Default::default(),
         }
     }

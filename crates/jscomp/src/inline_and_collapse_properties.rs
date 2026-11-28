@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/InlineAndCollapseProperties.java.
 
 //! Port of `InlineAndCollapseProperties.java`.
@@ -216,6 +216,7 @@ impl InlineAndCollapseProperties {
 impl CompilerPass for InlineAndCollapseProperties {
     // port: InlineAndCollapseProperties#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         let property_collapse_level = self.property_collapse_level;
         check_state!(
             !self.test_aggressive_inlining_only
@@ -3017,6 +3018,9 @@ impl CollapseProperties {
         }
 
         n.replace_with(compiler, r#ref);
+        if r#ref.is_first_child_of(compiler, Some(parent)) {
+            crate::normalize::Normalize::maybe_normalize_assign_shorthand(compiler, parent);
+        }
         compiler.report_change_to_enclosing_scope(r#ref);
     }
 

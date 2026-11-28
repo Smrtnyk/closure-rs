@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/disambiguate/ColorFindPropertyReferences.java.
 
@@ -360,6 +360,9 @@ impl<'a> ColorFindPropertyReferences<'a> {
         site: NodeId,
         owner: Option<&Color>,
     ) {
+        if site.is_private_identifier(ast) {
+            return; // Private names are lexically scoped to their class; renaming them is unsafe.
+        }
         let site_string = site.get_string_ref(ast);
         let prop_index = self.prop_index.as_mut().unwrap();
         let prop = match prop_index.get(site_string) {

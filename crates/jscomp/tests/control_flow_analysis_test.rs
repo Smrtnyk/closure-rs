@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/ControlFlowAnalysisTest.java.
 
 #![allow(dead_code)]
@@ -77,6 +77,16 @@ fn create_cfg_with_syn_block_pass(
 // port: ControlFlowAnalysisTest#createCfg(String)
 fn create_cfg(compiler: &mut Compiler, input: &str) -> ControlFlowGraph<NodeId> {
     create_cfg_with_syn_block_pass(compiler, input, false)
+}
+// port: ControlFlowAnalysisTest#createCfgWithNoErrors
+fn create_cfg_with_no_errors(compiler: &mut Compiler, input: &str) -> ControlFlowGraph<NodeId> {
+    let root = compiler.parse_synthetic_code("cfgtest", input);
+    assert!(compiler.get_errors().is_empty());
+    ControlFlowAnalysis::builder()
+        .set_cfg_root(root)
+        .set_traverse_functions(true)
+        .set_include_edge_annotations(true)
+        .compute_cfg(compiler)
 }
 // port: ControlFlowAnalysisTest#getAllEdges(ControlFlowGraph)
 fn get_all_edges(cfg: &ControlFlowGraph<NodeId>) -> Vec<DiGraphEdge> {
@@ -391,6 +401,47 @@ fn test_break_with_multiple_labels() {
     let src = r###"La: Lb: break La;"###;
     let cfg = create_cfg(&mut compiler, src);
     assert_return_edge(&cfg, Token::BREAK, &compiler);
+}
+
+// port: ControlFlowAnalysisTest#testContinueWithMultipleLabels_while
+#[test]
+fn test_continue_with_multiple_labels_while() {
+    let mut compiler = Compiler::new();
+    let src = "La: Lb: while (true) { continue La; }";
+    let cfg = create_cfg_with_no_errors(&mut compiler, src);
+    assert_edge(
+        &cfg,
+        Token::CONTINUE,
+        Token::WHILE,
+        Branch::UNCOND,
+        &compiler,
+    );
+}
+
+// port: ControlFlowAnalysisTest#testContinueWithMultipleLabels_for
+#[test]
+fn test_continue_with_multiple_labels_for() {
+    let mut compiler = Compiler::new();
+    let src = "La: Lb: for (var i = 0; i < 10; i++) { while (x) { continue La; } }";
+    let cfg = create_cfg_with_no_errors(&mut compiler, src);
+    assert_cross_edge(&cfg, Token::CONTINUE, Token::INC, Branch::UNCOND, &compiler);
+    assert_no_edge(&cfg, Token::CONTINUE, Token::WHILE, &compiler);
+}
+
+// port: ControlFlowAnalysisTest#testContinueWithMultipleLabels_forAwaitOf
+#[test]
+fn test_continue_with_multiple_labels_for_await_of() {
+    let mut compiler = Compiler::new();
+    let src = "async function f(xs) { La: Lb: for await (const x of xs) { if (x) continue La; break Lb; } return 0; }";
+    let cfg = create_cfg_with_no_errors(&mut compiler, src);
+    assert_edge(
+        &cfg,
+        Token::CONTINUE,
+        Token::FOR_AWAIT_OF,
+        Branch::UNCOND,
+        &compiler,
+    );
+    assert_cross_edge(&cfg, Token::BREAK, Token::RETURN, Branch::UNCOND, &compiler);
 }
 
 // port: ControlFlowAnalysisTest#testBreakingWhile

@@ -67,6 +67,13 @@
  *     783-796; its varFilter lambda is at line 776
  * DSL names: ReferenceCollectorTest_Helpers.Anon<N>, ReferenceCollectorTest_Helpers.Lambda_<testMethod>,
  * ReferenceCollectorTest_Helpers.VarFilter_<testMethod>
+ * Changed at closure-compiler commit 382240f (818544f, 655ec21, 3a88211): testBasicBlocks (Anon11,
+ * body lines 570-582) asserts that the case body is a block of its own; three new lambda tests:
+ *   IS_LVALUE: lines 104-105
+ *   Lambda_testDestructuringAssign_rhsCollectedBeforePattern: lambda body, lines 111-120
+ *   Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault: lambda body, lines
+ *     127-133
+ *   Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget: lambda body, lines 140-145
  */
 package com.google.javascript.jscomp;
 
@@ -86,6 +93,9 @@ import org.jspecify.annotations.Nullable;
 final class ReferenceCollectorTest_Helpers {
   private static final Correspondence<Reference, Boolean> IS_DECLARATION =
       Correspondence.transforming(Reference::isDeclaration, "isDeclaration() is");
+
+  private static final Correspondence<Reference, Boolean> IS_LVALUE =
+      Correspondence.transforming(Reference::isLvalue, "isLvalue() is");
 
   /** ReferenceCollectorTest$1 (testVarInBlock): anonymous Behavior, body lines 256-263. */
   static final class Anon1 implements Behavior {
@@ -207,7 +217,7 @@ final class ReferenceCollectorTest_Helpers {
           }
   }
 
-  /** ReferenceCollectorTest$11 (testBasicBlocks): anonymous Behavior, body lines 476-485. */
+  /** ReferenceCollectorTest$11 (testBasicBlocks): anonymous Behavior, body lines 569-582. */
   static final class Anon11 implements Behavior {
           @Override
           public void afterExitScope(NodeTraversal t, ReferenceMap rm) {
@@ -216,7 +226,11 @@ final class ReferenceCollectorTest_Helpers {
               assertThat(x.references).hasSize(3);
               assertNode(x.references.get(0).getBasicBlock().getRoot()).hasType(Token.ROOT);
               assertNode(x.references.get(1).getBasicBlock().getRoot()).hasType(Token.ROOT);
-              assertNode(x.references.get(2).getBasicBlock().getRoot()).hasType(Token.CASE);
+              // The case body is its own block, nested in the CASE's block, because it can be
+              // reached by fallthrough without evaluating the case test.
+              BasicBlock caseBodyBlock = x.references.get(2).getBasicBlock();
+              assertNode(caseBodyBlock.getRoot()).hasType(Token.BLOCK);
+              assertNode(caseBodyBlock.getParent().getRoot()).hasType(Token.CASE);
             }
           }
   }
@@ -458,6 +472,56 @@ final class ReferenceCollectorTest_Helpers {
             assertThat(x.isWellDefined()).isTrue();
             assertThat(x).comparingElementsUsing(IS_DECLARATION).containsExactly(true).inOrder();
           }
+    }
+  }
+
+  /**
+   * Lambda Behavior of testDestructuringAssign_rhsCollectedBeforePattern
+   * (`(NodeTraversal t, ReferenceMap rm) -> {` at line 110): body lines 111-120.
+   */
+  static final class Lambda_testDestructuringAssign_rhsCollectedBeforePattern implements Behavior {
+    @Override
+    public void afterExitScope(NodeTraversal t, ReferenceMap rm) {
+          ReferenceCollection xRefs = rm.getReferences(t.getScope().getVar("x"));
+          // declaration, read in the RHS, then write in the pattern
+          assertThat(xRefs)
+              .comparingElementsUsing(IS_LVALUE)
+              .containsExactly(true, false, true)
+              .inOrder();
+          assertThat(xRefs.references.get(1).getParent().isArrayLit()).isTrue();
+          assertThat(xRefs.references.get(2).getParent().isArrayPattern()).isTrue();
+    }
+  }
+
+  /**
+   * Lambda Behavior of testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault
+   * (`(NodeTraversal t, ReferenceMap rm) -> {` at line 126): body lines 127-133.
+   */
+  static final class Lambda_testDefaultValueWithPropertyTarget_targetCollectedBeforeDefault
+      implements Behavior {
+    @Override
+    public void afterExitScope(NodeTraversal t, ReferenceMap rm) {
+          ReferenceCollection xRefs = rm.getReferences(t.getScope().getVar("x"));
+          assertThat(xRefs.references).hasSize(3);
+          // `o[x]` is evaluated before the default value `x`.
+          assertThat(xRefs.references.get(1).getParent().isGetElem()).isTrue();
+          assertThat(xRefs.references.get(2).getParent().isDefaultValue()).isTrue();
+    }
+  }
+
+  /**
+   * Lambda Behavior of testDefaultValueWithNameTarget_defaultCollectedBeforeTarget
+   * (`(NodeTraversal t, ReferenceMap rm) -> {` at line 139): body lines 140-145.
+   */
+  static final class Lambda_testDefaultValueWithNameTarget_defaultCollectedBeforeTarget
+      implements Behavior {
+    @Override
+    public void afterExitScope(NodeTraversal t, ReferenceMap rm) {
+          ReferenceCollection xRefs = rm.getReferences(t.getScope().getVar("x"));
+          assertThat(xRefs)
+              .comparingElementsUsing(IS_LVALUE)
+              .containsExactly(true, false, true)
+              .inOrder();
     }
   }
 

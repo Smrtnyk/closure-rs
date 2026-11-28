@@ -36,7 +36,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/rhino/jstype/UnionType.java.
 
 use crate::{
@@ -44,13 +44,15 @@ use crate::{
     boolean_literal_set::BooleanLiteralSet,
     function_type::FunctionType,
     js_type::{HasPropertyKind, JSType, JSTypeKind, TypePair},
+    js_type_iterations::JSTypeIterations,
     property::PropertyKey,
     proxy_object_type::ProxyObjectType,
     templatized_type::TemplatizedType,
     type_string_builder::TypeStringBuilder,
 };
 use closure_rhino::{
-    check_state, error_reporter::ErrorReporter, jscomp_base::Tri, node::Ast, outcome::Outcome,
+    check_state, error_reporter::ErrorReporter, fast_hash::IndexSet, jscomp_base::Tri, node::Ast,
+    outcome::Outcome,
 };
 use std::sync::Arc;
 
@@ -63,6 +65,9 @@ pub(crate) struct UnionTypeData {
 pub struct UnionTypeBuilder {
     rebuild_target: Option<TypeId>,
     alternates: Vec<TypeId>,
+    /// The alternates by identity once there are `IDENTITY_SET_THRESHOLD` of them (Java: an
+    /// `IdentityHashMap`; point lookups only, never iterated).
+    alternate_identity_set: Option<IndexSet<TypeId>>,
     final_alternates: Option<Arc<Vec<TypeId>>>,
     contains_void_type: bool,
     is_all_type: bool,
@@ -82,11 +87,14 @@ pub fn builder() -> UnionTypeBuilder {
     UnionTypeBuilder::new()
 }
 impl UnionTypeBuilder {
+    const IDENTITY_SET_THRESHOLD: usize = 8;
+
     // port: UnionType.Builder#Builder
     pub fn new() -> Self {
         Self {
             rebuild_target: None,
             alternates: Vec::new(),
+            alternate_identity_set: None,
             final_alternates: None,
             contains_void_type: false,
             is_all_type: false,
@@ -142,10 +150,10 @@ impl UnionTypeBuilder {
         }
         if !alternate.is_resolved(reg) {
             self.alternates_resolved_before_build = false;
-            if self.alternates.contains(&alternate) {
+            if self.contains_identical_alternate(alternate) {
                 return self;
             }
-            self.alternates.push(alternate);
+            self.append_alternate(alternate);
             return self;
         }
         if alternate.is_no_type(reg) {
@@ -161,6 +169,9 @@ impl UnionTypeBuilder {
         if self.is_all_type || self.is_native_unknown_type {
             return self;
         }
+        if self.contains_identical_alternate(alternate) {
+            return self;
+        }
         if alternate.is_function_type(reg) && self.function_type_position != -1 {
             let other = self.alternates[self.function_type_position as usize]
                 .to_maybe_function_type(reg)
@@ -169,9 +180,15 @@ impl UnionTypeBuilder {
                 .to_maybe_function_type(reg)
                 .unwrap()
                 .sup_and_inf_helper(reg, ast, other, true);
-            self.alternates[self.function_type_position as usize] = supremum;
+            self.replace_alternate(self.function_type_position as usize, other, supremum);
             return self;
         }
+        let mut alt_is_unknown = alternate.is_unknown_type(reg, ast);
+        let mut alt_has_template_types_computed = false;
+        let mut alt_has_template_types = false;
+        let mut alt_is_disjoint_value = Self::is_disjoint_value_type(reg, alternate);
+        let mut alt_is_clean_object =
+            Self::is_clean_concrete_object_for_disjoint_check(reg, ast, alternate);
         let mut index = 0;
         while index < self.alternates.len() {
             let mut remove_current = false;
@@ -180,9 +197,25 @@ impl UnionTypeBuilder {
                 index += 1;
                 continue;
             }
-            if alternate.is_unknown_type(reg, ast)
-                || current.is_unknown_type(reg, ast)
-                || alternate.has_any_template_types(reg, ast)
+            if Self::are_disjoint_fast(
+                reg,
+                ast,
+                alt_is_disjoint_value,
+                alt_is_clean_object,
+                alternate,
+                current,
+            ) {
+                index += 1;
+                continue;
+            }
+            let cur_is_unknown = current.is_unknown_type(reg, ast);
+            if !alt_is_unknown && !cur_is_unknown && !alt_has_template_types_computed {
+                alt_has_template_types = alternate.has_any_template_types(reg, ast);
+                alt_has_template_types_computed = true;
+            }
+            if alt_is_unknown
+                || cur_is_unknown
+                || alt_has_template_types
                 || current.has_any_template_types(reg, ast)
             {
                 if alternate.equals(reg, ast, current) {
@@ -206,6 +239,13 @@ impl UnionTypeBuilder {
                         } else if !tc.get_referenced_type(reg).is_readonly_array_type(reg) {
                             let raw = tc.get_referenced_obj_type_internal(reg).unwrap();
                             alternate = reg.create_templatized_type(ast, raw, &[]);
+                            alt_is_unknown = alternate.is_unknown_type(reg, ast);
+                            alt_has_template_types_computed = false;
+                            alt_has_template_types = false;
+                            alt_is_disjoint_value = Self::is_disjoint_value_type(reg, alternate);
+                            alt_is_clean_object = Self::is_clean_concrete_object_for_disjoint_check(
+                                reg, ast, alternate,
+                            );
                             remove_current = true;
                         }
                     }
@@ -218,7 +258,7 @@ impl UnionTypeBuilder {
                 remove_current = true;
             }
             if remove_current {
-                self.alternates.remove(index);
+                self.remove_alternate_at(index);
                 if index as i32 == self.function_type_position {
                     self.function_type_position = -1;
                 } else if (index as i32) < self.function_type_position {
@@ -232,8 +272,98 @@ impl UnionTypeBuilder {
             check_state!(self.function_type_position == -1);
             self.function_type_position = self.alternates.len() as i32;
         }
-        self.alternates.push(alternate);
+        self.append_alternate(alternate);
         self
+    }
+    // port: UnionType.Builder#containsIdenticalAlternate
+    fn contains_identical_alternate(&self, candidate: TypeId) -> bool {
+        if let Some(set) = &self.alternate_identity_set {
+            return set.contains(&candidate);
+        }
+        self.alternates.contains(&candidate)
+    }
+    // port: UnionType.Builder#appendAlternate
+    fn append_alternate(&mut self, alternate: TypeId) {
+        if let Some(set) = &mut self.alternate_identity_set {
+            set.insert(alternate);
+        } else if self.alternates.len() >= Self::IDENTITY_SET_THRESHOLD {
+            let mut set = IndexSet::with_capacity_and_hasher(
+                (self.alternates.len() + 2) * 2,
+                Default::default(),
+            );
+            set.extend(self.alternates.iter().copied());
+            set.insert(alternate);
+            self.alternate_identity_set = Some(set);
+        }
+        self.alternates.push(alternate);
+    }
+    // port: UnionType.Builder#replaceAlternate
+    fn replace_alternate(&mut self, index: usize, previous: TypeId, replacement: TypeId) {
+        self.alternates[index] = replacement;
+        if let Some(set) = &mut self.alternate_identity_set
+            && previous != replacement
+        {
+            set.swap_remove(&previous);
+            set.insert(replacement);
+        }
+    }
+    // port: UnionType.Builder#removeAlternateAt
+    fn remove_alternate_at(&mut self, index: usize) {
+        let removed = self.alternates.remove(index);
+        if let Some(set) = &mut self.alternate_identity_set {
+            set.swap_remove(&removed);
+        }
+    }
+    // port: UnionType.Builder#isDisjointValueType
+    fn is_disjoint_value_type(reg: &JSTypeRegistry, t: TypeId) -> bool {
+        matches!(
+            reg.data(t).kind,
+            JSTypeKind::Boolean(_)
+                | JSTypeKind::Number(_)
+                | JSTypeKind::BigInt(_)
+                | JSTypeKind::String(_)
+                | JSTypeKind::Void(_)
+                | JSTypeKind::Null(_)
+                | JSTypeKind::Symbol(_)
+        )
+    }
+    // port: UnionType.Builder#isCleanConcreteObjectForDisjointCheck
+    fn is_clean_concrete_object_for_disjoint_check(
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        t: TypeId,
+    ) -> bool {
+        matches!(reg.data(t).kind, JSTypeKind::InstanceObject(_))
+            && !t.is_unknown_type(reg, ast)
+            && !t.is_templatized_type(reg)
+            && t.get_template_type_map(reg).is_empty()
+            && !t.has_any_template_types(reg, ast)
+    }
+    /// Fast disjointness check for common resolved alternates that cannot be subtypes of or
+    /// equal to each other: two distinct pure `ValueType` singletons (excluding
+    /// `KnownSymbolType`, which is a subtype of `symbol`), or a pure `ValueType` paired with a
+    /// concrete, non-templatized, non-unknown `InstanceObjectType`.
+    // port: UnionType.Builder#areDisjointFast
+    fn are_disjoint_fast(
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        alt_is_disjoint_value: bool,
+        alt_is_clean_object: bool,
+        alternate: TypeId,
+        current: TypeId,
+    ) -> bool {
+        if alt_is_disjoint_value && Self::is_disjoint_value_type(reg, current) {
+            // Each pure ValueType is a distinct concrete subclass singleton in the registry, so
+            // different classes are disjoint and identical instances return false.
+            return std::mem::discriminant(&reg.data(alternate).kind)
+                != std::mem::discriminant(&reg.data(current).kind);
+        }
+        if alt_is_disjoint_value
+            && Self::is_clean_concrete_object_for_disjoint_check(reg, ast, current)
+        {
+            return true;
+        }
+        alt_is_clean_object && Self::is_disjoint_value_type(reg, current)
     }
     // port: UnionType.Builder#mayRegisterDroppedProperties
     fn may_register_dropped_properties(
@@ -760,12 +890,7 @@ pub(crate) fn has_any_template_types_internal(
 }
 // port: UnionType#autobox
 pub(crate) fn autobox(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
-    let mut builder = UnionTypeBuilder::new();
-    for alt in get_alternates(t, reg, ast).iter().copied() {
-        let mapped = alt.autobox(reg, ast);
-        builder.add_alternate(reg, ast, mapped);
-    }
-    builder.build(reg, ast)
+    JSTypeIterations::map_types_union(reg, ast, |reg, alt| alt.autobox(reg, ast), t)
 }
 // port: UnionType#restrictByNotNullOrUndefined
 pub(crate) fn restrict_by_not_null_or_undefined(
@@ -773,30 +898,25 @@ pub(crate) fn restrict_by_not_null_or_undefined(
     reg: &mut JSTypeRegistry,
     ast: &Ast,
 ) -> TypeId {
-    let mut builder = UnionTypeBuilder::new();
-    for alt in get_alternates(t, reg, ast).iter().copied() {
-        let mapped = alt.restrict_by_not_null_or_undefined(reg, ast);
-        builder.add_alternate(reg, ast, mapped);
-    }
-    builder.build(reg, ast)
+    JSTypeIterations::map_types_union(
+        reg,
+        ast,
+        |reg, alt| alt.restrict_by_not_null_or_undefined(reg, ast),
+        t,
+    )
 }
 // port: UnionType#restrictByNotUndefined
 pub(crate) fn restrict_by_not_undefined(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
-    let mut builder = UnionTypeBuilder::new();
-    for alt in get_alternates(t, reg, ast).iter().copied() {
-        let mapped = alt.restrict_by_not_undefined(reg, ast);
-        builder.add_alternate(reg, ast, mapped);
-    }
-    builder.build(reg, ast)
+    JSTypeIterations::map_types_union(
+        reg,
+        ast,
+        |reg, alt| alt.restrict_by_not_undefined(reg, ast),
+        t,
+    )
 }
 // port: UnionType#restrictByNotNull
 pub(crate) fn restrict_by_not_null(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
-    let mut builder = UnionTypeBuilder::new();
-    for alt in get_alternates(t, reg, ast).iter().copied() {
-        let mapped = alt.restrict_by_not_null(reg, ast);
-        builder.add_alternate(reg, ast, mapped);
-    }
-    builder.build(reg, ast)
+    JSTypeIterations::map_types_union(reg, ast, |reg, alt| alt.restrict_by_not_null(reg, ast), t)
 }
 // port: UnionType#getRestrictedTypeGivenOutcome
 pub(crate) fn get_restricted_type_given_outcome(
@@ -805,12 +925,12 @@ pub(crate) fn get_restricted_type_given_outcome(
     ast: &Ast,
     outcome: Outcome,
 ) -> TypeId {
-    let mut builder = UnionTypeBuilder::new();
-    for alt in get_alternates(t, reg, ast).iter().copied() {
-        let mapped = alt.get_restricted_type_given_outcome(reg, ast, outcome);
-        builder.add_alternate(reg, ast, mapped);
-    }
-    builder.build(reg, ast)
+    JSTypeIterations::map_types_union(
+        reg,
+        ast,
+        |reg, alt| alt.get_restricted_type_given_outcome(reg, ast, outcome),
+        t,
+    )
 }
 // port: UnionType#getTypesUnderEquality
 pub(crate) fn get_types_under_equality(

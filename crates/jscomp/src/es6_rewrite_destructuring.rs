@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/Es6RewriteDestructuring.java.
 
 //! Port of `Es6RewriteDestructuring.java`.
@@ -428,8 +428,6 @@ impl Es6RewriteDestructuring {
         name: String,
         type_: Type,
     ) -> NodeId {
-        // NOTE: This does not really create a constant node as this pass runs before
-        // normalization. See b/322009741.
         self.ast_factory.create_constant_name(compiler, name, type_)
     }
 
@@ -1363,6 +1361,7 @@ impl Es6RewriteDestructuring {
 impl CompilerPass for Es6RewriteDestructuring {
     // port: Es6RewriteDestructuring#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         check_state!(self.pattern_nesting_stack.is_empty());
         NodeTraversal::traverse(compiler, root, self);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(

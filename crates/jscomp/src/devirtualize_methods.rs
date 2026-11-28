@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/DevirtualizeMethods.java.
 
 use crate::{
@@ -322,6 +322,11 @@ impl DevirtualizeMethods {
             return false;
         }
 
+        if definition_site.is_private_identifier(compiler) {
+            // Private methods cannot be devirtualized with `#` in the global function name.
+            return false;
+        }
+
         true
     }
 
@@ -376,6 +381,17 @@ impl DevirtualizeMethods {
         ) {
             // TODO(b/120452418): Remove this when we have a rewrite for `super`. We punted
             // initially due to complexity.
+            return false;
+        }
+
+        if NodeUtil::references_private_name(
+            ast,
+            NodeUtil::get_function_parameters(ast, definition_function),
+        ) || NodeUtil::references_private_name(
+            ast,
+            NodeUtil::get_function_body(ast, definition_function),
+        ) {
+            // A method whose parameters or body use a `#private` name must stay inside its class.
             return false;
         }
 
@@ -696,6 +712,7 @@ impl CallGraphCompilerPass for DevirtualizeMethods {
         _root: NodeId,
         ref_map: &mut ReferenceMap,
     ) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         check_state!(!self.ref_map, "`process` should only be called once.");
 
         self.ref_map = true;

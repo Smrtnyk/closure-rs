@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/AbstractCommandLineRunner.java.
 
 //! `AbstractCommandLineRunner#getBuiltinExterns` against Java's result for each environment.
@@ -69,7 +69,7 @@ fn get_builtin_externs_keeps_directory_entry() {
         .filter(|(_, f)| f.get_name() == "externs.zip//")
         .collect();
     assert_eq!(empty.len(), 1);
-    assert_eq!(empty[0].0, 29);
+    assert_eq!(empty[0].0, 30);
     assert_eq!(empty[0].1.get_code(), "");
 }
 

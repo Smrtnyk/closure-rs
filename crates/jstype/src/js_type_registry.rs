@@ -36,7 +36,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/rhino/jstype/JSTypeRegistry.java.
 
 // Preserve Java branch structure and API arity.
@@ -46,6 +46,7 @@ use crate::{
     all_type::AllType,
     big_int_type::BigIntType,
     boolean_type::BooleanType,
+    builtin_type_interner::BuiltinTypeInterner,
     enum_type::EnumType,
     function_param_builder::FunctionParamBuilder,
     function_type::{FunctionType, FunctionTypeBuilder, Kind, Parameter},
@@ -115,6 +116,7 @@ pub struct JSTypeRegistry {
     pub(crate) properties: Vec<PropertyData>,
     property_access_annotations: IndexMap<JsString, crate::property::PropertyAccessAnnotations>,
     pub(crate) resolver: JSTypeResolver,
+    pub(crate) builtin_interner: Option<BuiltinTypeInterner>,
     pub(crate) empty_template_type_map: Option<Arc<TemplateTypeMap>>,
     reporter: SharedErrorReporter,
     native_types: Vec<Option<TypeId>>,
@@ -1106,6 +1108,7 @@ impl JSTypeRegistry {
             properties: Vec::new(),
             property_access_annotations: IndexMap::default(),
             resolver: JSTypeResolver::new(),
+            builtin_interner: None,
             empty_template_type_map: None,
             reporter: SharedErrorReporter::new(reporter),
             native_types: vec![None; JSTypeNative::VALUES.len()],
@@ -1154,6 +1157,7 @@ impl JSTypeRegistry {
         registry.initialize_built_in_types(ast);
         registry.initialize_registry(ast);
         closer.close(&mut registry, ast);
+        registry.builtin_interner = Some(BuiltinTypeInterner::create(&mut registry, ast));
         registry
     }
     pub(crate) fn data(&self, id: TypeId) -> &JSTypeData {
@@ -1221,6 +1225,10 @@ impl JSTypeRegistry {
     // port: JSTypeRegistry#getNativeType
     pub fn get_native_type(&self, type_id: JSTypeNative) -> TypeId {
         self.native_types[type_id as usize].expect("NullPointerException")
+    }
+    /// `getNativeType` where Java's result may be null.
+    pub(crate) fn get_native_type_opt(&self, type_id: JSTypeNative) -> Option<TypeId> {
+        self.native_types[type_id as usize]
     }
     // port: JSTypeRegistry#getNativeObjectType
     pub fn get_native_object_type(&self, type_id: JSTypeNative) -> TypeId {
@@ -1708,6 +1716,11 @@ impl JSTypeRegistry {
     }
     // port: JSTypeRegistry#createUnionType
     pub fn create_union_type(&mut self, ast: &Ast, variants: &[TypeId]) -> TypeId {
+        if self.active_builtin_interner(ast)
+            && let Some(interned) = self.try_intern_union(ast, variants)
+        {
+            return interned;
+        }
         let mut builder = UnionTypeBuilder::new();
         builder.add_alternates(self, ast, variants);
         builder.build(self, ast)
@@ -1953,6 +1966,12 @@ impl JSTypeRegistry {
         base_type: TypeId,
         templatized_types: &[TypeId],
     ) -> TypeId {
+        // port: JSTypeRegistry#createTemplatizedTypeFromList
+        if self.active_builtin_interner(ast)
+            && let Some(interned) = self.try_intern_templatized(ast, base_type, templatized_types)
+        {
+            return interned;
+        }
         crate::templatized_type::create(self, ast, base_type, templatized_types)
     }
     // port: JSTypeRegistry#createTemplatizedType(ObjectType,Map)

@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/Es6RewriteRestParameters.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -32,6 +32,7 @@ use crate::{
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
+use closure_rhino::check_state;
 use closure_rhino::{node::NodeId, token::Token};
 use std::sync::{Arc, LazyLock};
 
@@ -121,6 +122,7 @@ impl Es6RewriteRestParameters {
 impl CompilerPass for Es6RewriteRestParameters {
     // port: Es6RewriteRestParameters#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         TranspilationPasses::process_transpile(compiler, root, *TRANSPILED_FEATURES, &mut [self]);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,

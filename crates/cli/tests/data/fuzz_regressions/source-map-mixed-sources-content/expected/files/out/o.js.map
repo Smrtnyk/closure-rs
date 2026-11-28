@@ -2,7 +2,7 @@
 "version":3,
 "file":"out/o.js",
 "lineCount":1,
-"mappings":"AAAAA,QAAAA,IAAA,CAAAC,CAAA,CAAAC,CAAA,CAAA,CAAA,MAAAD,EAAA,CAAAC,CAAA,CCAAC,OAAAC,CAAAA,GAAA,CAAAJ,GAAA,CAAA,CAAA,CAAA,CAAA,CAAA;",
+"mappings":"AAAAA,YAAA,CAAAC,CAAA,CAAAC,CAAA,QAAAD,EAAA,CAAAC,CAAA,CCAAC,OAAAC,IAAA,CAAAJ,GAAA;",
 "sources":["a.ts","x.ts"],
 "sourcesContent":["const a = 1;",""],
 "names":["add","a","b","console","log"]

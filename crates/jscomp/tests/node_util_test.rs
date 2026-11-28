@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/NodeUtilTest.java.
 
 use closure_jscomp::{
@@ -628,6 +628,27 @@ mod node_traversal_tests {
             .iter()
             .map(|node| node.get_string(ast))
             .collect()
+    }
+}
+
+mod references_private_name_tests {
+    use super::*;
+
+    // port: NodeUtilTest.ReferencesPrivateNameTests#testReferencesPrivateName
+    #[test]
+    fn test_references_private_name() {
+        let mut compiler = Compiler::new();
+        let mut check = |js: &str| {
+            let n = parse_first(&mut compiler, Token::FUNCTION, js);
+            NodeUtil::references_private_name(&compiler, n)
+        };
+        assert!(!check("class C { #x = 1; m() { return this.x; } }"));
+        assert!(check("class C { #x = 1; m() { return this.#x; } }"));
+        assert!(check("class C { #x = 1; m() { return () => this.#x; } }"));
+        assert!(check("class C { #x = 1; m(o) { return #x in o; } }"));
+        assert!(check(
+            "class C { #x = 1; m() { return class { f(c) { return c.#x; } }; } }"
+        ));
     }
 }
 

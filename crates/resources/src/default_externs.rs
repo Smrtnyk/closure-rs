@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/DefaultExterns.java.
 
 //! Port of `com.google.javascript.jscomp.DefaultExterns`.
@@ -36,7 +36,7 @@ pub const BUILTIN_LANG_EXTERNS: [&str; 5] = [
 ];
 
 // Ordered browser externs. Externs not included in this list are added last.
-pub const BROWSER_EXTERN_DEP_ORDER: [&str; 23] = [
+pub const BROWSER_EXTERN_DEP_ORDER: [&str; 24] = [
     "intl.js",
     "w3c_event.js",
     "w3c_event3.js",
@@ -44,6 +44,7 @@ pub const BROWSER_EXTERN_DEP_ORDER: [&str; 23] = [
     "ie_event.js",
     "webkit_event.js",
     "w3c_device_sensor_event.js",
+    "w3c_aria_mixin.js",
     "w3c_dom1.js",
     "w3c_dom2.js",
     "w3c_dom3.js",

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/Es6RewriteClass.java.
 
 //! Port of `Es6RewriteClass.java`: converts ES6 classes to valid ES5 or ES3 code.
@@ -667,6 +667,7 @@ impl Es6RewriteClass {
 impl CompilerPass for Es6RewriteClass {
     // port: Es6RewriteClass#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // TODO(b/171853310): This transpilation should be turned off in externs
         TranspilationPasses::process_transpile(compiler, externs, *FEATURES, &mut [self]);
         TranspilationPasses::process_transpile(compiler, root, *FEATURES, &mut [self]);

@@ -14,7 +14,9 @@
 #     ("inputs", paths relative to the repository root) by the pinned Java reference compiler
 #     (the jar of the D2 golden pipeline, never a downloaded tool): for each input,
 #     WHITESPACE_ONLY + PRETTY_PRINT with --create_source_map and --source_map_include_content
-#     (and --jscomp_off=moduleLoad: each input is re-emitted alone, its imports stay as they are)
+#     (and --jscomp_off=moduleLoad: each input is re-emitted alone, its imports stay as they are;
+#     --source_map_merge_identical_segments=false keeps the maps as references before v20261118
+#     wrote them, so the inputs do not change with the reference)
 #     writes bench-cache/<dest>/<input basename> and <input basename>.map. The output is
 #     deterministic; its tree hash is pinned like a fetched tree's.
 # Then the tree hash of bench-cache/<dest>/ is checked against "tree_sha256": sha256 over the
@@ -122,7 +124,8 @@ def generate_closure_map(src, dest):
                             "--language_in=ECMASCRIPT_NEXT", "--language_out=NO_TRANSPILE",
                             "--formatting=PRETTY_PRINT", "--jscomp_off=moduleLoad",
                             f"--js={rel}", f"--js_output_file={out}",
-                            f"--create_source_map={out}.map", "--source_map_include_content"],
+                            f"--create_source_map={out}.map", "--source_map_include_content",
+                            "--source_map_merge_identical_segments=false"],
                            cwd=ROOT, check=True, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, env=run_bench.child_env())
     except BaseException:

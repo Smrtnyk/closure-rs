@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/CompilerOptions.java.
 
 use crate::{
@@ -972,7 +972,7 @@ impl CompilerOptions {
         let resolve_source_map_annotations = true;
         let source_map_location_mappings = Vec::new();
         let source_map_include_sources_content = false;
-        let source_map_merge_identical_segments = false;
+        let source_map_merge_identical_segments = true;
         let assume_getters_are_pure = true;
         let assume_properties_are_statically_analyzable = true;
         let assume_static_inheritance_is_not_used = true;
@@ -3131,7 +3131,7 @@ impl CompilerOptions {
     /// Sets whether to omit a source map segment whose source, original position, and name are
     /// identical to those of the previous segment on the same generated line. Every generated
     /// position still resolves to the same original mapping, so this only reduces the source map
-    /// size.
+    /// size. Enabled by default.
     // port: CompilerOptions#setSourceMapMergeIdenticalSegments
     pub fn set_source_map_merge_identical_segments(
         &mut self,

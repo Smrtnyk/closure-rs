@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   test/com/google/javascript/jscomp/NodeTraversalTest.java.
 
@@ -26,6 +26,7 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::ControlFlowGraph,
     diagnostic_type::DiagnosticType,
+    evaluation_order::EvaluationOrder,
     js_chunk::JSChunk,
     js_error::JSError,
     memoized_scope_creator::MemoizedScopeCreator,
@@ -695,6 +696,7 @@ static TRAVERSAL_TOKEN_CLASS: [u8; 256] = {
         Token::CLASS_MEMBERS,
         Token::DEFAULT_VALUE,
         Token::DESTRUCTURING_LHS,
+        Token::ASSIGN,
     ];
     let mut i = 0;
     while i < handled.len() {
@@ -1752,8 +1754,10 @@ impl<'a> NodeTraversal<'a> {
                     self.handle_class_members(n, parent, callback);
                     return;
                 }
-                Token::DEFAULT_VALUE | Token::DESTRUCTURING_LHS => {
-                    if self.obey_destructuring_and_default_value_execution_order {
+                Token::DEFAULT_VALUE | Token::DESTRUCTURING_LHS | Token::ASSIGN => {
+                    if self.obey_destructuring_and_default_value_execution_order
+                        && EvaluationOrder::evaluates_last_child_first(self, n)
+                    {
                         self.handle_destructuring_or_default_value(n, parent, callback);
                         return;
                     }

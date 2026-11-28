@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/SourceMapTest.java.
 
 #[path = "support/source_map_test_case.rs"]
@@ -278,7 +278,7 @@ fn test_intermediate_files_omit_unmapped_code() {
 "version":3,
 "file":"testcode",
 "lineCount":1,
-"mappings":"A,aAAAA,QAASA,IAAG,EAAG,E,MAASA,GAAAA;",
+"mappings":"A,aAAAA,QAASA,IAAG,EAAG,E,MAASA;",
 "sources":["foo.js"],
 "names":["foo"]
 }

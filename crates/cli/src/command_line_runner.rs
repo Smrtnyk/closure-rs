@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/AbstractCommandLineRunner.java,
 //   src/com/google/javascript/jscomp/CommandLineRunner.java.
 
@@ -302,7 +302,7 @@ impl Default for Flags {
             instrumentation_mapping_output_file: "".into(),
             create_name_map_files: false,
             source_map_include_sources_content: false,
-            source_map_merge_identical_segments: false,
+            source_map_merge_identical_segments: true,
             property_map_output_file: "".into(),
             third_party: false,
             summary_detail_level: 1,
@@ -673,7 +673,7 @@ pub static OPTIONS: &[NamedOptionDef] = &[
         index: 19,
         name: "--create_renaming_reports",
         aliases: &[],
-        usage: "If true, variable renaming and property renaming report files will be produced as {binary name}_vars_renaming_report.out and {binary name}_props_renaming_report.out. Note that this flag cannot be used in conjunction with either variable_renaming_report or property_renaming_report",
+        usage: "If true, variable renaming and property renaming report files will be produced as {binary name}_vars_map.out and {binary name}_props_map.out. Note that this flag cannot be used in conjunction with either variable_renaming_report or property_renaming_report",
         meta_var: "",
         hidden: true,
         required: false,
@@ -701,7 +701,7 @@ pub static OPTIONS: &[NamedOptionDef] = &[
         index: 21,
         name: "--source_map_merge_identical_segments",
         aliases: &[],
-        usage: "Omits source map segments that map to the same original position and name as the previous segment on the same generated line. Reduces the size of source maps without changing the original position of any generated position.",
+        usage: "Omits source map segments that map to the same original position and name as the previous segment on the same generated line. Reduces the size of source maps without changing the original position of any generated position. On by default; pass --source_map_merge_identical_segments=false to disable.",
         meta_var: "",
         hidden: false,
         required: false,
@@ -4680,7 +4680,7 @@ impl CommandLineRunner {
                 .map_err(RunnerException::from)?;
                 out.flush().map_err(RunnerException::from)?;
             }
-            self.base.output_name_maps()?;
+            self.base.output_name_maps(self)?;
             self.base
                 .output_string_map()
                 .map_err(RunnerException::from)?;
@@ -4750,6 +4750,18 @@ impl crate::abstract_command_line_runner::RunnerMethods<Compiler, CompilerOption
     // port: CommandLineRunner#addAllowlistWarningsGuard
     fn add_allow_list_warnings_guard(options: &mut CompilerOptions, file: &str) {
         CommandLineRunner::add_allow_list_warnings_guard(options, file);
+    }
+    // port: CommandLineRunner#getVariableMapOutputFlagName
+    fn get_variable_map_output_flag_name(&self) -> &'static str {
+        "variable_renaming_report"
+    }
+    // port: CommandLineRunner#getPropertyMapOutputFlagName
+    fn get_property_map_output_flag_name(&self) -> &'static str {
+        "property_renaming_report"
+    }
+    // port: CommandLineRunner#getCreateNameMapFilesFlagName
+    fn get_create_name_map_files_flag_name(&self) -> &'static str {
+        "create_renaming_reports"
     }
 }
 
