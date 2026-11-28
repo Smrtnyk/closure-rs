@@ -19,7 +19,8 @@ It writes the two files the Rust tests take their counts from (closure_testing::
   crates/testing/tests/data/corpus_counts.tsv   the totals: record files, records per kind and
                                                 per API, descriptors and their cases,
                                                 expected_pipeline lines, CompilerOptions fields
-                                                and Java configurations
+                                                and Java configurations, and per record file
+                                                the records holding a lone surrogate
 A test compares the count it computes through the Rust reader (or the Rust CompilerOptions) with
 the committed one: a reader that drops or invents an entry, or a field the Rust side forgets, fails
 the test, and a corpus change shows as a diff of these files.
@@ -98,16 +99,39 @@ def jsonl_gz(path):
                 yield json.loads(line)
 
 
+# A JSON escape of a surrogate code unit, or a surrogate the decoder let through.
+SURROGATE_TEXT = re.compile(r"\\u[dD][89a-fA-F]|[\ud800-\udfff]")
+
+
+def has_lone_surrogate(v):
+    """Whether a string (or key) of the parsed JSON value holds an unpaired surrogate: json.loads
+    joins an escaped pair into one code point and leaves a lone one as a surrogate."""
+    if isinstance(v, str):
+        return any("\ud800" <= c <= "\udfff" for c in v)
+    if isinstance(v, list):
+        return any(has_lone_surrogate(x) for x in v)
+    if isinstance(v, dict):
+        return any(has_lone_surrogate(k) or has_lone_surrogate(x) for k, x in v.items())
+    return False
+
+
 def corpus_counts(root=CHECKOUT):
     """{name: count}, in the order of corpus_counts.tsv."""
     files = sorted(glob.glob(os.path.join(root, RECORDS, "*.jsonl.gz")))
     kinds, apis, records, recorded = collections.Counter(), collections.Counter(), 0, 0
+    lone = collections.Counter()  # record file stem -> records with a lone surrogate
     for f in files:
         n = 0
-        for r in jsonl_gz(f):
-            n += 1
-            kinds[r["kind"]] += 1
-            apis[r["api"]] += 1
+        with gzip.open(f, "rt", encoding="utf-8", errors="surrogatepass") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                n += 1
+                kinds[r["kind"]] += 1
+                apis[r["api"]] += 1
+                if SURROGATE_TEXT.search(line) and has_lone_surrogate(r):
+                    lone[os.path.basename(f).split(".")[0]] += 1
         records += n
         recorded += n > 0
     descriptors = sorted(glob.glob(os.path.join(root, UNIT, "descriptors", "*.json")))
@@ -134,6 +158,7 @@ def corpus_counts(root=CHECKOUT):
     out["options_fields"] = len(defaults["fields"])
     out["options_configs"] = len(configs)
     out["options_configs.dependency"] = sum(1 for c in configs if c["config"]["kind"] == "dependency")
+    out.update({f"lone_surrogates.{stem}": lone[stem] for stem in sorted(lone)})
     return out
 
 

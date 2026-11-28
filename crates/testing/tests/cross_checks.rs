@@ -26,7 +26,7 @@ use closure_testing::corpus::{
     LoadedDescriptor, file_stem, jsonl_lines, load_descriptor_for, load_expected_pipeline,
     map_files_parallel, record_files, records,
 };
-use closure_testing::corpus_counts::assert_count;
+use closure_testing::corpus_counts::{assert_count, assert_counts_with_prefix, counts_with_prefix};
 use closure_testing::descriptor::{select_case, select_case_or_null};
 use closure_testing::json::JsonValue;
 use std::sync::OnceLock;
@@ -233,42 +233,28 @@ fn has_lone_surrogate(v: &JsonValue) -> bool {
 
 #[test]
 fn lone_surrogates_survive() {
-    let mut found = Vec::new();
+    // Per record file, the records with a lone surrogate, against the count Python's json module
+    // finds (tests/data/corpus_counts.tsv, `lone_surrogates.<file>`).
+    let mut found: IndexMap<String, usize> = IndexMap::default();
     for RawFile {
         stem,
         records: recs,
         ..
     } in raw_records()
     {
-        for (i, raw) in recs.iter().enumerate() {
-            if raw.lone_surrogate {
-                found.push(format!("{stem}:{i}"));
-            }
+        let n = recs.iter().filter(|raw| raw.lone_surrogate).count();
+        if n > 0 {
+            found.insert(stem.clone(), n);
         }
     }
-    let want: Vec<String> = [
-        ("PeepholeReplaceKnownMethodsTest", 42),
-        ("PeepholeReplaceKnownMethodsTest", 43),
-        ("PeepholeReplaceKnownMethodsTest", 341),
-        ("PeepholeReplaceKnownMethodsTest", 342),
-        ("PeepholeReplaceKnownMethodsTest", 672),
-        ("PeepholeReplaceKnownMethodsTest", 673),
-        ("PeepholeReplaceKnownMethodsTest", 674),
-        ("PeepholeReplaceKnownMethodsTest", 675),
-        ("SerializeAndDeserializeAstTest", 62),
-    ]
-    .iter()
-    .map(|(s, i)| format!("{s}:{i}"))
-    .collect();
-    assert_eq!(found, want, "record lines with lone surrogates");
+    let found: Vec<(&str, usize)> = found.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+    assert_counts_with_prefix("lone_surrogates.", &found);
+    assert!(!found.is_empty(), "the corpus holds lone surrogates");
 
     // The typed records keep them: written back, each line still has a lone-surrogate escape
     // and re-reads to the same JSON.
     let dir = closure_testing::corpus::corpus_unit_dir().join("records");
-    for stem in [
-        "PeepholeReplaceKnownMethodsTest",
-        "SerializeAndDeserializeAstTest",
-    ] {
+    for (stem, _) in counts_with_prefix("lone_surrogates.") {
         let recs = records(&dir.join(format!("{stem}.jsonl.gz"))).unwrap();
         for lr in recs
             .map(Result::unwrap)

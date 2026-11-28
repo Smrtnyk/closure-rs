@@ -16,8 +16,8 @@
 
 //! The corpus counts the tests pin: `tests/data/corpus_counts.tsv` (record files, records per
 //! kind and per API, descriptors and their cases, `expected_pipeline` lines, CompilerOptions
-//! fields and Java configurations) and `tests/data/record_counts.tsv` (the records of each test
-//! class). `scripts/unit_corpus_counts.py` writes both from the corpus with Python's `json`
+//! fields and Java configurations, the records with a lone surrogate per record file) and
+//! `tests/data/record_counts.tsv` (the records of each test class). `scripts/unit_corpus_counts.py` writes both from the corpus with Python's `json`
 //! module; the unit-install step of a sync runs it and `gates/ci.sh` checks them with `--check`.
 //!
 //! A test compares a count it computes through the Rust reader (or the Rust CompilerOptions) with

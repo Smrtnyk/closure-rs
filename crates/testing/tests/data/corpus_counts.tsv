@@ -32,3 +32,5 @@ descriptor_cases.when	385
 options_fields	206
 options_configs	317
 options_configs.dependency	192
+lone_surrogates.PeepholeReplaceKnownMethodsTest	8
+lone_surrogates.SerializeAndDeserializeAstTest	1
