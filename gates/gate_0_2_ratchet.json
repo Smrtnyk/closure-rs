@@ -235,11 +235,7 @@
    "ColorGraphBuilderTest#unions_connectBelowLca_withMultipleLcas@0": "post-call not captured",
    "ColorGraphBuilderTest#unions_connectedAboveMembers@0": "post-call not captured",
    "CreateSyntheticBlocksTest#testSyntheticBlock_doesNotCreateNewScope@0": "post-call not captured",
-   "CrossChunkMethodMotionTest#doNotMoveClassMethodContainingPrivateName_knownBug@0": "post-call not captured",
-   "CrossChunkMethodMotionTest#doNotMovePrivateClassMethod_knownBug@0": "post-call not captured",
-   "DevirtualizeMethodsTest#testNoRewrite_privateMethod_knownBug@0": "post-call not captured",
    "DevirtualizeMethodsTest#testRewritePrototypeMethodsWithCorrectColors@0": "post-call not captured",
-   "DisambiguatePropertiesTest#privateNamesAreNotDisambiguated_knownBug@0": "post-call not captured",
    "ES2022IntegrationTest#privateClassMembers_nativeOutputWithAdvancedOptimizations_knownBug@0": "post-call not captured",
    "ES2022IntegrationTest#privateClassMembers_superReadWithConstReflectExterns_knownBug@0": "post-call not captured",
    "ES2022IntegrationTest#publicClassFields_derivedConstructorParamDefaultReadsThis@0": "post-call not captured",
@@ -387,7 +383,6 @@
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct@0": "post-call not captured",
    "InlineObjectLiteralsTest#testObject1_optChainContinues@0": "post-call not captured",
-   "InlineSimpleMethodsTest#testNoInlineOfGetterThatReadsPrivateField_knownBug@0": "post-call not captured",
    "InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug@0": "post-call not captured",
    "IntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses@0": "post-call not captured",
    "IntegrationTest#testInferTypes@0": "post-call not captured",
@@ -443,7 +438,6 @@
    "OptimizeCallsTest#testReferenceCollection_findsSuperCalls_simpleNames@0": "post-call not captured",
    "OptimizeCallsTest#testReferenceCollection_reflectedProps@0": "post-call not captured",
    "OptimizeParametersTest#testInliningSideEffectfulArg_updatesInvocationSideEffects@0": "post-call not captured",
-   "OptimizeParametersTest#testPrivateNameArgumentIsNotMoved_knownBug@0": "post-call not captured",
    "OptionalChainTypeCheckTest#testOptChainGetElemExpressions_nonNullObject@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForLiteralBackslash_andValidateChildren@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForSpecialChars_andValidateChildren@0": "post-call not captured",
@@ -519,7 +513,6 @@
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@4": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@5": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@6": "post-call not captured",
-   "RenamePropertiesTest#testPrivateClassMembers_knownBug@0": "post-call not captured",
    "RenameVarsTest#testRenameSimple@0": "post-call not captured",
    "ReplaceCssNamesTest#testIgnoreReferencesInCssTsFiles@0": "post-call not captured",
    "ReplaceMessagesTest#testProtectedMessagesAndFallbackAreRemovable@0": "post-call not captured",
@@ -541,8 +534,6 @@
    "RewriteCatchWithNoBindingTest#typeOfAddedBindingIsUnknown@0": "post-call not captured",
    "RewriteClassMembersTest#testPrivateFieldAsSuperclass_knownBug@0": "post-call not captured",
    "RewriteClassMembersTest#testPrivateOptionalChaining_bothOptional_chainContinues@0": "post-call not captured",
-   "RewriteClassMembersTest#testStaticInitializationWithNativePrivateElements_knownBug@0": "post-call not captured",
-   "RewriteClassMembersTest#testStaticInitializationWithNativePrivateElements_knownBug@1": "post-call not captured",
    "RewriteObjectSpreadTest#testTyping_ofSpreadResult_isObject@0": "post-call not captured",
    "RuntimeLibraryTypedAstInjectionTest#testInjection_carriesReconciledTypeInformation@0": "post-call not captured",
    "RuntimeLibraryTypedAstInjectionTest#testInjection_doesntCrashOnLibrariesWithCasts_ifTypecheckingHasNotRun@0": "post-call not captured",
@@ -1041,15 +1032,13 @@
    "VarCheckTest#testJSCompiler_renamePropertySynthesizedExtern@0": "post-call not captured"
   },
   "postStateUnclassified": {
-   "PolymerPassFindExternsTest#testFindsPolymerElementRoot_inTypeSummary_ignoresModule@0": "compared post-call value holds library-internal object dumps (FORMAT.md rule 1a): findExternsCallback.fields.polymerElem",
-   "RenamePropertiesTest#testPrivateClassMembers_knownBug@0": "testFieldsAfter changed [renameProperties] but the case neither checks it nor gives testFieldsAfterUnchecked"
+   "PolymerPassFindExternsTest#testFindsPolymerElementRoot_inTypeSummary_ignoresModule@0": "compared post-call value holds library-internal object dumps (FORMAT.md rule 1a): findExternsCallback.fields.polymerElem"
   },
   "unclassifiedMethods": {
    "AdvancedOptimizationsIntegrationTest#testArrayValuesIsPolyfilledForEs2015Out": "no postcall entry",
    "AdvancedOptimizationsIntegrationTest#testBug123583793": "no postcall entry",
    "CheckConformanceTest#testAllCustomRulesRegistered": "no postcall entry",
    "ClosureUnawareCodeIntegrationTest#testTranspileClosureUnaware_transpilesClassInheritance": "classification claim does not hold",
-   "DisambiguatePropertiesTest#privateNamesAreNotDisambiguated_knownBug": "explicit unclassified entry",
    "ES2022IntegrationTest#privateClassMembers_nativeOutputWithAdvancedOptimizations_knownBug": "explicit unclassified entry",
    "ES2022IntegrationTest#privateClassMembers_superReadWithConstReflectExterns_knownBug": "explicit unclassified entry",
    "ES2022IntegrationTest#publicClassFields_derivedConstructorParamDefaultReadsThis": "no postcall entry",
@@ -1129,13 +1118,11 @@
    "ProductionCoverageInstrumentationPassIntegrationTest#testInstrumentationMappingIsCreated": "classification claim does not hold",
    "ProductionCoverageInstrumentationPassIntegrationTest#testNoNameFunctionsAreNamedProperly": "classification claim does not hold",
    "RemoveUnusedCodeClassPropertiesTest#testClosureInFieldInitializerDoubleTraversalCrash": "no postcall entry",
-   "RenamePropertiesTest#testPrivateClassMembers_knownBug": "explicit unclassified entry",
    "ReplaceCssNamesTest#testIgnoreReferencesInCssTsFiles": "classification claim does not hold",
    "ReplaceMessagesTest#testProtectedMessagesAndFallbackAreRemovable": "explicit unclassified entry",
    "RewriteAsyncFunctionsTest#testObjectLiteralAsyncMethodSuperCall": "no postcall entry",
    "RewriteClassMembersTest#testPrivateFieldAsSuperclass_knownBug": "explicit unclassified entry",
    "RewriteClassMembersTest#testPrivateOptionalChaining_bothOptional_chainContinues": "no postcall entry",
-   "RewriteClassMembersTest#testStaticInitializationWithNativePrivateElements_knownBug": "explicit unclassified entry",
    "StripProtectionTest#testJ2clPreserveFunction": "classification claim does not hold",
    "TypeCheckNoTranspileTest#testClassNewTargetInArrowFunction": "no postcall entry",
    "TypedScopeCreatorTest#testAliasTypedefOntoNamespace": "explicit unclassified entry",
@@ -1191,6 +1178,16 @@
  "about": "gates/gate_0_2.sh --ratchet (gates/lib/unit_gate02_ratchet.py)",
  "d": {
   "failingUnits": {
+   "Es6NormalizeClasses": {
+    "changeExpecting": 0,
+    "failed": 0,
+    "faults": [
+     "below90",
+     "noEntryPointRewritten"
+    ],
+    "kind": "pass",
+    "rate": 0.0
+   },
    "TypeCheck (unit: TypedScopeCreator, TypeInferencePass, TypeCheck)": {
     "changeExpecting": 1662,
     "failed": 79,
@@ -1200,7 +1197,7 @@
     "kind": "pass",
     "rate": 0.047533
    },
-   "{ClosureRewriteModule, Es6NormalizeClasses, ScopedAliases, TypeCheck}": {
+   "{ClosureRewriteModule, Es6NormalizeClasses, Normalize, ScopedAliases, TypeCheck}": {
     "changeExpecting": 24,
     "failed": 0,
     "faults": [
@@ -1238,15 +1235,15 @@
    },
    "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, Normalize}": {
     "changeExpecting": 161,
-    "failed": 2,
+    "failed": 0,
     "faults": [
      "below90"
     ],
     "kind": "group",
-    "rate": 0.012422
+    "rate": 0.0
    },
-   "{Es6NormalizeClasses, InlineAndCollapseProperties, TypeCheck}": {
-    "changeExpecting": 28,
+   "{Es6NormalizeClasses, InlineAndCollapseProperties, Normalize, TypeCheck}": {
+    "changeExpecting": 39,
     "failed": 0,
     "faults": [
      "below90"
@@ -1255,31 +1252,22 @@
     "rate": 0.0
    },
    "{Es6NormalizeClasses, Normalize, TypeCheck}": {
-    "changeExpecting": 276,
+    "changeExpecting": 293,
+    "failed": 0,
+    "faults": [
+     "below90"
+    ],
+    "kind": "group",
+    "rate": 0.0
+   },
+   "{Es6NormalizeClasses, Normalize}": {
+    "changeExpecting": 2,
     "failed": 1,
     "faults": [
      "below90"
     ],
     "kind": "group",
-    "rate": 0.003623
-   },
-   "{Es6NormalizeClasses, Normalize}": {
-    "changeExpecting": 1,
-    "failed": 0,
-    "faults": [
-     "below90"
-    ],
-    "kind": "group",
-    "rate": 0.0
-   },
-   "{Es6NormalizeClasses, TypeCheck}": {
-    "changeExpecting": 17,
-    "failed": 0,
-    "faults": [
-     "below90"
-    ],
-    "kind": "group",
-    "rate": 0.0
+    "rate": 0.5
    },
    "{Es6RewriteDestructuring, Normalize, TypeCheck, VarCheck}": {
     "changeExpecting": 10,
@@ -1547,11 +1535,7 @@
    "ColorGraphBuilderTest#unions_connectBelowLca_withMultipleLcas@0": "post-call not captured",
    "ColorGraphBuilderTest#unions_connectedAboveMembers@0": "post-call not captured",
    "CreateSyntheticBlocksTest#testSyntheticBlock_doesNotCreateNewScope@0": "post-call not captured",
-   "CrossChunkMethodMotionTest#doNotMoveClassMethodContainingPrivateName_knownBug@0": "post-call not captured",
-   "CrossChunkMethodMotionTest#doNotMovePrivateClassMethod_knownBug@0": "post-call not captured",
-   "DevirtualizeMethodsTest#testNoRewrite_privateMethod_knownBug@0": "post-call not captured",
    "DevirtualizeMethodsTest#testRewritePrototypeMethodsWithCorrectColors@0": "post-call not captured",
-   "DisambiguatePropertiesTest#privateNamesAreNotDisambiguated_knownBug@0": "post-call not captured",
    "ES2022IntegrationTest#privateClassMembers_nativeOutputWithAdvancedOptimizations_knownBug@0": "post-call not captured",
    "ES2022IntegrationTest#privateClassMembers_superReadWithConstReflectExterns_knownBug@0": "post-call not captured",
    "ES2022IntegrationTest#publicClassFields_derivedConstructorParamDefaultReadsThis@0": "post-call not captured",
@@ -1700,7 +1684,6 @@
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct@0": "post-call not captured",
    "InlineObjectLiteralsTest#testObject1_optChainContinues@0": "post-call not captured",
-   "InlineSimpleMethodsTest#testNoInlineOfGetterThatReadsPrivateField_knownBug@0": "post-call not captured",
    "InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug@0": "post-call not captured",
    "IntegrationTest#testAlwaysRunSafetyCheck@0": "recorder-level",
    "IntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses@0": "post-call not captured",
@@ -1757,7 +1740,6 @@
    "OptimizeCallsTest#testReferenceCollection_findsSuperCalls_simpleNames@0": "post-call not captured",
    "OptimizeCallsTest#testReferenceCollection_reflectedProps@0": "post-call not captured",
    "OptimizeParametersTest#testInliningSideEffectfulArg_updatesInvocationSideEffects@0": "post-call not captured",
-   "OptimizeParametersTest#testPrivateNameArgumentIsNotMoved_knownBug@0": "post-call not captured",
    "OptionalChainTypeCheckTest#testOptChainGetElemExpressions_nonNullObject@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForLiteralBackslash_andValidateChildren@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForSpecialChars_andValidateChildren@0": "post-call not captured",
@@ -1834,7 +1816,6 @@
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@4": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@5": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@6": "post-call not captured",
-   "RenamePropertiesTest#testPrivateClassMembers_knownBug@0": "post-call not captured",
    "RenameVarsTest#testRenameSimple@0": "post-call not captured",
    "ReplaceCssNamesTest#testIgnoreReferencesInCssTsFiles@0": "post-call not captured",
    "ReplaceMessagesTest#testProtectedMessagesAndFallbackAreRemovable@0": "post-call not captured",
@@ -1856,8 +1837,6 @@
    "RewriteCatchWithNoBindingTest#typeOfAddedBindingIsUnknown@0": "post-call not captured",
    "RewriteClassMembersTest#testPrivateFieldAsSuperclass_knownBug@0": "post-call not captured",
    "RewriteClassMembersTest#testPrivateOptionalChaining_bothOptional_chainContinues@0": "post-call not captured",
-   "RewriteClassMembersTest#testStaticInitializationWithNativePrivateElements_knownBug@0": "post-call not captured",
-   "RewriteClassMembersTest#testStaticInitializationWithNativePrivateElements_knownBug@1": "post-call not captured",
    "RewriteObjectSpreadTest#testTyping_ofSpreadResult_isObject@0": "post-call not captured",
    "RuntimeLibraryTypedAstInjectionTest#testInjection_carriesReconciledTypeInformation@0": "post-call not captured",
    "RuntimeLibraryTypedAstInjectionTest#testInjection_doesntCrashOnLibrariesWithCasts_ifTypecheckingHasNotRun@0": "post-call not captured",
@@ -2358,7 +2337,7 @@
  },
  "methodKey": "Binary#method: the record class's binary simple name (Outer$Inner) and the test method without parameters",
  "recordKey": "Class#method@call: Class = record file stem under corpus/unit/records/, method and call = the record's fields; ~n is appended when n >= 1 earlier records of the file have the same method and call (the key scripts/unit_ratchet_rebase.py maps records by)",
- "reference": "v20261117",
+ "reference": "v20261123",
  "schema": "closure-rs/gate02-ratchet/1",
  "strictPassing": [
   "b",
@@ -2366,12 +2345,12 @@
  ],
  "summary": {
   "dFailingUnits": 13,
-  "excluded": 1038,
-  "excludedFraction": 0.040275,
-  "postStateUnclassified": 2,
-  "records": 25773,
-  "unclassifiedMethods": 141,
-  "unrepresentable": 1041,
-  "unrepresentableFraction": 0.040391
+  "excluded": 1029,
+  "excludedFraction": 0.039873,
+  "postStateUnclassified": 1,
+  "records": 25807,
+  "unclassifiedMethods": 138,
+  "unrepresentable": 1032,
+  "unrepresentableFraction": 0.039989
  }
 }
