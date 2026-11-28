@@ -531,7 +531,6 @@ TRANSLATED = {
     'crates/jscomp/src/protobuf/text_format_jdk.rs': {'Long'},  # parseLong's NumberFormatException text
     'crates/rhino/src/dtoa/d_to_a_jdk.rs': {'BigInteger'},     # multiplyToLen, shiftLeft, checkRange
     'crates/testing/src/proto_neutral_jdk.rs': {'String', 'Base64'},  # String#isMalformed3 etc.
-    'crates/regex/tests/jdk/java_util_random.rs': {'Random'},  # Random#initialScramble / #next
     'crates/resources/src/jar.rs': {'Class', 'ZipFile'},   # Class#resolveName, Source#getEntryPos
     'crates/jscomp/src/variable_map.rs': {'Hashing', 'ImmutableMap', 'JdkBackedImmutableBiMap',
                                           'JdkBackedImmutableMap'},

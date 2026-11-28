@@ -1,6 +1,6 @@
 [package]
 name = "closure-regex"
-description = "Port of com.google.javascript.jscomp.regex (RegExpTree, CharRanges, CaseCanonicalize)."
+description = "Port of com.google.javascript.jscomp.regex (RegExpTree)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

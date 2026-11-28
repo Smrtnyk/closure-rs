@@ -18,32 +18,27 @@
 
 //! Port of `com.google.javascript.jscomp.regex.RegExpTreeTest`.
 
-use closure_regex::char_ranges::{self, CharRanges};
-use closure_regex::reg_exp_tree::{DecomposedCharset, RegExpException, RegExpTree};
+use closure_regex::reg_exp_tree::{
+    BackReference, CapturingGroup, Charset, Concatenation, Empty, LookbehindAssertion,
+    NamedBackReference, NamedCaptureGroup, RegExpException, RegExpTree, Repetition, Text,
+    UnicodePropertyEscape,
+};
 use closure_rhino::js_string::JsString;
-
-// port: RegExpTreeTest#parseRegExpAndPrintPattern
-fn parse_reg_exp_and_print_pattern(regex: &str, flags: &str) -> Result<String, RegExpException> {
-    let tree = RegExpTree::parse_reg_exp(&JsString::from(regex), &JsString::from(flags))?;
-    let mut sb: Vec<u16> = Vec::new();
-    tree.append_source_code(&mut sb);
-    Ok(String::from_utf16(&sb).unwrap())
-}
 
 // port: RegExpTreeTest#exceptionFrom
 fn exception_from(regex: &str, flags: &str) -> RegExpException {
-    match parse_reg_exp_and_print_pattern(regex, flags) {
-        Ok(printed) => {
-            panic!("Expected exception, but none was thrown. Instead got back: {printed}")
+    match RegExpTree::parse_reg_exp(&JsString::from(regex), &JsString::from(flags)) {
+        Ok(parsed) => {
+            panic!("Expected exception, but none was thrown. Instead got back: {parsed:?}")
         }
         Err(thrown_exception) => thrown_exception,
     }
 }
 
-// port: RegExpTreeTest#assertRegexCompilesTo
-fn assert_regex_compiles_to(regex: &str, flags: &str, expected: &str) {
-    match parse_reg_exp_and_print_pattern(regex, flags) {
-        Ok(printed) => assert_eq!(printed, expected, "regex {regex:?} flags {flags:?}"),
+// port: RegExpTreeTest#assertRegexParsesTo
+fn assert_regex_parses_to(regex: &str, flags: &str, expected: impl Into<RegExpTree>) {
+    match RegExpTree::parse_reg_exp(&JsString::from(regex), &JsString::from(flags)) {
+        Ok(parsed) => assert_eq!(parsed, expected.into(), "regex {regex:?} flags {flags:?}"),
         Err(e) => panic!("regex {regex:?} flags {flags:?} threw {e:?}"),
     }
 }
@@ -59,18 +54,38 @@ fn assert_regex_throws_exception_with_message(regex: &str, flags: &str, message:
     );
 }
 
-// port: RegExpTreeTest#assertRegexCompilesToSame
-fn assert_regex_compiles_to_same(regex: &str, flags: &str) {
-    assert_regex_compiles_to(regex, flags, regex);
+/// `new UnicodePropertyEscape(propertyName, propertyValue, negated)`, which validates.
+fn unicode_property_escape(
+    property_name: Option<&str>,
+    property_value: &str,
+    negated: bool,
+) -> UnicodePropertyEscape {
+    UnicodePropertyEscape::new(
+        property_name.map(JsString::from),
+        JsString::from(property_value),
+        negated,
+    )
+    .unwrap()
 }
 
 // port: RegExpTreeTest#testValidEs2018LookbehindAssertions
 #[test]
 fn test_valid_es2018_lookbehind_assertions() {
-    assert_regex_compiles_to_same("(?<=asdf)", "");
-    assert_regex_compiles_to_same("(?<!asdf)", "");
-    assert_regex_compiles_to_same("(?<=(?<!asdf))", "");
-    assert_regex_compiles_to_same("(?<=(?<!asdf))", "");
+    assert_regex_parses_to(
+        "(?<=asdf)",
+        "",
+        LookbehindAssertion::new(Text::new("asdf"), true),
+    );
+    assert_regex_parses_to(
+        "(?<!asdf)",
+        "",
+        LookbehindAssertion::new(Text::new("asdf"), false),
+    );
+    assert_regex_parses_to(
+        "(?<=(?<!asdf))",
+        "",
+        LookbehindAssertion::new(LookbehindAssertion::new(Text::new("asdf"), false), true),
+    );
 }
 
 // port: RegExpTreeTest#testInvalidEs2018LookbehindAssertions
@@ -86,12 +101,28 @@ fn test_invalid_es2018_lookbehind_assertions() {
 // port: RegExpTreeTest#testValidEs2018UnicodePropertyEscapes
 #[test]
 fn test_valid_es2018_unicode_property_escapes() {
-    assert_regex_compiles_to_same("\\p{Script=Greek}", "u");
-    assert_regex_compiles_to_same("\\P{Script=Greek}", "u");
-    assert_regex_compiles_to_same("\\p{Letter}", "u");
-    assert_regex_compiles_to_same("\\P{Letter}", "u");
-    assert_regex_compiles_to("\\p", "", "p"); // Without 'u' flag, '\p' is just 'p'
-    assert_regex_compiles_to("\\P", "", "P");
+    assert_regex_parses_to(
+        "\\p{Script=Greek}",
+        "u",
+        unicode_property_escape(Some("Script"), "Greek", false),
+    );
+    assert_regex_parses_to(
+        "\\P{Script=Greek}",
+        "u",
+        unicode_property_escape(Some("Script"), "Greek", true),
+    );
+    assert_regex_parses_to(
+        "\\p{Letter}",
+        "u",
+        unicode_property_escape(None, "Letter", false),
+    );
+    assert_regex_parses_to(
+        "\\P{Letter}",
+        "u",
+        unicode_property_escape(None, "Letter", true),
+    );
+    assert_regex_parses_to("\\p", "", Text::new("p")); // Without 'u' flag, '\p' is just 'p'
+    assert_regex_parses_to("\\P", "", Text::new("P"));
 }
 
 // port: RegExpTreeTest#testInvalidEs2018UnicodePropertyEscapes
@@ -137,10 +168,26 @@ fn test_invalid_es2018_unicode_property_escapes() {
 // port: RegExpTreeTest#testValidEs2018RegexNamedCaptureGroups
 #[test]
 fn test_valid_es2018_regex_named_capture_groups() {
-    assert_regex_compiles_to_same("(?<name>)", "");
-    assert_regex_compiles_to_same("(?<h$h1h_>)", "u");
-    assert_regex_compiles_to_same("(?<$var_name>blah)", "");
-    assert_regex_compiles_to_same("(?<_var_name>>>>)", "");
+    assert_regex_parses_to(
+        "(?<name>)",
+        "",
+        NamedCaptureGroup::new(Empty::INSTANCE, "name"),
+    );
+    assert_regex_parses_to(
+        "(?<h$h1h_>)",
+        "u",
+        NamedCaptureGroup::new(Empty::INSTANCE, "h$h1h_"),
+    );
+    assert_regex_parses_to(
+        "(?<$var_name>blah)",
+        "",
+        NamedCaptureGroup::new(Text::new("blah"), "$var_name"),
+    );
+    assert_regex_parses_to(
+        "(?<_var_name>>>>)",
+        "",
+        NamedCaptureGroup::new(Text::new(">>>"), "_var_name"),
+    );
 }
 
 // port: RegExpTreeTest#testInvalidEs2018RegexNamedCaptureGroups
@@ -163,38 +210,104 @@ fn test_invalid_es2018_regex_named_capture_groups() {
 // port: RegExpTreeTest#testNumCapturingGroups
 #[test]
 fn test_num_capturing_groups() {
-    assert_regex_compiles_to_same("(h(i))\\2", "");
+    let nested = CapturingGroup::new(Concatenation::new2(
+        Text::new("h"),
+        CapturingGroup::new(Text::new("i")),
+    ));
+    assert_regex_parses_to(
+        "(h(i))\\2",
+        "",
+        Concatenation::new2(nested.clone(), BackReference::new(2).unwrap()),
+    );
     // TODO(b/116048051): reference to non-existent capture group should be an error.
-    assert_regex_compiles_to("(h(i))\\3", "", "(h(i))\\x03");
+    assert_regex_parses_to(
+        "(h(i))\\3",
+        "",
+        Concatenation::new2(nested, Text::new("\u{3}")),
+    );
 
-    assert_regex_compiles_to_same("(?<foo>.*(?<bar>))", "");
+    assert_regex_parses_to(
+        "(?<foo>.*(?<bar>))",
+        "",
+        NamedCaptureGroup::new(
+            Concatenation::new2(
+                Repetition::new(Charset::dot(), 0, i32::MAX, true),
+                NamedCaptureGroup::new(Empty::INSTANCE, "bar"),
+            ),
+            "foo",
+        ),
+    );
 }
 
 // port: RegExpTreeTest#testValidEs2018CaptureNameBackreferencing
 #[test]
 fn test_valid_es2018_capture_name_backreferencing() {
-    assert_regex_compiles_to_same("(?<name>)\\k<name>", "");
-    // Note that (?: ) only used for printing purposes to indicate the nesting structure of
-    // Concatenation nodes. It is not actually what the compiler prints out as source code.
-    assert_regex_compiles_to(
+    assert_regex_parses_to(
+        "(?<name>)\\k<name>",
+        "",
+        Concatenation::new2(
+            NamedCaptureGroup::new(Empty::INSTANCE, "name"),
+            NamedBackReference::new("name"),
+        ),
+    );
+    assert_regex_parses_to(
         "(?<foo>(?<bar>))\\k<foo>\\k<bar>",
         "",
-        "(?:(?<foo>(?<bar>))\\k<foo>)\\k<bar>",
+        Concatenation::new2(
+            Concatenation::new2(
+                NamedCaptureGroup::new(NamedCaptureGroup::new(Empty::INSTANCE, "bar"), "foo"),
+                NamedBackReference::new("foo"),
+            ),
+            NamedBackReference::new("bar"),
+        ),
     );
-    assert_regex_compiles_to(
+    assert_regex_parses_to(
         "(?<foo>(?<bar>)\\k<bar>)\\k<foo>",
         "",
-        "(?<foo>(?<bar>)\\k<bar>)\\k<foo>",
+        Concatenation::new2(
+            NamedCaptureGroup::new(
+                Concatenation::new2(
+                    NamedCaptureGroup::new(Empty::INSTANCE, "bar"),
+                    NamedBackReference::new("bar"),
+                ),
+                "foo",
+            ),
+            NamedBackReference::new("foo"),
+        ),
     );
 
     // The below examples where the backreference comes before the definition of named groups is
     // allowed syntactically, although it is not able to reference the original group
     // semantically
-    assert_regex_compiles_to_same("\\k<foo>(?<foo>)", "");
-    assert_regex_compiles_to_same("\\k<foo>(?<foo>\\k<bar>(?<bar>))", "");
+    assert_regex_parses_to(
+        "\\k<foo>(?<foo>)",
+        "",
+        Concatenation::new2(
+            NamedBackReference::new("foo"),
+            NamedCaptureGroup::new(Empty::INSTANCE, "foo"),
+        ),
+    );
+    assert_regex_parses_to(
+        "\\k<foo>(?<foo>\\k<bar>(?<bar>))",
+        "",
+        Concatenation::new2(
+            NamedBackReference::new("foo"),
+            NamedCaptureGroup::new(
+                Concatenation::new2(
+                    NamedBackReference::new("bar"),
+                    NamedCaptureGroup::new(Empty::INSTANCE, "bar"),
+                ),
+                "foo",
+            ),
+        ),
+    );
 
     // Backreferencing the name in the group it is defined is also allowed
-    assert_regex_compiles_to_same("(?<foo>\\k<foo>)", "");
+    assert_regex_parses_to(
+        "(?<foo>\\k<foo>)",
+        "",
+        NamedCaptureGroup::new(NamedBackReference::new("foo"), "foo"),
+    );
 }
 
 // port: RegExpTreeTest#testInvalidEs2018CaptureNameBackreferencing
@@ -228,27 +341,49 @@ fn test_invalid_es2018_capture_name_backreferencing() {
 #[test]
 fn test_backreferencing_treated_as_string_if_no_group() {
     // Backreferencing without named group definitions is just treated as normal string
-    assert_regex_compiles_to("\\k<foo>", "", "k<foo>");
-
-    // Note that the (?: ) that is wrapped around "k<" at expected output is only used for
-    // printing purposes to indicate the nesting structure of Concatenation nodes.
-    // It is not actually what the compiler prints out as source code.
-    assert_regex_compiles_to("\\k<.", "", "(?:k<).");
+    assert_regex_parses_to(
+        "\\k<foo>",
+        "",
+        Concatenation::new2(Text::new("k"), Text::new("<foo>")),
+    );
+    assert_regex_parses_to(
+        "\\k<.",
+        "",
+        Concatenation::new2(
+            Concatenation::new2(Text::new("k"), Text::new("<")),
+            Charset::dot(),
+        ),
+    );
 
     // Even though enclosed in (?<>), 'foo' not a capture name definition
-    // (?: ) in expected output serves same purpose as above test
-    assert_regex_compiles_to("[(?<foo>)]\\k<foo>", "", "(?:[()<>?fo]k)<foo>");
+    assert_regex_parses_to(
+        "[(?<foo>)]\\k<foo>",
+        "",
+        Concatenation::new2(
+            Concatenation::new2(Charset::new("[(?<foo>)]"), Text::new("k")),
+            Text::new("<foo>"),
+        ),
+    );
+}
+
+// port: RegExpTreeTest#testCharsets
+#[test]
+fn test_charsets() {
+    assert_regex_parses_to("[a-z]", "", Charset::new("[a-z]"));
+    assert_regex_parses_to("\\d", "", Charset::new("\\d"));
+    assert_regex_throws_exception_with_message("[z-a]", "", "122 > 97");
 }
 
 // port: RegExpTreeTest#testValidUnicodeEscape
 #[test]
 fn test_valid_unicode_escape() {
-    assert_regex_compiles_to("\\u0061", "", "a");
-    assert_regex_compiles_to("\\u10b1", "u", "\\u10b1");
-    assert_regex_compiles_to("\\u{61}", "u", "a");
-    assert_regex_compiles_to("\\u{10b1}", "u", "\\u10b1");
-    assert_regex_compiles_to("\\u{1bc}", "u", "\\u01bc");
-    assert_regex_compiles_to("\\u{100A3}", "u", "\\ud800\\udca3");
+    assert_regex_parses_to("\\u0061", "", Text::new("a"));
+    assert_regex_parses_to("\\u10b1", "u", Text::new("\u{10b1}"));
+    assert_regex_parses_to("\\u{61}", "u", Text::new("a"));
+    assert_regex_parses_to("\\u{10b1}", "u", Text::new("\u{10b1}"));
+    assert_regex_parses_to("\\u{1bc}", "u", Text::new("\u{01bc}"));
+    // "𐂣" in the Java source: the UTF-16 pair of U+100A3.
+    assert_regex_parses_to("\\u{100A3}", "u", Text::new("\u{100A3}"));
 }
 
 // port: RegExpTreeTest#testInvalidUnicodeEscape
@@ -271,55 +406,4 @@ fn test_invalid_unicode_escape() {
         "u",
         "Cannot parse hexadecimal encoding wider than 28 bits: FF00FFFF",
     );
-}
-
-// port: RegExpTreeTest#testDecomposedCharsetEqualsAndHashCode
-#[test]
-fn test_decomposed_charset_equals_and_hash_code() {
-    let named = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let empty1 = DecomposedCharset::new(false, char_ranges::EMPTY.clone(), named(""));
-    let empty2 = DecomposedCharset::new(false, char_ranges::EMPTY.clone(), named(""));
-    let inverted_empty = DecomposedCharset::new(true, char_ranges::EMPTY.clone(), named(""));
-
-    let ranges_a = CharRanges::with_members(&['a' as i32, 'b' as i32]);
-    let ranges_b = CharRanges::with_members(&['a' as i32, 'c' as i32]);
-    let charset_a1 = DecomposedCharset::new(false, ranges_a.clone(), named("\\d"));
-    let charset_a2 = DecomposedCharset::new(false, ranges_a.clone(), named("\\d"));
-    let charset_a_inverted = DecomposedCharset::new(true, ranges_a.clone(), named("\\d"));
-    let charset_diff_ranges = DecomposedCharset::new(false, ranges_b, named("\\d"));
-    let charset_diff_groups = DecomposedCharset::new(false, ranges_a.clone(), named("\\s"));
-
-    // Symmetric equality
-    assert!(empty1.equals(&empty2));
-    assert!(empty2.equals(&empty1));
-    assert_eq!(empty1.hash_code(), empty2.hash_code());
-
-    assert!(charset_a1.equals(&charset_a2));
-    assert!(charset_a2.equals(&charset_a1));
-    assert_eq!(charset_a1.hash_code(), charset_a2.hash_code());
-
-    // Inverted true equality
-    let charset_a_inverted2 = DecomposedCharset::new(true, ranges_a, named("\\d"));
-    assert!(charset_a_inverted.equals(&charset_a_inverted2));
-    assert_eq!(
-        charset_a_inverted.hash_code(),
-        charset_a_inverted2.hash_code()
-    );
-
-    // Inequality across inverted, ranges, and namedGroups
-    assert!(!empty1.equals(&inverted_empty));
-    assert!(!inverted_empty.equals(&empty1));
-    assert!(!charset_a1.equals(&charset_a_inverted));
-    assert!(!charset_a_inverted.equals(&charset_a1));
-    assert!(!charset_a1.equals(&charset_diff_ranges));
-    assert!(!charset_a1.equals(&charset_diff_groups));
-    // assertThat(charsetA1).isNotNull(): nothing to check in Rust.
-
-    // The JDK's record hashCode of these values (JDK 21, the reference JVM).
-    assert_eq!(empty1.hash_code(), 1188757);
-    assert_eq!(inverted_empty.hash_code(), 1182991);
-    assert_eq!(charset_a1.hash_code(), 1206806);
-    assert_eq!(charset_a_inverted.hash_code(), 1201040);
-    assert_eq!(charset_diff_ranges.hash_code(), 1448141);
-    assert_eq!(charset_diff_groups.hash_code(), 1206821);
 }

@@ -316,8 +316,8 @@ in `DefaultPassConfig` order. `crates/DESIGN.md` gives the detailed Java-to-Rust
   encodes these.
 - **Number to string:** `rhino/dtoa` is ported exactly. Numbers are parsed exactly the way Java
   does, including `Double.parseDouble` edge cases on hex, octal and BigInt literals.
-- **Regex:** `jscomp/regex` (`RegExpTree`, `CharRanges`, `CaseCanonicalize`) is ported
-  faithfully. The `regex` crate is never used to evaluate JS regex semantics.
+- **Regex:** `jscomp/regex` (`RegExpTree`) is ported faithfully. The `regex` crate is never used
+  to evaluate JS regex semantics.
 - **Ordering:** Java's `String.hashCode` is deterministic, so Java output can silently depend on
   the iteration order of a `HashMap` or `HashSet` keyed by `String`. At output-affecting sites
   the port reproduces Java's exact `HashMap` iteration order (hash spreading, table resizing,
