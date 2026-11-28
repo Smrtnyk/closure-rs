@@ -1,0 +1,65 @@
+/*
+ * Copyright 2026 The closure-rs Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Rust-only (performance divergence, crates/DESIGN.md): an ADVANCED compile through the CLI
+//! restores the typing of the bundled externs from the prepared data (closure-jscomp's
+//! `typed_scope_creator/typed_externs.bin`) instead of typing them again. When the data is stale
+//! (made from other bundled externs or another type system) or the CLI's compile no longer meets
+//! its conditions, the compile is still correct, only slower; this test fails instead. The data is
+//! made again with `CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp --lib
+//! typed_externs_data_is_current` (the port-data step of scripts/upstream_sync.py).
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[test]
+fn advanced_compile_restores_the_typed_externs() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("typed-externs-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.js"),
+        "var p = Promise.resolve(document.title);\np.then(function(t) { window.alert(t.length); });\n",
+    )
+    .unwrap();
+    let log = dir.join("typed-externs.log");
+    let output = Command::new(env!("CARGO_BIN_EXE_closure-rs"))
+        .args([
+            "--compilation_level=ADVANCED",
+            "--js=a.js",
+            "--js_output_file=out.js",
+        ])
+        .current_dir(&dir)
+        .env("CLOSURE_RS_TYPED_EXTERNS_LOG", &log)
+        .env_remove("CLOSURE_RS_TYPED_EXTERNS")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        outcome.trim_end(),
+        "restored",
+        "the typed externs data did not apply to an ADVANCED compile of the CLI; if it is stale, \
+         make it again with CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp \
+         --lib typed_externs_data_is_current"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
