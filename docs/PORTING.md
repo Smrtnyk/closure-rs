@@ -384,7 +384,7 @@ the D2 worklist on a sample (partial runs, for trying the command out).
 | `d2-golden` | the D2 golden results of the new jar, next to the older ones | `gates/lib/golden_all.py` |
 | `d2-validate` | the final D2 corpus from them (`cases.jsonl`, `JAVA_FAILURES.md`, ...) | `corpus/d2/validate/` |
 | `d2-worklist` | the release binary against the new golden results, and the D2 ratchet rebased across them (`d2-worklist.txt`) | `gates/d2_rust.py run`, `check --rebase` |
-| `switch-default` | only with `--only switch-default`: moves the registry's `default` row and rewrites the texts that name the default reference (tag, commit, jar sha256, npm version) | |
+| `switch-default` | only with `--only switch-default`: moves the registry's `default` row and rewrites the texts that name the default reference (tag, commit, jar sha256, npm version); sections that report measurements, such as the README's performance tables, keep the reference they were measured with | |
 
 The long steps are the jar (a cold Bazel build), the recording (one JVM per test class) and the D2
 golden run; all three resume where they stopped. The command ends with what is left, the part

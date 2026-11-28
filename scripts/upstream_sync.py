@@ -17,7 +17,8 @@ directory, default build/upstream-sync/<tag>/ of the main checkout.
 
 The last step, `switch-default`, never runs on its own: run it with `--only switch-default` once
 the port is verified. It moves the registry's default row to the new reference and rewrites the
-places that name the default reference (README, NOTICE, docs, the npm wrapper's comments...).
+places that name the default reference (README, NOTICE, docs, the npm wrapper's comments...); the
+README's performance tables keep the reference they were measured with.
 
 At the end the command prints what is left: the judgement steps (porting the Java changes,
 triaging the worklists) and the verification.
@@ -1005,7 +1006,8 @@ class Sync:
 
     def step_switch_default(self):
         """Makes the new reference the default (only with --only switch-default, once the port is
-        verified): the registry's default row and every text that names the default reference."""
+        verified): the registry's default row and every text that names the default reference, except
+        the sections that report measurements (MEASURED_SECTIONS)."""
         refs, default = self.registry()
         r = self.ref()
         if default == self.tag:
@@ -1183,6 +1185,11 @@ DOC_EXCLUDE = re.compile(r"^(crates/|LICENSES/|fuzz/|corpus/unit/(records|derive
                          r"|npm/config\.json$|npm/closure-rs/package\.json$|\.github/ISSUE_TEMPLATE/"
                          r"|scripts/references\.tsv$|npm/closure-rs/index\.d\.c?ts$)")
 DOC_SUFFIX = (".md", ".sh", ".py", ".mjs", ".js", ".yml", ".json", ".java", ".txt")
+# Sections that report measurements taken against the reference of their time (the README's
+# performance tables name the Java reference they were measured with): switch-default leaves them
+# alone; a new measurement rewrites them. File -> the headings of such sections; a section ends at
+# the next heading of the same or a higher level.
+MEASURED_SECTIONS = {"README.md": ("## Performance",)}
 
 
 def doc_files():
@@ -1230,7 +1237,16 @@ def rewrite_doc(path, text, old, new, older, npm_version, dates):
         return mapping[m.lastindex - 1][1]
 
     out, inserted = [], False
+    measured, level = MEASURED_SECTIONS.get(path, ()), 0  # level: of the measured section we are in
     for line in text.split("\n"):
+        heading = re.match(r"^(#+) ", line)
+        if heading and level and len(heading.group(1)) <= level:
+            level = 0
+        if heading and line.rstrip() in measured:
+            level = len(heading.group(1))
+        if level:
+            out.append(line)
+            continue
         if path == "oracle/REFERENCE.md" and re.match(r"^\| `[^`]+`( \(default\))? \| ", line):
             # the table of every reference keeps its rows; the new one goes first
             if not inserted:
