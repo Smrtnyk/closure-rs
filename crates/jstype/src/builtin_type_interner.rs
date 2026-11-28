@@ -22,6 +22,7 @@
  * the Initial Developer. All Rights Reserved.
  *
  * Contributor(s):
+ *   Bob Jervis
  *   Google Inc.
  *
  * Alternatively, the contents of this file may be used under the terms of
@@ -36,7 +37,8 @@
  *
  * ***** END LICENSE BLOCK ***** */
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
-//   src/com/google/javascript/rhino/jstype/BuiltinTypeInterner.java.
+//   src/com/google/javascript/rhino/jstype/BuiltinTypeInterner.java,
+//   src/com/google/javascript/rhino/jstype/JSTypeRegistry.java.
 
 //! Port of `BuiltinTypeInterner.java`: structurally interns closed, parameter-free
 //! `TemplatizedType`s and insertion-order-preserving `UnionType`s behind

@@ -1,5 +1,6 @@
 /*
  * Copyright 2004 The Closure Compiler Authors.
+ * Copyright 2007 The Closure Compiler Authors.
  * Copyright 2009 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +15,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+//   src/com/google/javascript/jscomp/CombinedCompilerPass.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/StrictModeCheck.java.
 

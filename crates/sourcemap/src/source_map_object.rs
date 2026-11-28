@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/debugging/sourcemap/SourceMapObject.java.
 
 use crate::{source_map_generator_v3::ExtensionValue, source_map_section::SourceMapSection};

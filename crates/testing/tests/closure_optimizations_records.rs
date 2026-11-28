@@ -33,7 +33,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 143e31c:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   test/com/google/javascript/jscomp/AngularPassTest.java,
 //   test/com/google/javascript/jscomp/ClosureCodeRemovalTest.java,
 //   test/com/google/javascript/jscomp/ClosureOptimizePrimitivesTest.java,
