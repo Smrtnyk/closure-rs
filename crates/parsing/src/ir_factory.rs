@@ -468,9 +468,18 @@ impl<'a> IRFactory<'a> {
             if parent.is_label(ast)
                 && Self::labels_match(ast, parent, label_name)
                 && n.is_continue(ast)
-                && !Self::is_continue_target(ast, parent.get_last_child(ast).unwrap())
             {
-                self.error(ast, n, UNEXPECTED_LABELLED_CONTINUE);
+                // Consecutive labels (e.g. `a: b: for (...) {}`) share the same label set for the
+                // labeled statement per ECMA-262 ContainsUndefinedContinueTarget. Unwrap nested LABEL
+                // nodes to inspect the underlying statement.
+                let mut target = parent.get_last_child(ast).unwrap();
+                while target.is_label(ast) {
+                    target = target.get_last_child(ast).unwrap();
+                }
+                if !Self::is_continue_target(ast, target) {
+                    // report invalid continue target
+                    self.error(ast, n, UNEXPECTED_LABELLED_CONTINUE);
+                }
             }
         } else if n.is_continue(ast) {
             let mut parent = n.get_parent(ast).unwrap();

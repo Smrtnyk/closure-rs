@@ -2417,6 +2417,9 @@ fn test_regexp_escape() {
     t.assert_print_same(JsString::from("/\\k<group>/"));
     t.assert_print_same(JsString::from("/(?<group>a)\\k<group>/"));
     t.assert_print_same(JsString::from("/\\x0B/"));
+    // A raw backspace must not print as \b, which is a word boundary outside a class.
+    t.assert_print(JsString::from("/a\x08b/"), JsString::from("/a\\x08b/"));
+    t.assert_print(JsString::from("/[\x08]/"), JsString::from("/[\\x08]/"));
 }
 // port: CodePrinterTest#testRegexp_unnecessaryEscape
 #[test]
