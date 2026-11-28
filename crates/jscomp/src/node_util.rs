@@ -2880,7 +2880,8 @@ impl NodeUtil {
 
 use crate::{
     ast_analyzer::AstAnalyzer, change_tracker::ChangeTracker, coding_convention::CodingConvention,
-    compiler_options::LanguageMode, scope_creator::ScopeCreator, var::VarId,
+    compiler_options::LanguageMode, evaluation_order::EvaluationOrder, scope_creator::ScopeCreator,
+    var::VarId,
 };
 use closure_parsing::{
     parser::feature_set::{Feature, FeatureSet},
@@ -4751,18 +4752,13 @@ impl NodeUtil {
     pub fn is_executed_exactly_once(ast: &Ast, mut n: NodeId) -> bool {
         loop {
             let parent = n.get_parent(ast).unwrap();
+            if EvaluationOrder::is_conditional_child(ast, n) {
+                // e.g. the right-hand side of `&&`, either arm of `?:`, or a destructuring default
+                // value.
+                return false;
+            }
             match parent.get_token(ast) {
-                Token::IF
-                | Token::HOOK
-                | Token::AND
-                | Token::OR
-                | Token::COALESCE
-                | Token::ASSIGN_OR
-                | Token::ASSIGN_AND
-                | Token::ASSIGN_COALESCE
-                | Token::OPTCHAIN_GETELEM
-                | Token::OPTCHAIN_CALL
-                | Token::DEFAULT_VALUE => {
+                Token::IF => {
                     if parent.get_first_child(ast) != Some(n) {
                         return false;
                     }

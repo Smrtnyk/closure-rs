@@ -1863,6 +1863,104 @@ fn test_inline_switch_let() {
 }
 
 #[test]
+fn test_no_inline_case_test_assignment_into_fallthrough_body() {
+    let mut t = InlineVariablesTest::set_up();
+    // `case 1` falls through into the body of `case (t = 2)` without evaluating `t = 2`.
+    t.test_same(
+        r#"function f(x) {
+  let t;
+  switch (x) {
+    case 1:
+    case (t = 2):
+      alert(t);
+      alert(t);
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn test_no_inline_nested_case_test_assignment_into_fallthrough_body() {
+    let mut t = InlineVariablesTest::set_up();
+    t.test_same(
+        r#"function f(x) {
+  let t;
+  switch (x) {
+    case 1:
+    case (window.c && (t = 2)):
+      alert(t);
+      alert(t);
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn test_no_inline_case_test_assignment_into_body_reached_through_default() {
+    let mut t = InlineVariablesTest::set_up();
+    // When x === 1, `case 1` falls through `default` into the body without evaluating `t = 2`.
+    t.test_same(
+        r#"function f(x) {
+  let t;
+  switch (x) {
+    case 1:
+    default:
+    case (t = 2):
+      alert(t);
+      alert(t);
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn test_inline_assignment_within_case_body() {
+    let mut t = InlineVariablesTest::set_up();
+    // The case body is its own basic block, but code within it is still sequential.
+    t.test(
+        r#"function f(x) {
+  let t;
+  switch (x) {
+    case 1:
+      t = 2;
+      alert(t);
+      alert(t);
+  }
+}
+"#,
+        r#"function f(x) {
+  switch (x) {
+    case 1:
+      2;
+      alert(2);
+      alert(2);
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn test_no_inline_assignment_skipped_by_labeled_break() {
+    let mut t = InlineVariablesTest::set_up();
+    t.test_same(
+        r#"function g() {
+  let t;
+  l: {
+    if (window.c) break l;
+    t = 2;
+  }
+  alert(t);
+  alert(t);
+}
+"#,
+    );
+}
+
+#[test]
 fn test_inline_into_for_loop1() {
     let mut t = InlineVariablesTest::set_up();
     t.test(
@@ -2952,6 +3050,14 @@ fn test_class_expression_with_extends_inlined() {
         "var C = class extends Base { foo() {} }; use(C);",
         "use(class extends Base { foo() {} });",
     );
+}
+
+#[test]
+fn test_not_inlined_into_class_extends() {
+    let mut t = InlineVariablesTest::set_up();
+    t.test_same("function Super() {} class Sub extends Super {} use(Sub);");
+    t.test_same("var Base = class {}; class Sub extends Base {} use(Sub);");
+    t.test_same("var Base = class {}; use(class extends Base {});");
 }
 
 #[test]

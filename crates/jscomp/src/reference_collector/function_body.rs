@@ -21,6 +21,7 @@
 use super::is_non_local_module_specifier_name;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
+use crate::evaluation_order::EvaluationOrder;
 use crate::node_traversal::has_traversal_handler;
 use crate::node_util::NodeUtil;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
@@ -367,7 +368,10 @@ impl FunctionBodySites {
             sites.push(Site::delegate(n));
             return true;
         }
-        if has_traversal_handler(token) || token == Token::CATCH {
+        // An ASSIGN is the one handled token whose handler (taken by the reference collector's
+        // traversal for a destructuring target) only changes the order of the children, which the
+        // child loop below follows.
+        if (has_traversal_handler(token) && token != Token::ASSIGN) || token == Token::CATCH {
             return false;
         }
         if nested != Nested::No && matches!(token, Token::IMPORT | Token::EXPORT) {
@@ -415,12 +419,24 @@ impl FunctionBodySites {
         } else {
             nested
         };
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            if !Self::collect_node(ast, c, n, child_nested, delegate, names, sites) {
+        if token == Token::ASSIGN && EvaluationOrder::evaluates_last_child_first(ast, n) {
+            // `[x] = rhs`: the reference collector's traversal obeys the evaluation order and
+            // visits `rhs` before the pattern (NodeTraversal#handleDestructuringOrDefaultValue).
+            let first = n.get_first_child(ast).unwrap();
+            let second = n.get_last_child(ast).unwrap();
+            if !Self::collect_node(ast, second, n, child_nested, delegate, names, sites)
+                || !Self::collect_node(ast, first, n, child_nested, delegate, names, sites)
+            {
                 return false;
             }
-            child = c.get_next(ast);
+        } else {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                if !Self::collect_node(ast, c, n, child_nested, delegate, names, sites) {
+                    return false;
+                }
+                child = c.get_next(ast);
+            }
         }
         if (token == Token::NAME || token == Token::IMPORT_STAR)
             && !is_non_local_module_specifier_name(ast, n, parent)

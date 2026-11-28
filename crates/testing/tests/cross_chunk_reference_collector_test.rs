@@ -290,7 +290,10 @@ switch (x) {
 }
 ",
     );
-    assert_x_basic_block_roots(&t, &[Token::ROOT, Token::ROOT, Token::CASE]);
+    let x_refs = assert_x_basic_block_roots(&t, &[Token::ROOT, Token::ROOT, Token::BLOCK]);
+    let case_body_block = x_refs.references[2].get_basic_block().unwrap();
+    let case_block_root = case_body_block.get_parent().unwrap().get_root();
+    assert_eq!(case_block_root.get_token(&t.compiler()), Token::CASE);
 }
 
 // port: CrossChunkReferenceCollectorTest#testClassStaticBlock

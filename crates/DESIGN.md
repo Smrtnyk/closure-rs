@@ -1474,6 +1474,11 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   without functions), under the block's stamp, which covers the place of each delegate.
   `CLOSURE_RS_DELEGATING_SITES=off` collects such blocks with the ordinary visitor, `=verify`
   collects the sites again at every use and checks that they are the same.
+- `jscomp/reference_collector/function_body.rs` (`collect_node`): the sites of a destructuring
+  ASSIGN (`[x] = rhs`) are collected right side first, the order in which the reference
+  collector's traversal, which obeys evaluation order, visits them
+  (`NodeTraversal#handleDestructuringOrDefaultValue`); an ASSIGN, although the traversal now has a
+  handler for it, does not end the collection of a body.
 - `jscomp/remove_unused_code.rs` (`verify_same_summary`, `LeafRecorder::verify_failure`):
   `CLOSURE_RS_RUC_CACHE=verify` also traverses every function a RemoveUnusedCode summary would be
   replayed for and checks that its recording now makes the same summary (outer vars with their

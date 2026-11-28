@@ -40,6 +40,10 @@ pub struct BasicBlock {
 
     /// Whether this block denotes a loop.
     is_loop: bool,
+
+    /// Whether this block is the body of a `CASE`, which may be entered by fallthrough without
+    /// executing its parent block (the `CASE` test).
+    is_case_body: bool,
 }
 
 impl BasicBlock {
@@ -81,6 +85,12 @@ impl BasicBlock {
                     // block is.
                     return Some(n) != parent.get_first_child(ast);
                 }
+                Token::CASE => {
+                    // The case body is a boundary: it can be entered by fallthrough from an earlier
+                    // case without evaluating this case's test expression. See
+                    // provablyExecutesBefore.
+                    return Some(n) != parent.get_first_child(ast);
+                }
                 _ => {}
             }
             if EvaluationOrder::is_conditional_child(ast, n) {
@@ -116,11 +126,15 @@ impl BasicBlock {
     pub fn new(ast: &Ast, parent: Option<Rc<BasicBlock>>, root: NodeId) -> Rc<BasicBlock> {
         let is_function = root.is_function(ast);
         let is_loop = Self::is_loop_root(ast, root);
+        let is_case_body = root
+            .get_parent(ast)
+            .is_some_and(|p| p.is_case(ast) && root.is_block(ast));
         Rc::new(BasicBlock {
             parent,
             root,
             is_function,
             is_loop,
+            is_case_body,
         })
     }
 
@@ -148,7 +162,13 @@ impl BasicBlock {
             if std::ptr::eq(block, self) {
                 break;
             }
-            current_block = block.get_parent().map(|p| &**p);
+            let parent_block = block.get_parent().map(|p| &**p);
+            if block.is_case_body && parent_block.is_some_and(|p| std::ptr::eq(p, self)) {
+                // In `case init: body`, the body can be reached by fallthrough from an earlier
+                // case without evaluating the `init` test expression.
+                return false;
+            }
+            current_block = parent_block;
         }
 
         if current_block.is_some_and(|block| std::ptr::eq(block, self)) {
