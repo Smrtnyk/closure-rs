@@ -524,6 +524,8 @@ const UNORDERED: &[&str] = &[
     "com.google.common.collect.AbstractMapBasedMultimap$WrappedSet",
     "com.google.common.collect.AbstractMapBasedMultimap$AsMap",
     "com.google.common.collect.HashBasedTable",
+    // JSTypeRegistry's BuiltinTypeInterner: an identity-keyed set (scripts/unit_postcall_impls.py).
+    "java.util.Collections$SetFromMap",
 ];
 // port: ReplayMain#compare (FORMAT.md neutral_equal, scripts/unit_postcall_impls.py)
 pub fn neutral_equal(a: &JsonValue, b: &JsonValue) -> bool {

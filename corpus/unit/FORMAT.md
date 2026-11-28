@@ -357,9 +357,9 @@ class names (`impl`) and hash-dependent iteration order. A non-Java harness comp
    `SingletonImmutable*`, `ImmutableEnumSet`, `StandardTable$Row`, `StandardTable$RowMap`,
    `LinkedHashMultimap$ValueSet`, protobuf `LazyStringArrayList`, `ProtobufArrayList`), and as
    unordered collections when it is UNORDERED (`HashMap`, `HashSet`, `HashBiMap`, `HashBiMap$Inverse`,
-   `AbstractMapBasedMultimap$WrappedSet`, `AbstractMapBasedMultimap$AsMap`): a set as a multiset of
-   items, a map as a set of key/value pairs (keys unique). Items and keys compare by this same
-   equality, recursively.
+   `AbstractMapBasedMultimap$WrappedSet`, `AbstractMapBasedMultimap$AsMap`, `HashBasedTable`,
+   `Collections$SetFromMap`): a set as a multiset of items, a map as a set of key/value pairs (keys
+   unique). Items and keys compare by this same equality, recursively.
 4. Scalars and every other tag (`long`, `double`, `enum`, `typedScope`, ...) compare exactly.
 5. Run-to-run hash residue (see "Determinism") inside an UNORDERED container is absorbed by rule 3.
    Residue anywhere else is not absorbed by this rule: such a field must be classified
