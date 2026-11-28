@@ -402,13 +402,13 @@ export interface CompilerFlags {
    */
   instrumentMappingReport?: string;
   /**
-   * If true, variable renaming and property renaming report files will be produced as {binary name}_vars_renaming_report.out and {binary name}_props_renaming_report.out. Note that this flag cannot be used in conjunction with either variable_renaming_report or property_renaming_report
+   * If true, variable renaming and property renaming report files will be produced as {binary name}_vars_map.out and {binary name}_props_map.out. Note that this flag cannot be used in conjunction with either variable_renaming_report or property_renaming_report
    *
    * `--create_renaming_reports`. Default: `false`. Hidden in --help.
    */
   create_renaming_reports?: BooleanFlag;
   /**
-   * If true, variable renaming and property renaming report files will be produced as {binary name}_vars_renaming_report.out and {binary name}_props_renaming_report.out. Note that this flag cannot be used in conjunction with either variable_renaming_report or property_renaming_report
+   * If true, variable renaming and property renaming report files will be produced as {binary name}_vars_map.out and {binary name}_props_map.out. Note that this flag cannot be used in conjunction with either variable_renaming_report or property_renaming_report
    *
    * `--create_renaming_reports`. Default: `false`. Hidden in --help.
    * Same flag as `create_renaming_reports`.
@@ -428,15 +428,15 @@ export interface CompilerFlags {
    */
   sourceMapIncludeContent?: BooleanFlag;
   /**
-   * Omits source map segments that map to the same original position and name as the previous segment on the same generated line. Reduces the size of source maps without changing the original position of any generated position.
+   * Omits source map segments that map to the same original position and name as the previous segment on the same generated line. Reduces the size of source maps without changing the original position of any generated position. On by default; pass --source_map_merge_identical_segments=false to disable.
    *
-   * `--source_map_merge_identical_segments`. Default: `false`. Category: Reports.
+   * `--source_map_merge_identical_segments`. Default: `true`. Category: Reports.
    */
   source_map_merge_identical_segments?: BooleanFlag;
   /**
-   * Omits source map segments that map to the same original position and name as the previous segment on the same generated line. Reduces the size of source maps without changing the original position of any generated position.
+   * Omits source map segments that map to the same original position and name as the previous segment on the same generated line. Reduces the size of source maps without changing the original position of any generated position. On by default; pass --source_map_merge_identical_segments=false to disable.
    *
-   * `--source_map_merge_identical_segments`. Default: `false`. Category: Reports.
+   * `--source_map_merge_identical_segments`. Default: `true`. Category: Reports.
    * Same flag as `source_map_merge_identical_segments`.
    */
   sourceMapMergeIdenticalSegments?: BooleanFlag;

@@ -788,10 +788,10 @@ $jscomp.polyfill("Set", function(NativeSet) {
   };
   Module.prototype.exportAllFrom = function(other) {
     var module = this;
-    var define = {};
+    var define = $jscomp.global.Object.create(null);
     var key;
     for (key in other) {
-      if (key == "default" || key in module.exports || key in define) {
+      if (!$jscomp.owns(other, key) || key == "default" || $jscomp.owns(module.exports, key) || $jscomp.owns(define, key)) {
         continue;
       }
       define[key] = {enumerable:true, get:function(key) {

@@ -20226,7 +20226,8 @@
   },
   {
     "argv": [
-      "--source_map_merge_identical_segments"
+      "--source_map_merge_identical_segments",
+      "false"
     ],
     "setup": {
       "shouldRunCompiler": true,
@@ -20319,7 +20320,7 @@
         "rewritePolyfills": true,
         "trustedStrings": true,
         "applyInputSourceMaps": true,
-        "sourceMapMergeIdenticalSegments": true,
+        "sourceMapMergeIdenticalSegments": false,
         "outputCharset": "US-ASCII",
         "protectHiddenSideEffects": true,
         "isStrictModeInput": true,
