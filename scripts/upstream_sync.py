@@ -66,6 +66,22 @@ CLI_GENERATORS = ("crates/cli/tools/generate_golden.py", "crates/cli/tools/gener
                   "crates/cli/tools/generate_setup.py", "crates/cli/tools/java_frames.py")
 CLI_FIXTURES = ("crates/cli/tests/data/cli_golden", "crates/cli/tests/data/exception_golden.json",
                 "crates/cli/tests/data/option_setup.json", "crates/cli/src/java_frames.rs")
+# The test fixtures that hold the reference's output (step fixtures): each generator, with --check
+# for --dry-run, and what it writes.
+FIXTURE_GENERATORS = (
+    ("crates/cli/tools/generate_fuzz_regressions.py", "crates/cli/tests/data/fuzz_regressions"),
+    ("crates/sourcemap/tools/generate_fixtures.py", "crates/sourcemap/tests/fixtures"),
+    ("crates/jscomp/tools/generate_printer_fixtures.py", "crates/jscomp/tests/data/printer"),
+)
+# Data the port makes with its own compiler from the bundled resources and checks in (step
+# port-data): what, the crate and library test that compares the file with what the port makes
+# now, the variable that makes the test write it instead, and the file.
+PORT_DATA = (
+    ("the typed externs data", "closure-jscomp", "typed_externs_data_is_current",
+     "CLOSURE_RS_REGENERATE_TYPED_EXTERNS", "crates/jscomp/src/typed_scope_creator/typed_externs.bin"),
+    ("the CLI's BUNDLE module runtime", "closure-cli", "bundle_runtime_matches_compiler",
+     "CLOSURE_RS_UPDATE_BUNDLE_RUNTIME", "crates/cli/src/bundle_runtime.js"),
+)
 # What scripts/unit_corpus_counts.py writes: the counts the tests pin and the docs quote.
 COUNTS_FILES = ("crates/testing/tests/data/record_counts.tsv", "crates/testing/tests/data/corpus_counts.tsv",
                 "crates/testing/README.md", "corpus/unit/RECORDING.md")
@@ -566,6 +582,77 @@ class Sync:
         self.note("cli-fixtures", "the CLI's Java fixtures changed: crates/cli's tests (cli_golden_test, "
                                   "exception_golden_test, option_setup_test) check the port against them")
         return "ran"
+
+    def step_fixtures(self):
+        """Regenerates the test fixtures that hold the reference's output and lists what changed: the
+        CLI regression cases of fuzzing fixes (crates/cli/tools/generate_fuzz_regressions.py), the
+        sourcemap crate's fixtures (crates/sourcemap/tools/generate_fixtures.py) and the CodePrinter
+        fixtures (crates/jscomp/tools/generate_printer_fixtures.py). A fixture set that is not current
+        is first checked against the base reference, which should reproduce it."""
+        st = self.need_state()
+        r = self.ref()
+        if self.dry and (self.tag not in self.registry()[0] or not os.path.exists(self.abs(r.jar))
+                         or not os.path.exists(self.abs(r.oracle_jar))):
+            for tool, _ in FIXTURE_GENERATORS:
+                log(f"  would run {tool} once the reference jar and its oracle jar exist (steps jar, oracle)")
+            return "ran"
+        base_env = dict(self.env(), CLOSURE_RS_REF=st["base"])
+        for tool, _ in FIXTURE_GENERATORS:
+            p = self.run([sys.executable, tool, "--check"], write=False, check=False)
+            if p.returncode == 0:
+                continue
+            if p.returncode != 1:
+                raise StepError(f"{tool} --check exited {p.returncode}")
+            b = self.run([sys.executable, tool, "--check"], env=base_env, write=False, check=False)
+            if b.returncode != 0:
+                self.note("fixtures", f"{tool}: the committed fixtures do not all reproduce on the base reference "
+                                      f"{st['base']} (listed above): made at another reference, or the generator "
+                                      "needs a fix; the new reference's output replaces them")
+            self.run([sys.executable, tool])  # --dry-run: only printed
+        if self.dry:
+            return "ran"
+        if not self.diffstat(*(out for _, out in FIXTURE_GENERATORS)):
+            return "ran (no changes)"
+        self.note("fixtures", "Java-derived test fixtures changed: the tests that replay them (fuzz_regression_test, "
+                              "sourcemap_diff_test, code_printer_diff_test) check the port against them")
+        return "ran"
+
+    def step_port_data(self):
+        """Regenerates the data the port makes from the bundled resources with its own compiler and
+        checks in: the typed externs data (crates/jscomp/src/typed_scope_creator/typed_externs.bin) and the
+        CLI's BUNDLE module runtime (crates/cli/src/bundle_runtime.js), through the tests that compare
+        them. It needs the port to build; run it again after porting a change to the type system, to
+        typed scope creation, to the bundled externs or to the runtime libraries."""
+        failed = []
+        for what, crate, test, var, path in PORT_DATA:
+            cmd = ["cargo", "test", "-q", "-p", crate, "--lib", test]
+            env = self.cargo_env("4")
+            if not self.dry:
+                env[var] = "1"
+            p = self.run(cmd, env=env, write=False, check=False, capture=True)
+            if p.returncode == 0:
+                if self.dry:
+                    log(f"  {what} ({path}) is current")
+                continue
+            if self.dry:
+                log(f"  {what} ({path}) is stale, or the port does not build: the step would run {var}=1 "
+                    + " ".join(cmd))
+                continue
+            sys.stderr.write(((p.stdout or "") + (p.stderr or ""))[-3000:])
+            failed.append(what)
+            self.note("port-data", f"could not make {what} ({path}): {var}=1 {' '.join(cmd)} exited "
+                                   f"{p.returncode}; run --only port-data again once the port builds")
+        if self.dry:
+            return "ran"
+        changed = self.diffstat(*(path for *_, path in PORT_DATA))
+        if changed:
+            self.note("port-data", "data the port makes changed (" + ", ".join(
+                what for what, *_, path in PORT_DATA if path in changed) + "): run --only port-data again "
+                "after porting changes to the type system, typed scope creation, the bundled externs or the "
+                "runtime libraries")
+        if failed:
+            return "ran (failed: see the notes)"
+        return "ran" if changed else "ran (no changes)"
 
     def step_license_headers(self):
         """Refreshes the license headers to the new reference (scripts/license_headers.py)."""
@@ -1282,6 +1369,7 @@ STEPS = [
     ("resolve", Sync.step_resolve), ("registry", Sync.step_registry), ("fetch", Sync.step_fetch),
     ("jar", Sync.step_jar), ("npm-check", Sync.step_npm_check), ("oracle", Sync.step_oracle),
     ("resources", Sync.step_resources), ("flags", Sync.step_flags), ("cli-fixtures", Sync.step_cli_fixtures),
+    ("fixtures", Sync.step_fixtures), ("port-data", Sync.step_port_data),
     ("license-headers", Sync.step_license_headers), ("worklist", Sync.step_worklist),
     ("unit-ws", Sync.step_unit_ws), ("unit-jars", Sync.step_unit_jars), ("unit-record", Sync.step_unit_record),
     ("unit-install", Sync.step_unit_install), ("unit-worklist", Sync.step_unit_worklist),
@@ -1298,7 +1386,10 @@ Left for a person or agent (docs/PORTING.md §9, §7):
      the descriptor counts), Rust test ports for non-harness classes.
   2. Triage the regression worklists: {work}/unit-worklist.json (unit records) and
      {work}/d2-worklist.txt (D2 pairs) list what the new reference breaks before porting.
-  3. Re-run after porting: --only license-headers (headers of newly ported files), gates/ci.sh,
+  3. Re-run after porting: --only port-data (the typed externs data and the BUNDLE runtime, which
+     the port makes: again after any port change to the type system, typed scope creation, the
+     bundled externs or the runtime libraries; gates/ci.sh fails while either is stale),
+     --only license-headers (headers of newly ported files), gates/ci.sh,
      gates/unit_rust.sh --update and gates/d2_rust.py (new ratchets), gates/gate_0_1.sh with
      CLOSURE_RS_REF={tag} (the oracle against the jar), the gate 0.2 ratchet on this recording
      (CLOSURE_RS_REF={tag} UNIT_JARS_DIR={work}/unit/jars UNIT_RECORDING_STATS={work}/unit/recording/stats
