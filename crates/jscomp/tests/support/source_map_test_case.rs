@@ -66,7 +66,7 @@ impl Default for SourceMapTestCase {
         Self {
             detail_level: DetailLevel::ALL,
             source_map_include_sources_content: false,
-            source_map_merge_identical_segments: false,
+            source_map_merge_identical_segments: true,
             checks: Default::default(),
         }
     }

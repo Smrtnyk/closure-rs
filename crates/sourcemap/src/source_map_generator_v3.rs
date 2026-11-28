@@ -71,7 +71,7 @@ enum SourceContent {
     Text(JsString),
     ReadLater(SourceContentReader),
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SourceMapGeneratorV3 {
     mappings: Vec<Mapping>,
     source_file_map: MappingNames,
@@ -85,6 +85,22 @@ pub struct SourceMapGeneratorV3 {
     /// Whether to omit a mapped segment whose original position and name are identical to those
     /// of the previous segment written on the same generated line.
     merge_identical_segments: bool,
+}
+impl Default for SourceMapGeneratorV3 {
+    fn default() -> Self {
+        Self {
+            mappings: Vec::new(),
+            source_file_map: MappingNames::default(),
+            source_file_content_map: IndexMap::default(),
+            original_name_map: MappingNames::default(),
+            max_used_end_line: 0,
+            offset_position: FilePosition::default(),
+            prefix_position: FilePosition::default(),
+            extensions: IndexMap::default(),
+            source_root_path: None,
+            merge_identical_segments: true,
+        }
+    }
 }
 impl SourceMapGeneratorV3 {
     // port: SourceMapGeneratorV3#SourceMapGeneratorV3
@@ -109,7 +125,7 @@ impl SourceMapGeneratorV3 {
     /// resolves to the closest preceding segment on the line, which carries the same original
     /// position and name. The first segment of each generated line is always written, and
     /// unmapped segments are never merged. Reverse lookups may report fewer generated columns
-    /// for an original position.
+    /// for an original position. Enabled by default.
     // port: SourceMapGeneratorV3#setMergeIdenticalSegments
     pub fn set_merge_identical_segments(&mut self, merge_identical_segments: bool) {
         self.merge_identical_segments = merge_identical_segments;
