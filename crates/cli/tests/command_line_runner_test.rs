@@ -1445,6 +1445,34 @@ fn test_duplicate_params() {
     h.test_diagnostic(&["function f(a, a) {}"], "JSC_DUPLICATE_PARAM");
     assert!(h.get_compiler().has_halting_errors());
 }
+// port: CommandLineRunnerTest#testVariableRenamingReportWithCreateRenamingReports
+#[test]
+fn test_variable_renaming_report_with_create_renaming_reports() {
+    let mut h = Harness::new();
+    h.args
+        .push("--variable_renaming_report=vars_map.out".into());
+    h.args.push("--create_renaming_reports".into());
+    let args = h.args.clone();
+    let error = h.compile("", &args).unwrap_err();
+    assert_eq!(
+        error.0,
+        "The flags variable_renaming_report and create_renaming_reports cannot both be used simultaneously."
+    );
+}
+// port: CommandLineRunnerTest#testPropertyRenamingReportWithCreateRenamingReports
+#[test]
+fn test_property_renaming_report_with_create_renaming_reports() {
+    let mut h = Harness::new();
+    h.args
+        .push("--property_renaming_report=props_map.out".into());
+    h.args.push("--create_renaming_reports".into());
+    let args = h.args.clone();
+    let error = h.compile("", &args).unwrap_err();
+    assert_eq!(
+        error.0,
+        "The flags property_renaming_report and create_renaming_reports cannot both be used simultaneously."
+    );
+}
 // port: CommandLineRunnerTest#googFeatureSetYearIsNotDefinedWhenBrowserFeaturesetYearFlagIsNotSupplied
 #[test]
 fn goog_feature_set_year_is_not_defined_when_browser_featureset_year_flag_is_not_supplied() {

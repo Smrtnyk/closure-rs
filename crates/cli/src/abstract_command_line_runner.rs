@@ -483,6 +483,21 @@ pub trait RunnerMethods<A, B> {
         options: &mut closure_jscomp::compiler_options::CompilerOptions,
         file: &str,
     );
+    /// Returns the CLI flag name for `CommandLineConfig#setVariableMapOutputFile`.
+    // port: AbstractCommandLineRunner#getVariableMapOutputFlagName
+    fn get_variable_map_output_flag_name(&self) -> &'static str {
+        "variable_map_output_file"
+    }
+    /// Returns the CLI flag name for `CommandLineConfig#setPropertyMapOutputFile`.
+    // port: AbstractCommandLineRunner#getPropertyMapOutputFlagName
+    fn get_property_map_output_flag_name(&self) -> &'static str {
+        "property_map_output_file"
+    }
+    /// Returns the CLI flag name for `CommandLineConfig#setCreateNameMapFiles`.
+    // port: AbstractCommandLineRunner#getCreateNameMapFilesFlagName
+    fn get_create_name_map_files_flag_name(&self) -> &'static str {
+        "create_name_map_files"
+    }
 }
 pub struct AbstractCommandLineRunner<A, B> {
     pub config: CommandLineConfig,
@@ -2228,10 +2243,19 @@ impl
         fmt_res.map_err(std::io::Error::other)?;
         out.flush()
     }
+    /// Outputs the variable and property name maps for the specified compiler if the proper FLAGS
+    /// are set. `runner` answers the overridable flag names (Java: `this`).
     // port: AbstractCommandLineRunner#outputNameMaps
-    pub fn output_name_maps(&self) -> Result<(), RunnerException> {
+    pub fn output_name_maps(
+        &self,
+        runner: &impl RunnerMethods<
+            closure_jscomp::compiler::Compiler,
+            closure_jscomp::compiler_options::CompilerOptions,
+        >,
+    ) -> Result<(), RunnerException> {
         let mut property_map_output_path = None;
         let mut variable_map_output_path = None;
+        // Check config.createNameMapFiles.
         if self.config.create_name_map_files {
             let base_path = self.get_map_path(&self.config.js_output_file);
             property_map_output_path = Some(format!("{base_path}_props_map.out"));
@@ -2239,13 +2263,23 @@ impl
         }
         if !self.config.variable_map_output_file.is_empty() {
             if variable_map_output_path.is_some() {
-                return Err(FlagUsageException("The flags variable_map_output_file and create_name_map_files cannot both be used simultaneously.".into()).into());
+                return Err(FlagUsageException(format!(
+                    "The flags {} and {} cannot both be used simultaneously.",
+                    runner.get_variable_map_output_flag_name(),
+                    runner.get_create_name_map_files_flag_name()
+                ))
+                .into());
             }
             variable_map_output_path = Some(self.config.variable_map_output_file.clone());
         }
         if !self.config.property_map_output_file.is_empty() {
             if property_map_output_path.is_some() {
-                return Err(FlagUsageException("The flags property_map_output_file and create_name_map_files cannot both be used simultaneously.".into()).into());
+                return Err(FlagUsageException(format!(
+                    "The flags {} and {} cannot both be used simultaneously.",
+                    runner.get_property_map_output_flag_name(),
+                    runner.get_create_name_map_files_flag_name()
+                ))
+                .into());
             }
             property_map_output_path = Some(self.config.property_map_output_file.clone());
         }
