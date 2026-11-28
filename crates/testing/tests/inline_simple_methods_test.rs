@@ -1039,9 +1039,9 @@ fn test_inline_of_empty_method_with_rest_parameter() {
     );
 }
 
-// port: InlineSimpleMethodsTest#testNoInlineOfGetterThatReadsPrivateField_knownBug
+// port: InlineSimpleMethodsTest#testNoInlineOfGetterThatReadsPrivateField
 #[test]
-fn test_no_inline_of_getter_that_reads_private_field_known_bug() {
+fn test_no_inline_of_getter_that_reads_private_field() {
     let mut t = Test::new();
     // Expected behavior: `InlineSimpleMethods` leaves this code unchanged. `this.#a` is valid only
     // inside the body of `C`, so `new C().getA()` can't be replaced by `new C().#a`.
@@ -1052,13 +1052,7 @@ fn test_no_inline_of_getter_that_reads_private_field_known_bug() {
         "}\n",
         "var x = new C().getA();\n"
     );
-    // TODO(b/236744850): `getA()` is inlined, although it reads a private field.
-    // Current behavior: `var x = new C().getA();` becomes `var x = new C().#a;`. So
-    //   `testSame(js)` fails.
-    // Why it's a bug: `new C().#a` outside the body of `C` is a SyntaxError, so the whole script
-    //   fails to load.
-    let ex = t.test_same_assertion_message(js);
-    assert!(ex.contains("var x = (new C()).#a;"), "{ex}");
+    t.test_same(js);
 }
 
 // port: InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug

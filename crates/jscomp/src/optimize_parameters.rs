@@ -1290,6 +1290,10 @@ impl OptimizeParameters {
     /// Returns whether the expression can be safely moved to another function in another scope.
     // port: OptimizeParameters#isMovableValue
     fn is_movable_value(compiler: &mut AbstractCompiler, n: NodeId, global_scope: ScopeId) -> bool {
+        // A private name is valid only inside the body of the class that declares it.
+        if n.is_private_identifier(compiler) {
+            return false;
+        }
         // Things that can change value or are inaccessible can't be moved, these
         // are "this", "arguments", local names, and functions that capture local
         // values.

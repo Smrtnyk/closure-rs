@@ -1777,6 +1777,12 @@ impl NodeUtil {
         }
         false
     }
+    /// Returns true if this subtree contains a private name (`#x`), also in nested functions and
+    /// classes, where a private name can still refer to an enclosing class.
+    // port: NodeUtil#referencesPrivateName
+    pub fn references_private_name(ast: &Ast, n: NodeId) -> bool {
+        Self::has(ast, n, &|ast, c| c.is_private_identifier(ast), &|_, _| true)
+    }
 }
 
 impl NodeUtil {

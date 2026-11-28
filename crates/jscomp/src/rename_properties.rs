@@ -105,6 +105,8 @@ pub struct RenameProperties {
     reserved_non_first_characters: IndexSet<u16>,
     // Map from property name to Property object
     property_map: IndexMap<JsString, Property>,
+    // Per-class scopes for `#private` properties, which have their own `#` namespace per class.
+    private_scopes_in_pre_order: Vec<PrivateClassScope>,
     // Property names that don't get renamed
     externed_names: IndexSet<JsString>,
     // Names to which properties shouldn't be renamed, to avoid name conflicts
@@ -205,6 +207,7 @@ impl RenameProperties {
             reserved_first_characters,
             reserved_non_first_characters,
             property_map: IndexMap::<_, _>::default(),
+            private_scopes_in_pre_order: Vec::new(),
             externed_names,
             quoted_names: IndexSet::<_>::default(),
             name_generator,
@@ -217,7 +220,14 @@ impl RenameProperties {
     pub fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
 
-        NodeTraversal::traverse(compiler, root, &mut ProcessProperties { this: self });
+        NodeTraversal::traverse(
+            compiler,
+            root,
+            &mut ProcessProperties {
+                this: self,
+                current_private_scope: None,
+            },
+        );
 
         let mut reserved_names: IndexSet<JsString> = IndexSet::with_capacity_and_hasher(
             self.externed_names.len() + self.quoted_names.len(),
@@ -262,6 +272,8 @@ impl RenameProperties {
                 }
             }
         }
+
+        self.rename_private_properties(compiler);
 
         // Update the call nodes.
         for (call, parent) in self.call_node_to_parent_map.clone() {
@@ -366,6 +378,115 @@ impl RenameProperties {
         }
     }
 
+    /// Renames `#private` properties per declaring class in a separate `#` namespace (`#a`, `#b`,
+    /// ...), reserving names used by enclosing classes so nested classes do not shadow outer `#`
+    /// names.
+    // port: RenameProperties#renamePrivateProperties
+    fn rename_private_properties(&mut self, compiler: &mut AbstractCompiler) {
+        // Propagate filtered-out private names up to enclosing classes so an outer class never picks
+        // a name that an inner class kept verbatim (which would shadow outer references inside inner).
+        for scope in 0..self.private_scopes_in_pre_order.len() {
+            let filtered_base_names: Vec<JsString> = self.private_scopes_in_pre_order[scope]
+                .declared_properties
+                .values()
+                .filter(|prop| prop.filtered_out)
+                .map(|prop| prop.old_name.substring_from(1))
+                .collect();
+            for base_name in filtered_base_names {
+                let mut anc = Some(scope);
+                while let Some(a) = anc {
+                    let ancestor = &mut self.private_scopes_in_pre_order[a];
+                    ancestor.used_base_names.insert(base_name.clone());
+                    anc = ancestor.enclosing;
+                }
+            }
+        }
+
+        // byFreq: the number of nodes to rename, descending, then the old name.
+        let by_freq = |p1: &PrivateProperty, p2: &PrivateProperty| {
+            p2.nodes_to_rename
+                .len()
+                .cmp(&p1.nodes_to_rename.len())
+                .then_with(|| p1.old_name.compare_to(&p2.old_name).cmp(&0))
+        };
+
+        for scope in 0..self.private_scopes_in_pre_order.len() {
+            if self.private_scopes_in_pre_order[scope]
+                .declared_properties
+                .is_empty()
+            {
+                continue;
+            }
+            // The declared names of a scope are distinct, so `byFreq` orders them strictly (Java
+            // adds them to a TreeSet).
+            let mut props_by_freq: Vec<usize> = (0..self.private_scopes_in_pre_order[scope]
+                .declared_properties
+                .len())
+                .filter(|&i| {
+                    let prop = &self.private_scopes_in_pre_order[scope].declared_properties[i];
+                    !prop.filtered_out && !prop.nodes_to_rename.is_empty()
+                })
+                .collect();
+            {
+                let declared = &self.private_scopes_in_pre_order[scope].declared_properties;
+                props_by_freq.sort_by(|&a, &b| by_freq(&declared[a], &declared[b]));
+            }
+
+            if !self.generate_pseudo_names {
+                let mut reserved_base_names: IndexSet<JsString> = self.private_scopes_in_pre_order
+                    [scope]
+                    .used_base_names
+                    .clone();
+                let mut anc = self.private_scopes_in_pre_order[scope].enclosing;
+                while let Some(a) = anc {
+                    let ancestor = &self.private_scopes_in_pre_order[a];
+                    reserved_base_names.extend(ancestor.used_base_names.iter().cloned());
+                    anc = ancestor.enclosing;
+                }
+                self.name_generator
+                    .reset_with_first_and_non_first_characters(
+                        Arc::new(RwLock::new(reserved_base_names)),
+                        JsString::from(""),
+                        &self.reserved_first_characters,
+                        &self.reserved_non_first_characters,
+                    );
+            }
+
+            for prop in props_by_freq {
+                let old_name = self.private_scopes_in_pre_order[scope].declared_properties[prop]
+                    .old_name
+                    .clone();
+                let new_name = if self.generate_pseudo_names {
+                    RhinoStringPool::add_or_get(
+                        JsString::from("#$")
+                            .concat(&old_name.substring_from(1))
+                            .concat(&JsString::from("$")),
+                    )
+                } else {
+                    let base_name = self.name_generator.generate_next_name();
+                    let new_name =
+                        RhinoStringPool::add_or_get(JsString::from("#").concat(&base_name));
+                    self.private_scopes_in_pre_order[scope]
+                        .used_base_names
+                        .insert(base_name);
+                    new_name
+                };
+                let changed = new_name != old_name;
+                for i in 0..self.private_scopes_in_pre_order[scope].declared_properties[prop]
+                    .nodes_to_rename
+                    .len()
+                {
+                    let n = self.private_scopes_in_pre_order[scope].declared_properties[prop]
+                        .nodes_to_rename[i];
+                    n.set_string(compiler, new_name.clone());
+                    if changed {
+                        compiler.report_change_to_enclosing_scope(n);
+                    }
+                }
+            }
+        }
+    }
+
     /// Rust-only: the field values the test harness reads reflectively.
     pub fn replay_fields(&self) -> RenamePropertiesReplayFields<'_> {
         RenamePropertiesReplayFields {
@@ -398,15 +519,49 @@ impl RenameProperties {
     /// If a property node is eligible for renaming, stashes a reference to it and increments the
     /// property name's access count.
     // port: RenameProperties.ProcessProperties#maybeMarkCandidate
-    fn maybe_mark_candidate(&mut self, ast: &Ast, n: NodeId) {
+    fn maybe_mark_candidate(&mut self, ast: &Ast, n: NodeId, current_private_scope: Option<usize>) {
         let name = n.get_string_ref(ast);
-        if !self.externed_names.contains(name) {
-            if !(self.property_rename_eligibility_filter)(ast, n) {
-                self.filtered_out_names.insert(name.clone());
+        if n.is_private_identifier(ast) {
+            // Private names are scoped to their class, so they can't collide with extern names.
+            let Some((scope, index)) = self.resolve_private_property(current_private_scope, name)
+            else {
+                return;
+            };
+            let filtered_out = !(self.property_rename_eligibility_filter)(ast, n);
+            let prop = &mut self.private_scopes_in_pre_order[scope].declared_properties[index];
+            if filtered_out {
+                prop.filtered_out = true;
             }
-            let prop_idx = self.count_property_occurrence(name.clone());
-            self.string_nodes_to_rename.push((n, prop_idx));
+            prop.nodes_to_rename.push(n);
+            return;
         }
+        if self.externed_names.contains(name) {
+            return;
+        }
+        if !(self.property_rename_eligibility_filter)(ast, n) {
+            self.filtered_out_names.insert(name.clone());
+        }
+        let prop_idx = self.count_property_occurrence(name.clone());
+        self.string_nodes_to_rename.push((n, prop_idx));
+    }
+
+    /// The scope and the index in its declared properties of the `#private` property `name`
+    /// refers to: the innermost enclosing class that declares it.
+    // port: RenameProperties.ProcessProperties#resolvePrivateProperty
+    fn resolve_private_property(
+        &self,
+        current_private_scope: Option<usize>,
+        name: &JsString,
+    ) -> Option<(usize, usize)> {
+        let mut s = current_private_scope;
+        while let Some(scope) = s {
+            let private_scope = &self.private_scopes_in_pre_order[scope];
+            if let Some(index) = private_scope.declared_properties.get_index_of(name) {
+                return Some((scope, index));
+            }
+            s = private_scope.enclosing;
+        }
+        None
     }
 
     /// Counts references to property names that occur in a special function call.
@@ -451,6 +606,9 @@ impl CompilerPass for RenameProperties {
 /// occurs.
 struct ProcessProperties<'a> {
     this: &'a mut RenameProperties,
+    /// The innermost class around the visited node, as an index into
+    /// `privateScopesInPreOrder`.
+    current_private_scope: Option<usize>,
 }
 
 impl ProcessProperties<'_> {
@@ -464,21 +622,55 @@ impl ProcessProperties<'_> {
 }
 
 impl Callback for ProcessProperties<'_> {
-    // port: NodeTraversal.AbstractPostOrderCallback#shouldTraverse
+    // port: RenameProperties.ProcessProperties#shouldTraverse
     fn should_traverse(
         &mut self,
-        _t: &mut NodeTraversal<'_>,
-        _n: NodeId,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
+        if n.is_class_members(t) {
+            let scope = self.this.private_scopes_in_pre_order.len();
+            self.this
+                .private_scopes_in_pre_order
+                .push(PrivateClassScope::new(self.current_private_scope));
+            self.current_private_scope = Some(scope);
+            let mut member = n.get_first_child(t);
+            while let Some(m) = member {
+                // Private names are scoped to their class, so they can't collide with extern names.
+                if m.is_private_identifier(t) {
+                    let name = m.get_string(t);
+                    self.this.private_scopes_in_pre_order[scope]
+                        .declared_properties
+                        .entry(name.clone())
+                        .or_insert_with(|| PrivateProperty::new(name));
+                }
+                member = m.get_next(t);
+            }
+        }
         true
     }
 
     // port: RenameProperties.ProcessProperties#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        let current_private_scope = self.current_private_scope;
         match n.get_token(t) {
+            Token::CLASS_MEMBERS => {
+                let scope = check_not_null!(self.current_private_scope);
+                self.current_private_scope = self.this.private_scopes_in_pre_order[scope].enclosing;
+            }
             Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::MEMBER_FIELD_DEF => {
-                self.this.maybe_mark_candidate(t, n)
+                self.this.maybe_mark_candidate(t, n, current_private_scope)
+            }
+            Token::IN => {
+                // In `#field in obj`, the LHS is a NAME node with a private identifier that must be
+                // renamed together with the class's `#field` declaration and accesses. The LHS of
+                // `this.#field in obj` is a GETPROP, which was already visited.
+                let lhs = n.get_first_child(t).unwrap();
+                if lhs.is_name(t) && lhs.is_private_identifier(t) {
+                    self.this
+                        .maybe_mark_candidate(t, lhs, current_private_scope);
+                }
             }
             Token::GETELEM | Token::OPTCHAIN_GETELEM => {
                 // If this is a quoted property access (e.g. x['myprop']), we need to
@@ -512,7 +704,7 @@ impl Callback for ProcessProperties<'_> {
                 if NodeUtil::is_es6_constructor_member_function_def(t, n) {
                     self.this.externed_names.insert(n.get_string(t));
                 } else {
-                    self.this.maybe_mark_candidate(t, n);
+                    self.this.maybe_mark_candidate(t, n, current_private_scope);
                 }
             }
             Token::GETTER_DEF | Token::SETTER_DEF | Token::STRING_KEY => {
@@ -521,7 +713,7 @@ impl Callback for ProcessProperties<'_> {
                     // that could conflict with this quoted key.
                     self.this.quoted_names.insert(n.get_string(t));
                 } else {
-                    self.this.maybe_mark_candidate(t, n);
+                    self.this.maybe_mark_candidate(t, n, current_private_scope);
                 }
             }
             Token::FUNCTION => {
@@ -574,6 +766,43 @@ impl Property {
             old_name: name,
             new_name: None,
             num_occurrences: 0,
+        }
+    }
+}
+
+/// Lexical scope of `#private` properties declared on a single `class`.
+struct PrivateClassScope {
+    /// The scope of the class around this one, as an index into `privateScopesInPreOrder`.
+    enclosing: Option<usize>,
+    declared_properties: IndexMap<JsString, PrivateProperty>,
+    used_base_names: IndexSet<JsString>,
+}
+
+impl PrivateClassScope {
+    // port: RenameProperties.PrivateClassScope#PrivateClassScope
+    fn new(enclosing: Option<usize>) -> Self {
+        Self {
+            enclosing,
+            declared_properties: IndexMap::default(),
+            used_base_names: IndexSet::default(),
+        }
+    }
+}
+
+/// Encapsulates a `#private` property within its declaring `class`.
+struct PrivateProperty {
+    old_name: JsString,
+    nodes_to_rename: Vec<NodeId>,
+    filtered_out: bool,
+}
+
+impl PrivateProperty {
+    // port: RenameProperties.PrivateProperty#PrivateProperty
+    fn new(old_name: JsString) -> Self {
+        Self {
+            old_name,
+            nodes_to_rename: Vec::new(),
+            filtered_out: false,
         }
     }
 }

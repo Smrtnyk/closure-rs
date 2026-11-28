@@ -3041,7 +3041,8 @@ impl Es6NormalizeClasses {
         }
 
         // If there are no super references or private field references, place all the static
-        // initialization code after the class.
+        // initialization code after the class. Unlike `super`, a native private name inside a nested
+        // function or class can still refer to this class.
         if !has_priv
             && !NodeUtil::has(
                 t,
@@ -3050,6 +3051,8 @@ impl Es6NormalizeClasses {
                 /* traverse_children_pred= */
                 &|ast, n| !n.is_class(ast) && (!n.is_function(ast) || n.is_arrow_function(ast)),
             )
+            && (self.transpile_private_class_fields
+                || !NodeUtil::references_private_name(t, static_init_temp_parent))
         {
             while static_init_temp_parent.has_children(t) {
                 let last = static_init_temp_parent.get_last_child(t).unwrap().detach(t);

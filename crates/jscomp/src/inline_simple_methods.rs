@@ -175,7 +175,8 @@ impl InlineSimpleMethods {
     /// property tree and for which the right side is a string.
     // port: InlineSimpleMethods#isPropertyTree
     fn is_property_tree(ast: &closure_rhino::node::Ast, expected_getprop: NodeId) -> bool {
-        if !expected_getprop.is_get_prop(ast) {
+        // A private read (`this.#a`) is valid only inside its class, but call sites may be anywhere.
+        if !expected_getprop.is_get_prop(ast) || expected_getprop.is_private_identifier(ast) {
             return false;
         }
 

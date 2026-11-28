@@ -360,6 +360,9 @@ impl<'a> ColorFindPropertyReferences<'a> {
         site: NodeId,
         owner: Option<&Color>,
     ) {
+        if site.is_private_identifier(ast) {
+            return; // Private names are lexically scoped to their class; renaming them is unsafe.
+        }
         let site_string = site.get_string_ref(ast);
         let prop_index = self.prop_index.as_mut().unwrap();
         let prop = match prop_index.get(site_string) {

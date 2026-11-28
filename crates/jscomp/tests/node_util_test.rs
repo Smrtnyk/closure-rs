@@ -631,6 +631,27 @@ mod node_traversal_tests {
     }
 }
 
+mod references_private_name_tests {
+    use super::*;
+
+    // port: NodeUtilTest.ReferencesPrivateNameTests#testReferencesPrivateName
+    #[test]
+    fn test_references_private_name() {
+        let mut compiler = Compiler::new();
+        let mut check = |js: &str| {
+            let n = parse_first(&mut compiler, Token::FUNCTION, js);
+            NodeUtil::references_private_name(&compiler, n)
+        };
+        assert!(!check("class C { #x = 1; m() { return this.x; } }"));
+        assert!(check("class C { #x = 1; m() { return this.#x; } }"));
+        assert!(check("class C { #x = 1; m() { return () => this.#x; } }"));
+        assert!(check("class C { #x = 1; m(o) { return #x in o; } }"));
+        assert!(check(
+            "class C { #x = 1; m() { return class { f(c) { return c.#x; } }; } }"
+        ));
+    }
+}
+
 mod delegated_helpers_tests {
     use super::*;
     use closure_jscomp::coding_conventions::CodingConventions;
