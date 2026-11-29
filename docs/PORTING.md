@@ -248,6 +248,10 @@ harness crashes.
 - **Performance (D7):** `bench/` pins real projects; `scripts/run_bench.py` compiles each with
   both compilers, each compile in a fresh process, and reports wall-clock time and peak RSS. The
   benchmarks also compare both compilers' output byte for byte (`bench/README.md`).
+- **`--debug`:** `gates/debug_gate.py check` compiles the same benchmark jobs with `--debug` (pseudo
+  and numbered names kept readable, which shows generated-name numbering that the default renaming
+  hides) with the Rust CLI and compares every output with the reference jar's. It keeps the jar's
+  results per reference and makes them again when the jar or a job's inputs change.
 
 ## 5. Structure: the Rust mirrors the Java
 
@@ -374,6 +378,8 @@ the D2 worklist on a sample (partial runs, for trying the command out).
 | `resources` | the jar resources, the Java-side resource fixtures (the parser's `crates/parsing/tests/fixtures/parser_runner_config.txt` included) and the upstream sources the port embeds verbatim (`crates/parsing/src/ParserConfig.properties`), each checked against the reference source | `crates/resources/tools/sync_from_jar.py`, `GenResourceFixtures.java`, `crates/parsing/tools/GenParserRunnerConfig.java` |
 | `flags` | `scope/flags.txt` and the npm types | `scope/gen_flags.py`, `scripts/gen_npm_types.mjs` |
 | `cli-fixtures` | the CLI's fixtures from the reference jar, listing what changed: the CLI goldens (the standard cases of every flag of the jar's flag list), the exception goldens, the option setups (one for every boolean flag no hand-written setup uses) and the Java stack frames the CLI prints (`crates/cli/src/java_frames.rs`, from the jar's line tables) | `crates/cli/tools/generate_golden.py`, `generate_exception_golden.py`, `generate_setup.py`, `java_frames.py` |
+| `fixtures` | the test fixtures that hold the reference's output, listing what changed: the CLI regression cases of fuzzing fixes, the sourcemap crate's fixtures and the CodePrinter fixtures; a set that is not current is first checked against the base reference, which should reproduce it | `crates/cli/tools/generate_fuzz_regressions.py`, `crates/sourcemap/tools/generate_fixtures.py`, `crates/jscomp/tools/generate_printer_fixtures.py` |
+| `port-data` | the data the port makes from the bundled resources with its own compiler and checks in: the typed externs data and the CLI's BUNDLE module runtime, each through the test that compares it; it needs the port to build and runs again after porting (below) | `CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp --lib typed_externs_data_is_current`, `CLOSURE_RS_UPDATE_BUNDLE_RUNTIME=1 cargo test -p closure-cli --lib bundle_runtime_matches_compiler` |
 | `license-headers` | the headers' upstream commit | `scripts/license_headers.py` |
 | `worklist` | `porting-worklist.md`: the upstream commits, every changed file with its diff stat and the Rust files ported from it (`LICENSES/headers.tsv`), changed tests with their record files; `upstream.diff` | |
 | `unit-ws` | the recording workspace | `scripts/unit_make_recording_ws.sh` |
@@ -384,7 +390,7 @@ the D2 worklist on a sample (partial runs, for trying the command out).
 | `d2-golden` | the D2 golden results of the new jar, next to the older ones | `gates/lib/golden_all.py` |
 | `d2-validate` | the final D2 corpus from them (`cases.jsonl`, `JAVA_FAILURES.md`, ...) | `corpus/d2/validate/` |
 | `d2-worklist` | the release binary against the new golden results, and the D2 ratchet rebased across them (`d2-worklist.txt`) | `gates/d2_rust.py run`, `check --rebase` |
-| `switch-default` | only with `--only switch-default`: moves the registry's `default` row and rewrites the texts that name the default reference (tag, commit, jar sha256, npm version) | |
+| `switch-default` | only with `--only switch-default`: moves the registry's `default` row and rewrites the texts that name the default reference (tag, commit, jar sha256, npm version); sections that report measurements, such as the README's performance tables, keep the reference they were measured with | |
 
 The long steps are the jar (a cold Bazel build), the recording (one JVM per test class) and the D2
 golden run; all three resume where they stopped. The command ends with what is left, the part
@@ -398,12 +404,22 @@ that needs judgement:
    every gate on the D2 corpus (the runner passes that one variable on to the binary).
 2. Triage `unit-worklist.json` and `d2-worklist.txt`: what the new reference breaks before the
    port, and what a new Java behaviour (a crash fixed or added upstream) changes in the corpora.
-3. Verify as in §4: `--only license-headers` again for newly ported files, `gates/ci.sh`, the new
-   ratchets (`gates/unit_rust.sh --update`, `gates/d2_rust.py`), `gates/gate_0_1.sh` with
-   `CLOSURE_RS_REF=<tag>` (the oracle against the jar), the gate 0.2 ratchet (below), targeted
-   probes for the upstream changes and a differential fuzz run against the new reference, whose
-   Java crashes are then replayed under both references (below).
+3. Verify as in §4: `--only port-data` again when the port changed the type system, typed scope
+   creation, the bundled externs or the runtime libraries (stale typed externs data does not change
+   the output, but every typed compile then types the bundled externs again; `gates/ci.sh` fails
+   while either file is stale), `--only license-headers` again for newly ported files,
+   `gates/ci.sh`, the new ratchets (`gates/unit_rust.sh --update`, `gates/d2_rust.py`),
+   `gates/gate_0_1.sh` with `CLOSURE_RS_REF=<tag>` (the oracle against the jar), the gate 0.2
+   ratchet (below), targeted probes for the upstream changes and a differential fuzz run against
+   the new reference, whose Java crashes are then replayed under both references (below).
 4. `--only switch-default`, then read its diff.
+
+Until `--only switch-default`, the registry's default row on the sync branch still names the old
+reference, so every script that reads the registry uses the old reference unless
+`CLOSURE_RS_REF=<tag>` selects the new one. `gates/d2_rust.py`, `scripts/run_bench.py` and
+`gates/debug_gate.py` print the reference they use and warn while the registry lists a newer one
+than its default (`scripts/paths.py`, `selection()`); they do not switch on their own, so that
+every script and the ratchets, which name their reference, agree.
 
 **Gate 0.2 in a sync.** A sync passes the gate 0.2 ratchet; the strict criteria (a)-(e) are
 reported but do not decide (§4.2). The gate reads the records, descriptors and
@@ -474,13 +490,16 @@ By hand, a sync (each step names the scripts the command runs):
    (`crates/resources/tools/sync_from_jar.py "$REF_JAR" "$REF_SRC"`, which keeps the license
    header of `jar_contents.rs`), the CLI's fixtures and Java stack frames (`crates/cli/tools/`:
    `generate_golden.py`, `generate_exception_golden.py`, `generate_setup.py`, `java_frames.py`),
+   the other Java-derived test fixtures (`crates/cli/tools/generate_fuzz_regressions.py`,
+   `crates/sourcemap/tools/generate_fixtures.py`, `crates/jscomp/tools/generate_printer_fixtures.py`),
    the unit corpus (`corpus/unit/RECORDING.md`, `scripts/unit_record_all.sh`, whose outputs
    `UNIT_JARS_DIR`, `UNIT_RECORDS_DIR` and `UNIT_RECORDING_DIR` can move), the CompilerOptions
    fixtures (`scripts/unit_options_defaults.sh`), then the counts the tests pin and the docs quote
    (`scripts/unit_corpus_counts.py`) and the D2 golden results (`gates/lib/golden_all.py`, then
    `corpus/d2/validate/scan_golden.py`, `wp_test.py` and `finalize.py`).
-4. Ports the Java diff between the old and the new pin (§7), and refreshes the license headers
-   (`scripts/license_headers.py --apply`).
+4. Ports the Java diff between the old and the new pin (§7), regenerates the data the port makes
+   (the typed externs data and the BUNDLE runtime, as the `port-data` step does) and refreshes the
+   license headers (`scripts/license_headers.py --apply`).
 5. Verifies the result as in §4: every unit record and D2 pair that matched before still matches
    (`scripts/unit_ratchet_rebase.py`, `gates/d2_rust.py check --rebase`) and the gate 0.2
    ratchet holds (above), then moves the registry's `default` row to the new tag. The first npm

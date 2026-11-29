@@ -62,6 +62,19 @@ fn get_builtin_externs_custom() {
 // port: AbstractCommandLineRunner#getBuiltinExterns (the browser/ directory entry becomes "")
 #[test]
 fn get_builtin_externs_keeps_directory_entry() {
+    // Where Java lists the entry: its row of the fixture (the resources step of
+    // scripts/upstream_sync.py writes the fixture from the reference jar).
+    let rows = fixture_rows("builtin_externs_BROWSER.tsv");
+    let java: Vec<usize> = rows
+        .iter()
+        .filter(|row| row[1] == "externs.zip//")
+        .map(|row| row[0].parse().unwrap())
+        .collect();
+    assert_eq!(
+        java.len(),
+        1,
+        "builtin_externs_BROWSER.tsv: one directory entry"
+    );
     let externs = AbstractCommandLineRunner::get_builtin_externs(Environment::BROWSER);
     let empty: Vec<_> = externs
         .iter()
@@ -69,7 +82,7 @@ fn get_builtin_externs_keeps_directory_entry() {
         .filter(|(_, f)| f.get_name() == "externs.zip//")
         .collect();
     assert_eq!(empty.len(), 1);
-    assert_eq!(empty[0].0, 30);
+    assert_eq!(empty[0].0, java[0]);
     assert_eq!(empty[0].1.get_code(), "");
 }
 

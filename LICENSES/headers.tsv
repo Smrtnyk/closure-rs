@@ -45,6 +45,7 @@ crates/cli/tests/java_io_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/json_golden_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/option_setup_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/out_of_scope_flags_test.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/cli/tests/typed_externs_cli_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/utf16_output_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/build.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/build/bundled_script_summary.rs	322fc2ba37b98b96	Apache-2.0	-
@@ -1223,11 +1224,11 @@ crates/sourcemap/tests/base64_test.rs	2a1dc848b6e57982	Apache-2.0	closure:test/c
 crates/sourcemap/tests/base64_vlq_test.rs	6a047264d63e7fea	Apache-2.0	closure:test/com/google/debugging/sourcemap/Base64VLQTest.java
 crates/sourcemap/tests/common/mod.rs	69784a9a31f68f4b	Apache-2.0	closure:test/com/google/debugging/sourcemap/TestJsonBuilder.java; closure:test/com/google/debugging/sourcemap/SourceMapGeneratorV3Test.java
 crates/sourcemap/tests/common/source_map_test_case.rs	cd20f1c7f5ee41fd	Apache-2.0	closure:test/com/google/debugging/sourcemap/SourceMapTestCase.java
-crates/sourcemap/tests/diff_support/mod.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/sourcemap/tests/diff_support/mod.rs	de8ff67e2b002830	Apache-2.0	own:crates/sourcemap/tools/SourcemapDiffDriver.java
 crates/sourcemap/tests/source_map_consumer_generator_test.rs	753718c61b00e51a	Apache-2.0	closure:test/com/google/debugging/sourcemap/SourceMapConsumerGeneratorTest.java
 crates/sourcemap/tests/source_map_consumer_v3_test.rs	5bcb2317cf4a1cf9	Apache-2.0	closure:test/com/google/debugging/sourcemap/SourceMapConsumerV3Test.java
 crates/sourcemap/tests/source_map_generator_v3_test.rs	d9d7721ff40295d5	Apache-2.0	closure:test/com/google/debugging/sourcemap/SourceMapGeneratorV3Test.java
-crates/sourcemap/tests/sourcemap_diff_test.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/sourcemap/tests/sourcemap_diff_test.rs	de8ff67e2b002830	Apache-2.0	own:crates/sourcemap/tools/SourcemapDiffDriver.java
 crates/sourcemap/tests/util_test.rs	af3a1a6b30f4557d	Apache-2.0	closure:test/com/google/debugging/sourcemap/UtilTest.java
 crates/testing/src/bin/unit_replay.rs	e9928d4d80fe6c79	Apache-2.0	own:oracle/replay/src/com/google/javascript/jscomp/ReplayMain.java
 crates/testing/src/compiler_test_case.rs	8264d6bf69fdec04	Apache-2.0	closure:test/com/google/javascript/jscomp/CompilerTestCase.java; own:oracle/replay/src/com/google/javascript/jscomp/ReplayDsl.java; own:oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java

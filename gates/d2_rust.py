@@ -10,6 +10,11 @@
 
 Exit codes: 0 ok; 1 ratchet regression / self-test failure; 2 harness error or ratchets not
 comparable.  See gates/README_d2_rust.md.
+
+`run` and `selftest` compare with the golden results of the selected reference: $CLOSURE_RS_REF,
+else the default row of scripts/references.tsv (scripts/paths.py), also during a sync. They print
+which one, and warn when the registry lists a newer reference than its default (a sync before
+switch-default), where CLOSURE_RS_REF=<new tag> selects the new reference's golden results.
 """
 
 from __future__ import annotations
@@ -19,7 +24,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import d2_rust_core as core  # noqa: E402
+import paths  # noqa: E402  the selected reference (scripts/paths.py)
 
 LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
 FAKE_JAVA = os.path.join(LIB, "d2_rust_fake_java.py")
@@ -32,13 +39,25 @@ def _filter_from(a) -> dict:
             "sample": a.sample, "seed": a.seed, "limit": a.limit}
 
 
+def _reference(at_end: bool = False) -> None:
+    """Says which reference's golden results the run compares with (stderr); at the end only the
+    warning is repeated, after the long output of a run."""
+    line, warning = paths.selection()
+    if not at_end:
+        print(f"d2_rust: {line}, golden results {core.GOLDEN_TAG}", file=sys.stderr)
+    if warning:
+        print(f"d2_rust: warning: {warning}", file=sys.stderr)
+
+
 def _print_summary(rep: dict) -> None:
     print("\n".join(core.summary_lines(rep)))
+    print(f"golden: {rep['meta']['golden']} ({paths.REF.tag})")
     print(f"report: {os.path.join(rep['meta']['out'], 'report.md')}")
     print(f"ratchet: {os.path.join(rep['meta']['out'], 'ratchet.json')}")
 
 
 def cmd_run(a) -> int:
+    _reference()
     try:
         rep = core.run(a.bin, flt=_filter_from(a), jobs=a.jobs, timeout_s=a.timeout,
                        out=a.out, data_root=a.data_root, keep_failing=a.keep_failing)
@@ -46,6 +65,7 @@ def cmd_run(a) -> int:
         print(f"d2_rust: harness error: {e}", file=sys.stderr)
         return 2
     _print_summary(rep)
+    _reference(at_end=True)
     if "harness_error" in rep["causes"]:
         print("d2_rust: harness errors (see report.md)", file=sys.stderr)
         return 2
@@ -70,6 +90,7 @@ def cmd_check(a) -> int:
 
 
 def cmd_selftest(a) -> int:
+    _reference()
     out = os.path.abspath(a.out or core.default_out("selftest-"))
     failures: list[str] = []
 

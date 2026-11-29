@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Ported from closure-rs' own Java oracle tooling: crates/sourcemap/tools/SourcemapDiffDriver.java.
 
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::js_string::JsString;

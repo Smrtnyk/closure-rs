@@ -110,7 +110,8 @@ that need them.
   (22,288 lines) load and round-trip.
 - `tests/cross_checks.rs`: case selection for every record; descriptor `unrepresentable` entries
   name existing records; `expected_pipeline` is keyed one-to-one onto the `compiler_test_case`
-  records; the 9 lone-surrogate lines keep their surrogates through the typed model and the writer.
+  records; each record file has as many lone-surrogate lines as `corpus_counts.tsv` lists, and
+  they keep their surrogates through the typed model and the writer.
 - Unit tests in `json.rs`, `value.rs`, `dsl.rs` and `descriptor.rs`.
 
 The counts these tests and the record tests check (and the CompilerOptions tests of

@@ -6,7 +6,9 @@ at most Java's and its peak RSS is at most Java's. Java is measured as users run
 pipeline: `$REF_JAR`, for the default reference `build/reference-v20261123/closure-compiler.jar`,
 sha256 `96fff677...`, see docs/PORTING.md §9; run with the project's JDK 21 at `tools/jdk-21`,
 with no extra JVM flags). Each compile is a separate process for both compilers, so JVM start-up
-and warm-up count, as they do for users.
+and warm-up count, as they do for users. `scripts/run_bench.py` says which reference's jar it
+runs, and warns while a sync is in progress (the registry lists a newer reference than its
+default): `CLOSURE_RS_REF=<tag>` selects the new one.
 
 The benchmarks also compare the two compilers' results byte for byte (exit code, stdout,
 stderr, output file, and the source map where a job writes one). A difference is a porting defect to report and fix, not a benchmark

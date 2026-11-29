@@ -45,9 +45,13 @@ parameterized getters and type ASTs. Type-expression implicit source names are p
 selects TypedCodeGenerator with a real JSTypeRegistry; these dumps do not contain inferred JSTypes.
 The ten hand-built CodePrinterEs6TypedTest cases separately verify inline type declarations.
 
-The Java helper and manifests that produced the fixtures are not tracked (they live in the
-gitignored `build/` directory). The larger golden cache is under `corpus-cache/printer/` of the
-main checkout. Run the full sweep with:
+The Java helper is `crates/jscomp/tools/PrinterGolden.java`.
+`crates/jscomp/tools/generate_printer_fixtures.py` rebuilds each fixture's request from the
+fixture (its name and code, plus the options a few probes need), runs the helper against the
+selected reference and its oracle jar, and rewrites the fixtures whose bytes changed (`--check`
+only lists them); the fixtures step of `scripts/upstream_sync.py` runs it. The sweep's request
+manifest is not tracked (it lives in the gitignored `build/` directory); its golden cache is under
+`corpus-cache/printer/` of the main checkout. Run the full sweep with:
 
 ```sh
 source scripts/paths.sh   # ROOT: the main checkout
