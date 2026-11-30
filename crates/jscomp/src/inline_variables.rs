@@ -53,7 +53,7 @@ use crate::scope::ScopeId;
 use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId, WatchedName};
 use closure_rhino::{check_argument, check_not_null, check_state};
@@ -284,14 +284,14 @@ pub(crate) struct CleanLeafInlineEntry {
 #[derive(Default)]
 pub(crate) struct InlineVarsCleanCache {
     env: Option<InlineVarsEnvKey>,
-    pub(crate) clean_leaves: IndexMap<NodeId, CleanLeafInlineEntry>,
+    pub(crate) clean_leaves: LookupMap<NodeId, CleanLeafInlineEntry>,
     /// Rust-only (performance divergence): unchanged top-level functions (leaf or non-leaf,
     /// including `let`/`const` blocks and `try`/`catch`) known to perform no inlining in
     /// `Mode::LOCALS_ONLY`.
-    pub(crate) clean_locals_only_global_fns: IndexMap<NodeId, DeepFunctionStamp>,
+    pub(crate) clean_locals_only_global_fns: LookupMap<NodeId, DeepFunctionStamp>,
     /// Rust-only (performance divergence): failed `canMoveModerately` walks by initialization
     /// and reference NAME nodes (`MotionMemo`).
-    pub(crate) motion_memos: IndexMap<(NodeId, NodeId), MotionMemo>,
+    pub(crate) motion_memos: LookupMap<(NodeId, NodeId), MotionMemo>,
     /// Rust-only (performance divergence): functions in which no scope exit inlined a variable or
     /// looked up a variable declared outside them, in `Mode::ALL` (`InliningBehavior::
     /// clean_subtree_cache`).
@@ -629,30 +629,22 @@ impl Behavior for InliningBehavior {
         compiler: &mut AbstractCompiler,
         fn_node: NodeId,
     ) -> bool {
-        if !self.use_cache
-            || self.mode != Mode::LOCALS_ONLY
-            || !compiler
-                .inline_vars_clean_cache
-                .clean_locals_only_global_fns
-                .contains_key(&fn_node)
-        {
+        if !self.use_cache || self.mode != Mode::LOCALS_ONLY {
             return false;
         }
-        let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
-        let current = compiler
+        let Some(&stamp) = compiler
             .inline_vars_clean_cache
             .clean_locals_only_global_fns
             .get(&fn_node)
-            .is_some_and(|stamp| {
-                compiler
-                    .syntactic_scope_cache
-                    .deep_function_stamp_is_current(own, stamp)
-            });
+        else {
+            return false;
+        };
+        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp);
         if !current {
             compiler
                 .inline_vars_clean_cache
                 .clean_locals_only_global_fns
-                .swap_remove(&fn_node);
+                .remove(&fn_node);
         }
         current
     }
@@ -1519,10 +1511,7 @@ impl InliningBehavior {
         let key = (initialization.get_node(), reference.get_node());
         let mut current = false;
         if let Some((_, verify)) = memo
-            && let Some(kept) = compiler
-                .inline_vars_clean_cache
-                .motion_memos
-                .swap_remove(&key)
+            && let Some(kept) = compiler.inline_vars_clean_cache.motion_memos.remove(&key)
         {
             current = kept.is_current(compiler, reference.get_node());
             if current {
@@ -1650,7 +1639,7 @@ impl InliningBehavior {
 #[derive(Default)]
 struct HandledVarAnalyses {
     pending: Vec<(VarId, InlineVarAnalysis)>,
-    indexed: IndexMap<VarKey, InlineVarAnalysis>,
+    indexed: LookupMap<VarKey, InlineVarAnalysis>,
 }
 
 impl HandledVarAnalyses {
@@ -1668,7 +1657,7 @@ impl HandledVarAnalyses {
             self.pending.reserve(vars);
         }
         if self.indexed.is_empty() && self.indexed.capacity() < vars {
-            self.indexed = IndexMap::with_capacity_and_hasher(vars, Default::default());
+            self.indexed = LookupMap::with_capacity(vars);
         } else {
             self.indexed.reserve(vars);
         }

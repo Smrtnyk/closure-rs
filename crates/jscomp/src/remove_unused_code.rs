@@ -60,6 +60,8 @@
 //! simulates that table exactly (`putVal`, `removeNode`, `resize`, `treeifyBin` for tables under
 //! 64 buckets). The values of one key are a Guava `HashSet` keyed by identity hash codes, whose
 //! order Java does not fix; they are kept in insertion order.
+mod parallel_leaf;
+
 use crate::{
     abstract_compiler::AbstractCompiler,
     accessor_summary::{AccessorSummary, PropertyAccessKind},
@@ -69,11 +71,11 @@ use crate::{
     node_util::NodeUtil,
     polyfill_usage_finder::{PolyfillUsageFinder, Polyfills},
     scope::ScopeId,
-    syntactic_scope_cache::{ChangeMark, SyntacticScopeCache},
+    syntactic_scope_cache::{ChangeMark, DeepFunctionStamp, SyntacticScopeCache},
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -147,7 +149,13 @@ const NO_LEAF: u32 = u32::MAX;
 /// depends on the side-effect flags of the calls in the function too, and those are set in
 /// place, between two runs of the pass, without the function changing otherwise.
 struct LeafFunctionSummary {
-    stamp: (u32, u32),
+    stamp: DeepFunctionStamp,
+    /// Rust-only (performance divergence): whether traversing this function queried any tracked
+    /// in-place flag (`SIDE_EFFECT_FLAGS` / `JSDOC_INFO` via `may_have_side_effects` or
+    /// `evaluates_to_local_value` on a `NEW`). When `false`, in-place flag updates such as
+    /// `PureFunctionIdentifier` setting `SIDE_EFFECT_FLAGS` cannot change this summary, so only
+    /// structural edits invalidate it.
+    reads_flags: bool,
     parent: Option<NodeId>,
     /// Whether the function has a name and its value is used where it stands
     /// (`NodeUtil::is_expression_result_used`), which depends on its ancestors.
@@ -159,7 +167,6 @@ struct LeafFunctionSummary {
     flags: u16,
     polyfill_mask: u128,
     required_used_polyfills: u128,
-    nested_stamps: Box<[(NodeId, (u32, u32))]>,
     outer_vars: Box<[(NodeId, bool)]>,
     pinned_props: Box<[u32]>,
     required_pinned_props: Box<[u32]>,
@@ -173,13 +180,17 @@ pub(crate) struct RemoveUnusedCodeCache {
     extern_properties: Option<Arc<IndexSet<JsString>>>,
     polyfill_universe: IndexSet<JsString>,
     prop_universe: IndexSet<JsString>,
-    summaries: IndexMap<NodeId, Arc<LeafFunctionSummary>>,
+    summaries: LookupMap<NodeId, Arc<LeafFunctionSummary>>,
     /// The guarded polyfill usages of unchanged functions (`collect_guarded_usages`).
     guarded_polyfill_usages: crate::polyfill_usage_finder::GuardedPolyfillUsageCache,
     /// Rust-only (performance divergence): what the last run left when it changed nothing.
     clean_run: Option<CleanRun>,
     /// Rust-only (performance divergence): the sizes the last run's arenas reached.
     run_sizes: Option<RunSizes>,
+    /// Rust-only (performance divergence): flags and change mark at the last parallel leaf
+    /// prefill, so later runs inspect only functions changed since the mark in O(changed).
+    prefill_flags: Option<u16>,
+    prefill_mark: Option<ChangeMark>,
 }
 
 /// Rust-only (performance divergence): how large the arenas of a run of the pass grew, so that
@@ -274,8 +285,10 @@ impl RemoveUnusedCodeCache {
         if !externs_same {
             self.summaries.clear();
             self.prop_universe.clear();
+            self.prefill_mark = None;
         } else if !accessor_same {
             self.drop_summaries_reading_changed_accessors(ast, accessor_summary);
+            self.prefill_mark = None;
         }
         self.accessor_summary = accessor_summary.cloned();
         self.extern_properties = Some(Arc::clone(extern_properties));
@@ -355,13 +368,13 @@ struct LeafRecorder {
     parent: Option<NodeId>,
     name_value_used: bool,
     name_non_local: bool,
-    start_stamp: (u32, u32),
+    start_stamp: DeepFunctionStamp,
+    reads_flags: bool,
     fparam_depth: i32,
     polyfill_mask: u128,
     required_used_polyfills: u128,
     aborted: bool,
     last_outer_var: Option<VarId>,
-    nested_stamps: Vec<(NodeId, (u32, u32))>,
     outer_vars: Vec<(VarId, NodeId, bool)>,
     outer_vars_set: IndexSet<VarId>,
     pinned_props: Vec<JsString>,
@@ -372,7 +385,6 @@ struct LeafRecorder {
     polyfills_at_start: usize,
 }
 
-const MAX_LEAF_NESTED_STAMPS: usize = 512;
 const MAX_LEAF_OUTER_VARS: usize = 512;
 
 impl LeafRecorder {
@@ -386,16 +398,13 @@ impl LeafRecorder {
         if self.aborted {
             return Some("its recording ended");
         }
-        if SyntacticScopeCache::subtree_stamp_with_flags(compiler, self.function)
-            != self.start_stamp
-        {
+        let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, self.function);
+        if if self.reads_flags {
+            now_stamp != self.start_stamp
+        } else {
+            !now_stamp.structural_eq(self.start_stamp)
+        } {
             return Some("the function changed");
-        }
-        if !self.nested_stamps.iter().all(|&(nested_fn, nested_stamp)| {
-            SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, nested_fn)
-                == nested_stamp
-        }) {
-            return Some("a nested function changed");
         }
         if !self
             .local_var_infos
@@ -418,7 +427,6 @@ impl LeafRecorder {
 
     fn clear_buffers(&mut self) {
         self.aborted = true;
-        self.nested_stamps = Vec::new();
         self.outer_vars = Vec::new();
         self.outer_vars_set = IndexSet::default();
         self.pinned_props = Vec::new();
@@ -569,6 +577,10 @@ pub struct RemoveUnusedCode {
     /// "Math.fround", and instance properties such as "String.prototype.repeat" and
     /// "Promise.prototype.finally".
     polyfills: JavaHashMultimap<PolyfillInfoId>,
+    /// Rust-only (performance divergence): 64-bit Bloom mask of `key.hash_code()` bits currently
+    /// in `polyfills`, skipping `JavaHashMultimap::contains_key` probes on almost every NAME and
+    /// GETPROP node during traversal.
+    polyfill_hash_mask: u64,
 
     guarded_usages: IndexSet<NodeId>,
     /// Scripts whose guards have yet to be consulted during a single optimizer run.
@@ -656,6 +668,7 @@ impl RemoveUnusedCode {
             canonical_unremovable_var_info: VarInfoId(0),
             all_function_param_scopes: Vec::new(),
             polyfills: JavaHashMultimap::create(),
+            polyfill_hash_mask: 0,
             guarded_usages: IndexSet::<_>::default(),
             pending_guard_scripts: None,
             deferred_guard_functions: IndexSet::default(),
@@ -1059,6 +1072,8 @@ impl RemoveUnusedCode {
         self.removable_polyfill_mask = 0;
         self.polyfill_mask_overflow = false;
 
+        self.prefill_leaf_summaries_parallel(compiler, root);
+
         self.worklist.push_back(Continuation::new(root, scope));
         self.drain_worklist(compiler);
 
@@ -1101,7 +1116,11 @@ impl RemoveUnusedCode {
                 let (overflow, mask) = (self.polyfill_mask_overflow, self.current_polyfill_mask);
                 let rec = &mut self.leaf_recorders[r as usize];
                 if !rec.aborted {
-                    if overflow || rec.polyfill_mask != mask {
+                    let polyfill_independent = self
+                        .verify_expected
+                        .get(&rec.function)
+                        .is_some_and(|s| s.polyfill_mask == u128::MAX);
+                    if overflow || (!polyfill_independent && rec.polyfill_mask != mask) {
                         rec.clear_buffers();
                     } else {
                         rec.last_outer_var = None;
@@ -1568,12 +1587,16 @@ impl RemoveUnusedCode {
     /// Whether `function` has a name and its value is used where it stands (the condition under
     /// which `traverseFunction` marks the name's var as having a non-local value).
     fn function_name_value_used(compiler: &AbstractCompiler, function: NodeId) -> bool {
+        Self::function_name_value_used_ast(compiler, function)
+    }
+
+    fn function_name_value_used_ast(ast: &Ast, function: NodeId) -> bool {
         !function
-            .get_first_child(compiler)
+            .get_first_child(ast)
             .unwrap()
-            .get_string_ref(compiler)
+            .get_string_ref(ast)
             .is_empty()
-            && NodeUtil::is_expression_result_used(compiler, function)
+            && NodeUtil::is_expression_result_used(ast, function)
     }
 
     /// Rust-only (performance divergence): `setHasNonLocalOrNonLiteralValue` on the var of the name
@@ -1692,6 +1715,20 @@ impl RemoveUnusedCode {
         self.active_leaf = self.live_leaf(self.active_leaf);
     }
 
+    /// Rust-only (performance divergence): notes that the active recorders read a tracked in-place
+    /// flag (`SIDE_EFFECT_FLAGS` / `JSDOC_INFO`), so flag changes must invalidate their summaries.
+    #[inline]
+    fn note_reads_flags(&mut self) {
+        let mut r = self.active_leaf;
+        while r != NO_LEAF {
+            let rec = &mut self.leaf_recorders[r as usize];
+            if !rec.aborted {
+                rec.reads_flags = true;
+            }
+            r = rec.outer;
+        }
+    }
+
     /// Rust-only (performance divergence): `required_used_polyfills |= bit` in every active
     /// recorder, or the end of every recording for a polyfill without a bit.
     fn record_required_polyfill(&mut self, bit: Option<u128>) {
@@ -1759,15 +1796,12 @@ impl RemoveUnusedCode {
             if rec.aborted {
                 continue;
             }
-            if SyntacticScopeCache::subtree_stamp_with_flags(compiler, rec.function)
-                != rec.start_stamp
-            {
-                continue;
-            }
-            if !rec.nested_stamps.iter().all(|&(nested_fn, nested_stamp)| {
-                SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, nested_fn)
-                    == nested_stamp
-            }) {
+            let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, rec.function);
+            if if rec.reads_flags {
+                now_stamp != rec.start_stamp
+            } else {
+                !now_stamp.structural_eq(rec.start_stamp)
+            } {
                 continue;
             }
             let all_locals_stable = rec.local_var_infos.iter().all(|&vi| {
@@ -1801,15 +1835,24 @@ impl RemoveUnusedCode {
                 .drain(..)
                 .map(|prop| compiler.remove_unused_code_cache.intern_prop(prop))
                 .collect();
+            let polyfill_mask = if verify
+                .as_ref()
+                .is_some_and(|e| e.polyfill_mask == u128::MAX)
+                && rec.required_used_polyfills == 0
+            {
+                u128::MAX
+            } else {
+                rec.polyfill_mask
+            };
             let summary = LeafFunctionSummary {
                 stamp: rec.start_stamp,
+                reads_flags: rec.reads_flags,
                 parent: rec.parent,
                 name_value_used: rec.name_value_used,
                 name_non_local: rec.name_non_local,
                 flags,
-                polyfill_mask: rec.polyfill_mask,
+                polyfill_mask,
                 required_used_polyfills: rec.required_used_polyfills,
-                nested_stamps: rec.nested_stamps.into_boxed_slice(),
                 outer_vars: rec
                     .outer_vars
                     .into_iter()
@@ -1846,12 +1889,11 @@ impl RemoveUnusedCode {
         fresh: &LeafFunctionSummary,
     ) {
         let set = |ids: &[u32]| ids.iter().copied().collect::<IndexSet<u32>>();
-        let outer = |s: &LeafFunctionSummary| s.outer_vars.iter().copied().collect::<IndexSet<_>>();
-        let nested = |s: &LeafFunctionSummary| {
-            s.nested_stamps
+        let outer = |s: &LeafFunctionSummary| {
+            s.outer_vars
                 .iter()
-                .map(|&(f, _)| f)
-                .collect::<IndexSet<NodeId>>()
+                .map(|&(node, not_rem)| (node.get_string_ref(compiler), not_rem))
+                .collect::<IndexSet<_>>()
         };
         let same = expected.parent == fresh.parent
             && expected.name_value_used == fresh.name_value_used
@@ -1863,11 +1905,10 @@ impl RemoveUnusedCode {
                 == fresh.required_used_polyfills
             && outer(expected) == outer(fresh)
             && set(&expected.pinned_props) == set(&fresh.pinned_props)
-            && set(&expected.required_pinned_props) == set(&fresh.required_pinned_props)
-            && nested(expected) == nested(fresh);
+            && set(&expected.required_pinned_props) == set(&fresh.required_pinned_props);
         assert!(
             same,
-            "RemoveUnusedCode: the summary of {} differs from a new recording\nkept outer {:?} pinned {:?} required {:?} parent {:?} name ({}, {}) flags {:#x} polyfills {:#x} of {:#x} nested {:?}\nnew  outer {:?} pinned {:?} required {:?} parent {:?} name ({}, {}) flags {:#x} polyfills {:#x} of {:#x} nested {:?}",
+            "RemoveUnusedCode: the summary of {} differs from a new recording\nkept outer {:?} pinned {:?} required {:?} parent {:?} name ({}, {}) flags {:#x} polyfills {:#x} of {:#x}\nnew  outer {:?} pinned {:?} required {:?} parent {:?} name ({}, {}) flags {:#x} polyfills {:#x} of {:#x}",
             function.to_string(compiler),
             expected.outer_vars,
             expected.pinned_props,
@@ -1878,7 +1919,6 @@ impl RemoveUnusedCode {
             expected.flags,
             expected.required_used_polyfills,
             expected.polyfill_mask,
-            expected.nested_stamps,
             fresh.outer_vars,
             fresh.pinned_props,
             fresh.required_pinned_props,
@@ -1887,8 +1927,7 @@ impl RemoveUnusedCode {
             fresh.name_non_local,
             fresh.flags,
             fresh.required_used_polyfills,
-            fresh.polyfill_mask,
-            fresh.nested_stamps
+            fresh.polyfill_mask
         );
     }
 
@@ -2194,12 +2233,12 @@ impl RemoveUnusedCode {
             get_prop.to_string(compiler)
         );
         let object_node = get_prop.get_first_child(compiler).unwrap();
-        if self
-            .polyfills
-            .contains_key(get_prop.get_string_ref(compiler))
+        let prop_ref = get_prop.get_string_ref(compiler);
+        if self.polyfill_hash_mask & (1u64 << (prop_ref.hash_code() as u32 & 63)) != 0
+            && self.polyfills.contains_key(prop_ref)
         {
             let mut any_removable = false;
-            for info in self.polyfills.get(get_prop.get_string_ref(compiler)) {
+            for info in self.polyfills.get(prop_ref) {
                 if self.polyfill_infos[info.0].is_removable {
                     any_removable = true;
                     self.polyfill_info_consider_possible_reference(compiler, info, get_prop);
@@ -2393,7 +2432,10 @@ impl RemoveUnusedCode {
     ) -> VarInfoId {
         // Rust-only: the name is read in place, copied only for a polyfill
         // (performance divergence).
-        if self.polyfills.contains_key(n.get_string_ref(compiler)) {
+        let name_ref = n.get_string_ref(compiler);
+        if self.polyfill_hash_mask & (1u64 << (name_ref.hash_code() as u32 & 63)) != 0
+            && self.polyfills.contains_key(name_ref)
+        {
             let name = n.get_string(compiler);
             let mut any_removable = false;
             for info in self.polyfills.get(&name) {
@@ -2462,6 +2504,7 @@ impl RemoveUnusedCode {
                     self.polyfill_mask_overflow = true;
                 }
             }
+            self.polyfill_hash_mask |= 1u64 << (key.hash_code() as u32 & 63);
             self.polyfills.put(key, info);
             // Only traverse the callee (to mark it as used).  The arguments may be traversed
             // later.
@@ -2783,7 +2826,7 @@ struct JavaHashMultimap<V: Copy + Eq> {
     /// `HashMap.threshold`.
     threshold: usize,
     /// The value collections, looked up by key (lookup only; order comes from `table`).
-    values: IndexMap<JsString, Vec<V>>,
+    values: LookupMap<JsString, Vec<V>>,
 }
 
 impl<V: Copy + Eq> JavaHashMultimap<V> {
@@ -2792,7 +2835,7 @@ impl<V: Copy + Eq> JavaHashMultimap<V> {
         Self {
             table: Vec::new(),
             threshold: 0,
-            values: IndexMap::<_, _>::default(),
+            values: LookupMap::default(),
         }
     }
 
@@ -2809,6 +2852,7 @@ impl<V: Copy + Eq> JavaHashMultimap<V> {
     }
 
     // port: HashMultimap#containsKey
+    #[inline]
     fn contains_key(&self, key: &JsString) -> bool {
         self.values.contains_key(key)
     }
@@ -2820,7 +2864,7 @@ impl<V: Copy + Eq> JavaHashMultimap<V> {
 
     // port: HashMultimap#removeAll
     fn remove_all(&mut self, key: &JsString) -> Vec<V> {
-        match self.values.swap_remove(key) {
+        match self.values.remove(key) {
             None => Vec::new(),
             Some(values) => {
                 self.remove_node(key);
@@ -2838,7 +2882,7 @@ impl<V: Copy + Eq> JavaHashMultimap<V> {
     fn values(&self) -> Vec<(JsString, V)> {
         let mut out = Vec::new();
         for key in self.table.iter().flatten() {
-            for value in &self.values[key] {
+            for value in self.values.get(key).unwrap() {
                 out.push((key.clone(), *value));
             }
         }
@@ -3667,43 +3711,39 @@ impl RemoveUnusedCode {
             && (self.removable_polyfill_mask & summary.required_used_polyfills) == 0
             && summary.parent == function.get_parent(compiler)
             && summary.name_value_used == Self::function_name_value_used(compiler, function)
-            && summary.stamp == SyntacticScopeCache::subtree_stamp_with_flags(compiler, function)
-            && summary
-                .nested_stamps
-                .iter()
-                .all(|&(nested_fn, nested_stamp)| {
-                    SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, nested_fn)
-                        == nested_stamp
-                })
+            && {
+                let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, function);
+                if summary.reads_flags {
+                    summary.stamp == now_stamp
+                } else {
+                    summary.stamp.structural_eq(now_stamp)
+                }
+            }
             && summary
                 .required_pinned_props
                 .iter()
                 .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
-            && !(*VERIFY_GUARD_CACHE && {
-                self.verify_expected.insert(function, summary.clone());
-                true
-            })
+            && !((*VERIFY_GUARD_CACHE
+                || *parallel_leaf::PARALLEL_PREFILL_MODE
+                    == parallel_leaf::ParallelPrefillMode::Verify)
+                && {
+                    self.verify_expected.insert(function, summary.clone());
+                    true
+                })
         {
             // Every active recorder absorbs the summary: the function lies in each one's subtree.
             let mut r = self.active_leaf;
             while r != NO_LEAF {
                 let rec = &mut self.leaf_recorders[r as usize];
                 if !rec.aborted {
-                    if rec.nested_stamps.len() + 1 + summary.nested_stamps.len()
-                        > MAX_LEAF_NESTED_STAMPS
-                    {
-                        rec.clear_buffers();
-                    } else {
-                        rec.nested_stamps.push((function, summary.stamp));
-                        rec.nested_stamps.extend_from_slice(&summary.nested_stamps);
-                        rec.required_used_polyfills |= summary.required_used_polyfills;
-                        let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
-                        for &prop_id in &summary.required_pinned_props {
-                            rec.record_required_pinned(prop_universe[prop_id as usize].clone());
-                        }
-                        for &prop_id in &summary.pinned_props {
-                            rec.record_pinned(&prop_universe[prop_id as usize]);
-                        }
+                    rec.reads_flags |= summary.reads_flags;
+                    rec.required_used_polyfills |= summary.required_used_polyfills;
+                    let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
+                    for &prop_id in &summary.required_pinned_props {
+                        rec.record_required_pinned(prop_universe[prop_id as usize].clone());
+                    }
+                    for &prop_id in &summary.pinned_props {
+                        rec.record_pinned(&prop_universe[prop_id as usize]);
                     }
                 }
                 r = rec.outer;
@@ -3770,19 +3810,7 @@ impl RemoveUnusedCode {
             .create_scope(compiler, body, Some(fparam_scope));
 
         if self.can_use_leaf_cache && !self.polyfill_mask_overflow {
-            let start_stamp = SyntacticScopeCache::subtree_stamp_with_flags(compiler, function);
-            let mut r = self.active_leaf;
-            while r != NO_LEAF {
-                let rec = &mut self.leaf_recorders[r as usize];
-                if !rec.aborted {
-                    if rec.nested_stamps.len() >= MAX_LEAF_NESTED_STAMPS {
-                        rec.clear_buffers();
-                    } else {
-                        rec.nested_stamps.push((function, start_stamp));
-                    }
-                }
-                r = rec.outer;
-            }
+            let start_stamp = SyntacticScopeCache::deep_function_stamp(compiler, function);
             let outer = self.live_leaf(self.active_leaf);
             let rec_idx = self.leaf_recorders.len() as u32;
             self.leaf_recorders.push(LeafRecorder {
@@ -3792,12 +3820,12 @@ impl RemoveUnusedCode {
                 name_value_used: Self::function_name_value_used(compiler, function),
                 name_non_local: false,
                 start_stamp,
+                reads_flags: false,
                 fparam_depth: fparam_scope.get_depth(compiler),
                 polyfill_mask: self.current_polyfill_mask,
                 required_used_polyfills: 0,
                 aborted: false,
                 last_outer_var: None,
-                nested_stamps: Vec::new(),
                 outer_vars: Vec::new(),
                 outer_vars_set: IndexSet::default(),
                 pinned_props: Vec::new(),
@@ -4367,14 +4395,13 @@ impl RemoveUnusedCode {
     }
 
     // port: RemoveUnusedCode#mayHaveSideEffects
-    fn may_have_side_effects(&self, compiler: &mut AbstractCompiler, node: NodeId) -> bool {
+    fn may_have_side_effects(&mut self, compiler: &mut AbstractCompiler, node: NodeId) -> bool {
+        if self.active_leaf != NO_LEAF && expr_reads_call_flags(compiler, node) {
+            self.note_reads_flags();
+        }
         // check for @pureOrBreakMyCode on call expressions.
-        let js_doc_info = if node.is_call(compiler) {
-            node.get_jsdoc_info(compiler)
-        } else {
-            None
-        };
-        if let Some(js_doc_info) = js_doc_info
+        if node.is_call(compiler)
+            && let Some(js_doc_info) = node.get_jsdoc_info_ref(compiler)
             && js_doc_info.is_pure_or_break_my_code()
         {
             return false;
@@ -4800,7 +4827,7 @@ impl RemoveUnusedCode {
     }
 
     // port: RemoveUnusedCode.Removable#isAssignedValueLocal
-    fn removable_is_assigned_value_local(&self, ast: &Ast, removable: RemovableId) -> bool {
+    fn removable_is_assigned_value_local(&mut self, ast: &Ast, removable: RemovableId) -> bool {
         match self.removables[removable.0].kind {
             // port: RemoveUnusedCode.ClassDeclaration#isAssignedValueLocal
             RemovableKind::ClassDeclaration { .. } => true,
@@ -4809,12 +4836,48 @@ impl RemoveUnusedCode {
             RemovableKind::FunctionDeclaration { .. } => true,
             RemovableKind::NameDeclarationStatement {
                 declaration_statement,
-            } => name_declaration_statement_is_assigned_value_local(ast, declaration_statement),
+            } => {
+                if self.active_leaf != NO_LEAF
+                    && let Some(init) = declaration_statement
+                        .get_only_child(ast)
+                        .get_first_child(ast)
+                {
+                    let value_node = maybe_unwrap_qname_or_default_value_node(
+                        ast,
+                        declaration_statement.get_only_child(ast),
+                        init,
+                    );
+                    if expr_reads_new_flags(ast, value_node) {
+                        self.note_reads_flags();
+                    }
+                }
+                name_declaration_statement_is_assigned_value_local(ast, declaration_statement)
+            }
             // port: RemoveUnusedCode.Assign#isAssignedValueLocal
             RemovableKind::Assign { assign_node, .. } => {
+                if self.active_leaf != NO_LEAF
+                    && !NodeUtil::is_expression_result_used(ast, assign_node)
+                {
+                    let value_node = maybe_unwrap_qname_or_default_value_node(
+                        ast,
+                        assign_node.get_first_child(ast).unwrap(),
+                        assign_node.get_last_child(ast).unwrap(),
+                    );
+                    if expr_reads_new_flags(ast, value_node) {
+                        self.note_reads_flags();
+                    }
+                }
                 assign_get_local_assigned_value(ast, assign_node).is_some()
             }
             RemovableKind::VanillaForNameDeclaration { name_node } => {
+                if self.active_leaf != NO_LEAF
+                    && let Some(init) = name_node.get_first_child(ast)
+                {
+                    let value_node = maybe_unwrap_qname_or_default_value_node(ast, name_node, init);
+                    if expr_reads_new_flags(ast, value_node) {
+                        self.note_reads_flags();
+                    }
+                }
                 vanilla_for_name_declaration_is_assigned_value_local(ast, name_node)
             }
             _ => false, // assume non-local by default
@@ -5918,6 +5981,47 @@ impl RemoveUnusedCode {
             name_node.detach(compiler);
         }
         NodeUtil::mark_functions_deleted(compiler, name_node);
+    }
+}
+
+/// Rust-only (performance divergence): whether `AstAnalyzer::may_have_side_effects` /
+/// `RemoveUnusedCode::may_have_side_effects` can read `SIDE_EFFECT_FLAGS` or `JSDOC_INFO` inside
+/// `node` (only possible on `CALL`, `OPTCHAIN_CALL`, `NEW`, or `TAGGED_TEMPLATELIT` outside nested
+/// functions).
+fn expr_reads_call_flags(ast: &Ast, node: NodeId) -> bool {
+    match node.get_token(ast) {
+        Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT => true,
+        Token::FUNCTION => false,
+        _ => {
+            let mut child = node.get_first_child(ast);
+            while let Some(c) = child {
+                if expr_reads_call_flags(ast, c) {
+                    return true;
+                }
+                child = c.get_next(ast);
+            }
+            false
+        }
+    }
+}
+
+/// Rust-only (performance divergence): whether `NodeUtil::evaluates_to_local_value` on `value`
+/// reaches a `Token::NEW` node (the only case where `evaluates_to_local_value` reads
+/// `SIDE_EFFECT_FLAGS`).
+fn expr_reads_new_flags(ast: &Ast, value: NodeId) -> bool {
+    match value.get_token(ast) {
+        Token::NEW => true,
+        Token::COMMA => expr_reads_new_flags(ast, value.get_last_child(ast).unwrap()),
+        Token::CAST => expr_reads_new_flags(ast, value.get_first_child(ast).unwrap()),
+        Token::AND | Token::OR | Token::COALESCE => {
+            expr_reads_new_flags(ast, value.get_first_child(ast).unwrap())
+                || expr_reads_new_flags(ast, value.get_last_child(ast).unwrap())
+        }
+        Token::HOOK => {
+            expr_reads_new_flags(ast, value.get_second_child(ast).unwrap())
+                || expr_reads_new_flags(ast, value.get_last_child(ast).unwrap())
+        }
+        _ => false,
     }
 }
 

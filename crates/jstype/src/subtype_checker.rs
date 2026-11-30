@@ -252,7 +252,7 @@ impl SubtypeChecker {
             return self.is_subtype_dispatching(reg, ast, subtype, referenced);
         }
         if let Some(union) = subtype.to_maybe_union_type(reg) {
-            for sub in crate::union_type::get_alternates(union, reg, ast)
+            for sub in crate::union_type::get_alternates_inline(union, reg, ast)
                 .iter()
                 .copied()
             {
@@ -262,7 +262,7 @@ impl SubtypeChecker {
             }
             return true;
         } else if let Some(union) = supertype.to_maybe_union_type(reg) {
-            for sup in crate::union_type::get_alternates(union, reg, ast)
+            for sup in crate::union_type::get_alternates_inline(union, reg, ast)
                 .iter()
                 .copied()
             {

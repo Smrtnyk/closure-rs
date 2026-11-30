@@ -25,7 +25,7 @@ use crate::evaluation_order::EvaluationOrder;
 use crate::node_traversal::has_traversal_handler;
 use crate::node_util::NodeUtil;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -155,6 +155,72 @@ enum Nested {
     Declaring,
 }
 
+/// Rust-only (performance divergence): reusable per-thread spelling->slot table for
+/// `FunctionBodySites::collect_sites`. Functions with at most `INLINE_NAMES` distinct spellings
+/// scan a small Vec directly without hashing or clearing a hash table; larger functions spill into
+/// a reused `LookupMap` (single-indirection `hashbrown`, capped in capacity on return).
+#[derive(Default)]
+struct NameTable {
+    inline_names: Vec<JsString>,
+    first_nodes: Vec<NodeId>,
+    spilled: LookupMap<JsString, u32>,
+    is_spilled: bool,
+}
+
+impl NameTable {
+    const INLINE_NAMES: usize = 8;
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_names.clear();
+        self.first_nodes.clear();
+        if self.is_spilled {
+            if self.spilled.capacity() > 256 {
+                self.spilled = LookupMap::with_capacity(64);
+            } else {
+                self.spilled.clear();
+            }
+            self.is_spilled = false;
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.first_nodes.len()
+    }
+
+    #[inline]
+    fn intern(&mut self, spelling: &JsString, node: NodeId) -> Option<u32> {
+        if !self.is_spilled {
+            for (i, existing) in self.inline_names.iter().enumerate() {
+                if existing == spelling {
+                    return Some(i as u32);
+                }
+            }
+            let slot = self.first_nodes.len() as u32;
+            if self.inline_names.len() < Self::INLINE_NAMES {
+                self.inline_names.push(spelling.clone());
+                self.first_nodes.push(node);
+                return Some(slot);
+            }
+            self.is_spilled = true;
+            for (i, existing) in self.inline_names.drain(..).enumerate() {
+                self.spilled.insert(existing, i as u32);
+            }
+            self.spilled.insert(spelling.clone(), slot);
+            self.first_nodes.push(node);
+            return Some(slot);
+        }
+        if let Some(&slot) = self.spilled.get(spelling) {
+            return Some(slot);
+        }
+        let slot = u32::try_from(self.first_nodes.len()).ok()?;
+        self.spilled.insert(spelling.clone(), slot);
+        self.first_nodes.push(node);
+        Some(slot)
+    }
+}
+
 impl FunctionBodySites {
     fn collect(ast: &Ast, body: NodeId) -> Option<Self> {
         Self::collect_in_mode(ast, body, false)
@@ -172,15 +238,18 @@ impl FunctionBodySites {
 
     fn collect_in_mode(ast: &Ast, body: NodeId, delegate: bool) -> Option<Self> {
         thread_local! {
-            /// Rust-only (performance divergence): the buffer the sites of a body are collected
-            /// in, kept between bodies so that it does not grow by doubling for each one; the
-            /// sites are copied out at their exact size.
-            static SITES: std::cell::Cell<Vec<Site>> = const { std::cell::Cell::new(Vec::new()) };
+            /// Rust-only (performance divergence): the buffers the sites and spellings of a body
+            /// are collected in, kept between bodies so that they do not grow by doubling for
+            /// each one; the outputs are copied out at their exact size.
+            static SCRATCH: std::cell::Cell<Option<(Vec<Site>, NameTable)>> =
+                const { std::cell::Cell::new(None) };
         }
-        let mut sites = SITES.take();
+        let (mut sites, mut names) = SCRATCH.take().unwrap_or_default();
         sites.clear();
-        let collected = Self::collect_sites(ast, body, delegate, &mut sites);
-        SITES.set(sites);
+        names.clear();
+        let collected = Self::collect_sites(ast, body, delegate, &mut names, &mut sites);
+        names.clear();
+        SCRATCH.set(Some((sites, names)));
         collected
     }
 
@@ -188,12 +257,12 @@ impl FunctionBodySites {
         ast: &Ast,
         body: NodeId,
         delegate: bool,
+        names: &mut NameTable,
         sites: &mut Vec<Site>,
     ) -> Option<Self> {
-        let mut names = IndexMap::default();
         let mut child = body.get_first_child(ast);
         while let Some(n) = child {
-            if !Self::collect_node(ast, n, body, Nested::No, delegate, &mut names, sites) {
+            if !Self::collect_node(ast, n, body, Nested::No, delegate, names, sites) {
                 return None;
             }
             child = n.get_next(ast);
@@ -208,7 +277,7 @@ impl FunctionBodySites {
                 .iter()
                 .any(|site| matches!(site.decode(), SiteKind::Delegate(_)));
         Some(Self {
-            first_names: names.into_values().collect(),
+            first_names: names.first_nodes.as_slice().into(),
             sites: sites.as_slice().into(),
             declares_in_nested_scopes,
             nested_names_escape,
@@ -347,13 +416,13 @@ impl FunctionBodySites {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_node<'a>(
-        ast: &'a Ast,
+    fn collect_node(
+        ast: &Ast,
         n: NodeId,
         parent: NodeId,
         nested: Nested,
         delegate: bool,
-        names: &mut IndexMap<&'a JsString, NodeId>,
+        names: &mut NameTable,
         sites: &mut Vec<Site>,
     ) -> bool {
         let token = n.get_token(ast);
@@ -445,12 +514,12 @@ impl FunctionBodySites {
                 // The ordinary walk validates malformed public NAME nodes at their visit.
                 return false;
             };
-            let name = names.entry(spelling);
-            let slot = u32::try_from(name.index()).ok();
-            let Some(site) = slot.and_then(|s| Site::reference(n, s)) else {
+            let Some(site) = names
+                .intern(spelling, n)
+                .and_then(|s| Site::reference(n, s))
+            else {
                 return false;
             };
-            name.or_insert(n);
             sites.push(site);
         }
         if sites.len() == content_start {
@@ -740,12 +809,16 @@ mod tests {
         let new = other.new_string_with_token(Token::NAME, "y");
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = &mut compiler.ast[new];
+                compiler
+                    .ast
+                    .swap_node_payload_for_testing(new, &mut other, new);
             }))
             .is_err()
         );
         assert_eq!(count(&mut compiler), 1);
-        std::mem::swap(&mut compiler.ast[b], &mut other[new]);
+        compiler
+            .ast
+            .swap_node_payload_for_testing(b, &mut other, new);
         assert_eq!(count(&mut compiler), 2);
         b.set_string(&mut compiler.ast, "x");
         compiler.ast.take_changed_nodes(&mut changes);
@@ -758,7 +831,9 @@ mod tests {
         std::mem::swap(&mut compiler.ast, &mut replacement);
         assert_eq!(count(&mut compiler), 2);
         let malformed = other.new_node(Token::EMPTY);
-        std::mem::swap(&mut compiler.ast[b], &mut other[malformed]);
+        compiler
+            .ast
+            .swap_node_payload_for_testing(b, &mut other, malformed);
         assert!(FunctionReferenceCache::sites(&mut compiler, root).is_none());
     }
 }

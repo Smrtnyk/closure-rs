@@ -28,7 +28,7 @@ use crate::node_util::NodeUtil;
 use crate::parallel_parse::parallel_thread_count;
 use crate::scope::ScopeId;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -602,6 +602,29 @@ impl ReferenceMap {
     }
 }
 
+enum SmallRefList {
+    One(NodeId),
+    Many(Vec<NodeId>),
+}
+
+impl SmallRefList {
+    #[inline]
+    fn push(&mut self, n: NodeId) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, n]),
+            Self::Many(v) => v.push(n),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+}
+
 /// Rust-only (performance divergence): direct read-only `&Ast` walker for
 /// `ReferenceMapBuildingCallback`. Only builds `global_scope` (reusing `SyntacticScopeCache`,
 /// avoiding creating local scopes across the whole AST) and fans out independent script chunks
@@ -620,6 +643,8 @@ struct ReferenceMapBuilder<'a> {
     /// Rust-only (performance divergence): when set, the references of the walked unit are
     /// recorded here, names before the global-name filter (`UnitReferenceCache`).
     recording: Option<UnitReferences>,
+    rec_names: IndexMap<JsString, SmallRefList>,
+    rec_props: IndexMap<JsString, SmallRefList>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -643,6 +668,40 @@ static UNIT_CACHE_MODE: std::sync::LazyLock<UnitCacheMode> = std::sync::LazyLock
 /// script, or a whole script) contributes to the reference map, with what it read beyond the
 /// tree's structure. Java walks the whole program in every `OptimizeCalls` run; the optimization
 /// loop runs it several times, and most statements are unchanged in between.
+/// Rust-only (performance divergence): references grouped by distinct spelling in exact first-seen
+/// order within a unit, stored as two flat boxed slices (`keys` + `nodes`). Merging a unit into
+/// the run's `ReferenceMap` probes each distinct name once per unit and appends its slice with
+/// `extend_from_slice`, preserving exact `IndexMap` key insertion order and `Vec<NodeId>` order.
+#[derive(Default, PartialEq)]
+struct GroupedRefs {
+    keys: Box<[(JsString, u32, u32)]>,
+    nodes: Box<[NodeId]>,
+}
+
+impl GroupedRefs {
+    fn drain_small_map(map: &mut IndexMap<JsString, SmallRefList>) -> Self {
+        if map.is_empty() {
+            return Self::default();
+        }
+        let total_nodes: usize = map.values().map(SmallRefList::len).sum();
+        let mut keys = Vec::with_capacity(map.len());
+        let mut nodes = Vec::with_capacity(total_nodes);
+        for (k, v) in map.drain(..) {
+            let start = nodes.len() as u32;
+            match v {
+                SmallRefList::One(n) => nodes.push(n),
+                SmallRefList::Many(v) => nodes.extend_from_slice(&v),
+            }
+            let end = nodes.len() as u32;
+            keys.push((k, start, end));
+        }
+        Self {
+            keys: keys.into_boxed_slice(),
+            nodes: nodes.into_boxed_slice(),
+        }
+    }
+}
+
 #[derive(Default, PartialEq)]
 struct UnitReferences {
     /// The unit's script argument of the walk.
@@ -652,10 +711,10 @@ struct UnitReferences {
     /// of them (a function is a change scope of its own; a function added later changes the
     /// change scope it is added to).
     stamps: Vec<(NodeId, u32)>,
-    /// `maybe_add_name_reference(name_node, n)`: the name and `n`, before the global-name filter.
-    names: Vec<(JsString, NodeId)>,
-    /// `maybe_add_prop_reference` calls that passed the extern-property filter.
-    props: Vec<(JsString, NodeId)>,
+    /// `maybe_add_name_reference(name_node, n)` grouped by spelling, before the global-name filter.
+    names: GroupedRefs,
+    /// `maybe_add_prop_reference` calls that passed the extern-property filter, grouped by spelling.
+    props: GroupedRefs,
     /// Every `is_quoted_string_key` read and its result (a property, not the structure).
     quoted: Vec<(NodeId, bool)>,
 }
@@ -666,29 +725,29 @@ struct UnitReferences {
 pub(crate) struct UnitReferenceCache {
     /// The extern-property set the props were filtered with (None: none was set).
     extern_props: Option<std::sync::Arc<IndexSet<JsString>>>,
-    units: IndexMap<NodeId, std::sync::Arc<UnitReferences>>,
+    units: LookupMap<NodeId, std::sync::Arc<UnitReferences>>,
     /// Rust-only (performance divergence): the reference map of the last run, whose list of a
     /// name sizes that name's list in the next run (a list that grows by doubling copies itself
     /// each time; most lists change little between runs). Only capacity depends on it.
     previous: Option<ReferenceMap>,
 }
 
-/// `ReferenceMap::add_reference`, where a name's new list takes the size of its list in
-/// `previous` (see `UnitReferenceCache::previous`).
-fn add_reference_sized(
+/// `ReferenceMap::add_reference` for a pre-grouped slice of `NodeId`s, sized from `previous` and
+/// borrowing `name` on occupied entries without cloning `JsString`.
+#[inline]
+fn add_references_sized(
     data: &mut IndexMap<JsString, Vec<NodeId>>,
     previous: Option<&IndexMap<JsString, Vec<NodeId>>>,
     name: &JsString,
-    n: NodeId,
+    slice: &[NodeId],
 ) {
-    match data.entry(name.clone()) {
-        indexmap::map::Entry::Occupied(refs) => refs.into_mut().push(n),
-        indexmap::map::Entry::Vacant(slot) => {
-            let size = previous.and_then(|p| p.get(name)).map_or(0, Vec::len);
-            let mut refs = Vec::with_capacity(size.max(4));
-            refs.push(n);
-            slot.insert(refs);
-        }
+    if let Some(refs) = data.get_mut(name) {
+        refs.extend_from_slice(slice);
+    } else {
+        let size = previous.and_then(|p| p.get(name)).map_or(0, Vec::len);
+        let mut refs = Vec::with_capacity(size.max(slice.len()).max(4));
+        refs.extend_from_slice(slice);
+        data.insert(name.clone(), refs);
     }
 }
 
@@ -812,6 +871,8 @@ impl ReferenceMapBuilder<'_> {
                     names: std::mem::take(&mut references.names),
                     props: std::mem::take(&mut references.props),
                     recording: None,
+                    rec_names: IndexMap::default(),
+                    rec_props: IndexMap::default(),
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     for &(unit, script) in &units {
@@ -872,6 +933,8 @@ impl ReferenceMapBuilder<'_> {
                         names: IndexMap::default(),
                         props: IndexMap::default(),
                         recording: None,
+                        rec_names: IndexMap::default(),
+                        rec_props: IndexMap::default(),
                     };
                     let res = catch_unwind(AssertUnwindSafe(|| {
                         for &(unit, script) in *slice {
@@ -985,8 +1048,8 @@ impl ReferenceMapBuilder<'_> {
                 cache.units.get(unit).map_or([0; 4], |entry| {
                     [
                         entry.stamps.len(),
-                        entry.names.len(),
-                        entry.props.len(),
+                        entry.names.keys.len(),
+                        entry.props.keys.len(),
                         entry.quoted.len(),
                     ]
                 })
@@ -1006,12 +1069,22 @@ impl ReferenceMapBuilder<'_> {
         }
         let walk_unit = |ast: &Ast,
                          coding_convention: &dyn CodingConvention,
-                         i: usize|
+                         i: usize,
+                         rec_names: &mut IndexMap<JsString, SmallRefList>,
+                         rec_props: &mut IndexMap<JsString, SmallRefList>|
          -> Result<UnitReferences, WalkFailure> {
             let (unit, script) = units[i];
             let [stamps, names, props, quoted] = previous_sizes[i];
             let mut stamps = Vec::with_capacity(stamps.max(1));
             stamps.push((unit, 0));
+            rec_names.clear();
+            rec_props.clear();
+            if rec_names.capacity() < names {
+                rec_names.reserve(names - rec_names.len());
+            }
+            if rec_props.capacity() < props {
+                rec_props.reserve(props - rec_props.len());
+            }
             let mut builder = ReferenceMapBuilder {
                 ast,
                 coding_convention,
@@ -1026,19 +1099,29 @@ impl ReferenceMapBuilder<'_> {
                 recording: Some(UnitReferences {
                     script,
                     stamps,
-                    names: Vec::with_capacity(names),
-                    props: Vec::with_capacity(props),
+                    names: GroupedRefs::default(),
+                    props: GroupedRefs::default(),
                     quoted: Vec::with_capacity(quoted),
                 }),
+                rec_names: std::mem::take(rec_names),
+                rec_props: std::mem::take(rec_props),
             };
-            match catch_unwind(AssertUnwindSafe(|| builder.walk_node(unit, true))) {
-                Ok(()) => Ok(builder.recording.take().unwrap()),
+            let result = match catch_unwind(AssertUnwindSafe(|| builder.walk_node(unit, true))) {
+                Ok(()) => {
+                    let mut rec = builder.recording.take().unwrap();
+                    rec.names = GroupedRefs::drain_small_map(&mut builder.rec_names);
+                    rec.props = GroupedRefs::drain_small_map(&mut builder.rec_props);
+                    Ok(rec)
+                }
                 Err(payload) => Err(WalkFailure {
                     script: builder.current_script,
                     node: builder.current_node,
                     payload,
                 }),
-            }
+            };
+            *rec_names = builder.rec_names;
+            *rec_props = builder.rec_props;
+            result
         };
         let threads = if compiler.ast.node_count() >= 20_000 {
             parallel_thread_count(stale.len(), 2, 8)
@@ -1051,8 +1134,11 @@ impl ReferenceMapBuilder<'_> {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
             if threads <= 1 {
+                let mut rec_names = IndexMap::default();
+                let mut rec_props = IndexMap::default();
                 for (slot, &i) in fresh.iter_mut().zip(&stale) {
-                    let result = walk_unit(ast, coding_convention, i);
+                    let result =
+                        walk_unit(ast, coding_convention, i, &mut rec_names, &mut rec_props);
                     let failed = result.is_err();
                     *slot = Some(result);
                     if failed {
@@ -1068,9 +1154,17 @@ impl ReferenceMapBuilder<'_> {
                     threads,
                     &slices,
                     |_idx, slice| {
+                        let mut rec_names = IndexMap::default();
+                        let mut rec_props = IndexMap::default();
                         let mut out = Vec::with_capacity(slice.len());
                         for &i in *slice {
-                            let result = walk_unit(ast, coding_convention, i);
+                            let result = walk_unit(
+                                ast,
+                                coding_convention,
+                                i,
+                                &mut rec_names,
+                                &mut rec_props,
+                            );
                             let failed = result.is_err();
                             out.push(result);
                             if failed {
@@ -1124,16 +1218,28 @@ impl ReferenceMapBuilder<'_> {
         let mut props = std::mem::take(&mut references.props);
         let previous = cache.previous.take();
         for entry in entries.iter().flatten() {
-            for (name, n) in &entry.names {
+            let name_nodes = &entry.names.nodes;
+            for (name, start, end) in &entry.names.keys {
                 let h = name.hash_code() as usize;
                 if (global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
                     && global_names.contains(name)
                 {
-                    add_reference_sized(&mut names, previous.as_ref().map(|p| &p.names), name, *n);
+                    add_references_sized(
+                        &mut names,
+                        previous.as_ref().map(|p| &p.names),
+                        name,
+                        &name_nodes[*start as usize..*end as usize],
+                    );
                 }
             }
-            for (name, n) in &entry.props {
-                add_reference_sized(&mut props, previous.as_ref().map(|p| &p.props), name, *n);
+            let prop_nodes = &entry.props.nodes;
+            for (name, start, end) in &entry.props.keys {
+                add_references_sized(
+                    &mut props,
+                    previous.as_ref().map(|p| &p.props),
+                    name,
+                    &prop_nodes[*start as usize..*end as usize],
+                );
             }
         }
         drop(previous);
@@ -1259,8 +1365,12 @@ impl ReferenceMapBuilder<'_> {
     #[inline]
     fn maybe_add_name_reference(&mut self, name_node: NodeId, n: NodeId) {
         let name = name_node.get_string_ref(self.ast);
-        if let Some(recording) = &mut self.recording {
-            recording.names.push((name.clone(), n));
+        if self.recording.is_some() {
+            if let Some(refs) = self.rec_names.get_mut(name) {
+                refs.push(n);
+            } else {
+                self.rec_names.insert(name.clone(), SmallRefList::One(n));
+            }
             return;
         }
         let h = name.hash_code() as usize;
@@ -1268,7 +1378,11 @@ impl ReferenceMapBuilder<'_> {
             return;
         }
         if self.global_names.contains(name) {
-            ReferenceMap::add_reference(&mut self.names, name.clone(), n);
+            if let Some(refs) = self.names.get_mut(name) {
+                refs.push(n);
+            } else {
+                self.names.insert(name.clone(), vec![n]);
+            }
         }
     }
 
@@ -1276,11 +1390,19 @@ impl ReferenceMapBuilder<'_> {
     #[inline]
     fn maybe_add_prop_reference(&mut self, name: &JsString, n: NodeId) {
         if self.consider_externs || !self.extern_props.contains(name) {
-            if let Some(recording) = &mut self.recording {
-                recording.props.push((name.clone(), n));
+            if self.recording.is_some() {
+                if let Some(refs) = self.rec_props.get_mut(name) {
+                    refs.push(n);
+                } else {
+                    self.rec_props.insert(name.clone(), SmallRefList::One(n));
+                }
                 return;
             }
-            ReferenceMap::add_reference(&mut self.props, name.clone(), n);
+            if let Some(refs) = self.props.get_mut(name) {
+                refs.push(n);
+            } else {
+                self.props.insert(name.clone(), vec![n]);
+            }
         }
     }
 

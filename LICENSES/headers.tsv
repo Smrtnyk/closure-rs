@@ -458,6 +458,7 @@ crates/jscomp/src/remove_cast_nodes.rs	db2b101e39498532	Apache-2.0	closure:src/c
 crates/jscomp/src/remove_property_renaming_calls.rs	12351f242732af98	Apache-2.0	closure:src/com/google/javascript/jscomp/RemovePropertyRenamingCalls.java; closure:src/com/google/javascript/jscomp/NodeTraversal.java
 crates/jscomp/src/remove_unnecessary_synthetic_externs.rs	152798533cd13d3a	Apache-2.0	closure:src/com/google/javascript/jscomp/RemoveUnnecessarySyntheticExterns.java
 crates/jscomp/src/remove_unused_code.rs	a3678f24e240f423	Apache-2.0	closure:src/com/google/javascript/jscomp/RemoveUnusedCode.java; guava:com/google/common/collect/HashMultimap.java; guava:com/google/common/collect/AbstractMapBasedMultimap.java
+crates/jscomp/src/remove_unused_code/parallel_leaf.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/remove_unused_code_jdk.rs	4c8a7f4dc1f45a87	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/util/HashMap.java
 crates/jscomp/src/remove_weak_sources.rs	1de936ada9ea6e4e	Apache-2.0	closure:src/com/google/javascript/jscomp/RemoveWeakSources.java
 crates/jscomp/src/rename_labels.rs	6244fed259dddd30	Apache-2.0	closure:src/com/google/javascript/jscomp/RenameLabels.java

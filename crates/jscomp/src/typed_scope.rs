@@ -600,8 +600,9 @@ impl TypedScope {
             // The current scope was checked above.
             return arena.find_declared_var(parent, name).0;
         }
-        let root_name = name.substring(0, dot as usize);
-        if ImplicitVar::of(&root_name).is_some() {
+        let root_units = &name.as_units()[..dot as usize];
+        if ImplicitVar::of_units(root_units).is_some() {
+            let root_name = JsString::from_slice(root_units);
             let owner = abstract_scope_get_var(self, compiler, &root_name).map_or_else(
                 || self.get_global_scope(compiler),
                 |var| var.get_scope(compiler),
@@ -609,7 +610,8 @@ impl TypedScope {
             return owner.get_own_slot(compiler, name);
         }
 
-        let (root_var, last_scope) = arena.find_declared_var(self, &root_name);
+        let (root_var, last_scope) = arena
+            .find_declared_var_units(self, closure_rhino::js_string::UnitsKey::new(root_units));
         // An undeclared root uses the global scope. When found, the slot's live owner may
         // differ from the scope where the binding was encountered.
         let owner = root_var.map_or(last_scope, |var| {
@@ -620,6 +622,35 @@ impl TypedScope {
             .vars
             .get(name)
             .copied()
+    }
+
+    /// Rust-only (performance divergence): `get_var` for the root prefix of a qualified name
+    /// without allocating a temporary substring `JsString`.
+    pub(crate) fn get_var_of_root(
+        self,
+        compiler: &mut AbstractCompiler,
+        name: &JsString,
+    ) -> Option<TypedVar> {
+        let dot = name.index_of_char(u16::from(b'.'));
+        if dot < 0 {
+            return self.get_var_by_ref(compiler, name);
+        }
+        let root_units = &name.as_units()[..dot as usize];
+        let arena = TypedScopeArena::read(compiler);
+        let key = closure_rhino::js_string::UnitsKey::new(root_units);
+        if let Some(&var) = arena.scopes[self.index()]
+            .abstract_scope
+            .vars
+            .get_units(key)
+        {
+            return Some(var);
+        }
+        if ImplicitVar::of_units(root_units).is_some() {
+            let root_name = JsString::from_slice(root_units);
+            return abstract_scope_get_var(self, compiler, &root_name);
+        }
+        let parent = self.get_parent(compiler)?;
+        arena.find_declared_var_units(parent, key).0
     }
 
     // port: TypedScope#getTypeThroughNamespace
@@ -977,6 +1008,23 @@ impl TypedScopeArena {
         }
     }
 
+    fn find_declared_var_units(
+        &self,
+        mut scope: TypedScope,
+        key: closure_rhino::js_string::UnitsKey<'_>,
+    ) -> (Option<TypedVar>, TypedScope) {
+        loop {
+            let data = &self.scopes[scope.index()];
+            if let Some(&var) = data.abstract_scope.vars.get_units(key) {
+                return (Some(var), scope);
+            }
+            let Some(parent) = data.parent else {
+                return (None, scope);
+            };
+            scope = parent;
+        }
+    }
+
     // port: AbstractScope#getOwnSlot
     /// Rust-only read-only twin (see `TypedScopeView`): implicit vars only once materialised.
     fn view_get_own_slot(&self, scope: TypedScope, name: &JsString) -> Option<TypedVar> {
@@ -1107,14 +1155,15 @@ impl TypedScopeView {
         name: &JsString,
     ) {
         let dot = name.index_of_char(u16::from(b'.'));
-        let root_name = if dot < 0 {
-            name.clone()
+        let root_units = if dot < 0 {
+            name.as_units()
         } else {
-            name.substring(0, dot as usize)
+            &name.as_units()[..dot as usize]
         };
-        let Some(implicit) = ImplicitVar::of(&root_name) else {
+        let Some(implicit) = ImplicitVar::of_units(root_units) else {
             return;
         };
+        let root_key = closure_rhino::js_string::UnitsKey::new(root_units);
         let owner = self.read(reg, |arena| {
             if dot >= 0 && arena.view_get_own_slot(self.scope, name).is_some() {
                 return None;
@@ -1123,7 +1172,7 @@ impl TypedScopeView {
             let mut scope = Some(self.scope);
             while let Some(s) = scope {
                 let data = &arena.scopes[s.index()];
-                if data.abstract_scope.vars.contains_key(&root_name)
+                if data.abstract_scope.vars.contains_units(root_key)
                     || data.abstract_scope.implicit_vars.contains_key(&implicit)
                 {
                     return None;

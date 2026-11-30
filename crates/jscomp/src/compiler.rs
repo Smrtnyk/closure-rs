@@ -1041,6 +1041,29 @@ impl Compiler {
             self.parser_config.as_ref().unwrap().clone()
         }
     }
+    /// Rust-only (performance divergence): the configuration `get_parser_config` returns for
+    /// `context`, computed from the current options without caching it
+    /// (`parallel_parse::start_early`).
+    pub(crate) fn uncached_parser_config(
+        &self,
+        context: crate::abstract_compiler::ConfigContext,
+    ) -> closure_parsing::config::Config {
+        use closure_parsing::config::{LanguageMode as Mode, StrictMode};
+        let config_language_mode =
+            self.get_parser_config_language_mode(self.get_options().get_language_in());
+        let strict_mode = if self.get_options().expect_strict_mode_input() {
+            StrictMode::STRICT
+        } else {
+            StrictMode::SLOPPY
+        };
+        if context == crate::abstract_compiler::ConfigContext::EXTERNS
+            && config_language_mode == Mode::ECMASCRIPT3
+        {
+            self.create_config(Mode::ECMASCRIPT5, strict_mode)
+        } else {
+            self.create_config(config_language_mode, strict_mode)
+        }
+    }
     // port: Compiler#createConfig
     pub fn create_config(
         &self,
@@ -1487,6 +1510,9 @@ impl Compiler {
             }
         }
         self.fill_empty_chunks();
+        // Rust-only (performance divergence): parse workers start here, while the compiler thread
+        // still initializes (crates/DESIGN.md, "Performance divergences").
+        crate::parallel_parse::start_early(self);
         self.comments_per_file.clear();
         self.init_based_on_options();
         self.init_inputs_by_id_map();
@@ -2218,13 +2244,7 @@ impl Compiler {
     fn new_tracer(&self, pass_name: &str) -> crate::tracer::Tracer {
         let comment = format!(
             "{pass_name}{}",
-            if self
-                .change_tracker
-                .get_recent_change()
-                .lock()
-                .unwrap()
-                .has_code_changed()
-            {
+            if self.change_tracker.get_recent_change().has_code_changed() {
                 " on recently changed AST"
             } else {
                 ""
@@ -3583,7 +3603,7 @@ impl Compiler {
                     .unwrap()
                     .insert(input.get_source_file().get_name().into(), n);
             }
-            crate::parallel_parse::finish(self);
+            crate::parallel_parse::finish_unless_early(self);
             self.extern_node_count = self.ast.node_count();
             if self
                 .get_options()

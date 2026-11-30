@@ -2075,3 +2075,79 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   property list is walked by reference), `template_type_map_ref` in `getTypeParameters` and a
   prototype's construction check, `AmbiguateProperties::get_color`, a GlobalNamespace name's
   base name, the chunk passed to `maybeHandlePrototypePrefix`.
+- `rhino/fast_hash.rs`, `Cargo.toml`, `rhino/Cargo.toml`, `rhino/node.rs`, `jscomp/remove_unused_code.rs`,
+  `jscomp/make_declared_names_unique.rs`, `jscomp/reference_collector/function_body.rs`,
+  `jscomp/syntactic_scope_cache.rs`: `LookupMap`/`LookupSet` wrap `hashbrown` with `FastBuildHasher`
+  and `inline-more`, exposing no iteration API so lookup-only tables avoid `IndexMap`'s second
+  indirection while keeping deterministic output. `FunctionBodySites::collect_sites` reuses a
+  per-thread inline+spilled `NameTable` alongside `SITES`; `ContextualRenameInverter` uses
+  `LookupMap`/`LookupSet`, borrows node spellings, and interns renamed names once before updating
+  references; `RemoveUnusedCode` guards `polyfills` lookups with a 64-bit hash-bit mask.
+- `rhino/js_string.rs`, `rhino/node.rs`, `rhino/node/snapshot.rs`: interned `JsString` entries
+  keep a 24-bit pool ID in `Repr::Interned`'s three padding bytes (preserving the 24-byte layout)
+  mapped to a permanent `&'static JsString` handle, and `PartialEq` is `#[inline]` comparing
+  interned data pointers with a cold non-interned fallback. `Ast` replaces its 32-byte `NodeData`
+  array with 8-byte `Ast::strings: Vec<Option<&'static JsString>>`, 8-byte `Ast::props`, sparse
+  `Ast::other_kinds` for non-string payloads, and a 3-bit `NodeKindTag` packed into the top 3 bits
+  of `NodeLinks::subtree_size_and_kind` (keeping `NodeLinks` 20 bytes and 13-bit cached subtree
+  sizes up to 8190).
+- `rhino/hamt_pmap.rs`, `jscomp/linked_flow_scope.rs`, `jscomp/flow_scope.rs`,
+  `jscomp/type_inference.rs`: `HamtNode::children` uses `Option<Arc<[Arc<HamtNode<K, V>>]>>` so
+  leaf nodes make no empty-slice heap allocation; `LinkedFlowScope` stores per-scope slot maps
+  (`HamtPMap<JsString, Option<TypeId>>`) and `FlowSlot::Overlay(OverlaySlot)` by value instead of
+  wrapping each overlay scope and slot in an `Arc`; `LatticeEquals::lattice_equals` downcasts the
+  borrowed `dyn FlowScope` without cloning an `Arc`.
+- `jscomp/syntactic_scope_cache.rs`, `jscomp/remove_unused_code.rs`, `jscomp/inline_variables.rs`,
+  `jscomp/inline_object_literals.rs`, `jscomp/inline_functions.rs`,
+  `jscomp/inline_and_collapse_properties.rs`, `jscomp/flow_sensitive_inline_variables.rs`:
+  `SyntacticScopeCache::record_changes` propagates sparse `nested_stamps` / `nested_flag_stamps`
+  for strict ancestors above changed `FUNCTION`/`SCRIPT` boundaries, making `DeepFunctionStamp` a
+  `Copy` `(u32, u32)` checked in O(1) without walking subtrees and eliminating `nested_stamps` and
+  `MAX_LEAF_NESTED_STAMPS` from `RemoveUnusedCode::LeafFunctionSummary`.
+- `jscomp/node_traversal.rs`: `traverse_branch_static` recurses directly instead of through
+  `WalkBranch::walk_branch` and reuses the token loaded for `createsBlockScope` when checking
+  `is_block`. `jstype/template_type_replacer.rs` and `jscomp/inline_properties.rs` use `swap_remove`
+  on their non-iterated cycle-detection sets.
+- `rhino/rhino_string_pool.rs`, `jscomp/graph/linked_directed_graph.rs`,
+  `jscomp/graph/linked_undirected_graph.rs`, `jscomp/reference_collector/clean_subtree.rs`,
+  `jscomp/inline_variables.rs`, `jscomp/inline_object_literals.rs`,
+  `jscomp/flow_sensitive_inline_variables.rs`: `RhinoStringPool` shards and parse-worker caches use
+  flat `hashbrown::HashTable<JsString>`; `LinkedDirectedGraph`/`LinkedUndirectedGraph` index nodes
+  in `LookupMap` while iterating `node_arena` in exact insertion order; `CleanSubtreeCache` uses
+  `LookupMap` and O(1) `DeepFunctionStamp` (dropping `NestedStamps`); `HandledVarAnalyses` and the
+  inliner clean-function caches use `LookupMap`.
+- `rhino/js_string.rs` (`UnitsKey`), `jscomp/var_map.rs`, `jscomp/abstract_scope.rs`,
+  `jscomp/typed_scope.rs`, `jscomp/linked_flow_scope.rs`, `jstype/union_type.rs`
+  (`UnionAlternates`): `UnitsKey` lets `TypedScope::get_var_by_ref` and `LinkedFlowScope` look up
+  the root of a qualified name directly by `&[u16]` slice without allocating a substring `JsString`;
+  `FlowScopeJoinOp::join_flow` borrows `self.result` and `input` when joining; `get_alternates_inline`
+  (`UnionAlternates`) returns up to 4 union alternates inline on the stack in hot read-only loops
+  instead of cloning `Arc<Vec<TypeId>>` while keeping `UnionType::get_alternates`'s `Arc` identity.
+- `jscomp/remove_unused_code.rs`, `jscomp/syntactic_scope_cache.rs`, `jscomp/check_side_effects.rs`,
+  `jscomp/make_declared_names_unique.rs`: `LeafFunctionSummary` tracks `reads_flags` (set only when
+  `may_have_side_effects` visits a call/new/tagged-template or `evaluates_to_local_value` reaches a
+  `NEW`), so summaries that never read `SIDE_EFFECT_FLAGS`/`JSDOC_INFO` survive in-place flag
+  updates (e.g. `PureFunctionIdentifier`) while `CLOSURE_RS_RUC_CACHE=verify` validates every hit;
+  `may_have_side_effects` borrows `JSDocInfo` via `get_jsdoc_info_ref`; `CheckSideEffects::visit`
+  checks `get_jsdoc_info_ref` before `is_qualified_name` and defers `is_simple_operator` until
+  `!is_result_used`; `ContextualRenamer::get_unique_name` interns generated names once and
+  `ContextualRenameInverter` skips conflict loops in scopes with no renamable variables.
+- `jscomp/remove_unused_code/parallel_leaf.rs`, `jscomp/parallel_parse.rs`: `RemoveUnusedCode`
+  pre-summarizes unsummarized leaf (and bottom-up nested function-expression) `FUNCTION` subtrees
+  on worker threads using only `&Ast` before `drain_worklist` starts, populating the existing
+  `RemoveUnusedCodeCache::summaries` table (including `required_pinned_props` for `this.prop`
+  writes and `polyfill_mask = u128::MAX` for functions verified free of polyfill-matching
+  spellings). Activated on large builds (>= 10 MB of source on Run 1, >= 1,024 changed functions
+  via `SyntacticScopeCache::nodes_changed_since` on later runs) so smaller builds pay zero
+  overhead; switch `CLOSURE_RS_RUC_PARALLEL_PREFILL=off|verify` (`verify` forces prefill and runs
+  `verify_same_summary` on every hit). `Preparser` promotes inputs >= 200 KiB to the front of the
+  worker claim order (descending by size, when not using `ImportQueue`) so large tail files start
+  immediately while `take()` still returns ASTs in exact input order.
+- `jscomp/compiler.rs`, `jscomp/parallel_parse.rs`, `jscomp/optimize_calls.rs`:
+  `parallel_parse::start_early` starts parse workers at the end of `Compiler::init_chunks`
+  (overlapping input parsing with source-map decoding and extern restoration;
+  `CLOSURE_RS_EARLY_PREPARSE=off` restores the old start); `OptimizeCalls::UnitReferences` groups
+  per-unit name and property references into flat `(keys, nodes)` slices on workers
+  (`GroupedRefs`) and stores units in `LookupMap` so the serial merge probes each distinct
+  spelling once per unit without cloning `JsString` on occupied entries
+  (`CLOSURE_RS_OPTIMIZE_CALLS_CACHE=verify`).

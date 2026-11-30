@@ -30,12 +30,13 @@ use crate::{
     scope::ScopeId,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     js_string::JsString,
     jsdoc_info::Builder as JSDocInfoBuilder,
     node::{Ast, NodeId, Prop},
+    rhino_string_pool::RhinoStringPool,
     token::Token,
 };
 use std::{
@@ -557,23 +558,16 @@ impl ContextualRenameInverter {
 
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.VariableInfoStackMap#getOrCreateCurrentVariableInfo
     fn get_or_create_current_variable_info(&mut self, name: &JsString) -> VariableInfoId {
-        let variable_info_stack_is_empty = self
-            .variables_stacked_by_name
-            .get_variable_info_stack(name)
-            .is_empty();
-        if variable_info_stack_is_empty {
-            let variable_info = self.create_undeclared_variable_info(name);
-            self.variables_stacked_by_name
-                .get_variable_info_stack(name)
-                .push(variable_info);
-            variable_info
-        } else {
-            *self
-                .variables_stacked_by_name
-                .get_variable_info_stack(name)
-                .last()
-                .unwrap()
+        if let Some(stack) = self.variables_stacked_by_name.map_of_stacks.get(name)
+            && let Some(&top) = stack.last()
+        {
+            return top;
         }
+        let variable_info = self.create_undeclared_variable_info(name);
+        self.variables_stacked_by_name
+            .get_variable_info_stack(name)
+            .push(variable_info);
+        variable_info
     }
 }
 
@@ -593,10 +587,10 @@ impl Callback for ContextualRenameInverter {
         if !self.scope_context_stack.is_empty() {
             // We're not in the global scope
             if NodeUtil::is_reference_name(t, node) || node.is_import_star(t) {
-                let name = node.get_string(t);
+                let name = node.get_string_ref(t);
                 // Get the corresponding VariableInfo, creating one if we haven't found a
                 // declaration for it.
-                let variable_info = self.get_or_create_current_variable_info(&name);
+                let variable_info = self.get_or_create_current_variable_info(name);
                 // add this reference to the variable
                 self.variable_infos[variable_info.0].add_reference_node(node);
                 // tell the current scope that it references the variable
@@ -631,14 +625,24 @@ impl ScopedCallback for ContextualRenameInverter {
         // Push them onto the variablesByName data structure to make them visible,
         // and store them into a ScopeContext object for the scope we're entering.
         let mut declared_variables_builder = Vec::new();
+        let mut has_renamable_declared = false;
         for var in scope.get_var_iterable(t.get_compiler()) {
             let variable_info = self.create_declared_variable_info(t.get_compiler(), var);
+            if matches!(
+                &self.variable_infos[variable_info.0],
+                VariableInfo::Declared(d) if d.renaming_info.is_some()
+            ) {
+                has_renamable_declared = true;
+            }
             declared_variables_builder.push(variable_info);
             self.variables_stacked_by_name
                 .push_variable_info(&self.variable_infos, variable_info);
         }
-        self.scope_context_stack
-            .push(ScopeContext::new(scope, declared_variables_builder));
+        self.scope_context_stack.push(ScopeContext::new(
+            scope,
+            declared_variables_builder,
+            has_renamable_declared,
+        ));
     }
 
     /// Rename vars for the current scope, and merge any referenced names into the parent scope
@@ -737,22 +741,22 @@ impl RenamingInfo {
         compiler: &mut AbstractCompiler,
         variable_infos: &[VariableInfo],
     ) -> JsString {
-        let mut disallowed_names: IndexSet<JsString> = IndexSet::<_>::default();
+        let mut disallowed_names: LookupSet<&JsString> =
+            LookupSet::with_capacity(self.potential_shadow_variables.len());
         // If we somehow ended up with "arguments$jscomp$..." it's not safe to rename
         // that to "arguments", because that name is special, but it would still be good
         // to simplify its name, if possible. See the note below regarding why we
         // rename variables to something other than their original name.
-        disallowed_names.insert(MakeDeclaredNamesUnique::ARGUMENTS.into());
         for potential_shadow_variable in self.potential_shadow_variables.iter().copied() {
             // NOTE: We need to look up these names immediately before making our rename
             // decision, because some of these variables could themselves have been renamed.
-            let potential_shadow_name = variable_infos[potential_shadow_variable.0]
-                .get_name()
-                .clone();
+            let potential_shadow_name = variable_infos[potential_shadow_variable.0].get_name();
             disallowed_names.insert(potential_shadow_name);
         }
         let mut new_name = self.preferred_name.clone();
-        if disallowed_names.contains(&self.preferred_name) {
+        if self.preferred_name == MakeDeclaredNamesUnique::ARGUMENTS
+            || disallowed_names.contains(&self.preferred_name)
+        {
             // Why are we bothering to find a name other than the original one?
             // The reason is that we would like the final output name to depend more on the
             // shape of the output code than on the process the compiler followed to reach that
@@ -766,7 +770,9 @@ impl RenamingInfo {
             loop {
                 new_name = base_name.concat(&JsString::from(i.to_string()));
                 i += 1;
-                if !disallowed_names.contains(&new_name) {
+                if new_name != MakeDeclaredNamesUnique::ARGUMENTS
+                    && !disallowed_names.contains(&new_name)
+                {
                     break;
                 }
             }
@@ -777,6 +783,9 @@ impl RenamingInfo {
             return self.current_name.clone();
         }
 
+        // Rust-only (performance divergence): intern once before renaming every reference node
+        // so `set_string` takes the interned fast path without re-hashing/locking per reference.
+        let new_name = RhinoStringPool::add_or_get(new_name);
         for reference_node in self.reference_nodes.iter().copied() {
             reference_node.set_string(compiler, new_name.clone());
             // NOTE: This could probably be made more efficient by only reporting after doing all
@@ -897,6 +906,10 @@ impl DeclaredVariableInfo {
 struct ScopeContext {
     scope: ScopeId,
     declared_variable_infos: Vec<VariableInfoId>,
+    /// Rust-only (performance divergence): whether any entry in `declared_variable_infos` has
+    /// `renaming_info.is_some()`, letting `record_potential_conflicts` skip scopes where neither
+    /// the referenced variable nor any declared variable can be renamed.
+    has_renamable_declared: bool,
 
     /// Will be filled with objects for all variables we reference in this scope.
     referenced_variables: IndexSet<VariableInfoId>,
@@ -904,10 +917,15 @@ struct ScopeContext {
 
 impl ScopeContext {
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.ScopeContext#ScopeContext
-    fn new(scope: ScopeId, declared_variable_infos: Vec<VariableInfoId>) -> Self {
+    fn new(
+        scope: ScopeId,
+        declared_variable_infos: Vec<VariableInfoId>,
+        has_renamable_declared: bool,
+    ) -> Self {
         Self {
             scope,
             declared_variable_infos,
+            has_renamable_declared,
             referenced_variables: IndexSet::<_>::default(),
         }
     }
@@ -930,17 +948,35 @@ impl ScopeContext {
         let referenced_variable_declaration_depth =
             variable_infos[referenced_variable.0].get_scope_depth(compiler);
         if this_scope_depth >= referenced_variable_declaration_depth {
-            for declared_variable_info in self.declared_variable_infos.iter().copied() {
-                // NOTE: No need to check whether the 2 variables are actually the same here.
-                // The logic in addPotentialConflict() can do that more efficiently.
+            let ref_renamable = matches!(
+                &variable_infos[referenced_variable.0],
+                VariableInfo::Declared(d) if d.renaming_info.is_some()
+            );
+            if ref_renamable || self.has_renamable_declared {
+                for declared_variable_info in self.declared_variable_infos.iter().copied() {
+                    // NOTE: No need to check whether the 2 variables are actually the same here.
+                    // The logic in addPotentialConflict() can do that more efficiently.
 
-                // The referenced variable must be sure not to "hide behind" another variable
-                // declared between its declaration and the location where it is referenced.
-                add_potential_conflict(variable_infos, referenced_variable, declared_variable_info);
+                    // The referenced variable must be sure not to "hide behind" another variable
+                    // declared between its declaration and the location where it is referenced.
+                    if ref_renamable {
+                        add_potential_conflict(
+                            variable_infos,
+                            referenced_variable,
+                            declared_variable_info,
+                        );
+                    }
 
-                // The declared variable must be sure not to "shadow" a variable declared in its
-                // own or a higher scope, thus preventing the reference from seeing it.
-                add_potential_conflict(variable_infos, declared_variable_info, referenced_variable);
+                    // The declared variable must be sure not to "shadow" a variable declared in its
+                    // own or a higher scope, thus preventing the reference from seeing it.
+                    if self.has_renamable_declared {
+                        add_potential_conflict(
+                            variable_infos,
+                            declared_variable_info,
+                            referenced_variable,
+                        );
+                    }
+                }
             }
             if let Some((parent, grandparents)) = parents.split_last() {
                 parent.record_potential_conflicts(
@@ -958,23 +994,26 @@ impl ScopeContext {
 /// the current `ScopeContext`.
 struct VariableInfoStackMap {
     // Java's Deque stacks push at their head; the head is the last element here.
-    map_of_stacks: IndexMap<JsString, Vec<VariableInfoId>>,
+    map_of_stacks: LookupMap<JsString, Vec<VariableInfoId>>,
 }
 
 impl VariableInfoStackMap {
     // Rust-only constructor (Java field initializer).
     fn new() -> Self {
         Self {
-            map_of_stacks: IndexMap::<_, _>::default(),
+            map_of_stacks: LookupMap::default(),
         }
     }
 
     /// Push a `VariableInfo` onto the stack corresponding to its name.
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.VariableInfoStackMap#pushVariableInfo
     fn push_variable_info(&mut self, variable_infos: &[VariableInfo], info: VariableInfoId) {
-        let name = variable_infos[info.0].get_name().clone();
-        let variable_info_stack = self.get_variable_info_stack(&name);
-        variable_info_stack.push(info);
+        let name = variable_infos[info.0].get_name();
+        if let Some(stack) = self.map_of_stacks.get_mut(name) {
+            stack.push(info);
+        } else {
+            self.map_of_stacks.insert(name.clone(), vec![info]);
+        }
     }
 
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.VariableInfoStackMap#getVariableInfoStack
@@ -993,7 +1032,7 @@ impl VariableInfoStackMap {
         let info = variable_infos.pop().expect("NoSuchElementException");
         if variable_infos.is_empty() {
             // Remove empty stacks, so they can be garbage collected.
-            self.map_of_stacks.shift_remove(name);
+            self.map_of_stacks.remove(name);
         }
         info
     }
@@ -1204,7 +1243,9 @@ impl ContextualRenamer {
         for &d in digits[..len].iter().rev() {
             out.push(d as u16);
         }
-        JsString::from_units(out)
+        // Rust-only (performance divergence): intern once per generated unique name so every
+        // reference renamed to it skips re-interning and shard locks in `set_string`.
+        RhinoStringPool::add_or_get_slice(&out)
     }
 
     // port: MakeDeclaredNamesUnique.ContextualRenamer#reserveName

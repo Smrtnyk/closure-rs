@@ -113,7 +113,7 @@ impl Ast {
         let mut pending = Vec::with_capacity(types.len());
         for (n, t) in types.by_ref() {
             let index = n.arena_index();
-            assert!(index < self.nodes.len());
+            assert!(index < self.links.len());
             max = max.max(index + 1);
             pending.push((index, t));
         }
@@ -137,8 +137,7 @@ impl Ast {
     /// The node's property presence bits (`prop_masks`) and the identity of its property list.
     pub fn prop_state(&self, n: NodeId) -> (u64, usize) {
         let index = n.arena_index();
-        let list = self.nodes[index]
-            .prop_list_head
+        let list = self.props[index]
             .as_ref()
             .map_or(0, |head| std::sync::Arc::as_ptr(head) as usize);
         (self.prop_masks[index], list)
@@ -146,7 +145,7 @@ impl Ast {
 
     /// The kind of the first item of the node's property list and the identity of the rest.
     pub fn prop_list_head_item(&self, n: NodeId) -> Option<(u8, usize)> {
-        let head = self.nodes[n.arena_index()].prop_list_head.as_deref()?;
+        let head = self.props[n.arena_index()].as_deref()?;
         let next = head
             .next
             .as_ref()
@@ -171,7 +170,7 @@ impl Ast {
         digest.feed(u64::from(end - start));
         let mut names = NameDigests::default();
         for index in start as usize..end as usize {
-            if self.prop_masks[index] != 0 || self.nodes[index].prop_list_head.is_some() {
+            if self.prop_masks[index] != 0 || self.props[index].is_some() {
                 digest.feed((index - start as usize) as u64);
                 self.prop_digest_cached(NodeId::from_arena_index(index), rel, digest, &mut names);
             }
@@ -210,7 +209,7 @@ impl Ast {
         for (offset, &index) in loaded.index.iter().enumerate() {
             let slot = start as usize + offset;
             let (list, mask) = &loaded.lists[usize::from(index)];
-            let head = self.nodes[slot].prop_list_head.as_ref();
+            let head = self.props[slot].as_ref();
             let unchanged = self.prop_masks[slot] == *mask
                 && match (head, list) {
                     (None, None) => true,
@@ -249,7 +248,7 @@ impl Ast {
     ) {
         let index = n.arena_index();
         digest.feed(self.prop_masks[index]);
-        let mut item = self.nodes[index].prop_list_head.as_deref();
+        let mut item = self.props[index].as_deref();
         while let Some(current) = item {
             digest.feed(u64::from(current.prop_type));
             match &current.value {

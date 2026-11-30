@@ -285,7 +285,9 @@ impl Callback for CheckSideEffects {
 
         // This no-op statement was there so that JSDoc information could
         // be attached to the name. This check should not complain about it.
-        if n.is_qualified_name(t) && n.get_jsdoc_info_ref(t).is_some() {
+        // Rust-only (performance divergence): check `get_jsdoc_info_ref` first (one array load,
+        // false on ~99% of nodes) before walking `is_qualified_name`.
+        if n.get_jsdoc_info_ref(t).is_some() && n.is_qualified_name(t) {
             return;
         }
 
@@ -303,9 +305,9 @@ impl Callback for CheckSideEffects {
         }
 
         let is_result_used = NodeUtil::is_expression_result_used(t, n);
-        let is_simple_op =
-            NodeUtil::is_simple_operator(t, n) || n.is_get_prop(t) || n.is_get_elem(t);
         if !is_result_used && !n.is_void(t) {
+            let is_simple_op =
+                NodeUtil::is_simple_operator(t, n) || n.is_get_prop(t) || n.is_get_elem(t);
             if is_simple_op || {
                 let analyzer = t.get_compiler().get_ast_analyzer();
                 !analyzer.may_have_side_effects(t.get_compiler(), n)

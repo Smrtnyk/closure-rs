@@ -704,7 +704,7 @@ impl ReplaceCandidates<'_> {
             false
         })();
         // finally
-        self.has_in_supertypes_list_seen_set.shift_remove(sub_ctor);
+        self.has_in_supertypes_list_seen_set.swap_remove(sub_ctor);
         result
     }
 }

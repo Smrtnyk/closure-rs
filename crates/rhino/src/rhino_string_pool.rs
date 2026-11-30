@@ -39,9 +39,9 @@
 //   src/com/google/javascript/rhino/RhinoStringPool.java.
 
 //! Interning pool used by Rhino nodes.
+use crate::fast_hash::HashTable;
 use crate::js_string::JsString;
-use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -50,24 +50,9 @@ pub struct RhinoStringPool;
 // by hash, so that inputs parsed on several threads (jscomp `parallel_parse`) rarely wait for each
 // other; which shard holds a string never matters, only that equal strings share one entry. Entries
 // are never removed: an interned string lives for the rest of the process (see `JsString`).
-// Keep just the canonical object. Lookups borrow its WTF-16 code units, including when
-// the optional reference-counted pool is active.
-#[derive(PartialEq, Eq)]
-struct PoolEntry(JsString);
-
-impl Hash for PoolEntry {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_units().hash(state);
-    }
-}
-
-impl std::borrow::Borrow<[u16]> for PoolEntry {
-    fn borrow(&self) -> &[u16] {
-        self.0.as_units()
-    }
-}
-
-type Interner = crate::fast_hash::IndexMap<PoolEntry, ()>;
+// Each shard and worker cache uses a flat `hashbrown::HashTable` (lookup-only, never iterated) to
+// avoid `IndexMap`'s second indirection.
+type Interner = HashTable<JsString>;
 const SHARD_BITS: usize = 6;
 static INTERNER: OnceLock<Vec<Mutex<Interner>>> = OnceLock::new();
 thread_local! {
@@ -80,6 +65,7 @@ fn refcounted_names() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CLOSURE_RS_REFCOUNTED_NAMES").is_some())
 }
+#[inline]
 fn hash_units(units: &[u16]) -> u64 {
     crate::fast_hash::FastBuildHasher::default().hash_one(units)
 }
@@ -87,7 +73,7 @@ fn hash_units(units: &[u16]) -> u64 {
 fn shard(hash: u64) -> &'static Mutex<Interner> {
     let shards = INTERNER.get_or_init(|| {
         (0..1 << SHARD_BITS)
-            .map(|_| Mutex::new(Interner::default()))
+            .map(|_| Mutex::new(Interner::new()))
             .collect()
     });
     // The table uses low bits for the bucket and high bits for the control tag. Keep
@@ -109,9 +95,8 @@ impl RhinoStringPool {
                 shard(hash)
                     .lock()
                     .unwrap()
-                    .raw_entry_v1()
-                    .from_key_hashed_nocheck(hash, units)
-                    .is_some_and(|(entry, ())| s.ptr_eq(&entry.0))
+                    .find(hash, |entry| entry.as_units() == units)
+                    .is_some_and(|entry| s.ptr_eq(entry))
             })
     }
     // port: RhinoStringPool#addOrGet
@@ -133,17 +118,14 @@ impl RhinoStringPool {
     fn intern_cached(units: &[u16], new: impl FnOnce() -> JsString) -> JsString {
         let hash = hash_units(units);
         THREAD_CACHE.with_borrow_mut(|cache| match cache {
-            Some(cache) => match cache
-                .raw_entry_mut_v1()
-                .from_key_hashed_nocheck(hash, units)
-            {
-                RawEntryMut::Occupied(found) => found.key().0.clone(),
-                RawEntryMut::Vacant(vacant) => {
-                    let s = Self::intern_shared(units, hash, new);
-                    vacant.insert_hashed_nocheck(hash, PoolEntry(s.clone()), ());
-                    s
+            Some(cache) => {
+                if let Some(found) = cache.find(hash, |entry| entry.as_units() == units) {
+                    return found.clone();
                 }
-            },
+                let s = Self::intern_shared(units, hash, new);
+                cache.insert_unique(hash, s.clone(), |entry| hash_units(entry.as_units()));
+                s
+            }
             None => Self::intern_shared(units, hash, new),
         })
     }
@@ -152,7 +134,7 @@ impl RhinoStringPool {
     /// and keeps them alive while `f` runs; it spares a thread that parses many strings (jscomp
     /// `parallel_parse`) a shared lock per string.
     pub fn with_thread_cache<R>(f: impl FnOnce() -> R) -> R {
-        let previous = THREAD_CACHE.replace(Some(Default::default()));
+        let previous = THREAD_CACHE.replace(Some(Interner::new()));
         let result = f();
         THREAD_CACHE.set(previous);
         result
@@ -186,14 +168,12 @@ impl RhinoStringPool {
 
     fn intern_shared(units: &[u16], hash: u64, new: impl FnOnce() -> JsString) -> JsString {
         let mut pool = shard(hash).lock().unwrap();
-        match pool.raw_entry_mut_v1().from_key_hashed_nocheck(hash, units) {
-            RawEntryMut::Occupied(found) => found.key().0.clone(),
-            RawEntryMut::Vacant(vacant) => {
-                let interned = new();
-                vacant.insert_hashed_nocheck(hash, PoolEntry(interned.clone()), ());
-                interned
-            }
+        if let Some(found) = pool.find(hash, |entry| entry.as_units() == units) {
+            return found.clone();
         }
+        let interned = new();
+        pool.insert_unique(hash, interned.clone(), |entry| hash_units(entry.as_units()));
+        interned
     }
     // port: RhinoStringPool#RhinoStringPool
     fn new() -> Self {

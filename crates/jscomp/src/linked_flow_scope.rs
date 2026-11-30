@@ -33,12 +33,18 @@ use closure_jstype::{TypeId, prelude::JSType};
 use closure_rhino::{
     check_not_null, hamt_pmap::HamtPMap, js_string::JsString, jsdoc_info::JSDocInfo, node::NodeId,
 };
-use std::{any::Any, borrow::Cow, sync::Arc};
+use std::{any::Any, sync::Arc};
+
+/// Rust-only (performance divergence): overlay slot map for one syntactic scope, storing
+/// `Option<TypeId>` directly by value (instead of `Arc<OverlaySlot>`) inside `HamtPMap` and
+/// stored by value in `LinkedFlowScope::scopes` (instead of `Arc<OverlayScope>`), eliminating two
+/// heap allocations and atomic reference-count pairs per inferred slot update.
+type SlotMap = HamtPMap<JsString, Option<TypeId>>;
 
 #[derive(Debug)]
 pub struct LinkedFlowScope {
-    // Map from TypedScope to OverlayScope.
-    scopes: HamtPMap<TypedScope, OverlayScopeRef>,
+    // Map from TypedScope to its overlay slots.
+    scopes: HamtPMap<TypedScope, SlotMap>,
     function_scope: TypedScope,
     // The TypedScope for the block that this flow scope is defined for.
     syntactic_scope: TypedScope,
@@ -54,7 +60,7 @@ impl LinkedFlowScope {
     /// joined scope with more than one direct parent. The parent is non-null only in the second
     /// case.
     fn new(
-        scopes: HamtPMap<TypedScope, OverlayScopeRef>,
+        scopes: HamtPMap<TypedScope, SlotMap>,
         syntactic_scope: TypedScope,
         function_scope: TypedScope,
         has_qualified_overlay: bool,
@@ -77,7 +83,7 @@ impl LinkedFlowScope {
         &self,
         compiler: &AbstractCompiler,
         scope: TypedScope,
-    ) -> HamtPMap<TypedScope, OverlayScopeRef> {
+    ) -> HamtPMap<TypedScope, SlotMap> {
         if self.scopes.is_empty() {
             return self.scopes.clone();
         }
@@ -115,44 +121,13 @@ impl LinkedFlowScope {
         Arc::new(Self::new(HamtPMap::empty(), scope, scope, false))
     }
 
-    // port: LinkedFlowScope#getRootOfQualifiedName
-    /// Rust-only: a name without a dot is its own root and is borrowed (no reference counting).
-    fn get_root_of_qualified_name(name: &JsString) -> Cow<'_, JsString> {
-        let index = name.index_of_char(u16::from(b'.'));
-        if index < 0 {
-            Cow::Borrowed(name)
-        } else {
-            Cow::Owned(name.substring(0, index as usize))
-        }
-    }
-
     // port: LinkedFlowScope#getOverlayScopeForName
     /// The syntactic scope whose overlay scope `getOverlayScopeForName` returns (Rust-only split,
     /// so that callers can borrow the overlay instead of cloning it).
     fn get_scope_for_name(&self, compiler: &mut AbstractCompiler, name: &JsString) -> TypedScope {
-        let root_var = self
-            .syntactic_scope
-            .get_var(compiler, &*Self::get_root_of_qualified_name(name));
+        let root_var = self.syntactic_scope.get_var_of_root(compiler, name);
         let scope = root_var.map(|root_var| root_var.get_scope(compiler));
         scope.unwrap_or(self.function_scope)
-    }
-
-    // port: LinkedFlowScope#getOverlayScopeForScope
-    /// Returns the overlay scope corresponding to this syntactic scope.
-    /// Rust-only: borrows the overlay scope when there is one; `create` makes a new one (owned)
-    /// otherwise.
-    fn get_overlay_scope_for_scope(
-        &self,
-        scope: TypedScope,
-        create: bool,
-    ) -> Option<Cow<'_, OverlayScopeRef>> {
-        let overlay = self.scopes.get(&scope).map(Cow::Borrowed);
-        if overlay.is_none() && create {
-            return Some(Cow::Owned(OverlayScopeRef(Arc::new(OverlayScope::new(
-                scope,
-            )))));
-        }
-        overlay
     }
 
     /// The rest of `inferSlotType` once the overlay scope of `symbol` is known.
@@ -162,13 +137,13 @@ impl LinkedFlowScope {
         symbol: &JsString,
         type_: Option<TypeId>,
     ) -> Arc<dyn FlowScope> {
-        let (scope, new_scope) = {
-            let overlay = check_not_null!(self.get_overlay_scope_for_scope(scope, true));
-            (overlay.0.scope, overlay.infer(symbol, type_))
+        let new_slots = match self.scopes.get(&scope) {
+            Some(slots) => slots.plus(symbol.clone(), type_),
+            None => HamtPMap::empty().plus(symbol.clone(), type_),
         };
         // Aggressively remove empty scopes to maintain a reasonable equivalence.
-        let new_scopes = if !new_scope.0.slots.is_empty() {
-            self.scopes.plus(scope, new_scope)
+        let new_scopes = if !new_slots.is_empty() {
+            self.scopes.plus(scope, new_slots)
         } else {
             self.scopes.minus(&scope)
         };
@@ -222,16 +197,12 @@ impl LinkedFlowScope {
     }
 
     // port: LinkedFlowScope#equalScopes
-    fn equal_scopes(
-        compiler: &mut AbstractCompiler,
-        left: &OverlayScopeRef,
-        right: &OverlayScopeRef,
-    ) -> bool {
-        if left == right {
+    fn equal_scopes(compiler: &mut AbstractCompiler, left: &SlotMap, right: &SlotMap) -> bool {
+        if left.ptr_eq(right) {
             return true;
         }
-        left.0.slots.equivalent(&right.0.slots, |slot_a, slot_b| {
-            Self::equal_slots(compiler, slot_a, slot_b)
+        left.equivalent(right, |slot_a, slot_b| {
+            Self::equal_slots(compiler, *slot_a, *slot_b)
         })
     }
 
@@ -240,14 +211,14 @@ impl LinkedFlowScope {
     /// analysis.
     fn equal_slots(
         compiler: &mut AbstractCompiler,
-        slot_a: &OverlaySlotRef,
-        slot_b: &OverlaySlotRef,
+        slot_a: Option<TypeId>,
+        slot_b: Option<TypeId>,
     ) -> bool {
         if slot_a == slot_b {
             return true;
         }
         let (reg, ast) = compiler.get_type_registry_and_ast();
-        !check_not_null!(slot_a.0.type_).differs_from(reg, ast, check_not_null!(slot_b.0.type_))
+        !check_not_null!(slot_a).differs_from(reg, ast, check_not_null!(slot_b))
     }
 
     // port: LinkedFlowScope#join
@@ -257,124 +228,86 @@ impl LinkedFlowScope {
         linked_a: &LinkedFlowScope,
         linked_b: &LinkedFlowScope,
         common_parent: TypedScope,
-    ) -> HamtPMap<TypedScope, OverlayScopeRef> {
+    ) -> HamtPMap<TypedScope, SlotMap> {
         let flows_from_bottom_a = linked_a.flows_from_bottom(compiler);
         let flows_from_bottom_b = linked_b.flows_from_bottom(compiler);
         let trimmed_a = linked_a.trim_scopes(compiler, common_parent);
         let trimmed_b = linked_b.trim_scopes(compiler, common_parent);
         trimmed_a.reconcile(
             &trimmed_b,
-            &mut |_scope_key: &TypedScope,
-                  scope_a: Option<&OverlayScopeRef>,
-                  scope_b: Option<&OverlayScopeRef>| {
+            &mut |&scope_key: &TypedScope, scope_a: Option<&SlotMap>, scope_b: Option<&SlotMap>| {
                 let empty_slots = HamtPMap::empty();
-                let slots_a = scope_a.map_or(&empty_slots, |scope| &scope.0.slots);
-                let slots_b = scope_b.map_or(&empty_slots, |scope| &scope.0.slots);
-                // TODO(sdh): Simplify this logic: we want the best non-bottom scope we can get,
-                // for the purpose of (a) passing to the joined OverlayScope constructor, and
-                // (b) joining types only present in one scope.
-                let typed_scope_a = if flows_from_bottom_a {
-                    None
-                } else if let Some(scope_a) = scope_a {
-                    Some(scope_a.0.scope)
-                } else {
-                    Some(check_not_null!(scope_b).0.scope)
-                };
-                let typed_scope_b = if flows_from_bottom_b {
-                    None
-                } else if let Some(scope_b) = scope_b {
-                    Some(scope_b.0.scope)
-                } else {
-                    Some(check_not_null!(scope_a).0.scope)
-                };
-                let best_scope = typed_scope_a.or(typed_scope_b);
-                let best_scope = best_scope.unwrap_or_else(|| match scope_a {
-                    Some(scope_a) => scope_a.0.scope,
-                    None => check_not_null!(scope_b).0.scope,
-                });
-                OverlayScopeRef(Arc::new(OverlayScope::new_with_slots(
-                    best_scope,
-                    slots_a.reconcile(
-                        slots_b,
-                        &mut |_slot_key: &JsString,
-                              slot_a: Option<&OverlaySlotRef>,
-                              slot_b: Option<&OverlaySlotRef>| {
-                            // There are 5 different join cases:
-                            // 1) The type is present in joinedScopeA, not in joinedScopeB,
-                            //    and not in functionScope. Just use the one in A.
-                            // 2) The type is present in joinedScopeB, not in joinedScopeA,
-                            //    and not in functionScope. Just use the one in B.
-                            // 3) The type is present in functionScope and joinedScopeA, but
-                            //    not in joinedScopeB. Join the two types.
-                            // 4) The type is present in functionScope and joinedScopeB, but
-                            //    not in joinedScopeA. Join the two types.
-                            // 5) The type is present in joinedScopeA and joinedScopeB. Join
-                            //    the two types.
-                            let name = match slot_a {
-                                Some(slot_a) => slot_a.0.name.clone(),
-                                None => check_not_null!(slot_b).0.name.clone(),
-                            };
-                            if slot_b.is_none_or(|slot_b| slot_b.0.type_.is_none()) {
-                                let slot_a = check_not_null!(slot_a);
-                                let fn_slot =
-                                    typed_scope_b.and_then(|scope| scope.get_slot(compiler, &name));
-                                let fn_slot_type =
-                                    fn_slot.and_then(|fn_slot| fn_slot.get_type(compiler));
-                                if fn_slot_type.is_none() || fn_slot_type == slot_a.0.type_ {
-                                    // Case #1
-                                    return slot_a.clone();
-                                } else {
-                                    // Case #3
-                                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                                    let joined_type = check_not_null!(slot_a.0.type_)
-                                        .get_least_supertype(reg, ast, fn_slot_type.unwrap());
-                                    return if Some(joined_type) == slot_a.0.type_ {
-                                        slot_a.clone()
-                                    } else {
-                                        OverlaySlotRef::new(name, Some(joined_type))
-                                    };
-                                }
-                            } else if slot_a.is_none_or(|slot_a| slot_a.0.type_.is_none()) {
-                                let slot_b = check_not_null!(slot_b);
-                                let fn_slot =
-                                    typed_scope_a.and_then(|scope| scope.get_slot(compiler, &name));
-                                let fn_slot_type =
-                                    fn_slot.and_then(|fn_slot| fn_slot.get_type(compiler));
-                                if fn_slot_type.is_none() || fn_slot_type == slot_b.0.type_ {
-                                    // Case #2
-                                    return slot_b.clone();
-                                } else {
-                                    // Case #4
-                                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                                    let joined_type = check_not_null!(slot_b.0.type_)
-                                        .get_least_supertype(reg, ast, fn_slot_type.unwrap());
-                                    return if Some(joined_type) == slot_b.0.type_ {
-                                        slot_b.clone()
-                                    } else {
-                                        OverlaySlotRef::new(name, Some(joined_type))
-                                    };
-                                }
-                            }
-                            let slot_a = slot_a.unwrap();
-                            let slot_b = slot_b.unwrap();
-                            // Case #5
-                            if slot_a.0.type_ == slot_b.0.type_ {
-                                return slot_a.clone();
-                            }
-                            let (reg, ast) = compiler.get_type_registry_and_ast();
-                            let joined_type = slot_a.0.type_.unwrap().get_least_supertype(
-                                reg,
-                                ast,
-                                slot_b.0.type_.unwrap(),
-                            );
-                            if Some(joined_type) == slot_a.0.type_ {
-                                slot_a.clone()
+                let slots_a = scope_a.unwrap_or(&empty_slots);
+                let slots_b = scope_b.unwrap_or(&empty_slots);
+                let typed_scope_a = (!flows_from_bottom_a).then_some(scope_key);
+                let typed_scope_b = (!flows_from_bottom_b).then_some(scope_key);
+                slots_a.reconcile(
+                    slots_b,
+                    &mut |name: &JsString,
+                          slot_a: Option<&Option<TypeId>>,
+                          slot_b: Option<&Option<TypeId>>| {
+                        // There are 5 different join cases:
+                        // 1) The type is present in joinedScopeA, not in joinedScopeB,
+                        //    and not in functionScope. Just use the one in A.
+                        // 2) The type is present in joinedScopeB, not in joinedScopeA,
+                        //    and not in functionScope. Just use the one in B.
+                        // 3) The type is present in functionScope and joinedScopeA, but
+                        //    not in joinedScopeB. Join the two types.
+                        // 4) The type is present in functionScope and joinedScopeB, but
+                        //    not in joinedScopeA. Join the two types.
+                        // 5) The type is present in joinedScopeA and joinedScopeB. Join
+                        //    the two types.
+                        let type_a = slot_a.copied().flatten();
+                        let type_b = slot_b.copied().flatten();
+                        if type_b.is_none() {
+                            let fn_slot =
+                                typed_scope_b.and_then(|scope| scope.get_slot(compiler, name));
+                            let fn_slot_type =
+                                fn_slot.and_then(|fn_slot| fn_slot.get_type(compiler));
+                            if fn_slot_type.is_none() || fn_slot_type == type_a {
+                                // Case #1
+                                return type_a;
                             } else {
-                                OverlaySlotRef::new(name, Some(joined_type))
+                                // Case #3
+                                let (reg, ast) = compiler.get_type_registry_and_ast();
+                                let joined_type = check_not_null!(type_a).get_least_supertype(
+                                    reg,
+                                    ast,
+                                    fn_slot_type.unwrap(),
+                                );
+                                return Some(joined_type);
                             }
-                        },
-                    ),
-                )))
+                        } else if type_a.is_none() {
+                            let fn_slot =
+                                typed_scope_a.and_then(|scope| scope.get_slot(compiler, name));
+                            let fn_slot_type =
+                                fn_slot.and_then(|fn_slot| fn_slot.get_type(compiler));
+                            if fn_slot_type.is_none() || fn_slot_type == type_b {
+                                // Case #2
+                                return type_b;
+                            } else {
+                                // Case #4
+                                let (reg, ast) = compiler.get_type_registry_and_ast();
+                                let joined_type = check_not_null!(type_b).get_least_supertype(
+                                    reg,
+                                    ast,
+                                    fn_slot_type.unwrap(),
+                                );
+                                return Some(joined_type);
+                            }
+                        }
+                        // Case #5
+                        if type_a == type_b {
+                            return type_a;
+                        }
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        let joined_type =
+                            type_a
+                                .unwrap()
+                                .get_least_supertype(reg, ast, type_b.unwrap());
+                        Some(joined_type)
+                    },
+                )
             },
         )
     }
@@ -434,9 +367,7 @@ impl FlowScope for LinkedFlowScope {
             // on the scope that owns the root, when possible. When the root is undeclared, the
             // qualified name is declared in the global scope, as only global variables can be
             // undeclared.
-            let root_var = self
-                .syntactic_scope
-                .get_var(compiler, &*Self::get_root_of_qualified_name(symbol));
+            let root_var = self.syntactic_scope.get_var_of_root(compiler, symbol);
             let root_scope = match root_var {
                 Some(root_var) => root_var.get_scope(compiler),
                 None => self.syntactic_scope.get_global_scope(compiler),
@@ -516,20 +447,36 @@ impl FlowScope for LinkedFlowScope {
         if let Some(var) = var {
             let owner = var.get_scope(compiler);
             let slot = match self.scopes.get(&owner) {
-                Some(scope) if owner == self.syntactic_scope => {
-                    Some(scope.0.slots.get(name).map_or(FlowSlot::Var(var), |slot| {
-                        FlowSlot::Overlay(Arc::clone(&slot.0))
+                Some(slots) if owner == self.syntactic_scope => {
+                    Some(slots.get(name).map_or(FlowSlot::Var(var), |&type_| {
+                        FlowSlot::Overlay(OverlaySlot {
+                            name: name.clone(),
+                            type_,
+                        })
                     }))
                 }
-                Some(scope) => scope.get_slot(compiler, name),
+                Some(slots) => match slots.get(name) {
+                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
+                        name: name.clone(),
+                        type_,
+                    })),
+                    None => owner.get_slot(compiler, name).map(FlowSlot::Var),
+                },
                 None => Some(FlowSlot::Var(var)),
             };
             (slot, Some(var))
         } else {
             let scope = self.get_scope_for_name(compiler, name);
             let slot = self
-                .get_overlay_scope_for_scope(scope, false)
-                .and_then(|scope| scope.get_slot(compiler, name));
+                .scopes
+                .get(&scope)
+                .and_then(|slots| match slots.get(name) {
+                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
+                        name: name.clone(),
+                        type_,
+                    })),
+                    None => scope.get_slot(compiler, name).map(FlowSlot::Var),
+                });
             (slot, None)
         }
     }
@@ -616,14 +563,19 @@ impl FlowScopeJoinOp {
     // perfectly fine.
     pub fn join_flow(&mut self, compiler: &mut AbstractCompiler, input: Arc<dyn FlowScope>) {
         // To join the two scopes, we have to
-        let linked_input: Arc<LinkedFlowScope> = input
-            .as_any_arc()
-            .downcast::<LinkedFlowScope>()
-            .unwrap_or_else(|_| panic!("ClassCastException"));
-        let Some(result) = self.result.clone() else {
+        let Some(result) = self.result.as_ref() else {
+            let linked_input: Arc<LinkedFlowScope> = input
+                .as_any_arc()
+                .downcast::<LinkedFlowScope>()
+                .unwrap_or_else(|_| panic!("ClassCastException"));
             self.result = Some(linked_input);
             return;
         };
+        let linked_input = input
+            .as_ref()
+            .as_any()
+            .downcast_ref::<LinkedFlowScope>()
+            .unwrap_or_else(|| panic!("ClassCastException"));
         if result.scopes.ptr_eq(&linked_input.scopes)
             && result.function_scope == linked_input.function_scope
         {
@@ -644,15 +596,16 @@ impl FlowScopeJoinOp {
         // interesting consequence of the current approach is that we may end up
         // adding irrelevant block-local variables to the joined scope unnecessarily.
         let common =
-            LinkedFlowScope::get_common_parent_declaration_scope(compiler, &result, &linked_input);
+            LinkedFlowScope::get_common_parent_declaration_scope(compiler, result, linked_input);
         let function_scope = if result.flows_from_bottom(compiler) {
             linked_input.function_scope
         } else {
             result.function_scope
         };
         let has_qualified = result.has_qualified_overlay || linked_input.has_qualified_overlay;
+        let joined = LinkedFlowScope::join(compiler, result, linked_input, common);
         self.result = Some(Arc::new(LinkedFlowScope::new(
-            LinkedFlowScope::join(compiler, &result, &linked_input, common),
+            joined,
             common,
             function_scope,
             has_qualified,
@@ -665,82 +618,11 @@ impl FlowScopeJoinOp {
     }
 }
 
-#[derive(Debug)]
-struct OverlayScope {
-    scope: TypedScope,
-    slots: HamtPMap<JsString, OverlaySlotRef>,
-}
-
-/// Java object identity for OverlayScope values (HamtPMap compares values with `equals`, which
-/// OverlayScope does not override).
-#[derive(Debug, Clone)]
-struct OverlayScopeRef(Arc<OverlayScope>);
-impl PartialEq for OverlayScopeRef {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl OverlayScope {
-    // port: LinkedFlowScope.OverlayScope#OverlayScope(TypedScope)
-    fn new(scope: TypedScope) -> Self {
-        Self {
-            scope,
-            slots: HamtPMap::empty(),
-        }
-    }
-
-    // port: LinkedFlowScope.OverlayScope#OverlayScope(TypedScope, PMap)
-    fn new_with_slots(scope: TypedScope, slots: HamtPMap<JsString, OverlaySlotRef>) -> Self {
-        Self { scope, slots }
-    }
-}
-
-impl OverlayScopeRef {
-    // port: LinkedFlowScope.OverlayScope#infer
-    fn infer(&self, name: &JsString, type_: Option<TypeId>) -> OverlayScopeRef {
-        // TODO(sdh): variants that do or don't clobber properties (i.e. look up and modify instead)
-        let slot = self.0.slots.get(name);
-        if slot.is_some_and(|slot| type_ == slot.0.type_) {
-            return self.clone();
-        }
-        OverlayScopeRef(Arc::new(OverlayScope::new_with_slots(
-            self.0.scope,
-            self.0
-                .slots
-                .plus(name.clone(), OverlaySlotRef::new(name.clone(), type_)),
-        )))
-    }
-
-    // port: LinkedFlowScope.OverlayScope#getSlot
-    fn get_slot(&self, compiler: &mut AbstractCompiler, name: &JsString) -> Option<FlowSlot> {
-        match self.0.slots.get(name) {
-            Some(slot) => Some(FlowSlot::Overlay(slot.0.clone())),
-            None => self.0.scope.get_slot(compiler, name).map(FlowSlot::Var),
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlaySlot {
     // TODO(sdh): add a final PMap<String, OverlaySlot> for properties
     name: JsString,
     type_: Option<TypeId>,
-}
-
-/// Java object identity for OverlaySlot values.
-#[derive(Debug, Clone)]
-struct OverlaySlotRef(Arc<OverlaySlot>);
-impl PartialEq for OverlaySlotRef {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl OverlaySlotRef {
-    // port: LinkedFlowScope.OverlaySlot#OverlaySlot
-    fn new(name: JsString, type_: Option<TypeId>) -> Self {
-        Self(Arc::new(OverlaySlot { name, type_ }))
-    }
 }
 
 impl OverlaySlot {

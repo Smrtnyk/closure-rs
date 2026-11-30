@@ -26,10 +26,10 @@ use super::{
     graphviz_graph::{GraphvizEdge, GraphvizGraph, GraphvizNode, GraphvizValue},
     sub_graph::SubGraph,
 };
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::LookupMap;
 use std::{fmt::Display, hash::Hash};
 pub struct LinkedDirectedGraph<N, E> {
-    pub nodes: IndexMap<N, DiGraphNode>,
+    pub nodes: LookupMap<N, DiGraphNode>,
     node_arena: Vec<LinkedDiGraphNode<N>>,
     edge_arena: Vec<LinkedDiGraphEdge<E>>,
     value_to_string: fn(&N) -> String,
@@ -173,7 +173,7 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> LinkedDirectedGraph<N, E> {
         edge_value_to_string: fn(&E) -> String,
     ) -> Self {
         Self {
-            nodes: IndexMap::<_, _>::default(),
+            nodes: LookupMap::default(),
             value_to_string,
             edge_value_to_string,
             node_arena: Vec::new(),
@@ -269,11 +269,11 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> AdjacencyGraph<N, E>
     type Node = DiGraphNode;
     // port: LinkedDirectedGraph#getNodes
     fn get_nodes(&self) -> Vec<DiGraphNode> {
-        self.nodes.values().copied().collect()
+        (0..self.node_arena.len()).map(DiGraphNode).collect()
     }
     // port: LinkedDirectedGraph#getNodeCount
     fn get_node_count(&self) -> usize {
-        self.nodes.len()
+        self.node_arena.len()
     }
     // port: LinkedDirectedGraph#getNode
     fn get_node(&self, value: &N) -> Option<DiGraphNode> {
@@ -323,17 +323,19 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> Graph<N, E> for LinkedDirectedG
     }
     // port: LinkedDirectedGraph#createNode
     fn create_node(&mut self, value: N) -> DiGraphNode {
-        *self.nodes.entry(value).or_insert_with_key(|value| {
-            let node = DiGraphNode(self.node_arena.len());
-            self.node_arena.push(LinkedDiGraphNode::new(value.clone()));
-            node
-        })
+        if let Some(&node) = self.nodes.get(&value) {
+            return node;
+        }
+        let node = DiGraphNode(self.node_arena.len());
+        self.node_arena.push(LinkedDiGraphNode::new(value.clone()));
+        self.nodes.insert(value, node);
+        node
     }
     // port: LinkedDirectedGraph#getEdges()
     fn get_edges(&self) -> Vec<DiGraphEdge> {
         let mut result = Vec::new();
-        for node in self.nodes.values() {
-            result.extend_from_slice(self.node_arena[node.0].out_edge_list.as_slice());
+        for node in &self.node_arena {
+            result.extend_from_slice(node.out_edge_list.as_slice());
         }
         result
     }

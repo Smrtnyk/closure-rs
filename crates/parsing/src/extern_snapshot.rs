@@ -158,7 +158,7 @@ mod tests {
         let mut builder = JSDocInfo::builder();
         builder.record_constructor();
         annotated.set_jsdoc_info(&mut other, builder.build());
-        std::mem::swap(&mut worker[root], &mut other[annotated]);
+        worker.swap_node_payload_for_testing(root, &mut other, annotated);
         assert!(!worker.has_seen_jsdoc_bit(Bit::CONSTRUCTOR));
         let arena = AstSnapshot::<FeatureSet>::capture(&worker, root, &file).unwrap();
         let legacy = postcard::to_allocvec(&(

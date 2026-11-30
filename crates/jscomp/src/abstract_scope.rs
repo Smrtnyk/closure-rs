@@ -574,20 +574,47 @@ impl ImplicitVar {
 
     // port: AbstractScope.ImplicitVar#of
     pub fn of(name: &JsString) -> Option<Self> {
-        // Rust-only fast path (performance divergence): the four names have distinct lengths.
-        if !matches!(name.length(), 4 | 5 | 7 | 9) {
-            return None;
-        }
-        if name == "arguments" {
-            Some(Self::ARGUMENTS)
-        } else if name == "super" {
-            Some(Self::SUPER)
-        } else if name == "this" {
-            Some(Self::THIS)
-        } else if name == "exports" {
-            Some(Self::EXPORTS)
-        } else {
-            None
+        Self::of_units(name.as_units())
+    }
+
+    /// Rust-only (performance divergence): `ImplicitVar::of` on borrowed UTF-16 code units so
+    /// qualified-name root checks avoid allocating a substring `JsString`.
+    #[inline]
+    pub fn of_units(units: &[u16]) -> Option<Self> {
+        const ARGUMENTS: [u16; 9] = [
+            b'a' as u16,
+            b'r' as u16,
+            b'g' as u16,
+            b'u' as u16,
+            b'm' as u16,
+            b'e' as u16,
+            b'n' as u16,
+            b't' as u16,
+            b's' as u16,
+        ];
+        const SUPER: [u16; 5] = [
+            b's' as u16,
+            b'u' as u16,
+            b'p' as u16,
+            b'e' as u16,
+            b'r' as u16,
+        ];
+        const THIS: [u16; 4] = [b't' as u16, b'h' as u16, b'i' as u16, b's' as u16];
+        const EXPORTS: [u16; 7] = [
+            b'e' as u16,
+            b'x' as u16,
+            b'p' as u16,
+            b'o' as u16,
+            b'r' as u16,
+            b't' as u16,
+            b's' as u16,
+        ];
+        match units.len() {
+            4 if units == THIS => Some(Self::THIS),
+            5 if units == SUPER => Some(Self::SUPER),
+            7 if units == EXPORTS => Some(Self::EXPORTS),
+            9 if units == ARGUMENTS => Some(Self::ARGUMENTS),
+            _ => None,
         }
     }
 }

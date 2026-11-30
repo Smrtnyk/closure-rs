@@ -59,7 +59,7 @@ use crate::scope_creator::ScopeCreator;
 use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
 use crate::syntactic_scope_creator::{SyntacticScopeCreator, ensure_ancestor_scope};
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -86,7 +86,7 @@ enum CleanKey {
     Leaf((u32, u32)),
     /// A function with functions in it: their stamps too (`DeepFunctionStamp`), as which of
     /// its variables they use decides what may be inlined (`computeEscaped`).
-    Deep(Arc<DeepFunctionStamp>),
+    Deep(DeepFunctionStamp),
 }
 
 /// Rust-only (performance divergence): compiler-owned cache of unchanged leaf functions known to
@@ -98,9 +98,9 @@ pub(crate) struct FlowInlineCleanCache {
     accessor_summary: Option<Arc<AccessorSummary>>,
     has_reg_exp_global_references: bool,
     assume_getters_are_pure: bool,
-    clean_leaves: IndexMap<NodeId, (u32, u32)>,
+    clean_leaves: LookupMap<NodeId, (u32, u32)>,
     /// The same for functions with functions in them, under their `DeepFunctionStamp`.
-    clean_deep: IndexMap<NodeId, Arc<DeepFunctionStamp>>,
+    clean_deep: LookupMap<NodeId, DeepFunctionStamp>,
 }
 
 impl FlowInlineCleanCache {
@@ -129,16 +129,14 @@ impl FlowInlineCleanCache {
 
     /// Whether `fn_node` has a clean record that still holds: it would inline nothing.
     fn is_clean(compiler: &mut AbstractCompiler, fn_node: NodeId, is_leaf: bool) -> bool {
-        let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
-        let cache = &compiler.flow_inline_clean_cache;
         if is_leaf {
-            cache.clean_leaves.get(&fn_node) == Some(&own)
+            let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
+            compiler.flow_inline_clean_cache.clean_leaves.get(&fn_node) == Some(&own)
         } else {
-            cache.clean_deep.get(&fn_node).is_some_and(|kept| {
-                compiler
-                    .syntactic_scope_cache
-                    .deep_function_stamp_is_current(own, kept)
-            })
+            let Some(&kept) = compiler.flow_inline_clean_cache.clean_deep.get(&fn_node) else {
+                return false;
+            };
+            SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, kept)
         }
     }
 
@@ -149,9 +147,7 @@ impl FlowInlineCleanCache {
                 compiler, fn_node,
             ))
         } else {
-            CleanKey::Deep(Arc::new(SyntacticScopeCache::deep_function_stamp(
-                compiler, fn_node,
-            )))
+            CleanKey::Deep(SyntacticScopeCache::deep_function_stamp(compiler, fn_node))
         }
     }
 
@@ -159,29 +155,26 @@ impl FlowInlineCleanCache {
     /// an outer scope) under `key`, unless it changed since the key was taken (`worked`: its work
     /// ran in between).
     fn record(compiler: &mut AbstractCompiler, fn_node: NodeId, key: &CleanKey, worked: bool) {
-        match key {
+        match *key {
             CleanKey::None => {}
             CleanKey::Leaf(stamp) => {
                 if !worked
-                    || SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node) == *stamp
+                    || SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node) == stamp
                 {
                     compiler
                         .flow_inline_clean_cache
                         .clean_leaves
-                        .insert(fn_node, *stamp);
+                        .insert(fn_node, stamp);
                 }
             }
             CleanKey::Deep(stamp) => {
-                if !worked || {
-                    let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
-                    compiler
-                        .syntactic_scope_cache
-                        .deep_function_stamp_is_current(own, stamp)
-                } {
+                if !worked
+                    || SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp)
+                {
                     compiler
                         .flow_inline_clean_cache
                         .clean_deep
-                        .insert(fn_node, Arc::clone(stamp));
+                        .insert(fn_node, stamp);
                 }
             }
         }

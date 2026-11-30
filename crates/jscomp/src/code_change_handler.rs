@@ -16,7 +16,10 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
 //   src/com/google/javascript/jscomp/CodeChangeHandler.java.
 
-pub trait CodeChangeHandler: Send {
+/// Rust-only (performance divergence): `report_change` takes `&self` and handlers are `Sync`
+/// (`Arc<dyn CodeChangeHandler>`) so `ChangeTracker::notify_change_handlers` takes no mutex per
+/// edit (Java uses ordinary synchronized-free fields on the single compiler thread).
+pub trait CodeChangeHandler: Send + Sync {
     // port: CodeChangeHandler#reportChange
-    fn report_change(&mut self);
+    fn report_change(&self);
 }

@@ -427,24 +427,19 @@ impl AggressiveInlineAliases {
         if let Some(kept) = self.alias_refs_memo.get(&alias_var)
             && kept.scope_root == scope_root
             && kept.stamp_root == stamp_root
+            && SyntacticScopeCache::deep_function_stamp_is_current(compiler, stamp_root, kept.stamp)
         {
-            let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, stamp_root);
-            if compiler
-                .syntactic_scope_cache
-                .deep_function_stamp_is_current(own, &kept.stamp)
-            {
-                if mode == AliasRefsMemoMode::Verify {
-                    let fresh = collect(compiler);
-                    let kept_refs = describe_references(compiler, &kept.references);
-                    let fresh_refs = describe_references(compiler, &fresh);
-                    assert!(
-                        kept_refs == fresh_refs,
-                        "AggressiveInlineAliases: the kept references of an alias differ from a \
+            if mode == AliasRefsMemoMode::Verify {
+                let fresh = collect(compiler);
+                let kept_refs = describe_references(compiler, &kept.references);
+                let fresh_refs = describe_references(compiler, &fresh);
+                assert!(
+                    kept_refs == fresh_refs,
+                    "AggressiveInlineAliases: the kept references of an alias differ from a \
                          new collection: kept {kept_refs:?}, new {fresh_refs:?}"
-                    );
-                }
-                return kept.references.clone();
+                );
             }
+            return kept.references.clone();
         }
         let references = collect(compiler);
         let stamp = SyntacticScopeCache::deep_function_stamp(compiler, stamp_root);

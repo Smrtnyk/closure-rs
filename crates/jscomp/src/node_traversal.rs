@@ -1771,8 +1771,8 @@ impl<'a> NodeTraversal<'a> {
         }
         // Rust-only (performance divergence): `createsBlockScope` is asked only for the tokens of
         // the MAY_CREATE_BLOCK_SCOPE class; it is false for all others.
-        let creates_block_scope = traversal_token_class(n.get_token(self)) & MAY_CREATE_BLOCK_SCOPE
-            != 0
+        let token_after = n.get_token(self);
+        let creates_block_scope = traversal_token_class(token_after) & MAY_CREATE_BLOCK_SCOPE != 0
             && self.creates_block_scope(n);
         // The table must list every token `createsBlockScope` can be true for.
         debug_assert_eq!(creates_block_scope, self.creates_block_scope(n));
@@ -1783,14 +1783,21 @@ impl<'a> NodeTraversal<'a> {
                 self.current_hoist_scope_root = Some(n);
             }
         }
-        if n.is_block(self) && callback.traverse_block_children(self, n, parent) {
+        let is_block = if creates_block_scope {
+            n.is_block(self)
+        } else {
+            token_after == Token::BLOCK
+        };
+        if is_block && callback.traverse_block_children(self, n, parent) {
             self.current_node = n.get_last_child(self).or(Some(n));
         } else {
             // Intentionally inlined, as in Java, to avoid doubling recursion depth.
+            // Rust-only (performance divergence): call `traverse_branch_static` directly instead
+            // of going through `traverse_branch` -> `WalkBranch::walk_branch`.
             let mut child = n.get_first_child(self);
             while let Some(c) = child {
                 let next = c.get_next(self);
-                self.traverse_branch(c, Some(n), callback);
+                self.traverse_branch_static(c, Some(n), callback);
                 child = next;
             }
         }

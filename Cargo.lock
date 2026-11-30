@@ -131,6 +131,7 @@ name = "closure-rhino"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "hashbrown",
  "indexmap",
  "num-bigint",
  "num-integer",

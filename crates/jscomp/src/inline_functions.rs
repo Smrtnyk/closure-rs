@@ -151,8 +151,8 @@ struct KeptSite {
     /// node, out of the function around it (the function was inlined in place) has another
     /// root: its scope may now be the global one, which the answer reads.
     root: NodeId,
-    site: Arc<DeepFunctionStamp>,
-    target: Arc<DeepFunctionStamp>,
+    site: DeepFunctionStamp,
+    target: DeepFunctionStamp,
     result: CanInlineResult,
     /// Rust-only (performance divergence): the answers of
     /// `ExpressionDecomposer::is_side_effected_tree_unsafe` the computation's decomposers gave,
@@ -195,13 +195,10 @@ impl FunctionFacts {
             .inline_functions_facts
             .functions
             .swap_remove(&fn_node);
-        let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
         if let Some(kept) = kept
             && kept.name == *name
             && kept.max_size_after_inlining == max_size_after_inlining
-            && compiler
-                .syntactic_scope_cache
-                .deep_function_stamp_is_current(own, &kept.stamp)
+            && SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, kept.stamp)
         {
             return Some(kept);
         }
@@ -444,7 +441,7 @@ impl InlineFunctions {
                     Token::FUNCTION => (node, node.get_first_child(ast).unwrap().get_string(ast)),
                     _ => continue,
                 };
-                let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
+                let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
                 let kept = compiler
                     .inline_functions_facts
                     .functions
@@ -452,9 +449,7 @@ impl InlineFunctions {
                     .filter(|kept| {
                         kept.name == name
                             && kept.max_size_after_inlining == max
-                            && compiler
-                                .syntactic_scope_cache
-                                .deep_function_stamp_is_current(own, &kept.stamp)
+                            && kept.stamp == now_stamp
                     });
                 let need_minimum = kept.is_none_or(|k| k.meets_minimum_requirements.is_none());
                 // The pass asks for the parameter uses only of a function without default values
@@ -3026,10 +3021,6 @@ struct FindCandidatesReferences<'a> {
     current_script: Option<NodeId>,
     current_chunk: Option<JSChunk>,
     current_node: Option<NodeId>,
-    /// Rust-only (performance divergence): the `DeepFunctionStamp` of each root of call sites and
-    /// candidate function taken in this run, and the kept stamps found current (`KeptSite`).
-    stamps_now: IndexMap<NodeId, Arc<DeepFunctionStamp>>,
-    stamps_checked: IndexMap<NodeId, (Arc<DeepFunctionStamp>, bool)>,
     /// Rust-only: `InlineFunctions::supplier_calls`.
     supplier_calls: Arc<std::sync::atomic::AtomicU64>,
     /// Rust-only (performance divergence): the decomposer that asks kept decomposer reads again
@@ -3086,38 +3077,20 @@ impl<'a> FindCandidatesReferences<'a> {
     }
 
     /// The stamp of `root` taken in this run.
-    fn stamp_now(
-        &mut self,
-        compiler: &mut AbstractCompiler,
-        root: NodeId,
-    ) -> Arc<DeepFunctionStamp> {
-        if let Some(stamp) = self.stamps_now.get(&root) {
-            return Arc::clone(stamp);
-        }
-        let stamp = Arc::new(SyntacticScopeCache::deep_function_stamp(compiler, root));
-        self.stamps_now.insert(root, Arc::clone(&stamp));
-        stamp
+    #[inline]
+    fn stamp_now(&mut self, compiler: &mut AbstractCompiler, root: NodeId) -> DeepFunctionStamp {
+        SyntacticScopeCache::deep_function_stamp(compiler, root)
     }
 
     /// Whether the kept `stamp` of `root` is current.
+    #[inline]
     fn is_current(
         &mut self,
         compiler: &mut AbstractCompiler,
         root: NodeId,
-        stamp: &Arc<DeepFunctionStamp>,
+        stamp: DeepFunctionStamp,
     ) -> bool {
-        if let Some((checked, current)) = self.stamps_checked.get(&root)
-            && Arc::ptr_eq(checked, stamp)
-        {
-            return *current;
-        }
-        let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, root);
-        let current = compiler
-            .syntactic_scope_cache
-            .deep_function_stamp_is_current(own, stamp);
-        self.stamps_checked
-            .insert(root, (Arc::clone(stamp), current));
-        current
+        SyntacticScopeCache::deep_function_stamp_is_current(compiler, root, stamp)
     }
 
     // port: InlineFunctions.FindCandidatesReferences#FindCandidatesReferences
@@ -3146,8 +3119,6 @@ impl<'a> FindCandidatesReferences<'a> {
             functions_with_tagged_template_lit: IndexSet::<_>::default(),
             scope_creator: SyntacticScopeCreator::new(),
             scope_memo: IndexMap::default(),
-            stamps_now: IndexMap::default(),
-            stamps_checked: IndexMap::default(),
             supplier_calls,
             read_checker: None,
             current_script,
@@ -3610,14 +3581,14 @@ impl<'a> FindCandidatesReferences<'a> {
                 .filter(|kept| kept.root == root)
                 .map(|kept| {
                     (
-                        Arc::clone(&kept.site),
-                        Arc::clone(&kept.target),
+                        kept.site,
+                        kept.target,
                         kept.result,
                         kept.decomposer_reads.clone(),
                     )
                 })
-            && self.is_current(compiler, root, &kept.0)
-            && self.is_current(compiler, fn_node, &kept.1)
+            && self.is_current(compiler, root, kept.0)
+            && self.is_current(compiler, fn_node, kept.1)
             && self.decomposer_reads_hold(compiler, &kept.3, scope_root)
         {
             if !kept.3.is_empty() && *DECOMPOSER_READS_MODE == Some(true) {

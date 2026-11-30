@@ -25,10 +25,10 @@ use super::{
     sub_graph::SubGraph,
     undi_graph::{UndiGraph, UndiGraphEdge, UndiGraphNode},
 };
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::LookupMap;
 use std::{fmt::Display, hash::Hash};
 pub struct LinkedUndirectedGraph<N, E> {
-    pub nodes: IndexMap<N, UndiGraphNode>,
+    pub nodes: LookupMap<N, UndiGraphNode>,
     node_arena: Vec<LinkedUndirectedGraphNode<N>>,
     edge_arena: Vec<LinkedUndirectedGraphEdge<E>>,
     value_to_string: fn(&N) -> String,
@@ -117,7 +117,7 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> LinkedUndirectedGraph<N, E> {
         edge_value_to_string: fn(&E) -> String,
     ) -> Self {
         Self {
-            nodes: IndexMap::<_, _>::default(),
+            nodes: LookupMap::default(),
             value_to_string,
             edge_value_to_string,
             node_arena: Vec::new(),
@@ -168,11 +168,11 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> AdjacencyGraph<N, E>
     type Node = UndiGraphNode;
     // port: LinkedUndirectedGraph#getNodes
     fn get_nodes(&self) -> Vec<UndiGraphNode> {
-        self.nodes.values().copied().collect()
+        (0..self.node_arena.len()).map(UndiGraphNode).collect()
     }
     // port: LinkedUndirectedGraph#getNodeCount
     fn get_node_count(&self) -> usize {
-        self.nodes.len()
+        self.node_arena.len()
     }
     // port: LinkedUndirectedGraph#getNode
     fn get_node(&self, value: &N) -> Option<UndiGraphNode> {
@@ -239,9 +239,10 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> Graph<N, E> for LinkedUndirecte
     // port: LinkedUndirectedGraph#getEdges()
     fn get_edges(&self) -> Vec<UndiGraphEdge> {
         let mut result = Vec::new();
-        for node in self.nodes.values() {
-            for edge in &self.node_arena[node.0].neighbor_edges {
-                if self.edge_arena[edge.0].node_a == *node {
+        for (idx, data) in self.node_arena.iter().enumerate() {
+            let node = UndiGraphNode(idx);
+            for edge in &data.neighbor_edges {
+                if self.edge_arena[edge.0].node_a == node {
                     result.push(*edge);
                 }
             }
@@ -345,7 +346,7 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> UndiGraph<N, E> for LinkedUndir
     }
     // port: LinkedUndirectedGraph#getUndirectedGraphNodes
     fn get_undirected_graph_nodes(&self) -> Vec<UndiGraphNode> {
-        self.nodes.values().copied().collect()
+        (0..self.node_arena.len()).map(UndiGraphNode).collect()
     }
     // port: LinkedUndirectedGraph#getUndirectedGraphNode
     fn get_undirected_graph_node(&self, value: &N) -> Option<UndiGraphNode> {

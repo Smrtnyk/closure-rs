@@ -326,7 +326,7 @@ impl TemplateTypeReplacer {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             mapper(self, reg, ast, type_)
         }));
-        self.seen_types.as_mut().unwrap().shift_remove(&type_);
+        self.seen_types.as_mut().unwrap().swap_remove(&type_);
         match result {
             Ok(result) => result,
             Err(error) => std::panic::resume_unwind(error),
@@ -457,7 +457,7 @@ impl Visitor<TypeId> for TemplateTypeReplacer {
         }
         self.seen_types.as_mut().unwrap().insert(type_);
         let visited_replacement = replacement.visit(reg, ast, self);
-        self.seen_types.as_mut().unwrap().shift_remove(&type_);
+        self.seen_types.as_mut().unwrap().swap_remove(&type_);
         check_state!(
             Some(visited_replacement) != self.key_type,
             "Trying to replace key %s with the same value",
