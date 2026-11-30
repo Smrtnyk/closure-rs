@@ -31,7 +31,7 @@ use crate::{
     var::VarId,
 };
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::{
     check_state,
     ir::IR,
@@ -144,7 +144,7 @@ enum DryRunMode {
 /// `ReferenceCollector`'s, which keeps the order of the jumps to hoisted functions.
 #[derive(Default)]
 pub(crate) struct InlineObjectLiteralsCleanCache {
-    pub(crate) clean_fns: IndexMap<NodeId, DeepFunctionStamp>,
+    pub(crate) clean_fns: LookupMap<NodeId, DeepFunctionStamp>,
 }
 
 /// Using the infrastructure provided by ReferenceCollector, identify variables that are only ever
@@ -555,7 +555,7 @@ impl Behavior for InliningBehavior {
             compiler
                 .inline_object_literals_clean_cache
                 .clean_fns
-                .swap_remove(&fn_node);
+                .remove(&fn_node);
         }
         current
     }

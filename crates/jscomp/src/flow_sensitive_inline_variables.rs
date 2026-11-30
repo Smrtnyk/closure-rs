@@ -59,7 +59,7 @@ use crate::scope_creator::ScopeCreator;
 use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
 use crate::syntactic_scope_creator::{SyntacticScopeCreator, ensure_ancestor_scope};
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -98,9 +98,9 @@ pub(crate) struct FlowInlineCleanCache {
     accessor_summary: Option<Arc<AccessorSummary>>,
     has_reg_exp_global_references: bool,
     assume_getters_are_pure: bool,
-    clean_leaves: IndexMap<NodeId, (u32, u32)>,
+    clean_leaves: LookupMap<NodeId, (u32, u32)>,
     /// The same for functions with functions in them, under their `DeepFunctionStamp`.
-    clean_deep: IndexMap<NodeId, DeepFunctionStamp>,
+    clean_deep: LookupMap<NodeId, DeepFunctionStamp>,
 }
 
 impl FlowInlineCleanCache {

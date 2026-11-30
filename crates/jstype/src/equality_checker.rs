@@ -189,12 +189,12 @@ impl EqualityChecker {
         ) {
             return self.are_union_equal(reg, ast, l, r);
         } else if let Some(l) = left.to_maybe_union_type(reg) {
-            let alts = crate::union_type::get_alternates(l, reg, ast);
+            let alts = crate::union_type::get_alternates_inline(l, reg, ast);
             if alts.len() == 1 {
                 return self.are_equal_internal(reg, ast, Some(alts[0]), Some(right));
             }
         } else if let Some(r) = right.to_maybe_union_type(reg) {
-            let alts = crate::union_type::get_alternates(r, reg, ast);
+            let alts = crate::union_type::get_alternates_inline(r, reg, ast);
             if alts.len() == 1 {
                 return self.are_equal_internal(reg, ast, Some(left), Some(alts[0]));
             }
@@ -266,8 +266,8 @@ impl EqualityChecker {
         left: TypeId,
         right: TypeId,
     ) -> bool {
-        let la = crate::union_type::get_alternates(left, reg, ast);
-        let ra = crate::union_type::get_alternates(right, reg, ast);
+        let la = crate::union_type::get_alternates_inline(left, reg, ast);
+        let ra = crate::union_type::get_alternates_inline(right, reg, ast);
         if self.eq_method == Some(EqMethod::IDENTITY) && la.len() != ra.len() {
             return false;
         }

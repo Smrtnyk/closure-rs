@@ -34,6 +34,7 @@ pub type IndexMap<K, V, S = FastBuildHasher> = indexmap::IndexMap<K, V, S>;
 /// The port's `IndexSet` (Java `LinkedHashSet`), see `IndexMap`.
 pub type IndexSet<T, S = FastBuildHasher> = indexmap::IndexSet<T, S>;
 pub type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub(crate) use hashbrown::HashTable;
 
 /// Rust-only (performance divergence): a lookup-only hash map backed by `hashbrown::HashMap` with
 /// `FastBuildHasher`. Unlike `IndexMap`, lookups touch a single flat table without a second

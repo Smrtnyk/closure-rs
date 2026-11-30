@@ -594,6 +594,49 @@ impl Hash for JsString {
         h.write_u32(self.hash_bits());
     }
 }
+/// Rust-only (performance divergence): borrows a `&[u16]` slice with its precomputed `JsString`
+/// hash key so `IndexMap<JsString, _>` / `LookupMap<JsString, _>` can look up prefixes or
+/// substrings (e.g. the root of a qualified name) without allocating a temporary `JsString`.
+#[derive(Clone, Copy)]
+pub struct UnitsKey<'a> {
+    hash: u32,
+    units: &'a [u16],
+}
+impl<'a> UnitsKey<'a> {
+    #[inline]
+    pub fn new(units: &'a [u16]) -> Self {
+        Self {
+            hash: JsString::key(units),
+            units,
+        }
+    }
+    #[inline]
+    pub fn as_units(&self) -> &'a [u16] {
+        self.units
+    }
+    #[inline]
+    pub fn equals_js_string(&self, other: &JsString) -> bool {
+        self.hash == other.hash_bits() && self.units == other.as_units()
+    }
+}
+impl Hash for UnitsKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_u32(self.hash);
+    }
+}
+impl indexmap::Equivalent<JsString> for UnitsKey<'_> {
+    #[inline]
+    fn equivalent(&self, key: &JsString) -> bool {
+        self.equals_js_string(key)
+    }
+}
+impl hashbrown::Equivalent<JsString> for UnitsKey<'_> {
+    #[inline]
+    fn equivalent(&self, key: &JsString) -> bool {
+        self.equals_js_string(key)
+    }
+}
 impl Ord for JsString {
     fn cmp(&self, s: &Self) -> Ordering {
         if self.ptr_eq(s) {

@@ -64,7 +64,7 @@ impl JSTypeIterations {
         mut predicate: impl FnMut(&mut JSTypeRegistry, TypeId) -> bool,
         union: TypeId,
     ) -> bool {
-        for t in crate::union_type::get_alternates(union, reg, ast)
+        for t in crate::union_type::get_alternates_inline(union, reg, ast)
             .iter()
             .copied()
         {
@@ -90,7 +90,7 @@ impl JSTypeIterations {
         mut predicate: impl FnMut(&mut JSTypeRegistry, TypeId) -> bool,
         union: TypeId,
     ) -> bool {
-        for t in crate::union_type::get_alternates(union, reg, ast)
+        for t in crate::union_type::get_alternates_inline(union, reg, ast)
             .iter()
             .copied()
         {
@@ -117,7 +117,7 @@ impl JSTypeIterations {
         union: TypeId,
     ) -> TypeId {
         let mut mapped = Vec::new();
-        for t in crate::union_type::get_alternates(union, reg, ast)
+        for t in crate::union_type::get_alternates_inline(union, reg, ast)
             .iter()
             .copied()
         {

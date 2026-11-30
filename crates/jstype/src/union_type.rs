@@ -479,23 +479,86 @@ fn count_resolved_alternates(t: TypeId, reg: &JSTypeRegistry) -> i32 {
         .filter(|t| t.is_resolved(reg))
         .count() as i32
 }
+/// Rust-only (performance divergence): inline snapshot of a `UnionType`'s alternates for unions
+/// with up to 4 members (almost all JS unions, e.g. `T|null|undefined`), avoiding an atomic
+/// `Arc::clone` + `Arc::drop` on every `get_alternates` call while still releasing `&mut reg`.
+#[derive(Clone, Debug)]
+pub enum UnionAlternates {
+    Inline([TypeId; 4], u8),
+    Heap(Arc<Vec<TypeId>>),
+}
+impl std::ops::Deref for UnionAlternates {
+    type Target = [TypeId];
+    #[inline]
+    fn deref(&self) -> &[TypeId] {
+        match self {
+            Self::Inline(buf, len) => &buf[..usize::from(*len)],
+            Self::Heap(arc) => arc,
+        }
+    }
+}
+impl AsRef<[TypeId]> for UnionAlternates {
+    #[inline]
+    fn as_ref(&self) -> &[TypeId] {
+        self
+    }
+}
+impl PartialEq<[TypeId]> for UnionAlternates {
+    fn eq(&self, other: &[TypeId]) -> bool {
+        &**self == other
+    }
+}
+impl PartialEq<Vec<TypeId>> for UnionAlternates {
+    fn eq(&self, other: &Vec<TypeId>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+impl PartialEq for UnionAlternates {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for UnionAlternates {}
+
+#[cold]
+#[inline(never)]
+fn rebuild_alternates_if_needed(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) {
+    let resolved = count_resolved_alternates(t, reg);
+    if resolved != data(t, reg).resolved_alternates_at_last_build {
+        data_mut(t, reg).resolved_alternates_at_last_build = resolved;
+        let mut b = UnionTypeBuilder::for_rebuild(t);
+        let alternates = data(t, reg).alternates.clone();
+        b.add_alternates(reg, ast, &alternates);
+        if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
+            b.build(reg, ast);
+            let count = count_resolved_alternates(t, reg);
+            data_mut(t, reg).resolved_alternates_at_last_build = count;
+        }
+    }
+}
 // port: UnionType#getAlternates
 pub fn get_alternates(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<Vec<TypeId>> {
     if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
-        let resolved = count_resolved_alternates(t, reg);
-        if resolved != data(t, reg).resolved_alternates_at_last_build {
-            data_mut(t, reg).resolved_alternates_at_last_build = resolved;
-            let mut b = UnionTypeBuilder::for_rebuild(t);
-            let alternates = data(t, reg).alternates.clone();
-            b.add_alternates(reg, ast, &alternates);
-            if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
-                b.build(reg, ast);
-                let count = count_resolved_alternates(t, reg);
-                data_mut(t, reg).resolved_alternates_at_last_build = count;
-            }
-        }
+        rebuild_alternates_if_needed(t, reg, ast);
     }
-    data(t, reg).alternates.clone()
+    Arc::clone(&data(t, reg).alternates)
+}
+/// Rust-only (performance divergence): inline variant of `get_alternates` for hot read-only
+/// loops that do not observe `Arc` identity.
+#[inline]
+pub fn get_alternates_inline(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> UnionAlternates {
+    if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
+        rebuild_alternates_if_needed(t, reg, ast);
+    }
+    let alts = &data(t, reg).alternates;
+    let len = alts.len();
+    if len <= 4 {
+        let mut buf = [TypeId(0); 4];
+        buf[..len].copy_from_slice(alts);
+        UnionAlternates::Inline(buf, len as u8)
+    } else {
+        UnionAlternates::Heap(Arc::clone(alts))
+    }
 }
 pub trait UnionType {
     fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<Vec<TypeId>>;
@@ -509,7 +572,7 @@ impl UnionType for TypeId {
     }
     // port: UnionType#contains
     fn contains(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> bool {
-        for t in get_alternates(self, reg, ast).iter().copied() {
+        for t in get_alternates_inline(self, reg, ast).iter().copied() {
             if type_.equals(reg, ast, t) {
                 return true;
             }
@@ -605,7 +668,7 @@ pub(crate) fn get_greatest_subtype(
         }
     }
     if let Some(those) = that.to_maybe_union_type(reg) {
-        for alternate in get_alternates(those, reg, ast).iter().copied() {
+        for alternate in get_alternates_inline(those, reg, ast).iter().copied() {
             if alternate.is_subtype_of(reg, ast, union) {
                 builder.add_alternate(reg, ast, alternate);
             }
@@ -769,7 +832,7 @@ pub(crate) fn match_constraint(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast, c
 }
 // port: UnionType#matchesNumberContext
 pub(crate) fn matches_number_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.matches_number_context(reg, ast) {
             return true;
         }
@@ -778,7 +841,7 @@ pub(crate) fn matches_number_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &
 }
 // port: UnionType#matchesStringContext
 pub(crate) fn matches_string_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.matches_string_context(reg, ast) {
             return true;
         }
@@ -787,7 +850,7 @@ pub(crate) fn matches_string_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &
 }
 // port: UnionType#matchesSymbolContext
 pub(crate) fn matches_symbol_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.matches_symbol_context(reg, ast) {
             return true;
         }
@@ -796,7 +859,7 @@ pub(crate) fn matches_symbol_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &
 }
 // port: UnionType#matchesObjectContext
 pub(crate) fn matches_object_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.matches_object_context(reg, ast) {
             return true;
         }
@@ -805,7 +868,7 @@ pub(crate) fn matches_object_context(t: TypeId, reg: &mut JSTypeRegistry, ast: &
 }
 // port: UnionType#canBeCalled
 pub(crate) fn can_be_called(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if !t.can_be_called(reg, ast) {
             return false;
         }
@@ -814,7 +877,7 @@ pub(crate) fn can_be_called(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> b
 }
 // port: UnionType#isNullable
 pub(crate) fn is_nullable(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_nullable(reg, ast) {
             return true;
         }
@@ -823,7 +886,7 @@ pub(crate) fn is_nullable(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> boo
 }
 // port: UnionType#isVoidable
 pub(crate) fn is_voidable(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_voidable(reg, ast) {
             return true;
         }
@@ -832,7 +895,7 @@ pub(crate) fn is_voidable(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> boo
 }
 // port: UnionType#isExplicitlyVoidable
 pub(crate) fn is_explicitly_voidable(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_explicitly_voidable(reg, ast) {
             return true;
         }
@@ -841,7 +904,7 @@ pub(crate) fn is_explicitly_voidable(t: TypeId, reg: &mut JSTypeRegistry, ast: &
 }
 // port: UnionType#isUnknownType
 pub(crate) fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_unknown_type(reg, ast) {
             return true;
         }
@@ -850,7 +913,7 @@ pub(crate) fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) ->
 }
 // port: UnionType#isStruct
 pub(crate) fn is_struct(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_struct(reg, ast) {
             return true;
         }
@@ -859,7 +922,7 @@ pub(crate) fn is_struct(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool 
 }
 // port: UnionType#isDict
 pub(crate) fn is_dict(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_dict(reg, ast) {
             return true;
         }
@@ -868,7 +931,7 @@ pub(crate) fn is_dict(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
 }
 // port: UnionType#isObject
 pub(crate) fn is_object(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if !t.is_object(reg, ast) {
             return false;
         }
@@ -881,7 +944,7 @@ pub(crate) fn has_any_template_types_internal(
     reg: &mut JSTypeRegistry,
     ast: &Ast,
 ) -> bool {
-    for t in get_alternates(t, reg, ast).iter().copied() {
+    for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.has_any_template_types(reg, ast) {
             return true;
         }

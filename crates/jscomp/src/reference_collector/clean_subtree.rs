@@ -51,8 +51,8 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
 use crate::node_util::NodeUtil;
-use crate::syntactic_scope_cache::SyntacticScopeCache;
-use closure_rhino::fast_hash::IndexMap;
+use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
+use closure_rhino::fast_hash::{IndexMap, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use std::rc::Rc;
@@ -95,15 +95,10 @@ pub(crate) struct FreeSites {
     pub(super) absent_names: Box<[NodeId]>,
 }
 
-/// The change stamps (`SyntacticScopeCache::subtree_stamp_with_flags`) of the functions nested in
-/// a function, at any depth.
-pub(super) type NestedStamps = Arc<[(NodeId, (u32, u32))]>;
-
 /// A clean function, kept by its node.
 struct CleanSubtree {
-    /// The function's own change stamp.
-    own: (u32, u32),
-    nested: NestedStamps,
+    /// The function's full-subtree change stamp (covering nested functions in O(1)).
+    stamp: DeepFunctionStamp,
     is_declaration: bool,
     is_expression: bool,
     is_arrow: bool,
@@ -119,7 +114,7 @@ pub type CacheOf = fn(&mut AbstractCompiler) -> &mut CleanSubtreeCache;
 /// The kept clean functions of one behavior.
 #[derive(Default)]
 pub struct CleanSubtreeCache {
-    entries: IndexMap<NodeId, CleanSubtree>,
+    entries: LookupMap<NodeId, CleanSubtree>,
 }
 
 impl CleanSubtreeCache {
@@ -133,7 +128,7 @@ impl CleanSubtreeCache {
         compiler: &mut AbstractCompiler,
         cache: CacheOf,
         fn_node: NodeId,
-    ) -> Option<(Arc<FreeSites>, NestedStamps)> {
+    ) -> Option<Arc<FreeSites>> {
         Self::current_if(compiler, cache, fn_node, false)
     }
 
@@ -143,7 +138,7 @@ impl CleanSubtreeCache {
         compiler: &mut AbstractCompiler,
         cache: CacheOf,
         fn_node: NodeId,
-    ) -> Option<(Arc<FreeSites>, NestedStamps)> {
+    ) -> Option<Arc<FreeSites>> {
         Self::current_if(compiler, cache, fn_node, true)
     }
 
@@ -152,28 +147,26 @@ impl CleanSubtreeCache {
         cache: CacheOf,
         fn_node: NodeId,
         jump_free: bool,
-    ) -> Option<(Arc<FreeSites>, NestedStamps)> {
+    ) -> Option<Arc<FreeSites>> {
         let entry = cache(compiler).entries.get(&fn_node)?;
         if jump_free && !entry.jump_free {
             return None;
         }
-        let (own, nested, free) = (entry.own, entry.nested.clone(), entry.free.clone());
+        let stamp = entry.stamp;
+        let free = entry.free.clone();
         let kind = (entry.is_declaration, entry.is_expression, entry.is_arrow);
         // A function added to the subtree since changes the change scope it was added to.
-        let current = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node) == own
+        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp)
             && kind
                 == (
                     NodeUtil::is_function_declaration(compiler, fn_node),
                     NodeUtil::is_function_expression(compiler, fn_node),
                     fn_node.is_arrow_function(compiler),
-                )
-            && nested.iter().all(|&(function, stamp)| {
-                SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, function) == stamp
-            });
+                );
         if current {
-            Some((free, nested))
+            Some(free)
         } else {
-            cache(compiler).entries.swap_remove(&fn_node);
+            cache(compiler).entries.remove(&fn_node);
             None
         }
     }
@@ -189,8 +182,7 @@ impl CleanSubtreeCache {
         free: FreeSites,
     ) {
         let entry = CleanSubtree {
-            own: SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node),
-            nested: Arc::new([]),
+            stamp: SyntacticScopeCache::deep_function_stamp(compiler, fn_node),
             is_declaration: NodeUtil::is_function_declaration(compiler, fn_node),
             is_expression: NodeUtil::is_function_expression(compiler, fn_node),
             is_arrow: fn_node.is_arrow_function(compiler),
@@ -222,8 +214,6 @@ pub(super) struct FunctionFrame {
     pub(super) refs: Vec<(NodeId, Rc<BasicBlock>)>,
     /// The names so far that resolved to no variable.
     pub(super) absent: Vec<NodeId>,
-    /// The change stamps of the functions nested in the function seen so far.
-    pub(super) nested: Vec<(NodeId, (u32, u32))>,
     /// Whether the traversal jumped to a hoisted function declared in the function.
     pub(super) jumped: bool,
     /// Why the frame is dirty, if it is (for `verify`).
@@ -270,20 +260,6 @@ pub(super) fn note_reference(
 pub(super) fn note_absent(frames: &mut [Frame], name: NodeId) {
     for frame in visible_frames(frames) {
         frame.absent.push(name);
-    }
-}
-
-/// Notes a function nested in the innermost visible frame's function, with its change stamp and
-/// the stamps of the functions nested in it.
-pub(super) fn note_nested(
-    frames: &mut [Frame],
-    function: NodeId,
-    stamp: (u32, u32),
-    nested: &[(NodeId, (u32, u32))],
-) {
-    if let Some(frame) = visible_frames(frames).next() {
-        frame.nested.push((function, stamp));
-        frame.nested.extend_from_slice(nested);
     }
 }
 
@@ -356,13 +332,8 @@ pub(super) fn free_sites(ast: &Ast, frame: &FunctionFrame) -> Option<FreeSites> 
 }
 
 /// Keeps a finished frame's function when it is clean (else forgets it); with `verify`, panics
-/// unless the frame is clean with the kept free references. Returns the function's change stamp
-/// and those of the functions nested in it.
-pub(super) fn finish_frame(
-    compiler: &mut AbstractCompiler,
-    cache: CacheOf,
-    frame: FunctionFrame,
-) -> ((u32, u32), NestedStamps) {
+/// unless the frame is clean with the kept free references.
+pub(super) fn finish_frame(compiler: &mut AbstractCompiler, cache: CacheOf, frame: FunctionFrame) {
     let free = if frame.dirty.is_some() {
         None
     } else {
@@ -379,13 +350,11 @@ pub(super) fn finish_frame(
             free
         );
     }
-    let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, frame.fn_node);
-    let nested: NestedStamps = frame.nested.into();
+    let stamp = SyntacticScopeCache::deep_function_stamp(compiler, frame.fn_node);
     match free {
         Some(free) => {
             let entry = CleanSubtree {
-                own,
-                nested: nested.clone(),
+                stamp,
                 is_declaration: NodeUtil::is_function_declaration(compiler, frame.fn_node),
                 is_expression: NodeUtil::is_function_expression(compiler, frame.fn_node),
                 is_arrow: frame.fn_node.is_arrow_function(compiler),
@@ -395,8 +364,7 @@ pub(super) fn finish_frame(
             cache(compiler).entries.insert(frame.fn_node, entry);
         }
         None => {
-            cache(compiler).entries.swap_remove(&frame.fn_node);
+            cache(compiler).entries.remove(&frame.fn_node);
         }
     }
-    (own, nested)
 }

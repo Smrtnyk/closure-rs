@@ -22,7 +22,10 @@
 //! lookup that walks the scope chain reads no hash table for them; a scope that declares more
 //! moves its names to an insertion-ordered hash map.
 
-use closure_rhino::{fast_hash::IndexMap, js_string::JsString};
+use closure_rhino::{
+    fast_hash::IndexMap,
+    js_string::{JsString, UnitsKey},
+};
 
 /// The most names kept in the scope itself.
 const INLINE: usize = 2;
@@ -54,6 +57,21 @@ impl<V> VarMap<V> {
                 .map(|(_, value)| value),
             Self::Map(map) => map.get(name),
         }
+    }
+
+    #[inline]
+    pub fn get_units(&self, key: UnitsKey<'_>) -> Option<&V> {
+        match self {
+            Self::Inline(entries) => Self::inline_entries(entries)
+                .find(|(k, _)| key.equals_js_string(k))
+                .map(|(_, value)| value),
+            Self::Map(map) => map.get(&key),
+        }
+    }
+
+    #[inline]
+    pub fn contains_units(&self, key: UnitsKey<'_>) -> bool {
+        self.get_units(key).is_some()
     }
 
     pub fn contains_key(&self, name: &JsString) -> bool {

@@ -2108,3 +2108,18 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `WalkBranch::walk_branch` and reuses the token loaded for `createsBlockScope` when checking
   `is_block`. `jstype/template_type_replacer.rs` and `jscomp/inline_properties.rs` use `swap_remove`
   on their non-iterated cycle-detection sets.
+- `rhino/rhino_string_pool.rs`, `jscomp/graph/linked_directed_graph.rs`,
+  `jscomp/graph/linked_undirected_graph.rs`, `jscomp/reference_collector/clean_subtree.rs`,
+  `jscomp/inline_variables.rs`, `jscomp/inline_object_literals.rs`,
+  `jscomp/flow_sensitive_inline_variables.rs`: `RhinoStringPool` shards and parse-worker caches use
+  flat `hashbrown::HashTable<JsString>`; `LinkedDirectedGraph`/`LinkedUndirectedGraph` index nodes
+  in `LookupMap` while iterating `node_arena` in exact insertion order; `CleanSubtreeCache` uses
+  `LookupMap` and O(1) `DeepFunctionStamp` (dropping `NestedStamps`); `HandledVarAnalyses` and the
+  inliner clean-function caches use `LookupMap`.
+- `rhino/js_string.rs` (`UnitsKey`), `jscomp/var_map.rs`, `jscomp/abstract_scope.rs`,
+  `jscomp/typed_scope.rs`, `jscomp/linked_flow_scope.rs`, `jstype/union_type.rs`
+  (`UnionAlternates`): `UnitsKey` lets `TypedScope::get_var_by_ref` and `LinkedFlowScope` look up
+  the root of a qualified name directly by `&[u16]` slice without allocating a substring `JsString`;
+  `FlowScopeJoinOp::join_flow` borrows `self.result` and `input` when joining; `get_alternates_inline`
+  (`UnionAlternates`) returns up to 4 union alternates inline on the stack in hot read-only loops
+  instead of cloning `Arc<Vec<TypeId>>` while keeping `UnionType::get_alternates`'s `Arc` identity.

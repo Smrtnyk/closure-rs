@@ -1216,30 +1216,23 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         fn_node: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
-        if !t
-            .get_compiler()
-            .inline_vars_clean_cache
-            .clean_leaves
-            .contains_key(&fn_node)
-        {
-            return false;
-        }
-        let stamp = SyntacticScopeCache::subtree_stamp_with_flags(t.get_compiler(), fn_node);
-        let free = match t
+        let Some((cached_stamp, free)) = t
             .get_compiler()
             .inline_vars_clean_cache
             .clean_leaves
             .get(&fn_node)
-        {
-            Some(entry) if entry.fn_stamp == stamp => entry.free.clone(),
-            _ => {
-                t.get_compiler()
-                    .inline_vars_clean_cache
-                    .clean_leaves
-                    .swap_remove(&fn_node);
-                return false;
-            }
+            .map(|entry| (entry.fn_stamp, entry.free.clone()))
+        else {
+            return false;
         };
+        let stamp = SyntacticScopeCache::subtree_stamp_with_flags(t.get_compiler(), fn_node);
+        if cached_stamp != stamp {
+            t.get_compiler()
+                .inline_vars_clean_cache
+                .clean_leaves
+                .remove(&fn_node);
+            return false;
+        }
         let enclosing_scope = t.get_scope();
         self.free_vars_scratch.clear();
         // Rust-only (performance divergence): with a free name of a pending hoisted function, the
@@ -1334,9 +1327,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         }
         if boundary && (is_fn_decl || has_free_refs) {
             self.pop_last_block(t, fn_node);
-        }
-        if !self.frames.is_empty() {
-            clean_subtree::note_nested(&mut self.frames, fn_node, stamp, &[]);
         }
         true
     }
@@ -2053,7 +2043,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             base: self.block_stack.back().expect("getLast").clone(),
             refs: Vec::new(),
             absent: Vec::new(),
-            nested: Vec::new(),
             jumped: false,
             dirty,
             verify,
@@ -2080,8 +2069,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             let Some(Frame::Function(frame)) = self.frames.pop() else {
                 unreachable!("checked above");
             };
-            let (stamp, nested) = clean_subtree::finish_frame(t.get_compiler(), cache, frame);
-            clean_subtree::note_nested(&mut self.frames, root, stamp, &nested);
+            clean_subtree::finish_frame(t.get_compiler(), cache, frame);
         }
     }
 
@@ -2151,7 +2139,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         let enclosing_scope = t.get_scope();
         let mut bindings = kept
             .as_ref()
-            .and_then(|(free, _)| self.resolve_kept(t, enclosing_scope, free));
+            .and_then(|free| self.resolve_kept(t, enclosing_scope, free));
         // Rust-only (performance divergence): a leaf function found clean without a traversal
         // (`leaf_screen`) is kept and skipped as one a traversal found clean; so is one whose kept
         // free references no longer resolve as they did (those of another behavior may have
@@ -2164,9 +2152,9 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             kept = CleanSubtreeCache::current(t.get_compiler(), cache, fn_node);
             bindings = kept
                 .as_ref()
-                .and_then(|(free, _)| self.resolve_kept(t, enclosing_scope, free));
+                .and_then(|free| self.resolve_kept(t, enclosing_scope, free));
         }
-        let (Some((free, nested)), Some(mut bindings)) = (kept, bindings) else {
+        let (Some(free), Some(mut bindings)) = (kept, bindings) else {
             return false;
         };
         if *clean_subtree::MODE == clean_subtree::Mode::Verify {
@@ -2254,11 +2242,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         self.behavior.after_visit_node(t, fn_node, parent, None);
         if boundary && (is_fn_decl || has_free_refs) {
             self.pop_last_block(t, fn_node);
-        }
-        if !self.frames.is_empty() {
-            let stamp =
-                SyntacticScopeCache::cached_subtree_stamp_with_flags(t.get_compiler(), fn_node);
-            clean_subtree::note_nested(&mut self.frames, fn_node, stamp, &nested);
         }
         true
     }

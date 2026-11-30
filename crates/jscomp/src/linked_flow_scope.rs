@@ -33,7 +33,7 @@ use closure_jstype::{TypeId, prelude::JSType};
 use closure_rhino::{
     check_not_null, hamt_pmap::HamtPMap, js_string::JsString, jsdoc_info::JSDocInfo, node::NodeId,
 };
-use std::{any::Any, borrow::Cow, sync::Arc};
+use std::{any::Any, sync::Arc};
 
 /// Rust-only (performance divergence): overlay slot map for one syntactic scope, storing
 /// `Option<TypeId>` directly by value (instead of `Arc<OverlaySlot>`) inside `HamtPMap` and
@@ -121,24 +121,11 @@ impl LinkedFlowScope {
         Arc::new(Self::new(HamtPMap::empty(), scope, scope, false))
     }
 
-    // port: LinkedFlowScope#getRootOfQualifiedName
-    /// Rust-only: a name without a dot is its own root and is borrowed (no reference counting).
-    fn get_root_of_qualified_name(name: &JsString) -> Cow<'_, JsString> {
-        let index = name.index_of_char(u16::from(b'.'));
-        if index < 0 {
-            Cow::Borrowed(name)
-        } else {
-            Cow::Owned(name.substring(0, index as usize))
-        }
-    }
-
     // port: LinkedFlowScope#getOverlayScopeForName
     /// The syntactic scope whose overlay scope `getOverlayScopeForName` returns (Rust-only split,
     /// so that callers can borrow the overlay instead of cloning it).
     fn get_scope_for_name(&self, compiler: &mut AbstractCompiler, name: &JsString) -> TypedScope {
-        let root_var = self
-            .syntactic_scope
-            .get_var(compiler, &*Self::get_root_of_qualified_name(name));
+        let root_var = self.syntactic_scope.get_var_of_root(compiler, name);
         let scope = root_var.map(|root_var| root_var.get_scope(compiler));
         scope.unwrap_or(self.function_scope)
     }
@@ -380,9 +367,7 @@ impl FlowScope for LinkedFlowScope {
             // on the scope that owns the root, when possible. When the root is undeclared, the
             // qualified name is declared in the global scope, as only global variables can be
             // undeclared.
-            let root_var = self
-                .syntactic_scope
-                .get_var(compiler, &*Self::get_root_of_qualified_name(symbol));
+            let root_var = self.syntactic_scope.get_var_of_root(compiler, symbol);
             let root_scope = match root_var {
                 Some(root_var) => root_var.get_scope(compiler),
                 None => self.syntactic_scope.get_global_scope(compiler),
@@ -578,14 +563,19 @@ impl FlowScopeJoinOp {
     // perfectly fine.
     pub fn join_flow(&mut self, compiler: &mut AbstractCompiler, input: Arc<dyn FlowScope>) {
         // To join the two scopes, we have to
-        let linked_input: Arc<LinkedFlowScope> = input
-            .as_any_arc()
-            .downcast::<LinkedFlowScope>()
-            .unwrap_or_else(|_| panic!("ClassCastException"));
-        let Some(result) = self.result.clone() else {
+        let Some(result) = self.result.as_ref() else {
+            let linked_input: Arc<LinkedFlowScope> = input
+                .as_any_arc()
+                .downcast::<LinkedFlowScope>()
+                .unwrap_or_else(|_| panic!("ClassCastException"));
             self.result = Some(linked_input);
             return;
         };
+        let linked_input = input
+            .as_ref()
+            .as_any()
+            .downcast_ref::<LinkedFlowScope>()
+            .unwrap_or_else(|| panic!("ClassCastException"));
         if result.scopes.ptr_eq(&linked_input.scopes)
             && result.function_scope == linked_input.function_scope
         {
@@ -606,15 +596,16 @@ impl FlowScopeJoinOp {
         // interesting consequence of the current approach is that we may end up
         // adding irrelevant block-local variables to the joined scope unnecessarily.
         let common =
-            LinkedFlowScope::get_common_parent_declaration_scope(compiler, &result, &linked_input);
+            LinkedFlowScope::get_common_parent_declaration_scope(compiler, result, linked_input);
         let function_scope = if result.flows_from_bottom(compiler) {
             linked_input.function_scope
         } else {
             result.function_scope
         };
         let has_qualified = result.has_qualified_overlay || linked_input.has_qualified_overlay;
+        let joined = LinkedFlowScope::join(compiler, result, linked_input, common);
         self.result = Some(Arc::new(LinkedFlowScope::new(
-            LinkedFlowScope::join(compiler, &result, &linked_input, common),
+            joined,
             common,
             function_scope,
             has_qualified,
