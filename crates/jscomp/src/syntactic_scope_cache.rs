@@ -411,6 +411,14 @@ pub(crate) struct DeepFunctionStamp {
     structural: u32,
     flags: u32,
 }
+impl DeepFunctionStamp {
+    /// Rust-only (performance divergence): whether no structural AST edit occurred in the
+    /// subtree (ignoring in-place flag updates such as `SIDE_EFFECT_FLAGS`).
+    #[inline]
+    pub(crate) fn structural_eq(self, other: Self) -> bool {
+        self.structural == other.structural
+    }
+}
 
 /// Rust-only (performance divergence): the changed nodes `record_changes` drained since the first
 /// `change_mark`, while they are few, so that `nodes_changed_since` need not scan the stamps of the

@@ -625,14 +625,24 @@ impl ScopedCallback for ContextualRenameInverter {
         // Push them onto the variablesByName data structure to make them visible,
         // and store them into a ScopeContext object for the scope we're entering.
         let mut declared_variables_builder = Vec::new();
+        let mut has_renamable_declared = false;
         for var in scope.get_var_iterable(t.get_compiler()) {
             let variable_info = self.create_declared_variable_info(t.get_compiler(), var);
+            if matches!(
+                &self.variable_infos[variable_info.0],
+                VariableInfo::Declared(d) if d.renaming_info.is_some()
+            ) {
+                has_renamable_declared = true;
+            }
             declared_variables_builder.push(variable_info);
             self.variables_stacked_by_name
                 .push_variable_info(&self.variable_infos, variable_info);
         }
-        self.scope_context_stack
-            .push(ScopeContext::new(scope, declared_variables_builder));
+        self.scope_context_stack.push(ScopeContext::new(
+            scope,
+            declared_variables_builder,
+            has_renamable_declared,
+        ));
     }
 
     /// Rename vars for the current scope, and merge any referenced names into the parent scope
@@ -896,6 +906,10 @@ impl DeclaredVariableInfo {
 struct ScopeContext {
     scope: ScopeId,
     declared_variable_infos: Vec<VariableInfoId>,
+    /// Rust-only (performance divergence): whether any entry in `declared_variable_infos` has
+    /// `renaming_info.is_some()`, letting `record_potential_conflicts` skip scopes where neither
+    /// the referenced variable nor any declared variable can be renamed.
+    has_renamable_declared: bool,
 
     /// Will be filled with objects for all variables we reference in this scope.
     referenced_variables: IndexSet<VariableInfoId>,
@@ -903,10 +917,15 @@ struct ScopeContext {
 
 impl ScopeContext {
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.ScopeContext#ScopeContext
-    fn new(scope: ScopeId, declared_variable_infos: Vec<VariableInfoId>) -> Self {
+    fn new(
+        scope: ScopeId,
+        declared_variable_infos: Vec<VariableInfoId>,
+        has_renamable_declared: bool,
+    ) -> Self {
         Self {
             scope,
             declared_variable_infos,
+            has_renamable_declared,
             referenced_variables: IndexSet::<_>::default(),
         }
     }
@@ -929,17 +948,35 @@ impl ScopeContext {
         let referenced_variable_declaration_depth =
             variable_infos[referenced_variable.0].get_scope_depth(compiler);
         if this_scope_depth >= referenced_variable_declaration_depth {
-            for declared_variable_info in self.declared_variable_infos.iter().copied() {
-                // NOTE: No need to check whether the 2 variables are actually the same here.
-                // The logic in addPotentialConflict() can do that more efficiently.
+            let ref_renamable = matches!(
+                &variable_infos[referenced_variable.0],
+                VariableInfo::Declared(d) if d.renaming_info.is_some()
+            );
+            if ref_renamable || self.has_renamable_declared {
+                for declared_variable_info in self.declared_variable_infos.iter().copied() {
+                    // NOTE: No need to check whether the 2 variables are actually the same here.
+                    // The logic in addPotentialConflict() can do that more efficiently.
 
-                // The referenced variable must be sure not to "hide behind" another variable
-                // declared between its declaration and the location where it is referenced.
-                add_potential_conflict(variable_infos, referenced_variable, declared_variable_info);
+                    // The referenced variable must be sure not to "hide behind" another variable
+                    // declared between its declaration and the location where it is referenced.
+                    if ref_renamable {
+                        add_potential_conflict(
+                            variable_infos,
+                            referenced_variable,
+                            declared_variable_info,
+                        );
+                    }
 
-                // The declared variable must be sure not to "shadow" a variable declared in its
-                // own or a higher scope, thus preventing the reference from seeing it.
-                add_potential_conflict(variable_infos, declared_variable_info, referenced_variable);
+                    // The declared variable must be sure not to "shadow" a variable declared in its
+                    // own or a higher scope, thus preventing the reference from seeing it.
+                    if self.has_renamable_declared {
+                        add_potential_conflict(
+                            variable_infos,
+                            declared_variable_info,
+                            referenced_variable,
+                        );
+                    }
+                }
             }
             if let Some((parent, grandparents)) = parents.split_last() {
                 parent.record_potential_conflicts(
@@ -1206,7 +1243,9 @@ impl ContextualRenamer {
         for &d in digits[..len].iter().rev() {
             out.push(d as u16);
         }
-        JsString::from_units(out)
+        // Rust-only (performance divergence): intern once per generated unique name so every
+        // reference renamed to it skips re-interning and shard locks in `set_string`.
+        RhinoStringPool::add_or_get_slice(&out)
     }
 
     // port: MakeDeclaredNamesUnique.ContextualRenamer#reserveName

@@ -148,6 +148,12 @@ const NO_LEAF: u32 = u32::MAX;
 /// place, between two runs of the pass, without the function changing otherwise.
 struct LeafFunctionSummary {
     stamp: DeepFunctionStamp,
+    /// Rust-only (performance divergence): whether traversing this function queried any tracked
+    /// in-place flag (`SIDE_EFFECT_FLAGS` / `JSDOC_INFO` via `may_have_side_effects` or
+    /// `evaluates_to_local_value` on a `NEW`). When `false`, in-place flag updates such as
+    /// `PureFunctionIdentifier` setting `SIDE_EFFECT_FLAGS` cannot change this summary, so only
+    /// structural edits invalidate it.
+    reads_flags: bool,
     parent: Option<NodeId>,
     /// Whether the function has a name and its value is used where it stands
     /// (`NodeUtil::is_expression_result_used`), which depends on its ancestors.
@@ -355,6 +361,7 @@ struct LeafRecorder {
     name_value_used: bool,
     name_non_local: bool,
     start_stamp: DeepFunctionStamp,
+    reads_flags: bool,
     fparam_depth: i32,
     polyfill_mask: u128,
     required_used_polyfills: u128,
@@ -383,7 +390,12 @@ impl LeafRecorder {
         if self.aborted {
             return Some("its recording ended");
         }
-        if SyntacticScopeCache::deep_function_stamp(compiler, self.function) != self.start_stamp {
+        let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, self.function);
+        if if self.reads_flags {
+            now_stamp != self.start_stamp
+        } else {
+            !now_stamp.structural_eq(self.start_stamp)
+        } {
             return Some("the function changed");
         }
         if !self
@@ -1685,6 +1697,20 @@ impl RemoveUnusedCode {
         self.active_leaf = self.live_leaf(self.active_leaf);
     }
 
+    /// Rust-only (performance divergence): notes that the active recorders read a tracked in-place
+    /// flag (`SIDE_EFFECT_FLAGS` / `JSDOC_INFO`), so flag changes must invalidate their summaries.
+    #[inline]
+    fn note_reads_flags(&mut self) {
+        let mut r = self.active_leaf;
+        while r != NO_LEAF {
+            let rec = &mut self.leaf_recorders[r as usize];
+            if !rec.aborted {
+                rec.reads_flags = true;
+            }
+            r = rec.outer;
+        }
+    }
+
     /// Rust-only (performance divergence): `required_used_polyfills |= bit` in every active
     /// recorder, or the end of every recording for a polyfill without a bit.
     fn record_required_polyfill(&mut self, bit: Option<u128>) {
@@ -1752,7 +1778,12 @@ impl RemoveUnusedCode {
             if rec.aborted {
                 continue;
             }
-            if SyntacticScopeCache::deep_function_stamp(compiler, rec.function) != rec.start_stamp {
+            let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, rec.function);
+            if if rec.reads_flags {
+                now_stamp != rec.start_stamp
+            } else {
+                !now_stamp.structural_eq(rec.start_stamp)
+            } {
                 continue;
             }
             let all_locals_stable = rec.local_var_infos.iter().all(|&vi| {
@@ -1788,6 +1819,7 @@ impl RemoveUnusedCode {
                 .collect();
             let summary = LeafFunctionSummary {
                 stamp: rec.start_stamp,
+                reads_flags: rec.reads_flags,
                 parent: rec.parent,
                 name_value_used: rec.name_value_used,
                 name_non_local: rec.name_non_local,
@@ -3647,7 +3679,14 @@ impl RemoveUnusedCode {
             && (self.removable_polyfill_mask & summary.required_used_polyfills) == 0
             && summary.parent == function.get_parent(compiler)
             && summary.name_value_used == Self::function_name_value_used(compiler, function)
-            && summary.stamp == SyntacticScopeCache::deep_function_stamp(compiler, function)
+            && {
+                let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, function);
+                if summary.reads_flags {
+                    summary.stamp == now_stamp
+                } else {
+                    summary.stamp.structural_eq(now_stamp)
+                }
+            }
             && summary
                 .required_pinned_props
                 .iter()
@@ -3662,6 +3701,7 @@ impl RemoveUnusedCode {
             while r != NO_LEAF {
                 let rec = &mut self.leaf_recorders[r as usize];
                 if !rec.aborted {
+                    rec.reads_flags |= summary.reads_flags;
                     rec.required_used_polyfills |= summary.required_used_polyfills;
                     let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
                     for &prop_id in &summary.required_pinned_props {
@@ -3745,6 +3785,7 @@ impl RemoveUnusedCode {
                 name_value_used: Self::function_name_value_used(compiler, function),
                 name_non_local: false,
                 start_stamp,
+                reads_flags: false,
                 fparam_depth: fparam_scope.get_depth(compiler),
                 polyfill_mask: self.current_polyfill_mask,
                 required_used_polyfills: 0,
@@ -4319,14 +4360,13 @@ impl RemoveUnusedCode {
     }
 
     // port: RemoveUnusedCode#mayHaveSideEffects
-    fn may_have_side_effects(&self, compiler: &mut AbstractCompiler, node: NodeId) -> bool {
+    fn may_have_side_effects(&mut self, compiler: &mut AbstractCompiler, node: NodeId) -> bool {
+        if self.active_leaf != NO_LEAF && expr_reads_call_flags(compiler, node) {
+            self.note_reads_flags();
+        }
         // check for @pureOrBreakMyCode on call expressions.
-        let js_doc_info = if node.is_call(compiler) {
-            node.get_jsdoc_info(compiler)
-        } else {
-            None
-        };
-        if let Some(js_doc_info) = js_doc_info
+        if node.is_call(compiler)
+            && let Some(js_doc_info) = node.get_jsdoc_info_ref(compiler)
             && js_doc_info.is_pure_or_break_my_code()
         {
             return false;
@@ -4752,7 +4792,7 @@ impl RemoveUnusedCode {
     }
 
     // port: RemoveUnusedCode.Removable#isAssignedValueLocal
-    fn removable_is_assigned_value_local(&self, ast: &Ast, removable: RemovableId) -> bool {
+    fn removable_is_assigned_value_local(&mut self, ast: &Ast, removable: RemovableId) -> bool {
         match self.removables[removable.0].kind {
             // port: RemoveUnusedCode.ClassDeclaration#isAssignedValueLocal
             RemovableKind::ClassDeclaration { .. } => true,
@@ -4761,12 +4801,48 @@ impl RemoveUnusedCode {
             RemovableKind::FunctionDeclaration { .. } => true,
             RemovableKind::NameDeclarationStatement {
                 declaration_statement,
-            } => name_declaration_statement_is_assigned_value_local(ast, declaration_statement),
+            } => {
+                if self.active_leaf != NO_LEAF
+                    && let Some(init) = declaration_statement
+                        .get_only_child(ast)
+                        .get_first_child(ast)
+                {
+                    let value_node = maybe_unwrap_qname_or_default_value_node(
+                        ast,
+                        declaration_statement.get_only_child(ast),
+                        init,
+                    );
+                    if expr_reads_new_flags(ast, value_node) {
+                        self.note_reads_flags();
+                    }
+                }
+                name_declaration_statement_is_assigned_value_local(ast, declaration_statement)
+            }
             // port: RemoveUnusedCode.Assign#isAssignedValueLocal
             RemovableKind::Assign { assign_node, .. } => {
+                if self.active_leaf != NO_LEAF
+                    && !NodeUtil::is_expression_result_used(ast, assign_node)
+                {
+                    let value_node = maybe_unwrap_qname_or_default_value_node(
+                        ast,
+                        assign_node.get_first_child(ast).unwrap(),
+                        assign_node.get_last_child(ast).unwrap(),
+                    );
+                    if expr_reads_new_flags(ast, value_node) {
+                        self.note_reads_flags();
+                    }
+                }
                 assign_get_local_assigned_value(ast, assign_node).is_some()
             }
             RemovableKind::VanillaForNameDeclaration { name_node } => {
+                if self.active_leaf != NO_LEAF
+                    && let Some(init) = name_node.get_first_child(ast)
+                {
+                    let value_node = maybe_unwrap_qname_or_default_value_node(ast, name_node, init);
+                    if expr_reads_new_flags(ast, value_node) {
+                        self.note_reads_flags();
+                    }
+                }
                 vanilla_for_name_declaration_is_assigned_value_local(ast, name_node)
             }
             _ => false, // assume non-local by default
@@ -5870,6 +5946,47 @@ impl RemoveUnusedCode {
             name_node.detach(compiler);
         }
         NodeUtil::mark_functions_deleted(compiler, name_node);
+    }
+}
+
+/// Rust-only (performance divergence): whether `AstAnalyzer::may_have_side_effects` /
+/// `RemoveUnusedCode::may_have_side_effects` can read `SIDE_EFFECT_FLAGS` or `JSDOC_INFO` inside
+/// `node` (only possible on `CALL`, `OPTCHAIN_CALL`, `NEW`, or `TAGGED_TEMPLATELIT` outside nested
+/// functions).
+fn expr_reads_call_flags(ast: &Ast, node: NodeId) -> bool {
+    match node.get_token(ast) {
+        Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT => true,
+        Token::FUNCTION => false,
+        _ => {
+            let mut child = node.get_first_child(ast);
+            while let Some(c) = child {
+                if expr_reads_call_flags(ast, c) {
+                    return true;
+                }
+                child = c.get_next(ast);
+            }
+            false
+        }
+    }
+}
+
+/// Rust-only (performance divergence): whether `NodeUtil::evaluates_to_local_value` on `value`
+/// reaches a `Token::NEW` node (the only case where `evaluates_to_local_value` reads
+/// `SIDE_EFFECT_FLAGS`).
+fn expr_reads_new_flags(ast: &Ast, value: NodeId) -> bool {
+    match value.get_token(ast) {
+        Token::NEW => true,
+        Token::COMMA => expr_reads_new_flags(ast, value.get_last_child(ast).unwrap()),
+        Token::CAST => expr_reads_new_flags(ast, value.get_first_child(ast).unwrap()),
+        Token::AND | Token::OR | Token::COALESCE => {
+            expr_reads_new_flags(ast, value.get_first_child(ast).unwrap())
+                || expr_reads_new_flags(ast, value.get_last_child(ast).unwrap())
+        }
+        Token::HOOK => {
+            expr_reads_new_flags(ast, value.get_second_child(ast).unwrap())
+                || expr_reads_new_flags(ast, value.get_last_child(ast).unwrap())
+        }
+        _ => false,
     }
 }
 

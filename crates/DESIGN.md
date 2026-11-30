@@ -2123,3 +2123,12 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `FlowScopeJoinOp::join_flow` borrows `self.result` and `input` when joining; `get_alternates_inline`
   (`UnionAlternates`) returns up to 4 union alternates inline on the stack in hot read-only loops
   instead of cloning `Arc<Vec<TypeId>>` while keeping `UnionType::get_alternates`'s `Arc` identity.
+- `jscomp/remove_unused_code.rs`, `jscomp/syntactic_scope_cache.rs`, `jscomp/check_side_effects.rs`,
+  `jscomp/make_declared_names_unique.rs`: `LeafFunctionSummary` tracks `reads_flags` (set only when
+  `may_have_side_effects` visits a call/new/tagged-template or `evaluates_to_local_value` reaches a
+  `NEW`), so summaries that never read `SIDE_EFFECT_FLAGS`/`JSDOC_INFO` survive in-place flag
+  updates (e.g. `PureFunctionIdentifier`) while `CLOSURE_RS_RUC_CACHE=verify` validates every hit;
+  `may_have_side_effects` borrows `JSDocInfo` via `get_jsdoc_info_ref`; `CheckSideEffects::visit`
+  checks `get_jsdoc_info_ref` before `is_qualified_name` and defers `is_simple_operator` until
+  `!is_result_used`; `ContextualRenamer::get_unique_name` interns generated names once and
+  `ContextualRenameInverter` skips conflict loops in scopes with no renamable variables.
