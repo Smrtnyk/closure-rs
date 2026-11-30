@@ -30,12 +30,13 @@ use crate::{
     scope::ScopeId,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     js_string::JsString,
     jsdoc_info::Builder as JSDocInfoBuilder,
     node::{Ast, NodeId, Prop},
+    rhino_string_pool::RhinoStringPool,
     token::Token,
 };
 use std::{
@@ -557,23 +558,16 @@ impl ContextualRenameInverter {
 
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.VariableInfoStackMap#getOrCreateCurrentVariableInfo
     fn get_or_create_current_variable_info(&mut self, name: &JsString) -> VariableInfoId {
-        let variable_info_stack_is_empty = self
-            .variables_stacked_by_name
-            .get_variable_info_stack(name)
-            .is_empty();
-        if variable_info_stack_is_empty {
-            let variable_info = self.create_undeclared_variable_info(name);
-            self.variables_stacked_by_name
-                .get_variable_info_stack(name)
-                .push(variable_info);
-            variable_info
-        } else {
-            *self
-                .variables_stacked_by_name
-                .get_variable_info_stack(name)
-                .last()
-                .unwrap()
+        if let Some(stack) = self.variables_stacked_by_name.map_of_stacks.get(name)
+            && let Some(&top) = stack.last()
+        {
+            return top;
         }
+        let variable_info = self.create_undeclared_variable_info(name);
+        self.variables_stacked_by_name
+            .get_variable_info_stack(name)
+            .push(variable_info);
+        variable_info
     }
 }
 
@@ -593,10 +587,10 @@ impl Callback for ContextualRenameInverter {
         if !self.scope_context_stack.is_empty() {
             // We're not in the global scope
             if NodeUtil::is_reference_name(t, node) || node.is_import_star(t) {
-                let name = node.get_string(t);
+                let name = node.get_string_ref(t);
                 // Get the corresponding VariableInfo, creating one if we haven't found a
                 // declaration for it.
-                let variable_info = self.get_or_create_current_variable_info(&name);
+                let variable_info = self.get_or_create_current_variable_info(name);
                 // add this reference to the variable
                 self.variable_infos[variable_info.0].add_reference_node(node);
                 // tell the current scope that it references the variable
@@ -737,22 +731,22 @@ impl RenamingInfo {
         compiler: &mut AbstractCompiler,
         variable_infos: &[VariableInfo],
     ) -> JsString {
-        let mut disallowed_names: IndexSet<JsString> = IndexSet::<_>::default();
+        let mut disallowed_names: LookupSet<&JsString> =
+            LookupSet::with_capacity(self.potential_shadow_variables.len());
         // If we somehow ended up with "arguments$jscomp$..." it's not safe to rename
         // that to "arguments", because that name is special, but it would still be good
         // to simplify its name, if possible. See the note below regarding why we
         // rename variables to something other than their original name.
-        disallowed_names.insert(MakeDeclaredNamesUnique::ARGUMENTS.into());
         for potential_shadow_variable in self.potential_shadow_variables.iter().copied() {
             // NOTE: We need to look up these names immediately before making our rename
             // decision, because some of these variables could themselves have been renamed.
-            let potential_shadow_name = variable_infos[potential_shadow_variable.0]
-                .get_name()
-                .clone();
+            let potential_shadow_name = variable_infos[potential_shadow_variable.0].get_name();
             disallowed_names.insert(potential_shadow_name);
         }
         let mut new_name = self.preferred_name.clone();
-        if disallowed_names.contains(&self.preferred_name) {
+        if self.preferred_name == MakeDeclaredNamesUnique::ARGUMENTS
+            || disallowed_names.contains(&self.preferred_name)
+        {
             // Why are we bothering to find a name other than the original one?
             // The reason is that we would like the final output name to depend more on the
             // shape of the output code than on the process the compiler followed to reach that
@@ -766,7 +760,9 @@ impl RenamingInfo {
             loop {
                 new_name = base_name.concat(&JsString::from(i.to_string()));
                 i += 1;
-                if !disallowed_names.contains(&new_name) {
+                if new_name != MakeDeclaredNamesUnique::ARGUMENTS
+                    && !disallowed_names.contains(&new_name)
+                {
                     break;
                 }
             }
@@ -777,6 +773,9 @@ impl RenamingInfo {
             return self.current_name.clone();
         }
 
+        // Rust-only (performance divergence): intern once before renaming every reference node
+        // so `set_string` takes the interned fast path without re-hashing/locking per reference.
+        let new_name = RhinoStringPool::add_or_get(new_name);
         for reference_node in self.reference_nodes.iter().copied() {
             reference_node.set_string(compiler, new_name.clone());
             // NOTE: This could probably be made more efficient by only reporting after doing all
@@ -958,23 +957,26 @@ impl ScopeContext {
 /// the current `ScopeContext`.
 struct VariableInfoStackMap {
     // Java's Deque stacks push at their head; the head is the last element here.
-    map_of_stacks: IndexMap<JsString, Vec<VariableInfoId>>,
+    map_of_stacks: LookupMap<JsString, Vec<VariableInfoId>>,
 }
 
 impl VariableInfoStackMap {
     // Rust-only constructor (Java field initializer).
     fn new() -> Self {
         Self {
-            map_of_stacks: IndexMap::<_, _>::default(),
+            map_of_stacks: LookupMap::default(),
         }
     }
 
     /// Push a `VariableInfo` onto the stack corresponding to its name.
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.VariableInfoStackMap#pushVariableInfo
     fn push_variable_info(&mut self, variable_infos: &[VariableInfo], info: VariableInfoId) {
-        let name = variable_infos[info.0].get_name().clone();
-        let variable_info_stack = self.get_variable_info_stack(&name);
-        variable_info_stack.push(info);
+        let name = variable_infos[info.0].get_name();
+        if let Some(stack) = self.map_of_stacks.get_mut(name) {
+            stack.push(info);
+        } else {
+            self.map_of_stacks.insert(name.clone(), vec![info]);
+        }
     }
 
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter.VariableInfoStackMap#getVariableInfoStack
@@ -993,7 +995,7 @@ impl VariableInfoStackMap {
         let info = variable_infos.pop().expect("NoSuchElementException");
         if variable_infos.is_empty() {
             // Remove empty stacks, so they can be garbage collected.
-            self.map_of_stacks.shift_remove(name);
+            self.map_of_stacks.remove(name);
         }
         info
     }

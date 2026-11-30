@@ -629,25 +629,17 @@ impl Behavior for InliningBehavior {
         compiler: &mut AbstractCompiler,
         fn_node: NodeId,
     ) -> bool {
-        if !self.use_cache
-            || self.mode != Mode::LOCALS_ONLY
-            || !compiler
-                .inline_vars_clean_cache
-                .clean_locals_only_global_fns
-                .contains_key(&fn_node)
-        {
+        if !self.use_cache || self.mode != Mode::LOCALS_ONLY {
             return false;
         }
-        let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
-        let current = compiler
+        let Some(&stamp) = compiler
             .inline_vars_clean_cache
             .clean_locals_only_global_fns
             .get(&fn_node)
-            .is_some_and(|stamp| {
-                compiler
-                    .syntactic_scope_cache
-                    .deep_function_stamp_is_current(own, stamp)
-            });
+        else {
+            return false;
+        };
+        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp);
         if !current {
             compiler
                 .inline_vars_clean_cache

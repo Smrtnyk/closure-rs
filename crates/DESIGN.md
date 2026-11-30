@@ -2075,3 +2075,36 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   property list is walked by reference), `template_type_map_ref` in `getTypeParameters` and a
   prototype's construction check, `AmbiguateProperties::get_color`, a GlobalNamespace name's
   base name, the chunk passed to `maybeHandlePrototypePrefix`.
+- `rhino/fast_hash.rs`, `Cargo.toml`, `rhino/Cargo.toml`, `rhino/node.rs`, `jscomp/remove_unused_code.rs`,
+  `jscomp/make_declared_names_unique.rs`, `jscomp/reference_collector/function_body.rs`,
+  `jscomp/syntactic_scope_cache.rs`: `LookupMap`/`LookupSet` wrap `hashbrown` with `FastBuildHasher`
+  and `inline-more`, exposing no iteration API so lookup-only tables avoid `IndexMap`'s second
+  indirection while keeping deterministic output. `FunctionBodySites::collect_sites` reuses a
+  per-thread inline+spilled `NameTable` alongside `SITES`; `ContextualRenameInverter` uses
+  `LookupMap`/`LookupSet`, borrows node spellings, and interns renamed names once before updating
+  references; `RemoveUnusedCode` guards `polyfills` lookups with a 64-bit hash-bit mask.
+- `rhino/js_string.rs`, `rhino/node.rs`, `rhino/node/snapshot.rs`: interned `JsString` entries
+  keep a 24-bit pool ID in `Repr::Interned`'s three padding bytes (preserving the 24-byte layout)
+  mapped to a permanent `&'static JsString` handle, and `PartialEq` is `#[inline]` comparing
+  interned data pointers with a cold non-interned fallback. `Ast` replaces its 32-byte `NodeData`
+  array with 8-byte `Ast::strings: Vec<Option<&'static JsString>>`, 8-byte `Ast::props`, sparse
+  `Ast::other_kinds` for non-string payloads, and a 3-bit `NodeKindTag` packed into the top 3 bits
+  of `NodeLinks::subtree_size_and_kind` (keeping `NodeLinks` 20 bytes and 13-bit cached subtree
+  sizes up to 8190).
+- `rhino/hamt_pmap.rs`, `jscomp/linked_flow_scope.rs`, `jscomp/flow_scope.rs`,
+  `jscomp/type_inference.rs`: `HamtNode::children` uses `Option<Arc<[Arc<HamtNode<K, V>>]>>` so
+  leaf nodes make no empty-slice heap allocation; `LinkedFlowScope` stores per-scope slot maps
+  (`HamtPMap<JsString, Option<TypeId>>`) and `FlowSlot::Overlay(OverlaySlot)` by value instead of
+  wrapping each overlay scope and slot in an `Arc`; `LatticeEquals::lattice_equals` downcasts the
+  borrowed `dyn FlowScope` without cloning an `Arc`.
+- `jscomp/syntactic_scope_cache.rs`, `jscomp/remove_unused_code.rs`, `jscomp/inline_variables.rs`,
+  `jscomp/inline_object_literals.rs`, `jscomp/inline_functions.rs`,
+  `jscomp/inline_and_collapse_properties.rs`, `jscomp/flow_sensitive_inline_variables.rs`:
+  `SyntacticScopeCache::record_changes` propagates sparse `nested_stamps` / `nested_flag_stamps`
+  for strict ancestors above changed `FUNCTION`/`SCRIPT` boundaries, making `DeepFunctionStamp` a
+  `Copy` `(u32, u32)` checked in O(1) without walking subtrees and eliminating `nested_stamps` and
+  `MAX_LEAF_NESTED_STAMPS` from `RemoveUnusedCode::LeafFunctionSummary`.
+- `jscomp/node_traversal.rs`: `traverse_branch_static` recurses directly instead of through
+  `WalkBranch::walk_branch` and reuses the token loaded for `createsBlockScope` when checking
+  `is_block`. `jstype/template_type_replacer.rs` and `jscomp/inline_properties.rs` use `swap_remove`
+  on their non-iterated cycle-detection sets.

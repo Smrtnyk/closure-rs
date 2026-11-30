@@ -29,6 +29,7 @@ closure-jscomp = { path = "crates/jscomp" }
 closure-jstype = { path = "crates/jstype" }
 regex = "1"
 indexmap = "2"
+hashbrown = { version = "0.17.1", default-features = false, features = ["inline-more"] }
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib"] }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 num-bigint = "0.4"

@@ -154,7 +154,7 @@ impl Ast {
                 // no fields while it is still the ordinary leaf QMARK.
                 if let Some(bound) = &self.implicit_template_bound {
                     let root = bound.get_root();
-                    if root.arena_index() >= self.nodes.len()
+                    if root.arena_index() >= self.links.len()
                         || root.get_token(self) != Token::QMARK
                         || root.has_children(self)
                     {

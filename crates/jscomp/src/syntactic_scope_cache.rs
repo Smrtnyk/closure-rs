@@ -65,7 +65,7 @@ use crate::{
     var::VarId,
 };
 use closure_rhino::{
-    fast_hash::{IndexMap, IndexSet},
+    fast_hash::{IndexMap, IndexSet, LookupMap},
     js_string::JsString,
     node::{Ast, AstChangeCursor, NodeId},
     token::Token,
@@ -402,12 +402,14 @@ pub(crate) enum ScriptDeclaration {
     GoogNamespace(NodeId),
 }
 
-/// Rust-only (performance divergence): the change stamps of a function and of every function
-/// nested in it (`SyntacticScopeCache::deep_function_stamp`). A nested function is a change scope
-/// of its own, so the stamp of the outer function alone does not advance when it changes.
+/// Rust-only (performance divergence): the deep change stamps of a node and its whole subtree,
+/// including any functions nested inside it (`SyntacticScopeCache::deep_function_stamp`).
+/// Maintained in O(1) per lookup by propagating `deep_stamps` and `deep_flag_stamps` up ancestor
+/// links in `record_changes` (stopping when an ancestor already carries the current round).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DeepFunctionStamp {
-    own: (u32, u32),
-    nested: Box<[(NodeId, (u32, u32))]>,
+    structural: u32,
+    flags: u32,
 }
 
 /// Rust-only (performance divergence): the changed nodes `record_changes` drained since the first
@@ -486,6 +488,11 @@ pub(crate) struct SyntacticScopeCache {
     /// Per node: the last round of `record_changes` that walked through it, or for a FUNCTION or
     /// SCRIPT, that found a change in its change scope.
     stamps: Vec<u32>,
+    /// Rust-only (performance divergence): sparse map for strict ancestors above a changed
+    /// FUNCTION/SCRIPT boundary, storing the last structural round in which a nested change scope
+    /// below them changed. Combined with `stamps` via `max`, this gives O(1) full-subtree stamps
+    /// without a dense per-node column.
+    nested_stamps: LookupMap<NodeId, u32>,
     /// The number of `record_changes` rounds that found changed nodes.
     round: u32,
     /// Rust-only (performance divergence): per scope root, the last round of `record_changes` that
@@ -495,6 +502,8 @@ pub(crate) struct SyntacticScopeCache {
     /// an in-place change to `JSDOC_INFO`, `SIDE_EFFECT_FLAGS`, `IS_CONSTANT_NAME`, or
     /// `CONSTANT_VAR_FLAGS` in its change scope.
     flag_stamps: Vec<u32>,
+    /// Rust-only (performance divergence): sparse flag-round counterpart of `nested_stamps`.
+    nested_flag_stamps: LookupMap<NodeId, u32>,
     /// The number of `record_changes` rounds that found flag-changed nodes.
     flag_round: u32,
     /// Rust-only (performance divergence): how often `record_changes` dropped the kept analyses
@@ -561,8 +570,10 @@ impl SyntacticScopeCache {
             cache.global_declarations.clear();
             cache.script_declarations.clear();
             cache.stamps.clear();
+            cache.nested_stamps.clear();
             cache.declaration_stamps.clear();
             cache.flag_stamps.clear();
+            cache.nested_flag_stamps.clear();
             cache.changed_functions = None;
             changed_flags.clear();
             compiler.function_reference_sites = Default::default();
@@ -610,9 +621,23 @@ impl SyntacticScopeCache {
                         if let Some(functions) = &mut cache.changed_functions {
                             functions.push(current);
                         }
+                        let mut anc = current.get_parent(&compiler.ast);
+                        while let Some(a) = anc {
+                            if cache.nested_stamps.insert(a, round) == Some(round) {
+                                break;
+                            }
+                            anc = a.get_parent(&compiler.ast);
+                        }
                         break;
                     }
                     if current.is_script(&compiler.ast) {
+                        let mut anc = current.get_parent(&compiler.ast);
+                        while let Some(a) = anc {
+                            if cache.nested_stamps.insert(a, round) == Some(round) {
+                                break;
+                            }
+                            anc = a.get_parent(&compiler.ast);
+                        }
                         break;
                     }
                     node = current.get_parent(&compiler.ast);
@@ -657,6 +682,13 @@ impl SyntacticScopeCache {
                     }
                     cache.flag_stamps[index] = round;
                     if current.is_function(&compiler.ast) || current.is_script(&compiler.ast) {
+                        let mut anc = current.get_parent(&compiler.ast);
+                        while let Some(a) = anc {
+                            if cache.nested_flag_stamps.insert(a, round) == Some(round) {
+                                break;
+                            }
+                            anc = a.get_parent(&compiler.ast);
+                        }
                         break;
                     }
                     node = current.get_parent(&compiler.ast);
@@ -778,52 +810,48 @@ impl SyntacticScopeCache {
         )
     }
 
-    /// Rust-only (performance divergence): the `subtree_stamp_with_flags` of `fn_node` and of
-    /// every function nested in it, for a caller relying on the function's whole subtree.
+    /// Rust-only (performance divergence): O(1) full-subtree change stamp of `root`, covering
+    /// structural and flag changes in `root` and every descendant (including nested functions).
+    #[inline]
     pub(crate) fn deep_function_stamp(
         compiler: &mut AbstractCompiler,
-        fn_node: NodeId,
+        root: NodeId,
     ) -> DeepFunctionStamp {
-        let own = Self::subtree_stamp_with_flags(compiler, fn_node);
-        let ast = &compiler.ast;
-        let cache = &compiler.syntactic_scope_cache;
-        let mut nested = Vec::new();
-        let mut pending = Vec::new();
-        let mut child = fn_node.get_first_child(ast);
-        while let Some(c) = child {
-            pending.push(c);
-            child = c.get_next(ast);
-        }
-        while let Some(n) = pending.pop() {
-            if n.is_function(ast) {
-                nested.push((n, cache.recorded_stamp_with_flags(n)));
-            }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                pending.push(c);
-                child = c.get_next(ast);
-            }
-        }
-        DeepFunctionStamp {
-            own,
-            nested: nested.into_boxed_slice(),
-        }
+        compiler.ast.track_changes();
+        Self::record_changes(compiler);
+        compiler.syntactic_scope_cache.recorded_deep_stamp(root)
     }
 
-    /// Rust-only (performance divergence): whether neither the function `stamp` was taken of nor
-    /// any function nested in it at that time has changed since; `own` is the function's
-    /// `subtree_stamp_with_flags` now. A function added to the subtree later changes the change
-    /// scope it is added to, which is one of these.
+    /// Rust-only (performance divergence): whether neither `root` nor any descendant (including
+    /// nested functions) changed since `stamp` was taken.
+    #[inline]
     pub(crate) fn deep_function_stamp_is_current(
-        &self,
-        own: (u32, u32),
-        stamp: &DeepFunctionStamp,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        stamp: DeepFunctionStamp,
     ) -> bool {
-        own == stamp.own
-            && stamp
-                .nested
-                .iter()
-                .all(|&(nested_fn, recorded)| self.recorded_stamp_with_flags(nested_fn) == recorded)
+        Self::deep_function_stamp(compiler, root) == stamp
+    }
+
+    #[inline]
+    fn recorded_deep_stamp(&self, root: NodeId) -> DeepFunctionStamp {
+        let idx = root.arena_index();
+        let own_s = self.stamps.get(idx).copied().unwrap_or(0);
+        let nested_s = if self.nested_stamps.is_empty() {
+            0
+        } else {
+            self.nested_stamps.get(&root).copied().unwrap_or(0)
+        };
+        let own_f = self.flag_stamps.get(idx).copied().unwrap_or(0);
+        let nested_f = if self.nested_flag_stamps.is_empty() {
+            0
+        } else {
+            self.nested_flag_stamps.get(&root).copied().unwrap_or(0)
+        };
+        DeepFunctionStamp {
+            structural: own_s.max(nested_s),
+            flags: own_f.max(nested_f),
+        }
     }
 
     /// Reads what `subtree_stamp_with_flags` returns for `root` after a call of it has already

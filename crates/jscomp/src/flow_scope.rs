@@ -118,7 +118,7 @@ pub trait FlowScope: LatticeElement {
 #[derive(Debug, Clone)]
 pub enum FlowSlot {
     Var(TypedVar),
-    Overlay(Arc<OverlaySlot>),
+    Overlay(OverlaySlot),
 }
 
 impl FlowSlot {
@@ -174,7 +174,7 @@ impl FlowSlot {
     pub fn ptr_eq(&self, other: &FlowSlot) -> bool {
         match (self, other) {
             (Self::Var(a), Self::Var(b)) => a == b,
-            (Self::Overlay(a), Self::Overlay(b)) => Arc::ptr_eq(a, b),
+            (Self::Overlay(a), Self::Overlay(b)) => a == b,
             _ => false,
         }
     }

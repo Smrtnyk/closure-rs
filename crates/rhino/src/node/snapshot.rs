@@ -19,8 +19,8 @@
 //! expressions and strings. Only parser-produced values can be captured.
 
 use super::{
-    Ast, NodeCold, NodeData, NodeId, NodeKind, NodeLinks, ObjectProp, PreparsedIdMap,
-    PresenceSummary, Prop, PropListItem, PropValue, TemplateLiteralStrings,
+    Ast, NodeCold, NodeId, NodeKind, NodeKindTag, NodeLinks, ObjectProp, OtherNodeKind,
+    PreparsedIdMap, PresenceSummary, Prop, PropListItem, PropValue, TemplateLiteralStrings,
 };
 use crate::{
     fast_hash::IndexMap,
@@ -197,36 +197,84 @@ impl PackedRows<&[u8]> {
         let word = |row: &[u8; ROW_BYTES], at| u16::from_le_bytes([row[at], row[at + 1]]);
         let link =
             |local| NonZeroU32::new(u32::from(local)).map(|n| NodeId(n.checked_add(base).unwrap()));
-        ast.links.extend(rows.iter().map(|row| NodeLinks {
-            subtree_size: 0,
-            token: self.tokens[usize::from(row[20])],
-            parent: link(word(row, 0)),
-            first: link(word(row, 2)),
-            next: link(word(row, 4)),
-            previous: link(word(row, 6)),
-        }));
+        let static_strings: Vec<Option<&'static JsString>> =
+            strings.iter().map(JsString::as_static_ref).collect();
+        if !self.other_kinds.is_empty() {
+            ast.other_kinds.reserve(self.other_kinds.len());
+        }
+        let mut other_kinds = self.other_kinds.into_iter();
+        ast.links.reserve(rows.len());
+        ast.strings.reserve(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let (kind_tag, str_slot) = match word(row, 18) {
+                0 => (NodeKindTag::Node, None),
+                OTHER_KIND => {
+                    let dst = map.node_at(i);
+                    match other_kinds
+                        .next()
+                        .expect("bundled extern payload")
+                        .restore(&strings)
+                    {
+                        NodeKind::Node => (NodeKindTag::Node, None),
+                        NodeKind::Number { number } => {
+                            ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
+                            (NodeKindTag::Number, None)
+                        }
+                        NodeKind::BigInt { bigint } => {
+                            ast.other_kinds.insert(dst, OtherNodeKind::BigInt(bigint));
+                            (NodeKindTag::BigInt, None)
+                        }
+                        NodeKind::String { str } => {
+                            if let Some(static_s) = str.as_static_ref() {
+                                (NodeKindTag::String, Some(static_s))
+                            } else {
+                                ast.has_owned_strings = true;
+                                ast.other_kinds
+                                    .insert(dst, OtherNodeKind::OwnedString(Box::new(str)));
+                                (NodeKindTag::OwnedString, None)
+                            }
+                        }
+                        NodeKind::TemplateLiteralSubstring(s) => {
+                            ast.other_kinds
+                                .insert(dst, OtherNodeKind::TemplateLiteralSubstring(s));
+                            (NodeKindTag::TemplateLiteralSubstring, None)
+                        }
+                    }
+                }
+                id => {
+                    let str_idx = usize::from(id - 1);
+                    if let Some(static_s) = static_strings[str_idx] {
+                        (NodeKindTag::String, Some(static_s))
+                    } else {
+                        let dst = map.node_at(i);
+                        ast.has_owned_strings = true;
+                        ast.other_kinds.insert(
+                            dst,
+                            OtherNodeKind::OwnedString(Box::new(strings[str_idx].clone())),
+                        );
+                        (NodeKindTag::OwnedString, None)
+                    }
+                }
+            };
+            ast.links.push(NodeLinks {
+                subtree_size_and_kind: NodeLinks::pack_kind(kind_tag),
+                token: self.tokens[usize::from(row[20])],
+                parent: link(word(row, 0)),
+                first: link(word(row, 2)),
+                next: link(word(row, 4)),
+                previous: link(word(row, 6)),
+            });
+            ast.strings.push(str_slot);
+        }
         ast.cold.extend(rows.iter().map(|row| NodeCold {
             lineno_charno: i32::from_le_bytes(row[8..12].try_into().unwrap()),
             length: i32::from_le_bytes(row[12..16].try_into().unwrap()),
             original_name: None,
         }));
-        let mut other_kinds = self.other_kinds.into_iter();
-        ast.nodes.extend(rows.iter().map(|row| {
-            let kind = match word(row, 18) {
-                0 => NodeKind::Node,
-                OTHER_KIND => other_kinds
-                    .next()
-                    .expect("bundled extern payload")
-                    .restore(&strings),
-                id => NodeKind::String {
-                    str: strings[usize::from(id - 1)].clone(),
-                },
-            };
-            NodeData {
-                kind,
-                prop_list_head: properties[usize::from(word(row, 16))].0.clone(),
-            }
-        }));
+        ast.props.extend(
+            rows.iter()
+                .map(|row| properties[usize::from(word(row, 16))].0.clone()),
+        );
         ast.prop_masks.extend(
             rows.iter()
                 .map(|row| properties[usize::from(word(row, 16))].1),
@@ -234,8 +282,6 @@ impl PackedRows<&[u8]> {
         ast.jsdocs.extend(rows.iter().map(|row| {
             let doc = &properties[usize::from(word(row, 16))].2;
             if let Some(info) = doc {
-                // Raw public NodeData replacement can transplant a property list from
-                // another arena without adding its flags to the source presence summary.
                 ast.presence.note_jsdoc(info);
             }
             doc.clone()
@@ -283,7 +329,7 @@ impl PackedRows<&[u8]> {
             };
             Node {
                 links: NodeLinks {
-                    subtree_size: 0,
+                    subtree_size_and_kind: 0,
                     token: self.tokens[usize::from(row[20])],
                     parent: link(0),
                     first: link(2),
@@ -370,30 +416,38 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
             docs: IndexMap::default(),
             properties: IndexMap::default(),
         };
-        let mut nodes = Vec::with_capacity(ast.nodes.len());
+        let mut nodes = Vec::with_capacity(ast.links.len());
         // Keep any newly materialized inline-property heads alive for the entire capture so
         // `Encoder::properties` (keyed by `Arc::as_ptr`) never observes reused heap addresses.
         let mut kept_materialized = Vec::new();
-        for (idx, ((data, &links), cold)) in
-            ast.nodes.iter().zip(&ast.links).zip(&ast.cold).enumerate()
+        for (idx, ((&links, cold), prop_head)) in
+            ast.links.iter().zip(&ast.cold).zip(&ast.props).enumerate()
         {
-            let kind = match &data.kind {
-                NodeKind::Node => Kind::Plain,
-                NodeKind::Number { number } => Kind::Number(*number),
-                NodeKind::BigInt { bigint } => Kind::BigInt(bigint.to_signed_bytes_le()),
-                NodeKind::String { str } => Kind::String(enc.string(str)),
-                NodeKind::TemplateLiteralSubstring(s) => Kind::Template {
-                    raw: enc.string(&s.raw),
-                    cooked: s.cooked.as_ref().map(|v| enc.string(v)),
-                },
-            };
             let node_id = NodeId(NonZeroU32::new(idx as u32 + 1).unwrap());
+            let kind = match links.kind_tag() {
+                NodeKindTag::Node => Kind::Plain,
+                NodeKindTag::Number => Kind::Number(node_id.get_double(ast)),
+                NodeKindTag::BigInt => Kind::BigInt(node_id.get_big_int(ast).to_signed_bytes_le()),
+                NodeKindTag::String | NodeKindTag::OwnedString => {
+                    Kind::String(enc.string(node_id.get_string_ref(ast)))
+                }
+                NodeKindTag::TemplateLiteralSubstring => {
+                    let Some(OtherNodeKind::TemplateLiteralSubstring(s)) =
+                        ast.other_kinds.get(&node_id)
+                    else {
+                        unreachable!()
+                    };
+                    Kind::Template {
+                        raw: enc.string(&s.raw),
+                        cooked: s.cooked.as_ref().map(|v| enc.string(v)),
+                    }
+                }
+            };
             let full_head = ast.materialize_full_prop_list(node_id);
             let head = match full_head {
                 Some(head) => {
                     let id = enc.property(&head)?;
-                    if data
-                        .prop_list_head
+                    if prop_head
                         .as_ref()
                         .is_none_or(|orig| !Arc::ptr_eq(&head, orig))
                     {
@@ -534,10 +588,7 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
             }
             let kind = node.kind.restore(&strings);
             (
-                NodeData {
-                    kind,
-                    prop_list_head: None,
-                },
+                kind,
                 node.links,
                 NodeCold {
                     lineno_charno: node.lineno_charno,
@@ -565,7 +616,7 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
                 if let Some(info) = doc {
                     ast.presence.note_jsdoc(info);
                 }
-                ast.nodes[slot].prop_list_head = list.clone();
+                ast.props[slot] = list.clone();
                 ast.prop_masks[slot] = mask;
                 ast.jsdocs[slot] = doc.clone();
                 if ct != 0 {
@@ -824,7 +875,7 @@ mod tests {
         let root = ast.new_node(Token::BLOCK);
         let empty = || Node {
             links: NodeLinks {
-                subtree_size: 0,
+                subtree_size_and_kind: 0,
                 token: Token::EMPTY,
                 parent: None,
                 first: None,

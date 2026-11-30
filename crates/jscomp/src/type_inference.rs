@@ -103,10 +103,11 @@ fn same_scope(a: &FS, b: &FS) -> bool {
 /// Rust-only: `LinkedFlowScope#equals` for the DataFlowAnalysis lattice comparison.
 impl LatticeEquals for FS {
     fn lattice_equals(&self, compiler: &mut AbstractCompiler, other: &Self) -> bool {
-        let linked: Arc<LinkedFlowScope> = Arc::clone(self)
-            .as_any_arc()
-            .downcast::<LinkedFlowScope>()
-            .unwrap_or_else(|_| panic!("ClassCastException"));
+        let linked = self
+            .as_ref()
+            .as_any()
+            .downcast_ref::<LinkedFlowScope>()
+            .unwrap_or_else(|| panic!("ClassCastException"));
         linked.equals(compiler, other.as_ref())
     }
 }

@@ -339,6 +339,53 @@ pub enum NodeKind {
     // Boxed (rare) so that the node stays small (performance divergence).
     TemplateLiteralSubstring(Box<TemplateLiteralStrings>),
 }
+/// Rust-only (performance divergence): 3-bit kind tag packed into the top 3 bits of
+/// `NodeLinks::subtree_size_and_kind`, keeping `NodeLinks` 20 bytes and `Ast::strings` 8 bytes
+/// per node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum NodeKindTag {
+    #[default]
+    Node = 0,
+    Number = 1,
+    BigInt = 2,
+    String = 3,
+    OwnedString = 4,
+    TemplateLiteralSubstring = 5,
+}
+impl NodeKindTag {
+    const SHIFT: u32 = 13;
+    const SUBTREE_SIZE_MASK: u16 = (1 << Self::SHIFT) - 1;
+    #[inline]
+    fn from_bits(bits: u16) -> Self {
+        match bits >> Self::SHIFT {
+            0 => Self::Node,
+            1 => Self::Number,
+            2 => Self::BigInt,
+            3 => Self::String,
+            4 => Self::OwnedString,
+            5 => Self::TemplateLiteralSubstring,
+            _ => unreachable!(),
+        }
+    }
+    #[inline]
+    fn normalized(self) -> u8 {
+        match self {
+            Self::OwnedString => Self::String as u8,
+            other => other as u8,
+        }
+    }
+}
+/// Rust-only (performance divergence): non-interned-string payloads stored sparsely in
+/// `Ast::other_kinds` (fewer than 5% of nodes), keeping the hot `Ast::strings` column 8 bytes
+/// per node instead of 32 bytes per node.
+#[derive(Clone, Debug)]
+pub(crate) enum OtherNodeKind {
+    Number(f64),
+    BigInt(Arc<BigInt>),
+    OwnedString(Box<JsString>),
+    TemplateLiteralSubstring(Box<TemplateLiteralStrings>),
+}
 #[derive(Clone, Debug)]
 pub struct TemplateLiteralStrings {
     cooked: Option<JsString>,
@@ -365,29 +412,45 @@ enum NodeTypeRef<'a> {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct NodeLinks {
     token: Token,
-    /// The optimizer can cache a small subtree size in the two bytes beside the token.
-    /// Zero means uncounted. Larger subtrees are marked and recounted from their children.
+    /// Low 13 bits: cached subtree size (0 = uncounted, `SUBTREE_SIZE_MASK` = large subtree).
+    /// High 3 bits: `NodeKindTag`.
     #[serde(skip)]
-    subtree_size: u16,
+    subtree_size_and_kind: u16,
     parent: Option<NodeId>,
     first: Option<NodeId>,
     next: Option<NodeId>,
     previous: Option<NodeId>,
 }
 const _: () = assert!(std::mem::size_of::<NodeLinks>() == 20);
+impl NodeLinks {
+    #[inline]
+    pub(crate) fn kind_tag(self) -> NodeKindTag {
+        NodeKindTag::from_bits(self.subtree_size_and_kind)
+    }
+    #[inline]
+    pub(crate) fn set_kind_tag(&mut self, tag: NodeKindTag) {
+        self.subtree_size_and_kind = (self.subtree_size_and_kind & NodeKindTag::SUBTREE_SIZE_MASK)
+            | ((tag as u16) << NodeKindTag::SHIFT);
+    }
+    #[inline]
+    fn subtree_size(self) -> u16 {
+        self.subtree_size_and_kind & NodeKindTag::SUBTREE_SIZE_MASK
+    }
+    #[inline]
+    fn set_subtree_size(&mut self, size: u16) {
+        self.subtree_size_and_kind = (self.subtree_size_and_kind & !NodeKindTag::SUBTREE_SIZE_MASK)
+            | (size & NodeKindTag::SUBTREE_SIZE_MASK);
+    }
+    #[inline]
+    pub(crate) fn pack_kind(tag: NodeKindTag) -> u16 {
+        (tag as u16) << NodeKindTag::SHIFT
+    }
+}
 
 /// Rust-only: indexes `Ast` for a node's `NodeLinks` (`ast[L(n)].next`).
 #[derive(Clone, Copy)]
 struct L(NodeId);
-/// The fields of a node that most passes read: its payload (string, number) and property list.
-/// Rust-only (performance divergence): source positions and types live in their own arrays
-/// (`Ast::cold`, `Ast::types`), so that the hot array stays dense.
-#[derive(Debug)]
-pub struct NodeData {
-    prop_list_head: Option<Arc<PropListItem>>,
-    kind: NodeKind,
-}
-/// Rust-only: the source position and original name of a node (see `NodeData`).
+/// Rust-only: the source position and original name of a node.
 #[derive(Debug)]
 struct NodeCold {
     lineno_charno: i32,
@@ -958,7 +1021,14 @@ pub struct AstChangeCursor {
 
 #[derive(Default, Debug)]
 pub struct Ast {
-    nodes: Vec<NodeData>,
+    /// Rust-only (performance divergence): per-node interned string handle (8 bytes/node, 8 nodes
+    /// per 64-byte cache line) instead of a 32-byte `NodeData` array; property lists live in
+    /// `props` and non-string payloads (`Number`, `BigInt`, `TemplateLiteralSubstring`) live
+    /// sparsely in `other_kinds`.
+    strings: Vec<Option<&'static JsString>>,
+    props: Vec<Option<Arc<PropListItem>>>,
+    other_kinds: crate::fast_hash::LookupMap<NodeId, OtherNodeKind>,
+    has_owned_strings: bool,
     cold: Vec<NodeCold>,
     /// A missing suffix has no types or colors. Untyped compilations leave the vector empty.
     types: Vec<Option<NodeType>>,
@@ -967,7 +1037,7 @@ pub struct Ast {
     colors: Vec<Color>,
     /// The index of each color in `colors`, by the address of the color object (which `colors`
     /// keeps alive, so that no other color gets the same address), and the color found last.
-    color_slots: crate::fast_hash::IndexMap<usize, u32>,
+    color_slots: crate::fast_hash::LookupMap<usize, u32>,
     last_color_slot: Option<(usize, u32)>,
     original_names: IndexSet<OriginalName>,
     /// Rust-only (performance divergence): per node, bit `p` is set when property `p` is present
@@ -1023,21 +1093,6 @@ pub struct Ast {
     /// `IS_CONSTANT_NAME`, or `CONSTANT_VAR_FLAGS` changed since the last
     /// `take_changed_flag_nodes`, without immediate repeats.
     changed_flag_nodes: Vec<NodeId>,
-}
-impl Index<NodeId> for Ast {
-    type Output = NodeData;
-    fn index(&self, n: NodeId) -> &NodeData {
-        &self.nodes[n.0.get() as usize - 1]
-    }
-}
-impl IndexMut<NodeId> for Ast {
-    fn index_mut(&mut self, n: NodeId) -> &mut NodeData {
-        // A public writer can replace a NAME's spelling. A failed bounds check makes no edit.
-        if n.arena_index() < self.nodes.len() {
-            self.record_scope_change(n);
-        }
-        self.payload_mut(n)
-    }
 }
 impl Index<C> for Ast {
     type Output = NodeCold;
@@ -1147,14 +1202,48 @@ impl Ast {
         }
     }
 
-    /// Typed payload writes invalidate parsed snapshots. Their setters record changes to
-    /// scope-relevant fields separately, so a numeric update leaves the syntax log untouched.
     #[inline]
-    #[track_caller]
-    fn payload_mut(&mut self, node: NodeId) -> &mut NodeData {
+    fn note_payload_mut(&mut self, node: NodeId) {
         self.snapshot_watches
             .change(node, snapshot_watch::STRUCTURE);
-        &mut self.nodes[node.arena_index()]
+    }
+
+    fn install_kind(&mut self, node: NodeId, kind: NodeKind) {
+        let slot = node.arena_index();
+        match kind {
+            NodeKind::Node => {
+                self.links[slot].set_kind_tag(NodeKindTag::Node);
+                self.strings[slot] = None;
+            }
+            NodeKind::Number { number } => {
+                self.links[slot].set_kind_tag(NodeKindTag::Number);
+                self.strings[slot] = None;
+                self.other_kinds.insert(node, OtherNodeKind::Number(number));
+            }
+            NodeKind::BigInt { bigint } => {
+                self.links[slot].set_kind_tag(NodeKindTag::BigInt);
+                self.strings[slot] = None;
+                self.other_kinds.insert(node, OtherNodeKind::BigInt(bigint));
+            }
+            NodeKind::String { str } => {
+                if let Some(static_s) = str.as_static_ref() {
+                    self.links[slot].set_kind_tag(NodeKindTag::String);
+                    self.strings[slot] = Some(static_s);
+                } else {
+                    self.links[slot].set_kind_tag(NodeKindTag::OwnedString);
+                    self.strings[slot] = None;
+                    self.has_owned_strings = true;
+                    self.other_kinds
+                        .insert(node, OtherNodeKind::OwnedString(Box::new(str)));
+                }
+            }
+            NodeKind::TemplateLiteralSubstring(strings) => {
+                self.links[slot].set_kind_tag(NodeKindTag::TemplateLiteralSubstring);
+                self.strings[slot] = None;
+                self.other_kinds
+                    .insert(node, OtherNodeKind::TemplateLiteralSubstring(strings));
+            }
+        }
     }
 
     fn original_name_id(&mut self, name: OriginalName) -> OriginalNameId {
@@ -1174,7 +1263,7 @@ impl Ast {
         match self.types.get(index) {
             Some(ty) => *ty,
             None => {
-                assert!(index < self.nodes.len());
+                assert!(index < self.links.len());
                 None
             }
         }
@@ -1223,9 +1312,9 @@ impl Ast {
         if let Some(slot) = self.types.get_mut(index) {
             *slot = value;
         } else if value.is_some() {
-            assert!(index < self.nodes.len());
+            assert!(index < self.links.len());
             if self.types.capacity() == 0 {
-                Self::reserve_lazy_column(&mut self.types, self.nodes.capacity());
+                Self::reserve_lazy_column(&mut self.types, self.links.capacity());
             }
             self.types.resize_with(index + 1, || None);
             self.types[index] = value;
@@ -1322,7 +1411,7 @@ impl Ast {
         };
         self.prop_masks[slot] = keep_inline | list_mask | spilled;
         self.jsdocs[slot] = jsdoc;
-        self.nodes[slot].prop_list_head = head;
+        self.props[slot] = head;
     }
     /// Rust-only: replaces ALL properties of `n` (both list and inline) from `head`.
     fn set_props_replacing_all(&mut self, n: NodeId, head: Option<Arc<PropListItem>>) {
@@ -1350,21 +1439,54 @@ impl Ast {
         };
         self.prop_masks[slot] = list_mask | spilled;
         self.jsdocs[slot] = jsdoc;
-        self.nodes[slot].prop_list_head = head;
+        self.props[slot] = head;
+    }
+    /// Rust-only test helper: swaps raw node payloads (props, string, kind tag, sparse kind)
+    /// between two arenas without updating `PresenceSummary`, mirroring raw `NodeData` replacement
+    /// for snapshot recovery and cache invalidation tests.
+    pub fn swap_node_payload_for_testing(&mut self, a: NodeId, other: &mut Ast, b: NodeId) {
+        let sa = a.arena_index();
+        let sb = b.arena_index();
+        assert!(sa < self.links.len(), "index out of bounds");
+        assert!(sb < other.links.len(), "index out of bounds");
+        self.record_scope_change(a);
+        other.record_scope_change(b);
+        self.note_payload_mut(a);
+        other.note_payload_mut(b);
+        std::mem::swap(&mut self.props[sa], &mut other.props[sb]);
+        std::mem::swap(&mut self.strings[sa], &mut other.strings[sb]);
+        let ta = self.links[sa].kind_tag();
+        let tb = other.links[sb].kind_tag();
+        self.links[sa].set_kind_tag(tb);
+        other.links[sb].set_kind_tag(ta);
+        let oa = self.other_kinds.remove(&a);
+        let ob = other.other_kinds.remove(&b);
+        if let Some(v) = ob {
+            if matches!(v, OtherNodeKind::OwnedString(_)) {
+                self.has_owned_strings = true;
+            }
+            self.other_kinds.insert(a, v);
+        }
+        if let Some(v) = oa {
+            if matches!(v, OtherNodeKind::OwnedString(_)) {
+                other.has_owned_strings = true;
+            }
+            other.other_kinds.insert(b, v);
+        }
     }
     /// Rust-only: takes `prop_list_head` of `n` without clearing inline properties.
     fn take_prop_list(&mut self, n: NodeId) -> Option<Arc<PropListItem>> {
         let slot = n.arena_index();
         self.prop_masks[slot] &= INLINE_INT_PROPS_MASK | PROP_MASK_CONST_BITS;
         self.jsdocs[slot] = None;
-        self.nodes[slot].prop_list_head.take()
+        self.props[slot].take()
     }
     #[inline]
     pub(crate) fn set_inline_change_time(&mut self, slot: usize, value: i32) {
         if value != 0 {
             if slot >= self.change_times.len() {
                 if self.change_times.capacity() == 0 {
-                    Self::reserve_lazy_column(&mut self.change_times, self.nodes.capacity());
+                    Self::reserve_lazy_column(&mut self.change_times, self.links.capacity());
                 }
                 self.change_times.resize(slot + 1, 0);
             }
@@ -1378,7 +1500,7 @@ impl Ast {
         if value != 0 {
             if slot >= self.side_effect_flags.len() {
                 if self.side_effect_flags.capacity() == 0 {
-                    Self::reserve_lazy_column(&mut self.side_effect_flags, self.nodes.capacity());
+                    Self::reserve_lazy_column(&mut self.side_effect_flags, self.links.capacity());
                 }
                 self.side_effect_flags.resize(slot + 1, 0);
             }
@@ -1392,7 +1514,7 @@ impl Ast {
     pub(crate) fn materialize_full_prop_list(&self, n: NodeId) -> Option<Arc<PropListItem>> {
         let slot = n.arena_index();
         let mask = self.prop_masks[slot];
-        let mut head = self.nodes[slot].prop_list_head.clone();
+        let mut head = self.props[slot].clone();
         let inline_candidates = mask & INLINE_INT_PROPS_MASK;
         if inline_candidates == 0 {
             return head;
@@ -1474,8 +1596,8 @@ impl Ast {
     pub fn cached_subtree_size(&mut self, root: NodeId) -> i32 {
         fn count(links: &mut [NodeLinks], node: NodeId) -> u32 {
             let index = node.arena_index();
-            let cached = links[index].subtree_size;
-            if cached != 0 && cached != u16::MAX {
+            let cached = links[index].subtree_size();
+            if cached != 0 && cached != NodeKindTag::SUBTREE_SIZE_MASK {
                 return u32::from(cached);
             }
             let mut total = 1u32;
@@ -1484,7 +1606,12 @@ impl Ast {
                 total = total.wrapping_add(count(links, c));
                 child = links[c.arena_index()].next;
             }
-            links[index].subtree_size = u16::try_from(total).unwrap_or(u16::MAX);
+            let clamped = if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
+                total as u16
+            } else {
+                NodeKindTag::SUBTREE_SIZE_MASK
+            };
+            links[index].set_subtree_size(clamped);
             total
         }
         self.tracking_subtree_sizes = true;
@@ -1497,10 +1624,10 @@ impl Ast {
             let mut current = Some(node);
             while let Some(n) = current {
                 let link = &mut self.links[n.arena_index()];
-                if link.subtree_size == 0 {
+                if link.subtree_size() == 0 {
                     break;
                 }
-                link.subtree_size = 0;
+                link.set_subtree_size(0);
                 current = link.parent;
             }
         }
@@ -1514,7 +1641,7 @@ impl Ast {
 
     /// Rust-only: the number of nodes in the arena.
     pub fn node_count(&self) -> u32 {
-        u32::try_from(self.nodes.len()).unwrap()
+        u32::try_from(self.links.len()).unwrap()
     }
     /// Rust-only (performance divergence): makes room for `additional` more nodes in the columns
     /// that every node has, so that an arena whose final size is known or estimated before it
@@ -1523,7 +1650,8 @@ impl Ast {
     /// nothing here writes it. The columns grown lazily (`types`, `change_times`,
     /// `side_effect_flags`) take this capacity when they are first grown.
     pub fn reserve_nodes(&mut self, additional: usize) {
-        self.nodes.reserve_exact(additional);
+        self.strings.reserve_exact(additional);
+        self.props.reserve_exact(additional);
         self.links.reserve_exact(additional);
         self.cold.reserve_exact(additional);
         self.prop_masks.reserve_exact(additional);
@@ -1551,7 +1679,7 @@ impl Ast {
     /// each time it doubles.
     pub fn grow_node_column<T: Clone>(&self, column: &mut Vec<T>, index: usize, fill: T) {
         if column.capacity() == 0 {
-            Self::reserve_lazy_column(column, self.nodes.capacity().max(index + 1));
+            Self::reserve_lazy_column(column, self.links.capacity().max(index + 1));
         }
         column.resize(index + 1, fill);
     }
@@ -1645,12 +1773,19 @@ impl Ast {
             let links = &self[L(n)];
             links.token.hash(state);
             links.parent.hash(state);
-            match &self[n].kind {
-                NodeKind::Node => 0u8.hash(state),
-                NodeKind::Number { number } => number.to_bits().hash(state),
-                NodeKind::BigInt { bigint } => bigint.hash(state),
-                NodeKind::String { str } => str.as_units().hash(state),
-                NodeKind::TemplateLiteralSubstring(strings) => {
+            match links.kind_tag() {
+                NodeKindTag::Node => 0u8.hash(state),
+                NodeKindTag::Number => n.get_double(self).to_bits().hash(state),
+                NodeKindTag::BigInt => n.get_big_int(self).hash(state),
+                NodeKindTag::String | NodeKindTag::OwnedString => {
+                    n.get_string_ref(self).as_units().hash(state)
+                }
+                NodeKindTag::TemplateLiteralSubstring => {
+                    let Some(OtherNodeKind::TemplateLiteralSubstring(strings)) =
+                        self.other_kinds.get(&n)
+                    else {
+                        unreachable!()
+                    };
                     strings.cooked.as_ref().map(JsString::as_units).hash(state);
                     strings.raw.as_units().hash(state);
                 }
@@ -1683,7 +1818,7 @@ impl Ast {
                     .unwrap_or(0)
                     .hash(state);
             }
-            let head = self[n].prop_list_head.as_ref();
+            let head = self.props[slot].as_ref();
             head.map(|h| Arc::as_ptr(h) as usize).hash(state);
             let mut item = head.map(|h| &**h);
             while let Some(i) = item {
@@ -1733,7 +1868,10 @@ impl Ast {
         // The preparse arena kept its own summary of these nodes.
         self.presence.merge(&other.presence);
         let Ast {
-            nodes,
+            strings,
+            props,
+            other_kinds,
+            has_owned_strings,
             links,
             mut cold,
             types,
@@ -1747,6 +1885,9 @@ impl Ast {
             mut preparse_node_prop_slots,
             ..
         } = other;
+        if has_owned_strings {
+            self.has_owned_strings = true;
+        }
         if !original_names.is_empty() {
             let names: Vec<_> = original_names
                 .into_iter()
@@ -1759,12 +1900,13 @@ impl Ast {
             }
         }
         let map = PreparsedIdMap {
-            base: u32::try_from(self.nodes.len()).unwrap(),
+            base: u32::try_from(self.links.len()).unwrap(),
             // Parsing into this arena would have created the bound (one node) at that point.
             bound_at: preparse_bound_first_use.filter(|_| self.implicit_template_bound.is_none()),
         };
-        let extra = nodes.len() + usize::from(map.bound_at.is_some());
-        self.nodes.reserve(extra);
+        let extra = links.len() + usize::from(map.bound_at.is_some());
+        self.strings.reserve(extra);
+        self.props.reserve(extra);
         self.links.reserve(extra);
         self.cold.reserve(extra);
         self.prop_masks.reserve(extra);
@@ -1776,21 +1918,23 @@ impl Ast {
             let base = map.base;
             let shift = |n: NodeId| NodeId(NonZeroU32::new(base + n.0.get()).unwrap());
             self.links.extend(links.into_iter().map(|link| NodeLinks {
-                subtree_size: 0,
+                subtree_size_and_kind: NodeLinks::pack_kind(link.kind_tag()),
                 token: link.token,
                 parent: link.parent.map(shift),
                 first: link.first.map(shift),
                 next: link.next.map(shift),
                 previous: link.previous.map(shift),
             }));
-            self.nodes.extend(nodes);
+            self.strings.extend(strings);
+            self.props.extend(props);
             self.cold.extend(cold);
             self.prop_masks.extend(prop_masks);
             self.jsdocs.extend(jsdocs);
         } else {
-            let count = nodes.len();
-            for (i, ((((data, link), cold), mask), jsdoc)) in nodes
+            let count = links.len();
+            for (i, (((((s, prop), link), cold), mask), jsdoc)) in strings
                 .into_iter()
+                .zip(props)
                 .zip(links)
                 .zip(cold)
                 .zip(prop_masks)
@@ -1803,19 +1947,26 @@ impl Ast {
                 self.prop_masks.push(mask);
                 self.jsdocs.push(jsdoc);
                 self.links.push(NodeLinks {
-                    subtree_size: 0,
+                    subtree_size_and_kind: NodeLinks::pack_kind(link.kind_tag()),
                     token: link.token,
                     parent: link.parent.map(|n| map.map(n)),
                     first: link.first.map(|n| map.map(n)),
                     next: link.next.map(|n| map.map(n)),
                     previous: link.previous.map(|n| map.map(n)),
                 });
-                self.nodes.push(data);
+                self.strings.push(s);
+                self.props.push(prop);
                 self.cold.push(cold);
             }
             if map.bound_at == Some(u32::try_from(count).unwrap()) {
                 crate::js_type_expression::JSTypeExpression::implicit_template_bound(self);
             }
+        }
+        if !other_kinds.is_empty() {
+            self.other_kinds.reserve(other_kinds.len());
+            other_kinds.drain_into(|local_node, kind| {
+                self.other_kinds.insert(map.map(local_node), kind);
+            });
         }
         for (i, ty) in types.into_iter().enumerate() {
             if let Some(ty) = ty {
@@ -1853,7 +2004,7 @@ impl Ast {
             };
             for slot in preparse_node_prop_slots {
                 let dst = map.node_at(slot as usize);
-                if let Some(head) = self.nodes[dst.arena_index()].prop_list_head.take() {
+                if let Some(head) = self.props[dst.arena_index()].take() {
                     let remapped = remapper.list(head);
                     self.set_prop_list_preserving_inline(dst, Some(remapped));
                 }
@@ -1866,37 +2017,46 @@ impl Ast {
     fn append_preparsed_nodes<H>(
         &mut self,
         bound_first_use: Option<u32>,
-        rows: impl ExactSizeIterator<Item = (NodeData, NodeLinks, NodeCold, H)>,
+        rows: impl ExactSizeIterator<Item = (NodeKind, NodeLinks, NodeCold, H)>,
     ) -> (PreparsedIdMap, Vec<H>) {
         let map = PreparsedIdMap {
-            base: u32::try_from(self.nodes.len()).unwrap(),
+            base: u32::try_from(self.links.len()).unwrap(),
             // Parsing into this arena would have created the bound (one node) at that point.
             bound_at: bound_first_use.filter(|_| self.implicit_template_bound.is_none()),
         };
         let extra = rows.len() + usize::from(map.bound_at.is_some());
-        self.nodes.reserve(extra);
+        self.strings.reserve(extra);
+        self.props.reserve(extra);
         self.links.reserve(extra);
         self.cold.reserve(extra);
         self.prop_masks.reserve(extra);
         self.jsdocs.reserve(extra);
         let mut heads = Vec::with_capacity(rows.len());
-        for (i, (data, link, cold, head)) in rows.enumerate() {
+        for (i, (kind, link, cold, head)) in rows.enumerate() {
             if map.bound_at == Some(u32::try_from(i).unwrap()) {
                 crate::js_type_expression::JSTypeExpression::implicit_template_bound(self);
             }
             heads.push(head);
+            let dst = NodeId(
+                NonZeroU32::new(
+                    u32::try_from(self.links.len() + 1).expect("Node arena capacity exceeded"),
+                )
+                .unwrap(),
+            );
             self.prop_masks.push(0);
             self.jsdocs.push(None);
             self.links.push(NodeLinks {
-                subtree_size: 0,
+                subtree_size_and_kind: 0,
                 token: link.token,
                 parent: link.parent.map(|n| map.map(n)),
                 first: link.first.map(|n| map.map(n)),
                 next: link.next.map(|n| map.map(n)),
                 previous: link.previous.map(|n| map.map(n)),
             });
-            self.nodes.push(data);
+            self.strings.push(None);
+            self.props.push(None);
             self.cold.push(cold);
+            self.install_kind(dst, kind);
         }
         if map.bound_at == Some(u32::try_from(heads.len()).unwrap()) {
             crate::js_type_expression::JSTypeExpression::implicit_template_bound(self);
@@ -1907,23 +2067,21 @@ impl Ast {
     pub fn new_node(&mut self, token: Token) -> NodeId {
         let id = NodeId(
             NonZeroU32::new(
-                u32::try_from(self.nodes.len() + 1).expect("Node arena capacity exceeded"),
+                u32::try_from(self.links.len() + 1).expect("Node arena capacity exceeded"),
             )
             .unwrap(),
         );
         self.presence.note_token(token);
         self.links.push(NodeLinks {
-            subtree_size: 0,
+            subtree_size_and_kind: 0,
             token,
             parent: None,
             first: None,
             next: None,
             previous: None,
         });
-        self.nodes.push(NodeData {
-            prop_list_head: None,
-            kind: NodeKind::Node,
-        });
+        self.strings.push(None);
+        self.props.push(None);
         self.cold.push(NodeCold {
             lineno_charno: -1,
             length: 0,
@@ -1982,7 +2140,9 @@ impl Ast {
     // port: Node#newNumber
     pub fn new_number(&mut self, number: f64) -> NodeId {
         let n = self.new_node(Token::NUMBER);
-        self.payload_mut(n).kind = NodeKind::Number { number: 0.0 };
+        self.note_payload_mut(n);
+        self[L(n)].set_kind_tag(NodeKindTag::Number);
+        self.other_kinds.insert(n, OtherNodeKind::Number(0.0));
         n.set_double(self, number);
         n
     }
@@ -1990,9 +2150,10 @@ impl Ast {
     // port: Node#newBigInt
     pub fn new_big_int(&mut self, bigint: impl Into<Arc<BigInt>>) -> NodeId {
         let n = self.new_node(Token::BIGINT);
-        self.payload_mut(n).kind = NodeKind::BigInt {
-            bigint: Arc::new(BigInt::from(0)),
-        };
+        self.note_payload_mut(n);
+        self[L(n)].set_kind_tag(NodeKindTag::BigInt);
+        self.other_kinds
+            .insert(n, OtherNodeKind::BigInt(Arc::new(BigInt::from(0))));
         n.set_big_int(self, bigint);
         n
     }
@@ -2003,16 +2164,35 @@ impl Ast {
     // port: StringNode#StringNode(Token)
     fn new_string_node(&mut self, token: Token) -> NodeId {
         let n = self.new_node(token);
-        self.payload_mut(n).kind = NodeKind::String {
-            str: JsString::default(),
-        };
+        self.note_payload_mut(n);
+        if let Some(empty) = crate::js_string::empty_static() {
+            self[L(n)].set_kind_tag(NodeKindTag::String);
+            self.strings[n.arena_index()] = Some(empty);
+        } else {
+            self[L(n)].set_kind_tag(NodeKindTag::OwnedString);
+            self.has_owned_strings = true;
+            self.other_kinds
+                .insert(n, OtherNodeKind::OwnedString(Box::default()));
+        }
         n
     }
     // port: StringNode#StringNode(Token, String)
     // port: Node#newString(Token, String)
     pub fn new_string_with_token(&mut self, token: Token, str: impl Into<JsString>) -> NodeId {
-        let n = self.new_string_node(token);
-        n.set_string(self, str);
+        let s = RhinoStringPool::add_or_get(str);
+        let n = self.new_node(token);
+        self.record_scope_change(n);
+        self.presence.note_string(&s);
+        let slot = n.arena_index();
+        if let Some(static_s) = s.as_static_ref() {
+            self.links[slot].set_kind_tag(NodeKindTag::String);
+            self.strings[slot] = Some(static_s);
+        } else {
+            self.links[slot].set_kind_tag(NodeKindTag::OwnedString);
+            self.has_owned_strings = true;
+            self.other_kinds
+                .insert(n, OtherNodeKind::OwnedString(Box::new(s)));
+        }
         n
     }
     // port: StringNode#StringNode(Token, LazyInternedStringList, int)
@@ -2051,7 +2231,12 @@ impl Ast {
             self.presence.note_string(cooked);
         }
         self.presence.note_string(&strings.raw);
-        self.payload_mut(n).kind = NodeKind::TemplateLiteralSubstring(Box::new(strings));
+        self.note_payload_mut(n);
+        self[L(n)].set_kind_tag(NodeKindTag::TemplateLiteralSubstring);
+        self.other_kinds.insert(
+            n,
+            OtherNodeKind::TemplateLiteralSubstring(Box::new(strings)),
+        );
     }
     // port: TemplateLiteralSubstringNode#TemplateLiteralSubstringNode(LazyInternedStringList, int, int)
     // port: Node#newTemplateLitString(LazyInternedStringList, int, int)
@@ -2084,12 +2269,14 @@ impl NodeId {
     }
     // port: Object#getClass (the runtime classes represented by NodeKind)
     pub fn get_class(self, ast: &Ast) -> &'static str {
-        match &ast[self].kind {
-            NodeKind::Node => "com.google.javascript.rhino.Node",
-            NodeKind::Number { .. } => "com.google.javascript.rhino.Node$NumberNode",
-            NodeKind::BigInt { .. } => "com.google.javascript.rhino.Node$BigIntNode",
-            NodeKind::String { .. } => "com.google.javascript.rhino.Node$StringNode",
-            NodeKind::TemplateLiteralSubstring(_) => {
+        match ast[L(self)].kind_tag() {
+            NodeKindTag::Node => "com.google.javascript.rhino.Node",
+            NodeKindTag::Number => "com.google.javascript.rhino.Node$NumberNode",
+            NodeKindTag::BigInt => "com.google.javascript.rhino.Node$BigIntNode",
+            NodeKindTag::String | NodeKindTag::OwnedString => {
+                "com.google.javascript.rhino.Node$StringNode"
+            }
+            NodeKindTag::TemplateLiteralSubstring => {
                 "com.google.javascript.rhino.Node$TemplateLiteralSubstringNode"
             }
         }
@@ -2274,8 +2461,7 @@ impl NodeId {
         check_argument!(
             (ast.prop_masks[self.arena_index()] & PROP_BITS_MASK)
                 == (1u64 << Prop::SOURCE_FILE as u8)
-                && ast[self]
-                    .prop_list_head
+                && ast.props[self.arena_index()]
                     .as_ref()
                     .is_some_and(|h| h.prop_type == Prop::SOURCE_FILE as u8 && h.next.is_none()),
             "Cannot set IS_IN_CLOSURE_UNAWARE_SUBTREE property on a node which proplist is not a single SOURCE_FILE prop: %s %s",
@@ -2583,7 +2769,7 @@ impl NodeId {
     #[inline]
     fn lookup_list_item_ref(self, ast: &Ast, prop: Prop) -> Option<&Arc<PropListItem>> {
         let prop_type = prop as u8;
-        let mut x = ast[self].prop_list_head.as_ref();
+        let mut x = ast.props[self.arena_index()].as_ref();
         while let Some(item) = x {
             if item.prop_type == prop_type {
                 return Some(item);
@@ -2612,10 +2798,10 @@ impl NodeId {
         let dst = self.arena_index();
         let src = other.arena_index();
         check_state!(
-            ast[self].prop_list_head.is_none() && (ast.prop_masks[dst] & PROP_BITS_MASK) == 0,
+            ast.props[dst].is_none() && (ast.prop_masks[dst] & PROP_BITS_MASK) == 0,
             "Node has existing properties."
         );
-        let head = ast[other].prop_list_head.clone();
+        let head = ast.props[src].clone();
         ast.snapshot_watches.change(self, snapshot_watch::DOC);
         ast.set_props_replacing_all(self, head);
         if ast.tracking_data_changes {
@@ -3034,7 +3220,7 @@ impl NodeId {
     pub fn get_prop_list_debug_string(self, ast: &Ast) -> String {
         let mut repr = Vec::new();
         let mut seen = 0u64;
-        let mut item = ast[self].prop_list_head.as_deref();
+        let mut item = ast.props[self.arena_index()].as_deref();
         while let Some(p) = item {
             seen |= 1u64 << p.prop_type;
             repr.push(format!("{:?}", Prop::VALUES[p.prop_type as usize]));
@@ -3057,7 +3243,7 @@ impl NodeId {
     ) {
         if self.is_root(ast) {
             check_state!(
-                ast[self].prop_list_head.is_none()
+                ast.props[self.arena_index()].is_none()
                     && (ast.prop_masks[self.arena_index()] & PROP_BITS_MASK) == 0,
                 "%s",
                 self.get_prop_list_debug_string(ast)
@@ -3248,18 +3434,24 @@ impl NodeId {
     }
     // port: Node#getDouble
     pub fn get_double(self, ast: &Ast) -> f64 {
-        match ast[self].kind {
-            NodeKind::Number { number } => number,
-            _ => panic!("ClassCastException"),
+        if ast[L(self)].kind_tag() == NodeKindTag::Number
+            && let Some(OtherNodeKind::Number(number)) = ast.other_kinds.get(&self)
+        {
+            return *number;
         }
+        panic!("ClassCastException")
     }
     // port: Node#setDouble
     pub fn set_double(self, ast: &mut Ast, x: f64) {
         check_state!(!x.is_nan(), "%s", double_to_string(x));
         check_state!(JSCompDoubles::is_positive(x), "%s", double_to_string(x));
-        match &mut ast.payload_mut(self).kind {
-            NodeKind::Number { number } => *number = x,
-            _ => panic!("ClassCastException"),
+        ast.note_payload_mut(self);
+        if ast[L(self)].kind_tag() == NodeKindTag::Number
+            && let Some(OtherNodeKind::Number(number)) = ast.other_kinds.get_mut(&self)
+        {
+            *number = x;
+        } else {
+            panic!("ClassCastException")
         }
         if ast.tracking_data_changes {
             ast.record_data_change_now(self);
@@ -3267,43 +3459,72 @@ impl NodeId {
     }
     // port: Node#getBigInt
     pub fn get_big_int(self, ast: &Ast) -> Arc<BigInt> {
-        match &ast[self].kind {
-            NodeKind::BigInt { bigint } => bigint.clone(),
-            _ => panic!("ClassCastException"),
+        if ast[L(self)].kind_tag() == NodeKindTag::BigInt
+            && let Some(OtherNodeKind::BigInt(bigint)) = ast.other_kinds.get(&self)
+        {
+            return bigint.clone();
         }
+        panic!("ClassCastException")
     }
     // port: Node#setBigInt
     pub fn set_big_int(self, ast: &mut Ast, number: impl Into<Arc<BigInt>>) {
         let number = number.into();
         check_state!(number.sign() != Sign::Minus, "%s", number);
-        match &mut ast.payload_mut(self).kind {
-            NodeKind::BigInt { bigint } => *bigint = number,
-            _ => panic!("ClassCastException"),
+        ast.note_payload_mut(self);
+        if ast[L(self)].kind_tag() == NodeKindTag::BigInt
+            && let Some(OtherNodeKind::BigInt(bigint)) = ast.other_kinds.get_mut(&self)
+        {
+            *bigint = number;
+        } else {
+            panic!("ClassCastException")
         }
         if ast.tracking_data_changes {
             ast.record_data_change_now(self);
         }
     }
     // port: Node#getString
+    #[inline]
     pub fn get_string(self, ast: &Ast) -> JsString {
         self.get_string_ref(ast).clone()
     }
     // port: Node#getString
     /// Rust-only: `get_string` by reference, for readers that need no owned copy (saves the
     /// reference-count traffic of a clone).
+    #[inline]
     pub fn get_string_ref(self, ast: &Ast) -> &JsString {
-        match &ast[self].kind {
-            NodeKind::String { str } => str,
-            _ => panic!("ClassCastException"),
+        if let Some(s) = ast.strings[self.arena_index()] {
+            return s;
         }
+        self.get_string_ref_slow(ast)
+    }
+    #[cold]
+    #[inline(never)]
+    fn get_string_ref_slow(self, ast: &Ast) -> &JsString {
+        if ast[L(self)].kind_tag() == NodeKindTag::OwnedString
+            && let Some(OtherNodeKind::OwnedString(s)) = ast.other_kinds.get(&self)
+        {
+            return s;
+        }
+        panic!("ClassCastException")
     }
 
     /// Returns the StringNode payload when inspecting possibly detached or repurposed nodes.
+    #[inline]
     pub fn string_payload(self, ast: &Ast) -> Option<&JsString> {
-        match &ast[self].kind {
-            NodeKind::String { str } => Some(str),
-            _ => None,
+        if !ast.has_owned_strings {
+            return ast.strings[self.arena_index()];
         }
+        ast.strings[self.arena_index()].or_else(|| self.owned_string_payload(ast))
+    }
+    #[cold]
+    #[inline(never)]
+    fn owned_string_payload(self, ast: &Ast) -> Option<&JsString> {
+        if ast[L(self)].kind_tag() == NodeKindTag::OwnedString
+            && let Some(OtherNodeKind::OwnedString(s)) = ast.other_kinds.get(&self)
+        {
+            return Some(s);
+        }
+        None
     }
     // port: Node#setString
     pub fn set_string(self, ast: &mut Ast, s: impl Into<JsString>) {
@@ -3325,13 +3546,23 @@ impl NodeId {
         } else {
             ast.snapshot_watches.change(n, snapshot_watch::STRUCTURE);
         }
-        let Ast {
-            nodes, presence, ..
-        } = ast;
-        match &mut nodes[n.0.get() as usize - 1].kind {
-            NodeKind::String { str } => {
-                presence.note_string(&s);
-                *str = s;
+        let slot = n.arena_index();
+        match ast.links[slot].kind_tag() {
+            NodeKindTag::String | NodeKindTag::OwnedString => {
+                ast.presence.note_string(&s);
+                if let Some(static_s) = s.as_static_ref() {
+                    if ast.links[slot].kind_tag() == NodeKindTag::OwnedString {
+                        ast.other_kinds.remove(&n);
+                        ast.links[slot].set_kind_tag(NodeKindTag::String);
+                    }
+                    ast.strings[slot] = Some(static_s);
+                } else {
+                    ast.links[slot].set_kind_tag(NodeKindTag::OwnedString);
+                    ast.strings[slot] = None;
+                    ast.has_owned_strings = true;
+                    ast.other_kinds
+                        .insert(n, OtherNodeKind::OwnedString(Box::new(s)));
+                }
             }
             _ => panic!("ClassCastException"),
         }
@@ -3348,17 +3579,23 @@ impl NodeId {
     }
     // port: Node#getRawString
     pub fn get_raw_string(self, ast: &Ast) -> JsString {
-        match &ast[self].kind {
-            NodeKind::TemplateLiteralSubstring(strings) => strings.raw.clone(),
-            _ => panic!("ClassCastException"),
+        if ast[L(self)].kind_tag() == NodeKindTag::TemplateLiteralSubstring
+            && let Some(OtherNodeKind::TemplateLiteralSubstring(strings)) =
+                ast.other_kinds.get(&self)
+        {
+            return strings.raw.clone();
         }
+        panic!("ClassCastException")
     }
     // port: Node#getCookedString
     pub fn get_cooked_string(self, ast: &Ast) -> Option<JsString> {
-        match &ast[self].kind {
-            NodeKind::TemplateLiteralSubstring(strings) => strings.cooked.clone(),
-            _ => panic!("ClassCastException"),
+        if ast[L(self)].kind_tag() == NodeKindTag::TemplateLiteralSubstring
+            && let Some(OtherNodeKind::TemplateLiteralSubstring(strings)) =
+                ast.other_kinds.get(&self)
+        {
+            return strings.cooked.clone();
         }
+        panic!("ClassCastException")
     }
     // port: Node#toString()
     pub fn to_string(self, ast: &Ast) -> String {
@@ -3431,7 +3668,10 @@ impl NodeId {
     ) {
         use fmt::Write;
         write!(sb, "{}", ast[L(self)].token).unwrap();
-        if matches!(ast[self].kind, NodeKind::String { .. }) {
+        if matches!(
+            ast[L(self)].kind_tag(),
+            NodeKindTag::String | NodeKindTag::OwnedString
+        ) {
             sb.write_char(' ').unwrap();
             sb.append(&self.get_string(ast));
         } else if ast[L(self)].token == Token::FUNCTION {
@@ -3508,7 +3748,10 @@ impl NodeId {
             "token",
             &ast[L(self)].token.to_string().into(),
         ));
-        if matches!(ast[self].kind, NodeKind::String { .. }) {
+        if matches!(
+            ast[L(self)].kind_tag(),
+            NodeKindTag::String | NodeKindTag::OwnedString
+        ) {
             sb.write_char(',')?;
             sb.append(&Self::create_json_pair("string", &self.get_string(ast)));
         } else if ast[L(self)].token == Token::FUNCTION {
@@ -3706,14 +3949,15 @@ impl NodeId {
     }
     // port: Node#setStaticSourceFileFrom
     pub fn set_static_source_file_from(self, ast: &mut Ast, other: NodeId) {
-        if ast[other].prop_list_head.is_some()
-            && ast[self]
-                .prop_list_head
+        let other_slot = other.arena_index();
+        let self_slot = self.arena_index();
+        if ast.props[other_slot].is_some()
+            && ast.props[self_slot]
                 .as_ref()
                 .is_none_or(|p| p.prop_type == Prop::SOURCE_FILE as u8 && p.next.is_none())
         {
             // Rust-only: the list is walked by reference; only its tail is cloned.
-            let mut tail = ast[other].prop_list_head.as_ref().unwrap();
+            let mut tail = ast.props[other_slot].as_ref().unwrap();
             while let Some(next) = &tail.next {
                 tail = next;
             }
@@ -3909,12 +4153,12 @@ impl NodeId {
     }
     // port: Node#getPropListHeadForTesting
     pub fn get_prop_list_head_for_testing(self, ast: &Ast) -> Option<Arc<PropListItem>> {
-        if ast[self].prop_list_head.is_some() {
-            return ast[self].prop_list_head.clone();
+        let slot = self.arena_index();
+        if ast.props[slot].is_some() {
+            return ast.props[slot].clone();
         }
         // Rust-only: synthesize canonical shared PropListItem handles for inline-only nodes in
         // property-sharing unit tests (`NodeTest#testSharedProps1`/`testSharedProps2`).
-        let slot = self.arena_index();
         let present = ast.prop_masks[slot] & PROP_BITS_MASK;
         if present == 0 {
             return None;
@@ -4111,7 +4355,7 @@ impl NodeId {
     }
     // port: Node#getSecondToLastPropListItem
     fn get_second_to_last_prop_list_item(self, ast: &Ast) -> Option<Arc<PropListItem>> {
-        let mut p = ast[self].prop_list_head.clone()?;
+        let mut p = ast.props[self.arena_index()].clone()?;
         p.next.as_ref()?;
         while p.next.as_ref().unwrap().next.is_some() {
             p = p.next.clone().unwrap();
@@ -4120,7 +4364,7 @@ impl NodeId {
     }
     // port: Node#getLastPropListItem
     fn get_last_prop_list_item(self, ast: &Ast) -> Option<Arc<PropListItem>> {
-        let mut p = ast[self].prop_list_head.clone()?;
+        let mut p = ast.props[self.arena_index()].clone()?;
         while let Some(next) = &p.next {
             p = next.clone();
         }
@@ -4133,7 +4377,7 @@ impl NodeId {
         should_node_be_closure_unaware: bool,
     ) -> bool {
         let mut prev = None;
-        let Some(mut curr) = ast[self].prop_list_head.clone() else {
+        let Some(mut curr) = ast.props[self.arena_index()].clone() else {
             return false;
         };
         while let Some(next) = &curr.next {
@@ -4287,7 +4531,7 @@ impl NodeId {
     ) -> bool {
         if ast[L(self)].token != ast_b[L(node)].token
             || self.get_child_count(ast) != node.get_child_count(ast_b)
-            || std::mem::discriminant(&ast[self].kind) != std::mem::discriminant(&ast_b[node].kind)
+            || ast[L(self)].kind_tag().normalized() != ast_b[L(node)].kind_tag().normalized()
         {
             return false;
         }
@@ -4419,13 +4663,28 @@ impl NodeId {
                 n2 = ast_b[L(cur2)].next;
             }
         }
-        match (&ast[self].kind, &ast_b[node].kind) {
-            (NodeKind::Number { number: a }, NodeKind::Number { number: b }) => a == b,
-            (NodeKind::BigInt { bigint: a }, NodeKind::BigInt { bigint: b }) => a == b,
-            (NodeKind::String { str: a }, NodeKind::String { str: b }) => {
-                RhinoStringPool::unchecked_equals(a, b)
+        match (ast[L(self)].kind_tag(), ast_b[L(node)].kind_tag()) {
+            (NodeKindTag::Number, NodeKindTag::Number) => {
+                self.get_double(ast) == node.get_double(ast_b)
             }
-            (NodeKind::TemplateLiteralSubstring(x), NodeKind::TemplateLiteralSubstring(y)) => {
+            (NodeKindTag::BigInt, NodeKindTag::BigInt) => {
+                self.get_big_int(ast) == node.get_big_int(ast_b)
+            }
+            (
+                NodeKindTag::String | NodeKindTag::OwnedString,
+                NodeKindTag::String | NodeKindTag::OwnedString,
+            ) => RhinoStringPool::unchecked_equals(
+                self.get_string_ref(ast),
+                node.get_string_ref(ast_b),
+            ),
+            (NodeKindTag::TemplateLiteralSubstring, NodeKindTag::TemplateLiteralSubstring) => {
+                let (
+                    Some(OtherNodeKind::TemplateLiteralSubstring(x)),
+                    Some(OtherNodeKind::TemplateLiteralSubstring(y)),
+                ) = (ast.other_kinds.get(&self), ast_b.other_kinds.get(&node))
+                else {
+                    unreachable!()
+                };
                 let (a, c, b, d) = (&x.raw, &x.cooked, &y.raw, &y.cooked);
                 RhinoStringPool::unchecked_equals(a, b)
                     && match (c, d) {
@@ -4642,17 +4901,39 @@ impl NodeId {
     // port: StringNode#cloneNode
     // port: TemplateLiteralSubstringNode#cloneNode
     pub fn clone_node_with_type_exprs(self, ast: &mut Ast, clone_type_exprs: bool) -> NodeId {
-        let token = ast[L(self)].token;
-        let clone = match ast[self].kind.clone() {
-            NodeKind::Node => ast.new_node(token),
-            NodeKind::Number { number } => ast.new_number(number),
-            NodeKind::BigInt { bigint } => ast.new_big_int(bigint),
-            NodeKind::String { str } => {
+        let links = ast[L(self)];
+        let token = links.token;
+        let clone = match links.kind_tag() {
+            NodeKindTag::Node => ast.new_node(token),
+            NodeKindTag::Number => {
+                let number = self.get_double(ast);
+                ast.new_number(number)
+            }
+            NodeKindTag::BigInt => {
+                let bigint = self.get_big_int(ast);
+                ast.new_big_int(bigint)
+            }
+            NodeKindTag::String => {
+                let s = ast.strings[self.arena_index()].unwrap();
+                let n = ast.new_node(token);
+                ast.note_payload_mut(n);
+                ast[L(n)].set_kind_tag(NodeKindTag::String);
+                ast.strings[n.arena_index()] = Some(s);
+                ast.presence.note_string(s);
+                n
+            }
+            NodeKindTag::OwnedString => {
+                let str = self.get_string(ast);
                 let n = ast.new_string_node(token);
                 Self::store_string(ast, n, str);
                 n
             }
-            NodeKind::TemplateLiteralSubstring(strings) => {
+            NodeKindTag::TemplateLiteralSubstring => {
+                let Some(OtherNodeKind::TemplateLiteralSubstring(strings)) =
+                    ast.other_kinds.get(&self).cloned()
+                else {
+                    unreachable!()
+                };
                 ast.new_template_lit_string(strings.cooked, strings.raw)
             }
         };
@@ -4668,7 +4949,7 @@ impl NodeId {
         let src_slot = source.arena_index();
         let dst_slot = dest.arena_index();
         let src_mask = ast.prop_masks[src_slot];
-        ast[dest].prop_list_head = ast[source].prop_list_head.clone();
+        ast.props[dst_slot] = ast.props[src_slot].clone();
         ast.prop_masks[dst_slot] = src_mask;
         ast.jsdocs[dst_slot] = ast.jsdocs[src_slot].clone();
         if src_mask & (1u64 << Prop::CHANGE_TIME as u8) != 0 {
@@ -4680,8 +4961,7 @@ impl NodeId {
             ast.set_inline_side_effect_flags(dst_slot, se);
         }
         if ast.preparse
-            && ast[dest]
-                .prop_list_head
+            && ast.props[dst_slot]
                 .as_deref()
                 .is_some_and(PropRemapper::refers_to_nodes)
         {
@@ -5156,13 +5436,18 @@ impl NodeId {
     }
     // port: Node#isQuotedStringKey
     pub fn is_quoted_string_key(self, ast: &Ast) -> bool {
-        matches!(ast[self].kind, NodeKind::String { .. })
-            && self.get_boolean_prop(ast, Prop::QUOTED)
+        matches!(
+            ast[L(self)].kind_tag(),
+            NodeKindTag::String | NodeKindTag::OwnedString
+        ) && self.get_boolean_prop(ast, Prop::QUOTED)
     }
     // port: Node#setQuotedStringKey
     pub fn set_quoted_string_key(self, ast: &mut Ast) {
         check_state!(
-            matches!(ast[self].kind, NodeKind::String { .. }),
+            matches!(
+                ast[L(self)].kind_tag(),
+                NodeKindTag::String | NodeKindTag::OwnedString
+            ),
             "%s",
             self.to_string(ast)
         );
@@ -5176,13 +5461,18 @@ impl NodeId {
     }
     // port: Node#isPrivateIdentifier
     pub fn is_private_identifier(self, ast: &Ast) -> bool {
-        matches!(ast[self].kind, NodeKind::String { .. })
-            && self.get_boolean_prop(ast, Prop::PRIVATE_IDENTIFIER)
+        matches!(
+            ast[L(self)].kind_tag(),
+            NodeKindTag::String | NodeKindTag::OwnedString
+        ) && self.get_boolean_prop(ast, Prop::PRIVATE_IDENTIFIER)
     }
     // port: Node#setPrivateIdentifier
     pub fn set_private_identifier(self, ast: &mut Ast) {
         check_state!(
-            matches!(ast[self].kind, NodeKind::String { .. }),
+            matches!(
+                ast[L(self)].kind_tag(),
+                NodeKindTag::String | NodeKindTag::OwnedString
+            ),
             "%s",
             self.to_string(ast)
         );

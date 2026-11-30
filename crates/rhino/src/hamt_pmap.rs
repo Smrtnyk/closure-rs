@@ -51,7 +51,10 @@ use std::{
 };
 const BITS: u32 = 4;
 const BITS_SHIFT: u32 = 32 - BITS;
-type Children<K, V> = Arc<[Arc<HamtNode<K, V>>]>;
+/// Rust-only (performance divergence): `None` represents empty children without allocating an
+/// empty `Arc<[...]>` on every leaf node (`Option<Arc<[T]>>` uses the non-null pointer niche, so
+/// the size is unchanged).
+type Children<K, V> = Option<Arc<[Arc<HamtNode<K, V>>]>>;
 type Tree<K, V> = Option<Arc<HamtNode<K, V>>>;
 #[derive(Debug)]
 struct HamtNode<K, V> {
@@ -213,8 +216,29 @@ fn same_tree_ref<K, V>(a: Option<&Arc<HamtNode<K, V>>>, b: Option<&Arc<HamtNode<
     }
 }
 // port: HamtPMap#emptyChildren
+#[inline]
 fn empty_children<K, V>() -> Children<K, V> {
-    Arc::from([])
+    None
+}
+#[inline]
+fn children_slice<K, V>(children: &Children<K, V>) -> &[Arc<HamtNode<K, V>>] {
+    children.as_deref().unwrap_or(&[])
+}
+#[inline]
+fn same_children<K, V>(a: &Children<K, V>, b: &Children<K, V>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+#[inline]
+fn children_from_vec<K, V>(v: Vec<Arc<HamtNode<K, V>>>) -> Children<K, V> {
+    if v.is_empty() {
+        None
+    } else {
+        Some(Arc::from(v))
+    }
 }
 // port: HamtPMap#hash
 fn hash(key: &impl JavaHashCode) -> u32 {
@@ -262,7 +286,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
     }
     // port: HamtPMap#checkInvariants
     fn check_invariants(&self) {
-        check_state!(self.mask.count_ones() as usize == self.children.len());
+        check_state!(self.mask.count_ones() as usize == children_slice(&self.children).len());
     }
     // port: HamtPMap#get(K, int)
     fn get(&self, key: &K, hash: u32) -> Option<&V> {
@@ -271,7 +295,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         }
         let bucket_mask = 1 << bucket(hash);
         if self.mask & bucket_mask != 0 {
-            self.children[self.index(bucket_mask)].get(key, shift(hash))
+            children_slice(&self.children)[self.index(bucket_mask)].get(key, shift(hash))
         } else {
             None
         }
@@ -298,7 +322,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         hash = shift(hash);
         let index = self.index(bucket_mask);
         if self.mask & bucket_mask != 0 {
-            let child = &self.children[index];
+            let child = &children_slice(&self.children)[index];
             let new_child = child.plus(key, hash, value);
             if Arc::ptr_eq(child, &new_child) {
                 self.clone()
@@ -322,7 +346,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
             replace_child(
                 &self.children,
                 index,
-                self.children[index].plus(
+                children_slice(&self.children)[index].plus(
                     self.key.clone().unwrap(),
                     leaf_hash,
                     self.value.clone().unwrap(),
@@ -361,7 +385,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
             return Some(self.clone());
         }
         let index = self.index(bucket_mask);
-        let child = &self.children[index];
+        let child = &children_slice(&self.children)[index];
         let new_child = child.minus(key, shift(hash), value);
         match new_child {
             Some(new_child) if Arc::ptr_eq(child, &new_child) => Some(self.clone()),
@@ -387,13 +411,20 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
             (None, Some(node)) | (Some(node), None) if KEEP_UNMATCHED => return Some(node),
             (None, Some(t2)) => {
                 let value = joiner(t2.key.as_ref().unwrap(), None, t2.value.as_ref());
-                let children = t2
-                    .children
-                    .iter()
-                    .map(|c| {
-                        Self::reconcile::<KEEP_UNMATCHED>(None, Some(c.clone()), joiner).unwrap()
-                    })
-                    .collect::<Children<K, V>>();
+                let slice = children_slice(&t2.children);
+                let children = if slice.is_empty() {
+                    None
+                } else {
+                    Some(
+                        slice
+                            .iter()
+                            .map(|c| {
+                                Self::reconcile::<KEEP_UNMATCHED>(None, Some(c.clone()), joiner)
+                                    .unwrap()
+                            })
+                            .collect::<Arc<[_]>>(),
+                    )
+                };
                 return match value {
                     Some(value) => Some(Self::new(
                         t2.key.clone(),
@@ -407,13 +438,20 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
             }
             (Some(t1), None) => {
                 let value = joiner(t1.key.as_ref().unwrap(), t1.value.as_ref(), None);
-                let children = t1
-                    .children
-                    .iter()
-                    .map(|c| {
-                        Self::reconcile::<KEEP_UNMATCHED>(Some(c.clone()), None, joiner).unwrap()
-                    })
-                    .collect::<Children<K, V>>();
+                let slice = children_slice(&t1.children);
+                let children = if slice.is_empty() {
+                    None
+                } else {
+                    Some(
+                        slice
+                            .iter()
+                            .map(|c| {
+                                Self::reconcile::<KEEP_UNMATCHED>(Some(c.clone()), None, joiner)
+                                    .unwrap()
+                            })
+                            .collect::<Arc<[_]>>(),
+                    )
+                };
                 return match value {
                     Some(value) => Some(Self::new(
                         t1.key.clone(),
@@ -485,14 +523,14 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         } else if same_children_as2 && t2.value == new_value {
             Some(t2)
         } else if new_value.is_none() {
-            Self::delete_root(new_mask, &new_children.into())
+            Self::delete_root(new_mask, &children_from_vec(new_children))
         } else {
             Some(Self::new(
                 key,
                 hash,
                 new_value,
                 new_mask,
-                new_children.into(),
+                children_from_vec(new_children),
             ))
         }
     }
@@ -544,7 +582,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
     // Rust-only: borrows the child (callers clone it where they keep it).
     fn get_child(&self, bit: u32) -> Option<&Arc<Self>> {
         if self.mask & bit != 0 {
-            Some(&self.children[self.index(bit)])
+            Some(&children_slice(&self.children)[self.index(bit)])
         } else {
             None
         }
@@ -572,7 +610,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
                 let bucket_mask = 1 << search_bucket;
                 if self.mask & bucket_mask != 0 {
                     let index = self.index(bucket_mask);
-                    let child = &new_children[index];
+                    let child = &children_slice(&new_children)[index];
                     let new_child = child.pivot_recursive(key, shift(hash), Some(self), result);
                     new_children = replace_child(&new_children, index, new_child);
                 }
@@ -580,7 +618,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
                 let search_mask = 1 << search_bucket;
                 if self.mask & search_mask != 0 {
                     let index = self.index(search_mask);
-                    let child = &new_children[index];
+                    let child = &children_slice(&new_children)[index];
                     let new_child = child.minus(key, shift(hash), result);
                     if let Some(new_child) = new_child {
                         new_children = replace_child(&new_children, index, new_child);
@@ -592,7 +630,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
                 let replacement_mask = 1 << replacement_bucket;
                 let index = (new_mask & (replacement_mask - 1)).count_ones() as usize;
                 if self.mask & replacement_mask != 0 {
-                    let child = &new_children[index];
+                    let child = &children_slice(&new_children)[index];
                     let new_child = child.plus(
                         self.key.clone().unwrap(),
                         shift(self.hash),
@@ -638,7 +676,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         let bucket_mask = 1 << bucket(self.hash);
         let index = self.index(bucket_mask);
         if self.mask & bucket_mask != 0 {
-            let child = self.children[index].plus(
+            let child = children_slice(&self.children)[index].plus(
                 self.key.clone().unwrap(),
                 shift(self.hash),
                 self.value.clone().unwrap(),
@@ -668,7 +706,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
     }
     // port: HamtPMap#withChildren
     fn with_children(self: &Arc<Self>, mask: u32, children: Children<K, V>) -> Arc<Self> {
-        if mask == self.mask && Arc::ptr_eq(&children, &self.children) {
+        if mask == self.mask && same_children(&children, &self.children) {
             self.clone()
         } else {
             Self::new(
@@ -685,7 +723,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         if mask == 0 {
             return None;
         }
-        let child = &children[0];
+        let child = &children_slice(children)[0];
         let new_hash = unshift(child.hash, mask.trailing_zeros());
         let new_child = Self::delete_root(child.mask, &child.children);
         match new_child {
@@ -715,12 +753,15 @@ fn insert_child<K, V>(
     index: usize,
     child: Arc<HamtNode<K, V>>,
 ) -> Children<K, V> {
-    children[..index]
-        .iter()
-        .cloned()
-        .chain(std::iter::once(child))
-        .chain(children[index..].iter().cloned())
-        .collect()
+    let slice = children_slice(children);
+    Some(
+        slice[..index]
+            .iter()
+            .cloned()
+            .chain(std::iter::once(child))
+            .chain(slice[index..].iter().cloned())
+            .collect(),
+    )
 }
 // port: HamtPMap#replaceChild
 fn replace_child<K, V>(
@@ -728,23 +769,29 @@ fn replace_child<K, V>(
     index: usize,
     child: Arc<HamtNode<K, V>>,
 ) -> Children<K, V> {
-    children[..index]
-        .iter()
-        .cloned()
-        .chain(std::iter::once(child))
-        .chain(children[index + 1..].iter().cloned())
-        .collect()
+    let slice = children_slice(children);
+    Some(
+        slice[..index]
+            .iter()
+            .cloned()
+            .chain(std::iter::once(child))
+            .chain(slice[index + 1..].iter().cloned())
+            .collect(),
+    )
 }
 // port: HamtPMap#deleteChild
 fn delete_child<K, V>(children: &Children<K, V>, index: usize) -> Children<K, V> {
-    if children.len() == 1 {
+    let slice = children_slice(children);
+    if slice.len() == 1 {
         return empty_children();
     }
-    children[..index]
-        .iter()
-        .chain(&children[index + 1..])
-        .cloned()
-        .collect()
+    Some(
+        slice[..index]
+            .iter()
+            .chain(&slice[index + 1..])
+            .cloned()
+            .collect(),
+    )
 }
 struct Iter<'a, K, V> {
     queue: VecDeque<&'a HamtNode<K, V>>,
@@ -776,7 +823,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
             return None;
         }
         let top = self.queue.pop_front().unwrap();
-        for c in top.children.iter().rev() {
+        for c in children_slice(&top.children).iter().rev() {
             self.queue.push_back(c);
         }
         Some(top)
@@ -793,7 +840,7 @@ impl<K: Display, V: Display> HamtNode<K, V> {
             self.key.as_ref().unwrap(),
             self.value.as_ref().unwrap()
         ));
-        for child in self.children.iter() {
+        for child in children_slice(&self.children).iter() {
             child.append_to(sb);
         }
     }
@@ -803,7 +850,7 @@ impl<K: Clone + PartialEq + JavaHashCode + Display, V: Clone + PartialEq + Displ
     fn assert_correct_structure(&self) {
         let key = self.key.as_ref().unwrap();
         let hash = hash(key);
-        for child in self.children.iter() {
+        for child in children_slice(&self.children).iter() {
             let child_key = child.key.as_ref().unwrap();
             let child_hash = crate::hamt_pmap::hash(child_key);
             if compare_unsigned(child_hash, hash) < 0 {

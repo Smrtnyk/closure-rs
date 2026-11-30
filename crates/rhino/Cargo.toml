@@ -14,6 +14,7 @@ workspace = true
 serde = { workspace = true }
 regex = { workspace = true }
 indexmap = { workspace = true }
+hashbrown = { workspace = true }
 num-bigint = { workspace = true }
 num-integer = { workspace = true }
 flate2 = { workspace = true }

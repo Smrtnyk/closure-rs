@@ -18,7 +18,10 @@
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU32, Ordering as AtomicOrdering},
+};
 
 /// Rust-only layout (performance divergence): a string carries a key next to the reference to its
 /// code units, computed once when the string is made from the code units alone, so that equal
@@ -29,18 +32,44 @@ use std::sync::Arc;
 /// made from the length and a few units, and `hashCode` computes the Java hash when first asked
 /// (`long_hash_code`), as Java does for a string whose hash was not asked for yet.
 ///
-/// A string interned by `RhinoStringPool` is `Interned`: the pool keeps its code units for the
-/// rest of the process, so copies of it share them without reference counting, and two interned
-/// strings are equal exactly when they share them (Java: the interner is weak and the garbage
-/// collector frees strings no node uses any more). Every other string is `Shared`, a
+/// A string interned by `RhinoStringPool` is `Interned`: the pool keeps its code units and a
+/// canonical `&'static JsString` indexed by a 24-bit pool ID (packed into the 3 padding bytes
+/// alongside the `u32` hash and enum tag, keeping `JsString` 24 bytes), so copies need no
+/// reference counting, two interned strings compare equal by ID, and AST string nodes store an
+/// 8-byte `&'static JsString` pointer directly. Every other string is `Shared`, a
 /// reference-counted array.
 #[derive(Clone)]
 pub struct JsString(Repr);
 #[derive(Clone)]
 enum Repr {
-    Interned(u32, &'static [u16]),
+    Interned(u32, [u8; 3], &'static [u16]),
     Shared(u32, Arc<[u16]>),
 }
+const _: () = assert!(std::mem::size_of::<JsString>() == 24);
+
+const POOL_CHUNK_BITS: u32 = 10;
+const POOL_CHUNK_LEN: usize = 1 << POOL_CHUNK_BITS;
+const POOL_MAX_CHUNKS: usize = 4096;
+static NEXT_INTERNED_ID: AtomicU32 = AtomicU32::new(0);
+static INTERNED_CHUNKS: [OnceLock<Box<[OnceLock<JsString>; POOL_CHUNK_LEN]>>; POOL_MAX_CHUNKS] =
+    [const { OnceLock::new() }; POOL_MAX_CHUNKS];
+
+fn register_interned(hash: u32, units: &[u16]) -> JsString {
+    let idx = NEXT_INTERNED_ID.fetch_add(1, AtomicOrdering::Relaxed) as usize;
+    let chunk_idx = idx >> POOL_CHUNK_BITS;
+    assert!(
+        chunk_idx < POOL_MAX_CHUNKS,
+        "exceeded maximum interned string table capacity"
+    );
+    let id = [idx as u8, (idx >> 8) as u8, (idx >> 16) as u8];
+    let leaked_units: &'static [u16] = Box::leak(units.into());
+    let js = JsString(Repr::Interned(hash, id, leaked_units));
+    let chunk = INTERNED_CHUNKS[chunk_idx]
+        .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+    let _ = chunk[idx & (POOL_CHUNK_LEN - 1)].set(js.clone());
+    js
+}
+
 impl Default for JsString {
     fn default() -> Self {
         // Rust-only (performance divergence): one shared empty string (see `From<&str>`).
@@ -55,6 +84,11 @@ fn empty() -> JsString {
         crate::rhino_string_pool::RhinoStringPool::add_or_get(JsString::from_slice(&[]))
     });
     EMPTY.clone()
+}
+pub(crate) fn empty_static() -> Option<&'static JsString> {
+    static EMPTY: std::sync::LazyLock<Option<&'static JsString>> =
+        std::sync::LazyLock::new(|| empty().as_static_ref());
+    *EMPTY
 }
 /// Rust-only (performance divergence): the length from which a string's key is not its
 /// `hashCode()` (see `JsString`).
@@ -143,38 +177,59 @@ impl JsString {
             .fold(h, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(*c))) as u32
     }
     /// Rust-only: whether the string pool made this string.
+    #[inline]
     pub(crate) fn is_interned(&self) -> bool {
         matches!(self.0, Repr::Interned(..))
+    }
+    /// Rust-only (performance divergence): canonical `&'static JsString` handle for an interned
+    /// string, allowing `Ast::strings` to store an 8-byte pointer per node instead of a 24-byte
+    /// inline `JsString`.
+    #[inline]
+    pub(crate) fn as_static_ref(&self) -> Option<&'static JsString> {
+        match self.0 {
+            Repr::Interned(_, id, _) => {
+                let idx =
+                    usize::from(id[0]) | (usize::from(id[1]) << 8) | (usize::from(id[2]) << 16);
+                let chunk = INTERNED_CHUNKS[idx >> POOL_CHUNK_BITS].get()?;
+                chunk[idx & (POOL_CHUNK_LEN - 1)].get()
+            }
+            Repr::Shared(..) => None,
+        }
     }
     /// Rust-only: an interned copy of this string whose code units live for the rest of the
     /// process, for the string pool.
     pub(crate) fn leak_interned(&self) -> Self {
-        let units: &'static [u16] = Box::leak(self.as_units().into());
-        Self(Repr::Interned(self.hash_bits(), units))
+        register_interned(self.hash_bits(), self.as_units())
     }
     /// A pool entry for code units read directly from a snapshot.
     pub(crate) fn interned_copy(units: &[u16]) -> Self {
-        Self(Repr::Interned(Self::key(units), Box::leak(units.into())))
+        register_interned(Self::key(units), units)
     }
+    #[inline]
     fn hash_bits(&self) -> u32 {
         match &self.0 {
-            Repr::Interned(hash, _) | Repr::Shared(hash, _) => *hash,
+            Repr::Interned(hash, _, _) | Repr::Shared(hash, _) => *hash,
         }
     }
+    #[inline]
     pub fn as_units(&self) -> &[u16] {
         match &self.0 {
-            Repr::Interned(_, units) => units,
+            Repr::Interned(_, _, units) => units,
             Repr::Shared(_, units) => units,
         }
     }
+    #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Repr::Interned(_, a), Repr::Interned(_, b)) => std::ptr::eq(*a, *b),
+            (Repr::Interned(_, _, a), Repr::Interned(_, _, b)) => {
+                std::ptr::eq(a.as_ptr(), b.as_ptr())
+            }
             (Repr::Shared(_, a), Repr::Shared(_, b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
     // port: String#length
+    #[inline]
     pub fn length(&self) -> usize {
         self.as_units().len()
     }
@@ -511,21 +566,30 @@ impl From<&JsString> for JsString {
         s.clone()
     }
 }
+impl JsString {
+    /// Rust-only (performance divergence): out-of-line slow path for `PartialEq` when at least one
+    /// operand is non-interned (`Shared`), keeping the hot interned fast path small enough to
+    /// inline into hash-table probes.
+    #[cold]
+    #[inline(never)]
+    fn eq_slow(&self, s: &Self) -> bool {
+        self.ptr_eq(s) || self.as_units() == s.as_units()
+    }
+}
 impl PartialEq for JsString {
+    #[inline]
     fn eq(&self, s: &Self) -> bool {
-        // The keys are compared first (equal strings have equal keys); two interned strings are
-        // equal only if they are the same pool entry.
-        if self.hash_bits() != s.hash_bits() {
-            return false;
-        }
         match (&self.0, &s.0) {
-            (Repr::Interned(_, a), Repr::Interned(_, b)) => std::ptr::eq(*a, *b),
-            _ => self.ptr_eq(s) || self.as_units() == s.as_units(),
+            (Repr::Interned(_, _, a), Repr::Interned(_, _, b)) => {
+                std::ptr::eq(a.as_ptr(), b.as_ptr())
+            }
+            _ => self.hash_bits() == s.hash_bits() && self.eq_slow(s),
         }
     }
 }
 impl Eq for JsString {}
 impl Hash for JsString {
+    #[inline]
     fn hash<H: Hasher>(&self, h: &mut H) {
         h.write_u32(self.hash_bits());
     }

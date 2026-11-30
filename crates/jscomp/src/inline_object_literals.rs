@@ -540,24 +540,17 @@ impl Behavior for InliningBehavior {
         {
             return true;
         }
-        if !self.use_cache
-            || !compiler
-                .inline_object_literals_clean_cache
-                .clean_fns
-                .contains_key(&fn_node)
-        {
+        if !self.use_cache {
             return false;
         }
-        let own = SyntacticScopeCache::subtree_stamp_with_flags(compiler, fn_node);
-        let current = compiler
+        let Some(&stamp) = compiler
             .inline_object_literals_clean_cache
             .clean_fns
             .get(&fn_node)
-            .is_some_and(|stamp| {
-                compiler
-                    .syntactic_scope_cache
-                    .deep_function_stamp_is_current(own, stamp)
-            });
+        else {
+            return false;
+        };
+        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp);
         if !current {
             compiler
                 .inline_object_literals_clean_cache
