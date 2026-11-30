@@ -2132,3 +2132,14 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   checks `get_jsdoc_info_ref` before `is_qualified_name` and defers `is_simple_operator` until
   `!is_result_used`; `ContextualRenamer::get_unique_name` interns generated names once and
   `ContextualRenameInverter` skips conflict loops in scopes with no renamable variables.
+- `jscomp/remove_unused_code/parallel_leaf.rs`, `jscomp/parallel_parse.rs`: `RemoveUnusedCode`
+  pre-summarizes unsummarized leaf (and bottom-up nested function-expression) `FUNCTION` subtrees
+  on worker threads using only `&Ast` before `drain_worklist` starts, populating the existing
+  `RemoveUnusedCodeCache::summaries` table (including `required_pinned_props` for `this.prop`
+  writes and `polyfill_mask = u128::MAX` for functions verified free of polyfill-matching
+  spellings). Activated on large builds (>= 10 MB of source on Run 1, >= 1,024 changed functions
+  via `SyntacticScopeCache::nodes_changed_since` on later runs) so smaller builds pay zero
+  overhead; switch `CLOSURE_RS_RUC_PARALLEL_PREFILL=off|verify` (`verify` forces prefill and runs
+  `verify_same_summary` on every hit). `Preparser` promotes inputs >= 200 KiB to the front of the
+  worker claim order (descending by size, when not using `ImportQueue`) so large tail files start
+  immediately while `take()` still returns ASTs in exact input order.

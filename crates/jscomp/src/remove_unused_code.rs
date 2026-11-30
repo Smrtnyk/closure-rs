@@ -60,6 +60,8 @@
 //! simulates that table exactly (`putVal`, `removeNode`, `resize`, `treeifyBin` for tables under
 //! 64 buckets). The values of one key are a Guava `HashSet` keyed by identity hash codes, whose
 //! order Java does not fix; they are kept in insertion order.
+mod parallel_leaf;
+
 use crate::{
     abstract_compiler::AbstractCompiler,
     accessor_summary::{AccessorSummary, PropertyAccessKind},
@@ -185,6 +187,10 @@ pub(crate) struct RemoveUnusedCodeCache {
     clean_run: Option<CleanRun>,
     /// Rust-only (performance divergence): the sizes the last run's arenas reached.
     run_sizes: Option<RunSizes>,
+    /// Rust-only (performance divergence): flags and change mark at the last parallel leaf
+    /// prefill, so later runs inspect only functions changed since the mark in O(changed).
+    prefill_flags: Option<u16>,
+    prefill_mark: Option<ChangeMark>,
 }
 
 /// Rust-only (performance divergence): how large the arenas of a run of the pass grew, so that
@@ -279,8 +285,10 @@ impl RemoveUnusedCodeCache {
         if !externs_same {
             self.summaries.clear();
             self.prop_universe.clear();
+            self.prefill_mark = None;
         } else if !accessor_same {
             self.drop_summaries_reading_changed_accessors(ast, accessor_summary);
+            self.prefill_mark = None;
         }
         self.accessor_summary = accessor_summary.cloned();
         self.extern_properties = Some(Arc::clone(extern_properties));
@@ -1064,6 +1072,8 @@ impl RemoveUnusedCode {
         self.removable_polyfill_mask = 0;
         self.polyfill_mask_overflow = false;
 
+        self.prefill_leaf_summaries_parallel(compiler, root);
+
         self.worklist.push_back(Continuation::new(root, scope));
         self.drain_worklist(compiler);
 
@@ -1106,7 +1116,11 @@ impl RemoveUnusedCode {
                 let (overflow, mask) = (self.polyfill_mask_overflow, self.current_polyfill_mask);
                 let rec = &mut self.leaf_recorders[r as usize];
                 if !rec.aborted {
-                    if overflow || rec.polyfill_mask != mask {
+                    let polyfill_independent = self
+                        .verify_expected
+                        .get(&rec.function)
+                        .is_some_and(|s| s.polyfill_mask == u128::MAX);
+                    if overflow || (!polyfill_independent && rec.polyfill_mask != mask) {
                         rec.clear_buffers();
                     } else {
                         rec.last_outer_var = None;
@@ -1573,12 +1587,16 @@ impl RemoveUnusedCode {
     /// Whether `function` has a name and its value is used where it stands (the condition under
     /// which `traverseFunction` marks the name's var as having a non-local value).
     fn function_name_value_used(compiler: &AbstractCompiler, function: NodeId) -> bool {
+        Self::function_name_value_used_ast(compiler, function)
+    }
+
+    fn function_name_value_used_ast(ast: &Ast, function: NodeId) -> bool {
         !function
-            .get_first_child(compiler)
+            .get_first_child(ast)
             .unwrap()
-            .get_string_ref(compiler)
+            .get_string_ref(ast)
             .is_empty()
-            && NodeUtil::is_expression_result_used(compiler, function)
+            && NodeUtil::is_expression_result_used(ast, function)
     }
 
     /// Rust-only (performance divergence): `setHasNonLocalOrNonLiteralValue` on the var of the name
@@ -1817,6 +1835,15 @@ impl RemoveUnusedCode {
                 .drain(..)
                 .map(|prop| compiler.remove_unused_code_cache.intern_prop(prop))
                 .collect();
+            let polyfill_mask = if verify
+                .as_ref()
+                .is_some_and(|e| e.polyfill_mask == u128::MAX)
+                && rec.required_used_polyfills == 0
+            {
+                u128::MAX
+            } else {
+                rec.polyfill_mask
+            };
             let summary = LeafFunctionSummary {
                 stamp: rec.start_stamp,
                 reads_flags: rec.reads_flags,
@@ -1824,7 +1851,7 @@ impl RemoveUnusedCode {
                 name_value_used: rec.name_value_used,
                 name_non_local: rec.name_non_local,
                 flags,
-                polyfill_mask: rec.polyfill_mask,
+                polyfill_mask,
                 required_used_polyfills: rec.required_used_polyfills,
                 outer_vars: rec
                     .outer_vars
@@ -1862,7 +1889,12 @@ impl RemoveUnusedCode {
         fresh: &LeafFunctionSummary,
     ) {
         let set = |ids: &[u32]| ids.iter().copied().collect::<IndexSet<u32>>();
-        let outer = |s: &LeafFunctionSummary| s.outer_vars.iter().copied().collect::<IndexSet<_>>();
+        let outer = |s: &LeafFunctionSummary| {
+            s.outer_vars
+                .iter()
+                .map(|&(node, not_rem)| (node.get_string_ref(compiler), not_rem))
+                .collect::<IndexSet<_>>()
+        };
         let same = expected.parent == fresh.parent
             && expected.name_value_used == fresh.name_value_used
             && expected.name_non_local == fresh.name_non_local
@@ -3691,10 +3723,13 @@ impl RemoveUnusedCode {
                 .required_pinned_props
                 .iter()
                 .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
-            && !(*VERIFY_GUARD_CACHE && {
-                self.verify_expected.insert(function, summary.clone());
-                true
-            })
+            && !((*VERIFY_GUARD_CACHE
+                || *parallel_leaf::PARALLEL_PREFILL_MODE
+                    == parallel_leaf::ParallelPrefillMode::Verify)
+                && {
+                    self.verify_expected.insert(function, summary.clone());
+                    true
+                })
         {
             // Every active recorder absorbs the summary: the function lies in each one's subtree.
             let mut r = self.active_leaf;

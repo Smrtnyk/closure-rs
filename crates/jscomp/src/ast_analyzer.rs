@@ -200,6 +200,13 @@ impl AstAnalyzer {
         }
     }
 
+    /// Rust-only: whether `may_have_side_effects` may read `JSTypeRegistry` for string/RegExp
+    /// method calls when color info is absent.
+    #[inline]
+    pub(crate) fn uses_types_for_local_optimization(&self) -> bool {
+        self.use_types_for_local_optimization
+    }
+
     /// Returns true if the node may create new mutable state, or change existing state.
     ///
     /// See <http://www.xkcd.com/326/>.

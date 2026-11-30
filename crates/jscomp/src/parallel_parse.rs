@@ -305,6 +305,10 @@ pub(crate) struct Preparser {
 
 struct Shared {
     jobs: Vec<Job>,
+    /// Rust-only (performance divergence): worker claim order when `imports` is `None`. Large
+    /// inputs (>= 200 KiB) are promoted to the front in descending size order so workers start
+    /// stragglers immediately instead of leaving them at the tail of the parse phase.
+    order: Vec<usize>,
     next: AtomicUsize,
     imports: Option<ImportQueue>,
     stop: AtomicBool,
@@ -535,13 +539,36 @@ pub(crate) fn start(compiler: &mut AbstractCompiler, inputs: &[CompilerInput]) {
         return;
     }
     silence_worker_panics();
+    let imports = ImportQueue::for_inputs(compiler, &jobs, threads);
+    let order = if imports.is_none() && jobs.len() >= 4 {
+        let mut large: Vec<(u64, usize)> = Vec::new();
+        let mut rest: Vec<usize> = Vec::with_capacity(jobs.len());
+        for (i, job) in jobs.iter().enumerate() {
+            let size = std::fs::metadata(job.input.get_name())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if size >= 200_000 {
+                large.push((size, i));
+            } else {
+                rest.push(i);
+            }
+        }
+        large.sort_unstable_by_key(|&(sz, _)| std::cmp::Reverse(sz));
+        let mut order = Vec::with_capacity(jobs.len());
+        order.extend(large.into_iter().map(|(_, i)| i));
+        order.extend(rest);
+        order
+    } else {
+        (0..jobs.len()).collect()
+    };
     let shared = Arc::new(Shared {
-        imports: ImportQueue::for_inputs(compiler, &jobs, threads),
+        imports,
         slots: jobs
             .iter()
             .map(|_| (Mutex::new(Slot::Waiting), Condvar::new()))
             .collect(),
         jobs,
+        order,
         next: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
@@ -588,7 +615,11 @@ fn work(shared: &Shared) {
             };
             i
         } else {
-            shared.next.fetch_add(1, Ordering::Relaxed)
+            let pos = shared.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&i) = shared.order.get(pos) else {
+                break;
+            };
+            i
         };
         let Some(job) = shared.jobs.get(i) else {
             break;
@@ -807,6 +838,7 @@ mod tests {
         compiler.preparser = Some(Preparser {
             shared: Arc::new(Shared {
                 jobs: vec![job],
+                order: vec![0],
                 next: AtomicUsize::new(1),
                 imports: None,
                 stop: AtomicBool::new(false),

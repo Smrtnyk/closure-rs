@@ -842,7 +842,7 @@ impl SyntacticScopeCache {
     }
 
     #[inline]
-    fn recorded_deep_stamp(&self, root: NodeId) -> DeepFunctionStamp {
+    pub(crate) fn recorded_deep_stamp(&self, root: NodeId) -> DeepFunctionStamp {
         let idx = root.arena_index();
         let own_s = self.stamps.get(idx).copied().unwrap_or(0);
         let nested_s = if self.nested_stamps.is_empty() {
