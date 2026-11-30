@@ -301,7 +301,27 @@ pub(crate) struct Preparser {
     /// The job of each input.
     jobs: IndexMap<CompilerInput, usize>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// Started by `start_early` for the externs and the inputs together: `start` and
+    /// `finish_unless_early` keep it for the rest of `parse_inputs`.
+    early: bool,
 }
+
+/// Workers of a compiler dropped without `finish` (one initialized but never parsed, as after
+/// initialization errors) stop at their next job instead of parsing every input.
+impl Drop for Preparser {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(imports) = &self.shared.imports {
+            let _state = imports.state.lock().unwrap();
+            imports.ready.notify_all();
+        }
+    }
+}
+
+/// Rust-only (performance divergence): `CLOSURE_RS_EARLY_PREPARSE=off` starts the parse workers
+/// only when `parse_inputs` asks for them, as before `start_early` existed.
+static EARLY_PREPARSE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_EARLY_PREPARSE").as_deref() != Ok("off"));
 
 struct Shared {
     jobs: Vec<Job>,
@@ -490,9 +510,55 @@ struct Preparsed {
 }
 
 /// Starts parsing `inputs` that have no AST yet on worker threads, unless there is too little
-/// to do or the machine is busy.
+/// to do or the machine is busy. Keeps the workers `start_early` started: inputs they do not
+/// parse are parsed by the compiler.
 pub(crate) fn start(compiler: &mut AbstractCompiler, inputs: &[CompilerInput]) {
+    if compiler.preparser.as_ref().is_some_and(|p| p.early) {
+        return;
+    }
     finish(compiler);
+    let mut configs = [None, None];
+    let config_of = |compiler: &mut AbstractCompiler, context: ConfigContext| {
+        Some(compiler.get_parser_config(context))
+    };
+    start_jobs(compiler, inputs, false, &mut configs, config_of);
+}
+
+/// Rust-only (performance divergence): starts parsing the externs and the inputs on worker
+/// threads as soon as the compiler knows them and its options (`Compiler#initChunks`), so that the
+/// workers parse while the compiler thread still initializes (input source maps) and loads the
+/// externs; `parse_inputs` then finds parses that would otherwise only start there.
+pub(crate) fn start_early(compiler: &mut AbstractCompiler) {
+    if !*EARLY_PREPARSE || compiler.has_errors() {
+        return;
+    }
+    finish(compiler);
+    let deps = compiler.get_options().get_dependency_options();
+    if deps.should_drop_moochers()
+        && !deps.entry_points().is_empty()
+        && !compiler.get_options().get_process_common_js_modules()
+    {
+        return;
+    }
+    let mut inputs = compiler.get_externs_in_order().to_vec();
+    inputs.extend(compiler.get_inputs_in_order());
+    let mut configs = [None, None];
+    start_jobs(
+        compiler,
+        &inputs,
+        true,
+        &mut configs,
+        |compiler, context| catch_unwind_quietly(|| compiler.uncached_parser_config(context)),
+    );
+}
+
+fn start_jobs(
+    compiler: &mut AbstractCompiler,
+    inputs: &[CompilerInput],
+    early: bool,
+    configs: &mut [Option<Option<Config>>; 2],
+    config_of: impl Fn(&mut AbstractCompiler, ConfigContext) -> Option<Config>,
+) {
     if !*PARALLEL_ENABLED {
         return;
     }
@@ -513,12 +579,22 @@ pub(crate) fn start(compiler: &mut AbstractCompiler, inputs: &[CompilerInput]) {
             continue;
         }
         let source_file = input.get_source_file();
-        let context = if source_file.is_extern() {
-            ConfigContext::EXTERNS
+        let (context, slot) = if source_file.is_extern() {
+            (ConfigContext::EXTERNS, 1)
         } else {
-            ConfigContext::DEFAULT
+            (ConfigContext::DEFAULT, 0)
         };
-        let config = compiler.get_parser_config(context);
+        let config = match &configs[slot] {
+            Some(config) => config.clone(),
+            None => {
+                let config = config_of(compiler, context);
+                configs[slot] = Some(config.clone());
+                config
+            }
+        };
+        let Some(config) = config else {
+            continue;
+        };
         if source_file.is_extern() {
             let Ok(code) = source_file.read_source_uncached() else {
                 continue;
@@ -587,6 +663,7 @@ pub(crate) fn start(compiler: &mut AbstractCompiler, inputs: &[CompilerInput]) {
         shared,
         jobs: job_of,
         workers,
+        early,
     });
 }
 
@@ -649,15 +726,19 @@ fn work(shared: &Shared) {
     }
 }
 
+/// `finish`, unless `start_early` started the workers (`parse_inputs` after the externs).
+pub(crate) fn finish_unless_early(compiler: &mut AbstractCompiler) {
+    if !compiler.preparser.as_ref().is_some_and(|p| p.early) {
+        finish(compiler);
+    }
+}
+
 /// Stops the workers and drops what they parsed and the compiler did not take.
 pub(crate) fn finish(compiler: &mut AbstractCompiler) {
-    if let Some(preparser) = compiler.preparser.take() {
-        preparser.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(imports) = &preparser.shared.imports {
-            let _state = imports.state.lock().unwrap();
-            imports.ready.notify_all();
-        }
-        for worker in preparser.workers {
+    if let Some(mut preparser) = compiler.preparser.take() {
+        let workers = std::mem::take(&mut preparser.workers);
+        drop(preparser);
+        for worker in workers {
             let _ = worker.join();
         }
     }
@@ -849,6 +930,7 @@ mod tests {
             }),
             jobs: [(input.clone(), 0)].into_iter().collect(),
             workers: Vec::new(),
+            early: false,
         });
         input.get_source_file().set_code_deprecated("var newCode;");
         let current = input.get_source_file().get_code().unwrap();

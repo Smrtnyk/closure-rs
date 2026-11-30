@@ -2143,3 +2143,11 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `verify_same_summary` on every hit). `Preparser` promotes inputs >= 200 KiB to the front of the
   worker claim order (descending by size, when not using `ImportQueue`) so large tail files start
   immediately while `take()` still returns ASTs in exact input order.
+- `jscomp/compiler.rs`, `jscomp/parallel_parse.rs`, `jscomp/optimize_calls.rs`:
+  `parallel_parse::start_early` starts parse workers at the end of `Compiler::init_chunks`
+  (overlapping input parsing with source-map decoding and extern restoration;
+  `CLOSURE_RS_EARLY_PREPARSE=off` restores the old start); `OptimizeCalls::UnitReferences` groups
+  per-unit name and property references into flat `(keys, nodes)` slices on workers
+  (`GroupedRefs`) and stores units in `LookupMap` so the serial merge probes each distinct
+  spelling once per unit without cloning `JsString` on occupied entries
+  (`CLOSURE_RS_OPTIMIZE_CALLS_CACHE=verify`).
