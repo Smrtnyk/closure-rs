@@ -121,6 +121,9 @@ that no longer passes.
    With `D2_GATE_MODE=passing` it runs only the pairs the baseline lists as passing
    (`run --only-passing BASELINE`): a quicker regression check whose `ratchet.json` must not be
    used as a new baseline.
+   Parallel compiles: `$D2_JOBS`, which the runner reads (`run --jobs`, above; default
+   `min(8, cpu count)`); `-- --jobs N` wins over it. Cargo builds use `$CARGO_BUILD_JOBS`
+   (default 4).
 3. Unit-record ratchet: `<checkout>/gates/unit_rust.sh <checkout>` (see "Unit-record ratchet").
    It runs concurrently with the D2 runner and its output is printed afterwards;
    `FULL_SERIAL=1` runs it after the D2 runner instead.
