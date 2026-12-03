@@ -899,3 +899,61 @@ fn check_required_inlinings_fails_with_remaining_required_inlinings() {
         ],
     );
 }
+
+// port: AstValidatorTest#testTypeScriptDeclarations
+#[test]
+fn test_type_script_declarations() {
+    let mut t = AstValidatorTest::set_up();
+    t.type_info_validation_mode = TypeInfoValidation::NONE;
+
+    let ast = &mut t.ast;
+    let foo = IR::name(ast, "Foo");
+    let base = IR::name(ast, "Base");
+    let named_type = ast.new_node_with_child(Token::NAMED_TYPE, base);
+    let interface_extends = ast.new_node_with_child(Token::INTERFACE_EXTENDS, named_type);
+    let bar = ast.new_string_with_token(Token::MEMBER_VARIABLE_DEF, "bar");
+    let interface_members = ast.new_node_with_child(Token::INTERFACE_MEMBERS, bar);
+    let interface_node =
+        ast.new_node_with_children3(Token::INTERFACE, foo, interface_extends, interface_members);
+    t.set_test_source_location_for_tree(interface_node);
+    t.expect_valid(interface_node, Check::STATEMENT);
+
+    let ast = &mut t.ast;
+    let foo = IR::name(ast, "Foo");
+    let empty = IR::empty(ast);
+    let block = IR::block(ast);
+    let interface_members = ast.new_node_with_child(Token::INTERFACE_MEMBERS, block);
+    let invalid_interface_member =
+        ast.new_node_with_children3(Token::INTERFACE, foo, empty, interface_members);
+    t.set_test_source_location_for_tree(invalid_interface_member);
+    t.expect_invalid_with(
+        invalid_interface_member,
+        Check::STATEMENT,
+        &["Interface contained member of invalid type BLOCK"],
+    );
+
+    let ast = &mut t.ast;
+    let color = IR::name(ast, "Color");
+    let red = IR::string_key(ast, "RED");
+    let enum_members = ast.new_node_with_child(Token::ENUM_MEMBERS, red);
+    let enum_node = ast.new_node_with_children2(Token::ENUM, color, enum_members);
+    t.set_test_source_location_for_tree(enum_node);
+    t.expect_valid(enum_node, Check::STATEMENT);
+
+    let ast = &mut t.ast;
+    let type_alias = ast.new_string_with_token(Token::TYPE_ALIAS, "Id");
+    let string_type = ast.new_node(Token::STRING_TYPE);
+    type_alias.add_child_to_back(ast, string_type);
+    t.set_test_source_location_for_tree(type_alias);
+    t.expect_valid(type_alias, Check::STATEMENT);
+
+    let ast = &mut t.ast;
+    let ns = IR::name(ast, "ns");
+    let x = IR::name(ast, "x");
+    let var = IR::var(ast, x);
+    let namespace_elements = ast.new_node_with_child(Token::NAMESPACE_ELEMENTS, var);
+    let namespace = ast.new_node_with_children2(Token::NAMESPACE, ns, namespace_elements);
+    let ambient_namespace = ast.new_node_with_child(Token::DECLARE, namespace);
+    t.set_test_source_location_for_tree(ambient_namespace);
+    t.expect_valid(ambient_namespace, Check::STATEMENT);
+}

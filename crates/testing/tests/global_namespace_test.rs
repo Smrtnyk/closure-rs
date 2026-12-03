@@ -1064,6 +1064,188 @@ class C extends A {
     assert!(!c_dot_x.can_collapse(&ns, t.c()));
 }
 
+// port: GlobalNamespaceTest#testClassStaticPrivateField_recordsReferenceToClass
+#[test]
+fn test_class_static_private_field_records_reference_to_class() {
+    let mut t = GlobalNamespaceTest::new();
+    let mut ns = t.parse(
+        "class C {
+  static #s = 1;
+  static getS() { return C.#s; }
+}
+",
+    );
+
+    // TODO(b/236744850): `C` in `C.#s` should be recorded as a reference to `C`, and `C.#s` should
+    // not be a global name.
+    let c = t.slot(&mut ns, "C").unwrap();
+    assert_eq!(c.get_total_gets(&ns), 0);
+    assert!(t.slot(&mut ns, "C.#s").is_some());
+}
+
+// port: GlobalNamespaceTest#testClassStaticPrivateField_chainedPropertyAccessNotRecorded
+#[test]
+fn test_class_static_private_field_chained_property_access_not_recorded() {
+    let mut t = GlobalNamespaceTest::new();
+    let mut ns = t.parse(
+        "class C {
+  static #state = {count: 0};
+  static inc() { C.#state.count++; }
+}
+",
+    );
+
+    // TODO(b/236744850): `C` in `C.#state.count` should be recorded as a reference to `C`, while
+    // neither `C.#state` nor `C.#state.count` should be recorded as a global name.
+    let c = t.slot(&mut ns, "C").unwrap();
+    assert_eq!(c.get_total_gets(&ns), 0);
+    assert!(t.slot(&mut ns, "C.#state").is_some());
+    assert!(t.slot(&mut ns, "C.#state.count").is_some());
+}
+
+/// Truth `assertThat(c.props).containsExactly(expected...)`: the same names, in any order.
+fn assert_props_contain_exactly(ns: &GlobalNamespace, c: Name, expected: &[Option<Name>]) {
+    let actual: Vec<Option<Name>> = c
+        .props(ns)
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .map(Some)
+        .collect();
+    let mut unmatched = actual.clone();
+    let all_found = expected
+        .iter()
+        .all(|e| match unmatched.iter().position(|a| a == e) {
+            Some(i) => {
+                unmatched.remove(i);
+                true
+            }
+            None => false,
+        });
+    assert!(
+        all_found && unmatched.is_empty(),
+        "expected exactly {expected:?}, got {actual:?}"
+    );
+}
+
+// port: GlobalNamespaceTest#testClassStaticPrivateField_membersOfAssignedValueNotRecorded
+#[test]
+fn test_class_static_private_field_members_of_assigned_value_not_recorded() {
+    let mut t = GlobalNamespaceTest::new();
+    let mut ns = t.parse(
+        "class C {
+  static #s;
+  static #t;
+  static #u;
+  static init() {
+    C.#s = class { static b() {} static c = 1; static get d() { return 1; } };
+    C.#t = {a: 1, m() {}, nested: {b: 2, n() {}}};
+    Object.defineProperties(C.#u, {p: {value: 1}});
+  }
+}
+",
+    );
+
+    // TODO(b/236744850): Members of a class or an object literal assigned to a private name should
+    // not be recorded as global names.
+    let c = t.slot(&mut ns, "C").unwrap();
+    let expected = [
+        t.slot(&mut ns, "C.#s"),
+        t.slot(&mut ns, "C.#t"),
+        t.slot(&mut ns, "C.#u"),
+        t.slot(&mut ns, "C.init"),
+    ];
+    assert_props_contain_exactly(&ns, c, &expected);
+    for name in [
+        "C.#s",
+        "C.#s.b",
+        "C.#s.c",
+        "C.#s.d",
+        "C.#t",
+        "C.#t.a",
+        "C.#t.m",
+        "C.#t.nested",
+        "C.#t.nested.b",
+        "C.#t.nested.n",
+        "C.#u",
+        "C.#u.p",
+    ] {
+        assert!(t.slot(&mut ns, name).is_some(), "{name}");
+    }
+}
+
+// port: GlobalNamespaceTest#testClassStaticPrivateField_destructuredKeysNotRecorded
+#[test]
+fn test_class_static_private_field_destructured_keys_not_recorded() {
+    let mut t = GlobalNamespaceTest::new();
+    let mut ns = t.parse(
+        "class C {
+  static #s = {a: 1, b: 2};
+  static read() {
+    const {a} = C.#s;
+    let b;
+    ({b} = C.#s);
+    return a + b;
+  }
+}
+",
+    );
+
+    // TODO(b/236744850): Destructuring a private name should not record `C.#s`, `C.#s.a`, or
+    // `C.#s.b` as global names.
+    assert!(t.slot(&mut ns, "C.#s").is_some());
+    assert!(t.slot(&mut ns, "C.#s.a").is_some());
+    assert!(t.slot(&mut ns, "C.#s.b").is_some());
+}
+
+// port: GlobalNamespaceTest#testClassStaticMembers_withPrivateName
+#[test]
+fn test_class_static_members_with_private_name() {
+    let mut t = GlobalNamespaceTest::new();
+    let mut ns = t.parse(
+        "class C {
+  static #s = 1;
+  static x = C.#s;
+  static getS(s = C.#s) { return s; }
+}
+",
+    );
+
+    // TODO(b/236744850): `C.#s` should not be a global name, and `C.x` / `C.getS` should not be
+    // collapsible because `#s` is valid only inside the body of `C`.
+    let c = t.slot(&mut ns, "C").unwrap();
+    let c_dot_x = t.slot(&mut ns, "C.x").unwrap();
+    let c_dot_get_s = t.slot(&mut ns, "C.getS").unwrap();
+    let c_dot_hash_s = t.slot(&mut ns, "C.#s");
+    assert_props_contain_exactly(&ns, c, &[c_dot_hash_s, Some(c_dot_x), Some(c_dot_get_s)]);
+    assert_eq!(c_dot_x.get_global_sets(&ns), 1);
+    assert!(c_dot_x.can_collapse(&ns, t.c()));
+    assert_eq!(c_dot_get_s.get_global_sets(&ns), 1);
+    assert!(c_dot_get_s.can_collapse(&ns, t.c()));
+}
+
+// port: GlobalNamespaceTest#testClassExpressionWithPrivateField_recordsGlobalName
+#[test]
+fn test_class_expression_with_private_field_records_global_name() {
+    let mut t = GlobalNamespaceTest::new();
+    let mut ns = t.parse(
+        "const C = class {
+  static #s = 1;
+  static pub() { return 2; }
+};
+",
+    );
+
+    // TODO(b/236744850): `C.#s` should not be recorded as a global name.
+    let c = t.slot(&mut ns, "C");
+    let c_dot_pub = t.slot(&mut ns, "C.pub");
+    assert!(c.is_some());
+    assert_eq!(c.unwrap().get_global_sets(&ns), 1);
+    assert!(c_dot_pub.is_some());
+    assert!(c_dot_pub.unwrap().can_collapse(&ns, t.c()));
+    assert!(t.slot(&mut ns, "C.#s").is_some());
+}
+
 // port: GlobalNamespaceTest#testClassStaticAndPrototypePropWithSameName
 #[test]
 fn test_class_static_and_prototype_prop_with_same_name() {

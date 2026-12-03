@@ -639,3 +639,423 @@ fn test_no_optimize_reassigned_constructor() {
         "let a = new A();\n"
     ));
 }
+
+// port: OptimizeConstructorsTest#testInlineClassSuper_explicitConstructor
+#[test]
+fn test_inline_class_super_explicit_constructor() {
+    let mut t = Test::new();
+    // TODO(b/581492887): Remove redundant subclass constructor for inline class superclasses.
+    t.test_same(concat!(
+        "class C extends (class {\n",
+        "  constructor() {\n",
+        "    this.a = 1;\n",
+        "  }\n",
+        "}) {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends (class {\n",
+        "  constructor(a, b) {\n",
+        "    this.a = a;\n",
+        "    this.b = b;\n",
+        "  }\n",
+        "}) {\n",
+        "  constructor(a, b) {\n",
+        "    super(a, b);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "let C = class extends (class {\n",
+        "  constructor(a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "}) {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "};\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testInlineClassSuper_implicitEmptyConstructor
+#[test]
+fn test_inline_class_super_implicit_empty_constructor() {
+    let mut t = Test::new();
+    // TODO(b/581492887): Remove redundant subclass constructor for inline root class {}.
+    t.test_same(concat!(
+        "class C extends class {} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {} {\n",
+        "  constructor(...a) {\n",
+        "    super(...a);\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testInlineFunctionSuper
+#[test]
+fn test_inline_function_super() {
+    let mut t = Test::new();
+    // TODO(b/581492887): Remove redundant subclass constructor for inline function superclasses.
+    t.test_same(concat!(
+        "class C extends function(a, b) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(a, b) {\n",
+        "    super(a, b);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function() {\n",
+        "  this.a = 1;\n",
+        "} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testInlineSuper_restForwarding
+#[test]
+fn test_inline_super_rest_forwarding() {
+    let mut t = Test::new();
+    // TODO(b/581492887): Remove redundant subclass constructor when forwarding ...rest.
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(...a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor(...a) {\n",
+        "    super(...a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(...a) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(...a) {\n",
+        "    super(...a);\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testInlineSuper_commaAndCastWrapped
+#[test]
+fn test_inline_super_comma_and_cast_wrapped() {
+    let mut t = Test::new();
+    // TODO(b/581492887): Remove redundant subclass constructor for COMMA/CAST-wrapped inline
+    // supers.
+    t.test_same(concat!(
+        "class C extends (0, class {\n",
+        "  constructor() {\n",
+        "    this.a = 1;\n",
+        "  }\n",
+        "}) {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends (0, function(a) {\n",
+        "  this.a = a;\n",
+        "}) {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends /** @type {?} */ (class {\n",
+        "  constructor() {\n",
+        "    this.a = 1;\n",
+        "  }\n",
+        "}) {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends /** @type {?} */ (function(a) {\n",
+        "  this.a = a;\n",
+        "}) {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends /** @type {?} */ (0, class {\n",
+        "  constructor(a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "}) {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testNoOptimize_inlineClassSuper_nestedImplicitConstructor
+#[test]
+fn test_no_optimize_inline_class_super_nested_implicit_constructor() {
+    let mut t = Test::new();
+    t.test_same_parts(vec![
+        externs_files(&[source_file_from_code(
+            "externs",
+            "/** @constructor */ function Top(opt_a) {}",
+        )]),
+        srcs(concat!(
+            "class C extends (class extends Top {}) {\n",
+            "  constructor() {\n",
+            "    super();\n",
+            "  }\n",
+            "}\n"
+        )),
+    ]);
+    t.test_same(concat!(
+        "class Top {\n",
+        "  constructor(opt_a) {\n",
+        "    this.a = 1;\n",
+        "  }\n",
+        "}\n",
+        "class C extends (class extends Top {}) {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testNoOptimize_inlineSuper_parameterMismatch
+#[test]
+fn test_no_optimize_inline_super_parameter_mismatch() {
+    let mut t = Test::new();
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(a = undefined) {\n",
+        "    use(a);\n",
+        "  }\n",
+        "} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(a, b) {\n",
+        "    this.a = a;\n",
+        "    this.b = b;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(a, b) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor(a, b) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(a) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(a, b) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(a, b) {\n",
+        "    this.a = a;\n",
+        "    this.b = b;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor(a, b) {\n",
+        "    super(b, a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(a, b) {\n",
+        "  this.a = a;\n",
+        "  this.b = b;\n",
+        "} {\n",
+        "  constructor(a, b) {\n",
+        "    super(b, a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {} {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testNoOptimize_inlineSuper_restAndArgumentsMismatch
+#[test]
+fn test_no_optimize_inline_super_rest_and_arguments_mismatch() {
+    let mut t = Test::new();
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(...a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(...a) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor() {\n",
+        "    use(arguments);\n",
+        "  }\n",
+        "} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function() {\n",
+        "  use(arguments);\n",
+        "} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(...a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor(...a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(...a) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(...a) {\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testNoOptimize_inlineSuper_nonLiteralExtends
+#[test]
+fn test_no_optimize_inline_super_non_literal_extends() {
+    let mut t = Test::new();
+    t.test_same(concat!(
+        "class C extends (use() ? class {} : class {}) {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "function f() {\n",
+        "  return class {};\n",
+        "}\n",
+        "class C extends f() {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "  }\n",
+        "}\n"
+    ));
+}
+
+// port: OptimizeConstructorsTest#testNoOptimize_inlineSuper_extraConstructorStatements
+#[test]
+fn test_no_optimize_inline_super_extra_constructor_statements() {
+    let mut t = Test::new();
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor(a) {\n",
+        "    this.a = a;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor(a) {\n",
+        "    use(a);\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends class {\n",
+        "  constructor() {\n",
+        "    this.a = 1;\n",
+        "  }\n",
+        "} {\n",
+        "  constructor() {\n",
+        "    super();\n",
+        "    this.b = 2;\n",
+        "  }\n",
+        "}\n"
+    ));
+    t.test_same(concat!(
+        "class C extends function(a) {\n",
+        "  this.a = a;\n",
+        "} {\n",
+        "  constructor(a) {\n",
+        "    use(a);\n",
+        "    super(a);\n",
+        "  }\n",
+        "}\n"
+    ));
+}

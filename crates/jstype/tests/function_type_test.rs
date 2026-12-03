@@ -43,16 +43,24 @@ use closure_jstype::{
     function_param_builder::FunctionParamBuilder,
     function_type::{FunctionType, FunctionTypeBuilder},
     js_type::JSType,
+    js_type_native::JSTypeNative,
+    js_type_registry::JSTypeRegistry,
+    named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
     object_type::ObjectType,
     property::Property,
+    prototype_object_type::PrototypeObjectType,
     proxy_object_type::{self, ProxyObjectType},
+    record_type_builder::RecordTypeBuilder,
+    static_typed_scope::StaticTypedScope,
     template_type_replacer::TemplateTypeReplacer,
     testing::{
-        asserts::Asserts, base_js_type_test_case::BaseJSTypeTestCase,
+        asserts::Asserts,
+        base_js_type_test_case::{BaseJSTypeTestCase, SharedTestErrorReporter},
         map_based_scope::MapBasedScope,
+        type_subject::TypeSubject,
     },
 };
-use closure_rhino::{ir::IR, js_string::JsString, token::Token};
+use closure_rhino::{ir::IR, js_string::JsString, node::Ast, token::Token};
 use std::sync::Arc;
 
 // port: FunctionTypeTest#assertLeastSupertype
@@ -715,4 +723,156 @@ fn test_set_implements_on_interface() {
         ))
         .is_err()
     );
+}
+
+// port: FunctionTypeTest#testFindAndGetPropertyTypeLazilyDefinesCallApplyBind
+#[test]
+fn test_find_and_get_property_type_lazily_defines_call_apply_bind() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+    let ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        ctor = FunctionTypeBuilder::new()
+            .with_name("MyService")
+            .for_constructor()
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    assert!(ctor.find_property_type(&mut reg, &ast, "apply").is_none());
+    let own_names = ctor.get_own_property_names(&reg);
+    for prop in ["apply", "call", "bind"] {
+        assert!(!own_names.contains(&JsString::from(prop)));
+    }
+
+    let call_type = ctor.get_property_type(&mut reg, &ast, "call");
+    assert!(call_type.is_function_type(&reg));
+    assert!(
+        ctor.get_own_property_names(&reg)
+            .contains(&JsString::from("call"))
+    );
+
+    let fn_proto = reg.get_native_object_type(JSTypeNative::FUNCTION_PROTOTYPE);
+    let fn_type = reg.get_native_type(JSTypeNative::FUNCTION_TYPE);
+    for prop in ["apply", "call", "bind"] {
+        fn_proto.define_declared_property(&mut reg, &ast, prop, fn_type, None);
+    }
+
+    for prop in ["apply", "bind"] {
+        let prop_type = ctor.find_property_type(&mut reg, &ast, prop);
+        assert!(prop_type.is_some());
+        assert!(prop_type.unwrap().is_function_type(&reg));
+        assert!(
+            ctor.get_own_property_names(&reg)
+                .contains(&JsString::from(prop))
+        );
+    }
+
+    let ctor2;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        ctor2 = FunctionTypeBuilder::new()
+            .with_name("ElementCtor")
+            .for_constructor()
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+    assert!(!ctor2.has_own_property(&mut reg, &ast, "apply"));
+    assert!(
+        !ctor2
+            .get_own_property_names(&reg)
+            .contains(&JsString::from("apply"))
+    );
+
+    let rec = RecordTypeBuilder::new()
+        .add_property("apply", fn_type, None)
+        .build(&mut reg, &ast);
+    TypeSubject::assert_type(ctor2).is_subtype_of(&mut reg, &ast, rec);
+    assert!(ctor2.has_own_property(&mut reg, &ast, "apply"));
+    let own_names2 = ctor2.get_own_property_names(&reg);
+    assert!(own_names2.contains(&JsString::from("apply")));
+    for prop in ["call", "bind"] {
+        assert!(!own_names2.contains(&JsString::from(prop)));
+    }
+}
+
+// port: FunctionTypeTest#testArrowResolvePreservesNamedTemplatizedParamForTemplateTypeReplacer
+#[test]
+fn test_arrow_resolve_preserves_named_templatized_param_for_template_type_replacer() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let base_ctor;
+    let tpl_t;
+    let fwd_service_id;
+    let sub_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        base_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("BaseKey")
+            .build(&mut reg, &ast);
+        let base_inst = base_ctor.get_instance_type(&reg).unwrap();
+
+        tpl_t = reg.create_template_type(&ast, "T");
+        fwd_service_id = NamedTypeBuilder::new(&reg, "FwdServiceId")
+            .set_scope(Some(empty_scope.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("patchers.js", 10, 0)
+            .set_template_types(vec![tpl_t])
+            .build(&mut reg, &ast);
+
+        let parameters = reg.create_parameters(&[fwd_service_id]);
+        sub_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("SyncKey")
+            .with_parameters(parameters)
+            .with_template_keys(&mut reg, &ast, vec![tpl_t])
+            .build(&mut reg, &ast);
+        PrototypeObjectType::set_implicit_prototype(sub_ctor, &mut reg, Some(base_ctor));
+        sub_ctor.set_prototype_based_on(&mut reg, &ast, base_inst);
+
+        let tpl_v = reg.create_template_type(&ast, "V");
+        let svc_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("FwdServiceId")
+            .with_template_keys(&mut reg, &ast, vec![tpl_v])
+            .build(&mut reg, &ast);
+        let svc_inst = svc_ctor.get_instance_type(&reg).unwrap();
+        reg.declare_type(&ast, None, "FwdServiceId", svc_inst);
+        closer.close(&mut reg, &ast);
+    }
+
+    let param_type = sub_ctor.get_parameters(&reg)[0].get_jstype();
+    TypeSubject::assert_type(param_type).is_same_instance_as(fwd_service_id);
+    assert!(param_type.is_named_type(&reg));
+    assert!(NamedType::get_referenced_type(fwd_service_id, &reg).is_templatized_type(&reg));
+
+    let string_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let map = reg.get_empty_template_type_map().copy_with_extension(
+        &mut reg,
+        &ast,
+        &[tpl_t],
+        &[string_type],
+    );
+    let mut replacer = TemplateTypeReplacer::for_total_replacement(map);
+    let replaced = sub_ctor.visit(&mut reg, &ast, &mut replacer);
+    TypeSubject::assert_type(replaced).is_same_instance_as(sub_ctor);
+    let replaced_implicit_prototype = replaced
+        .to_maybe_function_type(&reg)
+        .unwrap()
+        .get_implicit_prototype(&mut reg, &ast);
+    TypeSubject::assert_type(replaced_implicit_prototype).is_same_instance_as(base_ctor);
 }

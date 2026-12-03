@@ -840,6 +840,32 @@ new C().w();
     );
 }
 
+// port: RemoveUnusedCodeClassPropertiesTest#testUnreadGetterOnlyPrivateAccessorAssignment_knownBug
+#[test]
+fn test_unread_getter_only_private_accessor_assignment_known_bug() {
+    let mut f = Fixture::new();
+    // Expected behavior: `this.#ro = 2` is kept, or reported as an error. Natively it always throws
+    // a TypeError, because `#ro` has a getter but no setter.
+    //
+    // TODO(b/236744850): A write to a getter-only private accessor that is never read is removed.
+    // Current behavior: `#ro` is never read, so `get #ro() {...}` and `this.#ro = 2` are removed.
+    // Why it's a bug: natively `new C().w()` throws a TypeError; with this output, it returns
+    //   undefined.
+    f.test(
+        r#"class C {
+  get #ro() { return 1; }
+  w() { this.#ro = 2; }
+}
+new C().w();
+"#,
+        r#"class C {
+  w() {}
+}
+new C().w();
+"#,
+    );
+}
+
 // port: RemoveUnusedCodeClassPropertiesTest#testUnusedPrivateMethodOfObjectInitializedTwice_wontFix
 #[test]
 fn test_unused_private_method_of_object_initialized_twice_wont_fix() {

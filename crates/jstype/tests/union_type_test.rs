@@ -40,16 +40,19 @@
 
 use closure_jstype::{
     TypeId,
+    boolean_literal_set::BooleanLiteralSet,
     function_type::FunctionTypeBuilder,
     named_type::NamedTypeBuilder,
     prelude::*,
     testing::{
-        asserts::Asserts, base_js_type_test_case::BaseJSTypeTestCase,
-        map_based_scope::MapBasedScope, type_subject::TypeSubject,
+        asserts::Asserts,
+        base_js_type_test_case::{BaseJSTypeTestCase, SharedTestErrorReporter},
+        map_based_scope::MapBasedScope,
+        type_subject::TypeSubject,
     },
     union_type::UnionTypeBuilder,
 };
-use closure_rhino::jscomp_base::Tri;
+use closure_rhino::{js_string::JsString, jscomp_base::Tri, node::Ast};
 use std::sync::Arc;
 struct Fixture {
     base: BaseJSTypeTestCase,
@@ -1006,4 +1009,130 @@ fn test_to_string_name_conflict() {
         .create_union_type(&[f.base_type, f.base_name_conflict]);
     let _expr2 = _expr1.to_string(&mut f.base.reg, &f.base.ast);
     assert_eq!(_expr2, "(Base|Base)");
+}
+
+// port: UnionTypeTest#testUnionResolvePreservesOriginalAlternateIdentities
+#[test]
+fn test_union_resolve_preserves_original_alternate_identities() {
+    let f = Fixture::set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.base.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![
+            JsString::from("xid.String"),
+            JsString::from("ns.MissingCtor"),
+        ],
+    );
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let all_type = reg.get_native_type(JSTypeNative::ALL_TYPE);
+    let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let arr_type = reg.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let obj_type = reg.get_native_object_type(JSTypeNative::OBJECT_TYPE);
+    let map_raw = reg.get_native_object_type(JSTypeNative::MAP_TYPE);
+
+    let orig_map;
+    let orig_obj;
+    let fwd_named;
+    let u_typedef;
+    let u_param;
+    let u_fwd;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let str_alias = reg.create_named_type(
+            &ast,
+            Some(Arc::new(MapBasedScope::empty_scope())),
+            "StrAlias",
+            "a.js",
+            1,
+            0,
+        );
+        let inner_arr = reg.create_templatized_type(&ast, arr_type, &[str_alias]);
+        orig_map = reg.create_templatized_type(&ast, map_raw, &[str_type, inner_arr]);
+        reg.declare_type(&ast, None, "StrAlias", str_type);
+
+        let xid_key = reg.create_named_type(
+            &ast,
+            Some(Arc::new(MapBasedScope::empty_scope())),
+            "xid.String",
+            "b.js",
+            1,
+            0,
+        );
+        let xid_alt = reg.create_named_type(
+            &ast,
+            Some(Arc::new(MapBasedScope::empty_scope())),
+            "xid.String",
+            "b.js",
+            2,
+            0,
+        );
+        orig_obj = reg.create_templatized_type(&ast, obj_type, &[xid_key, all_type]);
+
+        fwd_named = reg
+            .create_named_type(
+                &ast,
+                Some(Arc::new(MapBasedScope::empty_scope())),
+                "ns.MissingCtor",
+                "c.js",
+                1,
+                0,
+            )
+            .to_maybe_named_type(&reg)
+            .unwrap();
+
+        u_typedef = reg
+            .create_union_type(&ast, &[orig_map, void_type])
+            .to_maybe_union_type(&reg)
+            .unwrap();
+        u_param = reg
+            .create_union_type(&ast, &[orig_obj, xid_alt])
+            .to_maybe_union_type(&reg)
+            .unwrap();
+        u_fwd = reg
+            .create_union_type(&ast, &[void_type, fwd_named])
+            .to_maybe_union_type(&reg)
+            .unwrap();
+        closer.close(&mut reg, &ast);
+    }
+
+    // Correspondence.from(JSCompObjects::identical): a TypeId names one instance.
+    let resolved_map = orig_map.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(resolved_map).is_not_same_instance_as(orig_map);
+    assert!(u_typedef.get_alternates(&mut reg, &ast).contains(&orig_map));
+
+    let resolved_obj = orig_obj.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(resolved_obj).is_not_same_instance_as(orig_obj);
+    assert!(u_param.get_alternates(&mut reg, &ast).contains(&orig_obj));
+    let u_param_obj = u_param
+        .get_alternates(&mut reg, &ast)
+        .iter()
+        .copied()
+        .find(|&t| t == orig_obj)
+        .unwrap();
+    let u_param_obj_arg0 = u_param_obj
+        .to_maybe_templatized_type(&reg)
+        .unwrap()
+        .get_template_types(&reg)
+        .unwrap()[0];
+    assert!(u_param_obj_arg0.is_named_type(&reg));
+
+    assert!(u_fwd.get_alternates(&mut reg, &ast).contains(&fwd_named));
+    let u_fwd_named = u_fwd
+        .get_alternates(&mut reg, &ast)
+        .iter()
+        .copied()
+        .find(|&t| t == fwd_named)
+        .unwrap();
+    assert_eq!(
+        u_fwd_named.get_possible_to_boolean_outcomes(&reg),
+        BooleanLiteralSet::TRUE
+    );
+    let resolved_fwd = fwd_named.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    assert!(resolved_fwd.is_no_resolved_type(&reg));
+    assert_eq!(
+        resolved_fwd.get_possible_to_boolean_outcomes(&reg),
+        BooleanLiteralSet::BOTH
+    );
 }
