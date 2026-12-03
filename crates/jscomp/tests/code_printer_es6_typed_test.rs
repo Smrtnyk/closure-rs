@@ -13,12 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/CodePrinterEs6TypedTest.java.
 
 use closure_jscomp::{code_printer::Builder, compiler_options::CompilerOptions};
 use closure_rhino::{
+    fast_hash::IndexMap,
     ir::IR,
+    js_string::JsString,
     node::{Ast, NodeId},
     token::Token,
     type_declarations_ir::TypeDeclarationsIR,
@@ -180,4 +182,97 @@ fn test_parameterized_type() {
     lhs.set_declared_type_expression(&mut ast, Some(type_));
     let var = IR::var(&mut ast, lhs);
     assert_pretty_print(&ast, var, "var x: my.parameterized.Type<ns.A, ns.B>;");
+    let plain = TypeDeclarationsIR::named_type(&mut ast, "ns.Plain");
+    let plain = TypeDeclarationsIR::parameterized_type(&mut ast, plain, &[]);
+    assert_eq!(plain.get_token(&ast), Token::NAMED_TYPE);
+}
+// port: CodePrinterEs6TypedTest#testTypeDeclarationsIrBuiltinRecordUnionAndFunctionTypes
+#[test]
+fn test_type_declarations_ir_builtin_record_union_and_function_types() {
+    let mut ast = Ast::default();
+    let s = IR::name(&mut ast, "s");
+    let string_type = TypeDeclarationsIR::string_type(&mut ast);
+    s.set_declared_type_expression(&mut ast, Some(string_type));
+    let var = IR::var(&mut ast, s);
+    assert_pretty_print(&ast, var, "var s: string;");
+
+    let n = IR::name(&mut ast, "n");
+    let number_type = TypeDeclarationsIR::number_type(&mut ast);
+    n.set_declared_type_expression(&mut ast, Some(number_type));
+    let var = IR::var(&mut ast, n);
+    assert_pretty_print(&ast, var, "var n: number;");
+
+    let b = IR::name(&mut ast, "b");
+    let boolean_type = TypeDeclarationsIR::boolean_type(&mut ast);
+    b.set_declared_type_expression(&mut ast, Some(boolean_type));
+    let var = IR::var(&mut ast, b);
+    assert_pretty_print(&ast, var, "var b: boolean;");
+
+    let a = IR::name(&mut ast, "a");
+    let any_type = TypeDeclarationsIR::any_type(&mut ast);
+    a.set_declared_type_expression(&mut ast, Some(any_type));
+    let var = IR::var(&mut ast, a);
+    assert_pretty_print(&ast, var, "var a: any;");
+
+    let v = IR::name(&mut ast, "v");
+    let void_type = TypeDeclarationsIR::void_type(&mut ast);
+    v.set_declared_type_expression(&mut ast, Some(void_type));
+    let var = IR::var(&mut ast, v);
+    assert_pretty_print(&ast, var, "var v: void;");
+
+    let undefined_type = TypeDeclarationsIR::undefined_type(&mut ast);
+    assert_eq!(undefined_type.get_token(&ast), Token::UNDEFINED_TYPE);
+    let string_type = TypeDeclarationsIR::string_type(&mut ast);
+    let optional_parameter = TypeDeclarationsIR::optional_parameter(&mut ast, string_type);
+    assert_eq!(
+        optional_parameter.get_token(&ast),
+        Token::OPTIONAL_PARAMETER
+    );
+
+    let mut props: IndexMap<JsString, Option<NodeId>> = IndexMap::default();
+    props.insert(
+        "count".into(),
+        Some(TypeDeclarationsIR::number_type(&mut ast)),
+    );
+    props.insert(
+        "label".into(),
+        Some(TypeDeclarationsIR::string_type(&mut ast)),
+    );
+    let rec = IR::name(&mut ast, "rec");
+    let record_type = TypeDeclarationsIR::record_type(&mut ast, &props);
+    rec.set_declared_type_expression(&mut ast, Some(record_type));
+    let var = IR::var(&mut ast, rec);
+    assert_pretty_print(&ast, var, "var rec: {count:number, label:string};");
+
+    let union = IR::name(&mut ast, "u");
+    let string_type = TypeDeclarationsIR::string_type(&mut ast);
+    let number_type = TypeDeclarationsIR::number_type(&mut ast);
+    let union_type = TypeDeclarationsIR::union_type(&mut ast, &[string_type, number_type]);
+    union.set_declared_type_expression(&mut ast, Some(union_type));
+    let var = IR::var(&mut ast, union);
+    assert_pretty_print(&ast, var, "var u: string | number;");
+
+    let mut required: IndexMap<JsString, Option<NodeId>> = IndexMap::default();
+    required.insert("x".into(), Some(TypeDeclarationsIR::number_type(&mut ast)));
+    let mut optional: IndexMap<JsString, Option<NodeId>> = IndexMap::default();
+    optional.insert("y".into(), Some(TypeDeclarationsIR::string_type(&mut ast)));
+    let fn_ = IR::name(&mut ast, "fn");
+    let boolean_type = TypeDeclarationsIR::boolean_type(&mut ast);
+    let number_type = TypeDeclarationsIR::number_type(&mut ast);
+    let rest_type = TypeDeclarationsIR::array_type(&mut ast, number_type);
+    let function_type = TypeDeclarationsIR::function_type(
+        &mut ast,
+        boolean_type,
+        &required,
+        &optional,
+        Some("rest".into()),
+        Some(rest_type),
+    );
+    fn_.set_declared_type_expression(&mut ast, Some(function_type));
+    let var = IR::var(&mut ast, fn_);
+    assert_pretty_print(
+        &ast,
+        var,
+        "var fn: (x: number, y?: string, ...rest: number[]) => boolean;",
+    );
 }

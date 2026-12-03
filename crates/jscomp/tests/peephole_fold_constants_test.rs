@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/PeepholeFoldConstantsTest.java.
 
@@ -595,6 +595,64 @@ fn test_string_string_comparison() {
     // potentially foldable
     t.test_same("'' + x === '' + x");
     // potentially foldable
+}
+
+// port: PeepholeFoldConstantsTest#testArrayAndObjectLiteralStringComparison
+#[test]
+fn test_array_and_object_literal_string_comparison() {
+    let mut t = PeepholeFoldConstantsTest::new();
+    // Array and empty object literals become strings in ToPrimitive, so these compare as strings.
+    t.test("[10] < '9'", "true");
+    t.test("'9' > [10]", "true");
+    t.test("[10] >= '9'", "false");
+    t.test("'9' <= [10]", "false");
+    t.test("[2] < [10]", "false");
+    t.test("['a'] < 'b'", "true");
+    t.test("[] < 'a'", "true");
+    t.test("'-1' < []", "false");
+    t.test("({}) < 'x'", "true");
+    t.test("'x' > {}", "true");
+    // Array.prototype.join turns null into "" and flattens nested arrays.
+    t.test("[null] < 'a'", "true");
+    t.test("[[1, 2]] < '1,3'", "true");
+    // A number on either side still makes it a numeric comparison.
+    t.test("[10] < 9", "false");
+    t.test("9 < [10]", "true");
+    // Side-effecting or non-stringable array elements cannot be folded.
+    t.test_same("[x] < 'a'");
+    t.test_same("[foo()] < 'a'");
+    t.test_same("[foo()] < 1n");
+    t.test_same("1n < [foo()]");
+    t.test_same("[x] < 1n");
+    t.test_same("1n < [x]");
+    // An object literal with its own members can change what ToPrimitive returns.
+    t.test_same("({valueOf() { return 1 }}) < 'x'");
+    t.test_same("({toString() { return 'z' }}) < 'a'");
+    t.test_same("({[Symbol.toPrimitive]() { return 1 }}) < 'x'");
+    // Against a BigInt, the literal's string goes through StringToBigInt.
+    t.test("[1.5] < 2n", "false");
+    t.test("[1.5] >= 2n", "false");
+    t.test("[1.5] <= 2n", "false");
+    t.test("2n > [1.5]", "false");
+    t.test("2n <= [1.5]", "false");
+    t.test("1n < [1.5]", "false");
+    t.test("1n >= [1.5]", "false");
+    t.test("[1] < 2n", "true");
+    t.test("2n > [1]", "true");
+    t.test("1n < [2]", "true");
+    t.test("({}) < 1n", "false");
+    t.test("({}) >= 1n", "false");
+    t.test("1n < {}", "false");
+    t.test("1n >= {}", "false");
+    // Leave vertical-tab strings unfolded against BigInt (getStringBigIntValue returns null).
+    t.test_same("['\\u000b'] < 1n");
+    t.test_same("['\\u000b1'] < 2n");
+    t.test_same("2n > ['\\u000b1']");
+    t.test_same("'\\u000b1' < 2n");
+    t.test_same("1n < ['\\u000b']");
+    t.test_same("1n < ['\\u000b1']");
+    t.test_same("['\\u000b1'] > 2n");
+    t.test_same("1n < '\\u000b1'");
 }
 
 // port: PeepholeFoldConstantsTest#testNumberStringComparison

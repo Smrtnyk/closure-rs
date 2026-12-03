@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/rhino/jstype/JSTypeTest.java.
 
 use closure_jstype::{
@@ -47,6 +47,7 @@ use closure_jstype::{
     js_type_class::JSTypeClass,
     js_type_registry::JSTypeRegistry,
     named_type::{NamedTypeBuilder, ResolutionKind},
+    no_resolved_type::NoResolvedType,
     object_type::ObjectType,
     property::PropertyKey,
     prototype_object_type::PrototypeObjectTypeBuilder,
@@ -15986,4 +15987,189 @@ fn test_record_and_object_literal_with_same_properties() {
         second_type,
     );
     TypeSubject::assert_type(second_type).is_subtype_of(&mut f.base.reg, &f.base.ast, first_type);
+}
+
+// port: JSTypeTest#testNamedTypeVsNoResolvedTypePossibleToBooleanOutcomes
+#[test]
+fn test_named_type_vs_no_resolved_type_possible_to_boolean_outcomes() {
+    let mut f = Fixture::set_up();
+    assert_eq!(
+        f.forward_declared_named_type
+            .get_possible_to_boolean_outcomes(&f.base.reg),
+        BooleanLiteralSet::TRUE
+    );
+    assert_eq!(
+        f.unresolved_named_type
+            .get_possible_to_boolean_outcomes(&f.base.reg),
+        BooleanLiteralSet::TRUE
+    );
+    assert_eq!(
+        f.named_goog_bar
+            .get_possible_to_boolean_outcomes(&f.base.reg),
+        BooleanLiteralSet::TRUE
+    );
+
+    let no_resolved = NoResolvedType::new(&mut f.base.reg, &f.base.ast, "MissingFwd", None);
+    assert_eq!(
+        no_resolved.get_possible_to_boolean_outcomes(&f.base.reg),
+        BooleanLiteralSet::BOTH
+    );
+}
+
+// port: JSTypeTest#testFindPropertyTypeInPartialReplacementPreservesUnfilledSubclassTemplateKey
+#[test]
+fn test_find_property_type_in_partial_replacement_preserves_unfilled_subclass_template_key() {
+    let mut f = Fixture::set_up();
+    let super_key_t = f.base.reg.create_template_type(&f.base.ast, "T");
+    let sub_key_u = f.base.reg.create_template_type(&f.base.ast, "U");
+    let sub_inst;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        let super_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("BoxedLightEnum")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![super_key_t])
+            .build(&mut f.base.reg, &f.base.ast);
+        let super_inst = super_ctor.get_instance_type(&f.base.reg).unwrap();
+        assert!(super_inst.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "f_value",
+            super_key_t,
+            None,
+        ));
+
+        let super_of_u = f
+            .base
+            .reg
+            .create_templatized_type(&f.base.ast, super_inst, &[sub_key_u]);
+        let sub_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("BoxedComparableLightEnum")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![sub_key_u])
+            .with_prototype_based_on(super_of_u)
+            .build(&mut f.base.reg, &f.base.ast);
+        sub_inst = sub_ctor.get_instance_type(&f.base.reg).unwrap();
+        sub_inst.merge_supertype_template_types(&mut f.base.reg, &f.base.ast, super_of_u);
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+    let inherited_prop = sub_inst.find_property_type(&mut f.base.reg, &f.base.ast, "f_value");
+    TypeSubject::assert_type(inherited_prop).is_not_null();
+    let inherited_prop = inherited_prop.unwrap();
+    assert!(inherited_prop.is_template_type(&f.base.reg));
+    let inherited_template = inherited_prop.to_maybe_template_type(&f.base.reg).unwrap();
+    assert!(inherited_template.equals(&mut f.base.reg, &f.base.ast, sub_key_u));
+}
+
+// port: JSTypeTest#testBivariantObjectVsSetTemplateIdentity
+#[test]
+fn test_bivariant_object_vs_set_template_identity() {
+    let mut f = Fixture::set_up();
+    let obj_unk_bool = f.base.reg.create_templatized_type(
+        &f.base.ast,
+        f.base.object_type,
+        &[f.base.unknown_type, f.base.boolean_type],
+    );
+    let obj_unk_str = f.base.reg.create_templatized_type(
+        &f.base.ast,
+        f.base.object_type,
+        &[f.base.unknown_type, f.base.string_type],
+    );
+
+    let set_key_t = f.base.reg.create_template_type(&f.base.ast, "T");
+    let iterable_type = f
+        .base
+        .reg
+        .get_native_object_type(JSTypeNative::ITERABLE_TYPE);
+    let iterable_of_t =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, iterable_type, &[set_key_t]);
+    let set_inst;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        let set_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Set")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![set_key_t])
+            .build(&mut f.base.reg, &f.base.ast);
+        set_ctor.set_implemented_interfaces(&mut f.base.reg, &f.base.ast, vec![iterable_of_t]);
+        set_inst = set_ctor.get_instance_type(&f.base.reg).unwrap();
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+    let set_of_string =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, set_inst, &[f.base.string_type]);
+
+    let arr_of_string =
+        f.base
+            .reg
+            .create_templatized_type(&f.base.ast, f.base.array_type, &[f.base.string_type]);
+
+    TypeSubject::assert_type(set_of_string).is_subtype_of(
+        &mut f.base.reg,
+        &f.base.ast,
+        obj_unk_bool,
+    );
+    TypeSubject::assert_type(arr_of_string).is_not_subtype_of(
+        &mut f.base.reg,
+        &f.base.ast,
+        obj_unk_bool,
+    );
+    TypeSubject::assert_type(arr_of_string).is_subtype_of(
+        &mut f.base.reg,
+        &f.base.ast,
+        obj_unk_str,
+    );
+}
+
+// port: JSTypeTest#testFunctionGetLeastSupertypeReturnUnionOrder
+#[test]
+fn test_function_get_least_supertype_return_union_order() {
+    let mut f = Fixture::set_up();
+    let fn_a;
+    let fn_b;
+    let err_a;
+    let err_b;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        err_a = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("ImmutableError")
+            .build(&mut f.base.reg, &f.base.ast)
+            .get_instance_type(&f.base.reg)
+            .unwrap();
+        err_b = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("MutableError")
+            .build(&mut f.base.reg, &f.base.ast)
+            .get_instance_type(&f.base.reg)
+            .unwrap();
+        fn_a = FunctionTypeBuilder::new()
+            .with_parameters(f.base.reg.create_parameters(&[]))
+            .with_return_type(err_a)
+            .build(&mut f.base.reg, &f.base.ast);
+        fn_b = FunctionTypeBuilder::new()
+            .with_parameters(f.base.reg.create_parameters(&[]))
+            .with_return_type(err_b)
+            .build(&mut f.base.reg, &f.base.ast);
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    let sup = fn_a.get_least_supertype(&mut f.base.reg, &f.base.ast, fn_b);
+    let sup_fn = sup.to_maybe_function_type(&f.base.reg);
+    TypeSubject::assert_type(sup_fn).is_not_null();
+    let ret_union = sup_fn
+        .unwrap()
+        .get_return_type(&f.base.reg)
+        .to_maybe_union_type(&f.base.reg);
+    TypeSubject::assert_type(ret_union).is_not_null();
+    let alternates = ret_union
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    // containsExactly(errB, errA).inOrder()
+    assert_eq!(alternates.len(), 2);
+    assert!(alternates[0].equals(&mut f.base.reg, &f.base.ast, err_b));
+    assert!(alternates[1].equals(&mut f.base.reg, &f.base.ast, err_a));
 }

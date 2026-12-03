@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/SourceMap.java.
 
 #![allow(clippy::collapsible_if, clippy::unnecessary_unwrap)] // Retain Java nested conditionals and null checks.
@@ -425,6 +425,18 @@ impl SourceMap {
     pub fn set_merge_identical_segments(&mut self, merge_identical_segments: bool) {
         self.generator
             .set_merge_identical_segments(merge_identical_segments);
+    }
+    /// Provides the generated code so mapped segments whose span contains only separator
+    /// characters (`, ) ; :` and whitespace) are omitted when `append_to` writes the map. Pass
+    /// `None` to disable.
+    ///
+    /// Because mappings are checked using final shifted line and column coordinates (including any
+    /// `set_wrapper_prefix` and `set_starting_position` offsets), `generated_code` must contain the
+    /// final offset/wrapped output, including any prefix or preceding buffer text.
+    // port: SourceMap#setGeneratedCodeForSeparatorPruning
+    pub fn set_generated_code_for_separator_pruning(&mut self, generated_code: Option<JsString>) {
+        self.generator
+            .set_generated_code_for_separator_pruning(generated_code);
     }
     ///
     // port: SourceMap#setPrefixMappings

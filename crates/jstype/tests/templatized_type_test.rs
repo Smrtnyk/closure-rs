@@ -35,17 +35,29 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/rhino/jstype/TemplatizedTypeTest.java.
 
 use closure_jstype::{
     TypeId,
-    function_type::FunctionType,
+    function_type::{FunctionType, FunctionTypeBuilder},
     js_type::JSType,
+    js_type_native::JSTypeNative,
+    js_type_registry::JSTypeRegistry,
+    named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
+    no_resolved_type,
     object_type::ObjectType,
     proxy_object_type::ProxyObjectType,
-    testing::{base_js_type_test_case::BaseJSTypeTestCase, type_subject::TypeSubject},
+    static_typed_scope::StaticTypedScope,
+    templatized_type::TemplatizedType,
+    testing::{
+        base_js_type_test_case::{BaseJSTypeTestCase, SharedTestErrorReporter},
+        map_based_scope::MapBasedScope,
+        type_subject::TypeSubject,
+    },
 };
+use closure_rhino::{js_string::JsString, node::Ast};
+use std::sync::Arc;
 
 // port: TemplatizedTypeTest#createCustomTemplatizedType
 fn create_custom_templatized_type(f: &mut BaseJSTypeTestCase, raw_name: &str) -> TypeId {
@@ -387,4 +399,430 @@ fn test_greatest_subtype_with_incompatible_generics() {
     let greatest = sub_string.get_greatest_subtype(&mut f.reg, &f.ast, base_number);
     TypeSubject::assert_type(greatest).is_equal_to(&mut f.reg, &f.ast, f.no_object_type);
     closer.close(&mut f.reg, &f.ast);
+}
+
+// port: TemplatizedTypeTest#testResolveRebuildsDistinctSlotAndPreservesOriginalTemplateArgs
+#[test]
+fn test_resolve_rebuilds_distinct_slot_and_preserves_original_template_args() {
+    let f = BaseJSTypeTestCase::new();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![JsString::from("MissingKey")],
+    );
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let raw_obj;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let t = reg.create_template_type(&ast, "T");
+        let u = reg.create_template_type(&ast, "U");
+        raw_obj = reg
+            .create_constructor_type(
+                &ast,
+                Some("Dict".into()),
+                None,
+                None,
+                None,
+                Some(vec![t, u]),
+                false,
+            )
+            .get_instance_type(&reg)
+            .unwrap();
+        closer.close(&mut reg, &ast);
+    }
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let missing;
+    let alias;
+    let rebuild_orig;
+    let unchanged_orig;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        missing =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "MissingKey", "a.js", 1, 0);
+        alias = reg.create_named_type(&ast, Some(empty_scope.clone()), "NumAlias", "a.js", 2, 0);
+        rebuild_orig = reg.create_templatized_type(&ast, raw_obj, &[missing, alias]);
+        unchanged_orig = reg.create_templatized_type(&ast, raw_obj, &[str_type, num_type]);
+        reg.declare_type(&ast, None, "NumAlias", num_type);
+        closer.close(&mut reg, &ast);
+    }
+
+    TypeSubject::assert_type(unchanged_orig.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(unchanged_orig);
+
+    let rebuilt = rebuild_orig.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(rebuilt).is_not_same_instance_as(rebuild_orig);
+    let orig_args = rebuild_orig.get_template_types(&reg).unwrap();
+    assert_eq!(orig_args.len(), 2);
+    TypeSubject::assert_type(orig_args[0]).is_same_instance_as(missing);
+    TypeSubject::assert_type(orig_args[1]).is_same_instance_as(alias);
+
+    let rebuilt_args = rebuilt
+        .to_maybe_templatized_type(&reg)
+        .unwrap()
+        .get_template_types(&reg)
+        .unwrap();
+    assert_eq!(rebuilt_args.len(), 2);
+    TypeSubject::assert_type(rebuilt_args[0]).is_not_same_instance_as(missing);
+    assert!(rebuilt_args[0].is_no_resolved_type(&reg));
+    assert_eq!(
+        rebuilt_args[0].to_string(&mut reg, &ast),
+        "NoResolvedType<MissingKey>"
+    );
+    TypeSubject::assert_type(rebuilt_args[1]).is_equal_to(&mut reg, &ast, num_type);
+}
+
+// port: TemplatizedTypeTest#testResolveFollowsChainedTypedefToNoResolvedWithTemplateArgs
+#[test]
+fn test_resolve_follows_chained_typedef_to_no_resolved_with_template_args() {
+    let f = BaseJSTypeTestCase::new();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![
+            JsString::from("MissingKey"),
+            JsString::from("MissingPromise"),
+        ],
+    );
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let arr_type = reg.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let raw_obj;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let t = reg.create_template_type(&ast, "T");
+        let u = reg.create_template_type(&ast, "U");
+        raw_obj = reg
+            .create_constructor_type(
+                &ast,
+                Some("Dict".into()),
+                None,
+                None,
+                None,
+                Some(vec![t, u]),
+                false,
+            )
+            .get_instance_type(&reg)
+            .unwrap();
+        closer.close(&mut reg, &ast);
+    }
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let orig_dict;
+    let arr_elem;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let elem_alias =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "ElemType", "a.js", 1, 0);
+        arr_elem = reg.create_templatized_type(&ast, arr_type, &[elem_alias]);
+        let missing_promise = NamedTypeBuilder::new(&reg, "MissingPromise")
+            .set_scope(Some(empty_scope.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("a.js", 2, 0)
+            .set_template_types(vec![arr_elem])
+            .build(&mut reg, &ast);
+        reg.declare_type(&ast, None, "ChildrenReference", missing_promise);
+
+        let missing_key =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "MissingKey", "a.js", 3, 0);
+        let ref_alias = reg.create_named_type(
+            &ast,
+            Some(empty_scope.clone()),
+            "ChildrenReference",
+            "a.js",
+            4,
+            0,
+        );
+        orig_dict = reg.create_templatized_type(&ast, raw_obj, &[missing_key, ref_alias]);
+        reg.declare_type(&ast, None, "ElemType", str_type);
+        closer.close(&mut reg, &ast);
+    }
+
+    let expected_arr_str = arr_elem.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    let rebuilt = orig_dict.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(rebuilt).is_not_same_instance_as(orig_dict);
+    let rebuilt_args = rebuilt
+        .to_maybe_templatized_type(&reg)
+        .unwrap()
+        .get_template_types(&reg)
+        .unwrap();
+    assert_eq!(rebuilt_args.len(), 2);
+    assert_eq!(
+        rebuilt_args[0].to_string(&mut reg, &ast),
+        "NoResolvedType<MissingKey>"
+    );
+    assert_eq!(
+        rebuilt_args[1].to_string(&mut reg, &ast),
+        "NoResolvedType<MissingPromise>"
+    );
+    // (NoResolvedType) rebuiltArgs.get(1): the accessors below panic on any other class.
+    let no_resolved = rebuilt_args[1];
+    assert_eq!(
+        no_resolved_type::get_reference_name(no_resolved, &reg),
+        Some(JsString::from("MissingPromise"))
+    );
+    let no_resolved_args = no_resolved_type::get_template_types(no_resolved, &reg).unwrap();
+    assert_eq!(no_resolved_args.len(), 1);
+    assert!(no_resolved_args[0].equals(&mut reg, &ast, expected_arr_str));
+    let expected_arr_str_args = expected_arr_str
+        .to_maybe_templatized_type(&reg)
+        .unwrap()
+        .get_template_types(&reg)
+        .unwrap();
+    assert_eq!(expected_arr_str_args.len(), 1);
+    assert!(expected_arr_str_args[0].equals(&mut reg, &ast, str_type));
+}
+
+// port: TemplatizedTypeTest#testResolvePreservesCyclicMidResolutionNamedTypeArg
+#[test]
+fn test_resolve_preserves_cyclic_mid_resolution_named_type_arg() {
+    let f = BaseJSTypeTestCase::new();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![JsString::from("MissingKey")],
+    );
+    let arr_type = reg.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+    let obj_type = reg.get_native_object_type(JSTypeNative::OBJECT_TYPE);
+    let promise_raw;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let t = reg.create_template_type(&ast, "T");
+        let u = reg.create_template_type(&ast, "U");
+        promise_raw = reg
+            .create_constructor_type(
+                &ast,
+                Some("MyPromise".into()),
+                None,
+                None,
+                None,
+                Some(vec![t, u]),
+                false,
+            )
+            .get_instance_type(&reg)
+            .unwrap();
+        closer.close(&mut reg, &ast);
+    }
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let children_ref_alias;
+    let children_orig;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        reg.declare_type(&ast, None, "MyPromise", promise_raw);
+
+        children_ref_alias = reg
+            .create_named_type(
+                &ast,
+                Some(empty_scope.clone()),
+                "Node.ChildrenReference",
+                "a.js",
+                31,
+                0,
+            )
+            .to_maybe_named_type(&reg)
+            .unwrap();
+
+        let children_param_named = reg.create_named_type(
+            &ast,
+            Some(empty_scope.clone()),
+            "Node.Children",
+            "a.js",
+            10,
+            0,
+        );
+        let node_rec = reg.create_record_type(
+            &ast,
+            vec![(JsString::from("children"), children_param_named)],
+        );
+        reg.declare_type(&ast, None, "Node", node_rec);
+
+        let node_ref_named =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "Node", "a.js", 20, 0);
+        let arr_node = reg.create_templatized_type(&ast, arr_type, &[node_ref_named]);
+        let promise_named = NamedTypeBuilder::new(&reg, "MyPromise")
+            .set_scope(Some(empty_scope.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("a.js", 21, 0)
+            .set_template_types(vec![arr_node])
+            .build(&mut reg, &ast);
+        reg.declare_type(&ast, None, "Node.ChildrenReference", promise_named);
+
+        let missing_key =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "MissingKey", "a.js", 30, 0);
+        children_orig =
+            reg.create_templatized_type(&ast, obj_type, &[missing_key, children_ref_alias]);
+        reg.declare_type(&ast, None, "Node.Children", children_orig);
+        closer.close(&mut reg, &ast);
+    }
+
+    let rebuilt_children = children_orig.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(rebuilt_children).is_not_same_instance_as(children_orig);
+
+    let rebuilt_args = rebuilt_children
+        .to_maybe_templatized_type(&reg)
+        .unwrap()
+        .get_template_types(&reg)
+        .unwrap();
+    assert_eq!(rebuilt_args.len(), 2);
+    assert_eq!(
+        rebuilt_args[0].to_string(&mut reg, &ast),
+        "NoResolvedType<MissingKey>"
+    );
+    TypeSubject::assert_type(rebuilt_args[1]).is_same_instance_as(children_ref_alias);
+
+    let mut referenced = NamedType::get_referenced_type(children_ref_alias, &reg);
+    while referenced.is_named_type(&reg) {
+        referenced = NamedType::get_referenced_type(referenced, &reg);
+    }
+    let unwrapped = referenced.to_maybe_templatized_type(&reg);
+    TypeSubject::assert_type(unwrapped).is_not_null();
+    let unwrapped = unwrapped.unwrap();
+    TypeSubject::assert_type(TemplatizedType::get_referenced_type(unwrapped, &reg)).is_equal_to(
+        &mut reg,
+        &ast,
+        promise_raw,
+    );
+    let unwrapped_args = unwrapped.get_template_types(&reg).unwrap();
+    assert_eq!(unwrapped_args.len(), 2);
+    let unwrapped_arg0 = unwrapped_args[0].to_maybe_templatized_type(&reg).unwrap();
+    TypeSubject::assert_type(TemplatizedType::get_referenced_type(unwrapped_arg0, &reg))
+        .is_equal_to(&mut reg, &ast, arr_type);
+}
+
+// port: TemplatizedTypeTest#testGetPropertyTypePartialReplacementPreservesUnmappedTemplateKey
+#[test]
+fn test_get_property_type_partial_replacement_preserves_unmapped_template_key() {
+    let mut f = BaseJSTypeTestCase::new();
+    let tpl_s = f.reg.create_template_type(&f.ast, "S");
+    let tpl_t = f.reg.create_template_type(&f.ast, "T");
+    let tpl_u = f.reg.create_template_type(&f.ast, "U");
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let sub_inst;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        let fwd_super = f.reg.create_named_type(
+            &f.ast,
+            Some(empty_scope.clone()),
+            "SuperSignal",
+            "signal.js",
+            1,
+            0,
+        );
+        let fwd_super_object = fwd_super.to_maybe_object_type(&f.reg).unwrap();
+        let sub_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("SubSignal")
+            .with_template_keys(&mut f.reg, &f.ast, vec![tpl_t, tpl_u])
+            .with_prototype_based_on(fwd_super_object)
+            .build(&mut f.reg, &f.ast);
+        sub_inst = sub_ctor.get_instance_type(&f.reg).unwrap();
+        assert!(sub_inst.define_declared_property(&mut f.reg, &f.ast, "mapped", tpl_t, None));
+        assert!(sub_inst.define_declared_property(&mut f.reg, &f.ast, "unfilled", tpl_u, None));
+
+        let super_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("SuperSignal")
+            .with_template_keys(&mut f.reg, &f.ast, vec![tpl_s])
+            .build(&mut f.reg, &f.ast);
+        let super_inst = super_ctor.get_instance_type(&f.reg).unwrap();
+        assert!(super_inst.define_declared_property(&mut f.reg, &f.ast, "value", tpl_s, None));
+        f.reg.declare_type(&f.ast, None, "SuperSignal", super_inst);
+        closer.close(&mut f.reg, &f.ast);
+    }
+
+    let tmpl = f.create_templatized_type(sub_inst, &[f.number_type]);
+
+    let mapped = tmpl.get_property_type(&mut f.reg, &f.ast, "mapped");
+    assert_eq!(mapped.to_string(&mut f.reg, &f.ast), "number");
+
+    let inherited_unmapped = tmpl.get_property_type(&mut f.reg, &f.ast, "value");
+    assert!(inherited_unmapped.is_template_type(&f.reg));
+    assert_eq!(inherited_unmapped.to_string(&mut f.reg, &f.ast), "S");
+    TypeSubject::assert_type(inherited_unmapped).is_same_instance_as(tpl_s);
+
+    let unfilled = tmpl.get_property_type(&mut f.reg, &f.ast, "unfilled");
+    assert!(unfilled.is_unknown_type(&mut f.reg, &f.ast));
+    assert!(!unfilled.is_template_type(&f.reg));
+
+    let direct_obj = f.reg.create_anonymous_object_type(&f.ast, None);
+    direct_obj.define_declared_property(&mut f.reg, &f.ast, "unmapped_direct", tpl_s, None);
+    let direct_tmpl = f.create_templatized_type(direct_obj, &[]);
+    let direct_prop = direct_tmpl.get_property_type(&mut f.reg, &f.ast, "unmapped_direct");
+    assert!(direct_prop.is_template_type(&f.reg));
+}
+
+// port: TemplatizedTypeTest#testHasAnyTemplateTypesAndFindPropertyType
+#[test]
+fn test_has_any_template_types_and_find_property_type() {
+    let mut f = BaseJSTypeTestCase::new();
+    let arr_num = f.create_templatized_type(f.array_type, &[f.number_type]);
+    assert!(!arr_num.has_any_template_types(&mut f.reg, &f.ast));
+
+    let tpl_unbounded = f.reg.create_template_type(&f.ast, "TUnbounded");
+    let arr_tpl = f.create_templatized_type(f.array_type, &[tpl_unbounded]);
+    assert!(arr_tpl.has_any_template_types(&mut f.reg, &f.ast));
+
+    let tpl_k1 = f.reg.create_template_type(&f.ast, "K1");
+    let tpl_k2 = f.reg.create_template_type(&f.ast, "K2");
+    let no_next_obj;
+    let has_next_obj;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        let no_next_ctor = f.reg.create_constructor_type(
+            &f.ast,
+            Some("NoNext".into()),
+            None,
+            None,
+            None,
+            Some(vec![tpl_k1]),
+            false,
+        );
+        let has_next_ctor = f.reg.create_constructor_type(
+            &f.ast,
+            Some("HasNext".into()),
+            None,
+            None,
+            None,
+            Some(vec![tpl_k2]),
+            false,
+        );
+        no_next_obj = no_next_ctor.get_instance_type(&f.reg).unwrap();
+        has_next_obj = has_next_ctor.get_instance_type(&f.reg).unwrap();
+        let next_fn = FunctionTypeBuilder::new()
+            .with_return_type(f.number_type)
+            .build(&mut f.reg, &f.ast);
+        assert!(has_next_obj.define_declared_property(&mut f.reg, &f.ast, "next", next_fn, None));
+        closer.close(&mut f.reg, &f.ast);
+    }
+
+    let no_next_num = f.create_templatized_type(no_next_obj, &[f.number_type]);
+    let has_next_num = f.create_templatized_type(has_next_obj, &[f.number_type]);
+    TypeSubject::assert_type(no_next_num.find_property_type(&mut f.reg, &f.ast, "next")).is_null();
+    let next_prop = has_next_num.find_property_type(&mut f.reg, &f.ast, "next");
+    TypeSubject::assert_type(next_prop).is_not_null();
+    let next_prop = next_prop.unwrap();
+    assert!(!next_prop.is_unknown_type(&mut f.reg, &f.ast));
+    assert!(next_prop.is_function_type(&f.reg));
+
+    assert!(has_next_obj.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "lateProp",
+        f.string_type,
+        None,
+    ));
+    let late_prop = has_next_num.find_property_type(&mut f.reg, &f.ast, "lateProp");
+    TypeSubject::assert_type(late_prop).is_equal_to(&mut f.reg, &f.ast, f.string_type);
 }

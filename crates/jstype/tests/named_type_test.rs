@@ -35,22 +35,27 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/rhino/jstype/NamedTypeTest.java.
 
 use closure_jstype::{
     TypeId,
+    boolean_literal_set::BooleanLiteralSet,
     function_type::{FunctionType, FunctionTypeBuilder},
     js_type::JSType,
+    js_type_native::JSTypeNative,
+    js_type_registry::JSTypeRegistry,
     named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
     no_resolved_type::NoResolvedType,
     object_type::ObjectType,
+    static_typed_scope::StaticTypedScope,
     testing::{
-        base_js_type_test_case::BaseJSTypeTestCase, map_based_scope::MapBasedScope,
+        base_js_type_test_case::{BaseJSTypeTestCase, SharedTestErrorReporter},
+        map_based_scope::MapBasedScope,
         type_subject::TypeSubject,
     },
 };
-use closure_rhino::error_reporter::NullErrorReporter;
+use closure_rhino::{error_reporter::NullErrorReporter, ir::IR, js_string::JsString, node::Ast};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -434,4 +439,197 @@ fn test_builder_for_typeof_requires_reference_to_start_with_typeof() {
         .set_scope(Some(Arc::new(MapBasedScope::empty_scope())))
         .set_resolution_kind(ResolutionKind::TYPEOF);
     assert!(catch_unwind(AssertUnwindSafe(|| builder.build(&mut f.reg, &f.ast))).is_err());
+}
+
+// port: NamedTypeTest#testNamedTypeTemplatizedResolutionAndResolutionKindNoneUnwrap
+#[test]
+fn test_named_type_templatized_resolution_and_resolution_kind_none_unwrap() {
+    let (mut f, foo_ctor_type, foo_type) = set_up();
+    let tpl_k = f.reg.create_template_type(&f.ast, "K");
+    let box_inst;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        let box_ctor = f.reg.create_constructor_type(
+            &f.ast,
+            Some("GenericBox".into()),
+            None,
+            None,
+            None,
+            Some(vec![tpl_k]),
+            false,
+        );
+        box_inst = box_ctor.get_instance_type(&f.reg).unwrap();
+        closer.close(&mut f.reg, &f.ast);
+    }
+    let already_templatized = f
+        .reg
+        .create_templatized_type(&f.ast, box_inst, &[f.number_type]);
+
+    let raw_applied;
+    let already_applied;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        raw_applied = named_type_builder(&f, "RawBoxAlias")
+            .set_template_types(vec![f.string_type, f.number_type])
+            .build(&mut f.reg, &f.ast);
+        already_applied = named_type_builder(&f, "NumBoxAlias")
+            .set_template_types(vec![f.string_type])
+            .build(&mut f.reg, &f.ast);
+        f.reg.declare_type(&f.ast, None, "RawBoxAlias", box_inst);
+        f.reg
+            .declare_type(&f.ast, None, "NumBoxAlias", already_templatized);
+        closer.close(&mut f.reg, &f.ast);
+    }
+
+    assert_eq!(
+        raw_applied.to_string(&mut f.reg, &f.ast),
+        "GenericBox<string>"
+    );
+    assert_eq!(
+        already_applied.to_string(&mut f.reg, &f.ast),
+        "GenericBox<number>"
+    );
+
+    let record = f
+        .reg
+        .create_record_type(&f.ast, vec![("ExportedFoo".into(), foo_ctor_type)]);
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        let wrapper = NamedTypeBuilder::new(&f.reg, "typeof RawNs")
+            .set_resolution_kind(ResolutionKind::NONE)
+            .set_referenced_type(record)
+            .build(&mut f.reg, &f.ast);
+        assert!(!wrapper.is_resolved(&f.reg));
+        let def_node = IR::empty(&mut f.ast);
+        f.reg
+            .register_non_legacy_closure_namespace("test.ns", def_node, wrapper);
+        let resolved_prop = f
+            .reg
+            .resolve_via_closure_namespace(&f.ast, "test.ns.ExportedFoo");
+        TypeSubject::assert_type(resolved_prop).is_not_null();
+        TypeSubject::assert_type(resolved_prop).is_equal_to(&mut f.reg, &f.ast, foo_type);
+        closer.close(&mut f.reg, &f.ast);
+    }
+}
+
+// port: NamedTypeTest#testNamedTypeResolvesClosureNamespaceTypedefExportBeforeSlotType
+#[test]
+fn test_named_type_resolves_closure_namespace_typedef_export_before_slot_type() {
+    let (mut f, _, _) = set_up();
+    let def_node = IR::empty(&mut f.ast);
+    let typedef_record = f
+        .reg
+        .create_record_type(&f.ast, vec![("requestId".into(), f.string_type)]);
+    def_node.set_typedef_type_prop(&mut f.ast, Some(typedef_record));
+    f.reg
+        .register_non_legacy_closure_namespace("af.data.MutateRequest", def_node, f.void_type);
+
+    let named_bang;
+    let bang_js;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        named_bang = named_type_builder(&f, "af.data.MutateRequest")
+            .set_scope(Some(Arc::new(MapBasedScope::empty_scope())))
+            .build(&mut f.reg, &f.ast);
+        bang_js = named_bang.get_bang_type(&mut f.reg, &f.ast);
+        closer.close(&mut f.reg, &f.ast);
+    }
+
+    TypeSubject::assert_type(NamedType::get_referenced_type(named_bang, &f.reg)).is_equal_to(
+        &mut f.reg,
+        &f.ast,
+        typedef_record,
+    );
+    assert!(!bang_js.is_no_type(&f.reg));
+}
+
+// port: NamedTypeTest#testNamedResolveResultBooleanOutcomesAndNullScope
+#[test]
+fn test_named_resolve_result_boolean_outcomes_and_null_scope() {
+    let (f, _, _) = set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![JsString::from("tsickle.Node")],
+    );
+    let scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let fwd;
+    let str_td;
+    let no_scope_nt;
+    let none_kind_nt;
+    let prop_owner;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let string_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+        let nullable_str = reg.create_nullable_type(&ast, string_type);
+        reg.declare_type(&ast, None, "NullableStr", nullable_str);
+
+        fwd = reg
+            .create_named_type(&ast, Some(scope.clone()), "tsickle.Node", "ts.js", 1, 0)
+            .to_maybe_named_type(&reg)
+            .unwrap();
+        str_td = reg
+            .create_named_type(&ast, Some(scope.clone()), "NullableStr", "ts.js", 2, 0)
+            .to_maybe_named_type(&reg)
+            .unwrap();
+        no_scope_nt = NamedTypeBuilder::new(&reg, "NoScopeRef")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .build(&mut reg, &ast);
+        let object_type = reg.get_native_type(JSTypeNative::OBJECT_TYPE);
+        none_kind_nt = NamedTypeBuilder::new(&reg, "typeof ns")
+            .set_resolution_kind(ResolutionKind::NONE)
+            .set_referenced_type(object_type)
+            .build(&mut reg, &ast);
+
+        let owner_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Owner")
+            .build(&mut reg, &ast);
+        prop_owner = owner_ctor.get_instance_type(&reg).unwrap();
+        assert!(prop_owner.define_declared_property(&mut reg, &ast, "a", fwd, None));
+        assert!(prop_owner.define_declared_property(&mut reg, &ast, "b", fwd, None));
+        assert!(prop_owner.define_declared_property(&mut reg, &ast, "noScope", no_scope_nt, None));
+        closer.close(&mut reg, &ast);
+    }
+
+    let res_fwd1 = fwd.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    let res_fwd2 = fwd.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(res_fwd1).is_same_instance_as(res_fwd2);
+    assert!(res_fwd1.is_no_resolved_type(&reg));
+    assert_eq!(
+        res_fwd1.get_possible_to_boolean_outcomes(&reg),
+        BooleanLiteralSet::BOTH
+    );
+    TypeSubject::assert_type(prop_owner.find_property_type(&mut reg, &ast, "a"))
+        .is_same_instance_as(res_fwd1);
+    TypeSubject::assert_type(prop_owner.find_property_type(&mut reg, &ast, "b"))
+        .is_same_instance_as(res_fwd1);
+
+    let res_td = str_td.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    assert_eq!(
+        res_td.get_possible_to_boolean_outcomes(&reg),
+        BooleanLiteralSet::BOTH
+    );
+
+    TypeSubject::assert_type(no_scope_nt.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(no_scope_nt);
+    TypeSubject::assert_type(prop_owner.find_property_type(&mut reg, &ast, "noScope"))
+        .is_same_instance_as(no_scope_nt);
+    assert_eq!(
+        no_scope_nt.get_possible_to_boolean_outcomes(&reg),
+        BooleanLiteralSet::TRUE
+    );
+    TypeSubject::assert_type(none_kind_nt.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(none_kind_nt);
 }

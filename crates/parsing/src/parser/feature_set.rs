@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/parsing/parser/FeatureSet.java.
 
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
@@ -142,20 +142,19 @@ pub enum Feature {
     // Note: Untranspilable. Needs to stay UNSUPPORTED because pass-through of top-level await does
     // not make sense as we don't emit ES6 modules so top-level await cannot be used in the output.
     TOP_LEVEL_AWAIT,
-    // ES_NEXT: Features that are fully supported, but part of a language version that is not yet
-    // fully supported
+    // ES 2022 adds https://github.com/tc39/proposal-class-fields
+    PRIVATE_ELEMENTS,
+    // ES 2024 adds https://github.com/tc39/proposal-regexp-v-flag
+    // Note: Untranspilable.
+    REGEXP_FLAG_V,
     // Polyfill implementations can target "es_next" as their fromLang so we need to ensure that
     // the "es_next" version name is distinct from the latest dated version so we don't incorrectly
     // prune those polyfills.
     ES_NEXT_RUNTIME,
-    // ES_UNSTABLE: Features fully supported in checks, but not fully supported everywhere else
     // Polyfill implementations can target "es_unstable" as their fromLang so we need to ensure that
     // the "es_unstable" version name is distinct from the latest dated version so we don't
     // incorrectly prune those polyfills.
     ES_UNSTABLE_RUNTIME,
-    // ES_UNSUPPORTED: Features that we can parse, but not yet supported in all checks
-    // ES 2022 adds https://github.com/tc39/proposal-class-fields
-    PRIVATE_ELEMENTS,
     // TypeScript type syntax that will never be implemented in browsers. Only used as an indicator
     // to the CodeGenerator that it should handle type syntax.
     TYPE_ANNOTATION,
@@ -229,9 +228,10 @@ impl Feature {
         Self::CLASS_STATIC_BLOCK,
         Self::REGEXP_FLAG_D,
         Self::TOP_LEVEL_AWAIT,
+        Self::PRIVATE_ELEMENTS,
+        Self::REGEXP_FLAG_V,
         Self::ES_NEXT_RUNTIME,
         Self::ES_UNSTABLE_RUNTIME,
-        Self::PRIVATE_ELEMENTS,
         Self::TYPE_ANNOTATION,
     ];
 
@@ -294,9 +294,10 @@ impl Feature {
             Self::CLASS_STATIC_BLOCK => "Class static block",
             Self::REGEXP_FLAG_D => "RegExp flag 'd'",
             Self::TOP_LEVEL_AWAIT => "Top-level await",
+            Self::PRIVATE_ELEMENTS => "Private elements",
+            Self::REGEXP_FLAG_V => "RegExp flag 'v'",
             Self::ES_NEXT_RUNTIME => "es_next runtime",
             Self::ES_UNSTABLE_RUNTIME => "es_unstable runtime",
-            Self::PRIVATE_ELEMENTS => "Private elements",
             Self::TYPE_ANNOTATION => "type annotation",
         };
         let version = match self {
@@ -355,9 +356,10 @@ impl Feature {
             Self::CLASS_STATIC_BLOCK => LangVersion::ES2022,
             Self::REGEXP_FLAG_D => LangVersion::ES2022,
             Self::TOP_LEVEL_AWAIT => LangVersion::ES_UNSUPPORTED,
+            Self::PRIVATE_ELEMENTS => LangVersion::ES_UNSUPPORTED,
+            Self::REGEXP_FLAG_V => LangVersion::ES_NEXT,
             Self::ES_NEXT_RUNTIME => LangVersion::ES_NEXT,
             Self::ES_UNSTABLE_RUNTIME => LangVersion::ES_UNSTABLE,
-            Self::PRIVATE_ELEMENTS => LangVersion::ES_UNSUPPORTED,
             Self::TYPE_ANNOTATION => LangVersion::TYPESCRIPT,
         };
         FeatureData::new(name, version)

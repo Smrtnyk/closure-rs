@@ -28,7 +28,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/RemoveUnusedCode.java.
 // Ported from Guava 33.4.6-jre (https://github.com/google/guava):
 //   com/google/common/collect/AbstractMapBasedMultimap.java,
@@ -987,6 +987,7 @@ impl CompilerPass for RemoveUnusedCode {
     // port: RemoveUnusedCode#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        check_not_null!(compiler.get_accessor_summary());
         let extern_properties = compiler
             .get_extern_property_set_js()
             .expect("compiler.getExternProperties() is null");

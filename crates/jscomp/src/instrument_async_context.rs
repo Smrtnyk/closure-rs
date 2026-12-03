@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/InstrumentAsyncContext.java.
 
 //! Port of `InstrumentAsyncContext.java`.
@@ -36,6 +36,7 @@ use closure_rhino::{
     ir::IR,
     jsdoc_info::JSDocInfo,
     node::{NodeId, Prop},
+    token::Token,
 };
 use std::sync::Arc;
 
@@ -47,6 +48,7 @@ use std::sync::Arc;
 const FACTORY: &str = "ᵃᶜfactory";
 const SUSPEND: &str = "ᵃᶜsuspend";
 const RESUME: &str = "ᵃᶜresume";
+const FOR_AWAIT_VALUE: &str = "$jscomp$forAwait$";
 
 /// Instruments `await` and `yield` for the `AsyncContext` polyfill.
 ///
@@ -57,9 +59,11 @@ pub struct InstrumentAsyncContext {
 
     ast_factory: AstFactory,
 
-    // Whether `await`s should be instrumented.  When we're transpiling them away, we can skip
-    // instrumenting them completely (the transpiled `yield`s don't need instrumentation because we
-    // can rely on `Promise.then` to take care of it).
+    // Whether `await`s in ordinary async functions should be instrumented.  When we're transpiling
+    // async functions away, we can skip instrumenting them completely (relying on `Promise.then`
+    // patching instead); async generators still instrument `await` and `for await` because
+    // `instrumentGeneratorFunction` runs `ᵃᶜresume()` on entry and `RewriteAsyncIteration` lowers
+    // them to `yield`s on the backing generator.
     should_instrument_await: bool,
 
     // TODO(sdh): Investigate whether async generator instrumentation can be skipped in ES2017
@@ -71,6 +75,11 @@ pub struct InstrumentAsyncContext {
     needs_instrumentation: IndexMap<NodeId, FunctionContext>,
     already_instrumented: IndexSet<NodeId>,
     has_super: IndexSet<NodeId>,
+    // Catch and finally blocks that need a resume() call prepended.
+    blocks_needing_resume: IndexSet<NodeId>,
+    // `return await` nodes outside of any try, keyed by enclosing function. These only need to be
+    // instrumented if the function is instrumented for some other reason.
+    deferred_return_awaits: IndexMap<NodeId, Vec<NodeId>>,
 }
 
 impl InstrumentAsyncContext {
@@ -90,6 +99,8 @@ impl InstrumentAsyncContext {
             needs_instrumentation: IndexMap::<_, _>::default(),
             already_instrumented: IndexSet::<_>::default(),
             has_super: IndexSet::<_>::default(),
+            blocks_needing_resume: IndexSet::<_>::default(),
+            deferred_return_awaits: IndexMap::<_, _>::default(),
         }
     }
 
@@ -97,17 +108,46 @@ impl InstrumentAsyncContext {
     fn is_reentrance(&self, t: &NodeTraversal<'_>, n: NodeId) -> bool {
         if n.is_yield(t) {
             return true;
-        } else if !self.should_instrument_await {
+        } else if !n.is_await(t) && !n.is_for_await_of(t) {
             return false;
+        } else if self.should_instrument_await {
+            return true;
         }
-        n.is_for_await_of(t) || n.is_await(t)
+        t.get_enclosing_function()
+            .is_some_and(|enclosing_function| enclosing_function.is_async_generator_function(t))
+    }
+
+    /// Returns the non-arrow function whose `super` binding the given `super` node uses, or `None`
+    /// if it is bound by a class field initializer instead.
+    // port: InstrumentAsyncContext#findSuperBindingFunction
+    fn find_super_binding_function(t: &NodeTraversal<'_>, super_node: NodeId) -> Option<NodeId> {
+        let mut child = super_node;
+        let mut parent = super_node.get_parent(t);
+        while let Some(p) = parent {
+            // Es6NormalizeClasses always transpiles away class static blocks before this pass runs.
+            check_state!(!NodeUtil::is_class_static_block(t, p), "%s", p.to_string(t));
+            if p.is_function(t) && !p.is_arrow_function(t) {
+                return Some(p);
+            } else if p.is_member_field_def(t)
+                || (p.is_computed_field_def(t) && Some(child) == p.get_second_child(t))
+            {
+                return None;
+            }
+            child = p;
+            parent = p.get_parent(t);
+        }
+        panic!(
+            "IllegalStateException: Unexpected super node: {}",
+            super_node.to_string(t)
+        );
     }
 
     // When we see a reentrance node, we need to do several things:
-    //  1. replace `await EXPR` with `ᵃᶜresume(await ᵃᶜsuspend(EXPR))`
+    //  1. replace `await EXPR` with `ᵃᶜresume(await ᵃᶜsuspend(EXPR))` (or `await ᵃᶜsuspend(EXPR)`
+    //     when directly under `return`)
     //  2. ensure the enclosing function has been instrumented with `$jscomp.asyncContextStart` and a
     //     `try`-`finally`
-    //  3. look for an immediately-enclosing `try` block and instrument it with `ᵃᶜresume`
+    //  3. look for enclosing `try` blocks and instrument their `catch`/`finally` with `ᵃᶜresume`
     // port: InstrumentAsyncContext#instrumentReentrance
     fn instrument_reentrance(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: NodeId) {
         let mut enclosing_try = self.try_function_stack.last().copied();
@@ -127,8 +167,20 @@ impl InstrumentAsyncContext {
         } else if parent.is_function(t) {
             // `async (...) => await ...` - no reentrance, so no instrumentation needed.
             return;
-        } else if parent.is_return(t) && enclosing_try.is_none() {
-            // `return await ...` - no reentrance unless we're inside a `try`.
+        } else if parent.is_return(t) && n.is_await(t) && enclosing_try.is_none() {
+            // `return await ...` - no code in this function runs after it settles unless we're inside a
+            // `try`, so an otherwise-uninstrumented async function needs no instrumentation at all (its
+            // operand runs synchronously before the first suspension).  If the function is instrumented
+            // for another reason, the await must still suspend the function's context so it doesn't leak
+            // while the promise is pending.  Defer until the whole function has been visited.
+            // (`return yield ...` cannot be skipped even if it is the only yield: calling a generator
+            // returns a suspended iterator without running its body, so the generator is always
+            // instrumented to restore its creation context on the first `.next()`, and `return yield`
+            // must suspend back to the caller's context before pausing.)
+            self.deferred_return_awaits
+                .entry(enclosing_function)
+                .or_default()
+                .push(n);
             return;
         }
 
@@ -144,41 +196,53 @@ impl InstrumentAsyncContext {
                 context
             }
         };
-        if let Some(enclosing_try) = enclosing_try {
-            self.needs_instrumentation
-                .insert(enclosing_try, function_context.clone());
-        }
+        self.mark_blocks_to_resume(t, n, &function_context);
 
         if n.is_for_await_of(t) {
             self.instrument_for_await_of(t, n, parent, &function_context);
             return;
         }
+        Self::wrap_reentrance(t.get_compiler(), &self.ast_factory, n, &function_context);
+    }
 
+    /// Replaces `await EXPR` with `ᵃᶜresume(await ᵃᶜsuspend(EXPR))` (and likewise for `yield`),
+    /// omitting the outer `ᵃᶜresume(...)` when directly under `return` since nothing in the function
+    /// runs after it settles except enclosing `catch`/`finally` blocks (which resume themselves) and
+    /// the function-level `finally` block's `ᵃᶜsuspend()` call (a no-op when already suspended).
+    // port: InstrumentAsyncContext#wrapReentrance
+    fn wrap_reentrance(
+        compiler: &mut AbstractCompiler,
+        ast_factory: &AstFactory,
+        n: NodeId,
+        function_context: &FunctionContext,
+    ) {
         // Wrap yielded/awaited expression with a ᵃᶜsuspend(...) call
-        let placeholder = IR::empty(t);
-        let arg = n.get_first_child(t);
+        let placeholder = IR::empty(compiler);
+        let arg = n.get_first_child(compiler);
         match arg {
             None => {
                 let suspend = function_context
-                    .suspend(t.get_compiler(), &self.ast_factory)
-                    .srcref_tree_if_missing(t, n);
-                n.add_child_to_back(t, suspend);
+                    .suspend(compiler, ast_factory)
+                    .srcref_tree_if_missing(compiler, n);
+                n.add_child_to_back(compiler, suspend);
             }
             Some(arg) => {
-                arg.replace_with(t, placeholder);
+                arg.replace_with(compiler, placeholder);
                 let suspend = function_context
-                    .suspend_inner(t.get_compiler(), &self.ast_factory, arg)
-                    .srcref_tree_if_missing(t, arg);
-                placeholder.replace_with(t, suspend);
+                    .suspend_inner(compiler, ast_factory, arg)
+                    .srcref_tree_if_missing(compiler, arg);
+                placeholder.replace_with(compiler, suspend);
             }
         }
 
-        // Wrap the entire yield/await with a ᵃᶜresume(...) call
-        n.replace_with(t, placeholder);
-        let resume = function_context
-            .resume_inner(t.get_compiler(), &self.ast_factory, n)
-            .srcref_tree_if_missing(t, n);
-        placeholder.replace_with(t, resume);
+        if !check_not_null!(n.get_parent(compiler)).is_return(compiler) {
+            // Wrap the entire yield/await with a ᵃᶜresume(...) call
+            n.replace_with(compiler, placeholder);
+            let resume = function_context
+                .resume_inner(compiler, ast_factory, n)
+                .srcref_tree_if_missing(compiler, n);
+            placeholder.replace_with(compiler, resume);
+        }
     }
 
     // port: InstrumentAsyncContext#instrumentForAwaitOf
@@ -202,6 +266,20 @@ impl InstrumentAsyncContext {
         //   }
         // }
         // resume();
+        //
+        // Any loop head other than a plain name is moved into the body, after the resume() call, since
+        // destructuring defaults and assignment targets would otherwise be evaluated while the
+        // function's context is suspended:
+        // for await (const {a = f()} of expr()) { use(a); }
+        //     becomes
+        // for await (const $jscomp$forAwait$0 of suspend(expr())) {
+        //   resume();
+        //   try {
+        //     const {a = f()} = $jscomp$forAwait$0;
+        //     use(a);
+        //   } finally { ... }
+        // }
+        let head_statement = self.move_for_await_head_into_statement(t, n);
 
         // First wrap the iterator argument
         let placeholder = IR::empty(t);
@@ -219,28 +297,82 @@ impl InstrumentAsyncContext {
             .resume(t.get_compiler(), &self.ast_factory)
             .srcref_tree_if_missing(t, arg);
         let resume_statement = IR::expr_result(t, resume);
+        // Keep the original body nested, since it may shadow names declared in the head.
+        let try_body = match head_statement {
+            Some(head_statement) => {
+                IR::block_with_children(t, &[head_statement, body]).srcref(t, body)
+            }
+            None => body,
+        };
         let suspend = function_context
             .suspend(t.get_compiler(), &self.ast_factory)
             .srcref_tree_if_missing(t, arg);
         let suspend_statement = IR::expr_result(t, suspend);
         let finally_block = IR::block_with_child(t, suspend_statement);
-        let try_finally = IR::try_finally(t, body, finally_block);
+        let try_finally = IR::try_finally(t, try_body, finally_block);
         let new_body = IR::block_with_children(t, &[resume_statement, try_finally]);
         placeholder.replace_with(t, new_body);
 
-        // Add resume call after for-await-of
+        // Add resume call after for-await-of, including any labels: the labels must stay directly
+        // attached to the loop, and `break label;` must still reach the resume call.
         let mut n = n;
-        if !parent.is_block(t) {
-            // NOTE: if the for-await-of is _not_ the child of a block, we could be in trouble.
-            let block = IR::block(t);
-            n.replace_with(t, block);
-            block.add_child_to_front(t, n);
-            n = block;
+        let mut parent = parent;
+        while parent.is_label(t) {
+            n = parent;
+            parent = check_not_null!(n.get_parent(t));
         }
+        check_state!(parent.is_block(t), "%s", parent.to_string(t));
         let resume = function_context
             .resume(t.get_compiler(), &self.ast_factory)
             .srcref_tree_if_missing(t, arg);
         IR::expr_result(t, resume).insert_after(t, n);
+    }
+
+    /// If the head of the given `for await` loop is anything other than a plain name, replaces it
+    /// with a fresh constant and returns a statement that assigns that constant to the original
+    /// head. Otherwise returns `None`.
+    // port: InstrumentAsyncContext#moveForAwaitHeadIntoStatement
+    fn move_for_await_head_into_statement(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        for_await: NodeId,
+    ) -> Option<NodeId> {
+        let head = check_not_null!(for_await.get_first_child(t));
+        if head.is_name(t)
+            || (NodeUtil::is_name_declaration(t, Some(head))
+                && check_not_null!(head.get_first_child(t)).is_name(t))
+        {
+            return None;
+        }
+        let input = check_not_null!(t.get_input().cloned());
+        let unique_id = t
+            .get_compiler()
+            .get_unique_id_supplier()
+            .get_unique_id(&input);
+        let value = self.ast_factory.create_name_with_unknown_type(
+            t.get_compiler(),
+            format!("{FOR_AWAIT_VALUE}{unique_id}"),
+        );
+        value.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
+        let value_clone = value.clone_node(t);
+        let declaration =
+            IR::declaration(t, value_clone, Token::CONST).srcref_tree_if_missing(t, head);
+        head.replace_with(t, declaration);
+        let script = check_not_null!(t.get_current_script());
+        NodeUtil::add_feature_to_script(t.get_compiler(), script, Feature::CONST_DECLARATIONS);
+        let statement = if NodeUtil::is_name_declaration(t, Some(head)) {
+            // `const {a = f()} of ...` (the only child is a DESTRUCTURING_LHS without a value)
+            let pattern = head.get_only_child(t).get_only_child(t).detach(t);
+            let token = head.get_token(t);
+            IR::declaration_with_value(t, pattern, value, token)
+        } else {
+            // `o[k()] of ...` or `[a, b] of ...`
+            let assign = self
+                .ast_factory
+                .create_assign(t.get_compiler(), head, value);
+            IR::expr_result(t, assign)
+        };
+        Some(statement.srcref_tree_if_missing(t, head))
     }
 
     // port: InstrumentAsyncContext#instrumentTry
@@ -250,24 +382,98 @@ impl InstrumentAsyncContext {
         n: NodeId,
         function_context: &FunctionContext,
     ) {
-        // Find either a catch or a finally block (if there is no catch).
-        let mut block = check_not_null!(n.get_second_child(compiler));
-        if block.has_children(compiler) {
-            // There's a catch block: descend into the actual block
-            block = check_not_null!(
-                check_not_null!(block.get_first_child(compiler)).get_second_child(compiler)
+        // Prepend an empty resume call (ᵃᶜresume()) to each catch or finally block that may be entered
+        // after a reentrance (see markBlocksToResume).
+        let catch_wrapper = check_not_null!(n.get_second_child(compiler));
+        if catch_wrapper.has_children(compiler) {
+            let catch_block = check_not_null!(
+                check_not_null!(catch_wrapper.get_first_child(compiler)).get_second_child(compiler)
             );
-        } else {
-            // Look for a finally block instead
-            block = check_not_null!(block.get_next(compiler));
+            self.maybe_add_resume(compiler, catch_block, function_context);
         }
-        check_state!(block.is_block(compiler));
-        // Prepend an empty resume call: ᵃᶜresume()
-        let resume = function_context
-            .resume(compiler, &self.ast_factory)
-            .srcref_tree_if_missing(compiler, block);
-        let resume_statement = IR::expr_result(compiler, resume);
-        block.add_child_to_front(compiler, resume_statement);
+        if n.has_x_children(compiler, 3) {
+            let finally_block = check_not_null!(n.get_last_child(compiler));
+            self.maybe_add_resume(compiler, finally_block, function_context);
+        }
+    }
+
+    // port: InstrumentAsyncContext#maybeAddResume
+    fn maybe_add_resume(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        block: NodeId,
+        function_context: &FunctionContext,
+    ) {
+        check_state!(block.is_block(compiler), "%s", block.to_string(compiler));
+        // Never iterated, so the cheaper unordered removal is equivalent to Java's.
+        if self.blocks_needing_resume.swap_remove(&block) {
+            let resume = function_context
+                .resume(compiler, &self.ast_factory)
+                .srcref_tree_if_missing(compiler, block);
+            let resume_statement = IR::expr_result(compiler, resume);
+            block.add_child_to_front(compiler, resume_statement);
+        }
+    }
+
+    /// Marks every catch or finally block that needs a `ᵃᶜresume()` call because it may be entered
+    /// after the given reentrance suspends without its `ᵃᶜresume(...)` wrapper having run.
+    ///
+    /// A reentrance in a `try` block marks that `try`'s `catch` block (if no inner handler has
+    /// already resumed on throw) as well as its `finally` block, if any: an abrupt `return` or
+    /// `break` completion (such as `generator.return()` at a `yield`, or returning out of a
+    /// `for await` loop) skips `catch` and enters `finally` directly. For the same reason, walking
+    /// continues through all enclosing `try` statements up to the function boundary to mark every
+    /// outer `finally` block (and the first unhandled outer `catch` block when a reentrance in a
+    /// `catch` or `finally` block has no inner handler).
+    // port: InstrumentAsyncContext#markBlocksToResume
+    fn mark_blocks_to_resume(
+        &mut self,
+        t: &NodeTraversal<'_>,
+        n: NodeId,
+        function_context: &FunctionContext,
+    ) {
+        let mut needs_catch_resume = true;
+        let mut child = n;
+        let mut parent = n.get_parent(t);
+        while let Some(p) = parent
+            && !child.is_function(t)
+        {
+            if p.is_try(t) {
+                let catch_wrapper = check_not_null!(p.get_second_child(t));
+                if child.is_first_child_of(t, Some(p)) {
+                    if needs_catch_resume && catch_wrapper.has_children(t) {
+                        let catch_block = check_not_null!(
+                            check_not_null!(catch_wrapper.get_first_child(t)).get_second_child(t)
+                        );
+                        self.mark_block_for_resume(catch_block, p, function_context);
+                        needs_catch_resume = false;
+                    }
+                    if p.has_x_children(t, 3) {
+                        let finally_block = check_not_null!(p.get_last_child(t));
+                        self.mark_block_for_resume(finally_block, p, function_context);
+                        needs_catch_resume = false;
+                    }
+                } else if child == catch_wrapper && p.has_x_children(t, 3) {
+                    let finally_block = check_not_null!(p.get_last_child(t));
+                    self.mark_block_for_resume(finally_block, p, function_context);
+                    needs_catch_resume = false;
+                }
+            }
+            child = p;
+            parent = p.get_parent(t);
+        }
+    }
+
+    // port: InstrumentAsyncContext#markBlockForResume
+    fn mark_block_for_resume(
+        &mut self,
+        block: NodeId,
+        try_node: NodeId,
+        function_context: &FunctionContext,
+    ) {
+        self.blocks_needing_resume.insert(block);
+        self.needs_instrumentation
+            .insert(try_node, function_context.clone());
     }
 
     // port: InstrumentAsyncContext#instrumentGeneratorFunction
@@ -426,9 +632,12 @@ impl InstrumentAsyncContext {
         // function call arguments.
         let mut arguments_param = None;
         let mut arguments_reference = None;
+        // Default parameter initializers stay on the inner method, so they need renaming as well.
         let mut renamer = ArgumentsRenamer {
+            input: input.clone(),
             arguments_name: None,
         };
+        NodeTraversal::traverse(t.get_compiler(), inner_params, &mut renamer);
         NodeTraversal::traverse(t.get_compiler(), generator_body, &mut renamer);
         if let Some(arguments_name) = renamer.arguments_name {
             let reference = self
@@ -821,8 +1030,8 @@ impl Callback for InstrumentAsyncContext {
                 self.already_instrumented.insert(enclosing_function);
             }
         } else if n.is_super(t) {
-            if let Some(enclosing_function) = t.get_enclosing_function() {
-                self.has_super.insert(enclosing_function);
+            if let Some(super_function) = Self::find_super_binding_function(t, n) {
+                self.has_super.insert(super_function);
             }
         } else if self.is_reentrance(t, n) {
             self.instrument_reentrance(t, n, check_not_null!(parent));
@@ -844,9 +1053,21 @@ impl Callback for InstrumentAsyncContext {
             } else {
                 self.needs_instrumentation.get(&n).cloned()
             };
+            // Never iterated, so the cheaper unordered removal is equivalent to Java's.
+            let return_awaits = self.deferred_return_awaits.swap_remove(&n);
             let Some(context) = context else {
                 return;
             };
+            if let Some(return_awaits) = return_awaits {
+                for return_await in return_awaits {
+                    Self::wrap_reentrance(
+                        t.get_compiler(),
+                        &self.ast_factory,
+                        return_await,
+                        &context,
+                    );
+                }
+            }
             if n.is_try(t) {
                 self.instrument_try(t.get_compiler(), n, &context);
             } else if n.is_generator_function(t) {
@@ -868,6 +1089,8 @@ struct ArgParamPair {
 // Renames all instances of `arguments` with a new unique name.
 // port: InstrumentAsyncContext.ArgumentsRenamer
 struct ArgumentsRenamer {
+    // NOTE: innerParams is detached when traversed, so the input can't come from the traversal.
+    input: CompilerInput,
     arguments_name: Option<String>,
 }
 
@@ -886,11 +1109,10 @@ impl Callback for ArgumentsRenamer {
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         if n.is_name(t) && n.get_string_ref(t) == "arguments" {
             if self.arguments_name.is_none() {
-                let input = check_not_null!(t.get_input().cloned());
                 let unique_id = t
                     .get_compiler()
                     .get_unique_id_supplier()
-                    .get_unique_id(&input);
+                    .get_unique_id(&self.input);
                 self.arguments_name = Some(format!("$jscomp$arguments${unique_id}"));
             }
             let arguments_name = check_not_null!(self.arguments_name.clone());

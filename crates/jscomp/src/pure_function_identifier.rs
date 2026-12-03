@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/PureFunctionIdentifier.java.
 
 //! Port of `PureFunctionIdentifier.java`: computes function purity and annotates invocation nodes
@@ -1025,6 +1025,9 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
         references: &mut ReferenceMap,
     ) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        if !self.assume_getters_are_pure {
+            check_not_null!(compiler.get_accessor_summary());
+        }
         check_state!(
             !self.has_processed,
             "PureFunctionIdentifier::process may only be called once per instance."

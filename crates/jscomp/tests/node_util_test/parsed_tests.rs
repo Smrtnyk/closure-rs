@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/NodeUtilTest.java.
 
 use super::*;
@@ -326,6 +326,44 @@ mod assorted_tests {
             NodeUtil::get_string_value(&compiler, value_5).unwrap(),
             "1.2323919403474454e+21"
         );
+
+        // Subnormal numbers whose upper 32-bit word is zero or shifts to zero in DToA.d2b.
+        // Pins existing buggy behavior ahead of the DToA fix.
+        let subnormal_1 = parse_expr(&mut compiler, "3.5e-323");
+        assert_eq!(
+            NodeUtil::get_string_value(&compiler, subnormal_1).unwrap(),
+            "0.035e-321"
+        );
+        let n = parse_expr(&mut compiler, "1.060997895e-314");
+        // Java: assertThrows(ArithmeticException.class, ...). The port panics with the message of
+        // the DToA error, so the error's Java class is checked through that message.
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            NodeUtil::get_string_value(&compiler, n)
+        }))
+        .expect_err("expected ArithmeticException");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        use closure_rhino::dtoa::d_to_a::DToAError;
+        assert!(
+            [DToAError::NegativeExponent, DToAError::BigIntegerOverflow]
+                .iter()
+                .any(|e| e.java_class() == "java.lang.ArithmeticException"
+                    && e.to_string() == message),
+            "{message}"
+        );
+        let subnormal_2 = parse_expr(&mut compiler, "1.0609978955e-314");
+        assert_eq!(
+            NodeUtil::get_string_value(&compiler, subnormal_2).unwrap(),
+            "\u{009a}.09978955e-316"
+        );
+        let subnormal_3 = parse_expr(&mut compiler, "3.1829936864e-314");
+        assert_eq!(
+            NodeUtil::get_string_value(&compiler, subnormal_3).unwrap(),
+            "\u{016e}.29936864e-316"
+        );
+
         let value_6 = parse_expr(&mut compiler, "'0'");
         assert_eq!(NodeUtil::get_string_value(&compiler, value_6).unwrap(), "0");
         let value_7 = parse_expr(&mut compiler, "/a/");

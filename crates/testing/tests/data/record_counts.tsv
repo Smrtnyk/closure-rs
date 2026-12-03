@@ -1,5 +1,5 @@
 stem	total	compiler_test_case	integration	type_check
-AdvancedOptimizationsIntegrationTest	136	0	136	0
+AdvancedOptimizationsIntegrationTest	138	0	138	0
 AggressiveInlineAliasesTest	231	231	0	0
 AliasStringsTest	20	20	0	0
 AmbiguatePropertiesTest	140	140	0	0
@@ -25,7 +25,7 @@ CheckAccessControlsOldSyntaxTest	215	215	0	0
 CheckAccessControlsPolymerTest	5	5	0	0
 CheckAccessControlsTest	233	233	0	0
 CheckArrayWithGoogObjectTest	4	4	0	0
-CheckClosureImportsTest	115	115	0	0
+CheckClosureImportsTest	122	122	0	0
 CheckConformanceTest	422	422	0	0
 CheckConstPrivatePropertiesTest	57	57	0	0
 CheckConstantCaseNamesTest	40	40	0	0
@@ -144,9 +144,9 @@ Es6RelativizeImportPathsTest	26	26	0	0
 Es6RewriteArrowFunctionTest	23	23	0	0
 Es6RewriteBlockScopedDeclarationTest	97	97	0	0
 Es6RewriteBlockScopedFunctionDeclarationTest	7	7	0	0
-Es6RewriteClassExtendsExpressionsTest	21	21	0	0
+Es6RewriteClassExtendsExpressionsTest	22	22	0	0
 Es6RewriteClassTest	153	153	0	0
-Es6RewriteDestructuringTest	146	146	0	0
+Es6RewriteDestructuringTest	147	147	0	0
 Es6RewriteGeneratorsTest	96	96	0	0
 Es6RewriteModulesBeforeTypeCheckingTest	82	82	0	0
 Es6RewriteModulesTest	88	88	0	0
@@ -197,7 +197,7 @@ InferConstsTest	92	92	0	0
 InferJSDocInfoTest	54	54	0	0
 InjectTranspilationRuntimeLibrariesTest	0	0	0	0
 InlineAliasesTest	52	52	0	0
-InlineAndCollapsePropertiesTest	285	285	0	0
+InlineAndCollapsePropertiesTest	290	290	0	0
 InlineCostEstimatorTest	0	0	0	0
 InlineFunctionsTest	452	452	0	0
 InlineObjectLiteralsTest	104	104	0	0
@@ -205,8 +205,8 @@ InlinePropertiesTest	56	56	0	0
 InlineSimpleMethodsTest	84	84	0	0
 InlineVariablesConstantsTest	31	31	0	0
 InlineVariablesTest	290	290	0	0
-InstrumentAsyncContextTest	50	50	0	0
-IntegrationTest	359	0	359	0
+InstrumentAsyncContextTest	75	75	0	0
+IntegrationTest	367	0	367	0
 InvalidatingTypesTest	0	0	0	0
 IsolatePolyfillsTest	57	57	0	0
 J2clAssertRemovalPassTest	3	3	0	0
@@ -249,6 +249,7 @@ LightweightMessageFormatterTest	0	0	0	0
 LinkedFlowScopeTest	0	0	0	0
 LinkedIdentityHashMapTest	0	0	0	0
 LinkedIdentityHashSetTest	0	0	0	0
+LinterTest	0	0	0	0
 LiveVariablesAnalysisTest	0	0	0	0
 LocaleDataPassesTest	2	2	0	0
 LogsGsonTest	0	0	0	0
@@ -258,7 +259,7 @@ ManageClosureUnawareCodeTest	23	23	0	0
 MatchersTest	0	0	0	0
 MaybeReachingVariableUseTest	0	0	0	0
 MemoizedScopeCreatorTest	0	0	0	0
-MinimizeExitPointsTest	108	108	0	0
+MinimizeExitPointsTest	143	143	0	0
 MinimizedConditionTest	0	0	0	0
 MissingProvideTest	18	18	0	0
 ModuleLoaderTest	0	0	0	0
@@ -273,7 +274,7 @@ NodeUtilTest	1	1	0	0
 NormalizeTest	251	251	0	0
 OptimizeCallsIntegrationTest	104	104	0	0
 OptimizeCallsTest	8	8	0	0
-OptimizeConstructorsTest	35	35	0	0
+OptimizeConstructorsTest	70	70	0	0
 OptimizeLetAndConstTest	14	14	0	0
 OptimizeParametersTest	353	353	0	0
 OptimizeReturnsTest	64	64	0	0
@@ -283,8 +284,8 @@ ParserTest	0	0	0	0
 ParsingUtilTest	0	0	0	0
 PartialCompilationTest	0	0	0	0
 PathUtilTest	0	0	0	0
-PeepholeCollectPropertyAssignmentsTest	66	66	0	0
-PeepholeFoldConstantsTest	1645	1645	0	0
+PeepholeCollectPropertyAssignmentsTest	85	85	0	0
+PeepholeFoldConstantsTest	1690	1690	0	0
 PeepholeIntegrationTest	276	276	0	0
 PeepholeMinimizeConditionsTest	396	396	0	0
 PeepholeOptimizationsPassTest	12	12	0	0
@@ -320,7 +321,7 @@ RegExpTreeTest	0	0	0	0
 RemoveCastNodesTest	2	2	0	0
 RemovePropertyRenamingCallsTest	2	2	0	0
 RemoveUnnecessarySyntheticExternsTest	27	27	0	0
-RemoveUnusedCodeClassPropertiesTest	119	119	0	0
+RemoveUnusedCodeClassPropertiesTest	120	120	0	0
 RemoveUnusedCodeNameAnalyzerTest	397	397	0	0
 RemoveUnusedCodePrototypePropertiesTest	119	119	0	0
 RemoveUnusedCodeTest	630	630	0	0
@@ -334,17 +335,17 @@ ReplaceIdGeneratorsTest	102	102	0	0
 ReplaceMessagesForChromeTest	17	17	0	0
 ReplaceMessagesTest	259	259	0	0
 ReplaceStringsTest	35	35	0	0
-ReplaceTogglesTest	25	25	0	0
+ReplaceTogglesTest	33	33	0	0
 ReplacedStringsDecoderTest	0	0	0	0
 ReportDecoderTest	0	0	0	0
-ReportUntranspilableFeaturesTest	54	54	0	0
+ReportUntranspilableFeaturesTest	61	61	0	0
 RequireAliasGeneratorTest	0	0	0	0
 RescopeGlobalSymbolsTest	327	327	0	0
 RewriteAsyncFunctionsTest	34	34	0	0
 RewriteAsyncIterationTest	29	29	0	0
 RewriteCallerCodeLocationTest	32	32	0	0
 RewriteCatchWithNoBindingTest	4	4	0	0
-RewriteClassMembersTest	286	286	0	0
+RewriteClassMembersTest	287	287	0	0
 RewriteDynamicImportsTest	50	50	0	0
 RewriteGlobalDeclarationsForTryCatchWrappingTest	14	14	0	0
 RewriteGoogJsImportsTest	13	13	0	0
@@ -354,7 +355,7 @@ RewriteNewDotTargetTest	6	6	0	0
 RewriteNullishCoalesceOperatorTest	4	4	0	0
 RewriteObjectSpreadTest	10	10	0	0
 RewriteOptionalChainingOperatorTest	28	28	0	0
-RewritePolyfillsTest	150	150	0	0
+RewritePolyfillsTest	151	151	0	0
 RhinoErrorReporterTest	0	0	0	0
 RhinoStringPoolTest	0	0	0	0
 RuntimeJsLibManagerTest	0	0	0	0
@@ -395,7 +396,7 @@ TemplateTypeTest	0	0	0	0
 TemplatizedTypeTest	0	0	0	0
 TimelineTest	0	0	0	0
 TranspileAndOptimizeClosureUnawareTest	33	33	0	0
-TranspileOnlyIntegrationTest	4	0	4	0
+TranspileOnlyIntegrationTest	5	0	5	0
 TranspileResultTest	0	0	0	0
 TranspilerTest	0	0	0	0
 TriTest	0	0	0	0

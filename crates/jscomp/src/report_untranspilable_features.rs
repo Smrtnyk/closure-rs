@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/ReportUntranspilableFeatures.java.
 
 //! Port of `ReportUntranspilableFeatures.java`.
@@ -100,12 +100,17 @@ const UNTRANSPILABLE_2022_FEATURES: FeatureSet =
         Feature::TOP_LEVEL_AWAIT,
     ]));
 
+// port: ReportUntranspilableFeatures#UNTRANSPILABLE_2024_FEATURES
+const UNTRANSPILABLE_2024_FEATURES: FeatureSet =
+    FeatureSet::BARE_MINIMUM.with_feature_set(FeatureSet::from_features(&[Feature::REGEXP_FLAG_V]));
+
 // port: ReportUntranspilableFeatures#ALL_UNTRANSPILABLE_FEATURES
 const ALL_UNTRANSPILABLE_FEATURES: FeatureSet = FeatureSet::BARE_MINIMUM
     .union(UNTRANSPILABLE_ES5_FEATURES)
     .union(UNTRANSPILABLE_2018_FEATURES)
     .union(UNTRANSPILABLE_2019_FEATURES)
     .union(UNTRANSPILABLE_2022_FEATURES)
+    .union(UNTRANSPILABLE_2024_FEATURES)
     .union(UNTRANSPILABLE_2020_FEATURES);
 
 impl ReportUntranspilableFeatures {
@@ -183,6 +188,12 @@ impl ReportUntranspilableFeatures {
                     .contains(Feature::REGEXP_FLAG_D)
                 {
                     self.check_for_reg_exp_d_flag(compiler, root);
+                }
+                if self
+                    .untranspilable_features_to_remove
+                    .contains(Feature::REGEXP_FLAG_V)
+                {
+                    self.check_for_reg_exp_v_flag(compiler, root);
                 }
             }
             Token::BIGINT => {
@@ -359,6 +370,22 @@ impl ReportUntranspilableFeatures {
         };
         if flags.index_of("d") >= 0 {
             self.report_untranspilable(compiler, Feature::REGEXP_FLAG_D, regexp_node);
+        }
+    }
+
+    // port: ReportUntranspilableFeatures#checkForRegExpVFlag
+    fn check_for_reg_exp_v_flag(&self, compiler: &mut AbstractCompiler, regexp_node: NodeId) {
+        check_argument!(regexp_node.is_reg_exp(compiler));
+        let flags = if regexp_node.has_two_children(compiler) {
+            regexp_node
+                .get_last_child(compiler)
+                .unwrap()
+                .get_string(compiler)
+        } else {
+            JsString::from("")
+        };
+        if flags.index_of("v") >= 0 {
+            self.report_untranspilable(compiler, Feature::REGEXP_FLAG_V, regexp_node);
         }
     }
 

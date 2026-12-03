@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/CodeGenerator.java.
 
 #![allow(
@@ -2854,6 +2854,8 @@ pub trait CodeGeneration<'a> {
     ) {
         let units = s.as_units();
         let len = units.len();
+        // For regexps, output index of a backslash that starts an escape sequence, or -1.
+        let mut escape_start: Option<usize> = None;
         let mut i = 0;
         while i < len {
             let c = units[i];
@@ -2868,8 +2870,12 @@ pub trait CodeGeneration<'a> {
                     i += 1;
                 }
                 sb.extend_from_slice(&units[start..i]);
+                // Each character of the run is output as itself (one unit, never a backslash), so
+                // the first one ends a pending escape sequence unchanged.
+                escape_start = None;
                 continue;
             }
+            let start = sb.len();
             match c {
                 NUL => sb.extend("\\x00".encode_utf16()),
                 VERTICAL_TAB => sb.extend(if !is_regexp { "\\v" } else { "\\x0B" }.encode_utf16()),
@@ -2899,24 +2905,15 @@ pub trait CodeGeneration<'a> {
                     // In 2019 these characters (line and paragraph separators) are valid in strings but
                     // not regular expressions.
                     // https://github.com/tc39/proposal-json-superset
-                    if is_regexp
+                    if (is_regexp
                         || !self
                             .code_generator()
                             .output_feature_set
-                            .contains(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP)
+                            .contains(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP))
+                        && (c == 0x2028 || c == 0x2029)
                     {
-                        if c == 0x2028 {
-                            sb.extend("\\u2028".encode_utf16());
-                            i += 1;
-                            continue;
-                        }
-                        if c == 0x2029 {
-                            sb.extend("\\u2029".encode_utf16());
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    if self
+                        sb.extend(if c == 0x2028 { "\\u2028" } else { "\\u2029" }.encode_utf16());
+                    } else if self
                         .code_generator()
                         .output_charset_encoder
                         .as_ref()
@@ -2934,6 +2931,19 @@ pub trait CodeGeneration<'a> {
                         // so we play it safe and Unicode escape them.
                         append_hex(sb, c);
                     }
+                }
+            }
+            if is_regexp {
+                if let Some(escape_start_index) = escape_start {
+                    // If the escaped character was escaped again (e.g. `\<!--` -> `\\x3c!--`),
+                    // drop the leading backslash so it does not escape the new sequence's
+                    // backslash.
+                    if sb.len() - start > 1 {
+                        sb.remove(escape_start_index);
+                    }
+                    escape_start = None;
+                } else if c == BACKSLASH {
+                    escape_start = Some(start);
                 }
             }
             i += 1;

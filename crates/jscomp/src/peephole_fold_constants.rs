@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/PeepholeFoldConstants.java.
 
 //! Port of `PeepholeFoldConstants.java`.
@@ -1665,7 +1665,9 @@ impl PeepholeFoldConstants {
         let left_value_type = NodeUtil::get_known_value_type(compiler, left);
         let right_value_type = NodeUtil::get_known_value_type(compiler, right);
         // First, check for a string comparison.
-        if left_value_type == ValueType::STRING && right_value_type == ValueType::STRING {
+        if Self::to_primitive_is_known_string(compiler, left, left_value_type)
+            && Self::to_primitive_is_known_string(compiler, right, right_value_type)
+        {
             let lv_str = peephole_optimization.get_side_effect_free_string_value(compiler, left);
             let rv_str = peephole_optimization.get_side_effect_free_string_value(compiler, right);
             if let (Some(lv_str), Some(rv_str)) = (&lv_str, &rv_str) {
@@ -1695,9 +1697,16 @@ impl PeepholeFoldConstants {
         // Per ECMA-262, comparing a BigInt with a String converts the String to a BigInt via
         // StringToBigInt(string). If StringToBigInt returns undefined (invalid BigInt syntax like
         // "foo", "1e2", "1.5"), all relational comparisons (<, >, <=, >=) return false.
-        if left_value_type == ValueType::BIGINT && right_value_type == ValueType::STRING {
+        if left_value_type == ValueType::BIGINT
+            && Self::to_primitive_is_known_string(compiler, right, right_value_type)
+        {
             let rv_str = peephole_optimization.get_side_effect_free_string_value(compiler, right);
             if let Some(rv_str) = rv_str {
+                // getStringBigIntValue returns null for \v (ambiguous whitespace across browsers), not just
+                // invalid BigInt syntax, so bail out rather than miscompiling to false.
+                if rv_str.index_of_char(0x000B) != -1 {
+                    return Tri::UNKNOWN;
+                }
                 let rv_big = NodeUtil::get_string_big_int_value(&rv_str);
                 let Some(rv_big) = rv_big else {
                     return Tri::for_boolean(will_negate);
@@ -1710,9 +1719,16 @@ impl PeepholeFoldConstants {
             }
             return Tri::UNKNOWN;
         }
-        if left_value_type == ValueType::STRING && right_value_type == ValueType::BIGINT {
+        if Self::to_primitive_is_known_string(compiler, left, left_value_type)
+            && right_value_type == ValueType::BIGINT
+        {
             let lv_str = peephole_optimization.get_side_effect_free_string_value(compiler, left);
             if let Some(lv_str) = lv_str {
+                // getStringBigIntValue returns null for \v (ambiguous whitespace across browsers), not just
+                // invalid BigInt syntax, so bail out rather than miscompiling to false.
+                if lv_str.index_of_char(0x000B) != -1 {
+                    return Tri::UNKNOWN;
+                }
                 let lv_big = NodeUtil::get_string_big_int_value(&lv_str);
                 let Some(lv_big) = lv_big else {
                     return Tri::for_boolean(will_negate);
@@ -1764,6 +1780,18 @@ impl PeepholeFoldConstants {
         }
 
         Tri::UNKNOWN
+    }
+
+    /// Whether ToPrimitive(n, number) is known to produce a string: either n is already a string,
+    /// or it is an array literal or an empty object literal. For those literals valueOf returns the
+    /// object itself, so ToPrimitive falls back to toString and `[10] < '9'` compares "10" with "9".
+    /// An object literal with its own members may define valueOf, toString or [Symbol.toPrimitive],
+    /// so it is not included.
+    // port: PeepholeFoldConstants#toPrimitiveIsKnownString
+    fn to_primitive_is_known_string(ast: &Ast, n: NodeId, value_type: ValueType) -> bool {
+        value_type == ValueType::STRING
+            || n.is_array_lit(ast)
+            || (n.is_object_lit(ast) && !n.has_children(ast))
     }
 
     // port: PeepholeFoldConstants#bigintLessThanDouble

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/regex/RegExpTree.java.
 
 //! Port of `com.google.javascript.jscomp.regex.RegExpTree`.
@@ -459,6 +459,9 @@ impl Parser<'_> {
     // port: RegExpTree#parseRegExp.Parser#parseCharset
     fn parse_charset(&mut self) -> Result<RegExpTree, RegExpException> {
         check_state!(self.char_at(self.pos)? == ch(b'['));
+        if self.flags.index_of_char(ch(b'v')) >= 0 {
+            return self.parse_v_mode_charset();
+        }
         let start_pos = self.pos;
         self.pos += 1;
 
@@ -507,6 +510,41 @@ impl Parser<'_> {
         )))
     }
 
+    /// Scans a square-bracketed ClassSetExpression in ES2024 v (unicodeSets) mode by tracking
+    /// nested [...] bracket depth. Because unescaped '[' and ']' are syntax characters everywhere
+    /// inside a valid v-mode character class (including inside \q{...} and \p{...}), balanced
+    /// bracket scanning consumes the entire class expression without needing to model set
+    /// operators or string disjunctions.
+    // port: RegExpTree#parseRegExp.Parser#parseVModeCharset
+    fn parse_v_mode_charset(&mut self) -> Result<RegExpTree, RegExpException> {
+        let start = self.pos;
+        let mut depth = 0;
+        while self.pos < self.limit {
+            let c = self.char_at(self.pos)?;
+            self.pos += 1;
+            if c == ch(b'\\') {
+                if self.pos >= self.limit {
+                    return Err(RegExpException::IllegalArgumentException(Some(
+                        JsString::from("Trailing '\\' in character class"),
+                    )));
+                }
+                self.pos += 1;
+            } else if c == ch(b'[') {
+                depth += 1;
+            } else if c == ch(b']') {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(RegExpTree::Charset(Charset::new(
+                        self.substring(start, self.pos)?,
+                    )));
+                }
+            }
+        }
+        Err(RegExpException::IllegalArgumentException(Some(
+            JsString::from("Unclosed character class"),
+        )))
+    }
+
     /// Parses an escape to a code point. Some of the characters parsed here have special meanings
     /// in various contexts, so contexts must filter those instead. E.g. '\b' means a different
     /// thing inside a charset than without.
@@ -521,7 +559,8 @@ impl Parser<'_> {
             b'r' => 0x0d,
             b't' => 0x09,
             b'u' => {
-                if self.flags.index_of_char(ch(b'u')) >= 0
+                if (self.flags.index_of_char(ch(b'u')) >= 0
+                    || self.flags.index_of_char(ch(b'v')) >= 0)
                     && self.pos < self.limit
                     && self.char_at(self.pos)? == ch(b'{')
                 {
@@ -569,7 +608,9 @@ impl Parser<'_> {
         if c == ch(b'b') || c == ch(b'B') {
             self.pos += 1;
             Ok(RegExpTree::WordBoundary(WordBoundary::new(c)))
-        } else if (c == ch(b'p') || c == ch(b'P')) && self.flags.index_of_char(ch(b'u')) >= 0 {
+        } else if (c == ch(b'p') || c == ch(b'P'))
+            && (self.flags.index_of_char(ch(b'u')) >= 0 || self.flags.index_of_char(ch(b'v')) >= 0)
+        {
             // handle ES2018 unicode property tests, e.g.
             // /\p{ASCII_Hex_Digit=true}/ only hex digits
             // /\P{Script=Greek}/  no greek letters

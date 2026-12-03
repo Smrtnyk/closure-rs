@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/IsolatePolyfills.java.
 
 //! Rewrites potential polyfill usages to use the hidden JSCompiler polyfills instead of the global.
@@ -41,6 +41,7 @@ use crate::{
 use closure_parsing::parser::feature_set::FeatureSet;
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
+    check_state,
     ir::IR,
     js_string::JsString,
     node::{NodeId, Prop},
@@ -403,6 +404,7 @@ impl IsolatePolyfills {
 impl CompilerPass for IsolatePolyfills {
     // port: IsolatePolyfills#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // Calculate the set of polyfills that are actually present in the AST. It may be a subset
         // of the potential polyfills which PolyfillFindingCallback finds (it's fine if it's a
         // superset.)

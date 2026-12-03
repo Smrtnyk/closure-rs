@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/TranspilationPasses.java.
 
 #![allow(clippy::needless_return)] // Preserve Java statement order and borrowing branches.
@@ -504,6 +504,10 @@ impl TranspilationPasses {
         if options.needs_transpilation_of(Feature::REGEXP_FLAG_D) {
             features_to_mark_removed =
                 features_to_mark_removed.with_features(&[Feature::REGEXP_FLAG_D]);
+        }
+        if options.needs_transpilation_of(Feature::REGEXP_FLAG_V) {
+            features_to_mark_removed =
+                features_to_mark_removed.with_features(&[Feature::REGEXP_FLAG_V]);
         }
         if options.needs_transpilation_of(Feature::BIGINT) {
             features_to_mark_removed = features_to_mark_removed.with_features(&[Feature::BIGINT]);

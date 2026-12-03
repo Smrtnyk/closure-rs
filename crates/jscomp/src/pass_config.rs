@@ -13,14 +13,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/PassConfig.java.
 
-use crate::{
-    compiler_options::CompilerOptions,
-    graph::{graph::Graph, linked_directed_graph::LinkedDirectedGraph},
-    pass_list_builder::PassListBuilder,
-};
+use crate::{compiler_options::CompilerOptions, pass_list_builder::PassListBuilder};
 // port: PassConfig#PassConfig (options are owned by each implementor)
 pub trait PassConfig: Send {
     fn get_options(&self) -> &CompilerOptions;
@@ -45,40 +41,6 @@ pub trait PassConfig: Send {
     fn get_optimizations(&self) -> PassListBuilder;
     // port: PassConfig#getFinalizations
     fn get_finalizations(&self) -> PassListBuilder;
-    // port: PassConfig#getPassGraph
-    fn get_pass_graph(&self) -> LinkedDirectedGraph<String, String> {
-        let mut graph = LinkedDirectedGraph::create_without_annotations();
-        let all_passes = self
-            .get_checks()
-            .build()
-            .into_iter()
-            .chain(self.get_optimizations().build());
-        let mut last_pass: Option<String> = None;
-        let mut loop_start: Option<String> = None;
-        for pass in all_passes {
-            let mut pass_name = pass.get_name().to_owned();
-            let mut i = 1;
-            while graph.has_node(&pass_name) {
-                pass_name = format!("{}{i}", pass.get_name());
-                i += 1;
-            }
-            graph.create_node(pass_name.clone());
-            if loop_start.is_none() && pass.is_run_in_fixed_point_loop() {
-                loop_start = Some(pass_name.clone());
-            } else if loop_start.is_some() && !pass.is_run_in_fixed_point_loop() {
-                graph.connect(
-                    last_pass.clone().unwrap(),
-                    "loop".into(),
-                    loop_start.take().unwrap(),
-                );
-            }
-            if let Some(last) = last_pass {
-                graph.connect(last, String::new(), pass_name.clone());
-            }
-            last_pass = Some(pass_name);
-        }
-        graph
-    }
     // port: PassConfig#getBasePassConfig
     fn get_base_pass_config(&self) -> &dyn PassConfig {
         let mut current = self.as_pass_config();

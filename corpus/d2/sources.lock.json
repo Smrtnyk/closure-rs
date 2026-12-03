@@ -3,18 +3,18 @@
  "doc": "corpus/d2/FORMAT.md; fetched and verified by scripts/fetch_d2.sh",
  "generated_by": "corpus/d2/validate/finalize.py (D2 corpus validation)",
  "reference": {
-  "commit": "382240f87d10355ae3ec22cb80f458c74271a067",
-  "jar": "build/reference-v20261123/closure-compiler.jar",
-  "jar_sha256": "96fff677cbdb8c332c73bcf0fa105d1b7a5f51c97ceb08b6c358f682021cb875"
+  "commit": "6915e903bdde4aa2144d1f549abcc633e22bdf85",
+  "jar": "build/reference-v20261130/closure-compiler.jar",
+  "jar_sha256": "63bfd32dee7b1717ce7489a559bdd6c1b644c8920e2e9426b91fa16ab9d19600"
  },
  "golden": {
-  "root": "corpus-cache/d2/_golden/ref-96fff677",
-  "jar_sha256": "96fff677cbdb8c332c73bcf0fa105d1b7a5f51c97ceb08b6c358f682021cb875"
+  "root": "corpus-cache/d2/_golden/ref-63bfd32d",
+  "jar_sha256": "63bfd32dee7b1717ce7489a559bdd6c1b644c8920e2e9426b91fa16ab9d19600"
  },
  "cases": {
   "path": "corpus/d2/cases.jsonl",
   "count": 2085,
-  "sha256": "83241746d06f9719eca0e070da251aadce5041d79b8e11d432129b7b81dc81bf"
+  "sha256": "d75aaa581407d4e5486557f493155b07cd12c199c5ed16a7c00158d90e1bee75"
  },
  "allowed_hosts": [
   "registry.npmjs.org",

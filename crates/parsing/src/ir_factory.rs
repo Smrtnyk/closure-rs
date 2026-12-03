@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/parsing/IRFactory.java.
 
 //! IRFactory transforms the external AST to the internal AST.
@@ -78,7 +78,13 @@ pub const UNEXPECTED_LABELLED_CONTINUE: &str =
     "continue can only use labels of iteration statements";
 pub const UNEXPECTED_RETURN: &str = "return must be inside function";
 pub const UNEXPECTED_YIELD: &str = "yield must be inside generator function";
+pub const YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM: &str =
+    "`yield` is not allowed in parameter default value.";
+pub const YIELD_NOT_ALLOWED_IN_PARAM: &str = "`yield` is not allowed in formal parameter.";
 pub const UNEXPECTED_AWAIT: &str = "await must be inside asynchronous function";
+pub const AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM: &str =
+    "`await` is not allowed in parameter default value.";
+pub const AWAIT_NOT_ALLOWED_IN_PARAM: &str = "`await` is not allowed in formal parameter.";
 pub const UNEXPECTED_FOR_AWAIT_OF: &str = "'for-await-of' used in a non-async function context";
 pub const UNEXPECTED_NEW_DOT_TARGET: &str = "new.target must be inside a function";
 // port: IRFactory#NEW_DOT_TARGET_IN_CLASS_FIELD_OR_STATIC_BLOCK
@@ -358,12 +364,41 @@ impl<'a> IRFactory<'a> {
         } else {
             return;
         };
+        let mut in_default_value = false;
+        let mut child = n;
         let mut parent = n.get_parent(ast);
         while let Some(p) = parent {
-            if (p.is_block(ast) || p.is_member_field_def(ast))
-                && p.get_parent(ast).is_some_and(|x| x.is_class_members(ast))
+            // The await is in a class static block or a field initializer.
+            // e.g. `class C { static { await y; } }`, `class C { x = await y; }`,
+            // or `class C { [k] = await y; }`
+            if p.is_member_field_def(ast)
+                || (p.is_computed_field_def(ast) && child.is_second_child_of(ast, Some(p)))
+                || (p.is_class_members(ast) && child.is_block(ast))
             {
                 self.error(ast, n, error_msg);
+                return;
+            }
+            if p.is_computed_prop(ast) && child.is_first_child_of(ast, Some(p)) {
+                // Leaving a computed property key expression: any inner destructuring default does
+                // not make the enclosing formal parameter position a parameter default value.
+                in_default_value = false;
+            } else if p.is_default_value(ast) && child.is_second_child_of(ast, Some(p)) {
+                in_default_value = true;
+            }
+            if p.is_param_list(ast) {
+                if n.is_await(ast) && p.get_parent(ast).unwrap().is_async_function(ast) {
+                    self.error(
+                        ast,
+                        n,
+                        if in_default_value {
+                            AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM
+                        } else {
+                            AWAIT_NOT_ALLOWED_IN_PARAM
+                        },
+                    );
+                } else {
+                    self.error(ast, n, error_msg);
+                }
                 return;
             }
             if p.is_async_function(ast) {
@@ -377,6 +412,7 @@ impl<'a> IRFactory<'a> {
                 self.maybe_warn_for_feature_node(ast, n, Feature::TOP_LEVEL_AWAIT);
                 return;
             }
+            child = p;
             parent = p.get_parent(ast);
         }
         self.error(ast, n, error_msg);
@@ -386,17 +422,50 @@ impl<'a> IRFactory<'a> {
         if !n.is_yield(ast) {
             return;
         }
+        let mut in_default_value = false;
+        let mut child = n;
         let mut parent = n.get_parent(ast);
         while let Some(p) = parent {
+            // Reject yield in class members (static blocks, field initializers, and computed keys).
+            // e.g. `class C { static { yield; } }`
             if p.is_class_members(ast) {
                 self.error(ast, n, UNEXPECTED_YIELD);
+                return;
+            }
+            if p.is_computed_prop(ast) && child.is_first_child_of(ast, Some(p)) {
+                // Leaving a computed property key expression: any inner destructuring default does
+                // not make the enclosing formal parameter position a parameter default value.
+                in_default_value = false;
+            } else if p.is_default_value(ast) && child.is_second_child_of(ast, Some(p)) {
+                in_default_value = true;
+            }
+            if p.is_param_list(ast) {
+                if p.get_parent(ast).unwrap().is_generator_function(ast) {
+                    self.error(
+                        ast,
+                        n,
+                        if in_default_value {
+                            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM
+                        } else {
+                            YIELD_NOT_ALLOWED_IN_PARAM
+                        },
+                    );
+                } else {
+                    self.error(ast, n, UNEXPECTED_YIELD);
+                }
                 return;
             }
             if p.is_generator_function(ast) {
                 return;
             }
+            if p.is_function(ast) {
+                self.error(ast, n, UNEXPECTED_YIELD);
+                return;
+            }
+            child = p;
             parent = p.get_parent(ast);
         }
+        self.error(ast, n, UNEXPECTED_YIELD);
     }
     // port: IRFactory#validateReturn
     fn validate_return(&mut self, ast: &Ast, n: NodeId) {
@@ -1994,7 +2063,6 @@ impl<'a> IRFactory<'a> {
             target_node,
             default_value_expression,
         );
-        self.report_error_if_yield_or_await_in_default_value(ast, default_value_node);
         self.set_source_info(ast, default_value_node, tree);
         Ok(default_value_node)
     }
@@ -2577,13 +2645,14 @@ impl<'a> IRFactory<'a> {
     // port: IRFactory.TransformDispatcher#processRegExpLiteral
     fn process_reg_exp_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
         let token = &tree.as_literal_expression().literal_token;
-        let literal_string_node = self.new_string_literal_node(ast, Self::normalize_regex(token));
-        self.set_source_info_token(ast, literal_string_node, token);
-        let node = self.new_node1(ast, Token::REGEXP, literal_string_node);
         let raw_regex = &token.as_literal().value;
         let last_slash = raw_regex.last_index_of_char(b'/' as u16);
         let flags = raw_regex.substring_from((last_slash + 1) as usize);
         self.validate_reg_exp_flags(tree, &flags);
+        let literal_string_node =
+            self.new_string_literal_node(ast, Self::normalize_regex(token, &flags));
+        self.set_source_info_token(ast, literal_string_node, token);
+        let node = self.new_node1(ast, Token::REGEXP, literal_string_node);
         if !flags.is_empty() {
             let flags_node = self.new_string_literal_node(ast, flags);
             self.set_source_info_token(ast, flags_node, token);
@@ -2593,6 +2662,14 @@ impl<'a> IRFactory<'a> {
     }
     // port: IRFactory.TransformDispatcher#validateRegExpFlags
     fn validate_reg_exp_flags(&mut self, tree: &ParseTree, flags: &JsString) {
+        if flags.index_of_char(b'u' as u16) != -1 && flags.index_of_char(b'v' as u16) != -1 {
+            self.error_reporter.error(
+                "Invalid RegExp flags: cannot specify both 'u' and 'v'",
+                &self.source_name,
+                Self::lineno(tree),
+                Self::charno(tree),
+            );
+        }
         for &flag in flags.as_units() {
             match flag {
                 c if c == u16::from(b'g') || c == u16::from(b'i') || c == u16::from(b'm') => {}
@@ -2609,6 +2686,9 @@ impl<'a> IRFactory<'a> {
                 }
                 c if c == u16::from(b'd') => {
                     self.maybe_warn_for_feature(tree, Feature::REGEXP_FLAG_D)
+                }
+                c if c == u16::from(b'v') => {
+                    self.maybe_warn_for_feature(tree, Feature::REGEXP_FLAG_V)
                 }
                 _ => self.error_reporter.error_js_string(
                     &JsString::from("Invalid RegExp flag '")
@@ -3539,68 +3619,70 @@ impl<'a> IRFactory<'a> {
             _ => self.process_illegal_token(ast, node),
         }
     }
-    // port: IRFactory#reportErrorIfYieldOrAwaitInDefaultValue
-    fn report_error_if_yield_or_await_in_default_value(
-        &mut self,
-        ast: &Ast,
-        default_value_node: NodeId,
-    ) {
-        if let Some(n) = Self::find_node_type_in_expression(ast, default_value_node, Token::YIELD) {
-            self.error_reporter.error(
-                "`yield` is illegal in parameter default value.",
-                &n.get_source_file_name(ast).unwrap_or_default(),
-                n.get_lineno(ast),
-                n.get_charno(ast),
-            );
-        }
-        if let Some(n) = Self::find_node_type_in_expression(ast, default_value_node, Token::AWAIT) {
-            self.error_reporter.error(
-                "`await` is illegal in parameter default value.",
-                &n.get_source_file_name(ast).unwrap_or_default(),
-                n.get_lineno(ast),
-                n.get_charno(ast),
-            );
-        }
-    }
-    // port: IRFactory#findNodeTypeInExpression
-    fn find_node_type_in_expression(
-        ast: &Ast,
-        expression_node: NodeId,
-        token: Token,
-    ) -> Option<NodeId> {
-        let mut worklist = VecDeque::new();
-        worklist.push_back(expression_node);
-        while let Some(node) = worklist.pop_front() {
-            if node.get_token(ast) == token {
-                return Some(node);
-            } else if !node.is_function(ast) && !node.is_class(ast) {
-                for child in node.children(ast) {
-                    worklist.push_back(child);
-                }
-            }
-        }
-        None
-    }
     // port: IRFactory#normalizeRegex
-    fn normalize_regex(token: &ParserToken) -> JsString {
+    fn normalize_regex(token: &ParserToken, flags: &JsString) -> JsString {
         let value = &token.as_literal().value;
         let last_slash = value.last_index_of_char(b'/' as u16) as usize;
         let mut cur = value.index_of_char(b'\\' as u16);
         if cur == -1 {
             return value.substring(1, last_slash);
         }
+        let is_unicode_sets = flags.index_of_char(b'v' as u16) != -1;
         let mut result = Vec::new();
         let mut start = 1;
         while cur != -1 {
             result.extend_from_slice(&value.as_units()[start..cur as usize]);
-            cur += 1;
+            cur += 1; // skip the escape char.
             let c = value.char_at(cur as usize);
-            if "^$\\/.*+?()[]{}|-bBc dDf nkpPrsStuv wWx0123456789"
-                .replace(' ', "")
-                .encode_utf16()
-                .any(|u| u == c)
-            {
-                result.push(b'\\' as u16);
+            match u8::try_from(c).unwrap_or(0) {
+                // Characters for which the backslash is semantically important only in ES2024 /v
+                // mode: `q` (unicodeSets string disjunctions) and the ClassSetReservedPunctuators.
+                b'q' | b'&' | b'!' | b'#' | b'%' | b',' | b':' | b';' | b'<' | b'=' | b'>'
+                | b'@' | b'`' | b'~' => {
+                    if is_unicode_sets {
+                        result.push(b'\\' as u16);
+                    }
+                }
+                // Characters for which the backslash is semantically important.
+                b'^'
+                | b'$'
+                | b'\\'
+                | b'/'
+                | b'.'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'|'
+                | b'-'
+                | b'b'
+                | b'B'
+                | b'c'
+                | b'd'
+                | b'D'
+                | b'f'
+                | b'n'
+                | b'k'
+                | b'p'
+                | b'P'
+                | b'r'
+                | b's'
+                | b'S'
+                | b't'
+                | b'u'
+                | b'v'
+                | b'w'
+                | b'W'
+                | b'x'
+                | b'0'..=b'9' => result.push(b'\\' as u16),
+                // For all other characters, the backslash has no effect, so just append the next
+                // char.
+                _ => {}
             }
             result.push(c);
             start = cur as usize + 1;

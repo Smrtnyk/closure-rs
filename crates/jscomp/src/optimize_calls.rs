@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/OptimizeCalls.java.
 
 //! Port of `OptimizeCalls.java`: a root pass that is a container for other passes that should
@@ -144,15 +144,6 @@ impl OptimizeCalls {
             .retain(|name, _| !accessors.contains_key(name));
     }
 
-    // port: OptimizeCalls#safeSet
-    #[allow(dead_code)] // ReferenceMapBuildingCallback builds a set of JS strings instead.
-    fn safe_set(set: Option<&IndexSet<String>>) -> IndexSet<String> {
-        match set {
-            Some(set) => set.clone(),
-            None => IndexSet::<_>::default(),
-        }
-    }
-
     /// Returns whether the provided name may be a candidate for call optimizations.
     // port: OptimizeCalls#mayBeOptimizableName
     pub fn may_be_optimizable_name(compiler: &AbstractCompiler, name: &JsString) -> bool {
@@ -250,6 +241,9 @@ impl CompilerPass for OptimizeCalls {
         if self.passes.is_empty() {
             return;
         }
+
+        check_not_null!(compiler.get_accessor_summary());
+        check_not_null!(compiler.get_extern_properties());
 
         let mut references = ReferenceMap::new();
         ReferenceMapBuilder::collect(
@@ -799,10 +793,7 @@ impl ReferenceMapBuilder<'_> {
                 global_names.insert(name);
             }
         }
-        let extern_props = compiler
-            .get_extern_property_set_js()
-            .cloned()
-            .unwrap_or_default();
+        let extern_props = check_not_null!(compiler.get_extern_property_set_js().cloned());
 
         // Collect ordered top-level units (scripts under `externs` and `root`, or the top-level
         // statements of each non-module script) so multi-script, chunked and single-bundle

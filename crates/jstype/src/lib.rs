@@ -33,7 +33,6 @@ pub mod contains_upper_bound_super_type_visitor;
 pub mod enum_element_type;
 pub mod enum_type;
 pub mod equality_checker;
-pub mod equivalence_method;
 pub mod function_param_builder;
 pub mod function_type;
 pub mod instance_object_type;

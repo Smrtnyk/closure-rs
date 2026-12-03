@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/DevirtualizeMethodsTest.java.
 
 //! Port of DevirtualizeMethodsTest (CompilerTestCase over the crates/testing port).
@@ -140,6 +140,7 @@ impl Test {
         let mut harness = CompilerTestCase::new(default_externs_plus(EXTERNAL_SYMBOLS));
         harness.set_up();
         harness.enable_normalize().unwrap(); // Required for `OptimizeCalls`.
+        harness.enable_gather_extern_properties().unwrap();
         harness.disable_type_check().unwrap();
         Self {
             harness,

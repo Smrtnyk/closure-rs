@@ -59,6 +59,7 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.LazyParsedDependencyInfoTest: A DependencyInfo class that determines load flags by parsing the AST just-in-time. [src com/google/javascript/jscomp/LazyParsedDependencyInfo.java]
 - com.google.javascript.jscomp.LightweightMessageFormatterTest: Lightweight message formatter. [src com/google/javascript/jscomp/LightweightMessageFormatter.java]
 - com.google.javascript.jscomp.LinkedFlowScopeTest: inherits CompilerTypeTestCase but makes no hooked harness call; tests LinkedFlowScope chains (slot inference, joins, flow-scope depth) on hand-built TypedScopes and JSType objects. [test source]
+- com.google.javascript.jscomp.LinterTest: makes no hooked harness call; the standalone linter (out of scope under docs/PORTING.md §2): tests Linter.lint and Linter.fixRepeatedly with LintPassConfig, which are not ported. [test source]
 - com.google.javascript.jscomp.LiveVariablesAnalysisTest: Compute the "liveness" of all local variables. [src com/google/javascript/jscomp/LiveVariablesAnalysis.java]
 - com.google.javascript.jscomp.MaybeReachingVariableUseTest: Computes "may be" reaching use for all definitions of each variable. [src com/google/javascript/jscomp/MaybeReachingVariableUse.java]
 - com.google.javascript.jscomp.MemoizedScopeCreatorTest: Memoize a scope creator. [src com/google/javascript/jscomp/MemoizedScopeCreator.java]
@@ -184,6 +185,8 @@ Test class com.google.javascript.jscomp.integration.AdvancedOptimizationsIntegra
 - AdvancedOptimizationsIntegrationTest#testAngularPropertyNameRestrictions: with angularPass and ADVANCED, 250 `window.fooN=true` assignments compile without diagnostics and no renamed property starts with an Angular-reserved first character
 - AdvancedOptimizationsIntegrationTest#testSourceInfoForReferenceToImportedSymbol: after ADVANCED renaming across goog.modules, the reference to the imported foo (now `a`) keeps the usage script's source name, line 3 and charno 4
 - AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase: with ADVANCED and the inlining options, a @requireInlining function whose `.name` is read makes the fourth compile throw a RuntimeException ('Validity check failed for earlyInlineVariables') whose cause is an IllegalStateException whose own cause's message contains '@requireInlining node failed to be inlined'
+- AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_es2020_knownBug: with ADVANCED, ES2020 out and EVERY_PASS validity checks, a destructuring const/let after an early return makes the compile throw a RuntimeException ('Validity check failed for peepholeOptimizations') whose third-level cause's message contains 'Normalize constraints violated:\nVar destructuring declaration rewritten' (crates/testing/tests/advanced_optimizations_integration_test.rs: a panic carries no cause, so the port records the panics of the compile and checks the one three before the final panic)
+- AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_knownBug: the same with SIMPLE optimizations and no exports: 'Validity check failed for peepholeOptimizations' with the same third-level cause message
 
 ## AstValidatorTest (post-call assertions, gate 0.2 (a))
 
@@ -440,6 +443,14 @@ Methods of `com.google.javascript.jscomp.ManageClosureUnawareCodeTest` that go t
 - ManageClosureUnawareCodeTest#testNoErrorsForConfusingNestedAnnotations: exactly one shadow AST, for the top-most `@closureUnaware` function only; the inner annotated function stays inside it without its `@closureUnaware` JSDoc and gets no nested shadow.
 - ManageClosureUnawareCodeTest#testAllowsSpecifyingAnnotationOnIIFE: one shadow AST, `$jscomp_sink_closure_unaware_impl(function() { window['foo'] = 5; })`, when the annotation is a JSDoc block on the parenthesized IIFE under a multi-line `@fileoverview @closureUnaware` comment.
 - ManageClosureUnawareCodeTest#testReparseWithInvalidJSDocTags: one shadow AST, `$jscomp_sink_closure_unaware_impl(function() { window['foo'] = 5; })`, without the invalid `@dependency` JSDoc of the original statement and without a parse error (checked by the JSDoc-including comparison).
+
+## MinimizeExitPointsTest (post-call assertions, gate 0.2 (a))
+
+Methods of `com.google.javascript.jscomp.MinimizeExitPointsTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and the thrown exception's class and message replay) and the post-call checks below are ported as Rust unit tests next to the pass (crates/jscomp/tests/minimize_exit_points_test.rs).
+
+The `_knownBug` method (b/589806379) wraps each hooked `test(js, expected)` call in `assertThrows(RuntimeException.class, ...)` and checks the exception's message and the class of its cause; a Rust panic carries no cause object, so the Rust port checks the message and that it is the internal-error wrapper `Compiler#throwInternalError` puts around the pass's exception.
+
+- MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug: folding an early exit before a destructuring let/const rewrites it to a `var` destructuring declaration, so the Normalize check throws; the RuntimeException's message contains `Normalize constraints violated:\nVar destructuring declaration rewritten` and its cause is an IllegalStateException
 
 ## NormalizeTest (post-call assertions, gate 0.2 (a))
 

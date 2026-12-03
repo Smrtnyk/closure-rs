@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/CodePrinterTest.java.
 
 #![allow(unused_mut)]
@@ -1018,6 +1018,24 @@ fn test_break_template_literals() {
         JsString::from("`\\x3c/script>`"),
     );
     t.assert_print(JsString::from("`\\<!--`"), JsString::from("`\\x3c!--`"));
+}
+// port: CodePrinterTest#testBreakRegExps
+#[test]
+fn test_break_reg_exps() {
+    let mut t = CodePrinterTestBase::new();
+    t.language_mode = LanguageMode::ECMASCRIPT_NEXT;
+
+    t.assert_print(JsString::from("/<!--/"), JsString::from("/\\x3c!--/"));
+    // An escaped `<` (preserved in /v mode) is broken without leaving its backslash in front.
+    t.assert_print(
+        JsString::from("/[\\<!--]/v"),
+        JsString::from("/[\\x3c!--]/v"),
+    );
+    // An escaped backslash before `<!--` must keep both backslashes.
+    t.assert_print(
+        JsString::from("/\\\\<!--/"),
+        JsString::from("/\\\\\\x3c!--/"),
+    );
 }
 // port: CodePrinterTest#testBreakUntrustedTemplateLiterals
 #[test]

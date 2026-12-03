@@ -730,9 +730,10 @@ option_enum!(
         CLASS_STATIC_BLOCK,
         REGEXP_FLAG_D,
         TOP_LEVEL_AWAIT,
+        PRIVATE_ELEMENTS,
+        REGEXP_FLAG_V,
         ES_NEXT_RUNTIME,
         ES_UNSTABLE_RUNTIME,
-        PRIVATE_ELEMENTS,
         TYPE_ANNOTATION
     ]
 );

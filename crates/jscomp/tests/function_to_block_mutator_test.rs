@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/FunctionToBlockMutatorTest.java.
 
 //! Port of `FunctionToBlockMutatorTest.java`.
@@ -22,6 +22,7 @@ use closure_jscomp::{
     Compiler,
     compiler_pass::CompilerPass,
     function_to_block_mutator::FunctionToBlockMutator,
+    gather_extern_properties::{self, GatherExternProperties},
     gather_getter_and_setter_properties::GatherGetterAndSetterProperties,
     node_traversal::{Callback, NodeTraversal},
     normalize::Normalize,
@@ -91,6 +92,11 @@ impl FunctionToBlockMutatorTest {
             js,
         );
         GatherGetterAndSetterProperties::update(&mut compiler, externs, js);
+        GatherExternProperties::new(
+            &compiler,
+            gather_extern_properties::Mode::CHECK_AND_OPTIMIZE,
+        )
+        .process(&mut compiler, externs, js);
         Driver::new().process(&mut compiler, externs, js);
 
         let fn_node = find_function(&compiler, script, fn_name).unwrap();

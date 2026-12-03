@@ -272,6 +272,12 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         content: EntryContent::Directory,
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/iterator/concat.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/iterator/concat.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/iterator/drop.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/iterator/drop.js"

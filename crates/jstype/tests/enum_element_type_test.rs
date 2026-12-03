@@ -35,12 +35,13 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/rhino/jstype/EnumElementTypeTest.java.
 
 use closure_jstype::{
     TypeId,
     enum_type::EnumTypeBuilder,
+    function_type::FunctionTypeBuilder,
     prelude::*,
     testing::{base_js_type_test_case::BaseJSTypeTestCase, type_subject::TypeSubject},
 };
@@ -218,4 +219,65 @@ fn test_equality_of_enum_types_with_same_reference_name() {
     let _expr3 = first_foo.get_elements_type(&f.base.reg);
     let _expr4 = second_foo.get_elements_type(&f.base.reg);
     TypeSubject::assert_type(_expr3).is_not_equal_to(&mut f.base.reg, &f.base.ast, _expr4);
+}
+
+// port: EnumElementTypeTest#testEnumElementGetGreatestSubtypePreservesObjectSubtype
+#[test]
+fn test_enum_element_get_greatest_subtype_preserves_object_subtype() {
+    let mut f = Fixture::set_up();
+    let base_inst;
+    let sub_inst;
+    let enum_elem;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        base_inst = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("BaseElem")
+            .build(&mut f.base.reg, &f.base.ast)
+            .get_instance_type(&f.base.reg)
+            .unwrap();
+        sub_inst = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("SubElem")
+            .with_prototype_based_on(base_inst)
+            .build(&mut f.base.reg, &f.base.ast)
+            .get_instance_type(&f.base.reg)
+            .unwrap();
+        let union_prim = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[base_inst, f.base.string_type]);
+        enum_elem = f
+            .create_enum_type("TouchEnum", union_prim)
+            .get_elements_type(&f.base.reg);
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    let meet_lr = enum_elem.get_greatest_subtype(&mut f.base.reg, &f.base.ast, sub_inst);
+    let meet_rl = sub_inst.get_greatest_subtype(&mut f.base.reg, &f.base.ast, enum_elem);
+    let meet_lr_primitive = meet_lr
+        .to_maybe_enum_element_type(&f.base.reg)
+        .unwrap()
+        .get_primitive_type(&f.base.reg);
+    TypeSubject::assert_type(meet_lr_primitive).is_equal_to(&mut f.base.reg, &f.base.ast, sub_inst);
+    let meet_rl_primitive = meet_rl
+        .to_maybe_enum_element_type(&f.base.reg)
+        .unwrap()
+        .get_primitive_type(&f.base.reg);
+    TypeSubject::assert_type(meet_rl_primitive).is_equal_to(&mut f.base.reg, &f.base.ast, sub_inst);
+
+    let meet_base = enum_elem.get_greatest_subtype(&mut f.base.reg, &f.base.ast, base_inst);
+    let meet_base_primitive = meet_base
+        .to_maybe_enum_element_type(&f.base.reg)
+        .unwrap()
+        .get_primitive_type(&f.base.reg);
+    TypeSubject::assert_type(meet_base_primitive).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        base_inst,
+    );
+
+    let meet_disjoint =
+        enum_elem.get_greatest_subtype(&mut f.base.reg, &f.base.ast, f.base.number_type);
+    assert!(meet_disjoint.is_no_type(&f.base.reg));
 }

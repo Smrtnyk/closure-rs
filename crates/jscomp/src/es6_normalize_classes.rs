@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/Es6NormalizeClasses.java.
 
 //! Port of `Es6NormalizeClasses.java`.
@@ -302,8 +302,18 @@ impl Es6NormalizeClasses {
     }
 
     /// Replaces a node with an IIFE that returns that node.
+    ///
+    /// If the node contains an `await` belonging to the enclosing async function (e.g.
+    /// `class extends (await base()) {}`), the IIFE is made async and its result awaited, since an
+    /// `await` is not allowed inside a non-async arrow function.
     // port: Es6NormalizeClasses#pushDownNodeIntoNewIife
     fn push_down_node_into_new_iife(&self, compiler: &mut AbstractCompiler, n: NodeId) {
+        // TODO(sdh): A `yield` belonging to the enclosing generator has the same problem, but cannot be
+        // moved into an arrow function at all.
+        let contains_await =
+            NodeUtil::has(compiler, n, &|ast, node| node.is_await(ast), &|ast, c| {
+                !c.is_function(ast)
+            });
         // Create the shell of the IIFE.
         let function_body = IR::block(compiler);
         let name = IR::name(compiler, "");
@@ -311,10 +321,17 @@ impl Es6NormalizeClasses {
         let arrow_fn =
             IR::arrow_function(compiler, name, param_list, function_body).srcref(compiler, n);
         arrow_fn.set_color(compiler, Some(standard_colors::UNKNOWN.clone()));
-        let iife = self
+        arrow_fn.set_is_async_function(compiler, contains_await);
+        let mut iife = self
             .ast_factory
             .create_call_with_unknown_type(compiler, arrow_fn, &[])
             .srcref_tree_if_missing(compiler, n);
+        if contains_await {
+            iife = self
+                .ast_factory
+                .create_await(compiler, AstFactory::type_node(n), iife)
+                .srcref(compiler, n);
+        }
 
         // This replaces n with the IIFE and detaches n from the AST.
         n.replace_with(compiler, iife);

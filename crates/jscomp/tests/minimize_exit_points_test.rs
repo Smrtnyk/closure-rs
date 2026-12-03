@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/MinimizeExitPointsTest.java.
 
@@ -106,6 +106,33 @@ impl MinimizeExitPointsTest {
     // port: MinimizeExitPointsTest#fold
     fn fold(&mut self, js: &str, expected: &str) {
         self.test(js, expected);
+    }
+
+    // port: MinimizeExitPointsTest#assertUnnormalizedVarDestructuringFold
+    fn assert_unnormalized_var_destructuring_fold(&mut self, js: &str, expected: &str) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.harness.test_strings(&mut self.hooks, js, expected)
+        }));
+        let message = match result {
+            Ok(Ok(())) => panic!("expected a RuntimeException"),
+            Ok(Err(Throwable::Exception { message, .. })) => message.unwrap_or_default(),
+            Ok(Err(other)) => panic!("expected a RuntimeException, got {other}"),
+            Err(payload) => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        assert!(
+            message.contains(
+                "Normalize constraints violated:\nVar destructuring declaration rewritten"
+            ),
+            "{message}"
+        );
+        // Java: the RuntimeException has an IllegalStateException cause. A Rust panic carries no
+        // cause object: the exception is the internal error that `Compiler#throwInternalError`
+        // wraps around the pass's IllegalStateException, so its message starts with that wrapper.
+        assert!(message.starts_with("INTERNAL COMPILER ERROR."), "{message}");
     }
 }
 
@@ -536,4 +563,154 @@ fn test_dont_fold_block_scoped_variables_in_loops() {
     t.fold_same("function f() { for (;;) { if (true) { return; } let c = 3; } }");
     t.fold_same("function f(y) { for(x in []){ if(x) { return; } let c = 3; } }");
     t.fold_same("async function f(y) { for await (x in []){ if(x) { return; } let c = 3; } }");
+    t.fold_same(
+        "function f(xs, fn) { for (let x of xs) { if (x) { continue; } const [a] = fn(); } }",
+    );
+    t.fold_same(
+        "function f(skip, fn) { do { if (skip) { break; } const [a] = fn(); } while (false); }",
+    );
+}
+
+// port: MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug
+#[test]
+fn test_fold_destructuring_block_scoped_variables_known_bug() {
+    let mut t = MinimizeExitPointsTest::new();
+    // TODO(b/589806379): MinimizeExitPoints should skip folding when a destructuring let/const
+    // follows an early exit. Today it converts destructuring let/const declarations to var in
+    // place, producing unnormalized `var` destructuring declarations that violate Normalize
+    // invariants.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { return; }\n  const [a, b] = fn();\n  console.log(a, b);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else {\n    var [a, b] = fn();\n    console.log(a, b);\n  }\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { return; }\n  let [a, b] = fn();\n  console.log(a, b);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else {\n    var [a, b] = fn();\n    console.log(a, b);\n  }\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { return; }\n  const {a, b} = fn();\n  console.log(a, b);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else {\n    var {a, b} = fn();\n    console.log(a, b);\n  }\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { return; }\n  let {a, b} = fn();\n  console.log(a, b);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else {\n    var {a, b} = fn();\n    console.log(a, b);\n  }\n}\n");
+    // Empty, nested, rest, and default destructuring patterns.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) { return; } const [] = fn(); }",
+        "function f(skip, fn) { if (skip) {} else { var [] = fn(); } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) { return; } const {} = fn(); }",
+        "function f(skip, fn) { if (skip) {} else { var {} = fn(); } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) { return; } const {a: [b = 1, ...c]} = fn(); }",
+        "function f(skip, fn) { if (skip) {} else { var {a: [b = 1, ...c]} = fn(); } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) { return; } let {a, ...rest} = fn(); }",
+        "function f(skip, fn) { if (skip) {} else { var {a, ...rest} = fn(); } }",
+    );
+    // Unbraced early return and chained early returns.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) return; const [a, b] = fn(); console.log(a, b); }",
+        "function f(skip, fn) {\n  if (skip) {} else { var [a, b] = fn(); console.log(a, b); }\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(s1, s2, fn) {\n  if (s1) return;\n  if (s2) return;\n  const [a, b] = fn();\n  console.log(a, b);\n}\n",
+        "function f(s1, s2, fn) {\n  if (s1) {} else {\n    if (s2) {} else {\n      var [a, b] = fn();\n      console.log(a, b);\n    }\n  }\n}\n");
+    // Exit in the else branch, non-empty opposite branch, and both branches returning.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) {} else { return; }\n  const [a, b] = fn();\n  console.log(a, b);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {\n    var [a, b] = fn();\n    console.log(a, b);\n  } else {}\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { a(); return; } else { b(); }\n  const [c, d] = fn();\n  console.log(c, d);\n}\n",
+        "function f(skip, fn) {\n  if (skip) { a(); } else {\n    b();\n    var [c, d] = fn();\n    console.log(c, d);\n  }\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { a(); } else { b(); return; }\n  const [c, d] = fn();\n  console.log(c, d);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {\n    a();\n    var [c, d] = fn();\n    console.log(c, d);\n  } else { b(); }\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { return; } else { return; }\n  const [a, b] = fn();\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else { return; var [a, b] = fn(); }\n}\n");
+    // Arrow function, class static block, and non-last switch case.
+    t.assert_unnormalized_var_destructuring_fold(
+        "const f = (skip, fn) => { if (skip) { return; } const [a, b] = fn(); };",
+        "const f = (skip, fn) => { if (skip) {} else { var [a, b] = fn(); } };",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "class C { static { l: { if (skip) { break l; } const [a, b] = fn(); } } }",
+        "class C { static { l: { if (skip) {} else { var [a, b] = fn(); } } } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "switch (k) {\n  case 1:\n    { if (skip) { break; } const [a, b] = fn(); }\n    break;\n  default:\n    g();\n}\n",
+        "switch (k) {\n  case 1:\n    { if (skip) {} else { var [a, b] = fn(); } }\n    break;\n  default:\n    g();\n}\n");
+    // Inside nested block, labeled break, switch last case, and try/catch contexts.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(x, y, fn) { if (x) { if (y) { return; } const [a, b] = fn(); } }",
+        "function f(x, y, fn) { if (x) { if (y) {} else { var [a, b] = fn(); } } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "l: { if (skip) { break l; } const [a, b] = fn(); }",
+        "l: { if (skip) {} else { var [a, b] = fn(); } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "switch (k) { default: if (skip) { break; } const [a, b] = fn(); }",
+        "switch (k) { default: if (skip) {} else { var [a, b] = fn(); } }",
+    );
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { try { if (skip) { return; } const [a, b] = fn(); } catch (e) {} }",
+        "function f(skip, fn) {\n  try { if (skip) {} else { var [a, b] = fn(); } } catch (e) {}\n}\n");
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { try {} catch (e) { if (skip) { return; } let {a} = fn(); } }",
+        "function f(skip, fn) {\n  try {} catch (e) { if (skip) {} else { var {a} = fn(); } }\n}\n",
+    );
+    // Scalar `let`/`const` siblings before and after a destructuring declaration are currently
+    // rewritten to `var` along with the destructuring declaration.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  if (skip) { return; }\n  const c = 1;\n  let d = 2;\n  const [a, b] = fn();\n  let e = 3;\n  console.log(a, b, c, d, e);\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else {\n    var c = 1;\n    var d = 2;\n    var [a, b] = fn();\n    var e = 3;\n    console.log(a, b, c, d, e);\n  }\n}\n");
+    // Multi-declarator normalized-split declaration (`const c = 1, [a, b] = fn();`).
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) { return; } const c = 1, [a, b] = fn(); }",
+        "function f(skip, fn) { if (skip) {} else { var c = 1; var [a, b] = fn(); } }",
+    );
+    // Hoisted function referencing a destructured binding.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) {\n  function g() { return a; }\n  if (skip) { return; }\n  const [a, b] = fn();\n  return g();\n}\n",
+        "function f(skip, fn) {\n  function g() { return a; }\n  if (skip) {} else {\n    var [a, b] = fn();\n    return g();\n  }\n}\n");
+    // A trailing redundant exit is removed along with the buggy fold.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(skip, fn) { if (skip) { return; } const [a, b] = fn(); return; }",
+        "function f(skip, fn) { if (skip) {} else { var [a, b] = fn(); } }",
+    );
+    // An `if` exit after the destructuring declaration is also folded inside the buggy fold.
+    t.assert_unnormalized_var_destructuring_fold(
+        "function f(s1, s2, fn) {\n  if (s1) { return; }\n  const [a, b] = fn();\n  if (s2) { return; }\n  const c = 1;\n  console.log(a, b, c);\n}\n",
+        "function f(s1, s2, fn) {\n  if (s1) {} else {\n    var [a, b] = fn();\n    if (s2) {} else { var c = 1; console.log(a, b, c); }\n  }\n}\n");
+}
+
+// port: MinimizeExitPointsTest#testFoldWithNormalizedOrNonSiblingDestructuring
+#[test]
+fn test_fold_with_normalized_or_non_sibling_destructuring() {
+    let mut t = MinimizeExitPointsTest::new();
+    // `var` destructuring is already normalized to separate `var` declarations and an assignment.
+    t.fold(
+        "function f(skip, fn) { if (skip) { return; } var [a, b] = fn(); console.log(a, b); }",
+        "function f(skip, fn) {\n  if (skip) {} else { var a; var b; [a, b] = fn(); console.log(a, b); }\n}\n");
+    t.fold(
+        "function f(skip, fn) { if (skip) { return; } var {a, b} = fn(); console.log(a, b); }",
+        "function f(skip, fn) {\n  if (skip) {} else { var a; var b; ({a, b} = fn()); console.log(a, b); }\n}\n");
+    // Destructuring declaration preceding the early exit does not block folding.
+    t.fold(
+        "function f(skip, fn) { const [a, b] = fn(); if (skip) { return; } console.log(a, b); }",
+        "function f(skip, fn) { const [a, b] = fn(); if (skip) {} else { console.log(a, b); } }",
+    );
+    // Destructuring inside a nested block or loop keeps its own block scope when moved.
+    t.fold(
+        "function f(skip, fn) {\n  if (skip) { return; }\n  {\n    const [a, b] = fn();\n    console.log(a, b);\n  }\n}\n",
+        "function f(skip, fn) {\n  if (skip) {} else {\n    {\n      const [a, b] = fn();\n      console.log(a, b);\n    }\n  }\n}\n");
+    t.fold(
+        "function f(skip, xs) {\n  if (skip) { return; }\n  for (const [a, b] of xs) { console.log(a, b); }\n}\n",
+        "function f(skip, xs) {\n  if (skip) {} else { for (const [a, b] of xs) { console.log(a, b); } }\n}\n");
+    // Scalar declaration whose initializer contains a destructuring assignment still folds.
+    t.fold(
+        "function f(skip, fn) { let a; if (skip) { return; } const x = ([a] = fn()); use(a, x); }",
+        "function f(skip, fn) { let a; if (skip) {} else { var x = [a] = fn(); use(a, x); } }",
+    );
 }
