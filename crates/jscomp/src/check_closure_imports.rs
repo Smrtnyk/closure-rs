@@ -33,7 +33,7 @@ use crate::{
     es6_rewrite_modules::SHOULD_IMPORT_ES6_MODULE,
     guava_ascii::{is_upper_case, to_lower_case, to_upper_case},
     js_error::JSError,
-    modules::module_metadata_map::{ModuleMetadata, ModuleMetadataMap},
+    modules::module_metadata_map::{ModuleMetadata, ModuleMetadataMap, TsExportType},
     node_traversal::{AbstractModuleCallback, ModuleCallback, NodeTraversal},
     node_util::NodeUtil,
 };
@@ -122,6 +122,23 @@ pub static ONE_CLOSURE_IMPORT_PER_DECLARATION: DiagnosticType = DiagnosticType::
     "JSC_ONE_CLOSURE_IMPORT_PER_DECLARATION",
     "There may only be one {0} per var/let/const declaration.",
 );
+
+// port: CheckClosureImports#DESTRUCTURING_DEFAULT_PROVIDE
+pub static DESTRUCTURING_DEFAULT_PROVIDE: DiagnosticType = DiagnosticType::disabled(
+    "JSC_DESTRUCTURING_DEFAULT_PROVIDE",
+    "Destructuring {0} should not be used on default-style namespace \"{1}\". Please import the namespace directly: const {2} = {0}(''{1}'');",
+);
+
+// port: CheckClosureImports#DEFAULT_PROVIDE_DESTRUCTURING_ALLOWLIST
+const DEFAULT_PROVIDE_DESTRUCTURING_ALLOWLIST: [&str; 0] = [];
+
+// port: CheckClosureImports#isAllowlistedDefaultProvideDestructuring
+fn is_allowlisted_default_provide_destructuring(namespace: &JsString) -> bool {
+    DEFAULT_PROVIDE_DESTRUCTURING_ALLOWLIST
+        .iter()
+        .any(|allowed| *namespace == *allowed)
+        || namespace.starts_with("proto.")
+}
 
 // port: CheckClosureImports#INVALID_CLOSURE_IMPORT_CALL
 pub static INVALID_CLOSURE_IMPORT_CALL: DiagnosticType = DiagnosticType::error(
@@ -674,6 +691,28 @@ impl Checker<'_> {
             t.report(call, &MISSING_MODULE_OR_PROVIDE, &[&namespace.to_string()]);
             return;
         };
+
+        if is_module && is_aliased {
+            let declaration = parent.get_parent(t).unwrap();
+            let lhs = declaration.get_first_child(t).unwrap();
+            if lhs.is_destructuring_lhs(t)
+                && required_module.is_goog_provide()
+                && !is_allowlisted_default_provide_destructuring(&namespace)
+                && required_module.ts_export_types().get(&namespace) == Some(&TsExportType::DEFAULT)
+            {
+                let short_name = namespace
+                    .substring_from((namespace.last_index_of_char(u16::from(b'.')) + 1) as usize);
+                t.report(
+                    declaration,
+                    &DESTRUCTURING_DEFAULT_PROVIDE,
+                    &[
+                        import_type.call_name(),
+                        &namespace.to_string(),
+                        &short_name.to_string(),
+                    ],
+                );
+            }
+        }
 
         if import_type.must_be_ordered() {
             self.pass
