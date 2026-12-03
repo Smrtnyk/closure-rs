@@ -452,7 +452,7 @@ Descriptors: 256.
 | `InferConstsTest_Helpers` | `oracle/replay/helpers/com/google/javascript/jscomp/InferConstsTest_Helpers.java` | 61 | (see file header) | InferConstsTest |
 | `InlineFunctionsTest_Helpers` | `oracle/replay/helpers/com/google/javascript/jscomp/InlineFunctionsTest_Helpers.java` | 29 | (see file header) | InlineFunctionsTest |
 | `InlinePropertiesTest_Helpers.Anon1` | `oracle/replay/helpers/com/google/javascript/jscomp/InlinePropertiesTest_Helpers.java` | 35 | (see file header) | InlinePropertiesTest |
-| `InstrumentAsyncContextTest_Helpers.GetProcessor` | `oracle/replay/helpers/com/google/javascript/jscomp/InstrumentAsyncContextTest_Helpers.java` | 36 | (see file header) | InstrumentAsyncContextTest |
+| `InstrumentAsyncContextTest_Helpers.GetProcessor` | `oracle/replay/helpers/com/google/javascript/jscomp/InstrumentAsyncContextTest_Helpers.java` | 40 | (see file header) | InstrumentAsyncContextTest |
 | `IntegrationTest_Helpers.AlwaysRunSafetyCheckPass` | `oracle/replay/helpers/com/google/javascript/jscomp/IntegrationTest_Helpers.java` | 37 | (see file header) | IntegrationTest |
 | `IntegrationTest_Helpers.XidRenamingMap` | `oracle/replay/helpers/com/google/javascript/jscomp/IntegrationTest_Helpers.java` | 37 | (see file header) | IntegrationTest |
 | `LocaleDataPassesTest_Helpers` | `oracle/replay/helpers/com/google/javascript/jscomp/LocaleDataPassesTest_Helpers.java` | 62 | (see file header) | LocaleDataPassesTest |
