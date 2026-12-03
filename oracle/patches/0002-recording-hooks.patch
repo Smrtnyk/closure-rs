@@ -1,8 +1,8 @@
 diff --git a/test/com/google/javascript/jscomp/CompilerTestCase.java b/test/com/google/javascript/jscomp/CompilerTestCase.java
-index 087d277..6af0b3d 100644
+index ec531bc..ee38947 100644
 --- a/test/com/google/javascript/jscomp/CompilerTestCase.java
 +++ b/test/com/google/javascript/jscomp/CompilerTestCase.java
-@@ -942,9 +942,50 @@ public abstract class CompilerTestCase {
+@@ -945,13 +945,266 @@ public abstract class CompilerTestCase {
        Expected expected,
        List<Diagnostic> diagnostics,
        List<Postcondition> postconditions) {
@@ -51,9 +51,6 @@ index 087d277..6af0b3d 100644
      lastCompiler = compiler;
 +    __recordHarnessAfterGetOptions(__currentRec);
  
-     if (this.typeCheckEnabled) {
-       BaseJSTypeTestCase.addNativeProperties(compiler.getTypeRegistry());
-@@ -953,6 +994,218 @@ public abstract class CompilerTestCase {
      testInternal(compiler, externs, inputs, expected, diagnostics, postconditions);
    }
  
@@ -272,7 +269,7 @@ index 087d277..6af0b3d 100644
    /**
     * Create a fresh Compiler object initialized with the given externs and inputs.
     *
-@@ -1073,6 +1326,7 @@ public abstract class CompilerTestCase {
+@@ -1072,6 +1325,7 @@ public abstract class CompilerTestCase {
            .that(compiler.getErrors())
            .comparingElementsUsing(DIAGNOSTIC_CORRESPONDENCE)
            .containsExactlyElementsIn(expectedErrors);
@@ -280,7 +277,7 @@ index 087d277..6af0b3d 100644
        for (Postcondition postcondition : postconditions) {
          postcondition.verify(compiler);
        }
-@@ -1263,7 +1517,9 @@ public abstract class CompilerTestCase {
+@@ -1262,7 +1516,9 @@ public abstract class CompilerTestCase {
          // Call "beforePass" as some passes ask for the index of the current pass being run and
          // expect it to be >= 0.
          compiler.beforePass(this.getName());
@@ -291,7 +288,7 @@ index 087d277..6af0b3d 100644
  
          if (checkAstChangeMarking) {
            // TODO(johnlenz): add support for multiple passes in getProcessor so that we can
-@@ -1353,6 +1609,7 @@ public abstract class CompilerTestCase {
+@@ -1352,6 +1608,7 @@ public abstract class CompilerTestCase {
              .doesNotContainMatch("\\{\\d\\}");
        }
      }
@@ -299,7 +296,7 @@ index 087d277..6af0b3d 100644
      for (Postcondition postcondition : postconditions) {
        postcondition.verify(compiler);
      }
-@@ -1652,8 +1909,31 @@ public abstract class CompilerTestCase {
+@@ -1651,8 +1908,31 @@ public abstract class CompilerTestCase {
  
    protected void testExternChanges(
        Externs externs, Sources inputs, Expected expectedExtern, Diagnostic... warnings) {
@@ -331,7 +328,7 @@ index 087d277..6af0b3d 100644
      if (inputs instanceof FlatSources flatSources) {
        compiler.init(externs.externs, flatSources.sources, options);
      } else {
-@@ -1686,7 +1966,9 @@ public abstract class CompilerTestCase {
+@@ -1693,7 +1973,9 @@ public abstract class CompilerTestCase {
      // Call "beforePass" as some passes ask for the index of the current pass being run and expect
      // it to be >= 0.
      compiler.beforePass(this.getName());

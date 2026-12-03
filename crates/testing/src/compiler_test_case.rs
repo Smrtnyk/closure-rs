@@ -1129,9 +1129,7 @@ impl CompilerTestCase {
     ) -> Result<(), Throwable> {
         let c = self.create_and_initialize_compiler(hooks, externs, inputs)?;
         self.last_compiler = Some(c.clone());
-        if self.type_check_enabled {
-            passes::add_native_properties(&mut c.borrow_mut())?;
-        }
+
         self.test_internal_with_compiler(
             hooks,
             c,
@@ -2669,6 +2667,8 @@ pub fn normalize_string_comparison(source: &JsString) -> JsString {
 }
 // port: CompilerTestCase#createTypeCheck
 fn create_type_check(c: &CompilerHandle, externs: NodeId, root: NodeId) -> Result<(), Throwable> {
+    c.borrow_mut().init_js_type_registry();
+    passes::add_native_properties(&mut c.borrow_mut())?;
     // Java builds the TypeCheck (which fetches the TypeValidator) before
     // setTypeCheckingHasRun(true); the seam keeps that order.
     passes::semantic_reverse_abstract_interpreter(&mut c.borrow_mut(), externs, root)?;

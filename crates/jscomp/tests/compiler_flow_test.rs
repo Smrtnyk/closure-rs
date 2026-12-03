@@ -444,6 +444,89 @@ fn test_input_source_maps() {
         Some("<div ng-show='foo()'>")
     );
 }
+// port: CompilerTest#testSourceMappingAndJsonReportOriginalLocation
+#[test]
+fn test_source_mapping_and_json_report_original_location() {
+    use closure_jscomp::{
+        diagnostic_type::DiagnosticType, error_handler::ErrorHandler, error_manager::ErrorManager,
+        js_error::JSError, json_error_report_generator::JsonErrorReportGenerator,
+        sorting_error_manager::SortingErrorManager,
+    };
+    let mut sm_generator = SourceMapGeneratorV3::new();
+    sm_generator.add_mapping(
+        Some("../src/orig.soy".into()),
+        Some("origIdent".into()),
+        FilePosition::new(141, 28),
+        FilePosition::new(0, 6),
+        FilePosition::new(0, 11),
+    );
+    let mut rendered_map = String::new();
+    sm_generator
+        .append_to(&mut rendered_map, Some("dir/out.js".into()))
+        .unwrap();
+
+    let mut options = CompilerOptions::new();
+    options.set_input_source_maps(IndexMap::<_, _>::from_iter([(
+        "dir/out.js".into(),
+        Arc::new(SourceMapInput::new(file("dir/out.js.map", &rendered_map))),
+    )]));
+
+    let mut compiler = Compiler::new();
+    compiler.init(&[], &[file("dir/out.js", "const x = 1;\n")], options);
+
+    let mapped = compiler.get_source_mapping(Some("dir/out.js"), 1, 6);
+    let mapped = mapped.expect("mapped");
+    assert_eq!(mapped.get_original_file(), "src/orig.soy");
+    assert_eq!(mapped.get_line_number(), 142);
+    assert_eq!(mapped.get_column_position(), 28);
+    assert_eq!(mapped.get_identifier(), "origIdent");
+
+    assert!(
+        compiler
+            .get_source_mapping(Some("unknown.js"), 1, 0)
+            .is_none()
+    );
+
+    let unmapped = compiler.get_source_mapping(Some("dir/out.js"), 20, 0);
+    let unmapped = unmapped.expect("unmapped");
+    assert!(unmapped.get_original_file().is_empty());
+    assert_eq!(unmapped.get_line_number(), 0);
+    assert_eq!(unmapped.get_column_position(), 0);
+
+    static JSC_TEST: DiagnosticType = DiagnosticType::warning("JSC_TEST", "test {0}");
+    let baos = SharedBuffer::default();
+    {
+        let generator = JsonErrorReportGenerator::new(
+            Box::new(baos.clone()),
+            compiler.get_source_excerpt_provider(),
+        );
+        let mut manager = SortingErrorManager::new(vec![Box::new(generator)]);
+        manager.set_deferred_reports(compiler.get_deferred_reports());
+        let err = JSError::make_with_source_location("dir/out.js", 1, 6, &JSC_TEST, &["arg"]);
+        manager.report(CheckLevel::WARNING, err);
+        manager.generate_report(&compiler);
+    }
+
+    let json = String::from_utf8(baos.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        json.contains(
+            "\"originalLocation\":{\"source\":\"src/orig.soy\",\"line\":142,\"column\":28}"
+        ),
+        "{json}"
+    );
+}
+/// `ByteArrayOutputStream` shared with the `PrintStream` a report generator owns.
+#[derive(Clone, Default)]
+struct SharedBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for SharedBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 // port: CompilerTest#testInputSourceMapInline
 #[test]
 fn test_input_source_map_inline() {
@@ -2601,6 +2684,67 @@ mod typed_ast_filesystem {
         // Then
         assert_weak_and_strong_scripts(&compiler, weak_script, strong_script);
     }
+
+    // port: CompilerTest#testTypedAstFilesystem_cannotRequestJsTypeRegistry
+    #[test]
+    fn test_typed_ast_filesystem_cannot_request_js_type_registry() {
+        // Given
+        let file1 = file("test1.js", "");
+
+        let typed_ast_list = TypedAstList::new_builder()
+            .add_typed_asts(
+                TypedAst::new_builder()
+                    .set_string_pool(StringPool::empty().to_proto())
+                    .set_source_file_pool(
+                        SourceFilePool::new_builder()
+                            .add_source_file(file1.get_proto())
+                            .build(),
+                    )
+                    .add_code_ast(lazy_ast(1, script(vec![])))
+                    .build(),
+            )
+            .build();
+        let bytes = typed_ast_list.to_byte_array();
+        let mut typed_ast_list_stream = bytes.as_slice();
+
+        let mut compiler = Compiler::new();
+        let compiler_options = CompilerOptions::new();
+        compiler.init_options(compiler_options.clone());
+
+        // When
+        compiler.init_with_typed_ast_filesystem(
+            &[],
+            std::slice::from_ref(&file1),
+            compiler_options,
+            &mut typed_ast_list_stream,
+        );
+
+        // Then
+        let ex_registry = panic_message(|| {
+            compiler.get_type_registry();
+        });
+        let ex_scope_creator = panic_message(|| {
+            compiler.get_typed_scope_creator();
+        });
+        let ex_reverse_interpreter = panic_message(|| {
+            compiler.get_reverse_abstract_interpreter();
+        });
+        assert!(
+            ex_registry.contains("JSTypeRegistry is not available in JsTypeRegistryState CLEARED"),
+            "{ex_registry}"
+        );
+        assert!(
+            ex_scope_creator
+                .contains("TypedScopeCreator is not available in JsTypeRegistryState CLEARED"),
+            "{ex_scope_creator}"
+        );
+        assert!(
+            ex_reverse_interpreter.contains(
+                "ReverseAbstractInterpreter is not available in JsTypeRegistryState CLEARED"
+            ),
+            "{ex_reverse_interpreter}"
+        );
+    }
 }
 fn ordered_input_names(compiler: &Compiler) -> Vec<String> {
     let mut ordered_inputs = vec![];
@@ -3491,5 +3635,172 @@ fn convert_to_dotted_properties_computed_field_without_initializer() {
     assert_eq!(
         c.to_source(),
         "class a{[Symbol.iterator];a=1;}alert((new a).a);"
+    );
+}
+// port: CompilerTest#jsTypeRegistryState_cannotInitTypeRegistryMultipleTimes
+#[test]
+fn js_type_registry_state_cannot_init_type_registry_multiple_times() {
+    let mut compiler = Compiler::new();
+    compiler.init_options(CompilerOptions::new());
+    compiler.init_js_type_registry();
+    let ex = panic_message(|| compiler.init_js_type_registry());
+    assert_eq!(
+        ex,
+        "initJsTypeRegistry() called in JsTypeRegistryState INITIALIZED"
+    );
+}
+// port: CompilerTest#jsTypeRegistryState_cannotInitTypeRegistryAfterClear
+#[test]
+fn js_type_registry_state_cannot_init_type_registry_after_clear() {
+    let mut compiler = Compiler::new();
+    compiler.init_options(CompilerOptions::new());
+    compiler.init_js_type_registry();
+    compiler.clear_js_type_registry();
+    let ex = panic_message(|| compiler.init_js_type_registry());
+    assert_eq!(
+        ex,
+        "initJsTypeRegistry() called in JsTypeRegistryState CLEARED"
+    );
+}
+// port: CompilerTest#jsTypeRegistryState_typecheckingHasRun_cannotInitTypeRegistry
+#[test]
+fn js_type_registry_state_typechecking_has_run_cannot_init_type_registry() {
+    let mut compiler = Compiler::new();
+    compiler.init_options(CompilerOptions::new());
+    compiler.set_type_checking_has_run(true);
+    let ex = panic_message(|| compiler.init_js_type_registry());
+    assert_eq!(
+        ex,
+        "Cannot initialize JsTypeRegistry after type checking has run"
+    );
+}
+// port: CompilerTest#jsTypeRegistryState_initJsTypeRegistryRequiresInitOptions
+#[test]
+fn js_type_registry_state_init_js_type_registry_requires_init_options() {
+    let mut compiler = Compiler::new();
+    let ex = panic_message(|| compiler.init_js_type_registry());
+    assert_eq!(
+        ex,
+        "initOptions() must be called before initJsTypeRegistry()"
+    );
+}
+// port: CompilerTest#jsTypeRegistryState_transitionsAndHasJsTypeRegistry
+#[test]
+fn js_type_registry_state_transitions_and_has_js_type_registry() {
+    use closure_jscomp::abstract_compiler::JsTypeRegistryState;
+    let mut compiler = Compiler::new();
+    assert_eq!(
+        compiler.get_js_type_registry_state(),
+        JsTypeRegistryState::UNINITIALIZED
+    );
+    assert!(!compiler.has_js_type_registry());
+
+    let mut options = CompilerOptions::new();
+    options.set_assume_forward_declared_for_missing_types(true);
+    compiler.init_options(options);
+    assert_eq!(
+        compiler.get_js_type_registry_state(),
+        JsTypeRegistryState::FORWARD_DECLARATIONS_SET
+    );
+    assert!(!compiler.has_js_type_registry());
+
+    compiler.init_js_type_registry();
+    assert_eq!(
+        compiler.get_js_type_registry_state(),
+        JsTypeRegistryState::INITIALIZED
+    );
+    assert!(compiler.has_js_type_registry());
+
+    compiler.clear_js_type_registry();
+    assert_eq!(
+        compiler.get_js_type_registry_state(),
+        JsTypeRegistryState::CLEARED
+    );
+    assert!(!compiler.has_js_type_registry());
+}
+// port: CompilerTest#jsTypeRegistryState_gettersThrowAfterClearJSTypeRegistry
+#[test]
+fn js_type_registry_state_getters_throw_after_clear_js_type_registry() {
+    let mut compiler = Compiler::new();
+    compiler.init_options(CompilerOptions::new());
+    compiler.init_js_type_registry();
+    compiler.clear_js_type_registry();
+
+    let ex_registry = panic_message(|| {
+        compiler.get_type_registry();
+    });
+    let ex_validator = panic_message(|| {
+        compiler.get_type_validator();
+    });
+    let ex_reverse_interpreter = panic_message(|| {
+        compiler.get_reverse_abstract_interpreter();
+    });
+    let ex_scope_creator = panic_message(|| {
+        compiler.get_typed_scope_creator();
+    });
+    assert!(
+        ex_registry.contains("JSTypeRegistry is not available in JsTypeRegistryState CLEARED"),
+        "{ex_registry}"
+    );
+    assert!(
+        ex_validator.contains("TypeValidator is not available in JsTypeRegistryState CLEARED"),
+        "{ex_validator}"
+    );
+    assert!(
+        ex_reverse_interpreter
+            .contains("ReverseAbstractInterpreter is not available in JsTypeRegistryState CLEARED"),
+        "{ex_reverse_interpreter}"
+    );
+    assert!(
+        ex_scope_creator
+            .contains("TypedScopeCreator is not available in JsTypeRegistryState CLEARED"),
+        "{ex_scope_creator}"
+    );
+}
+// port: CompilerTest#jsTypeRegistryState_restoreFromStateResetsToCleared
+#[test]
+fn js_type_registry_state_restore_from_state_resets_to_cleared() {
+    use closure_jscomp::abstract_compiler::JsTypeRegistryState;
+    let mut options = CompilerOptions::new();
+    options.set_check_types(false);
+    let mut compiler = Compiler::new();
+    let inputs = vec![file("in1", "")];
+    compiler.init(&[], &inputs, options.clone());
+    compiler.parse();
+    compiler.check();
+
+    let baos = get_saved_compiler_state(&mut compiler);
+
+    let mut restored = Compiler::new();
+    restored.init(&[], &inputs, options);
+    assert_eq!(
+        restored.get_js_type_registry_state(),
+        JsTypeRegistryState::UNINITIALIZED
+    );
+    restore_compiler_state(&mut restored, &baos);
+    assert_eq!(
+        restored.get_js_type_registry_state(),
+        JsTypeRegistryState::CLEARED
+    );
+    assert!(!restored.has_js_type_registry());
+}
+// CompilerTest#jsTypeRegistryState_buildKnownSymbolTableDoesNotMutateStateWhenNotInitialized is
+// not ported: Compiler#buildKnownSymbolTable builds a SymbolTable, which is an API-only stand-in
+// here (SymbolTableTest is not ported either; SymbolTable#findScopes panics). Its first
+// assertion, that parse() and check() without type checking leave the state UNINITIALIZED, is
+// covered below.
+// port: CompilerTest#jsTypeRegistryState_buildKnownSymbolTableDoesNotMutateStateWhenNotInitialized (state after check only)
+#[test]
+fn js_type_registry_state_unchanged_by_check_without_type_checking() {
+    use closure_jscomp::abstract_compiler::JsTypeRegistryState;
+    let mut options = CompilerOptions::new();
+    options.set_check_types(false);
+    let mut compiler = Compiler::new();
+    compiler.init(&[], &[file("in1", "var x = 1;")], options);
+    compiler.parse();
+    compiler.check();
+    assert_eq!(
+        compiler.get_js_type_registry_state(),
+        JsTypeRegistryState::UNINITIALIZED
     );
 }
