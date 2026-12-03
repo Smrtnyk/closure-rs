@@ -27,6 +27,7 @@ use crate::node_traversal::{
     AbstractPostOrderCallback, AbstractPostOrderCallbackInterface, NodeTraversal,
 };
 use crate::node_util::NodeUtil;
+use closure_rhino::check_state;
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::NodeId;
@@ -82,124 +83,194 @@ impl ReplaceToggles {
 impl CompilerPass for ReplaceToggles {
     // port: ReplaceToggles#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         NodeTraversal::traverse(
             compiler,
             root,
-            &mut AbstractPostOrderCallback::new(Traversal { outer: self }),
+            &mut AbstractPostOrderCallback::new(Traversal {
+                outer: self,
+                saw_var_declaration: false,
+            }),
         );
     }
 }
 
 struct Traversal<'a> {
     outer: &'a mut ReplaceToggles,
+    saw_var_declaration: bool,
+}
+
+impl Traversal<'_> {
+    // port: ReplaceToggles.Traversal#recordAndValidateOrdinalMapping
+    fn record_and_validate_ordinal_mapping(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        rhs: Option<NodeId>,
+    ) {
+        let Some(rhs) = rhs.filter(|rhs| rhs.is_object_lit(t)) else {
+            let compiler = t.get_compiler();
+            compiler.report(JSError::make(
+                compiler,
+                n,
+                &INVALID_ORDINAL_MAPPING,
+                &["not an object literal"],
+            ));
+            return;
+        };
+        if self.outer.ordinal_mapping.is_some() {
+            let compiler = t.get_compiler();
+            compiler.report(JSError::make(
+                compiler,
+                n,
+                &INVALID_ORDINAL_MAPPING,
+                &["multiple initialized copies"],
+            ));
+            return;
+        }
+
+        let mut mapping: IndexMap<JsString, i32> = IndexMap::<_, _>::default();
+        let mut ordinals: IndexSet<i32> = IndexSet::<_>::default();
+        let mut c = rhs.get_first_child(t);
+        while let Some(cur) = c {
+            if !cur.is_string_key(t) && !cur.is_string_lit(t) {
+                let compiler = t.get_compiler();
+                compiler.report(JSError::make(
+                    compiler,
+                    cur,
+                    &INVALID_ORDINAL_MAPPING,
+                    &["non-string key"],
+                ));
+                return;
+            }
+            let key = cur.get_string(t);
+            if mapping.contains_key(&key) {
+                let compiler = t.get_compiler();
+                let message = format!("duplicate key: {key}");
+                compiler.report(JSError::make(
+                    compiler,
+                    cur,
+                    &INVALID_ORDINAL_MAPPING,
+                    &[&message],
+                ));
+                return;
+            }
+            let child = cur.get_first_child(t).unwrap();
+            let double_value = NodeUtil::get_number_value(t, child);
+            // Java's Double#intValue: a narrowing primitive conversion.
+            let mut int_value = double_value.map_or(-1, |d| d as i32);
+            if child.is_true(t) || child.is_false(t) {
+                int_value = if child.is_true(t) {
+                    TRUE_VALUE
+                } else {
+                    FALSE_VALUE
+                };
+            } else if !child.is_number(t)
+                || int_value < 0
+                || f64::from(int_value) != double_value.unwrap()
+            {
+                let compiler = t.get_compiler();
+                compiler.report(JSError::make(
+                    compiler,
+                    cur,
+                    &INVALID_ORDINAL_MAPPING,
+                    &["value not a boolean or whole number literal"],
+                ));
+                return;
+            } else if ordinals.contains(&int_value) {
+                let compiler = t.get_compiler();
+                let message = format!("duplicate ordinal: {int_value}");
+                compiler.report(JSError::make(
+                    compiler,
+                    cur,
+                    &INVALID_ORDINAL_MAPPING,
+                    &[&message],
+                ));
+                return;
+            }
+            mapping.insert(key, int_value);
+            ordinals.insert(int_value);
+            c = cur.get_next(t);
+        }
+        self.outer.ordinal_mapping = Some(mapping);
+    }
+
+    // port: ReplaceToggles.Traversal#isNonGlobalOrdinalVar
+    fn is_non_global_ordinal_var(t: &mut NodeTraversal<'_>) -> bool {
+        let scope = t.get_scope();
+        let var = scope.get_var(t.get_compiler(), ORDINAL_VAR_NAME);
+        var.is_some_and(|var| !var.is_global(t.get_compiler()))
+    }
 }
 
 impl AbstractPostOrderCallbackInterface for Traversal<'_> {
     // port: ReplaceToggles.Traversal#visit
-    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
-        // Look for `var CLOSURE_TOGGLE_ORDINALS = {...};`, record the mapping, and then delete the
-        // declaration from the AST since we should no longer need it (and the optimizer won't
-        // delete it in case the global assignment was an intended side effect).
+    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        // Look for `var CLOSURE_TOGGLE_ORDINALS = {...};` or `CLOSURE_TOGGLE_ORDINALS = {...};` and
+        // record the mapping.
         if NodeUtil::is_name_declaration(t, Some(n))
+            && (if n.is_var(t) {
+                t.in_global_hoist_scope()
+            } else {
+                t.in_global_scope()
+            })
             && n.get_first_child(t)
                 .unwrap()
                 .matches_name(t, ORDINAL_VAR_NAME)
         {
             let rhs = n.get_first_first_child(t);
-
-            if rhs.is_none() && n.is_var(t) {
-                // An empty var is fine; it should get deleted later.
-                return;
-            }
-            let rhs = rhs.expect("ReplaceToggles rhs");
-            if !rhs.is_object_lit(t) {
-                let compiler = t.get_compiler();
-                compiler.report(JSError::make(
-                    compiler,
-                    n,
-                    &INVALID_ORDINAL_MAPPING,
-                    &["not an object literal"],
-                ));
-                return;
-            } else if self.outer.ordinal_mapping.is_some() {
-                let compiler = t.get_compiler();
-                compiler.report(JSError::make(
-                    compiler,
-                    n,
-                    &INVALID_ORDINAL_MAPPING,
-                    &["multiple initialized copies"],
-                ));
-                return;
-            }
-
-            let mut mapping: IndexMap<JsString, i32> = IndexMap::<_, _>::default();
-            let mut ordinals: IndexSet<i32> = IndexSet::<_>::default();
-            let mut c = rhs.get_first_child(t);
-            while let Some(cur) = c {
-                if !cur.is_string_key(t) && !cur.is_string_lit(t) {
-                    let compiler = t.get_compiler();
-                    compiler.report(JSError::make(
-                        compiler,
-                        cur,
-                        &INVALID_ORDINAL_MAPPING,
-                        &["non-string key"],
-                    ));
+            if n.is_var(t) {
+                self.saw_var_declaration = true;
+                if rhs.is_none() {
+                    // An empty var is fine; a subsequent `var` initializer (lowered to an assignment
+                    // by Normalize) may still populate the mapping.
                     return;
                 }
-                let key = cur.get_string(t);
-                if mapping.contains_key(&key) {
-                    let compiler = t.get_compiler();
-                    let message = format!("duplicate key: {key}");
-                    compiler.report(JSError::make(
-                        compiler,
-                        cur,
-                        &INVALID_ORDINAL_MAPPING,
-                        &[&message],
-                    ));
+            }
+            self.record_and_validate_ordinal_mapping(t, n, rhs);
+            return;
+        }
+
+        if n.is_assign(t) {
+            let lhs = n.get_first_child(t).unwrap();
+            if lhs.matches_name(t, ORDINAL_VAR_NAME) {
+                if Self::is_non_global_ordinal_var(t) {
                     return;
                 }
-                let child = cur.get_first_child(t).unwrap();
-                let double_value = NodeUtil::get_number_value(t, child);
-                // Java's Double#intValue: a narrowing primitive conversion.
-                let mut int_value = double_value.map_or(-1, |d| d as i32);
-                if child.is_true(t) || child.is_false(t) {
-                    int_value = if child.is_true(t) {
-                        TRUE_VALUE
-                    } else {
-                        FALSE_VALUE
-                    };
-                } else if !child.is_number(t)
-                    || int_value < 0
-                    || f64::from(int_value) != double_value.unwrap()
+                if !self.saw_var_declaration
+                    || !parent.unwrap().is_expr_result(t)
+                    || !t.in_global_hoist_scope()
                 {
                     let compiler = t.get_compiler();
                     compiler.report(JSError::make(
                         compiler,
-                        cur,
+                        n,
                         &INVALID_ORDINAL_MAPPING,
-                        &["value not a boolean or whole number literal"],
-                    ));
-                    return;
-                } else if ordinals.contains(&int_value) {
-                    let compiler = t.get_compiler();
-                    let message = format!("duplicate ordinal: {int_value}");
-                    compiler.report(JSError::make(
-                        compiler,
-                        cur,
-                        &INVALID_ORDINAL_MAPPING,
-                        &[&message],
+                        &["must be initialized in a global var declaration"],
                     ));
                     return;
                 }
-                mapping.insert(key, int_value);
-                ordinals.insert(int_value);
-                c = cur.get_next(t);
+                let rhs = n.get_second_child(t);
+                self.record_and_validate_ordinal_mapping(t, n, rhs);
+                return;
+            } else if NodeUtil::is_normal_get(t, lhs)
+                && lhs
+                    .get_first_child(t)
+                    .unwrap()
+                    .matches_name(t, ORDINAL_VAR_NAME)
+            {
+                if Self::is_non_global_ordinal_var(t) {
+                    return;
+                }
+                let compiler = t.get_compiler();
+                compiler.report(JSError::make(
+                    compiler,
+                    n,
+                    &INVALID_ORDINAL_MAPPING,
+                    &["cannot mutate properties after init"],
+                ));
+                return;
             }
-            self.outer.ordinal_mapping = Some(mapping);
-
-            // NOTE: We do not support a simple assignment without `var` since reassignment or later
-            // augmentation (i.e. `CLOSURE_TOGGLE_ORDINALS['foo'] = true`) is not allowed.
-            return;
         }
 
         if !n.is_call(t) {

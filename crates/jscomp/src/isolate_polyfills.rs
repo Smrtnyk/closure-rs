@@ -41,6 +41,7 @@ use crate::{
 use closure_parsing::parser::feature_set::FeatureSet;
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
+    check_state,
     ir::IR,
     js_string::JsString,
     node::{NodeId, Prop},
@@ -403,6 +404,7 @@ impl IsolatePolyfills {
 impl CompilerPass for IsolatePolyfills {
     // port: IsolatePolyfills#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        check_state!(compiler.get_life_cycle_stage().is_normalized());
         // Calculate the set of polyfills that are actually present in the AST. It may be a subset
         // of the potential polyfills which PolyfillFindingCallback finds (it's fine if it's a
         // superset.)

@@ -1025,6 +1025,9 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
         references: &mut ReferenceMap,
     ) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        if !self.assume_getters_are_pure {
+            check_not_null!(compiler.get_accessor_summary());
+        }
         check_state!(
             !self.has_processed,
             "PureFunctionIdentifier::process may only be called once per instance."

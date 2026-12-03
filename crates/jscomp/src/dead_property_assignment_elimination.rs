@@ -64,14 +64,14 @@ impl CompilerPass for DeadPropertyAssignmentElimination {
     // port: DeadPropertyAssignmentElimination#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, _root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        // GatherExternProperties must be enabled for this pass to safely know what property
-        // writes are eligible for removal.
-        let Some(extern_props) = compiler.get_extern_property_set_js().cloned() else {
-            return;
-        };
-        if compiler.get_accessor_summary().is_none() {
-            return;
-        }
+        let extern_props = check_not_null!(
+            compiler.get_extern_property_set_js().cloned(),
+            "GatherExternProperties must run before DeadPropertyAssignmentElimination"
+        );
+        check_not_null!(
+            compiler.get_accessor_summary(),
+            "GatherGettersAndSetters must run before DeadPropertyAssignmentElimination"
+        );
 
         let js_root = compiler.get_js_root().unwrap();
         // Rust-only (performance divergence): borrow the cached interned extern property set and

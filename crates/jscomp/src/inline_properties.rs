@@ -26,7 +26,9 @@ use crate::{
     node_util::NodeUtil,
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
-use closure_rhino::{check_state, ir::IR, js_string::JsString, node::Ast, node::NodeId};
+use closure_rhino::{
+    check_not_null, check_state, ir::IR, js_string::JsString, node::Ast, node::NodeId,
+};
 use std::sync::Arc;
 
 /// InlineProperties attempts to find references to properties that are known to be constants and
@@ -58,14 +60,14 @@ impl InlineProperties {
             registry: compiler.get_color_registry().clone(),
             props: IndexMap::<_, _>::default(),
         };
-        this.invalidate_extern_properties(compiler);
+        this.invalidate_extern_properties(check_not_null!(compiler.get_extern_properties()));
         this
     }
 
     // port: InlineProperties#invalidateExternProperties
-    fn invalidate_extern_properties(&mut self, compiler: &AbstractCompiler) {
+    fn invalidate_extern_properties(&mut self, extern_properties: &IndexSet<String>) {
         // Invalidate properties defined in externs.
-        let names = compiler.get_extern_properties().expect("");
+        let names = extern_properties;
         // Rust-only (performance divergence): room for them all at once (only capacity changes).
         self.props.reserve(names.len());
         for name in names {
@@ -363,7 +365,7 @@ impl GatherCandidates<'_> {
     // port: InlineProperties.GatherCandidates#maybeStoreCandidateValue
     /// Rust-only shape: the criteria that do not read the map; `update` reads it.
     fn candidate_value(ast: &Ast, color: Color, value: Option<NodeId>) -> Definition {
-        let value = closure_rhino::check_not_null!(value);
+        let value = check_not_null!(value);
         (!color.is_invalidating()
             && NodeUtil::is_immutable_value(ast, value)
             && NodeUtil::is_executed_exactly_once(ast, value))

@@ -140,6 +140,7 @@ impl Test {
         let mut harness = CompilerTestCase::new(default_externs_plus(EXTERNAL_SYMBOLS));
         harness.set_up();
         harness.enable_normalize().unwrap(); // Required for `OptimizeCalls`.
+        harness.enable_gather_extern_properties().unwrap();
         harness.disable_type_check().unwrap();
         Self {
             harness,

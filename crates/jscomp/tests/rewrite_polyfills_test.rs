@@ -872,6 +872,12 @@ fn test_force_inject_es2015_skips_es2015_polyfills() {
 fn test_iterator_polyfill() {
     let mut f = Fixture::new();
     f.add_library("Iterator", "es_next", "es3", Some("es6/iterator"));
+    f.add_library(
+        "Iterator.concat",
+        "es_next",
+        "es3",
+        Some("es6/iterator/concat"),
+    );
     f.add_library("Iterator.from", "es_next", "es3", Some("es6/iterator/from"));
     f.add_library(
         "Iterator.prototype.drop",
@@ -942,6 +948,10 @@ fn test_iterator_polyfill() {
     f.set_language(ES_2020, ES3);
     f.test_injects("Iterator;", &["es6/iterator"]);
     f.test_injects("class MyIter extends Iterator {}", &["es6/iterator"]);
+    f.test_injects(
+        "Iterator.concat(x, y);",
+        &["es6/iterator", "es6/iterator/concat"],
+    );
     f.test_injects("Iterator.from(x);", &["es6/iterator", "es6/iterator/from"]);
     f.test_injects("x.drop(1);", &["es6/iterator/drop"]);
     f.test_injects("x.every(fn);", &["es6/iterator/every"]);

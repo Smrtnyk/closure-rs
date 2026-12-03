@@ -568,7 +568,7 @@ impl CompilerTestCase {
     pub fn enable_compute_side_effects(&mut self) -> Result<(), Throwable> {
         self.check_set_up()?;
         self.compute_side_effects = true;
-        Ok(())
+        self.enable_gather_extern_properties()
     }
     // port: CompilerTestCase#disableComputeSideEffects
     pub fn disable_compute_side_effects(&mut self) -> Result<(), Throwable> {
@@ -1854,6 +1854,13 @@ impl CompilerTestCase {
             pipeline,
         )?;
         assert_that(c.borrow().get_errors().is_empty(), "Unexpected errors")?;
+        // Note: Normalize.process(externs, root) also mutates `externs` (e.g. IS_CONSTANT_NAME and
+        // JSDoc placement), while parseExpectedJs(expectedExterns) leaves `expectedRoot` unnormalized
+        // unless enableNormalizeExpectedOutput() (parsed as `mainRoot`) or disableCompareAsTree() is
+        // set.
+        if self.normalize_enabled {
+            normalize_actual_code(&c, e, m)?;
+        }
         c.borrow_mut().before_pass(&hooks.get_name());
         let p = hooks.get_processor(c.clone())?;
         crate::replay::replay_dsl::process(&p, c.clone(), e, m, hooks.ctx())?;

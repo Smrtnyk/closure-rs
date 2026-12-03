@@ -260,9 +260,10 @@ fn may_have_work(name: &str, compiler: &AbstractCompiler) -> bool {
         "generateExports" => compiler.has_seen_jsdoc_bit(Bit::EXPORT),
 
         // replaceToggles (replace_toggles.rs). (1) makes an AST factory (L4). (2) one traversal
-        // of the sources (L1); `visit` acts on a declaration of `CLOSURE_TOGGLE_ORDINALS` and on
-        // calls to goog.readToggleInternalDoNotCallDirectly (needs goog). (3) all reports are in
-        // those branches. (4) none.
+        // of the sources (L1); `visit` acts on a declaration of `CLOSURE_TOGGLE_ORDINALS`, on an
+        // assignment to that NAME or to a property of it, and on calls to
+        // goog.readToggleInternalDoNotCallDirectly (needs goog). (3) all reports are in those
+        // branches. (4) none.
         "replaceToggles" => goog || seen(WatchedName::ClosureToggleOrdinals),
 
         // closureOptimizePrimitives (closure_optimize_primitives.rs). (1) reads an option.

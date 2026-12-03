@@ -29,6 +29,7 @@ use closure_jscomp::{
     compiler_pass::CompilerPass,
     function_argument_injector::FunctionArgumentInjector,
     function_injector::{self, CanInlineResult, FunctionInjector, InliningMode, Reference},
+    gather_extern_properties::{self, GatherExternProperties},
     gather_getter_and_setter_properties::GatherGetterAndSetterProperties,
     google_coding_convention::GoogleCodingConvention,
     node_traversal::{Callback, NodeTraversal},
@@ -162,6 +163,11 @@ impl FunctionInjectorTest {
             main_root,
         );
         GatherGetterAndSetterProperties::update(&mut compiler, externs_root, main_root);
+        GatherExternProperties::new(
+            &compiler,
+            gather_extern_properties::Mode::CHECK_AND_OPTIMIZE,
+        )
+        .process(&mut compiler, externs_root, main_root);
         Driver::new().process(&mut compiler, externs_root, main_root);
 
         let mut normalize = Normalize::create_normalize_for_optimizations(&mut compiler);

@@ -100,7 +100,7 @@ impl IsolatePolyfillsTest {
             "$jscomp.polyfill"
         };
 
-        let mut synthetic_code = String::from("var $jscomp = {};\n");
+        let mut synthetic_code = String::from("/** @const */ var $jscomp = {};\n");
 
         for polyfill in &self.polyfills_to_inject {
             // $jscomp.polyfill('syntheticName');
@@ -162,6 +162,7 @@ impl Fixture {
     fn new() -> Self {
         let mut h = CompilerTestCase::new("");
         h.set_up();
+        h.enable_normalize().unwrap();
         let t = IsolatePolyfillsTest::new();
         h.allow_externs_changes().unwrap();
         h.set_language_out(language_mode("ECMASCRIPT5")).unwrap();
@@ -210,6 +211,20 @@ impl Fixture {
             .test_same(
                 &mut self.t,
                 vec![TestPart::Sources(CompilerTestCase::srcs(js))],
+            )
+            .unwrap();
+    }
+
+    /// `test(externs(String), srcs(String), expected(String))`.
+    fn test_with_externs(&mut self, externs: &str, js: &str, expected: &str) {
+        self.h
+            .test(
+                &mut self.t,
+                vec![
+                    TestPart::Externs(CompilerTestCase::externs(externs)),
+                    TestPart::Sources(CompilerTestCase::srcs(js)),
+                    TestPart::Expected(CompilerTestCase::expected(expected)),
+                ],
             )
             .unwrap();
     }
@@ -428,7 +443,18 @@ fn test_classes_declared_in_scope_not_isolated() {
     let mut f = Fixture::new();
     f.add_library("Map", "es6", "es5", Some("es6/map"));
     f.set_language(ES6, ES5);
-    f.test_same_with_polyfills("/** @constructor */ var Map = function() {}; new Map();");
+    let polyfills = f.t.build_polyfill_js();
+    f.test_with_externs(
+        "var Map;",
+        &cat(&[
+            &polyfills,
+            "function f() {\n  /** @constructor */\n  var Map = function() {};\n  new Map();\n}\n",
+        ]),
+        &cat(&[
+            &polyfills,
+            "function f() {\n  /** @constructor */\n  var Map$jscomp$1 = function() {};\n  new Map$jscomp$1();\n}\n",
+        ]),
+    );
 }
 
 // port: IsolatePolyfillsTest#testStaticMethodsIsolated
@@ -476,7 +502,18 @@ fn test_static_methods_declared_in_scope_not_isolated() {
     let mut f = Fixture::new();
     f.add_library("Math.clz32", "es6", "es5", Some("es6/math/clz32"));
     f.set_language(ES6, ES5);
-    f.test_same_with_polyfills("var Math = {clz32: function() {}}; Math.clz32(x);");
+    let polyfills = f.t.build_polyfill_js();
+    f.test_with_externs(
+        "var Math;",
+        &cat(&[
+            &polyfills,
+            "function f() {\n  var Math = {clz32: function() {}};\n  Math.clz32(x);\n}\n",
+        ]),
+        &cat(&[
+            &polyfills,
+            "function f() {\n  var Math$jscomp$1 = {clz32: function() {}};\n  Math$jscomp$1.clz32(x);\n}\n",
+        ]),
+    );
 }
 
 // port: IsolatePolyfillsTest#testStaticMethodsGuardedByIfStillIsolated
