@@ -33,7 +33,7 @@ use crate::{
 };
 use closure_parsing::parser::feature_set::Feature;
 use closure_rhino::{
-    check_state,
+    check_not_null, check_state,
     ir::IR,
     js_string::JsString,
     node::{Ast, NodeId},
@@ -342,6 +342,18 @@ impl PeepholeCollectPropertyAssignments {
         false
     }
 
+    // port: PeepholeCollectPropertyAssignments#objectLiteralHasProtoKey
+    fn object_literal_has_proto_key(ast: &Ast, object_literal: NodeId) -> bool {
+        let mut child = object_literal.get_first_child(ast);
+        while let Some(cur) = child {
+            if cur.is_string_key(ast) && *cur.get_string_ref(ast) == "__proto__" {
+                return true;
+            }
+            child = cur.get_next(ast);
+        }
+        false
+    }
+
     // port: PeepholeCollectPropertyAssignments#collectObjectProperty
     fn collect_object_property(
         &self,
@@ -373,6 +385,22 @@ impl PeepholeCollectPropertyAssignments {
         } else if lhs.is_get_prop(compiler) {
             property_name = Some(lhs.get_string(compiler));
         } else {
+            return false;
+        }
+
+        // Avoid folding __proto__ assignments into object literals, since [[Set]] on __proto__ may
+        // define or overwrite an own property (e.g. on a null-prototype object or an object with an
+        // existing own __proto__ property), whereas a literal __proto__ key invokes
+        // [[SetPrototypeOf]] during PropertyDefinitionEvaluation.
+        if *check_not_null!(property_name.as_ref()) == "__proto__" {
+            return false;
+        }
+
+        // A non-shorthand __proto__ STRING_KEY sets [[Prototype]] during
+        // PropertyDefinitionEvaluation, so a trailing assignment may invoke an inherited setter or fail
+        // on a non-writable prototype property instead of defining an own data property.
+        // Conservatively skip shorthand `{__proto__}` as well.
+        if Self::object_literal_has_proto_key(compiler, object_literal) {
             return false;
         }
 

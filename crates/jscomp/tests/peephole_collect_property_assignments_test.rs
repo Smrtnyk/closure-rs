@@ -608,3 +608,52 @@ fn test_array_spread() {
     t.test_same("var a = [...spread]; a[0] = 1;");
     t.test_same("var a = [1, ...spread]; a[0] = 2;");
 }
+
+// port: PeepholeCollectPropertyAssignmentsTest#testObjectProtoKeyBlocksFolding
+#[test]
+fn test_object_proto_key_blocks_folding() {
+    let mut t = PeepholeCollectPropertyAssignmentsTest::new();
+    t.test_same("var o = {__proto__: P}; o.foo = 1;");
+    t.test_same("var o = {__proto__: P}; o['foo'] = 1;");
+    t.test_same("var o = {__proto__: P}; o[2] = 1;");
+    t.test_same("var o; o = {__proto__: P}; o.foo = 1;");
+    t.test_same("var o = {'__proto__': P}; o.foo = 1;");
+    t.test_same("var o = {\\u005f_proto__: P}; o.foo = 1;");
+    t.test_same("var o = {foo: 1, __proto__: P}; o.foo = 2;");
+    t.test_same("var o = {__proto__}; o.foo = 1;");
+}
+
+// port: PeepholeCollectPropertyAssignmentsTest#testObjectProtoAssignmentNotFolded
+#[test]
+fn test_object_proto_assignment_not_folded() {
+    let mut t = PeepholeCollectPropertyAssignmentsTest::new();
+    t.test_same("var o = {}; o.__proto__ = null;");
+    t.test_same("var o = {}; o['__proto__'] = null;");
+    t.test_same("var o = {}; o.__proto__ = P; o.foo = 1;");
+    t.test(
+        "var o = {}; o.a = 1; o.__proto__ = P; o.b = 2;",
+        "var o = {a: 1}; o.__proto__ = P; o.b = 2;",
+    );
+    t.test_same("var o = {__proto__: null}; o.__proto__ = {};");
+    t.test_same("var o = {__proto__() {}}; o.__proto__ = null;");
+    t.test_same("var o = {['__proto__']: P}; o.__proto__ = 1;");
+    t.test_same("var o = {...c}; o.__proto__ = null;");
+}
+
+// port: PeepholeCollectPropertyAssignmentsTest#testObjectNonProtoSettingProtoKeysAllowUnrelatedFolding
+#[test]
+fn test_object_non_proto_setting_proto_keys_allow_unrelated_folding() {
+    let mut t = PeepholeCollectPropertyAssignmentsTest::new();
+    t.test(
+        "var o = {['__proto__']: P}; o.foo = 1;",
+        "var o = {['__proto__']: P, foo: 1};",
+    );
+    t.test(
+        "var o = {__proto__() {}}; o.foo = 1;",
+        "var o = {__proto__() {}, foo: 1};",
+    );
+    t.test(
+        "var o = {get __proto__() { return 1; }}; o.foo = 1;",
+        "var o = {get __proto__() { return 1; }, foo: 1};",
+    );
+}
