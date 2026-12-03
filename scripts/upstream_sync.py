@@ -1353,8 +1353,10 @@ def print_unit_worklist(s):
     rp = s.get("replayed", {})
     log(f"  replayed {rp.get('records')} records ({rp.get('classes') if rp.get('classes') == 'all' else len(rp.get('classes', []))} "
         f"classes): {rp.get('pass')} pass, {rp.get('fail')} fail, {rp.get('unported')} unported")
+    gone = s.get("goneUpstream", [])  # older unit-worklist.json files have no goneUpstream
     log(f"  old ratchet: {s['oldPassing']} passing; {s['mapped']} still recorded, {s.get('stillPassing')} still pass; "
-        f"{len(s['lost'])} lost (no longer recorded), {len(s.get('regressed', []))} regressed")
+        f"{len(gone)} gone upstream (test method no longer recorded), {len(s['lost'])} lost (method still "
+        f"recorded, call not), {len(s.get('regressed', []))} regressed")
     new = s.get("newRecords", [])
     log(f"  {len(new)} new records: {sum(1 for x in new if x['status'] == 'pass')} pass, "
         f"{sum(1 for x in new if x['status'] == 'unported')} unported, "
@@ -1362,7 +1364,9 @@ def print_unit_worklist(s):
     for x in s.get("regressed", [])[:30]:
         log(f"    regressed {x['id']} -> {x['newId']}: {x['status']} {x['why'][:120]}")
     for x in s["lost"][:30]:
-        log(f"    lost {x['id']} {x['method']}")
+        log(f"    lost {x['id']} {x['method']} call {x['call']}")
+    for x in gone[:30]:
+        log(f"    gone upstream {x['id']} {x['method']}")
 
 
 STEPS = [

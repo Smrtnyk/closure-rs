@@ -521,7 +521,8 @@ file stem (`corpus/unit/records/<Class>.jsonl.gz`).
   An entry may also name a method that the scan did not flag but that has records with replay post
   state `unclassified` (testFieldsAfter changed, not compared); the entry then classifies those
   records the same way. Any other entry, a duplicate entry, or a file without a record file of the
-  same stem fails the gate.
+  same stem fails the gate. Every file is checked, also one of a class with no flagged method: an
+  entry whose method has no record (upstream renamed or removed it) fails as stale.
 - `class` is the record class FQCN (`class` field of the records). When one record file holds
   records of several classes (nested test classes), an entry may override it with `recordClass`.
 - Descriptor `postCallAssertions` entries do not classify anything; the gate lists them so they
@@ -556,7 +557,11 @@ file stem (`corpus/unit/records/<Class>.jsonl.gz`).
   also resolves the method's `integration` api `compile` records (see "Post-call state").
   A claim the records do not support fails the gate.
 - `rust_unit_test`: `reason` (non-empty) and `fragment`, a file under `corpus/unit/rust_unit_tests/`
-  that names the method on its own line as `- <Class>#<method>: <what it checks>`. **Every** record of
+  that names the method on its own line as `- <Class>#<method>: <what it checks>`. The fragments go
+  stale the same way, so the gate also fails on a line of that form that no `rust_unit_test` entry
+  names with its fragment, on a line `- <test class FQCN>: ...` (the class lists of gate (c)) that
+  names no class of the recording's test class list, and on a `<Class>.md` without a record file.
+  **Every** record of
   the method is **excluded** from (a) and counts toward the 3% exclusion cap (records that are not
   captured count toward it). A compared `testFieldsAfter`
   field (post state `checked`) does not exempt a record, because the method is a Rust unit test

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Full gate: gates/ci.sh + D2 differential runner (ratchet) + unit-record runner hook.
 #   gates/full.sh [checkout-dir] [--bin PATH] [--baseline RATCHET.json] [-- extra d2_rust.py run args]
-# See gates/README_d2_rust.md.
+# Environment: D2_JOBS (parallel D2 compiles, read by gates/d2_rust.py run; default min(8, cpu
+# count); `-- --jobs N` wins over it), CARGO_BUILD_JOBS (default 4), CLOSURE_RS_BIN, D2_BASELINE,
+# D2_GATE_MODE=passing, FULL_SERIAL=1. See gates/README_d2_rust.md.
 set -uo pipefail
 DIR=""
 BIN="${CLOSURE_RS_BIN:-}"

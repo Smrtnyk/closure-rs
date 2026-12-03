@@ -28,7 +28,10 @@
 # (a)-(e) with the committed baseline gates/gate_0_2_ratchet.json (gates/lib/unit_gate02_ratchet.py)
 # and fails on
 #   - a replay failure, or another check of (a) or (d) that must always hold (rule 6, postcall schema,
-#     no-op and trace completeness, postcondition counts, processor identity, 30 ranked passes);
+#     no-op and trace completeness, postcondition counts, processor identity, 30 ranked passes); the
+#     postcall schema check covers every corpus/unit/postcall/ file and corpus/unit/rust_unit_tests/
+#     fragment, so an entry or line naming a test method or class the recording lacks (renamed or
+#     removed upstream) fails as stale;
 #   - a criterion that passes in the baseline (strictPassing) and fails now;
 #   - an unclassified post-call-assertion method, a record with unclassified post state, or an
 #     excluded ((a)) or unrepresentable ((e)) record that the baseline does not list (by method and
