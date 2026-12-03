@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/rhino/testing/AbstractStaticScope.java.
 
 use crate::TypeId;

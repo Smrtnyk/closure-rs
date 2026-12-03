@@ -29,7 +29,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/CrossChunkCodeMotion.java,
 //   src/com/google/javascript/jscomp/CrossChunkMethodMotion.java,
 //   src/com/google/javascript/jscomp/IdGenerator.java.
