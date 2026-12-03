@@ -1,10 +1,10 @@
 {
  "schema": 1,
- "golden": "ref-63bfd32d",
+ "golden": "ref-241c57c4",
  "corpus_sha256": "d75aaa581407d4e5486557f493155b07cd12c199c5ed16a7c00158d90e1bee75",
  "complete": true,
  "filter": {},
- "binary_sha256": "4061beee829ce3e82c15e22d5405d607b536c337fdae17799286334ac6cd2a3f",
+ "binary_sha256": "96b94250a13a603d479e3785d204031f08b393ac8e274e421cabae7b7d47d55b",
  "counts": {
   "ws": {
    "pass": 2085,

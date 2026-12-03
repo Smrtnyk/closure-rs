@@ -3,13 +3,13 @@
  "doc": "corpus/d2/FORMAT.md; fetched and verified by scripts/fetch_d2.sh",
  "generated_by": "corpus/d2/validate/finalize.py (D2 corpus validation)",
  "reference": {
-  "commit": "6915e903bdde4aa2144d1f549abcc633e22bdf85",
-  "jar": "build/reference-v20261130/closure-compiler.jar",
-  "jar_sha256": "63bfd32dee7b1717ce7489a559bdd6c1b644c8920e2e9426b91fa16ab9d19600"
+  "commit": "89e9466d93386dd30793ecafb547fef221d09b0e",
+  "jar": "build/reference-v20261201/closure-compiler.jar",
+  "jar_sha256": "241c57c4f51e525073e75e0d88b4c4181410d8a9ecf84206eb67953aa6e1091f"
  },
  "golden": {
-  "root": "corpus-cache/d2/_golden/ref-63bfd32d",
-  "jar_sha256": "63bfd32dee7b1717ce7489a559bdd6c1b644c8920e2e9426b91fa16ab9d19600"
+  "root": "corpus-cache/d2/_golden/ref-241c57c4",
+  "jar_sha256": "241c57c4f51e525073e75e0d88b4c4181410d8a9ecf84206eb67953aa6e1091f"
  },
  "cases": {
   "path": "corpus/d2/cases.jsonl",
