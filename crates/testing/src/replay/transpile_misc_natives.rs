@@ -67,6 +67,7 @@ use crate::{
 use closure_jscomp::{
     compiler_pass::CompilerPass,
     es6_for_of_converter::Es6ForOfConverter,
+    es6_normalize_classes::Es6NormalizeClasses,
     es6_rewrite_block_scoped_declaration::Es6RewriteBlockScopedDeclaration,
     es6_rewrite_block_scoped_function_declaration::Es6RewriteBlockScopedFunctionDeclaration,
     es7_rewrite_exponential_operator::Es7RewriteExponentialOperator,
@@ -744,10 +745,13 @@ fn instrument_async_context_test_helpers(
     _args: Vec<DslValue>,
 ) -> Result<DslValue, Throwable> {
     // private boolean instrumentAwait = true;
+    // private boolean normalizeClasses = false;
     let mut fields = IndexMap::<_, _>::default();
     let mut field_types = IndexMap::<_, _>::default();
     fields.insert("instrumentAwait".to_string(), DslValue::Bool(true));
     field_types.insert("instrumentAwait".to_string(), "boolean".to_string());
+    fields.insert("normalizeClasses".to_string(), DslValue::Bool(false));
+    field_types.insert("normalizeClasses".to_string(), "boolean".to_string());
     Ok(DslValue::Object(Rc::new(RefCell::new(Object {
         class: INSTRUMENT_ASYNC_CONTEXT_TEST_HELPERS.into(),
         fields,
@@ -784,23 +788,21 @@ fn instrument_async_context_test_get_processor(
             "InstrumentAsyncContextTest_Helpers$GetProcessor#getProcessor arguments".into(),
         ));
     };
-    // The lambda reads the outer instance's instrumentAwait field; it is fixed before the
-    // processor runs.
-    let instrument_await = match this.borrow().fields.get("this$0") {
-        Some(DslValue::Object(outer)) => match outer.borrow().fields.get("instrumentAwait") {
-            Some(DslValue::Bool(value)) => *value,
-            _ => {
-                return Err(Throwable::HarnessError(
-                    "InstrumentAsyncContextTest_Helpers#instrumentAwait".into(),
-                ));
-            }
+    // The lambda reads the outer instance's instrumentAwait field; it and normalizeClasses are
+    // fixed before the processor runs.
+    let outer_field = |name: &str| match this.borrow().fields.get("this$0") {
+        Some(DslValue::Object(outer)) => match outer.borrow().fields.get(name) {
+            Some(DslValue::Bool(value)) => Ok(*value),
+            _ => Err(Throwable::HarnessError(format!(
+                "InstrumentAsyncContextTest_Helpers#{name}"
+            ))),
         },
-        _ => {
-            return Err(Throwable::HarnessError(
-                "InstrumentAsyncContextTest_Helpers$GetProcessor outer instance".into(),
-            ));
-        }
+        _ => Err(Throwable::HarnessError(
+            "InstrumentAsyncContextTest_Helpers$GetProcessor outer instance".into(),
+        )),
     };
+    let instrument_await = outer_field("instrumentAwait")?;
+    let normalize_classes = outer_field("normalizeClasses")?;
     let mut optimizer = PhaseOptimizer::new(&compiler.borrow(), None);
     // makePassFactory(
     //     "injectTranspilationRuntimeLibraries",
@@ -815,6 +817,15 @@ fn instrument_async_context_test_get_processor(
             }))
             .build(),
     );
+    if normalize_classes {
+        // makePassFactory("es6NormalizeClasses", Es6NormalizeClasses::new)
+        optimizer.add_one_time_pass(
+            PassFactory::builder()
+                .set_name("es6NormalizeClasses")
+                .set_internal_factory(Arc::new(|c| Box::new(Es6NormalizeClasses::new(c))))
+                .build(),
+        );
+    }
     // makePassFactory(
     //     "instrumentAsyncContext", (c) -> new InstrumentAsyncContext(compiler, instrumentAwait))
     optimizer.add_one_time_pass(
