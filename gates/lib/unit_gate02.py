@@ -1470,6 +1470,71 @@ def load_postcall(c):
     return out, errs
 
 
+def stale_postcall_entries(entries_by_file, used, recorded_methods):
+    """Errors for the entries of corpus/unit/postcall/ that classify nothing: entries_by_file
+    {class: {(recordClass, method): entry}} holds every postcall file, used the (class, recordClass,
+    method) the audit matched to a flagged method or to a record with unclassified post state, and
+    recorded_methods(class) the {(recordClass, method without parameters)} of the class's records.
+    An entry whose method has no record is stale (upstream renamed or removed the test method)."""
+    errs = []
+    for c in sorted(entries_by_file):
+        extra = sorted(k for k in entries_by_file[c] if (c, *k) not in used)
+        have = recorded_methods(c) if extra else set()
+        for fq, m in extra:
+            if (fq, m) in have:
+                errs.append(f"{c}: entry {fq}#{m} names a method that is neither flagged by the scan nor has unclassified post state")
+            else:
+                errs.append(f"{c}: entry {fq}#{m} is stale: the method has no record in {c}.jsonl.gz (renamed or "
+                            f"removed upstream?); rename or drop the entry")
+    return errs
+
+
+# Lines of corpus/unit/rust_unit_tests/*.md that name a test: `- <Class>#<method>: ...` (the Rust unit
+# test of a rust_unit_test entry) and `- <test class FQCN>: ...` (a class (c) reads as listed in
+# RUST_UNIT_TESTS.md; the same pattern as there).
+FRAG_METHOD_LINE = re.compile(r"^- ([\w$]+)#([^:\s]+):")
+FRAG_CLASS_LINE = re.compile(r"^- ([\w.$]+):")
+
+
+def stale_fragment_lines(frag_dir, postcall_dir, rec_dir, test_classes):
+    """Errors for the corpus/unit/rust_unit_tests/ fragments that go stale like postcall entries when
+    upstream renames or removes a test: a method line that no rust_unit_test entry of postcall_dir names
+    with this fragment, a class line naming a class that is not in test_classes (the recording's test
+    class list), and a per-class fragment <Class>.md (not _*.md) without a record file <Class>.jsonl.gz."""
+    named = set()
+    for fn in sorted(os.listdir(postcall_dir)) if os.path.isdir(postcall_dir) else []:
+        if not fn.endswith(".json"):
+            continue
+        try:
+            d = jload(os.path.join(postcall_dir, fn))
+        except Exception:  # noqa  (load_postcall reports an unreadable file)
+            continue
+        for x in (d.get("methods") if isinstance(d, dict) and isinstance(d.get("methods"), list) else []):
+            if isinstance(x, dict) and x.get("status") == "rust_unit_test" and isinstance(x.get("fragment"), str):
+                named.add((os.path.normpath(x["fragment"]), fn[:-5], x.get("method")))
+    errs = []
+    for fn in sorted(os.listdir(frag_dir)) if os.path.isdir(frag_dir) else []:
+        if not fn.endswith(".md"):
+            continue
+        rel = f"corpus/unit/rust_unit_tests/{fn}"
+        if not fn.startswith("_") and not os.path.exists(os.path.join(rec_dir, f"{fn[:-3]}.jsonl.gz")):
+            errs.append(f"{rel}: stale fragment: no record file {fn[:-3]}.jsonl.gz (class removed or renamed upstream?)")
+        with open(os.path.join(frag_dir, fn), encoding="utf-8") as f:
+            for no, line in enumerate(f, 1):
+                mm = FRAG_METHOD_LINE.match(line)
+                if mm:
+                    if (os.path.normpath(rel), mm.group(1), mm.group(2)) not in named:
+                        errs.append(f"{rel}:{no}: stale line '- {mm.group(1)}#{mm.group(2)}': no rust_unit_test entry "
+                                    f"in corpus/unit/postcall/{mm.group(1)}.json names it with this fragment (method "
+                                    f"renamed or removed upstream?); drop the line or restore the entry")
+                    continue
+                mm = FRAG_CLASS_LINE.match(line)
+                if mm and mm.group(1) not in test_classes:
+                    errs.append(f"{rel}:{no}: stale line '- {mm.group(1)}': not a test class of the recording "
+                                f"(removed or renamed upstream?); drop or rename the line")
+    return errs
+
+
 def post_call_audit(post_by_class, fails_by_class, marked):
     """Gate 0.2 (a): the static post-call-assertion scan (gates/lib/unit_postassert_scan.py) joined with
     the replay's post-call state and corpus/unit/postcall/<Class>.json (FORMAT.md). A flagged method is
@@ -1647,17 +1712,25 @@ def post_call_audit(post_by_class, fails_by_class, marked):
             else:
                 post_left.append({"class": c, "index": i, "method": x.get("method"), "why": x.get("reason", "")[:200]})
                 rut_recs.setdefault(c, {}).setdefault(i, "post-call state not captured (unclassified post state)")
-    # Entries naming a method that is neither flagged nor has unclassified post state: extra.
-    for c, es in entries_by_file.items():
-        for (fq, m) in es:
-            if (c, fq, m) not in used:
-                errors.append(f"{c}: entry {fq}#{m} names a method that is neither flagged by the scan nor has unclassified post state")
+    # Every postcall file, also of a class with no flagged method and no unclassified post state, is
+    # loaded before the extra-entry check: an entry naming a method that is neither flagged nor has
+    # unclassified post state (for example one upstream renamed or removed) is extra.
     if os.path.isdir(POSTCALL):
         for fn in sorted(os.listdir(POSTCALL)):
             if fn.endswith(".json"):
                 entries(fn[:-5])
                 if not os.path.exists(f"{REC}/{fn[:-5]}.jsonl.gz"):
                     errors.append(f"{fn}: no record file {fn[:-5]}.jsonl.gz")
+
+    def recorded_methods(c):
+        if not os.path.exists(f"{REC}/{c}.jsonl.gz"):
+            return set()  # reported above
+        return {(r["class"], r["method"].split("[")[0]) for r in recs(c)}
+
+    errors.extend(stale_postcall_entries(entries_by_file, used, recorded_methods))
+    with open(TEST_CLASSES) as f:
+        test_classes = {l.strip() for l in f if l.strip()}
+    errors.extend(stale_fragment_lines(RUST_FRAG, POSTCALL, REC, test_classes))
     st = collections_counter([r["status"] for r in rows])
     return {"methods": len(rows), "unclassified": len(unclassified), "unclassifiedList": unclassified[:300],
             "captured": st.get("captured", 0), "rustUnitTest": st.get("rust_unit_test", 0),
@@ -2735,6 +2808,11 @@ def cmd_report(opts=()):
     return rc
 
 
+def failure_text(f):
+    """A ratchet failure as the log and the report print it; a hard check's detail is prefixed with its name."""
+    return f"{f['key']}: {f['detail']}" if f["kind"] == "hard" else f["detail"]
+
+
 def log_ratchet(rr):
     if rr["holds"] is None:
         log(f"ratchet not evaluated: {rr['error']} ({rr['baseline']})")
@@ -2742,7 +2820,7 @@ def log_ratchet(rr):
         log(f"ratchet {'HOLDS' if rr['holds'] else 'FAILS'} against {rr['baseline']}: {len(rr['failures'])} "
             f"failures, {len(rr['resolved'])} resolved, {len(rr['gone'])} gone")
     for f in rr["failures"]:
-        print(f"  FAIL {f['detail']}", flush=True)
+        print(f"  FAIL {failure_text(f)}", flush=True)
     for k in ("resolved", "gone"):
         for x in rr[k][:50]:
             print(f"  {k} {x}", flush=True)
@@ -2776,7 +2854,7 @@ def ratchet_md(rr):
          f"{cur['postStateUnclassified']}; excluded records {cur['excluded']}; unrepresentable records "
          f"{cur['unrepresentable']}; failing (d) units {cur['dFailingUnits']}.", ""]
     if rr["failures"]:
-        L += [f"Failures ({len(rr['failures'])}):", ""] + [f"- {f['detail']}" for f in rr["failures"]] + [""]
+        L += [f"Failures ({len(rr['failures'])}):", ""] + [f"- {failure_text(f)}" for f in rr["failures"]] + [""]
     for k, what in (("resolved", "no longer failing, still in the corpus"), ("gone", "no longer recorded or measured")):
         if rr[k]:
             L += [f"Baseline entries {what} ({k}, {len(rr[k])}; not failures, `--update-baseline` drops them):", ""]
