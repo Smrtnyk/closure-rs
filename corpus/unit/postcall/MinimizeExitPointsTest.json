@@ -1,0 +1,14 @@
+{
+ "v": 1,
+ "class": "com.google.javascript.jscomp.MinimizeExitPointsTest",
+ "methods": [
+  {
+   "method": "testFoldDestructuringBlockScopedVariables_knownBug",
+   "status": "rust_unit_test",
+   "reason": "each of the 27 hooked test(js, expected) calls is wrapped in assertThrows(RuntimeException.class, ...) by assertUnnormalizedVarDestructuringFold, which asserts hasMessageThat().contains(\"Normalize constraints violated:\\nVar destructuring declaration rewritten\") and hasCauseThat().isInstanceOf(IllegalStateException.class). The record keeps the thrown RuntimeException's class and message (which replay compares), not Throwable.getCause(): the cause's class is part of the Java exception chain, which no snapshot key holds. The records' postCall carries compiler.accessorSummary, compiler.allowableFeatures and compiler.externProperties and no pass-level key. The Rust port checks the panic message for the same substring and for the internal-error wrapper around the pass's exception.",
+   "fragment": "corpus/unit/rust_unit_tests/MinimizeExitPointsTest.md",
+   "category": "exception",
+   "note": "Source lines 389-395 (helper) and 397-690 (27 records; b/589806379 knownBug, new in v20261130)."
+  }
+ ]
+}
