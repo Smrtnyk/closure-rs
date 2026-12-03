@@ -30,23 +30,27 @@ class RebaseTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
         self.old, self.new = os.path.join(t, "old"), os.path.join(t, "new")
-        # Old: A = [m1#0, m1#1, m2#0], B = [x#0, x#0 (a repeated key), y#0].
+        # Old: A = [m1#0, m1#1, m2#0], B = [x#0, x#0 (a repeated key), y#0], D = [d#0, d#1], E = [e#0].
         write_records(self.old, "A", [("m1", 0), ("m1", 1), ("m2", 0)])
         write_records(self.old, "B", [("x", 0), ("x", 0), ("y", 0)])
-        # New: A gains m0#0 in front (indexes shift), loses m2; B unchanged; C is new.
+        write_records(self.old, "D", [("d", 0), ("d", 1)])
+        write_records(self.old, "E", [("e", 0)])
+        # New: A gains m0#0 in front (indexes shift), loses method m2 (gone upstream); B unchanged; C is
+        # new; D's method d makes one call less (d#1 lost); class E is gone (gone upstream).
         write_records(self.new, "A", [("m0", 0), ("m1", 0), ("m1", 1)])
         write_records(self.new, "B", [("x", 0), ("x", 0), ("y", 0)])
         write_records(self.new, "C", [("z", 0)])
+        write_records(self.new, "D", [("d", 0)])
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_mapping_lost_and_new(self):
-        s = rb.rebase(["A[0]", "A[1]", "A[2]", "B[1]"], self.old, self.new)
-        self.assertEqual(s["mapped"], 3)
-        self.assertEqual(s["moved"], 2)  # A[0] -> A[1], A[1] -> A[2]; B[1] stays
-        self.assertEqual([x["id"] for x in s["lost"]], ["A[2]"])
-        self.assertEqual(s["lost"][0]["method"], "m2")
+    def test_mapping_gone_lost_and_new(self):
+        s = rb.rebase(["A[0]", "A[1]", "A[2]", "B[1]", "D[0]", "D[1]", "E[0]"], self.old, self.new)
+        self.assertEqual(s["mapped"], 4)
+        self.assertEqual(s["moved"], 2)  # A[0] -> A[1], A[1] -> A[2]; B[1] and D[0] stay
+        self.assertEqual([(x["id"], x["method"]) for x in s["goneUpstream"]], [("A[2]", "m2"), ("E[0]", "e")])
+        self.assertEqual([(x["id"], x["method"], x["call"]) for x in s["lost"]], [("D[1]", "d", 1)])
         self.assertEqual(s["new"], ["A[0]", "C[0]"])
         self.assertNotIn("regressed", s)
 
@@ -69,9 +73,17 @@ class RebaseTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(rb.main(args + ["--new-ratchet", new_r]), 0)
         self.assertEqual(json.loads(out.getvalue())["stillPassing"], 2)
-        write_ratchet(old_r, ["A[2]"])
+        write_ratchet(old_r, ["A[2]", "E[0]"])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(rb.main(args), 0)  # A[2] (m2) and E[0] (class E) are gone upstream: reported only
+        o = json.loads(out.getvalue())
+        self.assertEqual((o["goneUpstreamCount"], o["lostCount"]), (2, 0))
+        write_ratchet(old_r, ["A[2]", "D[1]"])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(rb.main(args), 1)  # D[1] is lost: method d is still recorded
+        o = json.loads(out.getvalue())
+        self.assertEqual((o["goneUpstreamCount"], o["lostCount"]), (1, 1))
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(rb.main(args), 1)  # A[2] (m2) is lost
             self.assertEqual(rb.main(args + ["--allow-lost"]), 0)
         write_ratchet(new_r, ["A[1]"])
         write_ratchet(old_r, ["A[1]"])  # old A[1] = m1#1 = new A[2], which no longer passes

@@ -7,16 +7,20 @@ another reference moves those indexes. This script maps every id the old ratchet
 its record key (class, method, call) through the OLD record files, finds that key in the NEW record
 files (the key scripts/unit_regress_check.py matches records by; equal keys in one file pair up in
 file order) and reports:
-  lost        old passing records whose key is no longer recorded (test removed or renamed upstream)
-  regressed   (with --new-ratchet) old passing records whose new id does not pass in the new run
-  new         records of the new recording whose key the old recording did not have
-  gained      (with --new-ratchet) new passing ids that were not passing before
+  goneUpstream  old passing records whose test method (record file and method) the new recording no
+                longer has: upstream removed or renamed the test; reported, never a failure
+  lost          old passing records whose method is still recorded but whose key is not (the method
+                makes fewer hooked calls in the new recording)
+  regressed     (with --new-ratchet) old passing records whose new id does not pass in the new run
+  new           records of the new recording whose key the old recording did not have
+  gained        (with --new-ratchet) new passing ids that were not passing before
 
   python3 scripts/unit_ratchet_rebase.py --old-ratchet gates/unit_ratchet.json \\
       --old-records OLD_DIR --new-records NEW_DIR [--new-ratchet NEW_RATCHET.json] [--allow-lost]
 
-Prints a JSON summary (lists cut to 50 entries). Exit 0 = nothing regressed and nothing lost
-(--allow-lost: lost records are reported only), 1 = otherwise, 2 = bad input.
+Prints a JSON summary (lists cut to 50 entries, each with a <list>Count). Exit 0 = nothing regressed
+and nothing lost (records gone upstream are reported only; --allow-lost: lost records too), 1 =
+otherwise, 2 = bad input.
 """
 from __future__ import annotations
 
@@ -79,7 +83,8 @@ def rebase(old_passing: list[str], old_records: str, new_records: str,
     new_keys = {c: record_keys(new_records, c) for c in classes(new_records)}
     new_index = {k: f"{c}[{i}]" for c, ks in new_keys.items() for i, k in enumerate(ks)}
     old_all = {k for ks in old_keys.values() for k in ks}
-    mapped, lost = {}, []
+    new_methods = {k[:2] for ks in new_keys.values() for k in ks}  # (record file, method)
+    mapped, lost, gone = {}, [], []
     for rid in old_passing:
         c, i = parse_id(rid)
         ks = old_keys.get(c, [])
@@ -89,9 +94,9 @@ def rebase(old_passing: list[str], old_records: str, new_records: str,
         if k in new_index:
             mapped[rid] = new_index[k]
         else:
-            lost.append({"id": rid, "class": c, "method": k[1], "call": k[2]})
+            (lost if k[:2] in new_methods else gone).append({"id": rid, "class": c, "method": k[1], "call": k[2]})
     new = sorted((rid for k, rid in new_index.items() if k not in old_all), key=sort_key)
-    s = {"oldPassing": len(old_passing), "mapped": len(mapped), "lost": lost, "new": new,
+    s = {"oldPassing": len(old_passing), "mapped": len(mapped), "goneUpstream": gone, "lost": lost, "new": new,
          "moved": sum(1 for a, b in mapped.items() if a != b)}
     if new_passing is not None:
         now = set(new_passing)
@@ -118,7 +123,7 @@ def main(argv=None) -> int:
     s = rebase(load_passing(a.old_ratchet), a.old_records, a.new_records,
                load_passing(a.new_ratchet) if a.new_ratchet else None)
     out = dict(s)
-    for k in ("lost", "new", "regressed", "gained"):
+    for k in ("goneUpstream", "lost", "new", "regressed", "gained"):
         if k in out:
             out[k + "Count"] = len(out[k])
             out[k] = out[k][:50]

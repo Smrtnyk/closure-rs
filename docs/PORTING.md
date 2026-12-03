@@ -386,7 +386,7 @@ the D2 worklist on a sample (partial runs, for trying the command out).
 | `unit-jars` | the recording jars, into the work directory | `scripts/unit_bazel_build.sh` |
 | `unit-record` | records every test class against the new reference, into the work directory | `scripts/unit_record_all.sh` |
 | `unit-install` | copies the new records into `corpus/unit/records` (the old ones stay in the work directory) and regenerates what derives from them: the CompilerOptions fixtures of the new reference (`corpus/unit/options_defaults.json`, `crates/jscomp/tests/data/compiler_options_*.json`), then the corpus counts the tests pin and the docs quote (`crates/testing/tests/data/corpus_counts.tsv` and `record_counts.tsv`, `corpus/unit/RECORDING.md`, `crates/testing/README.md`) | `scripts/unit_derive_expected_pipeline.py`, `scripts/unit_options_defaults.sh`, `scripts/unit_corpus_counts.py` |
-| `unit-worklist` | replays the records with the Rust runner and maps the unit ratchet across the re-recording: regressed, lost and new records (`unit-worklist.json`) | `unit_replay`, `scripts/unit_ratchet_rebase.py` |
+| `unit-worklist` | replays the records with the Rust runner and maps the unit ratchet across the re-recording: regressed, lost, gone-upstream and new records (`unit-worklist.json`) | `unit_replay`, `scripts/unit_ratchet_rebase.py` |
 | `d2-golden` | the D2 golden results of the new jar, next to the older ones | `gates/lib/golden_all.py` |
 | `d2-validate` | the final D2 corpus from them (`cases.jsonl`, `JAVA_FAILURES.md`, ...) | `corpus/d2/validate/` |
 | `d2-worklist` | the release binary against the new golden results, and the D2 ratchet rebased across them (`d2-worklist.txt`) | `gates/d2_rust.py run`, `check --rebase` |
@@ -502,6 +502,10 @@ By hand, a sync (each step names the scripts the command runs):
    license headers (`scripts/license_headers.py --apply`).
 5. Verifies the result as in §4: every unit record and D2 pair that matched before still matches
    (`scripts/unit_ratchet_rebase.py`, `gates/d2_rust.py check --rebase`) and the gate 0.2
-   ratchet holds (above), then moves the registry's `default` row to the new tag. The first npm
+   ratchet holds (above), then moves the registry's `default` row to the new tag.
+   `unit_ratchet_rebase.py` exits 1 for a record that is still recorded and no longer passes
+   (regressed), or whose method is still recorded but no longer makes that call (lost); the records
+   of a test method the new recording no longer has (upstream removed or renamed it) are listed as
+   gone upstream and do not fail it. The first npm
    release after the sync starts a new major version, `<YYYYMMDD>.0.0`
    ([README: Versioning](../README.md#versioning)).
