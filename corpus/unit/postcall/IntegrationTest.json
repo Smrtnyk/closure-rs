@@ -162,6 +162,42 @@
     "observed.output"
    ],
    "note": "After compile: no errors, no warnings, no TAGGED_TEMPLATELIT in the output, and compiler.toSource() holds the escaped <li> literal once and matches a pattern of the two calls sharing one template array: observed.errors, observed.warnings and observed.output (toSource of the output), which replay compares JSON-equal."
+  },
+  {
+   "method": "testAwaitInForAwaitDestructuringDefault_transpileToEs5",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 6622-6664 (1 record, api compile). After compile: no errors, no warnings, no AWAIT, YIELD, FOR_AWAIT_OF or DEFAULT_VALUE node in the compiled script root (compiler.getRoot().getLastChild()), and compiler.toSource() contains 'function f(', 'function gen(', 'asyncExecutePromiseGeneratorProgram' and 'createGenerator': observed.errors, observed.warnings and observed.output (toSource of that root), which replay compares JSON-equal; the absent tokens are output syntax (await, yield, for await, pattern defaults) that the exact output text fixes."
+  },
+  {
+   "method": "testAwaitInForAwaitDestructuringDefault_instrumentAsyncContext",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 6666-6705 (1 record, api compile). After compile: no errors, no warnings, one FOR_AWAIT_OF in the compiled script root whose head has no AWAIT and no DESTRUCTURING_LHS, whose body starts with an EXPR_RESULT of a CALL followed by a TRY whose block holds one AWAIT, and toSource() contains 'asyncContextStart' and 'await': observed.errors, observed.warnings and observed.output, which replay compares JSON-equal; the asserted node shape is the syntax of the output text (`for await (let g of e(a)) { d(); try { let {a:h = d(await e(b()))} = g; ... } finally {...} }`)."
+  },
+  {
+   "method": "testAwaitAndYieldInComputedParamProperty_reportsParseError",
+   "status": "captured",
+   "via": [
+    "observed.errors"
+   ],
+   "note": "Source lines 6707-6729 (2 records, api test_warning). After each test() call: lastCompiler.getErrors().get(0).description() contains '`await` is not allowed in formal parameter.' (record 0) and '`yield` is not allowed in formal parameter.' (record 1): observed.errors, which replay compares JSON-equal."
+  },
+  {
+   "method": "testAwaitInComputedClassFieldInitializer_reportsParseError",
+   "status": "captured",
+   "via": [
+    "observed.errors"
+   ],
+   "note": "Source lines 6731-6745 (1 record, api test_warning). After test(): lastCompiler.getErrors().get(0).description() contains 'await must be inside asynchronous function': observed.errors, which replay compares JSON-equal."
   }
  ],
  "note": "Classify round 2 batch 5 (v7 records). 19 flagged methods: 14 captured (observed.errors/warnings/output or outcome, which replay compares for integration records), 1 rust_unit_test (Node original-name properties of the output AST), 4 unclassified. The 4 assert neutral values on state no integration record holds: the v7 recording (harness round 2) writes postCall only for compiler_test_case records, so kind=integration records have no postCall snapshot (see pendingNeutralKey).",
