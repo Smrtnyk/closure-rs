@@ -339,6 +339,11 @@ fn test_helpers(_ctx: &mut Ctx, _args: Vec<DslValue>) -> Result<DslValue, Throwa
         fields.insert(name.to_string(), DslValue::Bool(false));
         field_types.insert(name.to_string(), "boolean".to_string());
     }
+    fields.insert("hasRegExpGlobalReferences".to_string(), DslValue::Null);
+    field_types.insert(
+        "hasRegExpGlobalReferences".to_string(),
+        "java.lang.Boolean".to_string(),
+    );
     Ok(DslValue::Object(Rc::new(RefCell::new(Object {
         class: TEST_HELPERS.into(),
         fields,
@@ -375,6 +380,14 @@ impl TestHelpersProcessor {
 impl CompilerPass for TestHelpersProcessor {
     // port: RemoveUnusedCodeTestHelpers#getProcessor (anonymous CompilerPass#process)
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        let has_reg_exp_global_references =
+            match self.outer.borrow().fields.get("hasRegExpGlobalReferences") {
+                Some(DslValue::Bool(value)) => Some(*value),
+                _ => None,
+            };
+        if let Some(value) = has_reg_exp_global_references {
+            compiler.set_has_reg_exp_global_references(value);
+        }
         RemoveUnusedCode::builder(compiler)
             .remove_local_vars(true)
             .remove_globals(self.field("removeGlobal"))

@@ -688,3 +688,68 @@ fn test_restore_cached_state_canonicalized_path_matching() {
         .build();
     assert!(std::panic::catch_unwind(|| s.restore_cached_state_from(&proto)).is_err());
 }
+fn panic_text(error: Box<dyn std::any::Any + Send>) -> String {
+    error
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_else(|| error.downcast_ref::<&str>().unwrap().to_string())
+}
+// port: SourceFileTest#testMakeWithNodeOnMissingOnDiskSourceFileDoesNotPanic
+#[test]
+fn test_make_with_node_on_missing_on_disk_source_file_does_not_panic() {
+    use closure_jscomp::{diagnostic_type::DiagnosticType, js_error::JSError};
+    use closure_rhino::{ir::IR, node::Ast};
+    let missing_sf = SourceFile::builder()
+        .with_original_path(
+            "third_party/java_src/jscomp/java/com/google/javascript/jscomp/js/es6/util/construct.js",
+        )
+        .with_path("/nonexistent/stage2/sandbox/es6/util/construct.js")
+        .with_kind(SourceKind::STRONG)
+        .build();
+
+    let mut ast = Ast::new();
+    let node = IR::string(&mut ast, "Reflect");
+    node.set_lineno_charno(&mut ast, 57, 25);
+    node.set_length(&mut ast, 7);
+    node.set_static_source_file(&mut ast, Some(std::sync::Arc::new(missing_sf)));
+
+    static DIAG: DiagnosticType = DiagnosticType::warning(
+        "JSC_INSUFFICIENT_OUTPUT_VERSION",
+        "feature {0} requires newer language_out",
+    );
+    let err = JSError::make(&ast, node, &DIAG, &["Reflect.setPrototypeOf"]);
+    assert_eq!(
+        err.get_source_name(),
+        Some(
+            "third_party/java_src/jscomp/java/com/google/javascript/jscomp/js/es6/util/construct.js"
+        )
+    );
+    assert_eq!(err.get_line_number(), 57);
+    assert_eq!(err.get_charno(), 25);
+    assert_eq!(err.get_length(), 7);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || err.get_node_source_offset(&ast)
+        ))
+        .is_err()
+    );
+}
+// port: SourceFileTest#testMissingOnDiskSourceFileGetLineOffsetPanicsFailFast
+#[test]
+fn test_missing_on_disk_source_file_get_line_offset_panics_fail_fast() {
+    let missing_sf = SourceFile::builder()
+        .with_original_path(
+            "third_party/java_src/jscomp/java/com/google/javascript/jscomp/js/es6/util/construct.js",
+        )
+        .with_path("/nonexistent/stage2/sandbox/es6/util/construct.js")
+        .with_kind(SourceKind::STRONG)
+        .build();
+
+    let ex = panic_text(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            missing_sf.get_line_offset(57)
+        }))
+        .unwrap_err(),
+    );
+    assert!(ex.contains("Expected line number between 1 and 1"), "{ex}");
+}

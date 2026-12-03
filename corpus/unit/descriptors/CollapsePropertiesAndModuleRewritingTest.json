@@ -1,5 +1,5 @@
 {
-  "source": "test/com/google/javascript/jscomp/CollapsePropertiesAndModuleRewritingTest.java getProcessor (lines 40-91), anonymous CompilerPass copied verbatim into CollapsePropertiesAndModuleRewritingTestHelpers",
+  "source": "test/com/google/javascript/jscomp/CollapsePropertiesAndModuleRewritingTest.java getProcessor (lines 40-99), anonymous CompilerPass copied verbatim into CollapsePropertiesAndModuleRewritingTestHelpers",
   "cases": [
     {
       "when": {},

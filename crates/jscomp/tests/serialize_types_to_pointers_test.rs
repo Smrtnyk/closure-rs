@@ -256,6 +256,45 @@ Foo.prototype.andMe;
     );
 }
 
+// port: SerializeTypesToPointersTest#serializesBackInferredAnonymousConstructorWithPrototypePropertyUuid
+#[test]
+fn serializes_back_inferred_anonymous_constructor_with_prototype_property_uuid() {
+    let mut t = SerializeTypesToPointersTest::set_up();
+    let src = t.parse_and_typecheck_files(&["/** @param {(undefined|function(new:?))=} ctor */
+function takeCtor(ctor) {}
+takeCtor(() => {});
+"]);
+
+    let mut serializer = t.create_serializer();
+    serializer.gather_types_on_ast(&mut t.compiler, src);
+
+    // JSTypeColorIdHasher hashes anonymous ObjectTypes using FarmHash64 over
+    // Marker.HAS_INSTANCE_TYPE plus each own property name. Because "prototype" is not referenced
+    // in the AST, it is omitted from ObjectTypeProto.ownProperties, so verifying the hashed
+    // ColorId UUID distinguishes a back-inferred constructor that materialized "prototype"
+    // (HAS_INSTANCE_TYPE + "prototype") from one that did not (HAS_INSTANCE_TYPE alone).
+    let expected_uuid: [u8; 8] = [0xfb, 0x97, 0x71, 0x18, 0xaa, 0x32, 0x68, 0x22];
+    let missing_prototype_uuid: [u8; 8] = [0xce, 0x4a, 0x16, 0x5a, 0xdb, 0x92, 0xfe, 0x1d];
+
+    let mut has_ctor_with_prototype_uuid = false;
+    let mut has_missing_prototype_uuid = false;
+    for type_proto in serializer.get_type_pool().unwrap().get_type_list() {
+        if !type_proto.has_object() {
+            continue;
+        }
+        let obj = type_proto.get_object();
+        let uuid = obj.get_uuid();
+        if obj.get_instance_type_count() > 0 && uuid == expected_uuid {
+            has_ctor_with_prototype_uuid = true;
+        }
+        if uuid == missing_prototype_uuid {
+            has_missing_prototype_uuid = true;
+        }
+    }
+    assert!(has_ctor_with_prototype_uuid);
+    assert!(!has_missing_prototype_uuid);
+}
+
 #[test]
 fn shadow_contributes_types_without_exposing_its_property_names() {
     let mut t = SerializeTypesToPointersTest::set_up();

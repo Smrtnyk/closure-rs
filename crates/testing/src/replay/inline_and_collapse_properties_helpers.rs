@@ -745,14 +745,6 @@ impl CompilerPass for ModuleRewritingProcessor {
                 }))
                 .build(),
         );
-        factories.maybe_add(
-            PassFactory::builder()
-                .set_name(pass_names::NORMALIZE)
-                .set_internal_factory(Arc::new(|x| {
-                    Box::new(Normalize::create_normalize_for_optimizations(x))
-                }))
-                .build(),
-        );
         TranspilationPasses::add_es6_module_pass(&mut factories, &CachedInstanceFactory::default());
         factories.maybe_add(
             PassFactory::builder()
