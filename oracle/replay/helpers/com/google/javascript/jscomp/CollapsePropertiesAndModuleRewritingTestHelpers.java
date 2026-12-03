@@ -4,8 +4,8 @@
  * the record's testFields by the DSL "outer" list. The method getProcessor below is copied
  * VERBATIM (without its @Override line, since the holder has no superclass) from
  * test/com/google/javascript/jscomp/CollapsePropertiesAndModuleRewritingTest.java
- * (closure-compiler commit 382240f):
- *   getProcessor (anonymous CompilerPass): lines 41-104
+ * (closure-compiler commit 89e9466):
+ *   getProcessor (anonymous CompilerPass): lines 41-99
  * The generated inner class Processor only delegates to the pass that getProcessor returns, so
  * the anonymous class keeps its captured `compiler` and its outer-instance field reads.
  * DSL name: CollapsePropertiesAndModuleRewritingTestHelpers.Processor
@@ -35,7 +35,7 @@ final class CollapsePropertiesAndModuleRewritingTestHelpers {
     }
   }
 
-  // ---- verbatim from CollapsePropertiesAndModuleRewritingTest.java lines 41-104 ----
+  // ---- verbatim from CollapsePropertiesAndModuleRewritingTest.java lines 41-99 ----
   protected CompilerPass getProcessor(final Compiler compiler) {
     return new CompilerPass() {
       final CompilerOptions options = compiler.getOptions();
@@ -57,11 +57,6 @@ final class CollapsePropertiesAndModuleRewritingTestHelpers {
                 .setRunInFixedPointLoop(true)
                 .setInternalFactory(
                     (x) -> new ModuleMapCreator(compiler, compiler.getModuleMetadataMap()))
-                .build());
-        factories.maybeAdd(
-            PassFactory.builder()
-                .setName(PassNames.NORMALIZE)
-                .setInternalFactory(Normalize::createNormalizeForOptimizations)
                 .build());
         TranspilationPasses.addEs6ModulePass(
             factories, new PreprocessorSymbolTable.CachedInstanceFactory());

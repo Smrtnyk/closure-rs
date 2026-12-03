@@ -32,7 +32,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/CompilerPass.java,
 //   src/com/google/javascript/jscomp/Es6NormalizeClasses.java,
 //   src/com/google/javascript/jscomp/InlineAndCollapseProperties.java,
@@ -742,14 +742,6 @@ impl CompilerPass for ModuleRewritingProcessor {
                     Box::new(ModuleMapCreator::new(closure_rhino::check_not_null!(
                         x.get_module_metadata_map().cloned()
                     )))
-                }))
-                .build(),
-        );
-        factories.maybe_add(
-            PassFactory::builder()
-                .set_name(pass_names::NORMALIZE)
-                .set_internal_factory(Arc::new(|x| {
-                    Box::new(Normalize::create_normalize_for_optimizations(x))
                 }))
                 .build(),
         );

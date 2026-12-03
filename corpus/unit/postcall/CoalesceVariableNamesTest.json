@@ -1,0 +1,14 @@
+{
+ "v": 1,
+ "class": "com.google.javascript.jscomp.CoalesceVariableNamesTest",
+ "methods": [
+  {
+   "method": "testCoalesceDeclarationsWithOptimizationColorsAndTypeValidation",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "Source lines 1785-1853 (1 record, api testInternal; record 70; 89e9466). With enableTypeCheck, replaceTypesWithColors and enableTypeInfoValidation, assertThrows(IllegalStateException) around test(...) and then hasMessageThat().contains(\"Color information missing\"): the record's outcome is that exception (class java.lang.IllegalStateException, assertion false, the AstValidator message), which replay compares status, class and message exactly."
+  }
+ ]
+}

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/AbstractCompiler.java.
 
 use crate::{compiler::Compiler, diagnostic_type::DiagnosticType};
@@ -36,6 +36,38 @@ impl AbstractCompiler {
     // port: AbstractCompiler#isFillFileName
     pub fn is_fill_file_name(file_name: &str) -> bool {
         file_name.ends_with(FILL_FILE_SUFFIX)
+    }
+    /// Whether `initJsTypeRegistry()` has initialized the `JSTypeRegistry` and it has not yet been
+    /// cleared.
+    // port: AbstractCompiler#hasJsTypeRegistry
+    pub fn has_js_type_registry(&self) -> bool {
+        self.get_js_type_registry_state() == JsTypeRegistryState::INITIALIZED
+    }
+}
+
+/// The lifecycle of the compiler's `JSTypeRegistry` and the type-checking helpers backed by it,
+/// `TypeValidator`, `ReverseAbstractInterpreter`, and `TypedScopeCreator`.
+// port: AbstractCompiler.JsTypeRegistryState
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JsTypeRegistryState {
+    /// Start of compilation; neither forward declarations nor the `JSTypeRegistry` have been
+    /// initialized.
+    #[default]
+    UNINITIALIZED,
+    /// Forward declarations are final, but the `JSTypeRegistry` has not been initialized.
+    FORWARD_DECLARATIONS_SET,
+    /// `initJsTypeRegistry()` has initialized the `JSTypeRegistry` and forward declarations are
+    /// final.
+    INITIALIZED,
+    /// The `JSTypeRegistry` is no longer available. Either `clearJSTypeRegistry()` was called
+    /// (e.g. by ConvertTypesToColors), or compilation was restored from a TypedAST or saved state
+    /// without a `JSTypeRegistry`.
+    CLEARED,
+}
+impl std::fmt::Display for JsTypeRegistryState {
+    /// Java's `Enum#toString`: the constant's name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
     }
 }
 

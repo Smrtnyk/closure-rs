@@ -30,7 +30,7 @@
  */
 // Ported from closure-rs' own Java oracle tooling:
 //   UnitRecorder.java (oracle/patches/0002-recording-hooks.patch).
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/Compiler.java.
 
 //! UnitRecorder's error and post-call projections, recomputed from live state.
@@ -738,14 +738,14 @@ fn compiler_snapshot_value(
                     message: Some("Can't ask for type mismatches before type checking.".into()),
                 });
             }
-            if c.is_type_registry_cleared() {
-                // Compiler#getTypeValidator's checkState: the validator was cleared with the
-                // registry (Compiler#clearJSTypeRegistry).
+            if !c.has_type_validator()
+                && let Some(message) = c.js_type_registry_lazy_initialization_error("TypeValidator")
+            {
+                // Compiler#getTypeValidator's checkCanLazilyInitializeJsTypeRegistry: e.g. the
+                // validator was cleared with the registry (Compiler#clearJSTypeRegistry).
                 return Err(Throwable::Exception {
                     class: "java.lang.IllegalStateException".into(),
-                    message: Some(
-                        "Attempted to re-initialize TypeValidator after it had been cleared".into(),
-                    ),
+                    message: Some(message),
                 });
             }
             let mismatches = c.get_type_mismatches();

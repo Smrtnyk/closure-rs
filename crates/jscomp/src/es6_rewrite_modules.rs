@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/Es6RewriteModules.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -135,7 +135,7 @@ fn string_value_of(s: Option<&str>) -> &str {
 // port: Es6RewriteModules
 pub struct Es6RewriteModules {
     ast_factory: AstFactory,
-    unknown_type: TypeId,
+    unknown_type: Option<TypeId>,
 
     preprocessor_symbol_table: Option<Arc<Mutex<PreprocessorSymbolTable>>>,
 
@@ -214,9 +214,15 @@ impl Es6RewriteModules {
     ) -> Self {
         let module_metadata_map = check_not_null!(module_metadata_map);
         let ast_factory = compiler.create_ast_factory();
-        let unknown_type = compiler
-            .get_type_registry()
-            .get_native_type(JSTypeNative::UNKNOWN_TYPE);
+        let unknown_type = if ast_factory.is_adding_types() {
+            Some(
+                compiler
+                    .get_type_registry()
+                    .get_native_type(JSTypeNative::UNKNOWN_TYPE),
+            )
+        } else {
+            None
+        };
         Self {
             ast_factory,
             unknown_type,
@@ -956,7 +962,7 @@ impl Es6RewriteModules {
             // The missing namespace presumably does not have a corresponding type defined in the
             // scope. Use the unknownType instead of asking ModuleRenaming to look up the type.
             let global_name = ModuleRenaming::get_global_name(compiler, metadata, goog_namespace);
-            return GlobalizedModuleName::create_from_name(global_name, Some(self.unknown_type));
+            return GlobalizedModuleName::create_from_name(global_name, self.unknown_type);
         }
         let scope = match self.global_typed_scope {
             Some(scope) => GlobalTypedScope::Some(compiler, scope),

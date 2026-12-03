@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/Compiler.java.
 
 #![allow(
@@ -194,6 +194,7 @@ pub struct Compiler {
     /// `QueueingOldRhinoErrorReporter`).
     queued_type_registry_errors: Arc<crate::rhino_error_reporter::JSErrorQueue>,
     forward_declared_types: Arc<std::sync::Mutex<ForwardDeclaredTypes>>,
+    js_type_registry_state: crate::abstract_compiler::JsTypeRegistryState,
     type_checking_has_run: bool,
     color_registry: Option<Arc<closure_rhino::jscomp_colors::color_registry::ColorRegistry>>,
     abstract_interpreter:
@@ -352,6 +353,7 @@ impl Compiler {
             forward_declared_types: Arc::new(
                 std::sync::Mutex::new(ForwardDeclaredTypes::default()),
             ),
+            js_type_registry_state: crate::abstract_compiler::JsTypeRegistryState::UNINITIALIZED,
             type_checking_has_run: false,
             color_registry: None,
             abstract_interpreter: None,
@@ -514,6 +516,8 @@ impl Compiler {
                 values: closure_rhino::fast_hash::IndexSet::<_>::default(),
                 all_types: true,
             }));
+            self.js_type_registry_state =
+                crate::abstract_compiler::JsTypeRegistryState::FORWARD_DECLARATIONS_SET;
         }
         self.init_warnings_guard(self.get_options().get_warnings_guard().clone());
         if self.is_debug_logging_enabled() {
@@ -4553,6 +4557,7 @@ impl Compiler {
     }
     // port: Compiler#clearJSTypeRegistry
     pub fn clear_js_type_registry(&mut self) {
+        self.js_type_registry_state = crate::abstract_compiler::JsTypeRegistryState::CLEARED;
         // Rust-only: the typed scopes outlive the registry, which held their arena.
         if let Some(arena) = self
             .type_registry
@@ -4565,6 +4570,7 @@ impl Compiler {
         }
         self.type_validator = None;
         self.abstract_interpreter = None;
+        self.clear_typed_scope_creator();
         // Rust-only (performance divergence): reclaim typed-scope arena memory once type checking
         // has finished and no live typed scope or creator remains.
         if self.typed_scope_creator.is_none()
@@ -4578,9 +4584,93 @@ impl Compiler {
             self.typed_scope_mirror = Vec::new();
         }
     }
-    // port: Compiler#isTypeRegistryCleared
-    pub fn is_type_registry_cleared(&self) -> bool {
-        self.type_checking_has_run && self.type_registry.is_none()
+    // port: Compiler#getJsTypeRegistryState
+    pub fn get_js_type_registry_state(&self) -> crate::abstract_compiler::JsTypeRegistryState {
+        self.js_type_registry_state
+    }
+    /// Initializes the `JSTypeRegistry` and moves to `JsTypeRegistryState::INITIALIZED`. Must be
+    /// called at most once.
+    // port: Compiler#initJsTypeRegistry
+    pub fn init_js_type_registry(&mut self) {
+        use crate::abstract_compiler::JsTypeRegistryState;
+        closure_rhino::check_state!(
+            self.js_type_registry_state == JsTypeRegistryState::UNINITIALIZED
+                || self.js_type_registry_state == JsTypeRegistryState::FORWARD_DECLARATIONS_SET,
+            "initJsTypeRegistry() called in JsTypeRegistryState %s",
+            self.js_type_registry_state
+        );
+        closure_rhino::check_state!(
+            self.options.is_some(),
+            "initOptions() must be called before initJsTypeRegistry()"
+        );
+        closure_rhino::check_state!(
+            !self.has_type_checking_run(),
+            "Cannot initialize JsTypeRegistry after type checking has run"
+        );
+        // TODO(b/585633199) - assert that these are null.
+        if self.type_registry.is_none() {
+            self.create_type_registry();
+        }
+        if self.type_validator.is_none() {
+            self.type_validator = Some(std::sync::Arc::new(
+                crate::type_validator::TypeValidator::new(self),
+            ));
+        }
+        if self.abstract_interpreter.is_none() {
+            let interpreter = self.get_reverse_abstract_interpreter();
+            self.abstract_interpreter = Some(interpreter);
+        }
+        if self.typed_scope_creator.is_none() {
+            self.typed_scope_creator =
+                Some(crate::typed_scope_creator::TypedScopeCreator::new(self));
+        }
+        self.js_type_registry_state = JsTypeRegistryState::INITIALIZED;
+    }
+    /// Verifies that it is still valid to lazily create the `JSTypeRegistry` or one of its
+    /// dependent helpers before `initJsTypeRegistry()` has been called.
+    // port: Compiler#checkCanLazilyInitializeJsTypeRegistry
+    fn check_can_lazily_initialize_js_type_registry(&self, object_name: &str) {
+        if let Some(message) = self.js_type_registry_lazy_initialization_error(object_name) {
+            panic!("{message}");
+        }
+    }
+    /// Rust-only: the message of the first check of `checkCanLazilyInitializeJsTypeRegistry` that
+    /// fails (each a `checkState`), or `None` when all pass; the unit recorder reports it as the
+    /// `IllegalStateException` Java throws.
+    pub fn js_type_registry_lazy_initialization_error(&self, object_name: &str) -> Option<String> {
+        use crate::abstract_compiler::JsTypeRegistryState;
+        use closure_rhino::jscomp_base::guava_format;
+        if !(self.js_type_registry_state == JsTypeRegistryState::UNINITIALIZED
+            || self.js_type_registry_state == JsTypeRegistryState::FORWARD_DECLARATIONS_SET)
+        {
+            return Some(guava_format(
+                "%s is not available in JsTypeRegistryState %s",
+                &[
+                    object_name.to_string(),
+                    self.js_type_registry_state.to_string(),
+                ],
+            ));
+        }
+        if self.has_type_checking_run() {
+            return Some(guava_format(
+                "Attempted to re-initialize %s after it had been cleared",
+                &[object_name.to_string()],
+            ));
+        }
+        if self.get_life_cycle_stage().has_color_and_simplified_jsdoc() {
+            return Some(guava_format(
+                "Attempted to initialize %s in life cycle stage %s, after JSTypes would have been converted to optimization colors",
+                &[
+                    object_name.to_string(),
+                    format!("{:?}", self.get_life_cycle_stage()),
+                ],
+            ));
+        }
+        None
+    }
+    /// Rust-only: whether the `typeValidator` field is set.
+    pub fn has_type_validator(&self) -> bool {
+        self.type_validator.is_some()
     }
     // port: Compiler#getTypeRegistry
     pub fn get_type_registry(&mut self) -> &mut closure_jstype::JSTypeRegistry {
@@ -4599,23 +4689,31 @@ impl Compiler {
 
     #[cold]
     fn initialize_type_registry(&mut self) {
-        assert!(
-            !self.has_type_checking_run(),
-            "Attempted to re-initialize JSTypeRegistry after it had been cleared"
-        );
-        // oldErrorReporter = RhinoErrorReporter.forOldRhino(this)
-        let old_error_reporter = crate::rhino_error_reporter::QueueingOldRhinoErrorReporter::new(
-            Arc::clone(&self.queued_type_registry_errors),
-        );
-        let mut registry = closure_jstype::JSTypeRegistry::new_with_shared_forward_declared_types(
-            &mut self.ast,
-            Box::new(old_error_reporter),
-            self.forward_declared_types.clone(),
-        );
+        self.check_can_lazily_initialize_js_type_registry("JSTypeRegistry");
+        self.create_type_registry();
+    }
+
+    /// Rust-only: `typeRegistry = new JSTypeRegistry(oldErrorReporter, forwardDeclaredTypes)`, the
+    /// creation `getTypeRegistry` and `initJsTypeRegistry` share.
+    fn create_type_registry(&mut self) {
+        let mut registry = self.new_type_registry();
         // Rust-only (performance divergence): the registry holds the typed scope arena while it
         // exists, so that its scope views read it through the registry (see `TypedScopeArena`).
         registry.set_scope_storage(Some(Box::new(std::mem::take(&mut self.typed_scope_arena))));
         self.type_registry = Some(registry);
+    }
+
+    /// Rust-only: `new JSTypeRegistry(oldErrorReporter, forwardDeclaredTypes)`.
+    fn new_type_registry(&mut self) -> closure_jstype::JSTypeRegistry {
+        // oldErrorReporter = RhinoErrorReporter.forOldRhino(this)
+        let old_error_reporter = crate::rhino_error_reporter::QueueingOldRhinoErrorReporter::new(
+            Arc::clone(&self.queued_type_registry_errors),
+        );
+        closure_jstype::JSTypeRegistry::new_with_shared_forward_declared_types(
+            &mut self.ast,
+            Box::new(old_error_reporter),
+            self.forward_declared_types.clone(),
+        )
     }
 
     /// Rust-only: the type registry if it was made (no report of queued errors, no creation).
@@ -4724,10 +4822,7 @@ impl Compiler {
         &mut self,
     ) -> &mut crate::typed_scope_creator::TypedScopeCreator {
         if self.typed_scope_creator.is_none() {
-            assert!(
-                !self.has_type_checking_run(),
-                "Attempted to re-initialize TypedScopeCreator after it had been cleared"
-            );
+            self.check_can_lazily_initialize_js_type_registry("TypedScopeCreator");
             self.typed_scope_creator =
                 Some(crate::typed_scope_creator::TypedScopeCreator::new(self));
         }
@@ -4771,6 +4866,7 @@ impl Compiler {
     ) -> std::sync::Arc<dyn crate::reverse_abstract_interpreter::ReverseAbstractInterpreter> {
         use crate::chainable_reverse_abstract_interpreter::ChainableReverseAbstractInterpreter;
         if self.abstract_interpreter.is_none() {
+            self.check_can_lazily_initialize_js_type_registry("ReverseAbstractInterpreter");
             let mut interpreter: std::sync::Arc<dyn ChainableReverseAbstractInterpreter> =
                 crate::semantic_reverse_abstract_interpreter::SemanticReverseAbstractInterpreter::new(
                     self.get_type_registry(),
@@ -4800,10 +4896,7 @@ impl Compiler {
     // port: Compiler#getTypeValidator
     pub fn get_type_validator(&mut self) -> std::sync::Arc<crate::type_validator::TypeValidator> {
         if self.type_validator.is_none() {
-            assert!(
-                !self.has_type_checking_run(),
-                "Attempted to re-initialize TypeValidator after it had been cleared"
-            );
+            self.check_can_lazily_initialize_js_type_registry("TypeValidator");
             self.type_validator = Some(std::sync::Arc::new(
                 crate::type_validator::TypeValidator::new(self),
             ));
@@ -5466,9 +5559,17 @@ impl Compiler {
     }
     // port: Compiler#buildKnownSymbolTable
     pub fn build_known_symbol_table(&mut self) -> crate::symbol_table::SymbolTable {
-        self.get_type_registry();
-        let mut symbol_table =
-            crate::symbol_table::SymbolTable::new(self, self.type_registry.as_ref().unwrap());
+        let new_registry = if self.type_registry.is_none() {
+            Some(self.new_type_registry())
+        } else {
+            None
+        };
+        let mut symbol_table = crate::symbol_table::SymbolTable::new(
+            self,
+            self.type_registry
+                .as_ref()
+                .unwrap_or_else(|| new_registry.as_ref().unwrap()),
+        );
         let externs = self.externs_root.unwrap();
         let js = self.js_root.unwrap();
         if let Some(creator) = &self.typed_scope_creator {
@@ -5674,6 +5775,7 @@ impl Compiler {
         self.set_life_cycle_stage(
             crate::abstract_compiler::LifeCycleStage::COLORS_AND_SIMPLIFIED_JSDOC,
         );
+        self.js_type_registry_state = crate::abstract_compiler::JsTypeRegistryState::CLEARED;
         // To speed up builds that don't run type-based optimizations, skip type deserialization
         let deserialize_types = self.get_options().requires_types_for_optimization();
         let resolve_source_map_annotations =
@@ -6014,6 +6116,8 @@ impl Compiler {
             compiler_state.get_allowable_features_list(),
         ));
         self.type_checking_has_run = compiler_state.get_type_checking_has_run();
+        // The JSTypeRegistry is not present when restoring from saved compiler state.
+        self.js_type_registry_state = crate::abstract_compiler::JsTypeRegistryState::CLEARED;
         self.script_node_by_filename.lock().unwrap().clear();
         self.has_reg_exp_global_references = compiler_state.get_has_reg_exp_global_references();
 

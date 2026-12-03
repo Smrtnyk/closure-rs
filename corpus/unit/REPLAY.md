@@ -431,7 +431,7 @@ Descriptors: 256.
 | `CheckUnusedPrivatePropertiesInPolymerElementTest_Helpers.GetProcessorHost` | `oracle/replay/helpers/com/google/javascript/jscomp/CheckUnusedPrivatePropertiesInPolymerElementTest_Helpers.java` | 34 | (see file header) | CheckUnusedPrivatePropertiesInPolymerElementTest |
 | `ClosureUnawarePhaseOptimizerTest_Helpers` | `oracle/replay/helpers/com/google/javascript/jscomp/ClosureUnawarePhaseOptimizerTest_Helpers.java` | 199 | (see file header) | ClosureUnawarePhaseOptimizerTest |
 | `CoalesceVariableNamesTest_Helpers.GetProcessor` | `oracle/replay/helpers/com/google/javascript/jscomp/CoalesceVariableNamesTest_Helpers.java` | 33 | (see file header) | CoalesceVariableNamesTest |
-| `CollapsePropertiesAndModuleRewritingTestHelpers.Processor` | `oracle/replay/helpers/com/google/javascript/jscomp/CollapsePropertiesAndModuleRewritingTestHelpers.java` | 103 | (see file header) | CollapsePropertiesAndModuleRewritingTest |
+| `CollapsePropertiesAndModuleRewritingTestHelpers.Processor` | `oracle/replay/helpers/com/google/javascript/jscomp/CollapsePropertiesAndModuleRewritingTestHelpers.java` | 98 | (see file header) | CollapsePropertiesAndModuleRewritingTest |
 | `CollapsePropertiesTestHelpers.Processor` | `oracle/replay/helpers/com/google/javascript/jscomp/CollapsePropertiesTestHelpers.java` | 56 | (see file header) | CollapsePropertiesTest |
 | `CreateSyntheticBlocksTest_Helpers.GetProcessor` | `oracle/replay/helpers/com/google/javascript/jscomp/CreateSyntheticBlocksTest_Helpers.java` | 52 | (see file header) | CreateSyntheticBlocksTest |
 | `CrossChunkReferenceCollectorTest_Helpers` | `oracle/replay/helpers/com/google/javascript/jscomp/CrossChunkReferenceCollectorTest_Helpers.java` | 27 | (see file header) | CrossChunkReferenceCollectorTest |
@@ -527,7 +527,7 @@ Descriptors: 256.
 | `ReferenceCollectorTest_Helpers.VarFilter_testBehavior_afterVisitNode_nullReferenceWhenRejectedByVarFilter` | `oracle/replay/helpers/com/google/javascript/jscomp/ReferenceCollectorTest_Helpers.java` | 641 | (see file header) | ReferenceCollectorTest |
 | `RemoveUnnecessarySyntheticExternsTest_Helpers` | `oracle/replay/helpers/com/google/javascript/jscomp/RemoveUnnecessarySyntheticExternsTest_Helpers.java` | 139 | (see file header) | RemoveUnnecessarySyntheticExternsTest |
 | `RemoveUnusedCodeNameAnalyzerTest_Helpers.MarkNoSideEffectCallsAndRemoveUnusedCodeRunner` | `oracle/replay/helpers/com/google/javascript/jscomp/RemoveUnusedCodeNameAnalyzerTest_Helpers.java` | 40 | (see file header) | RemoveUnusedCodeNameAnalyzerTest |
-| `RemoveUnusedCodeTestHelpers.Processor` | `oracle/replay/helpers/com/google/javascript/jscomp/RemoveUnusedCodeTestHelpers.java` | 53 | (see file header) | RemoveUnusedCodeTest |
+| `RemoveUnusedCodeTestHelpers.Processor` | `oracle/replay/helpers/com/google/javascript/jscomp/RemoveUnusedCodeTestHelpers.java` | 58 | (see file header) | RemoveUnusedCodeTest |
 | `RenamePropertiesTest_Helpers.DefaultFilter` | `oracle/replay/helpers/com/google/javascript/jscomp/RenamePropertiesTest_Helpers.java` | 85 | (see file header) | RenamePropertiesTest |
 | `RenamePropertiesTest_Helpers.FilterOnFilename` | `oracle/replay/helpers/com/google/javascript/jscomp/RenamePropertiesTest_Helpers.java` | 85 | (see file header) | RenamePropertiesTest |
 | `RenamePropertiesTest_Helpers.GetPrefixFilter` | `oracle/replay/helpers/com/google/javascript/jscomp/RenamePropertiesTest_Helpers.java` | 85 | (see file header) | RenamePropertiesTest |

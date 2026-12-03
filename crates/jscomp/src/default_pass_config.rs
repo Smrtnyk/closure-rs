@@ -16,7 +16,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/CombinedCompilerPass.java,
 //   src/com/google/javascript/jscomp/CompilerPass.java,
 //   src/com/google/javascript/jscomp/DefaultPassConfig.java,
@@ -742,6 +742,7 @@ impl DefaultPassConfig {
                      src_root: NodeId| {
                         let global_root = src_root.get_parent(compiler).unwrap();
 
+                        compiler.init_js_type_registry();
                         let reverse_interpreter = compiler.get_reverse_abstract_interpreter();
                         let mut scope_creator = compiler.take_typed_scope_creator();
                         // Rust-only (performance divergence): when detailed source info and debug
