@@ -121,7 +121,27 @@ fn test_valid_es2018_unicode_property_escapes() {
         "u",
         unicode_property_escape(None, "Letter", true),
     );
-    assert_regex_parses_to("\\p", "", Text::new("p")); // Without 'u' flag, '\p' is just 'p'
+    assert_regex_parses_to(
+        "\\p{Script=Greek}",
+        "v",
+        unicode_property_escape(Some("Script"), "Greek", false),
+    );
+    assert_regex_parses_to(
+        "\\P{Script=Greek}",
+        "v",
+        unicode_property_escape(Some("Script"), "Greek", true),
+    );
+    assert_regex_parses_to(
+        "\\p{RGI_Emoji}",
+        "v",
+        unicode_property_escape(None, "RGI_Emoji", false),
+    );
+    assert_regex_parses_to(
+        "\\p{Script=Greek}",
+        "gv",
+        unicode_property_escape(Some("Script"), "Greek", false),
+    );
+    assert_regex_parses_to("\\p", "", Text::new("p")); // Without 'u' or 'v' flag, '\p' is just 'p'
     assert_regex_parses_to("\\P", "", Text::new("P"));
 }
 
@@ -384,26 +404,133 @@ fn test_valid_unicode_escape() {
     assert_regex_parses_to("\\u{1bc}", "u", Text::new("\u{01bc}"));
     // "𐂣" in the Java source: the UTF-16 pair of U+100A3.
     assert_regex_parses_to("\\u{100A3}", "u", Text::new("\u{100A3}"));
+    assert_regex_parses_to("\\u{61}", "v", Text::new("a"));
+    assert_regex_parses_to("\\u{61}", "iv", Text::new("a"));
+    assert_regex_parses_to("\\u{100A3}", "v", Text::new("\u{100A3}"));
+}
+
+// port: RegExpTreeTest#testValidEs2024RegexVModeCharacterClasses
+#[test]
+fn test_valid_es2024_regex_v_mode_character_classes() {
+    // Set subtraction (--), intersection (&&), union, and nested character classes
+    for (regex, flags) in [
+        ("[a--b]", "v"),
+        ("[a--b]", "iv"),
+        ("[\\w--[a-g]]", "gv"),
+        ("[[a-z]--[aeiou]]", "v"),
+        ("[[a-z]--[aeiou]]", "iv"),
+        ("[\\p{Decimal_Number}--[0-9]]", "v"),
+        ("[\\p{Script=Greek}&&\\p{Letter}]", "v"),
+        ("[[a-z]&&[^aeiou]]", "v"),
+        ("[[[a-z]--[aeiou]]&&[a-m]]", "v"),
+        // Empty and negated empty character classes
+        ("[]", "v"),
+        ("[^]", "v"),
+        ("[^^]", "v"),
+        // Isolated escape-before-bracket boundaries
+        ("[\\\\]", "v"),
+    ] {
+        assert_regex_parses_to(regex, flags, Charset::new(regex));
+    }
+    assert_regex_parses_to(
+        "[\\\\]a",
+        "v",
+        Concatenation::new2(Charset::new("[\\\\]"), Text::new("a")),
+    );
+    for regex in [
+        "[\\[]",
+        "[\\]]",
+        // Supplementary code point ranges and escaped brackets/punctuators
+        "[\\u{10000}-\\u{10005}]",
+        // "[\uD83D\uDE00-\uD83D\uDE4F]" in the Java source: the UTF-16 pairs of U+1F600, U+1F64F.
+        "[\u{1F600}-\u{1F64F}]",
+        "[\\(\\)\\[\\]\\{\\}\\/\\-\\\\\\|]",
+        "[a\\&\\&b]",
+        // Multi-character string disjunctions (\q{...}) and repetitions
+        "[\\q{abc|def}]",
+        "[\\q{}]",
+        "[\\q{a\\[b\\]c\\\\}]",
+    ] {
+        assert_regex_parses_to(regex, "v", Charset::new(regex));
+    }
+    assert_regex_parses_to(
+        "[[\\q{ab|cd}]--[\\q{cd}]]+",
+        "v",
+        Repetition::new(Charset::new("[[\\q{ab|cd}]--[\\q{cd}]]"), 1, i32::MAX, true),
+    );
+    assert_regex_parses_to(
+        "(?<word>[\\w--[0-9]]+)\\k<word>",
+        "v",
+        Concatenation::new2(
+            NamedCaptureGroup::new(
+                Repetition::new(Charset::new("[\\w--[0-9]]"), 1, i32::MAX, true),
+                "word",
+            ),
+            NamedBackReference::new("word"),
+        ),
+    );
+}
+
+// port: RegExpTreeTest#testInvalidEs2024RegexVModeCharacterClasses
+#[test]
+fn test_invalid_es2024_regex_v_mode_character_classes() {
+    // Unclosed character classes (including nested brackets and escaped closing brackets)
+    for (regex, flags) in [
+        ("[abc", "v"),
+        ("[[a-z]", "v"),
+        ("[[a-z]", "gv"),
+        ("[[a-z]--[aeiou]", "v"),
+        ("[a\\]", "v"),
+    ] {
+        assert_regex_throws_exception_with_message(regex, flags, "Unclosed character class");
+    }
+
+    // Trailing backslash inside a character class
+    assert_regex_throws_exception_with_message("[abc\\", "v", "Trailing '\\' in character class");
+
+    // Top-level structural errors outside character classes are still caught
+    assert_regex_throws_exception_with_message(
+        "([a--b]",
+        "v",
+        "Unclosed parenthetical group: ([a--b]",
+    );
+    assert_regex_throws_exception_with_message(
+        "(?<foo>[a--b])\\k<bar>",
+        "v",
+        "Invalid named capture referenced: \\k<bar>",
+    );
+    assert_regex_throws_exception_with_message(
+        "\\p{",
+        "v",
+        "Malformed Unicode Property Escape: expected '=' or '}' after \\p{",
+    );
+    assert_regex_throws_exception_with_message(
+        "\\p{",
+        "iv",
+        "Malformed Unicode Property Escape: expected '=' or '}' after \\p{",
+    );
 }
 
 // port: RegExpTreeTest#testInvalidUnicodeEscape
 #[test]
 fn test_invalid_unicode_escape() {
-    assert_regex_throws_exception_with_message(
-        "\\u{a012",
-        "u",
-        "Malformed unicode escape: expected '}' after {a012",
-    );
-    assert_regex_throws_exception_with_message("\\u{}", "u", "Empty unicode escape");
-    assert_regex_throws_exception_with_message("\\u{10za}", "u", "za}");
-    assert_regex_throws_exception_with_message(
-        "\\u{FFFFFF}",
-        "u",
-        "Unicode must be at most 0x10FFFF: FFFFFF",
-    );
-    assert_regex_throws_exception_with_message(
-        "\\u{FF00FFFF}",
-        "u",
-        "Cannot parse hexadecimal encoding wider than 28 bits: FF00FFFF",
-    );
+    for flags in ["u", "v", "iv"] {
+        assert_regex_throws_exception_with_message(
+            "\\u{a012",
+            flags,
+            "Malformed unicode escape: expected '}' after {a012",
+        );
+        assert_regex_throws_exception_with_message("\\u{}", flags, "Empty unicode escape");
+        assert_regex_throws_exception_with_message("\\u{10za}", flags, "za}");
+        assert_regex_throws_exception_with_message(
+            "\\u{FFFFFF}",
+            flags,
+            "Unicode must be at most 0x10FFFF: FFFFFF",
+        );
+        assert_regex_throws_exception_with_message(
+            "\\u{FF00FFFF}",
+            flags,
+            "Cannot parse hexadecimal encoding wider than 28 bits: FF00FFFF",
+        );
+    }
 }

@@ -23,7 +23,10 @@ use closure_jscomp::{Compiler, testing::code_sub_tree::CodeSubTree};
 use closure_jstype::{prelude::*, testing::base_js_type_test_case::BaseJSTypeTestCase};
 use closure_parsing::{
     config::{Config, JsDocParsing, LanguageMode, RunMode, StrictMode},
-    ir_factory::IRFactory,
+    ir_factory::{
+        AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM, AWAIT_NOT_ALLOWED_IN_PARAM, IRFactory,
+        YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM, YIELD_NOT_ALLOWED_IN_PARAM,
+    },
     js_doc_info_parser::BAD_TYPE_WIKI_LINK,
     parser::{
         feature_set::{Feature, FeatureSet},
@@ -4854,14 +4857,129 @@ fn test_yield_forbidden() {
     let _ = tmp2;
     let tmp3 = h.parse_error(
         "function *f(x = yield 3) { return x }",
-        &["`yield` is illegal in parameter default value."],
+        &[YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM],
     );
     let _ = tmp3;
     let tmp4 = h.parse_error(
         "function *f() { return function*(x = yield 1) { return x; } }",
-        &["`yield` is illegal in parameter default value."],
+        &[YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM],
     );
     let _ = tmp4;
+    for (source, error) in [
+        (
+            "function* f(x = yield) { return x; }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f({ a = yield 1 }) { return a; }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f([a = yield 1]) { return a; }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f({ a: { b = yield 1 } }) { return b; }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f(x = ({ a = yield 1 } = o)) { return x; }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f(x = class extends (yield 1) {}) {}",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "async function* f(x = yield 1) {}",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "class C { *m(x = yield 1) {} }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f({ [yield 1]: x }) { return x; }",
+            YIELD_NOT_ALLOWED_IN_PARAM,
+        ),
+        (
+            "function* f({ [yield 1]: x } = {}) { return x; }",
+            YIELD_NOT_ALLOWED_IN_PARAM,
+        ),
+        (
+            "function* f({ [({ a = yield 1 } = o)]: x }) { return x; }",
+            YIELD_NOT_ALLOWED_IN_PARAM,
+        ),
+        (
+            "function* f({ [({ a = yield 1 } = o)]: x } = {}) { return x; }",
+            YIELD_NOT_ALLOWED_IN_PARAM,
+        ),
+        (
+            "function* f(x = { [({ a = yield 1 } = o)]: 1 }) { return x; }",
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ),
+        (
+            "function* f() { return (x = yield 1) => x; }",
+            UNEXPECTED_YIELD,
+        ),
+        (
+            "function* f() { return (x = yield) => x; }",
+            UNEXPECTED_YIELD,
+        ),
+        (
+            "function* f() { return ({ [yield 1]: x }) => x; }",
+            UNEXPECTED_YIELD,
+        ),
+        (
+            "function* f() { return async (x = yield 1) => x; }",
+            UNEXPECTED_YIELD,
+        ),
+        (
+            "function* f() { return { get x() { yield 1; } }; }",
+            UNEXPECTED_YIELD,
+        ),
+        (
+            "function* f() { return { set x(v = yield 1) {} }; }",
+            UNEXPECTED_YIELD,
+        ),
+        // validateYield stops at CLASS_MEMBERS before reaching PARAM_LIST.
+        (
+            "function* f(x = class { [yield 1]() {} }) {}",
+            UNEXPECTED_YIELD,
+        ),
+    ] {
+        h.parse_error(source, &[error]);
+    }
+    h.parse_error(
+        "function* f(x = yield 1, y = yield 2) {}",
+        &[
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+            YIELD_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ],
+    );
+}
+
+// port: ParserTest#testYield_inDestructuringDefaults
+#[test]
+fn test_yield_in_destructuring_defaults() {
+    let mut h = Harness::new();
+    h.expect_features(&[Feature::GENERATORS]);
+    for source in [
+        "function* f(xs) { for (const { a = yield 1 } of xs) use(a); }",
+        "function* f(xs) { for (const [a = yield 1] of xs) use(a); }",
+        "function* f(xs) { for ({ a = yield 1 } of xs) use(a); }",
+        "function* f(o) { const { a = yield 1 } = o; }",
+        "function* f(o) { const [a = yield 1] = o; }",
+        "function* f(o) { let { k: a = yield 1 } = o; }",
+        "function* f(o) { let { [k]: a = yield 1 } = o; }",
+        "function* f(o) { ({ a = yield 1 } = o); }",
+        "function* f(o) { [a = yield 1] = o; }",
+        "function* f() { try {} catch ({ a = yield 1 }) {} }",
+        "function* f() { return { set [yield 1](v) {} }; }",
+        "function* f(x = function*() { const { a = yield 1 } = o; }) {}",
+    ] {
+        h.parse(source);
+    }
 }
 
 // port: ParserTest#testGenerator
@@ -8231,6 +8349,68 @@ fn test_es2022_reg_exp_flag_d() {
     let _ = tmp4;
 }
 
+/// New RegExp flag 'v' added in ES2024.
+// port: ParserTest#testES2024RegExpFlagV
+#[test]
+fn test_es2024_reg_exp_flag_v() {
+    let mut h = Harness::new();
+    h.expect_features(&[Feature::REGEXP_FLAG_V]);
+    h.parse("/a/v");
+    for (source, text) in [
+        ("/[\\q{abc|def}]/v", "[\\q{abc|def}]"),
+        ("/[a\\&\\&b]/v", "[a\\&\\&b]"),
+        ("/[\\#]/v", "[\\#]"),
+    ] {
+        let parsed = h.parse(source);
+        let regex = regex(&mut h.ast, text, Some("v"));
+        let expr = expr(&mut h.ast, regex);
+        let expected = script(&mut h.ast, expr);
+        assert_node_equality(&h.ast, parsed, expected);
+    }
+    h.parse_error(
+        "/a/uv",
+        &["Invalid RegExp flags: cannot specify both 'u' and 'v'"],
+    );
+    h.parse_error(
+        "/a/vu",
+        &["Invalid RegExp flags: cannot specify both 'u' and 'v'"],
+    );
+
+    // Without the 'v' flag, redundant escapes before \q and v-mode punctuators are still stripped.
+    h.expect_features(&[]);
+    for (source, text, flags) in [
+        ("/\\#/g", "#", Some("g")),
+        ("/\\&/g", "&", Some("g")),
+        ("/\\q/", "q", None),
+    ] {
+        let parsed = h.parse(source);
+        let regex = regex(&mut h.ast, text, flags);
+        let expr = expr(&mut h.ast, regex);
+        let expected = script(&mut h.ast, expr);
+        assert_node_equality(&h.ast, parsed, expected);
+    }
+
+    h.mode = LanguageMode::ECMASCRIPT_2022;
+    h.expect_features(&[Feature::REGEXP_FLAG_V]);
+    h.parse_warning(
+        "/a/v",
+        &[&requires_language_mode_message(Feature::REGEXP_FLAG_V)],
+    );
+    h.parse_warning(
+        "/a/dv", // 'd' added in es2022
+        &[&requires_language_mode_message(Feature::REGEXP_FLAG_V)],
+    );
+
+    h.mode = LanguageMode::ECMASCRIPT_2021;
+    h.parse_warning(
+        "/a/dv", // 'd' added in es2022
+        &[
+            &requires_language_mode_message(Feature::REGEXP_FLAG_D),
+            &requires_language_mode_message(Feature::REGEXP_FLAG_V),
+        ],
+    );
+}
+
 // port: ParserTest#testDefaultParameters
 #[test]
 fn test_default_parameters() {
@@ -11337,15 +11517,168 @@ fn test_await_invalid_non_async_method() {
     let _ = tmp2;
 }
 
+// port: ParserTest#testAwait_inDestructuringDefaults
+#[test]
+fn test_await_in_destructuring_defaults() {
+    let mut h = Harness::new();
+    h.expect_features(&[Feature::ASYNC_FUNCTIONS, Feature::FOR_AWAIT_OF]);
+    h.parse("async function f(xs) { for await (const { a = await g() } of xs) use(a); }");
+    h.parse("async function f(xs) { for await (const { k: a = await g() } of xs) use(a); }");
+    h.parse("async function f(xs) { for await (const { [k]: a = await g() } of xs) use(a); }");
+    h.parse("async function f(xs) { for await (const [a = await g()] of xs) use(a); }");
+    h.parse("async function f(xs) { for await ({ a = await g() } of xs) use(a); }");
+    h.expect_features(&[Feature::ASYNC_GENERATORS, Feature::FOR_AWAIT_OF]);
+    h.parse(
+        "async function* f(xs) { for await (const { a = await g(), b = yield 1 } of xs) use(a, b); }",
+    );
+
+    h.expect_features(&[Feature::ASYNC_FUNCTIONS]);
+    for source in [
+        "async function f(xs) { for (const { a = await g() } of xs) use(a); }",
+        "async function f(xs) { for (const [a = await g()] of xs) use(a); }",
+        "async function f(xs) { for ({ a = await g() } of xs) use(a); }",
+        "async function f(o) { for (let { a = await g() } = o; ; ) break; }",
+        "async function f(o) { const { a = await g() } = o; }",
+        "async function f(o) { const [a = await g()] = o; }",
+        "async function f(o) { let { k: { a = await g() } = {} } = o; }",
+        "async function f(o) { ({ a = await g() } = o); }",
+        "async function f(o) { [a = await g()] = o; }",
+        "async function f() { try {} catch ({ a = await g() }) {} }",
+        "const f = async (o) => { const { a = await g() } = o; };",
+        "async function f(x = async () => { const { a = await g() } = o; }) {}",
+        "function f(x = async () => { const { a = await g() } = o; }) {}",
+        "async function f(x = class { async m() { const { a = await g() } = o; } }) {}",
+        "async function f({ [(async (o) => { const { a = await g() } = o; })]: x }) {}",
+    ] {
+        h.parse(source);
+    }
+
+    h.expect_features(&[Feature::TOP_LEVEL_AWAIT]);
+    h.parse("export const { a = await g() } = o;");
+    h.parse("export const [a = await g()] = o;");
+    h.expect_features(&[Feature::TOP_LEVEL_AWAIT, Feature::FOR_AWAIT_OF]);
+    h.parse("export {}; for await (const { a = await g() } of xs) use(a);");
+}
+
 // port: ParserTest#testAwait_invalid_defaultParameter
 #[test]
 fn test_await_invalid_default_parameter() {
     let mut h = Harness::new();
-    let tmp1 = h.parse_error(
+    for source in [
         "async function f(x = await 15) { return x; }",
-        &["`await` is illegal in parameter default value."],
+        "async function f({ a = await 15 }) { return a; }",
+        "async function f([a = await 15]) { return a; }",
+        "async function f({ a: { b = await 15 } }) { return b; }",
+        "async function f({ a: [b = await 15] }) { return b; }",
+        "async function f({ a = 1 } = { b: await 15 }) { return a; }",
+        "async function f(a = { [await 1]: 2 }) { return a; }",
+        "async function f(x = ({ a = await 15 } = o)) { return x; }",
+        "async function f(x = { [({ a = await 1 } = o)]: 1 }) { return x; }",
+        "async (x = await 15) => x;",
+        "async ({ a = await 15 }) => a;",
+        "async function* f(x = await 15) {}",
+        "class C { async m(x = await 15) {} }",
+        "const o = { async m(x = await 15) {} };",
+    ] {
+        h.parse_error(source, &[AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM]);
+    }
+    h.parse_error(
+        "async function f(x = (await a) + (await b)) {}",
+        &[
+            AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM,
+            AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ],
     );
-    let _ = tmp1;
+    h.parse_error(
+        "export async function f(x = await 1) {}",
+        &[AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM],
+    );
+    for source in [
+        "function f(x = await 15) { return x; }",
+        "export function f(x = await 1) {}",
+        "async function f() { return function(x = await 15) {}; }",
+        "async function f() { return (x = await 15) => x; }",
+    ] {
+        h.parse_error(source, &[UNEXPECTED_AWAIT]);
+    }
+}
+
+// port: ParserTest#testAwait_invalid_defaultParameter_ideMode
+#[test]
+fn test_await_invalid_default_parameter_ide_mode() {
+    let mut h = Harness::new();
+    // KEEP_GOING (IDE mode) smoke check on truncated inputs: should not throw NPE.
+    h.is_ide_mode = true;
+    h.parse_error(
+        "async function f(x = await",
+        &[
+            "primary expression expected",
+            "',' expected",
+            "')' expected",
+            "'{' expected",
+            "'}' expected",
+            AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM,
+        ],
+    );
+}
+
+// port: ParserTest#testAwait_invalid_computedParameterKey
+#[test]
+fn test_await_invalid_computed_parameter_key() {
+    let mut h = Harness::new();
+    for source in [
+        "async function f({ [await 2]: x }) { return x; }",
+        "async function f({ [await 2]: x = 1 }) { return x; }",
+        "async function f({ [await 2]: x } = {}) { return x; }",
+        "async ({ [await 2]: x }) => x;",
+        "async function f({ [({ a = await 1 } = o)]: x }) { return x; }",
+        "async function f({ [({ a = await 1 } = o)]: x } = {}) { return x; }",
+        "async function f({ [([a = await 1] = o)]: x }) { return x; }",
+    ] {
+        h.parse_error(source, &[AWAIT_NOT_ALLOWED_IN_PARAM]);
+    }
+    h.parse_error(
+        "async function f() { return ({ [await 2]: x }) => x; }",
+        &[UNEXPECTED_AWAIT],
+    );
+}
+
+// port: ParserTest#testAwait_invalid_classInDefaultParameter
+#[test]
+fn test_await_invalid_class_in_default_parameter() {
+    let mut h = Harness::new();
+    for source in [
+        "async function f(x = class extends (await y) {}) {}",
+        "async function f(x = class { [await y]() {} }) {}",
+        "async function f(x = class { [await y] = 1; }) {}",
+    ] {
+        h.parse_error(source, &[AWAIT_NOT_ALLOWED_IN_DEFAULT_PARAM]);
+    }
+    for source in [
+        "async function f(x = class { f = await y; }) {}",
+        "async function f(x = class { [k] = await y; }) {}",
+        "async function f(x = class { static { await y; } }) {}",
+    ] {
+        h.parse_error(source, &[UNEXPECTED_AWAIT]);
+    }
+    h.parse_error(
+        "async function f(x = class { static { for await (const y of xs) {} } }) {}",
+        &[UNEXPECTED_FOR_AWAIT_OF],
+    );
+}
+
+// port: ParserTest#testAwait_invalid_destructuringDefaultOutsideAsync
+#[test]
+fn test_await_invalid_destructuring_default_outside_async() {
+    let mut h = Harness::new();
+    for source in [
+        "async function f(x = () => { const { a = await g() } = o; }) {}",
+        "function f(o) { const { a = await g() } = o; }",
+        "const { a = await g() } = o;",
+        "goog.module('a.b'); const { a = await g() } = o;",
+    ] {
+        h.parse_error(source, &[UNEXPECTED_AWAIT]);
+    }
 }
 
 // port: ParserTest#testAwait_invalid_inClassStaticBlock
@@ -11388,10 +11721,19 @@ fn test_await_invalid_in_class_field_initializer() {
         &[UNEXPECTED_AWAIT],
     );
     let _ = tmp4;
+    for source in [
+        "class C { [k] = await 1; }",
+        "async function f() { class C { [k] = await 1; } }",
+        "async function f() { class C { static [k] = await 1; } }",
+        "export class C { [k] = await 1; }",
+    ] {
+        h.parse_error(source, &[UNEXPECTED_AWAIT]);
+    }
     let tmp5 = h.parse("class C { static f = async function f() { await 1; } }");
     let _ = tmp5;
     let tmp6 = h.parse("class C { static f = async () => { await 1; } }");
     let _ = tmp6;
+    h.parse("class C { [k] = async () => { await 1; }; }");
 }
 
 // port: ParserTest#testAwait_inClassMethods

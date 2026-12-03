@@ -91,10 +91,11 @@ pub enum FeatureProto {
     FEATURE_ES_UNSTABLE_RUNTIME = 57,
     FEATURE_PRIVATE_ELEMENTS = 58,
     FEATURE_TYPE_ANNOTATION = 59,
+    FEATURE_REGEXP_FLAG_V = 60,
     UNRECOGNIZED = -1,
 }
 impl FeatureProto {
-    pub const VALUES: [Self; 61] = [
+    pub const VALUES: [Self; 62] = [
         Self::FEATURE_UNKNOWN,
         Self::FEATURE_REGEXP_SYNTAX,
         Self::FEATURE_ES3_KEYWORDS_AS_IDENTIFIERS,
@@ -155,6 +156,7 @@ impl FeatureProto {
         Self::FEATURE_ES_UNSTABLE_RUNTIME,
         Self::FEATURE_PRIVATE_ELEMENTS,
         Self::FEATURE_TYPE_ANNOTATION,
+        Self::FEATURE_REGEXP_FLAG_V,
         Self::UNRECOGNIZED,
     ];
     // port: Enum#ordinal
@@ -241,6 +243,7 @@ impl FeatureProto {
             Self::FEATURE_ES_UNSTABLE_RUNTIME => "FEATURE_ES_UNSTABLE_RUNTIME",
             Self::FEATURE_PRIVATE_ELEMENTS => "FEATURE_PRIVATE_ELEMENTS",
             Self::FEATURE_TYPE_ANNOTATION => "FEATURE_TYPE_ANNOTATION",
+            Self::FEATURE_REGEXP_FLAG_V => "FEATURE_REGEXP_FLAG_V",
             Self::UNRECOGNIZED => "UNRECOGNIZED",
         }
     }
@@ -319,6 +322,7 @@ impl FeatureProto {
             "FEATURE_ES_UNSTABLE_RUNTIME" => Some(Self::FEATURE_ES_UNSTABLE_RUNTIME),
             "FEATURE_PRIVATE_ELEMENTS" => Some(Self::FEATURE_PRIVATE_ELEMENTS),
             "FEATURE_TYPE_ANNOTATION" => Some(Self::FEATURE_TYPE_ANNOTATION),
+            "FEATURE_REGEXP_FLAG_V" => Some(Self::FEATURE_REGEXP_FLAG_V),
             "UNRECOGNIZED" => Some(Self::UNRECOGNIZED),
             _ => None,
         }
@@ -386,6 +390,7 @@ impl FeatureProto {
             57 => Some(Self::FEATURE_ES_UNSTABLE_RUNTIME),
             58 => Some(Self::FEATURE_PRIVATE_ELEMENTS),
             59 => Some(Self::FEATURE_TYPE_ANNOTATION),
+            60 => Some(Self::FEATURE_REGEXP_FLAG_V),
             _ => None,
         }
     }
@@ -2891,6 +2896,7 @@ pub static ENUM_DESCRIPTORS: &[EnumDescriptor] = &[
             ("FEATURE_ES_UNSTABLE_RUNTIME", 57),
             ("FEATURE_PRIVATE_ELEMENTS", 58),
             ("FEATURE_TYPE_ANNOTATION", 59),
+            ("FEATURE_REGEXP_FLAG_V", 60),
         ],
     },
     EnumDescriptor {

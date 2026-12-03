@@ -1019,6 +1019,24 @@ fn test_break_template_literals() {
     );
     t.assert_print(JsString::from("`\\<!--`"), JsString::from("`\\x3c!--`"));
 }
+// port: CodePrinterTest#testBreakRegExps
+#[test]
+fn test_break_reg_exps() {
+    let mut t = CodePrinterTestBase::new();
+    t.language_mode = LanguageMode::ECMASCRIPT_NEXT;
+
+    t.assert_print(JsString::from("/<!--/"), JsString::from("/\\x3c!--/"));
+    // An escaped `<` (preserved in /v mode) is broken without leaving its backslash in front.
+    t.assert_print(
+        JsString::from("/[\\<!--]/v"),
+        JsString::from("/[\\x3c!--]/v"),
+    );
+    // An escaped backslash before `<!--` must keep both backslashes.
+    t.assert_print(
+        JsString::from("/\\\\<!--/"),
+        JsString::from("/\\\\\\x3c!--/"),
+    );
+}
 // port: CodePrinterTest#testBreakUntrustedTemplateLiterals
 #[test]
 fn test_break_untrusted_template_literals() {

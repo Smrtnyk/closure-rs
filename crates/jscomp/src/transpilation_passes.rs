@@ -505,6 +505,10 @@ impl TranspilationPasses {
             features_to_mark_removed =
                 features_to_mark_removed.with_features(&[Feature::REGEXP_FLAG_D]);
         }
+        if options.needs_transpilation_of(Feature::REGEXP_FLAG_V) {
+            features_to_mark_removed =
+                features_to_mark_removed.with_features(&[Feature::REGEXP_FLAG_V]);
+        }
         if options.needs_transpilation_of(Feature::BIGINT) {
             features_to_mark_removed = features_to_mark_removed.with_features(&[Feature::BIGINT]);
         }
