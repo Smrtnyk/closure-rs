@@ -35,6 +35,7 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::ast_analyzer::AstAnalyzer;
 use crate::ast_factory::AstFactory;
+use crate::evaluation_order::EvaluationOrder;
 use crate::make_declared_names_unique::ContextualRenamer;
 use crate::node_util::NodeUtil;
 use crate::optional_chain_rewriter::{OptionalChainRewriter, TmpVarNameCreator};
@@ -117,12 +118,6 @@ impl fmt::Display for DecompositionState {
             self.side_effects, self.extract_before_statement
         )
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EvaluationDirection {
-    FORWARD,
-    REVERSE,
 }
 
 impl ExpressionDecomposer {
@@ -314,13 +309,27 @@ impl ExpressionDecomposer {
             .expect("NullPointerException");
         while expression_parent != expression_root {
             check_state!(
-                !Self::is_conditional_op(compiler, expression_parent)
-                    || expression_to_expose.is_first_child_of(compiler, Some(expression_parent)),
+                !EvaluationOrder::is_conditional_child(compiler, expression_to_expose),
                 "%s",
                 expression_parent.to_string(compiler)
             );
 
-            if expression_parent.is_assign(compiler) {
+            if EvaluationOrder::evaluates_last_child_first(compiler, expression_parent) {
+                // e.g. `({[subExpression]: x} = rhs);` or `const {[subExpression]: x} = rhs;`
+                // The rhs is evaluated before the destructuring pattern, so extract it if needed. If
+                // we arrived here from the rhs, there is nothing evaluated before it to extract.
+                let evaluated_first = expression_parent
+                    .get_last_child(compiler)
+                    .expect("NullPointerException");
+                if expression_to_expose != evaluated_first {
+                    exposed_something = self.decompose_sub_expressions(
+                        compiler,
+                        Some(evaluated_first),
+                        None,
+                        &mut state,
+                    ) || exposed_something;
+                }
+            } else if expression_parent.is_assign(compiler) {
                 if self.is_safe_assign(compiler, expression_parent, state.side_effects) {
                     // It is always safe to inline "foo()" for expressions such as
                     // "a = b = c = foo();"
@@ -335,27 +344,20 @@ impl ExpressionDecomposer {
                 } else if !expression_to_expose.is_first_child_of(compiler, Some(expression_parent))
                 {
                     // Alias "next()" in "next().foo"
-
+                    // Destructuring pattern targets were handled above, and name targets are always
+                    // safe.
                     let left = expression_parent
                         .get_first_child(compiler)
                         .expect("NullPointerException");
-                    match left.get_token(compiler) {
-                        // e.g. backoff from exposing expression `getObj()` in
-                        // `[getObj().propName] = ...` as the RHS must execute first
-                        // e.g. backoff from exposing expression`getObj()` in `{a:
-                        // getObj().propName} = ...` as the RHS must execute first
-                        Token::ARRAY_PATTERN | Token::OBJECT_PATTERN => {}
-                        Token::GETELEM | Token::GETPROP => {
-                            let left_first = left.get_first_child(compiler);
-                            exposed_something = self
-                                .decompose_sub_expressions(compiler, left_first, None, &mut state)
-                                || exposed_something;
-                        }
-                        _ => panic!(
-                            "Expected a property access or destructuring pattern: {}",
-                            left.to_string_tree(compiler)
-                        ),
-                    }
+                    check_state!(
+                        NodeUtil::is_normal_get(compiler, left),
+                        "Expected a property access: %s",
+                        left.to_string(compiler)
+                    );
+                    let left_first = left.get_first_child(compiler);
+                    exposed_something = self
+                        .decompose_sub_expressions(compiler, left_first, None, &mut state)
+                        || exposed_something;
                 }
             } else if expression_parent.is_call(compiler)
                 && NodeUtil::is_normal_get(
@@ -567,9 +569,7 @@ impl ExpressionDecomposer {
         let mut child = sub_expression;
         let mut parent = child.get_parent(compiler).expect("NullPointerException");
         while parent != expression_root {
-            if Self::is_conditional_op(compiler, parent)
-                && !child.is_first_child_of(compiler, Some(parent))
-            {
+            if EvaluationOrder::is_conditional_child(compiler, child) {
                 // subExpression is not part of the first child (which is always executed), so
                 // parent decides whether subExpression will be executed or not
                 result = parent;
@@ -590,6 +590,11 @@ impl ExpressionDecomposer {
         result
     }
 
+    /// Extracts `n` and its following siblings, up to but excluding `stopNode`, as needed so that
+    /// the expressions evaluated after them may be moved before them.
+    ///
+    /// The siblings are visited in AST order, so they must also be evaluated in AST order.
+    ///
     /// @param n The node with which to start iterating.
     /// @param stopNode A node after which to stop iterating.
     /// @return Whether any modifications furthering decomposition were made to n.
@@ -607,6 +612,15 @@ impl ExpressionDecomposer {
         if Some(n) == stop_node {
             return false;
         }
+        check_argument!(
+            n.get_next(compiler).is_none()
+                || !EvaluationOrder::evaluates_last_child_first(
+                    compiler,
+                    n.get_parent(compiler).expect("NullPointerException")
+                ),
+            "siblings not evaluated in AST order: %s",
+            n.to_string(compiler)
+        );
 
         let mut decomposed_something = false;
 
@@ -1219,21 +1233,6 @@ impl ExpressionDecomposer {
         Some(injection_point)
     }
 
-    /// @return Whether the node is a conditional op.
-    // port: ExpressionDecomposer#isConditionalOp
-    fn is_conditional_op(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        matches!(
-            n.get_token(compiler),
-            Token::HOOK
-                | Token::AND
-                | Token::OR
-                | Token::COALESCE
-                | Token::OPTCHAIN_GETELEM
-                | Token::OPTCHAIN_GETPROP
-                | Token::OPTCHAIN_CALL
-        )
-    }
-
     /// Finds the statement containing `subExpression`.
     ///
     /// If `subExpression` is not contained by a statement where inlining is known to be possible,
@@ -1391,56 +1390,54 @@ impl ExpressionDecomposer {
                 };
             }
 
-            if Self::is_conditional_op(compiler, parent) {
-                // Only the first child is always executed, otherwise it must be
-                // decomposed.
-                if Some(child) != parent.get_first_child(compiler) {
-                    requires_decomposition = true;
+            if parent.is_destructuring_pattern(compiler)
+                && !Self::can_expose_within_pattern(compiler, parent, child)
+            {
+                return DecompositionType::UNDECOMPOSABLE;
+            }
+
+            if EvaluationOrder::is_conditional_child(compiler, child) {
+                if NodeUtil::is_logical_assignment_op(compiler, parent) {
+                    // e.g. `x ||= subExpression`. Normalize rewrites these into
+                    // `x || (x = subExpression)`, and extractConditional doesn't know how to
+                    // rewrite them.
+                    return DecompositionType::UNDECOMPOSABLE;
                 }
-            } else {
-                // Only inline the call if none of the preceding siblings in the
-                // expression have side-effects, and are unaffected by the side-effects,
-                // if any, of the call in question.
-                // NOTE: The siblings are not always in the order in which they are evaluated, so
-                // we call getEvaluationDirection to see in which order to traverse the siblings.
-
+                // The child may not be executed, so it must be decomposed.
+                requires_decomposition = true;
+            } else if self.is_safe_assign(compiler, parent, seen_side_effects) {
                 // SPECIAL CASE: Assignment to a simple name
-                if self.is_safe_assign(compiler, parent, seen_side_effects) {
-                    // It is always safe to inline "foo()" for expressions such as
-                    //   "a = b = c = foo();"
-                    // As the assignment is unaffected by side effect of "foo()"
-                    // and the names assigned-to cannot influence the state before
-                    // the call to foo.
-                    //
-                    // This is not true of more complex LHS values, such as
-                    //    a.x = foo();
-                    //    next().x = foo();
-                    // in these cases the checks below are necessary.
-                } else {
-                    // Everything else.
-                    let direction = Self::get_evaluation_direction(compiler, parent);
-                    let mut n = self.get_first_evaluated_child(compiler, parent, direction);
-                    while let Some(cur) = n {
-                        if cur == child {
-                            // None of the preceding siblings have side-effects.
-                            // This is OK.
-                            break;
-                        }
-
-                        if self.is_expression_tree_unsafe(compiler, cur, seen_side_effects) {
-                            seen_side_effects = true;
-                            requires_decomposition = true;
-                        }
-                        n = self.get_next_evaluated_sibling(compiler, cur, direction);
+                // It is always safe to inline "foo()" for expressions such as
+                //   "a = b = c = foo();"
+                // As the assignment is unaffected by side effect of "foo()"
+                // and the names assigned-to cannot influence the state before
+                // the call to foo.
+                //
+                // This is not true of more complex LHS values, such as
+                //    a.x = foo();
+                //    next().x = foo();
+                // in these cases the checks below are necessary.
+            } else {
+                // Only inline the call if none of the siblings evaluated before it have
+                // side-effects, and are unaffected by the side-effects, if any, of the call in
+                // question.
+                // NOTE: The siblings are not always evaluated in AST order, e.g. `[a] = rhs`.
+                let mut n = Self::get_first_evaluated_child(compiler, parent);
+                while n != Some(child) {
+                    let cur = n.expect("NullPointerException");
+                    if self.is_expression_tree_unsafe(compiler, cur, seen_side_effects) {
+                        seen_side_effects = true;
+                        requires_decomposition = true;
                     }
+                    n = Self::get_next_evaluated_sibling(compiler, cur);
+                }
 
-                    let first = parent.get_first_child(compiler);
-                    if requires_decomposition
-                        && parent.is_call(compiler)
-                        && first.is_some_and(|f| NodeUtil::is_normal_get(compiler, f))
-                    {
-                        return DecompositionType::DECOMPOSABLE;
-                    }
+                let first = parent.get_first_child(compiler);
+                if requires_decomposition
+                    && parent.is_call(compiler)
+                    && first.is_some_and(|f| NodeUtil::is_normal_get(compiler, f))
+                {
+                    return DecompositionType::DECOMPOSABLE;
                 }
             }
             // Continue looking up the expression tree.
@@ -1451,55 +1448,59 @@ impl ExpressionDecomposer {
         panic!("Unexpected.");
     }
 
-    /// Returns the order in which the given node's children should be evaluated.
+    /// Returns whether decomposition can expose expressions within `child` of the destructuring
+    /// pattern `pattern`.
     ///
-    /// In most cases, this is EvaluationDirection.FORWARD because the AST order matches the
-    /// actual evaluation order. A few nodes require reversed evaluation instead.
-    // port: ExpressionDecomposer#getEvaluationDirection
-    fn get_evaluation_direction(compiler: &AbstractCompiler, node: NodeId) -> EvaluationDirection {
-        match node.get_token(compiler) {
-            Token::DESTRUCTURING_LHS | Token::ASSIGN | Token::DEFAULT_VALUE
-                if node
-                    .get_first_child(compiler)
-                    .expect("NullPointerException")
-                    .is_destructuring_pattern(compiler) =>
-            {
-                // The lhs of a destructuring assignment is evaluated AFTER the rhs. This is only
-                // true for destructuring, though, not assignments like "first().x = second()"
-                // where "first()" is evaluated first.
-                EvaluationDirection::REVERSE
-            }
-            // fall through
-            _ => EvaluationDirection::FORWARD,
+    /// Decomposition can extract expressions into temporaries, but it cannot extract the property
+    /// reads, iterator steps, and assignments that a pattern performs. So exposing something within
+    /// a pattern is only possible if none of those happen before `child` is evaluated. That is only
+    /// the case for the first property of an object pattern that is the direct target of an
+    /// assignment or declaration, e.g. `({[subExpression]: x, y} = rhs);`.
+    ///
+    /// Some cases where this is not possible:
+    ///
+    /// - `[x[subExpression]] = rhs;` calls `rhs[Symbol.iterator]()` before evaluating
+    ///   `subExpression`.
+    /// - `({y, [subExpression]: x} = rhs);` reads `rhs.y` and writes `y` before evaluating
+    ///   `subExpression`.
+    /// - `({y: {[subExpression]: x}} = rhs);` reads `rhs.y` before evaluating `subExpression`.
+    // port: ExpressionDecomposer#canExposeWithinPattern
+    fn can_expose_within_pattern(
+        compiler: &AbstractCompiler,
+        pattern: NodeId,
+        child: NodeId,
+    ) -> bool {
+        if !pattern.is_object_pattern(compiler) || !child.is_first_child_of(compiler, Some(pattern))
+        {
+            return false;
         }
+        let pattern_parent = pattern.get_parent(compiler).expect("NullPointerException");
+        pattern_parent.is_assign(compiler) || pattern_parent.is_destructuring_lhs(compiler)
     }
 
+    /// Returns the child of `parent` that is evaluated first.
     // port: ExpressionDecomposer#getFirstEvaluatedChild
-    fn get_first_evaluated_child(
-        &self,
-        compiler: &AbstractCompiler,
-        parent: NodeId,
-        direction: EvaluationDirection,
-    ) -> Option<NodeId> {
-        if direction == EvaluationDirection::FORWARD {
-            parent.get_first_child(compiler)
-        } else {
+    fn get_first_evaluated_child(compiler: &AbstractCompiler, parent: NodeId) -> Option<NodeId> {
+        if EvaluationOrder::evaluates_last_child_first(compiler, parent) {
             parent.get_last_child(compiler)
+        } else {
+            parent.get_first_child(compiler)
         }
     }
 
+    /// Returns the sibling of `n` that is evaluated immediately after it, if any.
     // port: ExpressionDecomposer#getNextEvaluatedSibling
-    fn get_next_evaluated_sibling(
-        &self,
-        compiler: &AbstractCompiler,
-        node: NodeId,
-        direction: EvaluationDirection,
-    ) -> Option<NodeId> {
-        if direction == EvaluationDirection::FORWARD {
-            node.get_next(compiler)
-        } else {
-            node.get_previous(compiler)
+    fn get_next_evaluated_sibling(compiler: &AbstractCompiler, n: NodeId) -> Option<NodeId> {
+        let parent = n.get_parent(compiler).expect("NullPointerException");
+        if EvaluationOrder::evaluates_last_child_first(compiler, parent) {
+            // These parents always have exactly two children.
+            return if parent.get_last_child(compiler) == Some(n) {
+                parent.get_first_child(compiler)
+            } else {
+                None
+            };
         }
+        n.get_next(compiler)
     }
 
     /// It is always safe to inline "foo()" for expressions such as "a = b = c = foo();" As the

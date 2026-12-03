@@ -16,7 +16,7 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/ExpressionDecomposerTest.java.
 
-//! Port of `ExpressionDecomposerTest.java` (141 @Test methods). The 102 cases with
+//! Port of `ExpressionDecomposerTest.java` (151 @Test methods). The 107 cases with
 //! shouldTestTypes = true run TypeCheck#processForTesting with a SemanticReverseAbstractInterpreter
 //! before and after decomposing and compare the JSType annotation strings.
 //!
@@ -523,9 +523,9 @@ temp_const$jscomp$0.call(temp_const$jscomp$1, foo());
     );
 }
 
-// port: ExpressionDecomposerTest#testObjectDestructuring_withComputedKey_doesNotCrash
+// port: ExpressionDecomposerTest#testObjectDestructuring_withComputedKey_extractsRhsFirst
 #[test]
-fn test_object_destructuring_with_computed_key_does_not_crash() {
+fn test_object_destructuring_with_computed_key_extracts_rhs_first() {
     let t = ExpressionDecomposerTest::set_up();
     // computed prop is found to be decomposable
     t.helper_can_expose_expression(
@@ -534,19 +534,191 @@ fn test_object_destructuring_with_computed_key_does_not_crash() {
         expr_matches_str("foo()"),
     );
 
-    // TODO(b/339040894): Fix this crash.
-    let ex = assert_throws_illegal_state(|| {
-        t.helper_expose_expression(
-            "var a; ({ [foo()]: a} = obj);", //
-            expr_matches_str("foo()"),
-            "var a;
+    t.helper_expose_expression(
+        "var a; ({ [foo()]: a} = obj);",
+        expr_matches_str("foo()"),
+        "var a;
 var temp_const$jscomp$0 = obj;
-var temp_const$jscomp$1 = foo();
-({ [temp_const$jscomp$1]: a} = temp_const$jscomp$0);
+({ [foo()]: a} = temp_const$jscomp$0);
 ",
+    );
+}
+
+// port: ExpressionDecomposerTest#testObjectDestructuringDeclaration_withComputedKey_extractsRhsFirst
+#[test]
+fn test_object_destructuring_declaration_with_computed_key_extracts_rhs_first() {
+    let t = ExpressionDecomposerTest::set_up();
+    // b/339040894
+    t.helper_can_expose_expression(
+        DECOMPOSABLE,
+        "const { [foo()]: a} = goo();",
+        expr_matches_str("foo()"),
+    );
+
+    t.helper_expose_expression(
+        "const { [foo()]: a} = goo();",
+        expr_matches_str("foo()"),
+        "var temp_const$jscomp$0 = goo();
+const { [foo()]: a} = temp_const$jscomp$0;
+",
+    );
+}
+
+// port: ExpressionDecomposerTest#testObjectDestructuring_withComputedKeyAndPropertyTarget_extractsInOrder
+#[test]
+fn test_object_destructuring_with_computed_key_and_property_target_extracts_in_order() {
+    let t = ExpressionDecomposerTest::set_up();
+    // Evaluation order is: obj, goo(), x, foo(), then the read of the property and the write to
+    // x[foo()].
+    t.helper_expose_expression(
+        "var x; ({ [goo()]: x[foo()]} = obj);",
+        expr_matches_str("foo()"),
+        "var x;
+var temp_const$jscomp$2 = obj;
+var temp_const$jscomp$1 = goo();
+var temp_const$jscomp$0 = x;
+({ [temp_const$jscomp$1]: temp_const$jscomp$0[foo()]} = temp_const$jscomp$2);
+",
+    );
+}
+
+// port: ExpressionDecomposerTest#testObjectDestructuring_withComputedKey_rhsWithoutSideEffects_isMovable
+#[test]
+fn test_object_destructuring_with_computed_key_rhs_without_side_effects_is_movable() {
+    let t = ExpressionDecomposerTest::set_up();
+    t.helper_can_expose_expression(
+        MOVABLE,
+        "var a; ({ [foo()]: a} = {});",
+        expr_matches_str("foo()"),
+    );
+}
+
+// port: ExpressionDecomposerTest#testCannotExpose_withinLaterObjectPatternProperty
+#[test]
+fn test_cannot_expose_within_later_object_pattern_property() {
+    let t = ExpressionDecomposerTest::set_up();
+    // `obj.b` is read and `b` is written before `foo()` is called. Neither can be extracted.
+    t.helper_can_expose_expression(
+        UNDECOMPOSABLE,
+        "var a, b; ({b, [foo()]: a} = obj);",
+        expr_matches_str("foo()"),
+    );
+    t.helper_can_expose_expression(
+        UNDECOMPOSABLE,
+        "var a, b; ({b, [foo()]: a} = {});",
+        expr_matches_str("foo()"),
+    );
+}
+
+// port: ExpressionDecomposerTest#testCannotExpose_withinNestedPattern
+#[test]
+fn test_cannot_expose_within_nested_pattern() {
+    let t = ExpressionDecomposerTest::set_up();
+    // `obj.b` is read before `foo()` is called.
+    t.helper_can_expose_expression(
+        UNDECOMPOSABLE,
+        "var a; ({b: {[foo()]: a}} = obj);",
+        expr_matches_str("foo()"),
+    );
+    t.helper_can_expose_expression(
+        UNDECOMPOSABLE,
+        "var a; [{[foo()]: a}] = obj;",
+        expr_matches_str("foo()"),
+    );
+}
+
+// port: ExpressionDecomposerTest#testCannotExpose_withinArrayPattern
+#[test]
+fn test_cannot_expose_within_array_pattern() {
+    let t = ExpressionDecomposerTest::set_up();
+    // `obj[Symbol.iterator]()` is called before `foo()`.
+    t.helper_can_expose_expression(
+        UNDECOMPOSABLE,
+        "var x = {}; [x[foo()]] = obj;",
+        expr_matches_str("foo()"),
+    );
+    t.helper_can_expose_expression(
+        UNDECOMPOSABLE,
+        "var x = {}; [...x[foo()]] = obj;",
+        expr_matches_str("foo()"),
+    );
+}
+
+// port: ExpressionDecomposerTest#testObjectDestructuring_withConditionalComputedKey_extractsRhsBeforeConditional
+#[test]
+fn test_object_destructuring_with_conditional_computed_key_extracts_rhs_before_conditional() {
+    let t = ExpressionDecomposerTest::set_up();
+    t.helper_expose_expression(
+        "var a; ({[goo() ? foo() : 0]: a} = obj);",
+        expr_matches_str("foo()"),
+        "var a;
+var temp_const$jscomp$0 = obj;
+var temp$jscomp$1;
+if (goo()) temp$jscomp$1 = foo(); else temp$jscomp$1 = 0;
+({[temp$jscomp$1]: a} = temp_const$jscomp$0);
+",
+    );
+}
+
+// port: ExpressionDecomposerTest#testObjectDestructuring_withComputedKeyAndRest_extractsRhsFirst
+#[test]
+fn test_object_destructuring_with_computed_key_and_rest_extracts_rhs_first() {
+    let t = ExpressionDecomposerTest::set_up();
+    // The rest is evaluated after the computed key.
+    t.helper_expose_expression(
+        "var a, r; ({[foo()]: a, ...r} = obj);",
+        expr_matches_str("foo()"),
+        "var a, r;
+var temp_const$jscomp$0 = obj;
+({[foo()]: a, ...r} = temp_const$jscomp$0);
+",
+    );
+}
+
+// port: ExpressionDecomposerTest#testObjectDestructuring_withinComputedKeyOfObjectPattern_extractsInOrder
+#[test]
+fn test_object_destructuring_within_computed_key_of_object_pattern_extracts_in_order() {
+    let t = ExpressionDecomposerTest::set_up();
+    // Evaluation order is: obj, goo(), foo().
+    t.helper_expose_expression(
+        "var a, b; ({[({[foo()]: b} = goo())]: a} = obj);",
+        expr_matches_str("foo()"),
+        "var a, b;
+var temp_const$jscomp$1 = obj;
+var temp_const$jscomp$0 = goo();
+({[({[foo()]: b} = temp_const$jscomp$0)]: a} = temp_const$jscomp$1);
+",
+    );
+}
+
+// port: ExpressionDecomposerTest#testCannotExpose_logicalAssignmentRhs
+#[test]
+fn test_cannot_expose_logical_assignment_rhs() {
+    let t = ExpressionDecomposerTest::set_up();
+    // Normalize rewrites logical assignments, so parse without it. The rhs is conditionally
+    // evaluated, and extractConditional cannot rewrite logical assignments.
+    for code in ["x ||= foo();", "x &&= foo();", "x ??= foo();"] {
+        let mut compiler = t.get_compiler();
+        let decomposer = t.create_decomposer(&mut compiler);
+        let tree = compiler.parse_test_code(format!("var x; {code}").as_str());
+        assert!(
+            compiler.get_errors().is_empty(),
+            "{:?}",
+            compiler.get_errors()
         );
-    });
-    assert!(ex.contains("exposeExpression exposed nothing"), "{ex}");
+        let call = tree
+            .get_last_child(&compiler)
+            .unwrap()
+            .get_first_child(&compiler)
+            .unwrap()
+            .get_last_child(&compiler)
+            .unwrap();
+        assert!(call.is_call(&compiler));
+        assert_eq!(
+            decomposer.can_expose_expression(&mut compiler, call),
+            UNDECOMPOSABLE
+        );
+    }
 }
 
 // port: ExpressionDecomposerTest#testCannotExpose_expression1
@@ -3145,17 +3317,4 @@ fn test_decompose_es6_features() {
         "sink(import('m'), foo())",
         expr_matches_str("foo()"),
     );
-}
-
-/// Java's `assertThrows(IllegalStateException.class, ..)`: returns the panic message.
-fn assert_throws_illegal_state(f: impl FnOnce()) -> String {
-    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .expect_err("expected IllegalStateException");
-    if let Some(s) = err.downcast_ref::<String>() {
-        s.clone()
-    } else if let Some(s) = err.downcast_ref::<&str>() {
-        s.to_string()
-    } else {
-        String::new()
-    }
 }
