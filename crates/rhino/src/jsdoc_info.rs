@@ -74,7 +74,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/rhino/JSDocInfo.java,
 //   src/com/google/javascript/rhino/SourcePosition.java,
 //   src/com/google/javascript/rhino/jstype/Property.java.

@@ -59,6 +59,7 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.LazyParsedDependencyInfoTest: A DependencyInfo class that determines load flags by parsing the AST just-in-time. [src com/google/javascript/jscomp/LazyParsedDependencyInfo.java]
 - com.google.javascript.jscomp.LightweightMessageFormatterTest: Lightweight message formatter. [src com/google/javascript/jscomp/LightweightMessageFormatter.java]
 - com.google.javascript.jscomp.LinkedFlowScopeTest: inherits CompilerTypeTestCase but makes no hooked harness call; tests LinkedFlowScope chains (slot inference, joins, flow-scope depth) on hand-built TypedScopes and JSType objects. [test source]
+- com.google.javascript.jscomp.LinterTest: makes no hooked harness call; the standalone linter (out of scope under docs/PORTING.md §2): tests Linter.lint and Linter.fixRepeatedly with LintPassConfig, which are not ported. [test source]
 - com.google.javascript.jscomp.LiveVariablesAnalysisTest: Compute the "liveness" of all local variables. [src com/google/javascript/jscomp/LiveVariablesAnalysis.java]
 - com.google.javascript.jscomp.MaybeReachingVariableUseTest: Computes "may be" reaching use for all definitions of each variable. [src com/google/javascript/jscomp/MaybeReachingVariableUse.java]
 - com.google.javascript.jscomp.MemoizedScopeCreatorTest: Memoize a scope creator. [src com/google/javascript/jscomp/MemoizedScopeCreator.java]

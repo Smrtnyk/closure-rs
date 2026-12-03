@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   src/com/google/javascript/jscomp/GuardedCallback.java,
 //   src/com/google/javascript/jscomp/PolyfillUsageFinder.java,
 //   test/com/google/javascript/jscomp/PolyfillUsageFinderTest.java.

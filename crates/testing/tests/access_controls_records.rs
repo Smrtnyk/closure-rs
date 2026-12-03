@@ -30,7 +30,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 382240f:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 6915e90:
 //   test/com/google/javascript/jscomp/CheckAccessControlsOldSyntaxTest.java,
 //   test/com/google/javascript/jscomp/CheckAccessControlsTest.java,
 //   test/com/google/javascript/jscomp/ImplicitNullabilityCheckTest.java,
