@@ -73,6 +73,15 @@ pub trait SourceMapGenerator {
     /// this ignore it.
     // port: SourceMapGenerator#setMergeIdenticalSegments
     fn set_merge_identical_segments(&mut self, _merge_identical_segments: bool) {}
+    /// Provides the generated code so mapped segments whose span contains only separator
+    /// characters (`, ) ; :` and whitespace) can be omitted. Pass `None` to disable. Generators
+    /// that do not support this ignore it.
+    ///
+    /// Because mappings are checked using final shifted line and column coordinates (including any
+    /// `set_wrapper_prefix` and `set_starting_position` offsets), `generated_code` must contain the
+    /// final offset/wrapped output, including any prefix or preceding buffer text.
+    // port: SourceMapGenerator#setGeneratedCodeForSeparatorPruning
+    fn set_generated_code_for_separator_pruning(&mut self, _generated_code: Option<JsString>) {}
     /// Rust-only, not in Java (performance divergence): a copy of this generator in its current
     /// state, so that the maps of several chunks can be built on worker threads from one
     /// prepared generator (`Compiler::prepare_chunk_outputs`). `None`: it cannot be copied.

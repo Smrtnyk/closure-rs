@@ -500,6 +500,441 @@ __I__.__J__.__K__(1, __L__.__M__);
     );
 }
 
+// port: SourceMapGeneratorV3Test#buildSeparatorMap
+fn build_separator_map(generated_code: Option<&str>) -> String {
+    let mut g = SourceMapGeneratorV3::new();
+    g.set_generated_code_for_separator_pruning(generated_code.map(JsString::from));
+    add_mapping(
+        &mut g,
+        "src.js",
+        Some("onlyOnCallSeparators"),
+        10,
+        4,
+        0,
+        0,
+        0,
+        16,
+    );
+    add_mapping(
+        &mut g,
+        "src.js",
+        Some("goog.asserts.assert"),
+        10,
+        12,
+        0,
+        0,
+        0,
+        4,
+    );
+    add_mapping(
+        &mut g,
+        "src.js",
+        Some("goog.asserts.assert"),
+        10,
+        12,
+        0,
+        0,
+        0,
+        1,
+    );
+    add_mapping(
+        &mut g,
+        "src.js",
+        Some("goog.asserts.assert"),
+        10,
+        12,
+        0,
+        2,
+        0,
+        4,
+    );
+    add_mapping(&mut g, "src.js", Some("module"), 11, 8, 0, 5, 0, 13);
+    add_mapping(&mut g, "src.js", Some("v"), 11, 6, 0, 5, 0, 6);
+    add_mapping(&mut g, "src.js", Some("module"), 11, 8, 0, 7, 0, 13);
+    add_mapping(&mut g, "src.js", Some("service"), 12, 6, 0, 14, 0, 15);
+    add_mapping(&mut g, "src.js", Some("result"), 20, 2, 0, 17, 0, 18);
+    add_mapping(&mut g, "src.js", Some("value"), 20, 13, 0, 19, 0, 22);
+    add_mapping(&mut g, "src.js", Some("holder"), 20, 11, 0, 19, 0, 20);
+    add_mapping(&mut g, "src.js", Some("value"), 20, 13, 0, 21, 0, 22);
+    let mut out = String::new();
+    g.append_to(&mut out, Some("out.js".into())).unwrap();
+    out
+}
+
+// port: SourceMapGeneratorV3Test#assertNonSeparatorLookups
+fn assert_non_separator_lookups(expected_map: &str, actual_map: &str, code: &str) {
+    let mut expected = SourceMapConsumerV3::new();
+    expected.parse(expected_map).unwrap();
+    let mut actual = SourceMapConsumerV3::new();
+    actual.parse(actual_map).unwrap();
+    for (line, text) in code.split('\n').enumerate() {
+        for (col, c) in text.chars().enumerate() {
+            if ",);: \t\r\n".contains(c) {
+                continue;
+            }
+            let (line, col) = (line as i32, col as i32);
+            assert_eq!(
+                actual.get_mapping_for_line(line + 1, col + 1),
+                expected.get_mapping_for_line(line + 1, col + 1),
+                "line {line} col {col} ('{c}')"
+            );
+        }
+    }
+}
+
+/// Java's `parseJsonObject(map).getAsJsonArray("names").toString()`.
+fn names_of(source_map: &str) -> String {
+    let map = source_map_test_case::common::parse_json_object(source_map);
+    let names = map.get("names").unwrap();
+    // getAsJsonArray: the member must be an array.
+    let _: &closure_sourcemap::gson::JsonArray = names.get_as_json_array();
+    names.to_string()
+}
+
+/// `g.appendTo(out, "out.js")` into a new StringBuilder.
+fn append_to_string(g: &mut SourceMapGeneratorV3) -> String {
+    let mut out = String::new();
+    g.append_to(&mut out, Some("out.js".into())).unwrap();
+    out
+}
+
+// port: SourceMapGeneratorV3Test#testSeparatorPruning_omitsSeparatorSpansAndUnreferencedNames
+#[test]
+fn test_separator_pruning_omits_separator_spans_and_unreferenced_names() {
+    let code = "_.Gm(c.module,d);e=f.g";
+    let unpruned = build_separator_map(None);
+    let pruned = build_separator_map(Some(code));
+
+    assert!(count_segments(&pruned) < count_segments(&unpruned));
+    assert_non_separator_lookups(&unpruned, &pruned, code);
+    // `onlyOnCallSeparators` is left only on `(`, `,`, and `);`: `(` is NOT a separator, so keep
+    // testing a name used purely on `,` below.
+    let mut consumer = SourceMapConsumerV3::new();
+    consumer.parse(pruned.as_str()).unwrap();
+    assert_eq!(
+        consumer
+            .get_mapping_for_line(1, 14)
+            .unwrap()
+            .get_identifier(),
+        "module"
+    );
+
+    let mut g = SourceMapGeneratorV3::new();
+    g.set_generated_code_for_separator_pruning(Some("f(a,b)".into()));
+    add_mapping(&mut g, "s.js", Some("callee"), 1, 0, 0, 0, 0, 1);
+    add_mapping(&mut g, "s.js", Some("onlyOnComma"), 2, 0, 0, 3, 0, 4);
+    add_mapping(&mut g, "s.js", Some("arg"), 3, 0, 0, 4, 0, 5);
+    let out = append_to_string(&mut g);
+    assert_eq!(names_of(&out), "[\"callee\",\"arg\"]");
+
+    // reset() clears the generated code for separator pruning.
+    g.reset();
+    add_mapping(&mut g, "s.js", Some("callee"), 1, 0, 0, 0, 0, 1);
+    add_mapping(&mut g, "s.js", Some("onlyOnComma"), 2, 0, 0, 3, 0, 4);
+    add_mapping(&mut g, "s.js", Some("arg"), 3, 0, 0, 4, 0, 5);
+    let out = append_to_string(&mut g);
+    assert_eq!(names_of(&out), "[\"callee\",\"onlyOnComma\",\"arg\"]");
+}
+
+// port: SourceMapGeneratorV3Test#testSeparatorPruning_preservesBracesBracketsAndMultilineEdgeCases
+#[test]
+fn test_separator_pruning_preserves_braces_brackets_and_multiline_edge_cases() {
+    // Closing `}` and `]` are preserved even when followed by another mapping on the same line;
+    // CRLF, empty lines, and code shorter than map are safe.
+    for code in ["{f(a)}x", "[f(a)]x"] {
+        let mut unpruned_gen = SourceMapGeneratorV3::new();
+        let mut pruned_gen = SourceMapGeneratorV3::new();
+        pruned_gen.set_generated_code_for_separator_pruning(Some(code.into()));
+        for g in [&mut unpruned_gen, &mut pruned_gen] {
+            add_mapping(g, "s.js", Some("outer"), 30, 0, 0, 0, 0, 6);
+            add_mapping(g, "s.js", Some("callee"), 31, 2, 0, 1, 0, 2);
+            add_mapping(g, "s.js", Some("arg"), 31, 9, 0, 3, 0, 4);
+            add_mapping(g, "s.js", Some("closing"), 32, 0, 0, 5, 0, 6);
+            add_mapping(g, "s.js", Some("after"), 33, 0, 0, 6, 0, 7);
+        }
+        let u = append_to_string(&mut unpruned_gen);
+        let p = append_to_string(&mut pruned_gen);
+        assert_non_separator_lookups(&u, &p, code);
+        assert_eq!(
+            names_of(&p),
+            "[\"outer\",\"callee\",\"arg\",\"closing\",\"after\"]"
+        );
+    }
+
+    let multi_code = "f(a),\r\n\nx;g,b\n";
+    let mut u_gen = SourceMapGeneratorV3::new();
+    let mut truncated_gen = SourceMapGeneratorV3::new();
+    let mut full_gen = SourceMapGeneratorV3::new();
+    truncated_gen.set_generated_code_for_separator_pruning(Some("f(a),\r\n".into())); // shorter than 3-line map
+    full_gen.set_generated_code_for_separator_pruning(Some(multi_code.into()));
+    for g in [&mut u_gen, &mut truncated_gen, &mut full_gen] {
+        add_mapping(g, "s.js", Some("call"), 1, 0, 0, 0, 0, 5);
+        add_mapping(g, "s.js", Some("f"), 1, 2, 0, 0, 0, 1);
+        add_mapping(g, "s.js", Some("a"), 1, 4, 0, 2, 0, 3);
+        add_mapping(g, "s.js", Some("g"), 5, 0, 2, 2, 2, 3);
+        add_mapping(g, "s.js", Some("comma"), 5, 1, 2, 3, 2, 4);
+        add_mapping(g, "s.js", Some("b"), 5, 2, 2, 4, 2, 5);
+    }
+    let u = append_to_string(&mut u_gen);
+    let truncated = append_to_string(&mut truncated_gen);
+    let full = append_to_string(&mut full_gen);
+    assert_non_separator_lookups(&u, &truncated, multi_code);
+    assert_non_separator_lookups(&u, &full, multi_code);
+    // Missing line 2 in truncated code keeps `comma` on line 2 intact.
+    assert_eq!(
+        names_of(&truncated),
+        "[\"f\",\"call\",\"a\",\"g\",\"comma\",\"b\"]"
+    );
+    // Full code advances across CRLF and the empty line, pruning `comma` on line 2.
+    assert_eq!(names_of(&full), "[\"f\",\"call\",\"a\",\"g\",\"b\"]");
+    assert!(count_segments(&full) < count_segments(&u));
+
+    // Mid-line truncation must preserve segments whose endCol extends past the line end.
+    let mut mid_line_truncated_gen = SourceMapGeneratorV3::new();
+    mid_line_truncated_gen.set_generated_code_for_separator_pruning(Some("f(a,".into()));
+    add_mapping(
+        &mut mid_line_truncated_gen,
+        "s.js",
+        Some("callee"),
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+    );
+    add_mapping(
+        &mut mid_line_truncated_gen,
+        "s.js",
+        Some("truncatedSpan"),
+        2,
+        0,
+        0,
+        3,
+        0,
+        5,
+    );
+    add_mapping(
+        &mut mid_line_truncated_gen,
+        "s.js",
+        Some("after"),
+        3,
+        0,
+        0,
+        5,
+        0,
+        6,
+    );
+    let mid_line_truncated = append_to_string(&mut mid_line_truncated_gen);
+    assert_eq!(
+        names_of(&mid_line_truncated),
+        "[\"callee\",\"truncatedSpan\",\"after\"]"
+    );
+
+    // Prefix text shifted by setWrapperPrefix must be included in generatedCode.
+    let mut wrapped_gen = SourceMapGeneratorV3::new();
+    wrapped_gen.set_wrapper_prefix("/*p*/");
+    wrapped_gen.set_generated_code_for_separator_pruning(Some("/*p*/f(a,b)".into()));
+    add_mapping(&mut wrapped_gen, "s.js", Some("callee"), 1, 0, 0, 0, 0, 1);
+    add_mapping(
+        &mut wrapped_gen,
+        "s.js",
+        Some("onlyOnComma"),
+        2,
+        0,
+        0,
+        3,
+        0,
+        4,
+    );
+    add_mapping(&mut wrapped_gen, "s.js", Some("arg"), 3, 0, 0, 4, 0, 5);
+    let wrapped = append_to_string(&mut wrapped_gen);
+    assert_eq!(names_of(&wrapped), "[\"callee\",\"arg\"]");
+
+    // Final separator-only segments at EOF and separator-only lines are pruned without lookahead.
+    let mut trailing_gen = SourceMapGeneratorV3::new();
+    trailing_gen.set_generated_code_for_separator_pruning(Some("f(a);".into()));
+    add_mapping(&mut trailing_gen, "s.js", Some("callee"), 1, 0, 0, 0, 0, 1);
+    add_mapping(&mut trailing_gen, "s.js", Some("arg"), 2, 0, 0, 2, 0, 3);
+    add_mapping(
+        &mut trailing_gen,
+        "s.js",
+        Some("onlyOnTrailingSemi"),
+        3,
+        0,
+        0,
+        4,
+        0,
+        5,
+    );
+    let trailing = append_to_string(&mut trailing_gen);
+    assert_eq!(names_of(&trailing), "[\"callee\",\"arg\"]");
+
+    let mut separator_only_line_gen = SourceMapGeneratorV3::new();
+    separator_only_line_gen.set_generated_code_for_separator_pruning(Some(";\nx".into()));
+    add_mapping(
+        &mut separator_only_line_gen,
+        "s.js",
+        Some("onlySemi"),
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+    );
+    add_mapping(
+        &mut separator_only_line_gen,
+        "s.js",
+        Some("after"),
+        2,
+        0,
+        1,
+        0,
+        1,
+        1,
+    );
+    let separator_only_line = append_to_string(&mut separator_only_line_gen);
+    assert_eq!(names_of(&separator_only_line), "[\"after\"]");
+    assert_eq!(get_mappings(&separator_only_line), "C;AAEAA;");
+    let mut sep_line_consumer = SourceMapConsumerV3::new();
+    sep_line_consumer
+        .parse(separator_only_line.as_str())
+        .unwrap();
+    assert!(sep_line_consumer.get_mapping_for_line(1, 1).is_none());
+    assert_eq!(
+        sep_line_consumer
+            .get_mapping_for_line(2, 1)
+            .unwrap()
+            .get_identifier(),
+        "after"
+    );
+
+    // Unmapped (`null`) separator gaps stay intact so preceding mappings do not bleed across them.
+    let mut unmapped_gap_gen = SourceMapGeneratorV3::new();
+    unmapped_gap_gen.set_generated_code_for_separator_pruning(Some("a,b".into()));
+    add_mapping(&mut unmapped_gap_gen, "s.js", Some("a"), 1, 0, 0, 0, 0, 1);
+    add_mapping(&mut unmapped_gap_gen, "s.js", Some("b"), 2, 0, 0, 2, 0, 3);
+    let unmapped_gap = append_to_string(&mut unmapped_gap_gen);
+    let mut unmapped_gap_consumer = SourceMapConsumerV3::new();
+    unmapped_gap_consumer.parse(unmapped_gap.as_str()).unwrap();
+    assert!(unmapped_gap_consumer.get_mapping_for_line(1, 2).is_none());
+    assert_eq!(
+        unmapped_gap_consumer
+            .get_mapping_for_line(1, 3)
+            .unwrap()
+            .get_identifier(),
+        "b"
+    );
+
+    // Multiline (nextLine > line) separator spans are preserved.
+    let mut multiline_span_gen = SourceMapGeneratorV3::new();
+    multiline_span_gen.set_generated_code_for_separator_pruning(Some(",\nx".into()));
+    add_mapping(
+        &mut multiline_span_gen,
+        "s.js",
+        Some("commaNewline"),
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+    );
+    add_mapping(&mut multiline_span_gen, "s.js", Some("x"), 2, 0, 1, 0, 1, 1);
+    let multiline_span = append_to_string(&mut multiline_span_gen);
+    assert_eq!(names_of(&multiline_span), "[\"commaNewline\",\"x\"]");
+
+    // Pruning the leading segment of a new line still resets previousColumn from prior lines,
+    // and identical adjacent segments still merge across a pruned separator.
+    let mut cross_line_and_merge_gen = SourceMapGeneratorV3::new();
+    cross_line_and_merge_gen.set_generated_code_for_separator_pruning(Some("f(a)\n,a,a".into()));
+    add_mapping(
+        &mut cross_line_and_merge_gen,
+        "s.js",
+        Some("f"),
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+    );
+    add_mapping(
+        &mut cross_line_and_merge_gen,
+        "s.js",
+        Some("a"),
+        1,
+        2,
+        0,
+        2,
+        0,
+        3,
+    );
+    add_mapping(
+        &mut cross_line_and_merge_gen,
+        "s.js",
+        Some("leadComma"),
+        2,
+        0,
+        1,
+        0,
+        1,
+        1,
+    );
+    add_mapping(
+        &mut cross_line_and_merge_gen,
+        "s.js",
+        Some("dup"),
+        2,
+        1,
+        1,
+        1,
+        1,
+        2,
+    );
+    add_mapping(
+        &mut cross_line_and_merge_gen,
+        "s.js",
+        Some("midComma"),
+        2,
+        2,
+        1,
+        2,
+        1,
+        3,
+    );
+    add_mapping(
+        &mut cross_line_and_merge_gen,
+        "s.js",
+        Some("dup"),
+        2,
+        1,
+        1,
+        3,
+        1,
+        4,
+    );
+    let cross_line_and_merge = append_to_string(&mut cross_line_and_merge_gen);
+    assert_eq!(names_of(&cross_line_and_merge), "[\"f\",\"a\",\"dup\"]");
+    let mut cross_consumer = SourceMapConsumerV3::new();
+    cross_consumer.parse(cross_line_and_merge.as_str()).unwrap();
+    assert_eq!(
+        cross_consumer
+            .get_mapping_for_line(2, 2)
+            .unwrap()
+            .get_identifier(),
+        "dup"
+    );
+    assert_eq!(
+        cross_consumer
+            .get_mapping_for_line(2, 4)
+            .unwrap()
+            .get_identifier(),
+        "dup"
+    );
+}
+
 // port: SourceMapGeneratorV3Test#count
 fn count(js: &JsString) -> FilePosition {
     let mut line = 0;

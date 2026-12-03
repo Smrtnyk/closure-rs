@@ -85,6 +85,9 @@ pub struct SourceMapGeneratorV3 {
     /// Whether to omit a mapped segment whose original position and name are identical to those
     /// of the previous segment written on the same generated line.
     merge_identical_segments: bool,
+    /// Generated code used to omit mapped segments whose span holds only separators (`, ) ; :`
+    /// and whitespace), or `None` when separator pruning is disabled.
+    generated_code_for_separator_pruning: Option<JsString>,
 }
 impl Default for SourceMapGeneratorV3 {
     fn default() -> Self {
@@ -99,6 +102,7 @@ impl Default for SourceMapGeneratorV3 {
             extensions: IndexMap::default(),
             source_root_path: None,
             merge_identical_segments: true,
+            generated_code_for_separator_pruning: None,
         }
     }
 }
@@ -115,6 +119,7 @@ impl SourceMapGeneratorV3 {
         self.max_used_end_line = 0;
         self.offset_position = FilePosition::new(0, 0);
         self.prefix_position = FilePosition::new(0, 0);
+        self.generated_code_for_separator_pruning = None;
     }
     // port: SourceMapGeneratorV3#validate
     pub fn validate(&mut self, _validate: bool) {}
@@ -129,6 +134,10 @@ impl SourceMapGeneratorV3 {
     // port: SourceMapGeneratorV3#setMergeIdenticalSegments
     pub fn set_merge_identical_segments(&mut self, merge_identical_segments: bool) {
         self.merge_identical_segments = merge_identical_segments;
+    }
+    // port: SourceMapGeneratorV3#setGeneratedCodeForSeparatorPruning
+    pub fn set_generated_code_for_separator_pruning(&mut self, generated_code: Option<JsString>) {
+        self.generated_code_for_separator_pruning = generated_code;
     }
     // port: SourceMapGeneratorV3#setWrapperPrefix
     pub fn set_wrapper_prefix(&mut self, prefix: impl Into<JsString>) {
@@ -303,6 +312,7 @@ impl SourceMapGeneratorV3 {
             out,
             max_line,
             self.merge_identical_segments,
+            self.generated_code_for_separator_pruning.as_ref(),
             &mut self.source_file_map,
             &mut self.original_name_map,
         )
@@ -772,6 +782,8 @@ struct LineMapper<'a, 'out, 'm> {
     max_line: i32,
     /// The outer generator's `mergeIdenticalSegments`.
     merge_identical_segments: bool,
+    /// The outer generator's `generatedCodeForSeparatorPruning`.
+    generated_code_for_separator_pruning: Option<&'a JsString>,
     previous_line: i32,
     previous_column: i32,
     previous_source_file_id: i32,
@@ -781,6 +793,9 @@ struct LineMapper<'a, 'out, 'm> {
     /// The mapping of the last entry written, or null if that entry was unmapped. Only meaningful
     /// when the entry being visited is on previousLine.
     previous_mapping: Option<&'m Mapping>,
+    tracked_code_line: i32,
+    code_line_start: i32,
+    code_line_end: i32,
     source_file_map: &'a mut MappingNames,
     original_name_map: &'a mut MappingNames,
 }
@@ -806,7 +821,11 @@ impl<'m> MappingVisitor<'m> for LineMapper<'_, '_, 'm> {
                 let merge = self.merge_identical_segments
                     && self.previous_line == line
                     && Self::has_same_origin(m, self.previous_mapping);
-                if !merge {
+                let prune = !merge
+                    && self.generated_code_for_separator_pruning.is_some()
+                    && next_line == line
+                    && self.is_separator_only_span(m, line, col, next_col);
+                if !merge && !prune {
                     if self.previous_line == line {
                         // not the first entry for the line
                         self.out.bytes.push(b',');
@@ -839,6 +858,7 @@ impl<'m> LineMapper<'_, '_, 'm> {
         out: &'a mut JavaAppendable<'out>,
         max_line: i32,
         merge_identical_segments: bool,
+        generated_code_for_separator_pruning: Option<&'a JsString>,
         source_file_map: &'a mut MappingNames,
         original_name_map: &'a mut MappingNames,
     ) -> LineMapper<'a, 'out, 'm> {
@@ -849,6 +869,7 @@ impl<'m> LineMapper<'_, '_, 'm> {
             },
             max_line,
             merge_identical_segments,
+            generated_code_for_separator_pruning,
             previous_line: -1,
             previous_column: 0,
             previous_source_file_id: 0,
@@ -856,9 +877,75 @@ impl<'m> LineMapper<'_, '_, 'm> {
             previous_source_column: 0,
             previous_name_id: 0,
             previous_mapping: None,
+            tracked_code_line: -1,
+            code_line_start: 0,
+            code_line_end: 0,
             source_file_map,
             original_name_map,
         }
+    }
+    // port: SourceMapGeneratorV3.LineMapper#isSeparatorOnlySpan
+    fn is_separator_only_span(
+        &mut self,
+        m: Option<&Mapping>,
+        line: i32,
+        col: i32,
+        end_col: i32,
+    ) -> bool {
+        let (Some(_), Some(code)) = (m, self.generated_code_for_separator_pruning) else {
+            return false;
+        };
+        let code_length = code.length() as i32;
+        if self.tracked_code_line < 0 {
+            self.tracked_code_line = 0;
+            self.code_line_start = 0;
+            self.code_line_end = Self::index_of_newline(code, 0);
+        }
+        while self.tracked_code_line < line && self.code_line_start >= 0 {
+            self.tracked_code_line += 1;
+            if self.code_line_end >= code_length {
+                self.code_line_start = -1;
+            } else {
+                self.code_line_start = self.code_line_end + 1;
+                self.code_line_end = Self::index_of_newline(code, self.code_line_start);
+            }
+        }
+        if self.code_line_start < 0 {
+            return false;
+        }
+        if col < 0 || col >= end_col || end_col > self.code_line_end - self.code_line_start {
+            return false;
+        }
+        let start = self.code_line_start + col;
+        let end = self.code_line_start + end_col;
+        for i in start..end {
+            if !Self::is_separator_char(code.char_at(i as usize)) {
+                return false;
+            }
+        }
+        true
+    }
+    // port: SourceMapGeneratorV3.LineMapper#indexOfNewline
+    fn index_of_newline(s: &JsString, from: i32) -> i32 {
+        let length = s.length() as i32;
+        for i in from..length {
+            if s.char_at(i as usize) == u16::from(b'\n') {
+                return i;
+            }
+        }
+        length
+    }
+    /// Returns whether `c` is a separator that never starts a token and is not a closing `}` or
+    /// `]` (where JS engines record implicit function returns and array stores).
+    // port: SourceMapGeneratorV3.LineMapper#isSeparatorChar
+    fn is_separator_char(c: u16) -> bool {
+        c == u16::from(b',')
+            || c == u16::from(b')')
+            || c == u16::from(b';')
+            || c == u16::from(b':')
+            || c == u16::from(b' ')
+            || c == u16::from(b'\t')
+            || c == u16::from(b'\r')
     }
     /// Returns whether both mappings are non-null and have the same source file, original
     /// position, and original name, i.e. would be written as the same source map segment apart
@@ -971,6 +1058,10 @@ impl SourceMapGenerator for SourceMapGeneratorV3 {
     // Rust trait dispatch to the single Java method body.
     fn set_merge_identical_segments(&mut self, merge_identical_segments: bool) {
         self.set_merge_identical_segments(merge_identical_segments)
+    }
+    // Rust trait dispatch to the single Java method body.
+    fn set_generated_code_for_separator_pruning(&mut self, generated_code: Option<JsString>) {
+        self.set_generated_code_for_separator_pruning(generated_code)
     }
     // Rust trait dispatch to the single Java method body.
     fn set_wrapper_prefix(&mut self, prefix: JsString) {
