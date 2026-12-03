@@ -3620,6 +3620,439 @@ fn test_free_call3() {
     call.put_boolean_prop(&mut t.last_compiler, NodeId::FREE_CALL, true);
     t.assert_print_node(JsString::from("(0,x.foo)(a)"), n);
 }
+// port: CodePrinterTest#testIndirectEvalInCast
+#[test]
+fn test_indirect_eval_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, eval)(code)"),
+        JsString::from("(0,eval)(code)"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (eval))(code)"),
+        JsString::from("(0,eval)(code)"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (/** @type {?} */ (0, eval))(code)"),
+        JsString::from("(0,eval)(code)"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (eval)(code)"),
+        JsString::from("eval(code)"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, eval)(code)"),
+        JsString::from("(0,/** @type {?} */ (eval))(code)"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (eval))(code)"),
+        JsString::from("(0,/** @type {?} */ (eval))(code)"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (/** @type {?} */ (0, eval))(code)"),
+        JsString::from("(0,/** @type {?} */ (/** @type {?} */ (eval)))(code)"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (eval)(code)"),
+        JsString::from("/** @type {?} */ (eval)(code)"),
+    );
+}
+// port: CodePrinterTest#testFreeCallInCast
+#[test]
+fn test_free_call_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, a.b)()"),
+        JsString::from("(0,a.b)()"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (a.b))()"),
+        JsString::from("(0,a.b)()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (/** @type {?} */ (0, a.b))()"),
+        JsString::from("(0,a.b)()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, a['b'])()"),
+        JsString::from("(0,a[\"b\"])()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, a?.b)()"),
+        JsString::from("(0,a?.b)()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, a?.['b'])()"),
+        JsString::from("(0,a?.[\"b\"])()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a.b)()"),
+        JsString::from("a.b()"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, a.b)()"),
+        JsString::from("(0,/** @type {?} */ (a.b))()"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (a.b))()"),
+        JsString::from("(0,/** @type {?} */ (a.b))()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, a?.b)()"),
+        JsString::from("(0,/** @type {?} */ (a?.b))()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (0, /** @type {?} */ (a.b))()"),
+        JsString::from("(0,/** @type {?} */ (/** @type {?} */ (a.b)))()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a.b)()"),
+        JsString::from("/** @type {?} */ (a.b)()"),
+    );
+}
+// port: CodePrinterTest#testFreeCallOptChainCallInCast
+#[test]
+fn test_free_call_opt_chain_call_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, a.b))?.()"),
+        JsString::from("(0,a.b)?.()"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (a.b))?.()"),
+        JsString::from("(0,a.b)?.()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, a?.b))?.()"),
+        JsString::from("(0,a?.b)?.()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, eval))?.(code)"),
+        JsString::from("(0,eval)?.(code)"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (eval))?.(code)"),
+        JsString::from("(0,eval)?.(code)"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a.b))?.()"),
+        JsString::from("a.b?.()"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, a.b))?.()"),
+        JsString::from("(0,/** @type {?} */ (a.b))?.()"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (a.b))?.()"),
+        JsString::from("(0,/** @type {?} */ (a.b))?.()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, a?.b))?.()"),
+        JsString::from("(0,/** @type {?} */ (a?.b))?.()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, eval))?.(code)"),
+        JsString::from("(0,/** @type {?} */ (eval))?.(code)"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a.b))?.()"),
+        JsString::from("/** @type {?} */ (a.b)?.()"),
+    );
+}
+// port: CodePrinterTest#testFreeCallTaggedTemplateInCast
+#[test]
+fn test_free_call_tagged_template_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, a.b))`xyz`"),
+        JsString::from("(0,a.b)`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (a.b))`xyz`"),
+        JsString::from("(0,a.b)`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, eval))`xyz`"),
+        JsString::from("(0,eval)`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a.b))`xyz`"),
+        JsString::from("a.b`xyz`"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, a.b))`xyz`"),
+        JsString::from("(0,/** @type {?} */ (a.b))`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(0, /** @type {?} */ (a.b))`xyz`"),
+        JsString::from("(0,/** @type {?} */ (a.b))`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (0, eval))`xyz`"),
+        JsString::from("(0,/** @type {?} */ (eval))`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a.b))`xyz`"),
+        JsString::from("/** @type {?} */ (a.b)`xyz`"),
+    );
+}
+// port: CodePrinterTest#testOptChainCalleeInCast
+#[test]
+fn test_opt_chain_callee_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a?.b)()"),
+        JsString::from("(a?.b)()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a?.b())()"),
+        JsString::from("(a?.b())()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a?.['b'])()"),
+        JsString::from("(a?.[\"b\"])()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b))`xyz`"),
+        JsString::from("(a?.b)`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b))?.()"),
+        JsString::from("a?.b?.()"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a?.b)()"),
+        JsString::from("/** @type {?} */ (a?.b)()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a?.b())()"),
+        JsString::from("/** @type {?} */ (a?.b())()"),
+    );
+    t.assert_print(
+        JsString::from("/** @type {?} */ (a?.['b'])()"),
+        JsString::from("/** @type {?} */ (a?.[\"b\"])()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b))`xyz`"),
+        JsString::from("/** @type {?} */ (a?.b)`xyz`"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b))?.()"),
+        JsString::from("/** @type {?} */ (a?.b)?.()"),
+    );
+}
+// port: CodePrinterTest#testGetPropAndGetElemInCast
+#[test]
+fn test_get_prop_and_get_elem_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b)).c"),
+        JsString::from("(a?.b).c"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (/** @type {?} */ (a?.b))).c"),
+        JsString::from("(a?.b).c"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b())).c"),
+        JsString::from("(a?.b()).c"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a.b)).c"),
+        JsString::from("a.b.c"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (2)).toString()"),
+        JsString::from("(2).toString()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (/** @type {?} */ (2))).toString()"),
+        JsString::from("(2).toString()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (-2)).toString()"),
+        JsString::from("(-2).toString()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (2n)).toString()"),
+        JsString::from("2n.toString()"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b))[\"c\"]"),
+        JsString::from("(a?.b)[\"c\"]"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (/** @type {?} */ (a?.b)))[\"c\"]"),
+        JsString::from("(a?.b)[\"c\"]"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.[\"b\"]))[\"c\"]"),
+        JsString::from("(a?.[\"b\"])[\"c\"]"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a.b))[\"c\"]"),
+        JsString::from("a.b[\"c\"]"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b)).c"),
+        JsString::from("/** @type {?} */ (a?.b).c"),
+    );
+    t.assert_print_same(JsString::from("/** @type {?} */ (a?.b).c"));
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (2)).toString()"),
+        JsString::from("/** @type {?} */ (2).toString()"),
+    );
+    t.assert_print_same(JsString::from("/** @type {?} */ (2).toString()"));
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (a?.b))[\"c\"]"),
+        JsString::from("/** @type {?} */ (a?.b)[\"c\"]"),
+    );
+    t.assert_print_same(JsString::from("/** @type {?} */ (a?.b)[\"c\"]"));
+}
+// port: CodePrinterTest#testNewTargetInCast
+#[test]
+fn test_new_target_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (a?.b))"),
+        JsString::from("new (a?.b)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (/** @type {?} */ (a?.b)))"),
+        JsString::from("new (a?.b)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (a?.b))()"),
+        JsString::from("new (a?.b)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (a?.b))(x)"),
+        JsString::from("new (a?.b)(x)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (a?.b()))"),
+        JsString::from("new (a?.b())"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (void 0))"),
+        JsString::from("new (void 0)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (/** @type {?} */ (void 0)))"),
+        JsString::from("new (void 0)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (typeof x))"),
+        JsString::from("new (typeof x)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (!x))"),
+        JsString::from("new (!x)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (new Foo))()"),
+        JsString::from("new (new Foo)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (new Foo))(x)"),
+        JsString::from("new (new Foo)(x)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (foo()))"),
+        JsString::from("new (foo())"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (Foo))()"),
+        JsString::from("new Foo"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (Foo))(x)"),
+        JsString::from("new Foo(x)"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (a?.b))"),
+        JsString::from("new /** @type {?} */ (a?.b)"),
+    );
+    t.assert_print_same(JsString::from("new /** @type {?} */ (a?.b)"));
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (a?.b))(x)"),
+        JsString::from("new /** @type {?} */ (a?.b)(x)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (void 0))"),
+        JsString::from("new /** @type {?} */ (void 0)"),
+    );
+    t.assert_print_same(JsString::from("new /** @type {?} */ (void 0)"));
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (new Foo))(x)"),
+        JsString::from("new /** @type {?} */ (new Foo)(x)"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (foo()))"),
+        JsString::from("new (/** @type {?} */ (foo()))"),
+    );
+    t.assert_print(
+        JsString::from("new (/** @type {?} */ (Foo))(x)"),
+        JsString::from("new /** @type {?} */ (Foo)(x)"),
+    );
+}
+// port: CodePrinterTest#testForInInitAndExponentiationInCast
+#[test]
+fn test_for_in_init_and_exponentiation_in_cast() {
+    let mut t = CodePrinterTestBase::new();
+    t.preserve_type_annotations = false;
+    t.assert_print(
+        JsString::from("for (/** @type {?} */ (a in b); ; ) {}"),
+        JsString::from("for((a in b);;);"),
+    );
+    t.assert_print(
+        JsString::from("for (/** @type {?} */ (/** @type {?} */ (a in b)); ; ) {}"),
+        JsString::from("for((a in b);;);"),
+    );
+    t.assert_print(
+        JsString::from("for (var x = /** @type {?} */ (a in b); ; ) {}"),
+        JsString::from("for(var x=(a in b);;);"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (-2)) ** 2"),
+        JsString::from("(-2)**2"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (/** @type {?} */ (!a))) ** b"),
+        JsString::from("(!a)**b"),
+    );
+    t.assert_print(
+        JsString::from("2 ** (/** @type {?} */ (-2))"),
+        JsString::from("2**-2"),
+    );
+    t.preserve_type_annotations = true;
+    t.assert_print(
+        JsString::from("for (/** @type {?} */ (a in b); ; ) {}"),
+        JsString::from("for(/** @type {?} */ (a in b);;);"),
+    );
+    t.assert_print(
+        JsString::from("for (var x = /** @type {?} */ (a in b); ; ) {}"),
+        JsString::from("for(var x=/** @type {?} */ (a in b);;);"),
+    );
+    t.assert_print(
+        JsString::from("(/** @type {?} */ (-2)) ** 2"),
+        JsString::from("/** @type {?} */ (-2)**2"),
+    );
+}
 // port: CodePrinterTest#testPrintScript
 #[test]
 fn test_print_script() {

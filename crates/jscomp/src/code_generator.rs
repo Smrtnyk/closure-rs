@@ -217,6 +217,15 @@ impl<'a> CodeGenerator<'a> {
         expr.is_nullish_coalesce(ast) && child_of_logical_and_or_logical_or
     }
 
+    /// Returns the expression underneath any enclosing CAST nodes.
+    // port: CodeGenerator#skipCasts
+    fn skip_casts(ast: &Ast, mut n: NodeId) -> NodeId {
+        while n.is_cast(ast) {
+            n = n.get_first_child(ast).unwrap();
+        }
+        n
+    }
+
     /// Returns the expression printed for `n`, looking through CAST nodes that are printed
     /// without their own parentheses (i.e. when type annotations are not preserved).
     // port: CodeGenerator#skipTransparentCasts
@@ -1455,14 +1464,16 @@ pub trait CodeGeneration<'a> {
                         break 'token_switch;
                     }
 
+                    let unwrapped_first = self
+                        .code_generator()
+                        .skip_transparent_casts(ast, first.unwrap());
                     // We need parentheses to distinguish
                     // `a?.b.c` from `(a?.b).c`
                     let mut break_out_of_optional_chain =
-                        NodeUtil::is_opt_chain_node(ast, first.unwrap());
-
+                        NodeUtil::is_opt_chain_node(ast, unwrapped_first);
                     // `2.toString()` is invalid - it must be `(2).toString()`
                     let mut needs_parens =
-                        first.unwrap().is_number(ast) || break_out_of_optional_chain;
+                        unwrapped_first.is_number(ast) || break_out_of_optional_chain;
                     if (needs_parens) {
                         self.add(ascii_token(b'('));
                     }
@@ -1509,7 +1520,11 @@ pub trait CodeGeneration<'a> {
                         child_count,
                         node.to_string(ast)
                     );
-                    let mut needs_parens = NodeUtil::is_opt_chain_node(ast, first.unwrap());
+                    let mut needs_parens = NodeUtil::is_opt_chain_node(
+                        ast,
+                        self.code_generator()
+                            .skip_transparent_casts(ast, first.unwrap()),
+                    );
                     if (needs_parens) {
                         self.add(ascii_token(b'('));
                     }
@@ -1546,30 +1561,7 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::OPTCHAIN_CALL => {
-                    // We have two special cases here:
-                    // 1) If the left hand side of the call is a direct reference to eval,
-                    // then it must have a DIRECT_EVAL annotation. If it does not, then
-                    // that means it was originally an indirect call to eval, and that
-                    // indirectness must be preserved.
-                    // 2) If the left hand side of the call is a property reference,
-                    // then the call must not a FREE_CALL annotation. If it does, then
-                    // that means it was originally an call without an explicit this and
-                    // that must be preserved.
-                    if (CodeGenerator::is_indirect_eval(ast, first.unwrap())
-                        || (node.get_boolean_prop(ast, NodeId::FREE_CALL)
-                            && NodeUtil::is_normal_or_opt_chain_get(ast, first.unwrap())))
-                    {
-                        self.add(&("(0,").into());
-                        self.add_expr(
-                            ast,
-                            first.unwrap(),
-                            NodeUtil::precedence(Token::COMMA),
-                            Context::OTHER,
-                        );
-                        self.add(ascii_token(b')'));
-                    } else {
-                        self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
-                    }
+                    self.add_invocation_target(ast, node, context);
                     let mut args = first.unwrap().get_next(ast);
                     if (node.is_optional_chain_start(ast)) {
                         self.add(&("?.").into());
@@ -1735,10 +1727,14 @@ pub trait CodeGeneration<'a> {
                     self.add(&("new ").into());
                     let mut precedence = NodeUtil::precedence(type_);
 
+                    let unwrapped_first = self
+                        .code_generator()
+                        .skip_transparent_casts(ast, first.unwrap());
+
                     // `new void 0` is a syntax error add parenthese in this case.  This is only particularly
                     // interesting for code in dead branches.
                     let mut precedence_of_first =
-                        NodeUtil::precedence(first.unwrap().get_token(ast));
+                        NodeUtil::precedence(unwrapped_first.get_token(ast));
                     if (precedence_of_first == precedence) {
                         precedence = precedence + 1;
                     }
@@ -1753,9 +1749,9 @@ pub trait CodeGeneration<'a> {
                         first.unwrap(),
                         &|ast, n| n.is_call(ast),
                         &NodeUtil::MATCH_NOT_FUNCTION,
-                    ) || NodeUtil::is_opt_chain_node(ast, first.unwrap()))
+                    ) || NodeUtil::is_opt_chain_node(ast, unwrapped_first))
                     {
-                        precedence = NodeUtil::precedence(first.unwrap().get_token(ast)) + 1;
+                        precedence = precedence_of_first + 1;
                     }
                     self.add_expr(ast, first.unwrap(), precedence, Context::OTHER);
 
@@ -2141,22 +2137,29 @@ pub trait CodeGeneration<'a> {
         }
         NodeUtil::precedence(n.get_token(ast))
     }
-    /// We have two special cases here:
+    /// Emits the callee expression for a CALL, OPTCHAIN_CALL, or TAGGED_TEMPLATELIT.
+    ///
+    /// <p>We have two special cases here:
     ///
     /// <ul>
     /// <li>If the left hand side of the call is a direct reference to eval, then it must have a
     /// DIRECT_EVAL annotation. If it does not, then that means it was originally an indirect
     /// call to eval, and that indirectness must be preserved.
-    /// <li>If the left hand side of the call is a property reference, then the call must not a
-    /// FREE_CALL annotation. If it does, then that means it was originally an call without an
+    /// <li>If the left hand side of the call is a property reference, then the call must not have a
+    /// FREE_CALL annotation. If it does, then that means it was originally a call without an
     /// explicit this and that must be preserved.
+    /// </ul>
     // port: CodeGenerator#addInvocationTarget
     fn add_invocation_target(&mut self, ast: &Ast, node: NodeId, context: Context) {
         let first = node.get_first_child(ast).unwrap();
-        let needs_parens = NodeUtil::is_opt_chain_node(ast, first);
-        if CodeGenerator::is_indirect_eval(ast, first)
+        // Look through all CAST nodes (even when preserving type annotations): parentheses emitted for
+        // a CAST do not dereference a Reference, so `(eval)(x)` is still a direct eval and `(a.b)()`
+        // still binds `this` to `a`.
+        let unwrapped_first = CodeGenerator::skip_casts(ast, first);
+
+        if CodeGenerator::is_indirect_eval(ast, unwrapped_first)
             || (node.get_boolean_prop(ast, NodeId::FREE_CALL)
-                && NodeUtil::is_normal_or_opt_chain_get(ast, first))
+                && NodeUtil::is_normal_or_opt_chain_get(ast, unwrapped_first))
         {
             self.add(&("(0,").into());
             self.add_expr(
@@ -2167,6 +2170,13 @@ pub trait CodeGeneration<'a> {
             );
             self.add(ascii_token(b')'));
         } else {
+            // Unlike indirect eval and FREE_CALL, parentheses emitted for a preserved CAST do terminate
+            // an optional chain, so only skip transparent CASTs when checking whether parens are needed.
+            let needs_parens = !node.is_opt_chain_call(ast)
+                && NodeUtil::is_opt_chain_node(
+                    ast,
+                    self.code_generator().skip_transparent_casts(ast, first),
+                );
             if needs_parens {
                 self.add(ascii_token(b'('));
             }
@@ -2508,10 +2518,11 @@ pub trait CodeGeneration<'a> {
         min_precedence: i32,
         context: Context,
     ) -> bool {
-        if context.in_for_in_init_clause() && n.is_in(ast) {
+        let expr = self.code_generator().skip_transparent_casts(ast, n);
+        if context.in_for_in_init_clause() && expr.is_in(ast) {
             // make sure this operator 'in' isn't confused with the for-loop 'in'
             true
-        } else if NodeUtil::is_unary_operator(ast, n)
+        } else if NodeUtil::is_unary_operator(ast, expr)
             && self.is_first_operand_of_exponentiation_expression(ast, n)
         {
             // Unary operators are higher precedence than '**', but
