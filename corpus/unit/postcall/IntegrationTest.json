@@ -198,6 +198,26 @@
     "observed.errors"
    ],
    "note": "Source lines 6731-6745 (1 record, api test_warning). After test(): lastCompiler.getErrors().get(0).description() contains 'await must be inside asynchronous function': observed.errors, which replay compares JSON-equal."
+  },
+  {
+   "method": "testIndirectEvalAndFreeCallInCastWhitespaceOnly",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 6776-6820 (1 record, api compile). After compile: compiler.getErrors() and getWarnings() are empty and compiler.toSource() equals the expected WHITESPACE_ONLY output: observed.errors, observed.warnings and observed.output, which replay compares JSON-equal."
+  },
+  {
+   "method": "testTransparentCastParenthesesWhitespaceOnly",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 6822-6865 (1 record, api compile). After compile: compiler.getErrors() and getWarnings() are empty and compiler.toSource() equals the expected WHITESPACE_ONLY output: observed.errors, observed.warnings and observed.output, which replay compares JSON-equal."
   }
  ],
  "note": "Classify round 2 batch 5 (v7 records). 19 flagged methods: 14 captured (observed.errors/warnings/output or outcome, which replay compares for integration records), 1 rust_unit_test (Node original-name properties of the output AST), 4 unclassified. The 4 assert neutral values on state no integration record holds: the v7 recording (harness round 2) writes postCall only for compiler_test_case records, so kind=integration records have no postCall snapshot (see pendingNeutralKey).",
