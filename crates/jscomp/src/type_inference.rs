@@ -61,7 +61,7 @@ use closure_jstype::{
     rhino::js_type_expression::JSTypeExpressionExt,
     template_type_replacer::TemplateTypeReplacer,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     js_string::JsString,
@@ -186,6 +186,26 @@ struct DeclaredModuleImports {
     declared: Vec<crate::module_import_resolver::DeclaredImport>,
 }
 
+/// Rust-only: observable ES module export state for `CLOSURE_RS_MODULE_EXPORT_CACHE=verify`.
+#[derive(PartialEq, Eq)]
+struct ExportVerifySnapshot {
+    key: JsString,
+    is_declared: bool,
+    prop_type: TypeId,
+    source_jstype: Option<TypeId>,
+    source_typedef: Option<TypeId>,
+    spec_next_jstype: Option<TypeId>,
+}
+
+/// Rust-only: the ES module export namespace state last updated by
+/// `InferenceTransfer::update_module_scope` (`CLOSURE_RS_MODULE_EXPORT_CACHE`).
+struct UpdatedModuleExports {
+    epoch: u64,
+    namespace_var: TypedVar,
+    namespace: TypeId,
+    has_inferred_exports: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SkipMode {
     On,
@@ -197,6 +217,16 @@ enum SkipMode {
 static MODULE_IMPORT_CACHE: LazyLock<SkipMode> =
     LazyLock::new(
         || match std::env::var("CLOSURE_RS_MODULE_IMPORT_CACHE").as_deref() {
+            Ok("off") => SkipMode::Off,
+            Ok("verify") => SkipMode::Verify,
+            _ => SkipMode::On,
+        },
+    );
+
+/// Rust-only: `CLOSURE_RS_MODULE_EXPORT_CACHE` (`update_module_scope`).
+static MODULE_EXPORT_CACHE: LazyLock<SkipMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_MODULE_EXPORT_CACHE").as_deref() {
             Ok("off") => SkipMode::Off,
             Ok("verify") => SkipMode::Verify,
             _ => SkipMode::On,
@@ -236,6 +266,10 @@ fn module_import_cache_mode() -> SkipMode {
     *MODULE_IMPORT_CACHE
 }
 
+fn module_export_cache_mode() -> SkipMode {
+    *MODULE_EXPORT_CACHE
+}
+
 pub struct TypeInference<'a> {
     state: DataFlowAnalysisState<NodeId>,
     transfer: InferenceTransfer<'a>,
@@ -258,7 +292,7 @@ struct InferenceTransfer<'a> {
     opt_chain_array_deque: VecDeque<OptChainInfo>,
 
     // Scopes that have had their unbound untyped vars inferred as undefined.
-    inferred_unbound_vars: IndexSet<TypedScope>,
+    inferred_unbound_vars: LookupSet<TypedScope>,
 
     /// Rust-only (performance divergence): cached `container_scope.is_global(compiler)` and
     /// single-entry caches for `flow_through` scope lookup and unbound-var tracking.
@@ -272,7 +306,10 @@ struct InferenceTransfer<'a> {
     last_inferred_unbound_scope: Option<TypedScope>,
     /// Rust-only (performance divergence): per ES module scope, the imports last declared in it
     /// and the `VarWatch` epoch after that (`declare_module_imports`).
-    module_imports: IndexMap<TypedScope, DeclaredModuleImports>,
+    module_imports: LookupMap<TypedScope, DeclaredModuleImports>,
+    /// Rust-only (performance divergence): per ES module scope, the export namespace update state
+    /// and the `VarWatch` epoch after that (`update_module_scope`).
+    module_exports: LookupMap<TypedScope, UpdatedModuleExports>,
 
     // For convenience
     unknown_type: TypeId,
@@ -447,12 +484,13 @@ impl<'a> InferenceTransfer<'a> {
             assertion_function_lookup,
             module_import_resolver,
             opt_chain_array_deque: VecDeque::new(),
-            inferred_unbound_vars: IndexSet::<_>::default(),
+            inferred_unbound_vars: LookupSet::default(),
             container_scope_is_global,
             last_scope_root: None,
             last_module_root: None,
             last_inferred_unbound_scope: None,
-            module_imports: IndexMap::default(),
+            module_imports: LookupMap::default(),
+            module_exports: LookupMap::default(),
             unknown_type,
             number_addition_supertype,
         }
@@ -542,7 +580,7 @@ impl<'a> InferenceTransfer<'a> {
         output = self.traverse(compiler, n, output);
 
         if module.is_some() {
-            self.update_module_scope(compiler, module, syntactic_block_scope);
+            self.update_module_scope(compiler, n, module, syntactic_block_scope);
         }
         output
     }
@@ -634,7 +672,7 @@ impl<'a> InferenceTransfer<'a> {
             self.module_imports
                 .insert(scope, DeclaredModuleImports { epoch, declared });
         } else {
-            self.module_imports.swap_remove(&scope);
+            self.module_imports.remove(&scope);
         }
     }
 
@@ -907,11 +945,85 @@ impl<'a> InferenceTransfer<'a> {
         inferred
     }
 
+    /// Rust-only (performance divergence): whether traversing CFG node `n` may have overwritten
+    /// an ES module export's `binding.source_node()` jstype (only `export default` or
+    /// `export var/let/const/function/class`, never non-export statements, `export * from`, or
+    /// `export { ... }` which `traverse` skips via `Token::EXPORT_SPECS`).
+    fn may_touch_export_source_node(
+        compiler: &AbstractCompiler,
+        mut cur: NodeId,
+        scope_root: NodeId,
+    ) -> bool {
+        while cur != scope_root {
+            if cur.is_export(compiler) {
+                let skipped_by_traverse = cur.get_boolean_prop(compiler, Prop::EXPORT_ALL_FROM)
+                    || cur
+                        .get_first_child(compiler)
+                        .is_some_and(|c| c.is_export_specs(compiler));
+                return !skipped_by_traverse;
+            }
+            let Some(parent) = cur.get_parent(compiler) else {
+                break;
+            };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Rust-only: snapshot of every export's observable namespace + AST state for
+    /// `CLOSURE_RS_MODULE_EXPORT_CACHE=verify`.
+    fn snapshot_es_module_exports(
+        compiler: &mut AbstractCompiler,
+        namespace: TypeId,
+        module: &Module,
+    ) -> Vec<ExportVerifySnapshot> {
+        let mut out = Vec::with_capacity(module.namespace().len());
+        for (export_key, binding) in module.namespace() {
+            let source_node = binding.source_node().unwrap();
+            let (is_declared, prop_type) = {
+                let (registry, ast) = compiler.get_type_registry_and_ast();
+                let is_declared =
+                    namespace.is_property_type_declared(registry, ast, export_key.clone());
+                let prop_type = namespace.get_property_type(registry, ast, export_key.clone());
+                (is_declared, prop_type)
+            };
+            let source_jstype = source_node.get_jstype(&compiler.ast);
+            let source_typedef = source_node.get_typedef_type_prop(&compiler.ast);
+            let spec_next_jstype = if source_node
+                .get_parent(&compiler.ast)
+                .is_some_and(|p| p.is_export_spec(&compiler.ast))
+            {
+                source_node
+                    .get_next(&compiler.ast)
+                    .and_then(|next| next.get_jstype(&compiler.ast))
+            } else {
+                None
+            };
+            out.push(ExportVerifySnapshot {
+                key: export_key.clone(),
+                is_declared,
+                prop_type,
+                source_jstype,
+                source_typedef,
+                spec_next_jstype,
+            });
+        }
+        out
+    }
+
     // port: TypeInference#updateModuleScope
-    /// Updates the given scope after running inference over a goog.module or ES module
+    /// Updates the given scope after running inference over a goog.module or ES module.
+    ///
+    /// Rust-only (performance divergence): for ES6 modules, caches the `VarWatch` epoch after
+    /// `updateEsModuleNamespaceType` (mirroring `CLOSURE_RS_MODULE_IMPORT_CACHE`) so subsequent
+    /// statements in the module skip re-walking all exports while neither the namespace var nor
+    /// any watched inferred export var changed (and when inferred exports exist, `n` cannot have
+    /// overwritten a `binding.source_node()`). `CLOSURE_RS_MODULE_EXPORT_CACHE=off` updates at
+    /// every node; `=verify` runs both and asserts identical namespace property and AST state.
     fn update_module_scope(
         &mut self,
         compiler: &mut AbstractCompiler,
+        n: NodeId,
         module: Option<Arc<Module>>,
         syntactic_block_scope: TypedScope,
     ) {
@@ -922,6 +1034,29 @@ impl<'a> InferenceTransfer<'a> {
             ModuleType::ES6_MODULE => {
                 // This call only affects exports with an inferred, not declared, type. Declared
                 // exports were already added to the namespace object type in TypedScopeCreator.
+                let mode = module_export_cache_mode();
+                let epoch = crate::typed_scope::TypedScopeArena::read(compiler)
+                    .watch
+                    .epoch();
+                let cached = self.module_exports.get(&syntactic_block_scope).filter(|c| {
+                    mode != SkipMode::Off
+                        && c.epoch == epoch
+                        && (!c.has_inferred_exports
+                            || !Self::may_touch_export_source_node(
+                                compiler,
+                                n,
+                                syntactic_block_scope.get_root_node(compiler),
+                            ))
+                });
+                let verify_before = match (cached, mode) {
+                    (Some(_), SkipMode::On) => return,
+                    (Some(c), SkipMode::Verify) => Some((
+                        c.namespace_var,
+                        c.namespace,
+                        Self::snapshot_es_module_exports(compiler, c.namespace, &module),
+                    )),
+                    _ => None,
+                };
                 let namespace_var = syntactic_block_scope
                     .get_var(compiler, Export::NAMESPACE)
                     .unwrap();
@@ -932,13 +1067,54 @@ impl<'a> InferenceTransfer<'a> {
                 };
                 let scope_creator: &TypedScopeCreator = self.scope_creator;
                 let mapper = scope_creator.get_node_to_scope_mapper();
-                self.module_import_resolver.update_es_module_namespace_type(
-                    compiler,
-                    &mapper,
-                    namespace,
-                    &module,
-                    syntactic_block_scope,
-                );
+                let mut recorded = Vec::new();
+                let has_missing = self
+                    .module_import_resolver
+                    .update_es_module_namespace_type_recording(
+                        compiler,
+                        &mapper,
+                        namespace,
+                        &module,
+                        syntactic_block_scope,
+                        (mode != SkipMode::Off).then_some(&mut recorded),
+                    );
+                if mode == SkipMode::Off {
+                    return;
+                }
+                if let Some((old_var, old_ns, before)) = verify_before {
+                    let after = Self::snapshot_es_module_exports(compiler, namespace, &module);
+                    assert!(
+                        old_var == namespace_var && old_ns == namespace && before == after,
+                        "CLOSURE_RS_MODULE_EXPORT_CACHE=verify: exports of {} changed unseen",
+                        syntactic_block_scope
+                            .get_root_node(compiler)
+                            .to_string(compiler)
+                    );
+                }
+                let cacheable = !has_missing
+                    && namespace_var.get_scope(compiler) == syntactic_block_scope
+                    && recorded
+                        .iter()
+                        .all(|r| r.original.get_scope(compiler) == r.original_scope);
+                if cacheable {
+                    let watch = &mut crate::typed_scope::TypedScopeArena::write(compiler).watch;
+                    watch.watch(namespace_var);
+                    for r in &recorded {
+                        watch.watch(r.original);
+                    }
+                    let epoch = watch.epoch();
+                    self.module_exports.insert(
+                        syntactic_block_scope,
+                        UpdatedModuleExports {
+                            epoch,
+                            namespace_var,
+                            namespace,
+                            has_inferred_exports: !recorded.is_empty(),
+                        },
+                    );
+                } else {
+                    self.module_exports.remove(&syntactic_block_scope);
+                }
             }
             ModuleType::GOOG_MODULE | ModuleType::LEGACY_GOOG_MODULE => {
                 let exports_var = syntactic_block_scope.get_var(compiler, "exports");
@@ -2883,7 +3059,9 @@ impl InferenceTransfer<'_> {
             let mut contains_big_int = false;
             let mut contains_number = false;
             let mut contains_other = false;
-            for &alternate in type_as_union.get_alternates(reg, ast).iter() {
+            for &alternate in
+                closure_jstype::union_type::get_alternates_inline(type_as_union, reg, ast).iter()
+            {
                 if Self::get_big_int_presence_in(reg, ast, alternate) != BigIntPresence::NO_BIGINT {
                     contains_big_int = true;
                 } else if alternate.is_number(reg, ast) && !alternate.is_unknown_type(reg, ast) {
@@ -3750,7 +3928,9 @@ impl InferenceTransfer<'_> {
             let (reg, ast) = compiler.get_type_registry_and_ast();
             if i_parameter_type.is_union_type(reg) {
                 let union = i_parameter_type.to_maybe_union_type(reg).unwrap();
-                for &alternative in union.get_alternates(reg, ast).iter() {
+                for &alternative in
+                    closure_jstype::union_type::get_alternates_inline(union, reg, ast).iter()
+                {
                     if alternative.is_function_type(reg) {
                         // There is only one function type per union.
                         restricted_parameter = alternative.to_maybe_function_type(reg);
@@ -4142,16 +4322,16 @@ impl InferenceTransfer<'_> {
     ) -> Option<TypeId> {
         // If this is a union type, then we must extract type arguments from each option.
         let mut argument_types = Some(closure_jstype::union_type::builder());
-        let alternates: Vec<TypeId> = if obj.is_union_type(reg) {
-            obj.to_maybe_union_type(reg)
-                .unwrap()
-                .get_alternates(reg, ast)
-                .to_vec()
+        let alternates = if let Some(union) = obj.to_maybe_union_type(reg) {
+            closure_jstype::union_type::get_alternates_inline(union, reg, ast)
         } else {
-            vec![obj]
+            closure_jstype::union_type::UnionAlternates::Inline(
+                [obj, TypeId(0), TypeId(0), TypeId(0)],
+                1,
+            )
         };
         let key = PropertyKey::Symbol(index_symbol);
-        for option in alternates {
+        for &option in alternates.iter() {
             let Some(option_object) = option.to_maybe_object_type(reg) else {
                 // This isn't an array or object, drop out.
                 argument_types = None;
@@ -4184,15 +4364,15 @@ impl InferenceTransfer<'_> {
     ) -> Option<TypeId> {
         // If this is a union type, then we must extract type arguments from each option.
         let mut argument_types = Some(closure_jstype::union_type::builder());
-        let alternates: Vec<TypeId> = if obj.is_union_type(reg) {
-            obj.to_maybe_union_type(reg)
-                .unwrap()
-                .get_alternates(reg, ast)
-                .to_vec()
+        let alternates = if let Some(union) = obj.to_maybe_union_type(reg) {
+            closure_jstype::union_type::get_alternates_inline(union, reg, ast)
         } else {
-            vec![obj]
+            closure_jstype::union_type::UnionAlternates::Inline(
+                [obj, TypeId(0), TypeId(0), TypeId(0)],
+                1,
+            )
         };
-        for option in alternates {
+        for &option in alternates.iter() {
             let type_map = option.get_template_type_map(reg);
             let object_element_key = reg.get_object_element_key();
             if !type_map.has_template_type(object_element_key) {

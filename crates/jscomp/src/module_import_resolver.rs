@@ -60,6 +60,14 @@ pub(crate) struct DeclaredImport {
     pub(crate) import: crate::typed_var::TypedVar,
 }
 
+/// Rust-only: an inferred ES module export `updateEsModuleNamespaceType` read, together with the
+/// scope in which its original var was looked up (for `CLOSURE_RS_MODULE_EXPORT_CACHE`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecordedExport {
+    pub(crate) original: crate::typed_var::TypedVar,
+    pub(crate) original_scope: TypedScope,
+}
+
 // port: ModuleImportResolver#GOOG
 const GOOG: &str = "goog";
 // port: ModuleImportResolver#GOOG_DEPENDENCY_CALLS
@@ -349,6 +357,28 @@ impl ModuleImportResolver {
         module: &Module,
         scope: TypedScope,
     ) {
+        self.update_es_module_namespace_type_recording(
+            compiler,
+            node_to_scope_mapper,
+            namespace,
+            module,
+            scope,
+            None,
+        );
+    }
+
+    /// Rust-only: `updateEsModuleNamespaceType`, which also appends every non-declared export's
+    /// `(original_var, original_scope)` to `recorded` (when given) and returns whether any
+    /// non-declared export had a missing `original_scope` (uncacheable).
+    pub(crate) fn update_es_module_namespace_type_recording(
+        &self,
+        compiler: &mut AbstractCompiler,
+        node_to_scope_mapper: NodeToScopeMapper<'_>,
+        namespace: TypeId,
+        module: &Module,
+        scope: TypedScope,
+        mut recorded: Option<&mut Vec<RecordedExport>>,
+    ) -> bool {
         if !module.metadata().is_es6_module() {
             panic!("IllegalArgumentException: {:?}", module.metadata());
         }
@@ -356,6 +386,7 @@ impl ModuleImportResolver {
             panic!("IllegalArgumentException: {}", scope.to_string(compiler));
         }
 
+        let mut has_missing = false;
         for (export_key, binding) in module.namespace() {
             {
                 let (registry, ast) = compiler.get_type_registry_and_ast();
@@ -376,6 +407,7 @@ impl ModuleImportResolver {
                 node_to_scope_mapper(export_scope_root)
             };
             let Some(original_scope) = original_scope else {
+                has_missing = true;
                 // Exporting an import from an invalid module load or early reference.
                 let (registry, ast) = compiler.get_type_registry_and_ast();
                 let unknown = registry.get_native_type(JSTypeNative::UNKNOWN_TYPE);
@@ -413,7 +445,7 @@ impl ModuleImportResolver {
                 export_type = Some(registry.get_native_type(JSTypeNative::NO_TYPE));
             }
             let export_type = export_type.unwrap();
-            if is_type_inferred {
+            let still_mutable = if is_type_inferred {
                 // NB: this method may be either adding a new inferred property or updating the
                 // type of an existing inferred property.
                 namespace.define_inferred_property(
@@ -423,6 +455,7 @@ impl ModuleImportResolver {
                     export_type,
                     binding_source_node,
                 );
+                true
             } else {
                 namespace.define_declared_property(
                     registry,
@@ -431,6 +464,13 @@ impl ModuleImportResolver {
                     export_type,
                     binding_source_node,
                 );
+                !namespace.is_property_type_declared(registry, ast, export_key.clone())
+            };
+            if still_mutable && let Some(recorded) = recorded.as_deref_mut() {
+                recorded.push(RecordedExport {
+                    original: original_name,
+                    original_scope,
+                });
             }
 
             if Self::update_ast_for_export(
@@ -444,6 +484,7 @@ impl ModuleImportResolver {
                     .bump();
             }
         }
+        has_missing
     }
 
     // port: ModuleImportResolver#updateAstForExport

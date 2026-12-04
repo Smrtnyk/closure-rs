@@ -50,11 +50,127 @@ use crate::proxy_object_type::ProxyObjectType;
 use crate::record_type_builder::RecordTypeBuilder;
 use crate::template_type_map::TemplateTypeMap;
 use crate::templatized_type::TemplatizedType;
-use crate::union_type::UnionType;
 use crate::visitor::Visitor;
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{check_state, node::Ast};
 use std::sync::Arc;
+
+/// Rust-only (performance divergence): stack-inlined cycle-detection set for `seen_types`,
+/// replacing `Option<IndexSet<TypeId>>`. Active replacement recursion depth is almost always
+/// `<= 8`, so this avoids heap-allocating an `IndexSet` per replacer while preserving the
+/// `initialized` bit for exact `snapshot.rs` wire compatibility.
+#[derive(Clone, Debug)]
+pub(crate) struct SeenTypeCycleSet {
+    initialized: bool,
+    inline_len: u8,
+    inline: [TypeId; 8],
+    overflow: Option<IndexSet<TypeId>>,
+}
+
+impl SeenTypeCycleSet {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            initialized: false,
+            inline_len: 0,
+            inline: [TypeId(0); 8],
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.inline_len) + self.overflow.as_ref().map_or(0, IndexSet::len)
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = TypeId> + '_ {
+        self.inline[..usize::from(self.inline_len)]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().flat_map(|s| s.iter().copied()))
+    }
+
+    pub(crate) fn from_snapshot(
+        initialized: bool,
+        items: impl IntoIterator<Item = TypeId>,
+    ) -> Self {
+        let mut set = Self::new();
+        set.initialized = initialized;
+        for t in items {
+            set.insert(t);
+        }
+        set
+    }
+
+    #[inline]
+    fn init(&mut self) {
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn contains(&self, t: TypeId) -> bool {
+        self.inline[..usize::from(self.inline_len)].contains(&t)
+            || self.overflow.as_ref().is_some_and(|s| s.contains(&t))
+    }
+
+    #[inline]
+    fn insert(&mut self, t: TypeId) -> bool {
+        self.initialized = true;
+        if self.contains(t) {
+            return false;
+        }
+        let len = usize::from(self.inline_len);
+        if len < self.inline.len() {
+            self.inline[len] = t;
+            self.inline_len += 1;
+        } else {
+            self.overflow
+                .get_or_insert_with(IndexSet::default)
+                .insert(t);
+        }
+        true
+    }
+
+    #[inline]
+    fn remove(&mut self, t: TypeId) {
+        // Check overflow first because recursion pops in LIFO order.
+        if let Some(overflow) = &mut self.overflow
+            && overflow.swap_remove(&t)
+        {
+            return;
+        }
+        let len = usize::from(self.inline_len);
+        for i in (0..len).rev() {
+            if self.inline[i] == t {
+                let last = len - 1;
+                self.inline[i] = self.inline[last];
+                self.inline_len -= 1;
+                return;
+            }
+        }
+    }
+}
+
+/// Rust-only (performance divergence): RAII guard replacing `std::panic::catch_unwind` in
+/// `TemplateTypeReplacer::guard_against_cycles` so `seen_types.remove` runs on normal exit
+/// and unwind with zero catch-unwind overhead.
+struct CycleGuard<'a> {
+    replacer: &'a mut TemplateTypeReplacer,
+    type_: TypeId,
+}
+
+impl Drop for CycleGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.replacer.seen_types.remove(self.type_);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TemplateTypeReplacer {
@@ -66,7 +182,7 @@ pub struct TemplateTypeReplacer {
     pub(crate) key_type: Option<TypeId>,
     pub(crate) own_sub_map_boundary: i32,
     // Java identity sets/maps are lookup-only; insertion order cannot affect replacement output.
-    pub(crate) seen_types: Option<IndexSet<TypeId>>,
+    pub(crate) seen_types: SeenTypeCycleSet,
     pub(crate) visited_object_types: Option<IndexMap<TypeId, TypeId>>,
 }
 
@@ -109,7 +225,7 @@ impl TemplateTypeReplacer {
             has_made_replacement: false,
             key_type: None,
             own_sub_map_boundary: -1,
-            seen_types: None,
+            seen_types: SeenTypeCycleSet::new(),
             visited_object_types: None,
         }
     }
@@ -119,9 +235,7 @@ impl TemplateTypeReplacer {
     }
     // port: TemplateTypeReplacer#initSeenTypes
     fn init_seen_types(&mut self) {
-        if self.seen_types.is_none() {
-            self.seen_types = Some(IndexSet::<_>::default());
-        }
+        self.seen_types.init();
     }
     // port: TemplateTypeReplacer#caseFunctionTypeUnguarded
     fn case_function_type_unguarded(
@@ -148,31 +262,37 @@ impl TemplateTypeReplacer {
         if before_return != after_return {
             changed = true;
         }
-        let mut params_changed = false;
         let parameters = type_.get_parameters(reg);
-        let mut param_builder = FunctionParamBuilder::with_capacity(parameters.len());
-        for parameter in &parameters {
+        // Rust-only (performance divergence): copy-on-change `FunctionParamBuilder` so functions
+        // whose parameter types contain no replaced templates avoid allocating a new param list.
+        let mut param_builder: Option<FunctionParamBuilder> = None;
+        for (i, parameter) in parameters.iter().enumerate() {
             let before_param_type = parameter.get_jstype();
             let after_param_type = before_param_type.visit(reg, ast, self);
             if before_param_type != after_param_type {
                 changed = true;
-                params_changed = true;
+                let builder = param_builder.get_or_insert_with(|| {
+                    let mut b = FunctionParamBuilder::with_capacity(parameters.len());
+                    for &prev in &parameters[..i] {
+                        b.new_parameter_from(prev);
+                    }
+                    b
+                });
                 if parameter.is_optional() {
-                    param_builder.add_optional_params(reg, ast, &[after_param_type]);
+                    builder.add_optional_params(reg, ast, &[after_param_type]);
                 } else if parameter.is_variadic() {
-                    param_builder.add_var_args(after_param_type);
+                    builder.add_var_args(after_param_type);
                 } else {
-                    param_builder.add_required_params(&[after_param_type]);
+                    builder.add_required_params(&[after_param_type]);
                 }
-            } else {
-                param_builder.new_parameter_from(*parameter);
+            } else if let Some(builder) = &mut param_builder {
+                builder.new_parameter_from(*parameter);
             }
         }
         if changed {
-            let parameters = if params_changed {
-                param_builder.build()
-            } else {
-                parameters
+            let parameters = match param_builder {
+                Some(builder) => builder.build(),
+                None => parameters,
             };
             return type_
                 .to_builder(reg)
@@ -210,21 +330,39 @@ impl TemplateTypeReplacer {
         if let Some(cached) = self.get_visited_object_type_or_null(obj_type) {
             return cached;
         }
-        let mut changed = false;
-        let mut builder = RecordTypeBuilder::new();
-        for prop in obj_type.get_own_property_names(reg) {
-            let property_node = obj_type.get_property_node(reg, ast, &prop);
-            let before_type = obj_type.get_property_type(reg, ast, &prop);
+        // Rust-only (performance divergence): walk own property names into a plain `Vec` (exact
+        // TreeMap order without `IndexSet` hashing) and defer `RecordTypeBuilder` allocation until
+        // a property type actually changes.
+        let mut own_props = Vec::new();
+        crate::object_type::for_each_own_property_name(obj_type, reg, |name| {
+            own_props.push(name.clone());
+        });
+        let mut builder: Option<RecordTypeBuilder> = None;
+        let mut unchanged_types: Vec<TypeId> = Vec::new();
+        for (i, prop) in own_props.iter().enumerate() {
+            let before_type = obj_type.get_property_type(reg, ast, prop);
             let after_type = before_type.visit(reg, ast, self);
             if before_type != after_type {
-                changed = true;
+                let b = builder.get_or_insert_with(|| {
+                    let mut b = RecordTypeBuilder::new();
+                    for (prev_prop, &prev_type) in own_props[..i].iter().zip(&unchanged_types) {
+                        let prev_node = obj_type.get_property_node(reg, ast, prev_prop);
+                        b.add_property(prev_prop.clone(), prev_type, prev_node);
+                    }
+                    b
+                });
+                let property_node = obj_type.get_property_node(reg, ast, prop);
+                b.add_property(prop.clone(), after_type, property_node);
+            } else if let Some(b) = &mut builder {
+                let property_node = obj_type.get_property_node(reg, ast, prop);
+                b.add_property(prop.clone(), after_type, property_node);
+            } else {
+                unchanged_types.push(before_type);
             }
-            builder.add_property(prop, after_type, property_node);
         }
-        let result = if changed {
-            builder.build(reg, ast)
-        } else {
-            obj_type
+        let result = match builder {
+            Some(builder) => builder.build(reg, ast),
+            None => obj_type,
         };
         self.visited_object_types
             .as_mut()
@@ -248,16 +386,36 @@ impl TemplateTypeReplacer {
         if before_base_type != after_base_type {
             changed = true;
         }
-        let mut builder = Vec::new();
-        for before_template_type in type_.get_template_types(reg).unwrap() {
+        // Rust-only (performance divergence): copy up to 4 template arguments onto the stack to
+        // avoid two `Vec<TypeId>` allocations on `Array<T>`, `Map<K, V>`, `Promise<T>`, etc.
+        let mut inline_args = [TypeId(0); 4];
+        let mut inline_len = None;
+        let mut heap_args = Vec::new();
+        if let crate::js_type::JSTypeKind::Templatized(data) = &reg.data(type_).kind {
+            if data.template_types.len() <= inline_args.len() {
+                let len = data.template_types.len();
+                inline_args[..len].copy_from_slice(&data.template_types);
+                inline_len = Some(len);
+            } else {
+                heap_args = data.template_types.clone();
+            }
+        } else {
+            heap_args = type_.get_template_types(reg).unwrap();
+        }
+        let args: &mut [TypeId] = match inline_len {
+            Some(len) => &mut inline_args[..len],
+            None => &mut heap_args,
+        };
+        for slot in args.iter_mut() {
+            let before_template_type = *slot;
             let after_template_type = before_template_type.visit(reg, ast, self);
             if before_template_type != after_template_type {
                 changed = true;
+                *slot = after_template_type;
             }
-            builder.push(after_template_type);
         }
         if changed {
-            type_ = reg.create_templatized_type(ast, after_base_type, &builder);
+            type_ = reg.create_templatized_type(ast, after_base_type, args);
         }
         type_
     }
@@ -268,19 +426,45 @@ impl TemplateTypeReplacer {
         ast: &Ast,
         type_: TypeId,
     ) -> TypeId {
-        let mut changed = false;
-        let mut results = Vec::new();
-        for alternative in type_.get_alternates(reg, ast).iter().copied() {
-            let replacement = alternative.visit(reg, ast, self);
-            if replacement != alternative {
-                changed = true;
+        // Rust-only (performance divergence): use inline alternates snapshot + copy-on-change
+        // buffer to avoid `Arc::clone` and unconditional `Vec` allocation on every union visit.
+        match crate::union_type::get_alternates_inline(type_, reg, ast) {
+            crate::union_type::UnionAlternates::Inline(mut buf, len) => {
+                let len = usize::from(len);
+                let mut changed = false;
+                for slot in &mut buf[..len] {
+                    let alternative = *slot;
+                    let replacement = alternative.visit(reg, ast, self);
+                    if replacement != alternative {
+                        changed = true;
+                        *slot = replacement;
+                    }
+                }
+                if changed {
+                    reg.create_union_type(ast, &buf[..len])
+                } else {
+                    type_
+                }
             }
-            results.push(replacement);
-        }
-        if changed {
-            reg.create_union_type(ast, &results)
-        } else {
-            type_
+            crate::union_type::UnionAlternates::Heap(alts) => {
+                let mut changed_results: Option<Vec<TypeId>> = None;
+                for (i, &alternative) in alts.iter().enumerate() {
+                    let replacement = alternative.visit(reg, ast, self);
+                    if let Some(results) = &mut changed_results {
+                        results.push(replacement);
+                    } else if replacement != alternative {
+                        let mut results = Vec::with_capacity(alts.len());
+                        results.extend_from_slice(&alts[..i]);
+                        results.push(replacement);
+                        changed_results = Some(results);
+                    }
+                }
+                if let Some(results) = changed_results {
+                    reg.create_union_type(ast, &results)
+                } else {
+                    type_
+                }
+            }
         }
     }
     // port: TemplateTypeReplacer#getNativeType
@@ -320,17 +504,14 @@ impl TemplateTypeReplacer {
         mapper: fn(&mut Self, &mut JSTypeRegistry, &Ast, TypeId) -> TypeId,
     ) -> TypeId {
         self.init_seen_types();
-        if !self.seen_types.as_mut().unwrap().insert(type_) {
+        if !self.seen_types.insert(type_) {
             return type_;
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mapper(self, reg, ast, type_)
-        }));
-        self.seen_types.as_mut().unwrap().swap_remove(&type_);
-        match result {
-            Ok(result) => result,
-            Err(error) => std::panic::resume_unwind(error),
-        }
+        let guard = CycleGuard {
+            replacer: self,
+            type_,
+        };
+        mapper(guard.replacer, reg, ast, type_)
     }
     // port: TemplateTypeReplacer#getVisitedObjectTypeOrNull
     fn get_visited_object_type_or_null(&mut self, type_: TypeId) -> Option<TypeId> {
@@ -437,7 +618,7 @@ impl Visitor<TypeId> for TemplateTypeReplacer {
             };
         }
         self.init_seen_types();
-        if self.seen_types.as_ref().unwrap().contains(&type_) {
+        if self.seen_types.contains(type_) {
             return type_;
         }
         if !self.bindings.has_template_type(type_) {
@@ -450,14 +631,17 @@ impl Visitor<TypeId> for TemplateTypeReplacer {
         let replacement = self
             .bindings
             .get_unresolved_original_template_type(reg, type_);
-        if Some(replacement) == self.key_type
-            || self.seen_types.as_ref().unwrap().contains(&replacement)
-        {
+        if Some(replacement) == self.key_type || self.seen_types.contains(replacement) {
             return type_;
         }
-        self.seen_types.as_mut().unwrap().insert(type_);
-        let visited_replacement = replacement.visit(reg, ast, self);
-        self.seen_types.as_mut().unwrap().swap_remove(&type_);
+        self.seen_types.insert(type_);
+        let visited_replacement = {
+            let guard = CycleGuard {
+                replacer: self,
+                type_,
+            };
+            replacement.visit(reg, ast, guard.replacer)
+        };
         check_state!(
             Some(visited_replacement) != self.key_type,
             "Trying to replace key %s with the same value",

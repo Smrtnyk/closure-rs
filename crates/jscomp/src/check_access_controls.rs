@@ -29,7 +29,7 @@ use crate::node_util::NodeUtil;
 use crate::scope::Scope;
 use crate::var::Var;
 use closure_jstype::prelude::*;
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::LookupMap;
 use closure_rhino::js_string::JsString;
 use closure_rhino::jsdoc_info::{JSDocInfo, Visibility};
 use closure_rhino::node::{Ast, NodeId};
@@ -165,12 +165,14 @@ impl ConstantDeclaration {
 /// and `String`: rows are found like a Java `LinkedHashMap` finds a key (equal `JSType#hashCode`,
 /// then identity or `JSType#equals`). The table is only read with `get` and written with
 /// `row(..).putIfAbsent(..)`; it is never iterated.
+/// Rust-only (performance divergence): backed by `LookupMap` to avoid `IndexMap`'s dual allocation
+/// and entries-vector indirection on lookup-only tables.
 /// One row of the table: its JSType key and the column map.
-type ConstPropertyRow = (TypeId, IndexMap<JsString, ConstantDeclaration>);
+type ConstPropertyRow = (TypeId, LookupMap<JsString, ConstantDeclaration>);
 
 #[derive(Default)]
 struct ConstPropertyTable {
-    rows: IndexMap<i32, Vec<ConstPropertyRow>>,
+    rows: LookupMap<i32, Vec<ConstPropertyRow>>,
 }
 
 impl ConstPropertyTable {
@@ -198,7 +200,7 @@ impl ConstPropertyTable {
         let row = row?;
         let hash = row.hash_code(reg);
         let index = self.find_row(reg, ast, hash, row)?;
-        self.rows[&hash][index].1.get(column).copied()
+        self.rows.get(&hash)?[index].1.get(column).copied()
     }
 
     // port: Table#row + Map#putIfAbsent
@@ -216,7 +218,7 @@ impl ConstPropertyTable {
         let index = match index {
             Some(index) => index,
             None => {
-                bucket.push((row, IndexMap::<_, _>::default()));
+                bucket.push((row, LookupMap::default()));
                 bucket.len() - 1
             }
         };

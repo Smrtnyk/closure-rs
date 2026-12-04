@@ -1728,14 +1728,58 @@ impl Compiler {
             let mut map = map.lock().unwrap();
             for file in files {
                 // Rust-only (performance divergence): Java reads every file's code here; it is
-                // read (as `getCode` reads it, the same code) when a map that names the file is
-                // written. A file no mapping names, such as an input whose nodes all map
-                // through its input source map, is not read again.
-                let file = file.clone();
-                map.add_source_file_read_later(
-                    &file.get_name().into(),
-                    Arc::new(move || file.get_code().unwrap_or_else(|error| panic!("{error}"))),
-                );
+                // read when a map that names the file is written, without retaining it in
+                // `SourceFile::state.code`. For UTF-8 files on disk without in-memory code, read
+                // raw UTF-8 bytes directly so JSON escaping skips UTF-16 decoding.
+                let on_disk_utf8_path = if !file.has_source_in_memory()
+                    && file.get_kind() != closure_rhino::static_source_file::SourceKind::NON_CODE
+                {
+                    let proto = file.get_proto();
+                    if let crate::serialization::source_file_proto::Loader::FILE_ON_DISK(disk) =
+                        proto.loader
+                        && disk.charset.is_empty()
+                    {
+                        Some(if disk.actual_path.is_empty() {
+                            proto.filename
+                        } else {
+                            disk.actual_path
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let file_clone = file.clone();
+                if let Some(path) = on_disk_utf8_path {
+                    map.add_source_file_read_later_raw(
+                        &file.get_name().into(),
+                        Arc::new(move || {
+                            if !file_clone.has_source_in_memory()
+                                && let Ok(bytes) = std::fs::read(&path)
+                                && std::str::from_utf8(&bytes).is_ok()
+                            {
+                                return closure_sourcemap::source_map_generator_v3::RawSourceContent::Utf8(
+                                    bytes,
+                                );
+                            }
+                            closure_sourcemap::source_map_generator_v3::RawSourceContent::Text(
+                                file_clone
+                                    .load_code_uncached()
+                                    .unwrap_or_else(|error| panic!("{error}")),
+                            )
+                        }),
+                    );
+                } else {
+                    map.add_source_file_read_later(
+                        &file.get_name().into(),
+                        Arc::new(move || {
+                            file_clone
+                                .load_code_uncached()
+                                .unwrap_or_else(|error| panic!("{error}"))
+                        }),
+                    );
+                }
             }
         }
     }
@@ -2715,6 +2759,8 @@ impl Compiler {
         map: &mut crate::source_map::SourceMap,
         script_mappings: Vec<ScriptMappings>,
     ) {
+        let total: usize = script_mappings.iter().map(|s| s.mappings.len()).sum();
+        map.reserve_mappings(total);
         for script in script_mappings {
             map.set_starting_position(script.line, script.column);
             script
@@ -3144,6 +3190,13 @@ enum PreparedSourceMap {
         text: BlockText,
         result: std::fmt::Result,
     },
+    /// Intra-chunk parallel V3 source map: header+VLQ blocks already encoded, plus a deferred tail
+    /// that streams `sourcesContent` in parallel batches directly to the output writer after
+    /// `prefix_blocks` are written and freed.
+    ParallelV3 {
+        prefix_blocks: Vec<String>,
+        tail: closure_sourcemap::source_map_generator_v3::ParallelV3Tail,
+    },
     /// `SourceMap#appendTo` panicked.
     WritePanic(Box<dyn std::any::Any + Send>),
 }
@@ -3223,6 +3276,260 @@ impl ChunkMapJob {
             },
         )
     }
+    /// Rust-only (performance divergence): partition `script_mappings` into at most `max_slices`
+    /// balanced contiguous slices by mapping count (optimal minimax contiguous partition).
+    fn partition_script_mappings(
+        script_mappings: Vec<ScriptMappings>,
+        max_slices: usize,
+    ) -> Vec<Vec<ScriptMappings>> {
+        let n = script_mappings.len();
+        if n <= 1 || max_slices <= 1 {
+            return if script_mappings.is_empty() {
+                Vec::new()
+            } else {
+                vec![script_mappings]
+            };
+        }
+        let target_slices = max_slices.min(n);
+        let weights: Vec<usize> = script_mappings
+            .iter()
+            .map(|s| s.mappings.len().max(1))
+            .collect();
+        let mut lo = *weights.iter().max().unwrap();
+        let mut hi: usize = weights.iter().sum();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut count = 1usize;
+            let mut sum = 0usize;
+            for &w in &weights {
+                if sum + w > mid {
+                    count += 1;
+                    sum = w;
+                } else {
+                    sum += w;
+                }
+            }
+            if count <= target_slices {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let limit = lo;
+        let mut slices: Vec<Vec<ScriptMappings>> = Vec::with_capacity(target_slices);
+        let mut cur: Vec<ScriptMappings> = Vec::new();
+        let mut sum = 0usize;
+        for (script, w) in script_mappings.into_iter().zip(weights) {
+            if !cur.is_empty() && sum + w > limit {
+                slices.push(std::mem::take(&mut cur));
+                sum = 0;
+            }
+            cur.push(script);
+            sum += w;
+        }
+        if !cur.is_empty() {
+            slices.push(cur);
+        }
+        slices
+    }
+
+    /// Rust-only (performance divergence): intra-chunk parallel V3 segment builder + parallel
+    /// Base64-VLQ encoder. Avoids materializing a monolithic `Vec<Mapping>` and spreads both
+    /// `MappingTraversal` and VLQ encoding across `threads` workers.
+    fn build_parallel(
+        self,
+        ast: &Ast,
+        threads: usize,
+        verify: bool,
+    ) -> Result<PreparedSourceMap, Box<dyn std::any::Any + Send>> {
+        let ChunkMapJob {
+            mut map,
+            script_mappings,
+            wrapper_prefix,
+            file_name,
+            ..
+        } = self;
+        if !map.can_build_parallel() || map.try_clone_resolver().is_none() {
+            return ChunkMapJob {
+                index: 0,
+                map,
+                script_mappings,
+                wrapper_prefix,
+                file_name,
+            }
+            .build(ast);
+        }
+        if verify {
+            let serial_base = map.try_clone().unwrap();
+            let mut unpacked: Vec<(i32, i32, Vec<crate::source_map::Mapping>)> =
+                Vec::with_capacity(script_mappings.len());
+            for script in script_mappings {
+                let mut list = Vec::with_capacity(script.mappings.len());
+                script.mappings.for_each(|m| list.push(m.clone()));
+                unpacked.push((script.line, script.column, list));
+            }
+            let serial_scripts: Vec<ScriptMappings> = unpacked
+                .iter()
+                .map(|(line, column, list)| ScriptMappings {
+                    line: *line,
+                    column: *column,
+                    mappings: PrintedMappings::List(list.clone()),
+                })
+                .collect();
+            let parallel_scripts: Vec<ScriptMappings> = unpacked
+                .into_iter()
+                .map(|(line, column, list)| ScriptMappings {
+                    line,
+                    column,
+                    mappings: PrintedMappings::List(list),
+                })
+                .collect();
+            let serial_res = ChunkMapJob {
+                index: 0,
+                map: serial_base,
+                script_mappings: serial_scripts,
+                wrapper_prefix: wrapper_prefix.clone(),
+                file_name: file_name.clone(),
+            }
+            .build(ast);
+            let parallel_res = ChunkMapJob {
+                index: 0,
+                map,
+                script_mappings: parallel_scripts,
+                wrapper_prefix,
+                file_name,
+            }
+            .build_parallel(ast, threads, false);
+            match (&serial_res, &parallel_res) {
+                (
+                    Ok(PreparedSourceMap::Written {
+                        text: serial_blocks,
+                        result: Ok(()),
+                    }),
+                    Ok(PreparedSourceMap::ParallelV3 {
+                        prefix_blocks,
+                        tail,
+                    }),
+                ) => {
+                    let mut serial_str = String::new();
+                    for b in &serial_blocks.blocks {
+                        serial_str.push_str(b);
+                    }
+                    let mut parallel_str = String::with_capacity(serial_str.len());
+                    for b in prefix_blocks {
+                        parallel_str.push_str(b);
+                    }
+                    tail.write_to(&mut parallel_str).unwrap();
+                    assert_eq!(
+                        parallel_str, serial_str,
+                        "CLOSURE_RS_PARALLEL_SOURCEMAP=verify: parallel V3 source map differs from serial"
+                    );
+                }
+                (
+                    Ok(PreparedSourceMap::Written {
+                        text: serial_blocks,
+                        result: Ok(()),
+                    }),
+                    Ok(PreparedSourceMap::Written {
+                        text: parallel_blocks,
+                        result: Ok(()),
+                    }),
+                ) => {
+                    let serial_str: String =
+                        serial_blocks.blocks.iter().map(String::as_str).collect();
+                    let parallel_str: String =
+                        parallel_blocks.blocks.iter().map(String::as_str).collect();
+                    assert_eq!(
+                        parallel_str, serial_str,
+                        "CLOSURE_RS_PARALLEL_SOURCEMAP=verify: fallback source map differs from serial"
+                    );
+                }
+                (Err(_), Err(_))
+                | (Ok(PreparedSourceMap::WritePanic(_)), Ok(PreparedSourceMap::WritePanic(_))) => {}
+                _ => panic!(
+                    "CLOSURE_RS_PARALLEL_SOURCEMAP=verify: divergent panic/result between parallel and serial source map"
+                ),
+            }
+            return parallel_res;
+        }
+        if let Some(prefix) = &wrapper_prefix {
+            map.set_wrapper_prefix(prefix);
+        }
+        let slices_scripts = Self::partition_script_mappings(script_mappings, threads);
+        let num_slices = slices_scripts.len();
+        let built_slices = if num_slices >= 2 && threads >= 2 {
+            let items: Vec<_> = slices_scripts
+                .into_iter()
+                .enumerate()
+                .map(|(idx, scripts)| {
+                    let est: usize = scripts.iter().map(|s| s.mappings.len()).sum();
+                    let resolver = map.try_clone_resolver().unwrap();
+                    let builder = map.new_slice_builder(idx == 0, est);
+                    std::sync::Mutex::new(Some((idx, scripts, resolver, builder)))
+                })
+                .collect();
+            let workers = threads.min(num_slices);
+            let results = crate::parallel_parse::run_scoped_indexed(
+                "closure-sourcemap",
+                workers,
+                &items,
+                |_, item| {
+                    let (idx, scripts, mut resolver, mut builder) =
+                        item.lock().unwrap().take().unwrap();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for script in scripts {
+                            builder.set_starting_position(script.line, script.column);
+                            script
+                                .mappings
+                                .for_each(|m| resolver.add_mapping(ast, m, &mut builder));
+                        }
+                        builder.finish()
+                    }));
+                    Some((idx, res))
+                },
+            );
+            let mut ordered: Vec<Option<Result<_, Box<dyn std::any::Any + Send>>>> =
+                (0..num_slices).map(|_| None).collect();
+            for (_, (idx, res)) in results.into_iter().flatten() {
+                ordered[idx] = Some(res);
+            }
+            let mut slices = Vec::with_capacity(num_slices);
+            for slot in ordered {
+                slices.push(slot.unwrap()?);
+            }
+            slices
+        } else {
+            let mut slices = Vec::with_capacity(num_slices);
+            for (idx, scripts) in slices_scripts.into_iter().enumerate() {
+                let est: usize = scripts.iter().map(|s| s.mappings.len()).sum();
+                let mut resolver = map.try_clone_resolver().unwrap();
+                let mut builder = map.new_slice_builder(idx == 0, est);
+                let slice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for script in scripts {
+                        builder.set_starting_position(script.line, script.column);
+                        script
+                            .mappings
+                            .for_each(|m| resolver.add_mapping(ast, m, &mut builder));
+                    }
+                    builder.finish()
+                }))?;
+                slices.push(slice);
+            }
+            slices
+        };
+        Ok(
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                map.assemble_parallel(file_name.as_str(), built_slices, threads)
+            })) {
+                Ok(Some((prefix_blocks, tail))) => PreparedSourceMap::ParallelV3 {
+                    prefix_blocks,
+                    tail,
+                },
+                Ok(None) => unreachable!("script outputs in a chunk are non-overlapping"),
+                Err(panic) => PreparedSourceMap::WritePanic(panic),
+            },
+        )
+    }
 }
 
 impl PreparedChunkOutput {
@@ -3237,10 +3544,19 @@ impl PreparedChunkOutput {
     pub fn write_source_map(&mut self, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
         match self.source_map.take().expect("no prepared source map") {
             PreparedSourceMap::Written { text, result } => {
-                for block in &text.blocks {
-                    out.write_str(block)?;
+                for block in text.blocks {
+                    out.write_str(&block)?;
                 }
                 result
+            }
+            PreparedSourceMap::ParallelV3 {
+                prefix_blocks,
+                tail,
+            } => {
+                for block in prefix_blocks {
+                    out.write_str(&block)?;
+                }
+                tail.write_to(out)
             }
             PreparedSourceMap::WritePanic(panic) => std::panic::resume_unwind(panic),
         }
@@ -3332,8 +3648,32 @@ impl Compiler {
                 print_panic: None,
             });
         }
-        if map_ready && Self::maps_spread_over_chunks(&prepared) {
-            self.build_chunk_source_maps(jobs, &mut prepared);
+        if map_ready {
+            use closure_sourcemap::source_map_generator_v3::{
+                ParallelSourcemapMode, parallel_sourcemap_mode,
+            };
+            match parallel_sourcemap_mode() {
+                ParallelSourcemapMode::Verify => {
+                    self.build_large_chunk_source_maps_parallel(jobs, &mut prepared, 0, true);
+                }
+                ParallelSourcemapMode::Off => {
+                    if Self::maps_spread_over_chunks(&prepared) {
+                        self.build_chunk_source_maps(jobs, &mut prepared);
+                    }
+                }
+                ParallelSourcemapMode::On => {
+                    if Self::maps_spread_over_chunks(&prepared) {
+                        self.build_chunk_source_maps(jobs, &mut prepared);
+                    } else {
+                        self.build_large_chunk_source_maps_parallel(
+                            jobs,
+                            &mut prepared,
+                            100_000,
+                            false,
+                        );
+                    }
+                }
+            }
         }
         Some(prepared)
     }
@@ -3474,12 +3814,70 @@ impl Compiler {
             }
         }
     }
+    /// Rust-only (performance divergence): builds large chunk source maps (at least `min_mappings`
+    /// mappings) using the intra-chunk parallel V3 segment builder and parallel VLQ encoder.
+    fn build_large_chunk_source_maps_parallel(
+        &self,
+        jobs: &[ChunkOutputJob<'_>],
+        prepared: &mut [PreparedChunkOutput],
+        min_mappings: usize,
+        verify: bool,
+    ) {
+        let source_map = self.source_map.as_ref().unwrap();
+        let count = prepared
+            .iter()
+            .take_while(|chunk| chunk.print_panic.is_none())
+            .count();
+        let ast = &self.ast;
+        for (chunk, job) in prepared[..count].iter_mut().zip(jobs) {
+            let total_mappings: usize = chunk
+                .script_mappings
+                .iter()
+                .map(|script| script.mappings.len())
+                .sum();
+            if total_mappings < min_mappings {
+                continue;
+            }
+            let threads = crate::parallel_parse::parallel_thread_count(
+                chunk.script_mappings.len().max(1),
+                1,
+                8,
+            );
+            if !verify && threads < 2 && total_mappings < min_mappings {
+                continue;
+            }
+            let map = source_map.lock().unwrap().try_clone().unwrap();
+            let map_job = ChunkMapJob {
+                index: 0,
+                map,
+                script_mappings: std::mem::take(&mut chunk.script_mappings),
+                wrapper_prefix: job.wrapper_prefix.clone(),
+                file_name: job.file_name.clone(),
+            };
+            match map_job.build_parallel(ast, threads.max(1), verify) {
+                Ok(built) => chunk.source_map = Some(built),
+                Err(panic) => chunk.print_panic = Some(panic),
+            }
+        }
+    }
     /// Rust-only (performance divergence): what the output loop does for a chunk of
     /// `prepare_chunk_outputs` where it prints it (after `resetAndIntitializeSourceMap`, when
     /// source map info is gathered): resumes a panic raised there and, unless the chunk's source
     /// map was built ahead, adds the chunk's mappings to the compiler's source map. Returns the
     /// chunk's code.
     pub fn take_prepared_chunk_code(&mut self, prepared: &mut PreparedChunkOutput) -> JsString {
+        match self.take_prepared_chunk_code_bytes_or_js(prepared) {
+            Ok(bytes) => HeldCode::Narrow(bytes).into_js_string(),
+            Err(code) => code,
+        }
+    }
+    /// Rust-only (performance divergence): like `take_prepared_chunk_code`, returning raw Latin-1
+    /// (`u8`) bytes directly when `HeldCode::Narrow` so the CLI writer can stream ASCII/Latin-1
+    /// chunks directly without expanding to a UTF-16 `JsString`.
+    pub fn take_prepared_chunk_code_bytes_or_js(
+        &mut self,
+        prepared: &mut PreparedChunkOutput,
+    ) -> Result<Vec<u8>, JsString> {
         if let Some(panic) = prepared.print_panic.take() {
             std::panic::resume_unwind(panic);
         }
@@ -3491,7 +3889,10 @@ impl Compiler {
                 std::mem::take(&mut prepared.script_mappings),
             );
         }
-        std::mem::replace(&mut prepared.code, HeldCode::Narrow(Vec::new())).into_js_string()
+        match std::mem::replace(&mut prepared.code, HeldCode::Narrow(Vec::new())) {
+            HeldCode::Narrow(bytes) => Ok(bytes),
+            HeldCode::Wide(code) => Err(code),
+        }
     }
 }
 

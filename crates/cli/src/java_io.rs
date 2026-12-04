@@ -86,6 +86,11 @@ pub trait JavaAppendable: Write {
     fn write_utf8_str(&mut self, value: &str) -> io::Result<()> {
         self.write_all(value.as_bytes())
     }
+    /// Rust-only (performance divergence): writes code units already known to fit in Latin-1
+    /// (`0x00..=0xFF`, e.g. `HeldCode::Narrow`) without expanding them to a UTF-16 `JsString`.
+    fn append_latin1(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.append(&JsString::from_latin1(bytes))
+    }
 }
 impl<T: JavaAppendable + ?Sized> JavaAppendable for Box<T> {
     fn append(&mut self, value: &JsString) -> io::Result<()> {
@@ -93,6 +98,9 @@ impl<T: JavaAppendable + ?Sized> JavaAppendable for Box<T> {
     }
     fn write_utf8_str(&mut self, value: &str) -> io::Result<()> {
         (**self).write_utf8_str(value)
+    }
+    fn append_latin1(&mut self, bytes: &[u8]) -> io::Result<()> {
+        (**self).append_latin1(bytes)
     }
 }
 impl JavaAppendable for Vec<u8> {
@@ -225,6 +233,94 @@ impl JavaAppendable for EncodedWriter<'_> {
             return Ok(());
         }
         self.write_all(value.as_bytes())
+    }
+
+    fn append_latin1(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::other("Stream closed"));
+        }
+        if !self.pending.is_empty() {
+            self.pending_chars
+                .extend(String::from_utf8_lossy(&self.pending).encode_utf16());
+            self.pending.clear();
+        }
+        if !self.pending_chars.is_empty() {
+            // A Latin-1 code unit (0x00..=0xFF) is never a low surrogate, so flushing any prior
+            // buffered UTF-16 units produces identical bytes to concatenating them first.
+            self.stream.write_all(&encode_units(
+                &self.pending_chars,
+                self.charset,
+                self.emit_bom,
+            ))?;
+            self.pending_chars.clear();
+            self.emit_bom = false;
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match self.charset {
+            Charset::ISO_8859_1 => {
+                self.stream.write_all(bytes)?;
+            }
+            Charset::UTF_8 => {
+                let ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(bytes.len());
+                if ascii > 0 {
+                    self.stream.write_all(&bytes[..ascii])?;
+                }
+                if ascii < bytes.len() {
+                    let mut buf = Vec::with_capacity(65_536);
+                    for chunk in bytes[ascii..].chunks(32_768) {
+                        buf.clear();
+                        for &b in chunk {
+                            if b < 0x80 {
+                                buf.push(b);
+                            } else {
+                                buf.push(0xc0 | (b >> 6));
+                                buf.push(0x80 | (b & 0x3f));
+                            }
+                        }
+                        self.stream.write_all(&buf)?;
+                    }
+                }
+            }
+            Charset::US_ASCII => {
+                let ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(bytes.len());
+                if ascii > 0 {
+                    self.stream.write_all(&bytes[..ascii])?;
+                }
+                if ascii < bytes.len() {
+                    let mut buf = Vec::with_capacity(65_536);
+                    for chunk in bytes[ascii..].chunks(65_536) {
+                        buf.clear();
+                        buf.extend(chunk.iter().map(|&b| if b < 0x80 { b } else { b'?' }));
+                        self.stream.write_all(&buf)?;
+                    }
+                }
+            }
+            Charset::UTF_16 | Charset::UTF_16BE | Charset::UTF_16LE => {
+                let mut buf = Vec::with_capacity(65_536);
+                let mut emit_bom = self.charset == Charset::UTF_16 && self.emit_bom;
+                for chunk in bytes.chunks(32_768) {
+                    buf.clear();
+                    if emit_bom {
+                        buf.extend([0xfe, 0xff]);
+                        emit_bom = false;
+                    }
+                    if self.charset == Charset::UTF_16LE {
+                        for &b in chunk {
+                            buf.extend([b, 0]);
+                        }
+                    } else {
+                        for &b in chunk {
+                            buf.extend([0, b]);
+                        }
+                    }
+                    self.stream.write_all(&buf)?;
+                }
+            }
+        }
+        self.emit_bom = false;
+        Ok(())
     }
 }
 
