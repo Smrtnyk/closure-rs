@@ -102,7 +102,7 @@ static GOOG_FORWARD_DECLARE: LazyLock<QualifiedName> =
 // e.g. if (b) let x;
 // This list omits Token.LABEL intentionally. It's handled differently in IRFactory.
 // port: VariableReferenceCheck#BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS
-const BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS: [Token; 6] = [
+pub(crate) const BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS: [Token; 6] = [
     Token::IF,
     Token::FOR,
     Token::FOR_IN,
@@ -329,7 +329,7 @@ impl VariableReferenceCheck {
     }
 
     // port: VariableReferenceCheck#locationOf
-    fn location_of(ast: &Ast, n: Option<NodeId>) -> String {
+    pub(crate) fn location_of(ast: &Ast, n: Option<NodeId>) -> String {
         match n {
             None => "<unknown>".to_string(),
             Some(n) => n.get_location(ast),
@@ -762,6 +762,145 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
     // Rust-only (performance divergence): the scope exits report diagnostics and change no node.
     fn scope_exits_change_only_their_scopes(&self) -> bool {
         true
+    }
+
+    // Rust-only (performance divergence): enables parallel `&Ast` leaf-function analysis for
+    // `VariableReferenceCheck` (disabled when `UNUSED_LOCAL_ASSIGNMENT` is enabled).
+    fn vrc_leaf_fast_path(&self) -> Option<bool> {
+        (!self.outer.check_unused_locals).then_some(self.handoff.is_some())
+    }
+
+    fn replay_vrc_leaf(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        diags: &[crate::reference_collector::VrcLeafDiag],
+        infer_consts_decisions: &[(NodeId, bool, bool)],
+    ) {
+        for diag in diags {
+            match diag {
+                crate::reference_collector::VrcLeafDiag::Error(error) => {
+                    compiler.report(error.clone());
+                }
+                crate::reference_collector::VrcLeafDiag::Redeclaration {
+                    ref_node,
+                    orig_decl,
+                    diagnostic_type,
+                    name,
+                } => {
+                    if !VarCheck::has_duplicate_declaration_suppression(
+                        compiler, *ref_node, *orig_decl,
+                    ) {
+                        let location =
+                            VariableReferenceCheck::location_of(compiler, Some(*orig_decl));
+                        let error = JSError::make(
+                            compiler,
+                            *ref_node,
+                            diagnostic_type,
+                            &[name.as_str(), &location],
+                        );
+                        compiler.report(error);
+                    }
+                }
+            }
+        }
+        if let Some(handoff) = &mut self.handoff {
+            handoff.note_leaf_decisions(infer_consts_decisions);
+        }
+    }
+
+    fn vrc_verify_handoff_count(&self) -> usize {
+        self.handoff.as_ref().map_or(0, |h| h.noted_var_count())
+    }
+
+    fn verify_vrc_leaf(
+        &self,
+        compiler: &AbstractCompiler,
+        diags: &[crate::reference_collector::VrcLeafDiag],
+        infer_consts_decisions: &[(NodeId, bool, bool)],
+        errs_before: &[JSError],
+        warns_before: &[JSError],
+        handoff_before: usize,
+    ) {
+        let mut expected_errors = Vec::new();
+        let mut expected_warnings = Vec::new();
+        for diag in diags {
+            let error = match diag {
+                crate::reference_collector::VrcLeafDiag::Error(e) => Some(e.clone()),
+                crate::reference_collector::VrcLeafDiag::Redeclaration {
+                    ref_node,
+                    orig_decl,
+                    diagnostic_type,
+                    name,
+                } => (!VarCheck::has_duplicate_declaration_suppression(
+                    compiler, *ref_node, *orig_decl,
+                ))
+                .then(|| {
+                    let location = VariableReferenceCheck::location_of(compiler, Some(*orig_decl));
+                    JSError::make(
+                        compiler,
+                        *ref_node,
+                        diagnostic_type,
+                        &[name.as_str(), &location],
+                    )
+                }),
+            };
+            if let Some(error) = error {
+                match compiler.get_error_level(&error) {
+                    crate::check_level::CheckLevel::ERROR => expected_errors.push(error),
+                    crate::check_level::CheckLevel::WARNING => expected_warnings.push(error),
+                    crate::check_level::CheckLevel::OFF => {}
+                }
+            }
+        }
+        let compare_added = |before: &[JSError], after: &[JSError], expected: &[JSError], msg| {
+            let mut actual_added: Vec<&JSError> =
+                after.iter().filter(|e| !before.contains(e)).collect();
+            let mut expected_added: Vec<&JSError> = Vec::new();
+            for e in expected {
+                if !before.contains(e) && !expected_added.contains(&e) {
+                    expected_added.push(e);
+                }
+            }
+            let cmp = |a: &&JSError, b: &&JSError| {
+                (
+                    a.source_name.as_deref().unwrap_or(""),
+                    a.lineno,
+                    a.charno,
+                    a.description.as_str(),
+                    a.type_.key,
+                )
+                    .cmp(&(
+                        b.source_name.as_deref().unwrap_or(""),
+                        b.lineno,
+                        b.charno,
+                        b.description.as_str(),
+                        b.type_.key,
+                    ))
+            };
+            actual_added.sort_by(cmp);
+            expected_added.sort_by(cmp);
+            assert_eq!(expected_added, actual_added, "{msg}");
+        };
+        compare_added(
+            errs_before,
+            &compiler.get_errors(),
+            &expected_errors,
+            "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: VariableReferenceCheck errors differ",
+        );
+        compare_added(
+            warns_before,
+            &compiler.get_warnings(),
+            &expected_warnings,
+            "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: VariableReferenceCheck warnings differ",
+        );
+        if let Some(handoff) = &self.handoff {
+            let actual_decisions = handoff.decisions_since(compiler, handoff_before);
+            assert_eq!(
+                infer_consts_decisions,
+                actual_decisions.as_slice(),
+                "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: InferConstsHandoff leaf decisions differ"
+            );
+        }
     }
 
     fn skip_bundled_extern_prefixes(&mut self, scripts: &IndexSet<NodeId>) {
