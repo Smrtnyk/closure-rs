@@ -24,7 +24,7 @@ use super::*;
 // <pre>
 //   <i>AwaitExpression</i> : <b>await</b> <i>UnaryExpression</i>
 // </pre>
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct AwaitExpressionTree {
     pub expression: Tree,
 }
@@ -32,9 +32,8 @@ pub struct AwaitExpressionTree {
 impl AwaitExpressionTree {
     // port: AwaitExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::AWAIT_EXPRESSION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expression: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::AwaitExpressionTree(Self { expression }),
         )

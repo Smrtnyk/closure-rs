@@ -20,7 +20,7 @@
 use super::*;
 
 // Tree for public comptuted property fields
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ComputedPropertyFieldTree {
     pub property: Tree,
     pub is_static: bool,
@@ -31,13 +31,13 @@ impl ComputedPropertyFieldTree {
     // port: ComputedPropertyFieldTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         property: Tree,
         is_static: bool,
         initializer: impl Into<Option<Tree>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::COMPUTED_PROPERTY_FIELD,
+        arena.alloc(
             location,
             ParseTreeData::ComputedPropertyFieldTree(Self {
                 property,

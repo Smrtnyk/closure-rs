@@ -19,27 +19,27 @@
 //! Port of VariableDeclarationListTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct VariableDeclarationListTree {
     pub declaration_type: TokenType, // const, var, let
-    pub declarations: Vec<Tree>,
+    pub declarations: TreeList,
 }
 
 impl VariableDeclarationListTree {
     // port: VariableDeclarationListTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         declaration_type: TokenType,
-        declarations: Vec<Tree>,
+        declarations: TreeList,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::VARIABLE_DECLARATION_LIST,
+        arena.alloc(
             location,
-            ParseTreeData::VariableDeclarationListTree(Box::new(Self {
+            ParseTreeData::VariableDeclarationListTree(Self {
                 declaration_type,
                 declarations,
-            })),
+            }),
         )
     }
 }

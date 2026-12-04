@@ -153,9 +153,11 @@ impl ParserRunner {
             if !es6_error_reporter.borrow().error_seen || keep_going {
                 let factory = IRFactory::transform_tree(
                     ast,
-                    &tree,
+                    tree,
+                    p.arena(),
+                    p.comments(),
                     source_file,
-                    config.clone(),
+                    config,
                     error_reporter,
                     file,
                 )?;
@@ -164,10 +166,11 @@ impl ParserRunner {
                 node.set_feature_set(ast, Some(ObjectProp::Opaque(Arc::new(features))));
                 root = Some(node);
                 if config.js_doc_parsing_mode().should_parse_descriptions() {
-                    comments = p.get_comments();
-                    for element in &tree.as_program().source_elements {
-                        top_level_statement_ranges.push(element.location.clone());
+                    let source_elements = p.arena().get(tree).as_program().source_elements;
+                    for &element in p.arena().tree_list(source_elements) {
+                        top_level_statement_ranges.push(p.arena().location(element));
                     }
+                    comments = p.take_comments();
                 }
             }
         }
@@ -193,6 +196,7 @@ impl ParserRunner {
             parser_config_language_mode,
             config.strict_mode().is_strict(),
         )
+        .with_preserve_non_jsdoc_comments(config.js_doc_parsing_mode().should_parse_descriptions())
     }
 
     // port: ParserRunner#getReservedVars

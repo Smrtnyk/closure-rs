@@ -18,13 +18,7 @@
 
 #![allow(clippy::upper_case_acronyms)] // Retain Java enum constant names.
 //! Recursive JavaScript parser. Callers parsing deep input should use a large-stack thread.
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, LazyLock},
-};
-
-use closure_rhino::java_lang::trim;
+use std::sync::{Arc, LazyLock};
 
 use super::{
     JsString,
@@ -33,16 +27,13 @@ use super::{
     identifier_token::IdentifierToken,
     keywords::Keywords,
     predefined_name::PredefinedName,
-    scanner::{self, Scanner},
+    scanner::Scanner,
     source_file::SourceFile,
     template_literal_token::ErrorLevel,
     token::{Token, TokenData},
     token_type::TokenType,
+    trees::function_declaration_tree::{self, Kind},
     trees::*,
-    trees::{
-        comment,
-        function_declaration_tree::{self, Kind},
-    },
     util::{Reporter, SourcePosition, SourceRange},
 };
 
@@ -73,6 +64,7 @@ pub struct Config {
     at_least8: bool,
     is_strict_mode: bool,
     warn_trailing_commas: bool,
+    preserve_non_jsdoc_comments: bool,
 }
 impl Default for Config {
     // port: Parser.Config#<init>
@@ -90,7 +82,14 @@ impl Config {
             // Generally, we allow everything that is valid in any mode
             // we only warn about things that are not represented in the AST.
             warn_trailing_commas: mode == Mode::ES3,
+            preserve_non_jsdoc_comments: true,
         }
+    }
+    /// Rust-only (performance divergence): allow `ParserRunner` to tell `Scanner` when
+    /// non-JSDoc comments (`//`, `/* */`, `#!`) will never be observed and can be skipped.
+    pub fn with_preserve_non_jsdoc_comments(mut self, preserve: bool) -> Self {
+        self.preserve_non_jsdoc_comments = preserve;
+        self
     }
 }
 // Indicates the type of function currently being parsed.
@@ -142,44 +141,12 @@ enum PatternKind {
     ANY,
 }
 
-static SOURCE_MAPPING_URL_PREFIX: LazyLock<JsString> =
-    LazyLock::new(|| JsString::from("//# sourceMappingURL="));
-static ASYNC: LazyLock<JsString> = LazyLock::new(|| JsString::from("async"));
-static AWAIT: LazyLock<JsString> = LazyLock::new(|| JsString::from("await"));
-
-#[derive(Default)]
-struct CommentRecorder {
-    comments: Vec<Comment>,
-    last_comment_end_position: Option<SourcePosition>,
-    source_map_url: Option<JsString>,
-}
-impl scanner::CommentRecorder for CommentRecorder {
-    // port: Parser.CommentRecorder#recordComment
-    fn record_comment(&mut self, type_: comment::Type, range: SourceRange, value: JsString) {
-        // If we rewind the token stream, the scanner might pass comments that we've already seen.
-        // Only record comments past the furthest comment end position we've seen.
-        // NB: this assumes the CommentRecorder is used for at most one source file.
-        if self
-            .last_comment_end_position
-            .as_ref()
-            .is_none_or(|end| range.end.offset > end.offset)
-        {
-            let value = trim(&value);
-            if value.starts_with(&*SOURCE_MAPPING_URL_PREFIX) {
-                self.source_map_url =
-                    Some(value.substring_from(SOURCE_MAPPING_URL_PREFIX.length()));
-            }
-            self.last_comment_end_position = Some(range.end.clone());
-            self.comments.push(Comment::new(value, range, type_));
-        }
-    }
-}
-impl CommentRecorder {
-    // port: Parser.CommentRecorder#getComments
-    fn get_comments(&self) -> Vec<Comment> {
-        self.comments.clone()
-    }
-}
+static ASYNC: LazyLock<JsString> = LazyLock::new(|| {
+    closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(JsString::from("async"))
+});
+static AWAIT: LazyLock<JsString> = LazyLock::new(|| {
+    closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(JsString::from("await"))
+});
 
 // Parses a javascript file.
 //
@@ -223,7 +190,9 @@ pub struct Parser {
     scanner: Scanner,
     error_reporter: Reporter,
     config: Config,
-    comment_recorder: Rc<RefCell<CommentRecorder>>,
+    arena: ParseTreeArena,
+    scratch_trees: Vec<Tree>,
+    scratch_positions: Vec<SourcePosition>,
     function_context_stack: Vec<FunctionFlavor>,
     features: FeatureSet,
     last_source_position: SourcePosition,
@@ -231,22 +200,55 @@ pub struct Parser {
 impl Parser {
     // port: Parser#<init>
     pub fn new(config: Config, error_reporter: Reporter, source: Arc<SourceFile>) -> Self {
-        let comment_recorder = Rc::new(RefCell::new(CommentRecorder::default()));
-        let mut scanner = Scanner::new(error_reporter.clone(), comment_recorder.clone(), source, 0);
+        let source_len = source.contents.length();
+        let mut scanner = Scanner::new(
+            error_reporter.clone(),
+            config.preserve_non_jsdoc_comments,
+            source,
+            0,
+        );
+        let source_file_id = scanner.source_file_id();
         let last_source_position = scanner.get_position();
         Self {
             config,
             error_reporter,
+            arena: ParseTreeArena::with_estimated_capacity(Some(source_file_id), source_len),
+            scratch_trees: Vec::new(),
+            scratch_positions: Vec::new(),
             scanner,
-            comment_recorder,
             function_context_stack: vec![FunctionFlavor::NORMAL],
             features: FeatureSet::BARE_MINIMUM,
             last_source_position,
         }
     }
+    /// Rust-only (performance divergence): borrow the flat parse tree arena.
+    #[inline]
+    pub(crate) fn arena(&self) -> &ParseTreeArena {
+        &self.arena
+    }
+    #[inline]
+    fn finish_tree_list(&mut self, mark: usize) -> TreeList {
+        let list = self.arena.alloc_list(&self.scratch_trees[mark..]);
+        self.scratch_trees.truncate(mark);
+        list
+    }
+    #[inline]
+    fn finish_pos_list(&mut self, mark: usize) -> PosList {
+        let list = self.arena.alloc_positions(&self.scratch_positions[mark..]);
+        self.scratch_positions.truncate(mark);
+        list
+    }
     // port: Parser#getComments
     pub fn get_comments(&self) -> Vec<Comment> {
-        self.comment_recorder.borrow().get_comments()
+        self.scanner.comments().to_vec()
+    }
+    /// Rust-only (performance divergence): borrow recorded comments without cloning.
+    pub(crate) fn comments(&self) -> &[Comment] {
+        self.scanner.comments()
+    }
+    /// Rust-only (performance divergence): take ownership of recorded comments without cloning.
+    pub(crate) fn take_comments(&mut self) -> Vec<Comment> {
+        self.scanner.take_comments()
     }
     // port: Parser#getFeatures
     pub fn get_features(&self) -> FeatureSet {
@@ -255,7 +257,7 @@ impl Parser {
     // Returns the url provided by the sourceMappingURL if any was found.
     // port: Parser#getSourceMapURL
     pub fn get_source_map_url(&self) -> Option<JsString> {
-        self.comment_recorder.borrow().source_map_url.clone()
+        self.scanner.source_map_url()
     }
     // 14 Program
     // port: Parser#parseProgram
@@ -263,13 +265,13 @@ impl Parser {
         let result: P<Option<Tree>> = (|| {
             // Set the start location at the beginning of the file rather than the beginning of the first
             // token.  This ensures that it accounts for leading comments.
-            let start = self.last_source_position.clone();
+            let start = self.last_source_position;
             let source_elements = self.parse_global_source_elements()?;
             self.eat(TokenType::END_OF_FILE);
             Ok(Some(ProgramTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 source_elements,
-                self.get_comments(),
             )))
         })();
         match result {
@@ -291,12 +293,13 @@ impl Parser {
         }
     }
     // port: Parser#parseGlobalSourceElements
-    fn parse_global_source_elements(&mut self) -> P<Vec<Tree>> {
-        let mut result = Vec::new();
+    fn parse_global_source_elements(&mut self) -> P<TreeList> {
+        let mark = self.scratch_trees.len();
         while !self.peek(TokenType::END_OF_FILE) {
-            result.push(self.parse_script_element()?);
+            let elem = self.parse_script_element()?;
+            self.scratch_trees.push(elem);
         }
-        Ok(result)
+        Ok(self.finish_tree_list(mark))
     }
     // ImportDeclaration
     // ExportDeclaration
@@ -329,7 +332,8 @@ impl Parser {
             let module_specifier = required(self.eat(TokenType::STRING))?;
             self.eat_possibly_implicit_semi_colon();
             return Ok(ImportDeclarationTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 None,
                 None,
                 None,
@@ -373,7 +377,8 @@ impl Parser {
         let module_specifier = self.eat(TokenType::STRING);
         self.eat_possibly_implicit_semi_colon();
         Ok(ImportDeclarationTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             default_binding_identifier,
             identifier_set,
             name_space_import_identifier,
@@ -382,17 +387,18 @@ impl Parser {
     }
     //  ImportSpecifierSet ::= '{' (ImportSpecifier (',' ImportSpecifier)* (,)? )?  '}'
     // port: Parser#parseImportSpecifierSet
-    fn parse_import_specifier_set(&mut self) -> P<Vec<Tree>> {
-        let mut elements = Vec::new();
+    fn parse_import_specifier_set(&mut self) -> P<TreeList> {
+        let mark = self.scratch_trees.len();
         self.eat(TokenType::OPEN_CURLY);
         while self.peek_id_or_keyword() {
-            elements.push(self.parse_import_specifier()?);
+            let spec = self.parse_import_specifier()?;
+            self.scratch_trees.push(spec);
             if !self.peek(TokenType::CLOSE_CURLY) {
                 self.eat(TokenType::COMMA);
             }
         }
         self.eat(TokenType::CLOSE_CURLY);
-        Ok(elements)
+        Ok(self.finish_tree_list(mark))
     }
     // ImportSpecifier ::= Identifier ('as' Identifier)?
     // port: Parser#parseImportSpecifier
@@ -407,7 +413,8 @@ impl Parser {
             self.report_expected_error(None, (**PredefinedName::AS).clone());
         }
         Ok(ImportSpecifierTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             imported_name,
             destination_name,
         ))
@@ -489,11 +496,15 @@ impl Parser {
             self.eat_predefined_string(PredefinedName::FROM);
             module_specifier = self.eat(TokenType::STRING);
         } else if is_export_specifier {
-            for tree in export_specifier_list.as_ref().unwrap() {
-                let imported_name = &tree.as_export_specifier().imported_name;
-                if imported_name.is_keyword() {
+            let list = export_specifier_list.unwrap();
+            let count = list.len();
+            for i in 0..count {
+                let tree = self.arena.tree_list(list)[i];
+                let imported_id = self.arena.get(tree).as_export_specifier().imported_name;
+                if self.arena.token(imported_id).is_keyword() {
+                    let imported_name = self.arena.token(imported_id).clone();
                     self.report_error_token(
-                        Some(imported_name),
+                        Some(&imported_name),
                         "cannot use keyword '%s' here.",
                         &[imported_name.to_string_utf16()],
                     );
@@ -504,7 +515,8 @@ impl Parser {
             self.eat_possibly_implicit_semi_colon();
         }
         Ok(ExportDeclarationTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             is_default,
             is_export_all,
             export,
@@ -514,17 +526,18 @@ impl Parser {
     }
     //  ExportSpecifierSet ::= '{' (ExportSpecifier (',' ExportSpecifier)* (,)? )?  '}'
     // port: Parser#parseExportSpecifierSet
-    fn parse_export_specifier_set(&mut self) -> P<Vec<Tree>> {
-        let mut elements = Vec::new();
+    fn parse_export_specifier_set(&mut self) -> P<TreeList> {
+        let mark = self.scratch_trees.len();
         self.eat(TokenType::OPEN_CURLY);
         while self.peek_id_or_keyword() {
-            elements.push(self.parse_export_specifier()?);
+            let spec = self.parse_export_specifier()?;
+            self.scratch_trees.push(spec);
             if !self.peek(TokenType::CLOSE_CURLY) {
                 self.eat(TokenType::COMMA);
             }
         }
         self.eat(TokenType::CLOSE_CURLY);
-        Ok(elements)
+        Ok(self.finish_tree_list(mark))
     }
     // ExportSpecifier ::= Identifier ('as' Identifier)?
     // port: Parser#parseExportSpecifier
@@ -537,7 +550,8 @@ impl Parser {
             destination_name = self.eat_id_or_keyword_as_id();
         }
         Ok(ExportSpecifierTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             imported_name,
             destination_name,
         ))
@@ -571,15 +585,16 @@ impl Parser {
         let elements = self.parse_class_elements()?;
         self.eat(TokenType::CLOSE_CURLY);
         Ok(ClassDeclarationTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             name,
             super_class,
             elements,
         ))
     }
     // port: Parser#parseClassElements
-    fn parse_class_elements(&mut self) -> P<Vec<Tree>> {
-        let mut result = Vec::new();
+    fn parse_class_elements(&mut self) -> P<TreeList> {
+        let mark = self.scratch_trees.len();
         loop {
             // Rust-only (performance divergence): the token type is read in place instead of
             // copying the token.
@@ -588,9 +603,10 @@ impl Parser {
                 self.eat(TokenType::SEMI_COLON);
                 continue;
             } else if !Self::is_class_element_start_type(type_) {
-                return Ok(result);
+                return Ok(self.finish_tree_list(mark));
             }
-            result.push(self.parse_class_element()?);
+            let elem = self.parse_class_element()?;
+            self.scratch_trees.push(elem);
         }
     }
     // port: Parser#isClassElementStart
@@ -687,7 +703,8 @@ impl Parser {
         self.eat_possibly_implicit_semi_colon();
         if element_info.has_name() {
             Ok(FieldDeclarationTree::new(
-                self.get_tree_location(element_info.start.clone()),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 element_info.get_name(),
                 element_info.is_static,
                 initializer,
@@ -695,7 +712,8 @@ impl Parser {
         } else {
             assert!(element_info.has_name_expr());
             Ok(ComputedPropertyFieldTree::new(
-                self.get_tree_location(element_info.start.clone()),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 element_info.get_name_expr(),
                 element_info.is_static,
                 initializer,
@@ -728,13 +746,17 @@ impl Parser {
                 FunctionFlavor::NORMAL
             },
         )?;
-        let function = builder.build(self.get_tree_location(element_info.start.clone()));
+        let function = builder.build(
+            &mut self.arena,
+            SourceRange::new(element_info.start, self.last_source_position),
+        );
         if kind == Kind::MEMBER {
             Ok(function)
         } else {
             assert!(element_info.has_name_expr());
             Ok(ComputedPropertyMethodTree::new(
-                self.get_tree_location(element_info.start.clone()),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 element_info.get_name_expr(),
                 function,
             ))
@@ -794,7 +816,10 @@ impl Parser {
                         FunctionFlavor::ASYNCHRONOUS
                     },
                 )?;
-                return Ok(builder.build(self.get_tree_location(name.get_start())));
+                return Ok(builder.build(
+                    &mut self.arena,
+                    SourceRange::new(name.get_start(), self.last_source_position),
+                ));
             } else {
                 // { 'str'() {} }
                 // { 123() {} }
@@ -814,9 +839,14 @@ impl Parser {
                         FunctionFlavor::ASYNCHRONOUS
                     },
                 )?;
-                let function = builder.build(self.get_tree_location(name_expr.get_start()));
+                let name_start = self.arena.start(name_expr);
+                let function = builder.build(
+                    &mut self.arena,
+                    SourceRange::new(name_start, self.last_source_position),
+                );
                 return Ok(ComputedPropertyMethodTree::new(
-                    self.get_tree_location(name_expr.get_start()),
+                    &mut self.arena,
+                    SourceRange::new(name_start, self.last_source_position),
                     name_expr,
                     function,
                 ));
@@ -838,9 +868,14 @@ impl Parser {
                 FunctionFlavor::ASYNCHRONOUS
             },
         )?;
-        let function = builder.build(self.get_tree_location(name_expr.get_start()));
+        let name_start = self.arena.start(name_expr);
+        let function = builder.build(
+            &mut self.arena,
+            SourceRange::new(name_start, self.last_source_position),
+        );
         Ok(ComputedPropertyMethodTree::new(
-            self.get_tree_location(name_expr.get_start()),
+            &mut self.arena,
+            SourceRange::new(name_start, self.last_source_position),
             name_expr,
             function,
         ))
@@ -926,7 +961,10 @@ impl Parser {
                 FunctionFlavor::NORMAL
             },
         )?;
-        Ok(builder.build(self.get_tree_location(start)))
+        Ok(builder.build(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseFunctionExpression
     fn parse_function_expression(&mut self) -> P<Tree> {
@@ -943,7 +981,10 @@ impl Parser {
                 FunctionFlavor::NORMAL
             },
         )?;
-        Ok(builder.build(self.get_tree_location(start)))
+        Ok(builder.build(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseAsyncFunctionDeclaration
     fn parse_async_function_declaration(&mut self) -> P<Tree> {
@@ -963,7 +1004,10 @@ impl Parser {
                 FunctionFlavor::ASYNCHRONOUS
             },
         )?;
-        Ok(builder.build(self.get_tree_location(start)))
+        Ok(builder.build(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseAsyncFunctionExpression
     fn parse_async_function_expression(&mut self) -> P<Tree> {
@@ -983,7 +1027,10 @@ impl Parser {
                 FunctionFlavor::ASYNCHRONOUS
             },
         )?;
-        Ok(builder.build(self.get_tree_location(start)))
+        Ok(builder.build(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#peekParameter
     fn peek_parameter(&mut self) -> bool {
@@ -1009,11 +1056,15 @@ impl Parser {
                 )),
             });
         };
-        if !parameter.is_rest_parameter() && self.peek(TokenType::EQUAL) {
+        if !self.arena.is_rest_parameter(parameter) && self.peek(TokenType::EQUAL) {
             self.eat(TokenType::EQUAL);
             let default_value = self.parse_assignment_expression()?;
-            parameter =
-                DefaultParameterTree::new(self.get_tree_location(start), parameter, default_value);
+            parameter = DefaultParameterTree::new(
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
+                parameter,
+                default_value,
+            );
         }
         Ok(parameter)
     }
@@ -1021,18 +1072,19 @@ impl Parser {
     fn parse_formal_parameter_list(&mut self) -> P<Tree> {
         let list_start = self.get_tree_start_location();
         self.eat(TokenType::OPEN_PAREN);
-        let mut result = Vec::new();
+        let mark = self.scratch_trees.len();
+        let pos_mark = self.scratch_positions.len();
         let mut trailing_comma = false;
-        let mut comma_positions = Vec::new();
         while self.peek_parameter() {
-            result.push(self.parse_parameter()?);
+            let param = self.parse_parameter()?;
+            self.scratch_trees.push(param);
             if !self.peek(TokenType::CLOSE_PAREN) {
                 let comma = self.eat(TokenType::COMMA);
                 if let Some(comma) = &comma {
-                    comma_positions.push(comma.get_start());
+                    self.scratch_positions.push(comma.get_start());
                 } else {
                     // semi-arbitrary comma position in case the code is syntactially invalid & missing one
-                    comma_positions.push(self.get_tree_end_location());
+                    self.scratch_positions.push(self.get_tree_end_location());
                 }
                 if self.peek(TokenType::CLOSE_PAREN) {
                     if !self.config.at_least8 {
@@ -1047,8 +1099,11 @@ impl Parser {
             }
         }
         self.eat(TokenType::CLOSE_PAREN);
+        let result = self.finish_tree_list(mark);
+        let comma_positions = self.finish_pos_list(pos_mark);
         Ok(FormalParameterListTree::new(
-            self.get_tree_location(list_start),
+            &mut self.arena,
+            SourceRange::new(list_start, self.last_source_position),
             result,
             trailing_comma,
             comma_positions,
@@ -1057,17 +1112,22 @@ impl Parser {
     // port: Parser#parseSetterParameterList
     fn parse_setter_parameter_list(&mut self) -> P<Tree> {
         let parameter_list = self.parse_formal_parameter_list()?;
-        let parameters = &parameter_list.as_formal_parameter_list().parameters;
-        if parameters.len() != 1 {
+        let params_list = self
+            .arena
+            .get(parameter_list)
+            .as_formal_parameter_list()
+            .parameters;
+        let num_params = params_list.len();
+        if num_params != 1 {
             self.report_error_tree(
-                Some(&parameter_list),
+                Some(parameter_list),
                 "Setter must have exactly 1 parameter, found %d",
-                &[JsString::from(parameters.len().to_string())],
+                &[JsString::from(num_params.to_string())],
             );
         }
-        if !parameters.is_empty() {
-            let parameter = &parameters[0];
-            if parameter.is_rest_parameter() {
+        if num_params > 0 {
+            let parameter = self.arena.tree_list(params_list)[0];
+            if self.arena.is_rest_parameter(parameter) {
                 self.report_error_tree(
                     Some(parameter),
                     "Setter must not have a rest parameter",
@@ -1083,22 +1143,31 @@ impl Parser {
         self.eat(TokenType::OPEN_CURLY);
         let result = self.parse_source_element_list()?;
         self.eat(TokenType::CLOSE_CURLY);
-        Ok(BlockTree::new(self.get_tree_location(start), result))
+        Ok(BlockTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+            result,
+        ))
     }
     // port: Parser#parseSourceElementList
-    fn parse_source_element_list(&mut self) -> P<Vec<Tree>> {
-        let mut result = Vec::new();
+    fn parse_source_element_list(&mut self) -> P<TreeList> {
+        let mark = self.scratch_trees.len();
         while self.peek_source_element() {
-            result.push(self.parse_source_element()?);
+            let elem = self.parse_source_element()?;
+            self.scratch_trees.push(elem);
         }
-        Ok(result)
+        Ok(self.finish_tree_list(mark))
     }
     // port: Parser#parseIterSpread
     fn parse_iter_spread(&mut self) -> P<Tree> {
         let start = self.get_tree_start_location();
         self.eat(TokenType::ELLIPSIS);
         let operand = self.parse_assignment_expression()?;
-        Ok(IterSpreadTree::new(self.get_tree_location(start), operand))
+        Ok(IterSpreadTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+            operand,
+        ))
     }
     // 12 Statements
     // In V8, all source elements may appear where statements occur in the grammar.
@@ -1202,15 +1271,20 @@ impl Parser {
         // Spec says Statement list. However functions are also embedded in the wild.
         let result = self.parse_source_element_list()?;
         self.eat(TokenType::CLOSE_CURLY);
-        Ok(BlockTree::new(self.get_tree_location(start), result))
+        Ok(BlockTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+            result,
+        ))
     }
     // port: Parser#parseStatementList
-    fn parse_statement_list(&mut self) -> P<Vec<Tree>> {
-        let mut result = Vec::new();
+    fn parse_statement_list(&mut self) -> P<TreeList> {
+        let mark = self.scratch_trees.len();
         while self.peek_statement() {
-            result.push(self.parse_statement()?);
+            let stmt = self.parse_statement()?;
+            self.scratch_trees.push(stmt);
         }
-        Ok(result)
+        Ok(self.finish_tree_list(mark))
     }
     // 12.2 Variable Statement
     // port: Parser#parseVariableStatement
@@ -1219,7 +1293,8 @@ impl Parser {
         let declarations = required(self.parse_variable_declaration_list()?)?;
         self.eat_possibly_implicit_semi_colon();
         Ok(VariableStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             declarations,
         ))
     }
@@ -1245,13 +1320,18 @@ impl Parser {
                 return Ok(None);
             }
         }
-        let mut declarations = vec![self.parse_variable_declaration(token, expression_in)?];
+        let mark = self.scratch_trees.len();
+        let first = self.parse_variable_declaration(token, expression_in)?;
+        self.scratch_trees.push(first);
         while self.peek(TokenType::COMMA) {
             self.eat(TokenType::COMMA);
-            declarations.push(self.parse_variable_declaration(token, expression_in)?);
+            let decl = self.parse_variable_declaration(token, expression_in)?;
+            self.scratch_trees.push(decl);
         }
+        let declarations = self.finish_tree_list(mark);
         Ok(Some(VariableDeclarationListTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             token,
             declarations,
         )))
@@ -1275,10 +1355,11 @@ impl Parser {
             // NOTE(blickly): this is a bit of a hack, declarations outside of for statements allow "in",
             // and by chance, also must have initializers for const/destructuring. Vanilla for loops
             // also require intializers, but are handled separately in checkVanillaForInitializers
-            self.maybe_report_no_initializer(binding, &lvalue);
+            self.maybe_report_no_initializer(binding, lvalue);
         }
         Ok(VariableDeclarationTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             lvalue,
             initializer,
         ))
@@ -1293,7 +1374,10 @@ impl Parser {
     fn parse_empty_statement(&mut self) -> P<Tree> {
         let start = self.get_tree_start_location();
         self.eat(TokenType::SEMI_COLON);
-        Ok(EmptyStatementTree::new(self.get_tree_location(start)))
+        Ok(EmptyStatementTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // 12.4 Expression Statement
     // port: Parser#parseExpressionStatement
@@ -1302,7 +1386,8 @@ impl Parser {
         let expression = self.parse_expression()?;
         self.eat_possibly_implicit_semi_colon();
         Ok(ExpressionStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             expression,
         ))
     }
@@ -1321,7 +1406,8 @@ impl Parser {
             else_clause = Some(self.parse_statement()?);
         }
         Ok(IfStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             condition,
             if_clause,
             else_clause,
@@ -1343,7 +1429,8 @@ impl Parser {
             self.eat(TokenType::SEMI_COLON);
         }
         Ok(DoWhileStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             body,
             condition,
         ))
@@ -1358,7 +1445,8 @@ impl Parser {
         self.eat(TokenType::CLOSE_PAREN);
         let body = self.parse_statement()?;
         Ok(WhileStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             condition,
             body,
         ))
@@ -1378,7 +1466,11 @@ impl Parser {
         self.eat(TokenType::OPEN_PAREN);
         if self.peek_variable_declaration_list() {
             let variables = required(self.parse_variable_declaration_list_no_in()?)?;
-            let declarations = &variables.as_variable_declaration_list().declarations;
+            let decl_list = self
+                .arena
+                .get(variables)
+                .as_variable_declaration_list()
+                .declarations;
             if self.peek(TokenType::IN) {
                 if awaited {
                     self.report_error(
@@ -1387,14 +1479,20 @@ impl Parser {
                     );
                 }
                 // for-in: only one declaration allowed
-                if declarations.len() > 1 {
+                if decl_list.len() > 1 {
                     self.report_error(
                         "for-in statement may not have more than one variable declaration",
                         &[],
                     );
                 }
-                let declaration = &declarations[0];
-                if declaration.as_variable_declaration().initializer.is_some() {
+                let declaration = self.arena.tree_list(decl_list)[0];
+                if self
+                    .arena
+                    .get(declaration)
+                    .as_variable_declaration()
+                    .initializer
+                    .is_some()
+                {
                     // An initializer is allowed here in ES5 and below, but not in ES6.
                     // Warn about it, to encourage people to eliminate it from their code.
                     // http://esdiscuss.org/topic/initializer-expression-on-for-in-syntax-subject
@@ -1402,7 +1500,7 @@ impl Parser {
                         self.report_error("for-in statement may not have initializer", &[]);
                     } else {
                         self.error_reporter.report_warning(
-                            declaration.location.start.clone(),
+                            self.arena.start(declaration),
                             "for-in statement should not have initializer",
                             &[],
                         );
@@ -1411,7 +1509,7 @@ impl Parser {
                 return self.parse_for_in_statement(start, variables);
             } else if self.peek_predefined_string(PredefinedName::OF) {
                 // for-of: only one declaration allowed
-                if declarations.len() > 1 {
+                if decl_list.len() > 1 {
                     self.report_error(
                         if awaited {
                             "for-await-of statement may not have more than one variable declaration"
@@ -1422,8 +1520,14 @@ impl Parser {
                     );
                 }
                 // for-of: initializer is illegal
-                let declaration = &declarations[0];
-                if declaration.as_variable_declaration().initializer.is_some() {
+                let declaration = self.arena.tree_list(decl_list)[0];
+                if self
+                    .arena
+                    .get(declaration)
+                    .as_variable_declaration()
+                    .initializer
+                    .is_some()
+                {
                     self.report_error(
                         if awaited {
                             "for-await-of statement may not have initializer"
@@ -1440,7 +1544,7 @@ impl Parser {
                 };
             } else {
                 // "Vanilla" for statement: const/destructuring must have initializer
-                self.check_vanilla_for_initializers(&variables);
+                self.check_vanilla_for_initializers(variables);
                 return self.parse_for_statement_tail(start, Some(variables));
             }
         }
@@ -1453,13 +1557,13 @@ impl Parser {
             || self.peek_predefined_string(PredefinedName::OF)
         {
             initializer = self.transform_left_hand_side_expression(initializer)?;
-            if !initializer.is_valid_assignment_target() {
+            if !self.arena.is_valid_assignment_target(initializer) {
                 self.report_error("invalid assignment target", &[]);
             }
         }
         if (self.peek(TokenType::IN) || self.peek_predefined_string(PredefinedName::OF))
-            && initializer.type_ != ParseTreeType::BINARY_OPERATOR
-            && initializer.type_ != ParseTreeType::COMMA_EXPRESSION
+            && self.arena.type_of(initializer) != ParseTreeType::BINARY_OPERATOR
+            && self.arena.type_of(initializer) != ParseTreeType::COMMA_EXPRESSION
         {
             if self.peek(TokenType::IN) {
                 return self.parse_for_in_statement(start, initializer);
@@ -1482,7 +1586,8 @@ impl Parser {
         self.eat(TokenType::CLOSE_PAREN);
         let body = self.parse_statement()?;
         Ok(ForOfStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             initializer,
             collection,
             body,
@@ -1499,7 +1604,8 @@ impl Parser {
         self.eat(TokenType::CLOSE_PAREN);
         let body = self.parse_statement()?;
         Ok(ForAwaitOfStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             initializer,
             collection,
             body,
@@ -1507,21 +1613,22 @@ impl Parser {
     }
     // Checks variable declarations in for statements.
     // port: Parser#checkVanillaForInitializers
-    fn check_vanilla_for_initializers(&mut self, variables: &Tree) {
-        let variables = variables.as_variable_declaration_list();
-        for declaration in &variables.declarations {
-            let declaration = declaration.as_variable_declaration();
+    fn check_vanilla_for_initializers(&mut self, variables: Tree) {
+        let vars = *self.arena.get(variables).as_variable_declaration_list();
+        for i in 0..vars.declarations.len() {
+            let decl_id = self.arena.tree_list(vars.declarations)[i];
+            let declaration = *self.arena.get(decl_id).as_variable_declaration();
             if declaration.initializer.is_none() {
-                self.maybe_report_no_initializer(variables.declaration_type, &declaration.lvalue);
+                self.maybe_report_no_initializer(vars.declaration_type, declaration.lvalue);
             }
         }
     }
     // Reports if declaration requires an initializer, assuming initializer is absent.
     // port: Parser#maybeReportNoInitializer
-    fn maybe_report_no_initializer(&mut self, token: TokenType, lvalue: &Tree) {
+    fn maybe_report_no_initializer(&mut self, token: TokenType, lvalue: Tree) {
         if token == TokenType::CONST {
             self.report_error("const variables must have an initializer", &[]);
-        } else if lvalue.is_pattern() {
+        } else if self.arena.is_pattern(lvalue) {
             self.report_error("destructuring must have an initializer", &[]);
         }
     }
@@ -1542,7 +1649,7 @@ impl Parser {
         let initializer = initializer.unwrap_or_else(|| {
             let end = self.get_tree_end_location();
             let start = self.get_tree_start_location();
-            NullTree::new(SourceRange::new(end, start))
+            NullTree::new(&mut self.arena, SourceRange::new(end, start))
         });
         self.eat(TokenType::SEMI_COLON);
         let condition = if !self.peek(TokenType::SEMI_COLON) {
@@ -1550,7 +1657,7 @@ impl Parser {
         } else {
             let end = self.get_tree_end_location();
             let start = self.get_tree_start_location();
-            NullTree::new(SourceRange::new(end, start))
+            NullTree::new(&mut self.arena, SourceRange::new(end, start))
         };
         self.eat(TokenType::SEMI_COLON);
         let increment = if !self.peek(TokenType::CLOSE_PAREN) {
@@ -1558,12 +1665,13 @@ impl Parser {
         } else {
             let end = self.get_tree_end_location();
             let start = self.get_tree_start_location();
-            NullTree::new(SourceRange::new(end, start))
+            NullTree::new(&mut self.arena, SourceRange::new(end, start))
         };
         self.eat(TokenType::CLOSE_PAREN);
         let body = self.parse_statement()?;
         Ok(ForStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             initializer,
             condition,
             increment,
@@ -1578,7 +1686,8 @@ impl Parser {
         self.eat(TokenType::CLOSE_PAREN);
         let body = self.parse_statement()?;
         Ok(ForInStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             initializer,
             collection,
             body,
@@ -1595,7 +1704,8 @@ impl Parser {
         }
         self.eat_possibly_implicit_semi_colon();
         Ok(ContinueStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             name,
         ))
     }
@@ -1609,7 +1719,11 @@ impl Parser {
             name = self.eat_id_opt();
         }
         self.eat_possibly_implicit_semi_colon();
-        Ok(BreakStatementTree::new(self.get_tree_location(start), name))
+        Ok(BreakStatementTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+            name,
+        ))
     }
     // 12.9 The return Statement
     // port: Parser#parseReturnStatement
@@ -1622,7 +1736,8 @@ impl Parser {
         }
         self.eat_possibly_implicit_semi_colon();
         Ok(ReturnStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             expression,
         ))
     }
@@ -1636,7 +1751,8 @@ impl Parser {
         self.eat(TokenType::CLOSE_PAREN);
         let body = self.parse_statement()?;
         Ok(WithStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             expression,
             body,
         ))
@@ -1653,15 +1769,16 @@ impl Parser {
         let case_clauses = self.parse_case_clauses()?;
         self.eat(TokenType::CLOSE_CURLY);
         Ok(SwitchStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             expression,
             case_clauses,
         ))
     }
     // port: Parser#parseCaseClauses
-    fn parse_case_clauses(&mut self) -> P<Vec<Tree>> {
+    fn parse_case_clauses(&mut self) -> P<TreeList> {
         let mut found_default_clause = false;
-        let mut result = Vec::new();
+        let mark = self.scratch_trees.len();
         loop {
             let start = self.get_tree_start_location();
             match self.peek_type() {
@@ -1670,11 +1787,13 @@ impl Parser {
                     let expression = self.parse_expression()?;
                     self.eat(TokenType::COLON);
                     let statements = self.parse_case_statements_opt()?;
-                    result.push(CaseClauseTree::new(
-                        self.get_tree_location(start),
+                    let clause = CaseClauseTree::new(
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         expression,
                         statements,
-                    ));
+                    );
+                    self.scratch_trees.push(clause);
                 }
                 TokenType::DEFAULT => {
                     if found_default_clause {
@@ -1687,16 +1806,17 @@ impl Parser {
                     }
                     self.eat(TokenType::DEFAULT);
                     self.eat(TokenType::COLON);
-                    let location = self.get_tree_location(start);
+                    let location = SourceRange::new(start, self.last_source_position);
                     let statements = self.parse_case_statements_opt()?;
-                    result.push(DefaultClauseTree::new(location, statements));
+                    let clause = DefaultClauseTree::new(&mut self.arena, location, statements);
+                    self.scratch_trees.push(clause);
                 }
-                _ => return Ok(result),
+                _ => return Ok(self.finish_tree_list(mark)),
             }
         }
     }
     // port: Parser#parseCaseStatementsOpt
-    fn parse_case_statements_opt(&mut self) -> P<Vec<Tree>> {
+    fn parse_case_statements_opt(&mut self) -> P<TreeList> {
         self.parse_statement_list()
     }
     // 12.12 Labelled Statement
@@ -1705,9 +1825,14 @@ impl Parser {
         let start = self.get_tree_start_location();
         let name = self.eat_id();
         self.eat(TokenType::COLON);
-        let location = self.get_tree_location(start);
+        let location = SourceRange::new(start, self.last_source_position);
         let statement = self.parse_statement()?;
-        Ok(LabelledStatementTree::new(location, name, statement))
+        Ok(LabelledStatementTree::new(
+            &mut self.arena,
+            location,
+            name,
+            statement,
+        ))
     }
     // port: Parser#peekLabelledStatement
     fn peek_labelled_statement(&mut self) -> bool {
@@ -1726,7 +1851,8 @@ impl Parser {
         }
         self.eat_possibly_implicit_semi_colon();
         Ok(ThrowStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             value,
         ))
     }
@@ -1748,7 +1874,8 @@ impl Parser {
             self.report_error("'catch' or 'finally' expected.", &[]);
         }
         Ok(TryStatementTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             body,
             catch_block,
             finally_block,
@@ -1760,7 +1887,7 @@ impl Parser {
         self.eat(TokenType::CATCH);
         let end = self.get_tree_end_location();
         let next = self.get_tree_start_location();
-        let mut exception = EmptyStatementTree::new(SourceRange::new(end, next));
+        let mut exception = EmptyStatementTree::new(&mut self.arena, SourceRange::new(end, next));
         if self.scanner.peek_token_ref_at(0).type_ == TokenType::OPEN_PAREN {
             self.eat(TokenType::OPEN_PAREN);
             exception = if self.peek_pattern_start() {
@@ -1774,7 +1901,8 @@ impl Parser {
         }
         let catch_body = self.parse_block()?;
         Ok(CatchTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             exception,
             catch_body,
         ))
@@ -1785,7 +1913,8 @@ impl Parser {
         self.eat(TokenType::FINALLY);
         let finally_block = self.parse_block()?;
         Ok(FinallyTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             finally_block,
         ))
     }
@@ -1795,7 +1924,10 @@ impl Parser {
         let start = self.get_tree_start_location();
         self.eat(TokenType::DEBUGGER);
         self.eat_possibly_implicit_semi_colon();
-        Ok(DebuggerStatementTree::new(self.get_tree_location(start)))
+        Ok(DebuggerStatementTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // 11.1 Primary Expressions
     // port: Parser#parsePrimaryExpression
@@ -1836,13 +1968,19 @@ impl Parser {
             // super?.() not allowed
             self.report_error("Optional chaining is forbidden in super?.", &[]);
         }
-        Ok(SuperExpressionTree::new(self.get_tree_location(start)))
+        Ok(SuperExpressionTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseThisExpression
     fn parse_this_expression(&mut self) -> P<Tree> {
         let start = self.get_tree_start_location();
         self.eat(TokenType::THIS);
-        Ok(ThisExpressionTree::new(self.get_tree_location(start)))
+        Ok(ThisExpressionTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // https://tc39.github.io/proposal-dynamic-import
     // port: Parser#parseDynamicImportExpression
@@ -1858,7 +1996,8 @@ impl Parser {
         self.eat(TokenType::CLOSE_PAREN);
         self.record_feature_used(Feature::DYNAMIC_IMPORT);
         Ok(DynamicImportTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             argument,
         ))
     }
@@ -1867,7 +2006,8 @@ impl Parser {
         let start = self.get_tree_start_location();
         let identifier = self.eat_id();
         Ok(IdentifierExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             identifier,
         ))
     }
@@ -1876,20 +2016,19 @@ impl Parser {
         let start = self.get_tree_start_location();
         let literal = self.next_literal_token();
         if literal.type_ == TokenType::STRING
-            && matches!(&literal.data, TokenData::StringLiteral(s) if s.has_unescaped_unicode_line_or_paragraph_separator())
+            && literal.has_unescaped_unicode_line_or_paragraph_separator()
         {
             self.record_feature_used(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP);
         }
-        if literal.type_ == TokenType::NUMBER
-            && literal.to_string_utf16().index_of_char(u16::from(b'_')) >= 0
-        {
+        if literal.type_ == TokenType::NUMBER && literal.has_numeric_separator() {
             self.record_feature_used(Feature::NUMERIC_SEPARATOR);
         }
         if literal.type_ == TokenType::BIGINT {
             self.record_feature_used(Feature::BIGINT);
         }
         Ok(LiteralExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             literal,
         ))
     }
@@ -1905,9 +2044,9 @@ impl Parser {
     // @return The template literal expression
     // port: Parser#parseTemplateLiteral
     fn parse_template_literal(&mut self, operand: Option<Tree>) -> P<Tree> {
-        let start = match &operand {
+        let start = match operand {
             None => self.get_tree_start_location(),
-            Some(operand) => operand.location.start.clone(),
+            Some(operand) => self.arena.start(operand),
         };
         let token = self.next_token();
         if !matches!(&token.data, TokenData::TemplateLiteral(_)) {
@@ -1928,23 +2067,28 @@ impl Parser {
         if !is_tagged_template {
             self.report_template_error_if_present(&template_token);
         }
-        let mut elements = vec![TemplateLiteralPortionTree::new(
-            template_token.location.clone(),
-            template_token.clone(),
-        )];
-        if template_token.type_ == TokenType::NO_SUBSTITUTION_TEMPLATE {
+        let mark = self.scratch_trees.len();
+        let is_no_sub = template_token.type_ == TokenType::NO_SUBSTITUTION_TEMPLATE;
+        let first_portion = TemplateLiteralPortionTree::new(
+            &mut self.arena,
+            template_token.location,
+            template_token,
+        );
+        self.scratch_trees.push(first_portion);
+        if is_no_sub {
+            let elements = self.finish_tree_list(mark);
             return Ok(TemplateLiteralExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 operand,
                 elements,
             ));
         }
         // `abc${
         let mut expression = self.parse_expression()?;
-        elements.push(TemplateSubstitutionTree::new(
-            expression.location.clone(),
-            expression,
-        ));
+        let expr_loc = self.arena.location(expression);
+        let sub = TemplateSubstitutionTree::new(&mut self.arena, expr_loc, expression);
+        self.scratch_trees.push(sub);
         while !self.error_reporter.had_error() {
             template_token = self.next_template_literal_token();
             if template_token.type_ == TokenType::ERROR
@@ -1955,21 +2099,25 @@ impl Parser {
             if !is_tagged_template {
                 self.report_template_error_if_present(&template_token);
             }
-            elements.push(TemplateLiteralPortionTree::new(
-                template_token.location.clone(),
-                template_token.clone(),
-            ));
-            if template_token.type_ == TokenType::TEMPLATE_TAIL {
+            let is_tail = template_token.type_ == TokenType::TEMPLATE_TAIL;
+            let portion = TemplateLiteralPortionTree::new(
+                &mut self.arena,
+                template_token.location,
+                template_token,
+            );
+            self.scratch_trees.push(portion);
+            if is_tail {
                 break;
             }
             expression = self.parse_expression()?;
-            elements.push(TemplateSubstitutionTree::new(
-                expression.location.clone(),
-                expression,
-            ));
+            let expr_loc = self.arena.location(expression);
+            let sub = TemplateSubstitutionTree::new(&mut self.arena, expr_loc, expression);
+            self.scratch_trees.push(sub);
         }
+        let elements = self.finish_tree_list(mark);
         Ok(TemplateLiteralExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             operand,
             elements,
         ))
@@ -1984,7 +2132,8 @@ impl Parser {
         let literal = self.next_regular_expression_literal_token();
         self.record_feature_used(Feature::REGEXP_SYNTAX);
         Ok(LiteralExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             literal,
         ))
     }
@@ -2004,7 +2153,7 @@ impl Parser {
         //   ,
         //   Elision ,
         let start = self.get_tree_start_location();
-        let mut elements = Vec::new();
+        let mark = self.scratch_trees.len();
         self.eat(TokenType::OPEN_SQUARE);
         let mut trailing_comma_token = None;
         while self.peek(TokenType::COMMA)
@@ -2016,17 +2165,17 @@ impl Parser {
                 let comma_start = self.get_tree_start_location();
                 trailing_comma_token = self.eat(TokenType::COMMA);
                 // Consider the empty element to start & end immediately before the comma token.
-                elements.push(NullTree::new(SourceRange::new(
-                    comma_start.clone(),
-                    comma_start,
-                )));
+                let null_tree =
+                    NullTree::new(&mut self.arena, SourceRange::new(comma_start, comma_start));
+                self.scratch_trees.push(null_tree);
             } else {
-                if self.peek(TokenType::ELLIPSIS) {
+                let elem = if self.peek(TokenType::ELLIPSIS) {
                     self.record_feature_used(Feature::SPREAD_EXPRESSIONS);
-                    elements.push(self.parse_iter_spread()?);
+                    self.parse_iter_spread()?
                 } else {
-                    elements.push(self.parse_assignment_expression()?);
-                }
+                    self.parse_assignment_expression()?
+                };
+                self.scratch_trees.push(elem);
                 if !self.peek(TokenType::CLOSE_SQUARE) {
                     trailing_comma_token = self.eat(TokenType::COMMA);
                 }
@@ -2034,8 +2183,10 @@ impl Parser {
         }
         self.eat(TokenType::CLOSE_SQUARE);
         self.maybe_report_trailing_comma(trailing_comma_token.as_ref());
+        let elements = self.finish_tree_list(mark);
         Ok(ArrayLiteralExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             elements,
             trailing_comma_token.is_some(),
         ))
@@ -2044,14 +2195,15 @@ impl Parser {
     // port: Parser#parseObjectLiteral
     fn parse_object_literal(&mut self) -> P<Tree> {
         let start = self.get_tree_start_location();
-        let mut result = Vec::new();
+        let mark = self.scratch_trees.len();
         self.eat(TokenType::OPEN_CURLY);
         let mut comma_token = None;
         while self.peek(TokenType::ELLIPSIS)
             || self.peek_property_name_or_computed_prop(0)
             || self.peek(TokenType::STAR)
         {
-            result.push(self.parse_object_literal_property_assignment()?);
+            let prop = self.parse_object_literal_property_assignment()?;
+            self.scratch_trees.push(prop);
             comma_token = self.eat_opt(TokenType::COMMA);
             if comma_token.is_none() {
                 break;
@@ -2059,8 +2211,10 @@ impl Parser {
         }
         self.eat(TokenType::CLOSE_CURLY);
         self.maybe_report_trailing_comma(comma_token.as_ref());
+        let result = self.finish_tree_list(mark);
         Ok(ObjectLiteralExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             result,
             comma_token.is_some(),
         ))
@@ -2073,7 +2227,7 @@ impl Parser {
                 // In ES3 mode warn about trailing commas which aren't accepted by
                 // older browsers (such as IE8).
                 self.error_reporter.report_warning(
-                    comma_token.location.start.clone(),
+                    comma_token.location.start,
                     "Trailing comma is not legal in an ECMA-262 object initializer",
                     &[],
                 );
@@ -2106,7 +2260,8 @@ impl Parser {
             self.eat(TokenType::ELLIPSIS);
             let operand = self.parse_assignment_expression()?;
             return Ok(ObjectSpreadTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 operand,
             ));
         } else if matches!(
@@ -2132,16 +2287,21 @@ impl Parser {
                 self.eat(TokenType::COLON);
                 let value = self.parse_assignment_expression()?;
                 return Ok(ComputedPropertyDefinitionTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                     name,
                     value,
                 ));
             } else {
                 let mut builder = FunctionDeclarationTree::builder(Kind::EXPRESSION);
                 self.parse_function_tail(&mut builder, FunctionFlavor::NORMAL)?;
-                let value = builder.build(self.get_tree_location(start.clone()));
+                let value = builder.build(
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
+                );
                 return Ok(ComputedPropertyMethodTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                     name,
                     value,
                 ));
@@ -2168,9 +2328,13 @@ impl Parser {
         let name = self.parse_computed_property_name()?;
         let mut builder = FunctionDeclarationTree::builder(Kind::EXPRESSION);
         self.parse_function_tail(&mut builder, FunctionFlavor::GENERATOR)?;
-        let value = builder.build(self.get_tree_location(start.clone()));
+        let value = builder.build(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        );
         Ok(ComputedPropertyMethodTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             name,
             value,
         ))
@@ -2223,7 +2387,8 @@ impl Parser {
             let body = self.parse_function_body()?;
             self.record_feature_used(Feature::GETTER);
             Ok(GetAccessorTree::new(
-                self.get_tree_location(element_info.start),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 property_name,
                 element_info.is_class_member,
                 element_info.is_static,
@@ -2236,7 +2401,8 @@ impl Parser {
             let body = self.parse_function_body()?;
             self.record_feature_used(Feature::GETTER);
             Ok(ComputedPropertyGetterTree::new(
-                self.get_tree_location(element_info.start),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 property,
                 element_info.is_static,
                 body,
@@ -2262,7 +2428,8 @@ impl Parser {
             let body = self.parse_function_body()?;
             self.record_feature_used(Feature::SETTER);
             Ok(SetAccessorTree::new(
-                self.get_tree_location(element_info.start),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 property_name,
                 element_info.is_class_member,
                 element_info.is_static,
@@ -2275,7 +2442,8 @@ impl Parser {
             let body = self.parse_function_body()?;
             self.record_feature_used(Feature::SETTER);
             Ok(ComputedPropertySetterTree::new(
-                self.get_tree_location(element_info.start),
+                &mut self.arena,
+                SourceRange::new(element_info.start, self.last_source_position),
                 property,
                 element_info.is_static,
                 parameter,
@@ -2299,12 +2467,16 @@ impl Parser {
                     &[],
                 );
             } else if self.peek(TokenType::EQUAL) {
-                let id_tree =
-                    IdentifierExpressionTree::new(self.get_tree_location(start.clone()), name);
+                let id_tree = IdentifierExpressionTree::new(
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
+                    name,
+                );
                 self.eat(TokenType::EQUAL);
                 let default_value = self.parse_assignment_expression()?;
                 return Ok(DefaultParameterTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                     id_tree,
                     default_value,
                 ));
@@ -2316,7 +2488,8 @@ impl Parser {
             Some(self.parse_assignment_expression()?)
         };
         Ok(PropertyNameAssignmentTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             name,
             value,
         ))
@@ -2337,34 +2510,39 @@ impl Parser {
             self.eat(TokenType::CLOSE_PAREN);
             if self.peek(TokenType::ARROW) {
                 return Ok(FormalParameterListTree::new(
-                    self.get_tree_location(start),
-                    vec![],
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
+                    TreeList::EMPTY,
                     // hasTrailingComma=
                     false,
-                    vec![],
+                    PosList::EMPTY,
                 ));
             }
             self.report_error("invalid parenthesized expression", &[]);
             return Ok(MissingPrimaryExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
             ));
         }
         // Case ( ... BindingIdentifier )
         if self.peek(TokenType::ELLIPSIS) {
-            let params = vec![self.parse_parameter()?];
+            let param = self.parse_parameter()?;
             self.eat(TokenType::CLOSE_PAREN);
             if self.peek(TokenType::ARROW) {
+                let params = self.arena.alloc_single_tree_list(param);
                 return Ok(FormalParameterListTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                     params,
                     // hasTrailingComma=
                     false,
-                    vec![],
+                    PosList::EMPTY,
                 ));
             }
             self.report_error("invalid parenthesized expression", &[]);
             return Ok(MissingPrimaryExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
             ));
         }
         // For either of the three remaining cases:
@@ -2389,13 +2567,15 @@ impl Parser {
             self.eat(TokenType::COMMA);
             // Since we already parsed as an expression, we will guaranteed reparse this expression
             // as an arrow function parameter list, but just leave it as a comma expression for now.
-            let location = self.get_tree_location(start.clone());
+            let location = SourceRange::new(start, self.last_source_position);
             let parameter = self.parse_parameter()?;
-            result = CommaExpressionTree::new(location, vec![result, parameter]);
+            let exprs = self.arena.alloc_list(&[result, parameter]);
+            result = CommaExpressionTree::new(&mut self.arena, location, exprs);
         }
         self.eat(TokenType::CLOSE_PAREN);
         Ok(ParenExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             result,
         ))
     }
@@ -2405,7 +2585,8 @@ impl Parser {
         self.next_token();
         self.report_error("primary expression expected", &[]);
         Ok(MissingPrimaryExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
         ))
     }
     // 11.14 Expressions
@@ -2465,16 +2646,20 @@ impl Parser {
             && !self.peek_at(1, TokenType::ELLIPSIS)
             && !self.peek_at(1, TokenType::CLOSE_PAREN)
         {
-            let mut exprs = vec![result];
+            let mark = self.scratch_trees.len();
+            self.scratch_trees.push(result);
             while self.peek(TokenType::COMMA)
                 && !self.peek_at(1, TokenType::ELLIPSIS)
                 && !self.peek_at(1, TokenType::CLOSE_PAREN)
             {
                 self.eat(TokenType::COMMA);
-                exprs.push(self.parse_assignment(expression_in)?);
+                let item = self.parse_assignment(expression_in)?;
+                self.scratch_trees.push(item);
             }
+            let exprs = self.finish_tree_list(mark);
             return Ok(CommaExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 exprs,
             ));
         }
@@ -2496,9 +2681,9 @@ impl Parser {
         }
         let start = self.get_tree_start_location();
         let mut left = self.parse_conditional(expression_in)?;
-        if self.is_start_of_async_arrow_function(&left)? {
+        if self.is_start_of_async_arrow_function(left)? {
             // re-evaluate as an async arrow function.
-            self.reset_scanner_tree(&left);
+            self.reset_scanner_tree(left);
             return self.parse_async_arrow_function(expression_in);
         }
         if self.peek(TokenType::ARROW) {
@@ -2507,25 +2692,30 @@ impl Parser {
         if self.peek_assignment_operator() {
             // not the vanilla assignment operator `=`, but a special equals operator (`+=`, `-=`,
             // `**=`, etc)
-            if !self.peek(TokenType::EQUAL) && !left.is_valid_non_vanilla_assignment_target() {
+            if !self.peek(TokenType::EQUAL)
+                && !self.arena.is_valid_non_vanilla_assignment_target(left)
+            {
                 self.report_error("invalid assignment target", &[]);
                 let start = self.get_tree_start_location();
                 return Ok(MissingPrimaryExpressionTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                 ));
             }
             left = self.transform_left_hand_side_expression(left)?;
-            if !left.is_valid_assignment_target() {
+            if !self.arena.is_valid_assignment_target(left) {
                 self.report_error("invalid assignment target", &[]);
                 let start = self.get_tree_start_location();
                 return Ok(MissingPrimaryExpressionTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                 ));
             }
             let operator = self.next_token();
             let right = self.parse_assignment(expression_in)?;
             return Ok(BinaryOperatorTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 left,
                 operator,
                 right,
@@ -2534,35 +2724,37 @@ impl Parser {
         Ok(left)
     }
     // port: Parser#isStartOfAsyncArrowFunction
-    fn is_start_of_async_arrow_function(&mut self, partial_expression: &Tree) -> P<bool> {
-        if partial_expression.type_ == ParseTreeType::IDENTIFIER_EXPRESSION {
-            let identifier_token = required(
-                partial_expression
-                    .as_identifier_expression()
-                    .identifier_token
-                    .as_ref(),
-            )?;
-            // partialExpression is `async`
-            // followed by `[no newline] bindingIdentifier [no newline] =>`
-            Ok(identifier_token.value_equals(&ASYNC)
-                && !self.peek_implicit_semi_colon_at(0)
-                && self.peek_id()
-                && !self.peek_implicit_semi_colon_at(1)
-                && self.peek_at(1, TokenType::ARROW))
-        } else if partial_expression.type_ == ParseTreeType::CALL_EXPRESSION {
-            let call_expression = partial_expression.as_call_expression();
-            let callee = &call_expression.operand;
-            let arguments = &call_expression.arguments;
-            // partialExpression is `async [no newline] (parameters)`
-            // followed by `[no newline] =>`
-            Ok(callee.type_ == ParseTreeType::IDENTIFIER_EXPRESSION
-                && required(callee.as_identifier_expression().identifier_token.as_ref())?
-                    .value_equals(&ASYNC)
-                && callee.location.end.line == arguments.location.start.line
-                && !self.peek_implicit_semi_colon()
-                && self.peek(TokenType::ARROW))
-        } else {
-            Ok(false)
+    fn is_start_of_async_arrow_function(&mut self, partial_expression: Tree) -> P<bool> {
+        let partial_tree = *self.arena.get(partial_expression);
+        match partial_tree.data {
+            ParseTreeData::IdentifierExpressionTree(ident_tree) => {
+                let ident_id = required(ident_tree.ident)?;
+                // partialExpression is `async`
+                // followed by `[no newline] bindingIdentifier [no newline] =>`
+                Ok(self.arena.ident(ident_id).value_equals(&ASYNC)
+                    && !self.peek_implicit_semi_colon_at(0)
+                    && self.peek_id()
+                    && !self.peek_implicit_semi_colon_at(1)
+                    && self.peek_at(1, TokenType::ARROW))
+            }
+            ParseTreeData::CallExpressionTree(call_expression) => {
+                let callee = call_expression.operand;
+                let arguments = call_expression.arguments;
+                // partialExpression is `async [no newline] (parameters)`
+                // followed by `[no newline] =>`
+                let callee_tree = *self.arena.get(callee);
+                if let ParseTreeData::IdentifierExpressionTree(ident_tree) = callee_tree.data {
+                    let ident_id = required(ident_tree.ident)?;
+                    Ok(self.arena.ident(ident_id).value_equals(&ASYNC)
+                        && callee_tree.location.end_line
+                            == self.arena.get(arguments).location.start_line
+                        && !self.peek_implicit_semi_colon()
+                        && self.peek(TokenType::ARROW))
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => Ok(false),
         }
     }
     // port: Parser#completeAssignmentExpressionParseAtArrow
@@ -2571,7 +2763,7 @@ impl Parser {
         left_of_arrow: Tree,
         expression_in: Expression,
     ) -> P<Tree> {
-        if left_of_arrow.type_ == ParseTreeType::CALL_EXPRESSION {
+        if self.arena.type_of(left_of_arrow) == ParseTreeType::CALL_EXPRESSION {
             //   ... someAssignmentExpression // implicit semicolon
             //   (args) =>
             self.complete_assignment_expression_parse_at_arrow_call(left_of_arrow)
@@ -2594,38 +2786,46 @@ impl Parser {
             self.parse_arrow_function_body(expression_in, FunctionFlavor::NORMAL)?;
         let mut builder = FunctionDeclarationTree::builder(Kind::ARROW);
         builder
-            .set_formal_parameter_list(arrow_formal_parameters.clone())
+            .set_formal_parameter_list(arrow_formal_parameters)
             .set_function_body(arrow_function_body);
-        Ok(builder.build(self.get_tree_location(arrow_formal_parameters.location.start.clone())))
+        let arrow_start = self.arena.start(arrow_formal_parameters);
+        Ok(builder.build(
+            &mut self.arena,
+            SourceRange::new(arrow_start, self.last_source_position),
+        ))
     }
     // port: Parser#transformToArrowFormalParameters
     fn transform_to_arrow_formal_parameters(&mut self, left_of_arrow: Tree) -> P<Tree> {
-        match left_of_arrow.type_ {
+        match self.arena.type_of(left_of_arrow) {
             ParseTreeType::FORMAL_PARAMETER_LIST => Ok(left_of_arrow),
             // e.g. x => x + 1
-            ParseTreeType::IDENTIFIER_EXPRESSION => Ok(FormalParameterListTree::new(
-                left_of_arrow.location.clone(),
-                vec![left_of_arrow],
-                // hasTrailingComma=
-                false,
-                vec![],
-            )),
+            ParseTreeType::IDENTIFIER_EXPRESSION => {
+                let loc = self.arena.location(left_of_arrow);
+                let params = self.arena.alloc_single_tree_list(left_of_arrow);
+                Ok(FormalParameterListTree::new(
+                    &mut self.arena,
+                    loc,
+                    params,
+                    // hasTrailingComma=
+                    false,
+                    PosList::EMPTY,
+                ))
+            }
             ParseTreeType::ARGUMENT_LIST | ParseTreeType::PAREN_EXPRESSION => {
                 // e.g. (x) => x + 1
-                self.reset_scanner_tree(&left_of_arrow);
+                self.reset_scanner_tree(left_of_arrow);
                 // If we fail to parse as an ArrowFunction parameter list then
                 // parseFormalParameterList will take care of reporting errors.
                 self.parse_formal_parameter_list()
             }
             _ => {
                 self.report_error_tree(
-                    Some(&left_of_arrow),
+                    Some(left_of_arrow),
                     "invalid arrow function parameters",
                     &[],
                 );
-                Ok(Self::new_empty_formal_parameter_list(
-                    left_of_arrow.location.clone(),
-                ))
+                let loc = self.arena.location(left_of_arrow);
+                Ok(self.new_empty_formal_parameter_list(loc))
             }
         }
     }
@@ -2634,16 +2834,17 @@ impl Parser {
         &mut self,
         call_expression: Tree,
     ) -> P<Tree> {
-        let call = call_expression.as_call_expression();
-        let operand = &call.operand;
-        let arguments = &call.arguments;
-        if operand.location.end.line < arguments.location.start.line {
+        let call = *self.arena.get(call_expression).as_call_expression();
+        let operand = call.operand;
+        let arguments = call.arguments;
+        if self.arena.get(operand).location.end_line < self.arena.get(arguments).location.start_line
+        {
             // break at the implicit semicolon
             // Example:
             // foo.bar // operand and implicit semicolon
             // () => { doSomething; };
             self.reset_scanner_after(operand);
-            Ok(operand.clone())
+            Ok(operand)
         } else {
             self.report_error("'=>' unexpected", &[]);
             Ok(call_expression)
@@ -2665,12 +2866,15 @@ impl Parser {
         } else {
             // async arg =>
             let single_parameter = self.parse_identifier_expression()?;
+            let loc = self.arena.location(single_parameter);
+            let params = self.arena.alloc_single_tree_list(single_parameter);
             FormalParameterListTree::new(
-                single_parameter.location.clone(),
-                vec![single_parameter],
+                &mut self.arena,
+                loc,
+                params,
                 // hasTrailingComma=
                 false,
-                vec![],
+                PosList::EMPTY,
             )
         };
         if self.peek_implicit_semi_colon() {
@@ -2684,7 +2888,10 @@ impl Parser {
             .set_async(true)
             .set_formal_parameter_list(arrow_parameter_list)
             .set_function_body(arrow_function_body);
-        Ok(builder.build(self.get_tree_location(start)))
+        Ok(builder.build(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseArrowFunctionBody
     fn parse_arrow_function_body(
@@ -2702,16 +2909,22 @@ impl Parser {
         Ok(arrow_function_body)
     }
     // port: Parser#newEmptyFormalParameterList
-    fn new_empty_formal_parameter_list(location: SourceRange) -> Tree {
-        FormalParameterListTree::new(location, vec![], /* hasTrailingComma= */ false, vec![])
+    fn new_empty_formal_parameter_list(&mut self, location: SourceRange) -> Tree {
+        FormalParameterListTree::new(
+            &mut self.arena,
+            location,
+            TreeList::EMPTY,
+            /* hasTrailingComma= */ false,
+            PosList::EMPTY,
+        )
     }
     // Transforms a LeftHandSideExpression into a LeftHandSidePattern if possible. This returns the
     // transformed tree if it parses as a LeftHandSidePattern, otherwise it returns the original tree.
     // port: Parser#transformLeftHandSideExpression
     fn transform_left_hand_side_expression(&mut self, tree: Tree) -> P<Tree> {
-        match tree.type_ {
+        match self.arena.type_of(tree) {
             ParseTreeType::ARRAY_LITERAL_EXPRESSION | ParseTreeType::OBJECT_LITERAL_EXPRESSION => {
-                self.reset_scanner_tree(&tree);
+                self.reset_scanner_tree(tree);
                 // If we fail to parse as an LeftHandSidePattern then
                 // parseLeftHandSidePattern will take care reporting errors.
                 self.parse_left_hand_side_pattern()
@@ -2729,18 +2942,18 @@ impl Parser {
         //     before the tree to correctly detect implicit semicolons, but it doesn't matter for the
         //     current use case.
         self.last_source_position = start;
-        self.scanner.set_position(self.last_source_position.clone());
+        self.scanner.set_position(self.last_source_position);
     }
     // port: Parser#resetScanner
-    fn reset_scanner_tree(&mut self, tree: &Tree) {
-        self.scanner.set_position(tree.location.start.clone());
+    fn reset_scanner_tree(&mut self, tree: Tree) {
+        self.scanner.set_position(self.arena.start(tree));
     }
     // port: Parser#resetScannerAfter
-    fn reset_scanner_after(&mut self, parse_tree: &Tree) {
-        self.last_source_position = parse_tree.location.end.clone();
+    fn reset_scanner_after(&mut self, parse_tree: Tree) {
+        self.last_source_position = self.arena.end(parse_tree);
         // NOTE: The "end" position for a parseTree actually points to the first character after the
         //     last token in the tree, so this is not an off-by-one error.
-        self.scanner.set_position(self.last_source_position.clone());
+        self.scanner.set_position(self.last_source_position);
     }
     // port: Parser#peekAssignmentOperator
     fn peek_assignment_operator(&mut self) -> bool {
@@ -2786,7 +2999,8 @@ impl Parser {
             }
         }
         Ok(YieldExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             is_yield_all,
             expression,
         ))
@@ -2802,7 +3016,8 @@ impl Parser {
             self.eat(TokenType::COLON);
             let right = self.parse_assignment(expression_in)?;
             return Ok(ConditionalExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 condition,
                 left,
                 right,
@@ -2815,16 +3030,14 @@ impl Parser {
         let start = self.get_tree_start_location();
         let left = self.parse_binary(expression_in, Self::LOGICAL_OR)?;
         if self.peek(TokenType::QUESTION_QUESTION) {
-            if left.type_ == ParseTreeType::BINARY_OPERATOR {
-                let binary_tree = left.as_binary_operator();
-                if binary_tree.operator.type_ == TokenType::AND
-                    || binary_tree.operator.type_ == TokenType::OR
-                {
-                    self.report_error(
-                        "Logical OR and logical AND require parentheses when used with '??'",
-                        &[],
-                    );
-                }
+            if let ParseTreeData::BinaryOperatorTree(binary_tree) = self.arena.get(left).data
+                && (binary_tree.operator_type == TokenType::AND
+                    || binary_tree.operator_type == TokenType::OR)
+            {
+                self.report_error(
+                    "Logical OR and logical AND require parentheses when used with '??'",
+                    &[],
+                );
             }
             self.parse_nullish_coalesce(expression_in, left, start)
         } else {
@@ -2842,7 +3055,8 @@ impl Parser {
             let operator = required(self.eat(TokenType::QUESTION_QUESTION))?;
             let right = self.parse_binary(expression_in, Self::BITWISE_OR)?;
             left = BinaryOperatorTree::new(
-                self.get_tree_location(start.clone()),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 left,
                 operator,
                 right,
@@ -2908,7 +3122,8 @@ impl Parser {
             let operator = self.next_token();
             let right = self.parse_binary(expression_in, precedence + 1)?;
             left = BinaryOperatorTree::new(
-                self.get_tree_location(start.clone()),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 left,
                 operator,
                 right,
@@ -2928,12 +3143,12 @@ impl Parser {
             //   (-x)**y is valid
             //   -(x**y) is valid
             //   -x**y is a syntax error
-            if left.type_ == ParseTreeType::UNARY_EXPRESSION {
+            if let ParseTreeData::UnaryExpressionTree(unary) = self.arena.get(left).data {
                 self.report_error(
                     "Unary operator '%s' requires parentheses before '**'",
-                    &[left.as_unary_expression().operator.to_string_utf16()],
+                    &[unary.operator_type.to_string_utf16()],
                 );
-            } else if left.type_ == ParseTreeType::AWAIT_EXPRESSION {
+            } else if self.arena.type_of(left) == ParseTreeType::AWAIT_EXPRESSION {
                 self.report_error(
                     "Unary operator 'await' requires parentheses before '**'",
                     &[],
@@ -2942,7 +3157,8 @@ impl Parser {
             let operator = self.next_token();
             let right = self.parse_exponentiation_expression()?;
             Ok(BinaryOperatorTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 left,
                 operator,
                 right,
@@ -2959,7 +3175,8 @@ impl Parser {
             let operator = self.next_token();
             let operand = self.parse_unary_expression()?;
             Ok(UnaryExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 operator,
                 operand,
             ))
@@ -2992,7 +3209,8 @@ impl Parser {
         self.eat_predefined_string(&AWAIT);
         let expression = self.parse_unary_expression()?;
         Ok(AwaitExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             expression,
         ))
     }
@@ -3003,7 +3221,8 @@ impl Parser {
             let operator = self.next_token();
             let operand = self.parse_unary_expression()?;
             Ok(UpdateExpressionTree::prefix(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 operator,
                 operand,
             ))
@@ -3013,7 +3232,8 @@ impl Parser {
                 // newline not allowed before an update operator.
                 let operator = self.next_token();
                 Ok(UpdateExpressionTree::postfix(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                     operator,
                     lhs,
                 ))
@@ -3063,8 +3283,13 @@ impl Parser {
         // rest later.
         let mut operand = self.parse_new_expression()?;
         // this test is equivalent to is member expression
-        if operand.type_ != ParseTreeType::NEW_EXPRESSION
-            || operand.as_new_expression().arguments.is_some()
+        if self.arena.type_of(operand) != ParseTreeType::NEW_EXPRESSION
+            || self
+                .arena
+                .get(operand)
+                .as_new_expression()
+                .arguments
+                .is_some()
         {
             // We have a MemberExpression, but it may actually be just the first part of a CallExpression
             // Attempt to gather the rest of the CallExpression, if so.
@@ -3073,7 +3298,8 @@ impl Parser {
                     TokenType::OPEN_PAREN => {
                         let arguments = self.parse_arguments()?;
                         operand = CallExpressionTree::new(
-                            self.get_tree_location(start.clone()),
+                            &mut self.arena,
+                            SourceRange::new(start, self.last_source_position),
                             operand,
                             arguments,
                         );
@@ -3083,7 +3309,8 @@ impl Parser {
                         let member = self.parse_expression()?;
                         self.eat(TokenType::CLOSE_SQUARE);
                         operand = MemberLookupExpressionTree::new(
-                            self.get_tree_location(start.clone()),
+                            &mut self.arena,
+                            SourceRange::new(start, self.last_source_position),
                             operand,
                             member,
                         );
@@ -3092,7 +3319,8 @@ impl Parser {
                         self.eat(TokenType::PERIOD);
                         let id = self.eat_id_or_keyword_as_id();
                         operand = MemberExpressionTree::new(
-                            self.get_tree_location(start.clone()),
+                            &mut self.arena,
+                            SourceRange::new(start, self.last_source_position),
                             operand,
                             id,
                         );
@@ -3126,15 +3354,20 @@ impl Parser {
     // port: Parser#maybeParseOptionalExpression
     fn maybe_parse_optional_expression(&mut self, mut operand: Tree) -> P<Tree> {
         // The optional chain's source info should cover the lhs operand also
-        let start = operand.location.start.clone();
+        let start = self.arena.start(operand);
         while self.peek(TokenType::QUESTION_DOT) {
             self.eat(TokenType::QUESTION_DOT);
             match self.peek_type() {
                 TokenType::OPEN_PAREN => {
                     let arguments = self.parse_arguments()?;
-                    let has_trailing_comma = arguments.as_argument_list().has_trailing_comma;
+                    let has_trailing_comma = self
+                        .arena
+                        .get(arguments)
+                        .as_argument_list()
+                        .has_trailing_comma;
                     operand = OptChainCallExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         operand,
                         arguments,
                         // isStartOfOptionalChain=
@@ -3147,7 +3380,8 @@ impl Parser {
                     let member = self.parse_expression()?;
                     self.eat(TokenType::CLOSE_SQUARE);
                     operand = OptionalMemberLookupExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         operand,
                         member,
                         // isStartOfOptionalChain=
@@ -3164,7 +3398,8 @@ impl Parser {
                     if self.peek_id_or_keyword() {
                         let id = self.eat_id_or_keyword_as_id();
                         operand = OptionalMemberExpressionTree::new(
-                            self.get_tree_location(start.clone()),
+                            &mut self.arena,
+                            SourceRange::new(start, self.last_source_position),
                             operand,
                             id,
                             // isStartOfOptionalChain=
@@ -3193,7 +3428,7 @@ impl Parser {
     // port: Parser#parseRemainingOptionalChainSegment
     fn parse_remaining_optional_chain_segment(&mut self, mut optional_expression: Tree) -> P<Tree> {
         // The optional chain's source info should cover the lhs operand also
-        let start = optional_expression.location.start.clone();
+        let start = self.arena.start(optional_expression);
         while self.peek_optional_chain_suffix() {
             if self.peek_type() == TokenType::NO_SUBSTITUTION_TEMPLATE
                 || self.peek_type() == TokenType::TEMPLATE_HEAD
@@ -3209,7 +3444,8 @@ impl Parser {
                     self.eat(TokenType::PERIOD);
                     let id = self.eat_id_or_keyword_as_id();
                     optional_expression = OptionalMemberExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         optional_expression,
                         id,
                         // isStartOfOptionalChain=
@@ -3218,9 +3454,14 @@ impl Parser {
                 }
                 TokenType::OPEN_PAREN => {
                     let arguments = self.parse_arguments()?;
-                    let has_trailing_comma = arguments.as_argument_list().has_trailing_comma;
+                    let has_trailing_comma = self
+                        .arena
+                        .get(arguments)
+                        .as_argument_list()
+                        .has_trailing_comma;
                     optional_expression = OptChainCallExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         optional_expression,
                         arguments,
                         // isStartOfOptionalChain=
@@ -3233,7 +3474,8 @@ impl Parser {
                     let member = self.parse_expression()?;
                     self.eat(TokenType::CLOSE_SQUARE);
                     optional_expression = OptionalMemberLookupExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         optional_expression,
                         member,
                         // isStartOfOptionalChain=
@@ -3280,7 +3522,8 @@ impl Parser {
                     let member = self.parse_expression()?;
                     self.eat(TokenType::CLOSE_SQUARE);
                     operand = MemberLookupExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         operand,
                         member,
                     );
@@ -3289,7 +3532,8 @@ impl Parser {
                     self.eat(TokenType::PERIOD);
                     let id = self.eat_id_or_keyword_as_id();
                     operand = MemberExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         operand,
                         id,
                     );
@@ -3342,11 +3586,15 @@ impl Parser {
         if self.peek(TokenType::OPEN_PAREN) {
             arguments = Some(self.parse_arguments()?);
         }
-        let has_trailing_comma = arguments
-            .as_ref()
-            .is_some_and(|arguments| arguments.as_argument_list().has_trailing_comma);
+        let has_trailing_comma = arguments.is_some_and(|arguments| {
+            self.arena
+                .get(arguments)
+                .as_argument_list()
+                .has_trailing_comma
+        });
         Ok(NewExpressionTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             operand,
             arguments,
             has_trailing_comma,
@@ -3359,7 +3607,10 @@ impl Parser {
         self.eat(TokenType::NEW);
         self.eat(TokenType::PERIOD);
         self.eat_predefined_string(&JsString::from("target"));
-        Ok(NewTargetExpressionTree::new(self.get_tree_location(start)))
+        Ok(NewTargetExpressionTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseImportDotMeta
     fn parse_import_dot_meta(&mut self) -> P<Tree> {
@@ -3367,7 +3618,10 @@ impl Parser {
         self.eat(TokenType::IMPORT);
         self.eat(TokenType::PERIOD);
         self.eat_predefined_string(&JsString::from("meta"));
-        Ok(ImportMetaExpressionTree::new(self.get_tree_location(start)))
+        Ok(ImportMetaExpressionTree::new(
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
+        ))
     }
     // port: Parser#parseArguments
     fn parse_arguments(&mut self) -> P<Tree> {
@@ -3379,16 +3633,17 @@ impl Parser {
         //   ... AssignmentExpression
         //   AssignmentExpression
         let start = self.get_tree_start_location();
-        let mut arguments = Vec::new();
+        let mark = self.scratch_trees.len();
         let mut trailing_comma = false;
-        let mut comma_positions = Vec::new();
+        let pos_mark = self.scratch_positions.len();
         self.eat(TokenType::OPEN_PAREN);
         while self.peek_assignment_or_spread() {
-            arguments.push(self.parse_assignment_or_spread()?);
+            let arg = self.parse_assignment_or_spread()?;
+            self.scratch_trees.push(arg);
             if !self.peek(TokenType::CLOSE_PAREN) {
                 let comma = self.eat(TokenType::COMMA);
                 if let Some(comma) = &comma {
-                    comma_positions.push(comma.get_start());
+                    self.scratch_positions.push(comma.get_start());
                 }
                 if self.peek(TokenType::CLOSE_PAREN) {
                     if !self.config.at_least8 {
@@ -3403,8 +3658,11 @@ impl Parser {
             }
         }
         self.eat(TokenType::CLOSE_PAREN);
+        let arguments = self.finish_tree_list(mark);
+        let comma_positions = self.finish_pos_list(pos_mark);
         Ok(ArgumentListTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             arguments,
             trailing_comma,
             comma_positions,
@@ -3447,7 +3705,8 @@ impl Parser {
         self.eat(TokenType::ELLIPSIS);
         let pattern_assignment_target = self.parse_rest_assignment_target(pattern_kind)?;
         Ok(IterRestTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             pattern_assignment_target,
         ))
     }
@@ -3464,15 +3723,20 @@ impl Parser {
     // port: Parser#parseArrayPattern
     fn parse_array_pattern(&mut self, kind: PatternKind) -> P<Tree> {
         let start = self.get_tree_start_location();
-        let mut elements = Vec::new();
+        let mark = self.scratch_trees.len();
         self.eat(TokenType::OPEN_SQUARE);
         while self.peek(TokenType::COMMA) || self.peek_array_pattern_element() {
             if self.peek(TokenType::COMMA) {
                 let null_start = self.get_tree_start_location();
                 self.eat(TokenType::COMMA);
-                elements.push(NullTree::new(self.get_tree_location(null_start)));
+                let null_tree = NullTree::new(
+                    &mut self.arena,
+                    SourceRange::new(null_start, self.last_source_position),
+                );
+                self.scratch_trees.push(null_tree);
             } else {
-                elements.push(self.parse_pattern_assignment_target(kind)?);
+                let target = self.parse_pattern_assignment_target(kind)?;
+                self.scratch_trees.push(target);
                 if self.peek(TokenType::COMMA) {
                     // Consume the comma separator
                     self.eat(TokenType::COMMA);
@@ -3484,19 +3748,24 @@ impl Parser {
         }
         if self.peek(TokenType::ELLIPSIS) {
             self.record_feature_used(Feature::ARRAY_PATTERN_REST);
-            elements.push(self.parse_iter_rest(kind)?);
+            let rest = self.parse_iter_rest(kind)?;
+            self.scratch_trees.push(rest);
         }
         if self.eat(TokenType::CLOSE_SQUARE).is_none() {
             // If we get no closing bracket then return invalid tree to avoid compiler tripping
             // downstream. It's needed only for IDE mode where compiler continues processing even if
             // source has syntactic errors.
+            self.scratch_trees.truncate(mark);
             let start = self.get_tree_start_location();
             return Ok(MissingPrimaryExpressionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
             ));
         }
+        let elements = self.finish_tree_list(mark);
         Ok(ArrayPatternTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             elements,
         ))
     }
@@ -3504,10 +3773,11 @@ impl Parser {
     // port: Parser#parseObjectPattern
     fn parse_object_pattern(&mut self, kind: PatternKind) -> P<Tree> {
         let start = self.get_tree_start_location();
-        let mut fields = Vec::new();
+        let mark = self.scratch_trees.len();
         self.eat(TokenType::OPEN_CURLY);
         while self.peek_object_pattern_field() {
-            fields.push(self.parse_object_pattern_field(kind)?);
+            let field = self.parse_object_pattern_field(kind)?;
+            self.scratch_trees.push(field);
             if self.peek(TokenType::COMMA) {
                 // Consume the comma separator
                 self.eat(TokenType::COMMA);
@@ -3521,14 +3791,18 @@ impl Parser {
             let rest_start = self.get_tree_start_location();
             self.eat(TokenType::ELLIPSIS);
             let pattern_assignment_target = self.parse_rest_assignment_target(kind)?;
-            fields.push(ObjectRestTree::new(
-                self.get_tree_location(rest_start),
+            let rest = ObjectRestTree::new(
+                &mut self.arena,
+                SourceRange::new(rest_start, self.last_source_position),
                 pattern_assignment_target,
-            ));
+            );
+            self.scratch_trees.push(rest);
         }
         self.eat(TokenType::CLOSE_CURLY);
+        let fields = self.finish_tree_list(mark);
         Ok(ObjectPatternTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             fields,
         ))
     }
@@ -3545,7 +3819,8 @@ impl Parser {
             self.eat(TokenType::COLON);
             let value = self.parse_pattern_assignment_target(kind)?;
             return Ok(ComputedPropertyDefinitionTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 key,
                 value,
             ));
@@ -3562,35 +3837,36 @@ impl Parser {
                 }
                 if self.peek(TokenType::EQUAL) {
                     let id_tree = IdentifierExpressionTree::new(
-                        self.get_tree_location(start.clone()),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         id_token,
                     );
                     self.eat(TokenType::EQUAL);
                     let default_value = self.parse_assignment_expression()?;
                     return Ok(DefaultParameterTree::new(
-                        self.get_tree_location(start),
+                        &mut self.arena,
+                        SourceRange::new(start, self.last_source_position),
                         id_tree,
                         default_value,
                     ));
                 }
                 return Ok(PropertyNameAssignmentTree::new(
-                    self.get_tree_location(start),
+                    &mut self.arena,
+                    SourceRange::new(start, self.last_source_position),
                     id_token,
                     None,
                 ));
             }
             name = id_token;
         } else {
-            name = self
-                .parse_literal_expression()?
-                .as_literal_expression()
-                .literal_token
-                .clone();
+            let lit = self.parse_literal_expression()?;
+            name = self.arena.literal_token(lit);
         }
         self.eat(TokenType::COLON);
         let value = self.parse_pattern_assignment_target(kind)?;
         Ok(PropertyNameAssignmentTree::new(
-            self.get_tree_location(start),
+            &mut self.arena,
+            SourceRange::new(start, self.last_source_position),
             name,
             value,
         ))
@@ -3630,7 +3906,8 @@ impl Parser {
             self.eat(TokenType::EQUAL);
             let default_value = self.parse_assignment_expression()?;
             assignment_target = DefaultParameterTree::new(
-                self.get_tree_location(start),
+                &mut self.arena,
+                SourceRange::new(start, self.last_source_position),
                 assignment_target,
                 default_value,
             );
@@ -3643,11 +3920,11 @@ impl Parser {
             self.parse_pattern(kind)
         } else {
             let assignment_target = self.parse_left_hand_side_expression()?;
-            if !assignment_target.is_valid_assignment_target() {
+            if !self.arena.is_valid_assignment_target(assignment_target) {
                 self.report_error("invalid assignment target", &[]);
             }
             if kind == PatternKind::INITIALIZER
-                && assignment_target.type_ != ParseTreeType::IDENTIFIER_EXPRESSION
+                && self.arena.type_of(assignment_target) != ParseTreeType::IDENTIFIER_EXPRESSION
             {
                 // We're in the context of a formal parameter list or a variable declaration statement
                 self.report_error(
@@ -3726,7 +4003,7 @@ impl Parser {
         let token = self.scanner.peek_token_ref_at(index);
         let mut type_to_check = token.type_;
         if type_to_check == TokenType::IDENTIFIER {
-            let Some(k) = token.as_identifier().keyword() else {
+            let Some(k) = token.keyword() else {
                 return true;
             };
             // Swap the type to the matched keyword's type
@@ -3804,6 +4081,7 @@ impl Parser {
     //
     // @return The consumed token, or null if the next token is not of the expected type.
     // port: Parser#eat
+    #[inline]
     fn eat(&mut self, expected_token_type: TokenType) -> Option<Token> {
         let token = self.next_token();
         if token.type_ != expected_token_type {
@@ -3823,62 +4101,64 @@ impl Parser {
     }
     // Returns a SourcePosition for the start of a parse tree that starts at the current location.
     // port: Parser#getTreeStartLocation
+    #[inline]
     fn get_tree_start_location(&mut self) -> SourcePosition {
         // Rust-only (performance divergence): the position is copied out of the next token instead
         // of copying the whole token.
-        self.scanner.peek_token_ref_at(0).location.start.clone()
+        self.scanner.peek_token_ref_0().location.start
     }
     // Returns a SourcePosition for the end of a parse tree that ends at the current location.
     // port: Parser#getTreeEndLocation
+    #[inline]
     fn get_tree_end_location(&self) -> SourcePosition {
-        self.last_source_position.clone()
-    }
-    // Returns a SourceRange for a parse tree that starts at {start} and ends at the current location.
-    // port: Parser#getTreeLocation
-    fn get_tree_location(&self, start: SourcePosition) -> SourceRange {
-        SourceRange::new(start, self.get_tree_end_location())
+        self.last_source_position
     }
     // Consumes the next token and returns it. Will return a never ending stream of
     // TokenType.END_OF_FILE at the end of the file so callers don't have to check for EOF explicitly.
     //
     // <p>Tokenizing is contextual. nextToken() will never return a regular expression literal.
     // port: Parser#nextToken
+    #[inline]
     fn next_token(&mut self) -> Token {
         let token = self.scanner.next_token();
-        self.last_source_position = token.location.end.clone();
+        self.last_source_position = token.location.end;
         token
     }
     // Consumes a regular expression literal token and returns it.
     // port: Parser#nextRegularExpressionLiteralToken
     fn next_regular_expression_literal_token(&mut self) -> Token {
         let token = self.scanner.next_regular_expression_literal_token();
-        self.last_source_position = token.location.end.clone();
+        self.last_source_position = token.location.end;
         token
     }
     // Consumes a template literal token and returns it.
     // port: Parser#nextTemplateLiteralToken
     fn next_template_literal_token(&mut self) -> Token {
         let token = self.scanner.next_template_literal_token();
-        self.last_source_position = token.location.end.clone();
+        self.last_source_position = token.location.end;
         token
     }
     // Returns true if the next token is of the expected type. Does not consume the token.
     // port: Parser#peek
+    #[inline]
     fn peek(&mut self, expected_type: TokenType) -> bool {
-        self.peek_at(0, expected_type)
+        self.scanner.peek_token_ref_0().type_ == expected_type
     }
     // Returns true if the index-th next token is of the expected type. Does not consume any tokens.
     // port: Parser#peek
+    #[inline]
     fn peek_at(&mut self, index: usize, expected_type: TokenType) -> bool {
         self.peek_type_at(index) == expected_type
     }
     // Returns the TokenType of the next token. Does not consume any tokens.
     // port: Parser#peekType
+    #[inline]
     fn peek_type(&mut self) -> TokenType {
-        self.peek_type_at(0)
+        self.scanner.peek_token_ref_0().type_
     }
     // Returns the TokenType of the index-th next token. Does not consume any tokens.
     // port: Parser#peekType
+    #[inline]
     fn peek_type_at(&mut self, index: usize) -> TokenType {
         self.scanner.peek_token_ref_at(index).type_
     }
@@ -3914,17 +4194,16 @@ impl Parser {
     // port: Parser#reportError
     fn report_error_tree(
         &mut self,
-        parse_tree: Option<&Tree>,
+        parse_tree: Option<Tree>,
         message: &str,
         arguments: &[JsString],
     ) {
         match parse_tree {
             None => self.report_error(message, arguments),
-            Some(parse_tree) => self.error_reporter.report_error(
-                parse_tree.location.start.clone(),
-                message,
-                arguments,
-            ),
+            Some(parse_tree) => {
+                let start = self.arena.start(parse_tree);
+                self.error_reporter.report_error(start, message, arguments);
+            }
         }
     }
     // Reports an error at the current location.
@@ -3955,12 +4234,12 @@ impl Parser {
         };
         match template_token.error_level {
             Some(ErrorLevel::WARNING) => self.error_reporter.report_warning(
-                template_token.error_position.clone().unwrap(),
+                template_token.error_position.unwrap(),
                 "%s",
                 std::slice::from_ref(message),
             ),
             Some(ErrorLevel::ERROR) => self.report_error_at(
-                template_token.error_position.clone().unwrap(),
+                template_token.error_position.unwrap(),
                 "%s",
                 std::slice::from_ref(message),
             ),

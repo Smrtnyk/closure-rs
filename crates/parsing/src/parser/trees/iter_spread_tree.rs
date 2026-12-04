@@ -19,7 +19,7 @@
 //! Port of IterSpreadTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct IterSpreadTree {
     pub expression: Tree,
 }
@@ -27,11 +27,7 @@ pub struct IterSpreadTree {
 impl IterSpreadTree {
     // port: IterSpreadTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::ITER_SPREAD,
-            location,
-            ParseTreeData::IterSpreadTree(Self { expression }),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expression: Tree) -> Tree {
+        arena.alloc(location, ParseTreeData::IterSpreadTree(Self { expression }))
     }
 }

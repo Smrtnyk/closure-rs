@@ -19,7 +19,7 @@
 //! Port of TryStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct TryStatementTree {
     pub body: Tree,
     pub catch_block: Option<Tree>,
@@ -30,13 +30,13 @@ impl TryStatementTree {
     // port: TryStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         body: Tree,
         catch_block: impl Into<Option<Tree>>,
         finally_block: impl Into<Option<Tree>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::TRY_STATEMENT,
+        arena.alloc(
             location,
             ParseTreeData::TryStatementTree(Self {
                 body,

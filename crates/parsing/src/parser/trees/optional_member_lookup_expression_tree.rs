@@ -22,7 +22,7 @@ use super::*;
 // Creates a OptionalMemberExpressionTree that represents a getprop expression within an optional
 // chain. Has an isOptionalChainStart field to indicate whether it is the start of an optional
 // chain.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct OptionalMemberLookupExpressionTree {
     pub operand: Tree,
     pub member_expression: Tree,
@@ -33,13 +33,13 @@ impl OptionalMemberLookupExpressionTree {
     // port: OptionalMemberLookupExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         operand: Tree,
         member_expression: Tree,
         is_start_of_optional_chain: bool,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::OPT_CHAIN_MEMBER_LOOKUP_EXPRESSION,
+        arena.alloc(
             location,
             ParseTreeData::OptionalMemberLookupExpressionTree(Self {
                 operand,

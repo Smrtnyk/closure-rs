@@ -19,7 +19,7 @@
 //! Port of ForInStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ForInStatementTree {
     pub initializer: Tree,
     pub collection: Tree,
@@ -29,9 +29,14 @@ pub struct ForInStatementTree {
 impl ForInStatementTree {
     // port: ForInStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, initializer: Tree, collection: Tree, body: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::FOR_IN_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        initializer: Tree,
+        collection: Tree,
+        body: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ForInStatementTree(Self {
                 initializer,

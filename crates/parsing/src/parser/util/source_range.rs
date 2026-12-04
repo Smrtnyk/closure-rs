@@ -21,11 +21,12 @@ use super::SourcePosition;
 /// A range of positions in a source string.
 /// Start is inclusive.
 /// End is exclusive.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SourceRange {
     pub start: SourcePosition,
     pub end: SourcePosition,
 }
+const _: () = assert!(std::mem::size_of::<SourceRange>() == 32);
 
 impl SourceRange {
     // port: SourceRange#<init>

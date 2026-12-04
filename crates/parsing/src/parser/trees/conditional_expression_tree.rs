@@ -19,7 +19,7 @@
 //! Port of ConditionalExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ConditionalExpressionTree {
     pub condition: Tree,
     pub left: Tree,
@@ -29,9 +29,14 @@ pub struct ConditionalExpressionTree {
 impl ConditionalExpressionTree {
     // port: ConditionalExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, condition: Tree, left: Tree, right: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::CONDITIONAL_EXPRESSION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        condition: Tree,
+        left: Tree,
+        right: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ConditionalExpressionTree(Self {
                 condition,

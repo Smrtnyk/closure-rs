@@ -19,7 +19,7 @@
 //! Port of ForStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ForStatementTree {
     pub initializer: Option<Tree>,
     pub condition: Option<Tree>,
@@ -31,21 +31,21 @@ impl ForStatementTree {
     // port: ForStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         variables: impl Into<Option<Tree>>,
         condition: impl Into<Option<Tree>>,
         increment: impl Into<Option<Tree>>,
         body: Tree,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::FOR_STATEMENT,
+        arena.alloc(
             location,
-            ParseTreeData::ForStatementTree(Box::new(Self {
+            ParseTreeData::ForStatementTree(Self {
                 initializer: variables.into(),
                 condition: condition.into(),
                 increment: increment.into(),
                 body,
-            })),
+            }),
         )
     }
 }

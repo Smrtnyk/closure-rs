@@ -19,7 +19,7 @@
 //! Port of VariableStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct VariableStatementTree {
     pub declarations: Tree,
 }
@@ -27,9 +27,8 @@ pub struct VariableStatementTree {
 impl VariableStatementTree {
     // port: VariableStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, declarations: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::VARIABLE_STATEMENT,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, declarations: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::VariableStatementTree(Self { declarations }),
         )

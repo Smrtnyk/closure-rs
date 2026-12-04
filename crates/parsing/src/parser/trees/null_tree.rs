@@ -20,17 +20,13 @@
 use super::*;
 
 // Represents a null parse tree element.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct NullTree {}
 
 impl NullTree {
     // port: NullTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::NULL,
-            location,
-            ParseTreeData::NullTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::NullTree(Self {}))
     }
 }

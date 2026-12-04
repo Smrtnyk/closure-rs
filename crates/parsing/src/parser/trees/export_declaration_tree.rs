@@ -19,38 +19,39 @@
 //! Port of ExportDeclarationTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExportDeclarationTree {
     // VariableStatement, Declaration (let, const, function or class),
     // or default with assignmentExpression
+    pub declaration: Option<Tree>,
+    pub export_specifier_list: OptTreeList,
+    pub from: Option<TokenId>,
     pub is_default: bool,
     pub is_export_all: bool,
-    pub declaration: Option<Tree>,
-    pub export_specifier_list: Option<Vec<Tree>>,
-    pub from: Option<Token>,
 }
 
 impl ExportDeclarationTree {
     // port: ExportDeclarationTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         is_default: bool,
         is_export_all: bool,
         declaration: impl Into<Option<Tree>>,
-        export_specifier_list: impl Into<Option<Vec<Tree>>>,
+        export_specifier_list: impl Into<Option<TreeList>>,
         from: impl Into<Option<Token>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::EXPORT_DECLARATION,
+        let from = arena.alloc_opt_token(from.into());
+        arena.alloc(
             location,
-            ParseTreeData::ExportDeclarationTree(Box::new(Self {
+            ParseTreeData::ExportDeclarationTree(Self {
+                declaration: declaration.into(),
+                export_specifier_list: OptTreeList::from_option(export_specifier_list.into()),
+                from,
                 is_default,
                 is_export_all,
-                declaration: declaration.into(),
-                export_specifier_list: export_specifier_list.into(),
-                from: from.into(),
-            })),
+            }),
         )
     }
 }

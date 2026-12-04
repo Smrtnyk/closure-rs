@@ -19,9 +19,9 @@
 //! Port of SetAccessorTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SetAccessorTree {
-    pub property_name: Token,
+    pub property_name: TokenId,
     pub parameter: Tree,
     pub is_class_member: bool,
     pub is_static: bool,
@@ -32,6 +32,7 @@ impl SetAccessorTree {
     // port: SetAccessorTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         property_name: Token,
         is_class_member: bool,
@@ -39,16 +40,16 @@ impl SetAccessorTree {
         parameter: Tree,
         body: Tree,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::SET_ACCESSOR,
+        let property_name = arena.alloc_token(property_name);
+        arena.alloc(
             location,
-            ParseTreeData::SetAccessorTree(Box::new(Self {
+            ParseTreeData::SetAccessorTree(Self {
                 property_name,
                 parameter,
                 is_class_member,
                 is_static,
                 body,
-            })),
+            }),
         )
     }
 }

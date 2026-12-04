@@ -19,9 +19,9 @@
 //! Port of GetAccessorTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct GetAccessorTree {
-    pub property_name: Token,
+    pub property_name: TokenId,
     pub is_class_member: bool,
     pub is_static: bool,
     pub body: Tree,
@@ -31,21 +31,22 @@ impl GetAccessorTree {
     // port: GetAccessorTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         property_name: Token,
         is_class_member: bool,
         is_static: bool,
         body: Tree,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::GET_ACCESSOR,
+        let property_name = arena.alloc_token(property_name);
+        arena.alloc(
             location,
-            ParseTreeData::GetAccessorTree(Box::new(Self {
+            ParseTreeData::GetAccessorTree(Self {
                 property_name,
                 is_class_member,
                 is_static,
                 body,
-            })),
+            }),
         )
     }
 }

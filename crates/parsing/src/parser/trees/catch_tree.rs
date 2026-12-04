@@ -19,7 +19,7 @@
 //! Port of CatchTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct CatchTree {
     pub exception: Option<Tree>,
     pub catch_body: Tree,
@@ -29,12 +29,12 @@ impl CatchTree {
     // port: CatchTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         exception: impl Into<Option<Tree>>,
         catch_body: Tree,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::CATCH,
+        arena.alloc(
             location,
             ParseTreeData::CatchTree(Self {
                 exception: exception.into(),

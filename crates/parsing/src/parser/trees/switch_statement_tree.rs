@@ -19,23 +19,27 @@
 //! Port of SwitchStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SwitchStatementTree {
     pub expression: Tree,
-    pub case_clauses: Vec<Tree>,
+    pub case_clauses: TreeList,
 }
 
 impl SwitchStatementTree {
     // port: SwitchStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree, case_clauses: Vec<Tree>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::SWITCH_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        expression: Tree,
+        case_clauses: TreeList,
+    ) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::SwitchStatementTree(Box::new(Self {
+            ParseTreeData::SwitchStatementTree(Self {
                 expression,
                 case_clauses,
-            })),
+            }),
         )
     }
 }

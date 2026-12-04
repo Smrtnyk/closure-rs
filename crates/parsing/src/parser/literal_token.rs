@@ -18,7 +18,7 @@
 
 use super::{
     JsString,
-    token::{Token, TokenData},
+    token::{FLAG_HAS_NUMERIC_SEPARATOR, Token, TokenData},
     token_type::TokenType,
     util::SourceRange,
 };
@@ -38,12 +38,24 @@ pub struct LiteralToken {
 
 impl LiteralToken {
     // port: LiteralToken#<init>
+    // Rust-only (performance divergence): source-backed literals slice directly from `SourceFile`
+    // in IRFactory instead of allocating a temporary `JsString` per number/regex/bigint.
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(type_: TokenType, value: JsString, location: SourceRange) -> Token {
+    pub fn new_source_backed(
+        type_: TokenType,
+        location: SourceRange,
+        has_numeric_separator: bool,
+    ) -> Token {
         Token {
             type_,
             location,
-            data: TokenData::Literal(Self { value }),
+            data: TokenData::SourceLiteral,
+            flags: if has_numeric_separator {
+                FLAG_HAS_NUMERIC_SEPARATOR
+            } else {
+                0
+            },
+            keyword: None,
         }
     }
 

@@ -20,17 +20,13 @@
 use super::*;
 
 // Represents 'new.target'.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ImportMetaExpressionTree {}
 
 impl ImportMetaExpressionTree {
     // port: ImportMetaExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::IMPORT_META_EXPRESSION,
-            location,
-            ParseTreeData::ImportMetaExpressionTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::ImportMetaExpressionTree(Self {}))
     }
 }

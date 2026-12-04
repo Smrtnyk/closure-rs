@@ -19,9 +19,9 @@
 //! Port of PropertyNameAssignmentTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PropertyNameAssignmentTree {
-    pub name: Token,
+    pub name: TokenId,
 
     // May be null in ES6 and above.
     pub value: Option<Tree>,
@@ -30,14 +30,19 @@ pub struct PropertyNameAssignmentTree {
 impl PropertyNameAssignmentTree {
     // port: PropertyNameAssignmentTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, name: Token, value: impl Into<Option<Tree>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::PROPERTY_NAME_ASSIGNMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        name: Token,
+        value: impl Into<Option<Tree>>,
+    ) -> Tree {
+        let name = arena.alloc_token(name);
+        arena.alloc(
             location,
-            ParseTreeData::PropertyNameAssignmentTree(Box::new(Self {
+            ParseTreeData::PropertyNameAssignmentTree(Self {
                 name,
                 value: value.into(),
-            })),
+            }),
         )
     }
 }

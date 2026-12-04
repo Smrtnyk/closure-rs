@@ -19,20 +19,21 @@
 //! Port of BreakStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct BreakStatementTree {
-    pub name: Option<Token>,
+    pub name: Option<TokenId>,
 }
 
 impl BreakStatementTree {
     // port: BreakStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, name: impl Into<Option<Token>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::BREAK_STATEMENT,
-            location,
-            ParseTreeData::BreakStatementTree(Box::new(Self { name: name.into() })),
-        )
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        name: impl Into<Option<Token>>,
+    ) -> Tree {
+        let name = arena.alloc_opt_token(name.into());
+        arena.alloc(location, ParseTreeData::BreakStatementTree(Self { name }))
     }
     // port: BreakStatementTree#hasLabel
     pub fn has_label(&self) -> bool {

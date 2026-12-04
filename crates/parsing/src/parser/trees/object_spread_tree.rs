@@ -19,7 +19,7 @@
 //! Port of ObjectSpreadTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ObjectSpreadTree {
     pub expression: Tree,
 }
@@ -27,9 +27,8 @@ pub struct ObjectSpreadTree {
 impl ObjectSpreadTree {
     // port: ObjectSpreadTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::OBJECT_SPREAD,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expression: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ObjectSpreadTree(Self { expression }),
         )

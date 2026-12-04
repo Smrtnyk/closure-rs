@@ -30,13 +30,13 @@ use crate::{
     js_doc_token_stream::JsDocTokenStream,
     type_transformation_parser::TypeTransformationParser,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{check_argument, check_state};
 use closure_rhino::{
     error_reporter::{ErrorReporter, NullErrorReporter},
     ir::IR,
     java_lang,
-    js_string::JsString,
+    js_string::{JsString, UnitsKey},
     js_type_expression::JSTypeExpression,
     jsdoc_info::{Builder, JSDocInfo, PerFileClosureUnawareMode, Visibility},
     msg::Msg,
@@ -46,7 +46,16 @@ use closure_rhino::{
     token_stream::TokenStream,
     token_util::TokenUtil,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn units_eq_ascii(units: &[u16], ascii: &[u8]) -> bool {
+    units.len() == ascii.len()
+        && units
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&u, &b)| u == u16::from(b))
+}
 
 const TTL_START_DELIMITER: &str = "=";
 const TTL_END_DELIMITER: &str = "=:";
@@ -113,9 +122,9 @@ pub struct JsDocInfoParser<'a> {
     template_node: NodeId,
     file_overview_jsdoc_info: Option<Arc<JSDocInfo>>,
     state: State,
-    annotations: Arc<IndexMap<JsString, Annotation>>,
-    suppression_names: Arc<IndexSet<JsString>>,
-    closure_primitive_names: Arc<IndexSet<JsString>>,
+    // Rust-only (performance divergence): borrow `&'a Config` instead of cloning three `Arc` maps
+    // per JSDoc comment.
+    config: &'a Config,
     preserve_whitespace: bool,
     only_parse_license_js_doc: bool,
     license_text: Option<JsString>,
@@ -232,7 +241,7 @@ impl<'a> JsDocInfoParser<'a> {
         comment: Option<JsString>,
         comment_position: i32,
         template_node: Option<NodeId>,
-        config: &Config,
+        config: &'a Config,
         js_doc_source_kind: JsDocSourceKind,
         error_reporter: &'a mut dyn ErrorReporter,
     ) -> Self {
@@ -252,9 +261,7 @@ impl<'a> JsDocInfoParser<'a> {
             template_node: template_node.unwrap_or_else(|| IR::script(ast)),
             file_overview_jsdoc_info: None,
             state: State::SEARCHING_ANNOTATION,
-            annotations: config.annotations.clone(),
-            suppression_names: config.suppression_names.clone(),
-            closure_primitive_names: config.closure_primitive_names.clone(),
+            config,
             preserve_whitespace: config.js_doc_parsing_mode().should_preserve_whitespace(),
             only_parse_license_js_doc: config.js_doc_parsing_mode()
                 == JsDocParsing::LICENSE_COMMENTS_ONLY,
@@ -298,6 +305,9 @@ impl<'a> JsDocInfoParser<'a> {
         type_ast: Option<NodeId>,
         matching_lc: bool,
     ) {
+        if !self.jsdoc_builder.should_parse_documentation() {
+            return;
+        }
         if let Some(n) = type_ast {
             self.jsdoc_builder.mark_type_node(
                 Some(n),
@@ -339,18 +349,21 @@ impl<'a> JsDocInfoParser<'a> {
         to_parse: JsString,
         reporter: &'b mut dyn ErrorReporter,
     ) -> JsDocInfoParser<'b> {
-        let config = Config::builder()
-            .set_language_mode(LanguageMode::ECMASCRIPT3)
-            .set_strict_mode(StrictMode::SLOPPY)
-            .set_closure_primitive_names(["testPrimitive"])
-            .build();
+        static CONFIG: OnceLock<Config> = OnceLock::new();
+        let config = CONFIG.get_or_init(|| {
+            Config::builder()
+                .set_language_mode(LanguageMode::ECMASCRIPT3)
+                .set_strict_mode(StrictMode::SLOPPY)
+                .set_closure_primitive_names(["testPrimitive"])
+                .build()
+        });
         JsDocInfoParser::new(
             ast,
             JsDocTokenStream::new(to_parse.clone()),
             Some(to_parse),
             0,
             None,
-            &config,
+            config,
             JsDocSourceKind::NORMAL,
             reporter,
         )
@@ -369,6 +382,14 @@ impl<'a> JsDocInfoParser<'a> {
             }
         } else if token != JsDocToken::ANNOTATION && token != JsDocToken::EOC {
             self.jsdoc_builder.record_block_description("");
+            // Rust-only (performance divergence): when descriptions are discarded and the rest
+            // of the comment is pure ASCII with no `@` before `*/`, skip tokenizing prose lines.
+            if token != JsDocToken::EOF
+                && self.unread_token.is_none()
+                && self.stream.has_no_annotations_before_eoc()
+            {
+                return true;
+            }
         }
         self.parse_helper_loop(ast, token, &mut Vec::new())
     }
@@ -459,19 +480,25 @@ impl<'a> JsDocInfoParser<'a> {
     ) -> JsDocToken {
         let mut lineno = self.stream.get_lineno();
         let mut charno = self.stream.get_charno();
-        let annotation_name = self.stream.get_string();
-        let annotation = self.annotations.get(&annotation_name).copied();
+        // Rust-only (performance divergence): look up annotations directly by `&[u16]` slice
+        // without allocating a `JsString` when documentation markers are disabled.
+        let units = self.stream.current_units();
+        let annotation = self.config.annotations.get(&UnitsKey::new(units)).copied();
         if self.only_parse_license_js_doc
             && !matches!(annotation, Some(Annotation::LICENSE | Annotation::PRESERVE))
         {
             return self.next();
         }
-        if annotation.is_none() || annotation_name.is_empty() {
+        if annotation.is_none() || units.is_empty() {
+            let annotation_name = self.stream.get_string();
             self.add_parser_warning_arg(ast, Msg::BAD_JSDOC_TAG, &annotation_name);
             return self.next();
         }
-        self.jsdoc_builder
-            .mark_annotation(annotation_name, lineno, charno);
+        if self.jsdoc_builder.should_parse_documentation() {
+            let annotation_name = self.stream.get_string();
+            self.jsdoc_builder
+                .mark_annotation(annotation_name, lineno, charno);
+        }
         let annotation = annotation.unwrap();
         match annotation {
             Annotation::NG_INJECT => {
@@ -965,7 +992,7 @@ impl<'a> JsDocInfoParser<'a> {
                             self.stream.get_charno(),
                         );
                     }
-                    let param_name = self.stream.get_string();
+                    let param_name = self.stream.get_interned_string();
                     name = Some(param_name.clone());
                     if is_bracketed_param {
                         token = self.next();
@@ -1020,22 +1047,24 @@ impl<'a> JsDocInfoParser<'a> {
                 let Some(name) = name else {
                     return self.eat_until_eol_if_not_annotation_from(token);
                 };
-                self.jsdoc_builder.mark_name(
-                    ast,
-                    name.clone(),
-                    Some(self.template_node),
-                    lineno,
-                    charno,
-                );
-                if self.jsdoc_builder.should_parse_documentation()
-                    && token != JsDocToken::ANNOTATION
-                {
-                    let info = self.extract_multiline_textual_block(token);
-                    if !info.string.is_empty() {
-                        self.jsdoc_builder
-                            .record_parameter_description(name, info.string);
+                if self.jsdoc_builder.should_parse_documentation() {
+                    self.jsdoc_builder.mark_name(
+                        ast,
+                        name.clone(),
+                        Some(self.template_node),
+                        lineno,
+                        charno,
+                    );
+                    if token != JsDocToken::ANNOTATION {
+                        let info = self.extract_multiline_textual_block(token);
+                        if !info.string.is_empty() {
+                            self.jsdoc_builder
+                                .record_parameter_description(name, info.string);
+                        }
+                        token = info.token;
+                    } else if token != JsDocToken::EOC && token != JsDocToken::EOF {
+                        token = self.eat_until_eol_if_not_annotation();
                     }
-                    token = info.token;
                 } else if token != JsDocToken::EOC && token != JsDocToken::EOF {
                     token = self.eat_until_eol_if_not_annotation();
                 }
@@ -1521,11 +1550,15 @@ impl<'a> JsDocInfoParser<'a> {
         loop {
             self.skip_eols();
             if self.match_token(JsDocToken::STRING) {
-                let name = self.stream.get_string();
-                if !self.suppression_names.contains(&name) {
+                let name = self.stream.get_interned_string();
+                if !self
+                    .config
+                    .suppression_names
+                    .contains(&UnitsKey::new(name.as_units()))
+                {
                     self.add_parser_warning_arg(ast, Msg::JSDOC_SUPPRESS_UNKNOWN, &name);
                 }
-                suppressions.insert(self.stream.get_string());
+                suppressions.insert(name);
                 token = self.next();
             } else {
                 self.add_parser_warning(ast, Msg::JSDOC_SUPPRESS);
@@ -1578,8 +1611,12 @@ impl<'a> JsDocInfoParser<'a> {
             self.add_parser_warning(ast, Msg::JSDOC_MISSING_LC);
             return token;
         } else if self.match_token(JsDocToken::STRING) {
-            let name = self.stream.get_string();
-            if !self.closure_primitive_names.contains(&name) {
+            let name = self.stream.get_interned_string();
+            if !self
+                .config
+                .closure_primitive_names
+                .contains(&UnitsKey::new(name.as_units()))
+            {
                 self.add_parser_warning_arg(ast, Msg::JSDOC_CLOSUREPRIMITIVE_INVALID, &name);
             } else if !self.jsdoc_builder.record_closure_primitive_id(name) {
                 self.add_parser_warning(ast, Msg::JSDOC_CLOSUREPRIMITIVE_EXTRA);
@@ -2143,21 +2180,23 @@ impl<'a> JsDocInfoParser<'a> {
             let next = self.next();
             return self.parse_union_type(ast, next);
         } else if token == JsDocToken::STRING {
-            let string = self.stream.get_string();
-            return match &string {
-                s if s == "function" => {
-                    self.skip_eols();
-                    let next = self.next();
-                    self.parse_function_type(ast, next)
-                }
-                s if s == "null" || s == "undefined" => Some(self.new_string_node(ast, string)),
-                s if s == "typeof" => {
-                    self.skip_eols();
-                    let next = self.next();
-                    self.parse_typeof_type(ast, next)
-                }
-                _ => self.parse_type_name(ast, token),
-            };
+            // Rust-only (performance divergence): compare against `&[u16]` directly without
+            // allocating a temporary `JsString` for every type name.
+            let units = self.stream.current_units();
+            if units_eq_ascii(units, b"function") {
+                self.skip_eols();
+                let next = self.next();
+                return self.parse_function_type(ast, next);
+            } else if units_eq_ascii(units, b"null") || units_eq_ascii(units, b"undefined") {
+                let string = self.stream.get_interned_string();
+                return Some(self.new_string_node(ast, string));
+            } else if units_eq_ascii(units, b"typeof") {
+                self.skip_eols();
+                let next = self.next();
+                return self.parse_typeof_type(ast, next);
+            } else {
+                return self.parse_type_name(ast, token);
+            }
         }
         self.restore_look_ahead(token);
         self.report_generic_type_syntax_warning(ast)
@@ -2175,18 +2214,23 @@ impl<'a> JsDocInfoParser<'a> {
         }
         let start_lineno = self.stream.get_lineno();
         let start_charno = self.stream.get_charno();
-        let start_offset = self
-            .stream
-            .get_cursor()
-            .wrapping_sub(self.stream.get_string().length() as i32);
-        let mut type_name = self.stream.get_string();
+        let units = self.stream.current_units();
+        let start_offset = self.stream.get_cursor().wrapping_sub(units.len() as i32);
         let mut end_offset = self.stream.get_cursor();
-        while self.match_token(JsDocToken::EOL) && type_name.ends_with(".") {
-            self.skip_eols();
-            if self.match_token(JsDocToken::STRING) {
-                self.next();
-                end_offset = self.stream.get_cursor();
-                type_name = type_name.concat(&self.stream.get_string());
+        let ends_with_dot = units.last() == Some(&u16::from(b'.'));
+        let mut type_name = if ends_with_dot {
+            self.stream.get_string()
+        } else {
+            self.stream.get_interned_string()
+        };
+        if ends_with_dot {
+            while self.match_token(JsDocToken::EOL) && type_name.ends_with(".") {
+                self.skip_eols();
+                if self.match_token(JsDocToken::STRING) {
+                    self.next();
+                    end_offset = self.stream.get_cursor();
+                    type_name = type_name.concat(&self.stream.get_string());
+                }
             }
         }
         let n = self.new_string_node(ast, type_name);
@@ -2238,9 +2282,9 @@ impl<'a> JsDocInfoParser<'a> {
             token = self.next();
             let mut has_params = true;
             if token == JsDocToken::STRING {
-                let string = self.stream.get_string();
-                let is_this = string == "this";
-                let is_new = string == "new";
+                let units = self.stream.current_units();
+                let is_this = units_eq_ascii(units, b"this");
+                let is_new = units_eq_ascii(units, b"new");
                 if is_this || is_new {
                     if self.match_token(JsDocToken::COLON) {
                         self.next();
@@ -2334,7 +2378,9 @@ impl<'a> JsDocInfoParser<'a> {
         }
         self.next();
         self.skip_eols();
-        if self.match_token(JsDocToken::STRING) && self.stream.get_string() == "void" {
+        if self.match_token(JsDocToken::STRING)
+            && units_eq_ascii(self.stream.current_units(), b"void")
+        {
             self.next();
             Some(self.new_node(ast, Token::VOID))
         } else {
@@ -2450,11 +2496,12 @@ impl<'a> JsDocInfoParser<'a> {
         if token != JsDocToken::STRING {
             return None;
         }
-        let s = self.stream.get_string();
-        let n = ast.new_string_with_token(Token::STRING_KEY, s.clone());
+        let s = self.stream.get_interned_string();
+        let len = s.length() as i32;
+        let n = ast.new_string_with_token(Token::STRING_KEY, s);
         n.set_lineno_charno(ast, self.stream.get_lineno(), self.stream.get_charno());
         n.clone_props_from(ast, self.template_node);
-        n.set_length(ast, s.length() as i32);
+        n.set_length(ast, len);
         Some(n)
     }
     // port: JsDocInfoParser#wrapNode(Token, Node)
@@ -2486,10 +2533,11 @@ impl<'a> JsDocInfoParser<'a> {
     }
     // port: JsDocInfoParser#newStringNode
     fn new_string_node(&self, ast: &mut Ast, s: JsString) -> NodeId {
-        let n = ast.new_string(s.clone());
+        let len = s.length() as i32;
+        let n = ast.new_string(s);
         n.set_lineno_charno(ast, self.stream.get_lineno(), self.stream.get_charno());
         n.clone_props_from(ast, self.template_node);
-        n.set_length(ast, s.length() as i32);
+        n.set_length(ast, len);
         n
     }
     // port: JsDocInfoParser#reportTypeSyntaxWarning
@@ -2522,18 +2570,20 @@ impl<'a> JsDocInfoParser<'a> {
     }
     // port: JsDocInfoParser#eatTokensUntilEOL()
     fn eat_tokens_until_eol(&mut self) -> JsDocToken {
-        let next = self.next();
-        self.eat_tokens_until_eol_from(next)
+        if let Some(token) = self.unread_token.take() {
+            self.eat_tokens_until_eol_from(token)
+        } else {
+            self.state = State::SEARCHING_ANNOTATION;
+            self.stream.skip_to_eol_or_eoc()
+        }
     }
     // port: JsDocInfoParser#eatTokensUntilEOL(JsDocToken)
-    fn eat_tokens_until_eol_from(&mut self, mut token: JsDocToken) -> JsDocToken {
-        loop {
-            if matches!(token, JsDocToken::EOL | JsDocToken::EOC | JsDocToken::EOF) {
-                self.state = State::SEARCHING_ANNOTATION;
-                return token;
-            }
-            token = self.next();
+    fn eat_tokens_until_eol_from(&mut self, token: JsDocToken) -> JsDocToken {
+        if matches!(token, JsDocToken::EOL | JsDocToken::EOC | JsDocToken::EOF) {
+            self.state = State::SEARCHING_ANNOTATION;
+            return token;
         }
+        self.eat_tokens_until_eol()
     }
     // port: JsDocInfoParser#restoreLookAhead
     fn restore_look_ahead(&mut self, token: JsDocToken) {

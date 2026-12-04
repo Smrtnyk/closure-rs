@@ -19,21 +19,25 @@
 //! Port of IdentifierExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+// Rust-only (performance divergence): identifier expressions always share `ParseTree::location`,
+// so store only a 4B `IdentId` indexing compact `IdentifierToken` storage (no duplicate range).
+#[derive(Clone, Copy, Debug)]
 pub struct IdentifierExpressionTree {
-    pub identifier_token: Option<Token>,
+    pub ident: Option<IdentId>,
 }
 
 impl IdentifierExpressionTree {
     // port: IdentifierExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, identifier_token: impl Into<Option<Token>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::IDENTIFIER_EXPRESSION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        identifier_token: impl Into<Option<Token>>,
+    ) -> Tree {
+        let ident = arena.alloc_opt_ident(identifier_token.into());
+        arena.alloc(
             location,
-            ParseTreeData::IdentifierExpressionTree(Box::new(Self {
-                identifier_token: identifier_token.into(),
-            })),
+            ParseTreeData::IdentifierExpressionTree(Self { ident }),
         )
     }
 }

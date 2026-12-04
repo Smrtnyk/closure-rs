@@ -32,6 +32,7 @@ use crate::{
     js_doc_token_stream::JsDocTokenStream,
     parser::{
         feature_set::{Feature, FeatureSet},
+        identifier_token::IdentifierToken,
         parser::ParseError,
         source_file::SourceFile,
         token::Token as ParserToken,
@@ -118,7 +119,9 @@ pub struct IRFactory<'a> {
     source_file: Arc<dyn StaticSourceFile>,
     source_name: String,
     file_with_content: Arc<SourceFile>,
-    config: Config,
+    arena: &'a ParseTreeArena,
+    config: &'a Config,
+    licenses_only_config: Option<Config>,
     error_reporter: &'a mut dyn ErrorReporter,
     transform_dispatcher: TransformDispatcher,
     reserved_keywords: Option<&'static [&'static str]>,
@@ -128,8 +131,8 @@ pub struct IRFactory<'a> {
     template_node: NodeId,
     default_template_node: NodeId,
     closure_unaware_template_node: NodeId,
-    jsdoc_tracker: CommentTracker,
-    non_jsdoc_tracker: CommentTracker,
+    jsdoc_tracker: CommentTracker<'a>,
+    non_jsdoc_tracker: CommentTracker<'a>,
     js_doc_source_kind: JsDocSourceKind,
     current_file_is_externs: bool,
     features: FeatureSet,
@@ -155,19 +158,50 @@ impl LineAndColumn {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IdentParts<'a> {
+    value: &'a JsString,
+    is_private: bool,
+    is_keyword: bool,
+    loc: CompactRange,
+}
+impl<'a> IdentParts<'a> {
+    #[inline]
+    fn from_token(token: &'a ParserToken) -> Self {
+        Self {
+            value: token.get_maybe_private_value(),
+            is_private: token.is_private_identifier(),
+            is_keyword: token.is_keyword(),
+            loc: CompactRange::from_source_range(token.location),
+        }
+    }
+    #[inline]
+    fn from_ident(ident: &'a IdentifierToken, loc: CompactRange) -> Self {
+        Self {
+            value: ident.get_maybe_private_value(),
+            is_private: ident.is_private_identifier(),
+            is_keyword: ident.is_keyword(),
+            loc,
+        }
+    }
+}
+
 impl<'a> IRFactory<'a> {
     // port: IRFactory#IRFactory
     fn new(
         ast: &mut Ast,
         source_file: Arc<dyn StaticSourceFile>,
-        config: Config,
+        arena: &'a ParseTreeArena,
+        config: &'a Config,
         error_reporter: &'a mut dyn ErrorReporter,
-        comments: &[Comment],
+        comments: &'a [Comment],
         file_with_content: Arc<SourceFile>,
         js_doc_source_kind: JsDocSourceKind,
     ) -> Self {
-        let jsdoc_tracker = CommentTracker::new(comments.to_vec(), true);
-        let non_jsdoc_tracker = CommentTracker::new(comments.to_vec(), false);
+        // Rust-only (performance divergence): both trackers borrow `&'a [Comment]` directly
+        // instead of cloning `Vec<Comment>` twice per file.
+        let jsdoc_tracker = CommentTracker::new(comments, true);
+        let non_jsdoc_tracker = CommentTracker::new(comments, false);
         let default_template_node = Self::create_template_node(ast, source_file.clone());
         let closure_unaware_template_node =
             Self::create_closure_unaware_template_node(ast, default_template_node);
@@ -183,7 +217,9 @@ impl<'a> IRFactory<'a> {
             source_file,
             source_name,
             file_with_content,
+            arena,
             config,
+            licenses_only_config: None,
             error_reporter,
             transform_dispatcher: TransformDispatcher::default(),
             reserved_keywords,
@@ -220,9 +256,11 @@ impl<'a> IRFactory<'a> {
     // port: IRFactory#transformTree
     pub fn transform_tree(
         ast: &mut Ast,
-        tree: &ParseTree,
+        tree: Tree,
+        arena: &'a ParseTreeArena,
+        comments: &'a [Comment],
         source_file: Arc<dyn StaticSourceFile>,
-        config: Config,
+        config: &'a Config,
         error_reporter: &'a mut dyn ErrorReporter,
         file: Arc<SourceFile>,
     ) -> P<Self> {
@@ -234,15 +272,16 @@ impl<'a> IRFactory<'a> {
         let mut ir_factory = Self::new(
             ast,
             source_file,
+            arena,
             config,
             error_reporter,
-            &tree.as_program().source_comments,
+            comments,
             file,
             js_doc_source_kind,
         );
         let n = ir_factory.process(ast, tree)?;
         ir_factory.set_source_info(ast, n, tree);
-        for comment in &tree.as_program().source_comments {
+        for comment in comments {
             if matches!(
                 comment.type_,
                 comment::Type::JSDOC | comment::Type::IMPORTANT
@@ -262,8 +301,8 @@ impl<'a> IRFactory<'a> {
             }
         }
         if n.is_script(ast) {
-            let non_jsdoc_comment =
-                ir_factory.parse_non_jsdoc_comment_at(&tree.location.end, false);
+            let tree_end = ir_factory.arena.end(tree);
+            let non_jsdoc_comment = ir_factory.parse_non_jsdoc_comment_at(&tree_end, false);
             if let Some(comment) = non_jsdoc_comment {
                 n.set_trailing_non_jsdoc_comment(ast, Some(comment));
             }
@@ -283,7 +322,8 @@ impl<'a> IRFactory<'a> {
     }
     // port: IRFactory#validateAll
     fn validate_all(&mut self, ast: &Ast, n: NodeId) {
-        let mut work = VecDeque::new();
+        // Rust-only (performance divergence): use a Vec LIFO stack instead of VecDeque.
+        let mut work = Vec::new();
         let mut n = Some(n);
         while let Some(cur) = n {
             self.validate(ast, cur);
@@ -291,13 +331,13 @@ impl<'a> IRFactory<'a> {
             let first_child = cur.get_first_child(ast);
             if let Some(first_child) = first_child {
                 if let Some(next_sibling) = next_sibling {
-                    work.push_front(next_sibling);
+                    work.push(next_sibling);
                 }
                 n = Some(first_child);
             } else if next_sibling.is_some() {
                 n = next_sibling;
             } else {
-                n = work.pop_front();
+                n = work.pop();
             }
         }
         check_state!(work.is_empty());
@@ -631,6 +671,46 @@ impl<'a> IRFactory<'a> {
         if !n.is_param_list(ast) {
             return;
         }
+        // Rust-only (performance divergence): avoid allocating an IndexSet for the common case of
+        // up to 8 simple NAME parameters by checking uniqueness on the stack.
+        let Some(first) = n.get_first_child(ast) else {
+            return;
+        };
+        if first.get_next(ast).is_none() && first.is_name(ast) {
+            return;
+        }
+        let mut simple_all_names = true;
+        for (simple_count, c) in n.children(ast).enumerate() {
+            if !c.is_name(ast) || simple_count >= 8 {
+                simple_all_names = false;
+                break;
+            }
+        }
+        if simple_all_names {
+            let mut seen: [Option<NodeId>; 8] = [None; 8];
+            let mut seen_len = 0usize;
+            for param in n.children(ast) {
+                let param_name = param.get_string_ref(ast);
+                let is_dup = seen[..seen_len]
+                    .iter()
+                    .any(|prev| prev.unwrap().get_string_ref(ast) == param_name);
+                if is_dup {
+                    self.error_reporter.warning_js_string(
+                        &closure_rhino::java_lang::format_message(
+                            &DUPLICATE_PARAMETER.into(),
+                            &[param.get_string(ast)],
+                        ),
+                        &self.source_name,
+                        param.get_lineno(ast),
+                        param.get_charno(ast),
+                    );
+                } else {
+                    seen[seen_len] = Some(param);
+                    seen_len += 1;
+                }
+            }
+            return;
+        }
         let mut seen_names = IndexSet::<_>::default();
         for c in n.children(ast) {
             ParsingUtil::get_param_or_pattern_names(ast, c, &mut |param| {
@@ -674,7 +754,7 @@ impl<'a> IRFactory<'a> {
         ir_node.set_jsdoc_info(ast, fileoverview.build_with_always(false));
     }
     // port: IRFactory#transformBlock
-    fn transform_block(&mut self, ast: &mut Ast, node: &ParseTree) -> P<NodeId> {
+    fn transform_block(&mut self, ast: &mut Ast, node: Tree) -> P<NodeId> {
         let ir_node = self.transform(ast, node)?;
         if ir_node.is_block(ast) {
             return Ok(ir_node);
@@ -737,10 +817,16 @@ impl<'a> IRFactory<'a> {
         self.handle_possible_file_overview_jsdoc(&parsed);
     }
     // port: IRFactory#getJSDocCommentAt
-    fn get_jsdoc_comment_at(&mut self, pos: &SourcePosition) -> Option<Comment> {
+    fn get_jsdoc_comment_at(&mut self, pos: &SourcePosition) -> Option<&'a Comment> {
+        self.get_jsdoc_comment_at_line_offset(pos.line, pos.offset)
+    }
+    fn get_jsdoc_comment_at_line_offset(&mut self, line: i32, offset: i32) -> Option<&'a Comment> {
         let mut closest_previous_comment = None;
-        while self.jsdoc_tracker.has_pending_comment_before(pos) {
-            closest_previous_comment = self.jsdoc_tracker.current().cloned();
+        while self
+            .jsdoc_tracker
+            .has_pending_comment_before_line_offset(line, offset)
+        {
+            closest_previous_comment = self.jsdoc_tracker.current();
             self.jsdoc_tracker.advance();
         }
         closest_previous_comment
@@ -767,13 +853,18 @@ impl<'a> IRFactory<'a> {
         parsed.info
     }
     // port: IRFactory#parseJSDocInfoOnTree
-    fn parse_jsdoc_info_on_tree(
-        &mut self,
-        ast: &mut Ast,
-        tree: &ParseTree,
-    ) -> Option<Arc<JSDocInfo>> {
+    fn parse_jsdoc_info_on_tree(&mut self, ast: &mut Ast, tree: Tree) -> Option<Arc<JSDocInfo>> {
+        // Rust-only (performance divergence): bail out immediately when no pending JSDoc comment
+        // precedes `tree`, skipping the kind dispatch and `find_nearest_node` left-spine walk.
+        let loc = self.arena.get(tree).location;
+        if !self
+            .jsdoc_tracker
+            .has_pending_comment_before_line_offset(loc.start_line, loc.start_offset)
+        {
+            return None;
+        }
         use ParseTreeType::*;
-        match tree.type_ {
+        match self.arena.type_of(tree) {
             EXPRESSION_STATEMENT
             | LABELLED_STATEMENT
             | EXPORT_DECLARATION
@@ -785,14 +876,14 @@ impl<'a> IRFactory<'a> {
             | MEMBER_EXPRESSION
             | MEMBER_LOOKUP_EXPRESSION
             | UPDATE_EXPRESSION => {
-                if Self::find_nearest_node(tree).type_ == PAREN_EXPRESSION {
+                if self.arena.type_of(self.find_nearest_node(tree)) == PAREN_EXPRESSION {
                     return None;
                 }
             }
             _ => {}
         }
-        let comment = self.get_jsdoc_comment_at(&tree.get_start());
-        self.parse_jsdoc_info_from(ast, comment.as_ref())
+        let comment = self.get_jsdoc_comment_at_line_offset(loc.start_line, loc.start_offset);
+        self.parse_jsdoc_info_from(ast, comment)
     }
     // port: IRFactory#parseJSDocInfoOnToken
     fn parse_jsdoc_info_on_token(
@@ -800,8 +891,11 @@ impl<'a> IRFactory<'a> {
         ast: &mut Ast,
         token: &ParserToken,
     ) -> Option<Arc<JSDocInfo>> {
-        let comment = self.get_jsdoc_comment_at(&token.get_start());
-        self.parse_jsdoc_info_from(ast, comment.as_ref())
+        let comment = self.get_jsdoc_comment_at_line_offset(
+            token.location.start.line,
+            token.location.start.offset,
+        );
+        self.parse_jsdoc_info_from(ast, comment)
     }
     // port: IRFactory#parseInlineJSDocAt
     fn parse_inline_jsdoc_at(
@@ -809,17 +903,17 @@ impl<'a> IRFactory<'a> {
         ast: &mut Ast,
         pos: &SourcePosition,
     ) -> Option<Arc<JSDocInfo>> {
+        if !self.jsdoc_tracker.has_pending_comment_before(pos) {
+            return None;
+        }
         if self.within_closure_unaware_code_range(pos.line, pos.column) {
             return None;
         }
         let comment = self.get_jsdoc_comment_at(pos);
-        if let Some(c) = comment
-            .as_ref()
-            .filter(|c| c.value.index_of_char(b'@' as u16) < 0)
-        {
+        if let Some(c) = comment.filter(|c| c.value.index_of_char(b'@' as u16) < 0) {
             self.parse_inline_type_doc(ast, c)
         } else {
-            self.parse_jsdoc_info_from(ast, comment.as_ref())
+            self.parse_jsdoc_info_from(ast, comment)
         }
     }
     // port: IRFactory#hasAnyPendingCommentBefore
@@ -838,6 +932,13 @@ impl<'a> IRFactory<'a> {
         pos: &SourcePosition,
         is_inline: bool,
     ) -> Option<Arc<NonJSDocComment>> {
+        // Rust-only (performance divergence): fast-exit when outside closure-unaware ranges and
+        // no non-JSDoc comment precedes `pos`.
+        if self.closure_unaware_code_ranges.is_empty()
+            && !self.non_jsdoc_tracker.has_pending_comment_before(pos)
+        {
+            return None;
+        }
         let within_closure_unaware_code_range =
             self.within_closure_unaware_code_range(pos.line, pos.column);
         // Outside closure-unaware code these comments only advance the tracker when ordinary
@@ -851,29 +952,23 @@ impl<'a> IRFactory<'a> {
             return None;
         }
         let mut result = Vec::new();
-        let mut first_comment: Option<Comment> = None;
-        let mut last_comment: Option<Comment> = None;
+        let mut first_comment: Option<&'a Comment> = None;
+        let mut last_comment: Option<&'a Comment> = None;
         while self.has_any_pending_comment_before(pos, within_closure_unaware_code_range) {
-            let mut current_comment = self.non_jsdoc_tracker.current().cloned();
+            let mut current_comment = self.non_jsdoc_tracker.current();
             let mut comment_from_jsdoc_tracker = false;
             if within_closure_unaware_code_range {
-                let current_jsdoc_comment = self.jsdoc_tracker.current().cloned();
+                let current_jsdoc_comment = self.jsdoc_tracker.current();
                 if current_comment.is_none()
-                    || current_jsdoc_comment.as_ref().is_some_and(|j| {
+                    || current_jsdoc_comment.is_some_and(|j| {
                         LineAndColumn::from_source_position(
-                            &current_comment.as_ref().unwrap().location.start,
+                            &current_comment.unwrap().location.start,
                         )
                         .compare_to(LineAndColumn::from_source_position(&j.location.start))
                         .is_gt()
                     })
                 {
-                    if current_jsdoc_comment
-                        .as_ref()
-                        .unwrap()
-                        .value
-                        .index_of("@license")
-                        >= 0
-                    {
+                    if current_jsdoc_comment.unwrap().value.index_of("@license") >= 0 {
                         self.jsdoc_tracker.advance();
                         continue;
                     }
@@ -883,9 +978,9 @@ impl<'a> IRFactory<'a> {
             }
             let current_comment = current_comment.unwrap();
             if first_comment.is_none() {
-                first_comment = Some(current_comment.clone());
+                first_comment = Some(current_comment);
             }
-            if let Some(last_comment) = &last_comment {
+            if let Some(last_comment) = last_comment {
                 for _ in 0..current_comment.location.start.line - last_comment.location.end.line {
                     result.push(b'\n' as u16);
                 }
@@ -929,7 +1024,7 @@ impl<'a> IRFactory<'a> {
         {
             return None;
         }
-        let comment = self.non_jsdoc_tracker.current().unwrap().clone();
+        let comment = self.non_jsdoc_tracker.current().unwrap();
         if token_end.line != comment.location.start.line
             || comment.location.start.offset <= token_end.offset
         {
@@ -946,37 +1041,53 @@ impl<'a> IRFactory<'a> {
         let mut non_jsdoc_comment = NonJSDocComment::new(
             comment.location.start,
             comment.location.end,
-            Some(comment.value),
+            Some(comment.value.clone()),
         );
         non_jsdoc_comment.set_ends_as_line_comment(comment.type_ == comment::Type::LINE);
         Some(Arc::new(non_jsdoc_comment))
     }
     // port: IRFactory#findNearestNode
-    fn find_nearest_node(mut tree: &ParseTree) -> &ParseTree {
+    fn find_nearest_node(&self, mut tree: Tree) -> Tree {
         loop {
-            tree = match &tree.data {
-                ParseTreeData::ExpressionStatementTree(t) => &t.expression,
-                ParseTreeData::CallExpressionTree(t) => &t.operand,
-                ParseTreeData::BinaryOperatorTree(t) => &t.left,
-                ParseTreeData::ConditionalExpressionTree(t) => &t.condition,
-                ParseTreeData::MemberExpressionTree(t) => &t.operand,
-                ParseTreeData::MemberLookupExpressionTree(t) => &t.operand,
-                ParseTreeData::UpdateExpressionTree(t) => &t.operand,
-                ParseTreeData::CommaExpressionTree(t) => &t.expressions[0],
+            tree = match self.arena.get(tree).data {
+                ParseTreeData::ExpressionStatementTree(t) => t.expression,
+                ParseTreeData::CallExpressionTree(t) => t.operand,
+                ParseTreeData::BinaryOperatorTree(t) => t.left,
+                ParseTreeData::ConditionalExpressionTree(t) => t.condition,
+                ParseTreeData::MemberExpressionTree(t) => t.operand,
+                ParseTreeData::MemberLookupExpressionTree(t) => t.operand,
+                ParseTreeData::UpdateExpressionTree(t) => t.operand,
+                ParseTreeData::CommaExpressionTree(t) => self.arena.tree_list(t.expressions)[0],
                 _ => return tree,
             };
         }
     }
     // port: IRFactory#transform
-    fn transform(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn transform(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         let info = self.parse_jsdoc_info_on_tree(ast, tree);
-        let comment = self.parse_non_jsdoc_comment_at(&tree.get_start(), false);
+        let loc = self.arena.get(tree).location;
+        let comment = if !self.closure_unaware_code_ranges.is_empty()
+            || self
+                .non_jsdoc_tracker
+                .has_pending_comment_before_line_offset(loc.start_line, loc.start_offset)
+        {
+            let start = self.arena.start(tree);
+            self.parse_non_jsdoc_comment_at(&start, false)
+        } else {
+            None
+        };
         let is_root_of_closure_unaware_sub_tree =
             info.as_ref().is_some_and(|i| i.is_closure_unaware_code());
         if is_root_of_closure_unaware_sub_tree {
             self.template_node = self.closure_unaware_template_node;
-            let start = LineAndColumn::from_source_position(&tree.location.start);
-            let end = LineAndColumn::from_source_position(&tree.location.end);
+            let start = LineAndColumn {
+                line_no: loc.start_line,
+                column: loc.start_column,
+            };
+            let end = LineAndColumn {
+                line_no: loc.end_line,
+                column: loc.end_column,
+            };
             // TreeRangeSet.add(closed(start, end)): merging overlaps does not affect contains().
             self.closure_unaware_code_ranges.push((start, end));
         }
@@ -989,11 +1100,11 @@ impl<'a> IRFactory<'a> {
             node.set_non_jsdoc_comment(ast, Some(comment));
         }
         if is_root_of_closure_unaware_sub_tree {
-            self.set_source_info(ast, node, tree);
+            self.set_source_info_range(ast, node, loc);
             self.template_node = self.default_template_node;
             node = self.hide_closure_unaware_code_root(ast, node);
         }
-        self.set_source_info(ast, node, tree);
+        self.set_source_info_range(ast, node, loc);
         Ok(node)
     }
     // port: IRFactory#hideClosureUnawareCodeRoot
@@ -1040,24 +1151,21 @@ impl<'a> IRFactory<'a> {
     fn maybe_inject_cast_node(
         &self,
         ast: &mut Ast,
-        node: &ParseTree,
+        node: Tree,
         info: &JSDocInfo,
         ir_node: NodeId,
     ) -> NodeId {
-        if node.type_ == ParseTreeType::PAREN_EXPRESSION && info.has_type() {
+        if self.arena.type_of(node) == ParseTreeType::PAREN_EXPRESSION && info.has_type() {
             self.new_node1(ast, Token::CAST, ir_node)
         } else {
             ir_node
         }
     }
     // port: IRFactory#transformNodeWithInlineComments
-    fn transform_node_with_inline_comments(
-        &mut self,
-        ast: &mut Ast,
-        tree: &ParseTree,
-    ) -> P<NodeId> {
-        let info = self.parse_inline_jsdoc_at(ast, &tree.get_start());
-        let comment = self.parse_non_jsdoc_comment_at(&tree.get_start(), true);
+    fn transform_node_with_inline_comments(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let start = self.arena.start(tree);
+        let info = self.parse_inline_jsdoc_at(ast, &start);
+        let comment = self.parse_non_jsdoc_comment_at(&start, true);
         let node = self.process(ast, tree)?;
         if let Some(info) = info {
             node.set_jsdoc_info(ast, Some(info));
@@ -1069,26 +1177,22 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory#lineno(ParseTree)
-    fn lineno(node: &ParseTree) -> i32 {
-        Self::lineno_position(&node.location.start)
-    }
-    // port: IRFactory#lineno(Token)
-    fn lineno_token(token: &ParserToken) -> i32 {
-        Self::lineno_position(&token.location.start)
+    #[inline]
+    fn lineno(&self, node: Tree) -> i32 {
+        self.arena.get(node).location.start_line + 1
     }
     // port: IRFactory#lineno(SourcePosition)
+    #[inline]
     fn lineno_position(location: &SourcePosition) -> i32 {
         location.line + 1
     }
     // port: IRFactory#charno(ParseTree)
-    fn charno(node: &ParseTree) -> i32 {
-        Self::charno_position(&node.location.start)
-    }
-    // port: IRFactory#charno(Token)
-    fn charno_token(token: &ParserToken) -> i32 {
-        Self::charno_position(&token.location.start)
+    #[inline]
+    fn charno(&self, node: Tree) -> i32 {
+        self.arena.get(node).location.start_column
     }
     // port: IRFactory#charno(SourcePosition)
+    #[inline]
     fn charno_position(location: &SourcePosition) -> i32 {
         location.column
     }
@@ -1104,32 +1208,13 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory#maybeWarnForFeature(ParseTree, Feature)
-    fn maybe_warn_for_feature(&mut self, node: &ParseTree, feature: Feature) {
-        self.features = self.features.with(feature);
-        if self
-            .within_closure_unaware_code_range(node.location.start.line, node.location.start.column)
-        {
-            return;
-        }
-        if self.current_file_is_externs {
-            return;
-        }
-        if !self.is_supported_for_input_language_mode(feature) {
-            self.error_reporter.warning(
-                &Self::language_feature_warning_message(feature),
-                &self.source_name,
-                Self::lineno(node),
-                Self::charno(node),
-            );
-        }
+    fn maybe_warn_for_feature(&mut self, node: Tree, feature: Feature) {
+        let loc = self.arena.get(node).location;
+        self.maybe_warn_for_feature_at(loc.start_line, loc.start_column, feature);
     }
-    // port: IRFactory#maybeWarnForFeature(Token, Feature)
-    fn maybe_warn_for_feature_token(&mut self, token: &ParserToken, feature: Feature) {
+    fn maybe_warn_for_feature_at(&mut self, start_line: i32, start_column: i32, feature: Feature) {
         self.features = self.features.with(feature);
-        if self.within_closure_unaware_code_range(
-            token.location.start.line,
-            token.location.start.column,
-        ) {
+        if self.within_closure_unaware_code_range(start_line, start_column) {
             return;
         }
         if self.current_file_is_externs {
@@ -1139,8 +1224,8 @@ impl<'a> IRFactory<'a> {
             self.error_reporter.warning(
                 &Self::language_feature_warning_message(feature),
                 &self.source_name,
-                Self::lineno_token(token),
-                Self::charno_token(token),
+                start_line + 1,
+                start_column,
             );
         }
     }
@@ -1168,16 +1253,24 @@ impl<'a> IRFactory<'a> {
         self.set_length_from(ast, node, reference);
     }
     // port: IRFactory#setSourceInfo(Node, ParseTree)
-    fn set_source_info(&self, ast: &mut Ast, ir_node: NodeId, node: &ParseTree) {
+    #[inline]
+    fn set_source_info(&self, ast: &mut Ast, ir_node: NodeId, node: Tree) {
+        self.set_source_info_range(ast, ir_node, self.arena.get(node).location);
+    }
+    #[inline]
+    fn set_source_info_range(&self, ast: &mut Ast, ir_node: NodeId, loc: CompactRange) {
         if ir_node.get_lineno(ast) == -1 {
-            self.set_source_info_position(ast, ir_node, &node.location.start, &node.location.end);
+            ir_node.set_lineno_charno(ast, loc.start_line + 1, loc.start_column);
+            ir_node.set_length(ast, loc.end_offset - loc.start_offset);
         }
     }
     // port: IRFactory#setSourceInfo(Node, Token)
+    #[inline]
     fn set_source_info_token(&self, ast: &mut Ast, ir_node: NodeId, token: &ParserToken) {
         self.set_source_info_position(ast, ir_node, &token.location.start, &token.location.end);
     }
     // port: IRFactory#setSourceInfo(Node, SourcePosition, SourcePosition)
+    #[inline]
     fn set_source_info_position(
         &self,
         ast: &mut Ast,
@@ -1205,23 +1298,34 @@ impl<'a> IRFactory<'a> {
         node: &Comment,
         use_licenses_only_config: bool,
     ) -> ParsedJsDoc {
-        let comment = node.value.clone();
         let lineno = Self::lineno_position(&node.location.start);
         let charno = Self::charno_position(&node.location.start);
-        let mut config = self.config.clone();
-        if use_licenses_only_config {
-            config = config
-                .to_builder()
-                .set_js_doc_parsing_mode(JsDocParsing::LICENSE_COMMENTS_ONLY)
-                .build();
-        }
+        // Rust-only (performance divergence): borrow `self.config` directly and lazily cache the
+        // `LICENSE_COMMENTS_ONLY` variant instead of cloning `Config` on every JSDoc comment.
+        let config: &Config = if use_licenses_only_config {
+            let base_config = self.config;
+            self.licenses_only_config.get_or_insert_with(|| {
+                base_config
+                    .to_builder()
+                    .set_js_doc_parsing_mode(JsDocParsing::LICENSE_COMMENTS_ONLY)
+                    .build()
+            })
+        } else {
+            self.config
+        };
+        let comment = node.value.clone();
+        let original = if config.js_doc_parsing_mode().should_parse_descriptions() {
+            Some(comment.clone())
+        } else {
+            None
+        };
         let mut parser = JsDocInfoParser::new(
             ast,
-            JsDocTokenStream::from_comment(comment.clone(), lineno, charno),
-            Some(comment),
+            JsDocTokenStream::from_comment(comment, lineno, charno),
+            original,
             node.location.start.offset,
             Some(self.template_node),
-            &config,
+            config,
             self.js_doc_source_kind,
             self.error_reporter,
         );
@@ -1243,13 +1347,22 @@ impl<'a> IRFactory<'a> {
         let comment = node.value.clone();
         let lineno = Self::lineno_position(&node.location.start);
         let charno = Self::charno_position(&node.location.start);
+        let original = if self
+            .config
+            .js_doc_parsing_mode()
+            .should_parse_descriptions()
+        {
+            Some(comment.clone())
+        } else {
+            None
+        };
         let mut parser = JsDocInfoParser::new(
             ast,
-            JsDocTokenStream::from_comment(comment.clone(), lineno, charno),
-            Some(comment),
+            JsDocTokenStream::from_comment(comment, lineno, charno),
+            original,
             node.location.start.offset,
             Some(self.template_node),
-            &self.config,
+            self.config,
             self.js_doc_source_kind,
             self.error_reporter,
         );
@@ -1276,32 +1389,44 @@ impl<'a> IRFactory<'a> {
         &mut self,
         ast: &mut Ast,
         type_: Token,
-        mut identifier_type: IdentifierType,
+        identifier_type: IdentifierType,
         identifier_token: &ParserToken,
+    ) -> NodeId {
+        self.new_string_node_from_ident_parts(
+            ast,
+            type_,
+            identifier_type,
+            IdentParts::from_token(identifier_token),
+        )
+    }
+    fn new_string_node_from_ident_parts(
+        &mut self,
+        ast: &mut Ast,
+        type_: Token,
+        mut identifier_type: IdentifierType,
+        ident: IdentParts<'_>,
     ) -> NodeId {
         if !self.transform_dispatcher.class_scope.in_scope() {
             identifier_type = IdentifierType::STANDARD;
         }
-        let value;
-        if identifier_token.is_private_identifier() {
+        if ident.is_private {
             if identifier_type == IdentifierType::CAN_BE_PRIVATE {
-                self.maybe_warn_for_feature_token(identifier_token, Feature::PRIVATE_ELEMENTS);
+                self.maybe_warn_for_feature_at(
+                    ident.loc.start_line,
+                    ident.loc.start_column,
+                    Feature::PRIVATE_ELEMENTS,
+                );
             } else {
                 self.error_reporter.error(
                     "Private identifiers may not be used in this context",
                     &self.source_name,
-                    Self::lineno_token(identifier_token),
-                    Self::charno_token(identifier_token),
+                    ident.loc.start_line + 1,
+                    ident.loc.start_column,
                 );
             }
-            value = identifier_token.get_maybe_private_value().clone();
-        } else {
-            value = identifier_token.get_value().clone();
         }
-        let node = self.new_string_node(ast, type_, value);
-        if identifier_type == IdentifierType::CAN_BE_PRIVATE
-            && identifier_token.is_private_identifier()
-        {
+        let node = self.new_string_node(ast, type_, ident.value.clone());
+        if identifier_type == IdentifierType::CAN_BE_PRIVATE && ident.is_private {
             node.set_private_identifier(ast);
         }
         node
@@ -1322,13 +1447,19 @@ impl<'a> IRFactory<'a> {
         }
         let jsdoc_info = self.parse_jsdoc_info_on_token(ast, input);
         let comment = self.parse_non_jsdoc_comment_at(&input.get_start(), true);
+        let loc = CompactRange::from_source_range(input.location);
         let value = match input.type_ {
             TokenType::NUMBER => JsString::from_units(
-                closure_rhino::dtoa::d_to_a::number_to_string(self.normalize_number(input)?)
-                    .expect("DToA.numberToString"),
+                closure_rhino::dtoa::d_to_a::number_to_string(
+                    self.normalize_number_at(loc, input.has_numeric_separator())?,
+                )
+                .expect("DToA.numberToString"),
             ),
-            TokenType::BIGINT => self.normalize_big_int(input)?.to_string().into(),
-            _ => self.normalize_string(input, false)?,
+            TokenType::BIGINT => self
+                .normalize_big_int_at(loc, input.has_numeric_separator())?
+                .to_string()
+                .into(),
+            _ => self.normalize_string_at(loc, None)?,
         };
         let node = self.new_string_node(ast, output, value);
         if let Some(info) = jsdoc_info {
@@ -1337,27 +1468,28 @@ impl<'a> IRFactory<'a> {
         if let Some(comment) = comment {
             node.set_non_jsdoc_comment(ast, Some(comment));
         }
-        self.set_source_info_token(ast, node, input);
+        self.set_source_info_range(ast, node, loc);
         node.put_boolean_prop(ast, NodeId::QUOTED_PROP, true);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processArrayLiteral
-    fn process_array_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_array_literal_expression();
+    fn process_array_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_array_literal_expression();
         let node = self.new_node(ast, Token::ARRAYLIT);
         node.set_trailing_comma(ast, tree.has_trailing_comma);
-        for child in &tree.elements {
+        for &child in self.arena.tree_list(tree.elements) {
             let c = self.transform(ast, child)?;
             node.add_child_to_back(ast, c);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processArrayPattern
-    fn process_array_pattern(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_array_pattern(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::ARRAY_DESTRUCTURING);
         let node = self.new_node(ast, Token::ARRAY_PATTERN);
-        for child in &tree.as_array_pattern().elements {
-            let element_node = match child.type_ {
+        let elements = self.arena.get(tree).as_array_pattern().elements;
+        for &child in self.arena.tree_list(elements) {
+            let element_node = match self.arena.type_of(child) {
                 ParseTreeType::DEFAULT_PARAMETER => self.process_default_parameter(ast, child)?,
                 ParseTreeType::ITER_REST => {
                     self.maybe_warn_for_feature(child, Feature::ARRAY_PATTERN_REST);
@@ -1370,18 +1502,19 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processObjectPattern
-    fn process_object_pattern(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_object_pattern(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::OBJECT_DESTRUCTURING);
         let node = self.new_node(ast, Token::OBJECT_PATTERN);
-        for child in &tree.as_object_pattern().fields {
+        let fields = self.arena.get(tree).as_object_pattern().fields;
+        for &child in self.arena.tree_list(fields) {
             let child_node = self.process_object_pattern_element(ast, child)?;
             node.add_child_to_back(ast, child_node);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processObjectPatternElement
-    fn process_object_pattern_element(&mut self, ast: &mut Ast, child: &ParseTree) -> P<NodeId> {
-        match child.type_ {
+    fn process_object_pattern_element(&mut self, ast: &mut Ast, child: Tree) -> P<NodeId> {
+        match self.arena.type_of(child) {
             ParseTreeType::DEFAULT_PARAMETER => {
                 self.process_object_pattern_shorthand_with_default(ast, child)
             }
@@ -1393,19 +1526,15 @@ impl<'a> IRFactory<'a> {
             }
             ParseTreeType::OBJECT_REST => {
                 self.maybe_warn_for_feature(child, Feature::OBJECT_PATTERN_REST);
-                let target = self.transform_node_with_inline_comments(
-                    ast,
-                    &child.as_object_rest().assignment_target,
-                )?;
+                let assignment_target = self.arena.get(child).as_object_rest().assignment_target;
+                let target = self.transform_node_with_inline_comments(ast, assignment_target)?;
                 let rest = self.new_node1(ast, Token::OBJECT_REST, target);
                 self.set_source_info(ast, rest, child);
                 Ok(rest)
             }
-            _ => Err(ParseError {
+            other => Err(ParseError {
                 class: "java.lang.IllegalStateException",
-                message: Some(
-                    format!("Unexpected object pattern element: {:?}", child.type_).into(),
-                ),
+                message: Some(format!("Unexpected object pattern element: {other:?}").into()),
             }),
         }
     }
@@ -1413,13 +1542,14 @@ impl<'a> IRFactory<'a> {
     fn process_object_pattern_shorthand_with_default(
         &mut self,
         ast: &mut Ast,
-        default_parameter: &ParseTree,
+        default_parameter: Tree,
     ) -> P<NodeId> {
         let default_value_node = self.process_default_parameter(ast, default_parameter)?;
         let name_node = default_value_node.get_first_child(ast).unwrap();
         let string_key_node =
             self.new_string_node(ast, Token::STRING_KEY, name_node.get_string(ast));
-        self.maybe_add_non_js_doc_comment(ast, string_key_node, &default_parameter.get_start());
+        let start = self.arena.start(default_parameter);
+        self.maybe_add_non_js_doc_comment(ast, string_key_node, &start);
         self.set_source_info_node(ast, string_key_node, name_node);
         string_key_node.set_shorthand_property(ast, true);
         string_key_node.add_child_to_back(ast, default_value_node);
@@ -1429,24 +1559,25 @@ impl<'a> IRFactory<'a> {
     fn process_object_pattern_property_name_assignment(
         &mut self,
         ast: &mut Ast,
-        property_name_assignment: &ParseTree,
+        property_name_assignment: Tree,
     ) -> P<NodeId> {
-        let property_name_assignment = property_name_assignment.as_property_name_assignment();
+        let property_name_assignment = *self
+            .arena
+            .get(property_name_assignment)
+            .as_property_name_assignment();
+        let name_tok = self.arena.token(property_name_assignment.name);
         let key = self.process_object_lit_key(
             ast,
-            Some(&property_name_assignment.name),
+            Some(name_tok),
             Token::STRING_KEY,
             IdentifierType::STANDARD,
         )?;
         let value_node;
-        if let Some(target_tree) = &property_name_assignment.value {
+        if let Some(target_tree) = property_name_assignment.value {
             value_node = self.process_destructuring_element_target(ast, target_tree)?;
         } else {
-            value_node = self.process_name_with_inline_comments(
-                ast,
-                &property_name_assignment.name,
-                IdentifierType::STANDARD,
-            );
+            value_node =
+                self.process_name_with_inline_comments(ast, name_tok, IdentifierType::STANDARD);
             key.set_shorthand_property(ast, true);
         }
         key.add_child_to_front(ast, value_node);
@@ -1456,35 +1587,38 @@ impl<'a> IRFactory<'a> {
     fn process_destructuring_element_target(
         &mut self,
         ast: &mut Ast,
-        target_tree: &ParseTree,
+        target_tree: Tree,
     ) -> P<NodeId> {
-        if target_tree.type_ == ParseTreeType::DEFAULT_PARAMETER {
-            self.process_default_parameter(ast, target_tree)
-        } else if target_tree.type_ == ParseTreeType::IDENTIFIER_EXPRESSION {
-            self.process_name_tree_with_inline_comments(ast, target_tree, IdentifierType::STANDARD)
-        } else {
-            self.transform_node_with_inline_comments(ast, target_tree)
+        match self.arena.type_of(target_tree) {
+            ParseTreeType::DEFAULT_PARAMETER => self.process_default_parameter(ast, target_tree),
+            ParseTreeType::IDENTIFIER_EXPRESSION => self.process_name_tree_with_inline_comments(
+                ast,
+                target_tree,
+                IdentifierType::STANDARD,
+            ),
+            _ => self.transform_node_with_inline_comments(ast, target_tree),
         }
     }
     // port: IRFactory.TransformDispatcher#processObjectPatternComputedPropertyDefinition
     fn process_object_pattern_computed_property_definition(
         &mut self,
         ast: &mut Ast,
-        tree: &ParseTree,
+        tree: Tree,
     ) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::COMPUTED_PROPERTIES);
-        let value = tree.as_computed_property_definition();
-        let expression_node = self.transform(ast, &value.property)?;
-        let value_node = self.process_destructuring_element_target(ast, &value.value)?;
+        let value = *self.arena.get(tree).as_computed_property_definition();
+        let expression_node = self.transform(ast, value.property)?;
+        let value_node = self.process_destructuring_element_target(ast, value.value)?;
         let computed_property_node =
             self.new_node2(ast, Token::COMPUTED_PROP, expression_node, value_node);
         self.set_source_info(ast, computed_property_node, tree);
         Ok(computed_property_node)
     }
     // port: IRFactory.TransformDispatcher#processAstRoot
-    fn process_ast_root(&mut self, ast: &mut Ast, root_node: &ParseTree) -> P<NodeId> {
+    fn process_ast_root(&mut self, ast: &mut Ast, root_node: Tree) -> P<NodeId> {
         let script_node = self.new_node(ast, Token::SCRIPT);
-        for child in &root_node.as_program().source_elements {
+        let source_elements = self.arena.get(root_node).as_program().source_elements;
+        for &child in self.arena.tree_list(source_elements) {
             let n = self.transform(ast, child)?;
             script_node.add_child_to_back(ast, n);
         }
@@ -1547,22 +1681,32 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processBlock
-    fn process_block(&mut self, ast: &mut Ast, block_node: &ParseTree) -> P<NodeId> {
+    fn process_block(&mut self, ast: &mut Ast, block_node: Tree) -> P<NodeId> {
         let node = self.new_node(ast, Token::BLOCK);
-        for child in &block_node.as_block().statements {
+        let statements = self.arena.get(block_node).as_block().statements;
+        let check_trailing = self.config.js_doc_parsing_mode()
+            == JsDocParsing::INCLUDE_ALL_COMMENTS
+            && !self.non_jsdoc_tracker.is_done();
+        for &child in self.arena.tree_list(statements) {
             let child_node = self.transform(ast, child)?;
             node.add_child_to_back(ast, child_node);
-            self.attach_possible_trailing_comment(ast, child_node, &child.get_end());
+            if check_trailing {
+                let child_end = self.arena.end(child);
+                self.attach_possible_trailing_comment(ast, child_node, &child_end);
+            }
         }
-        let last_comment = self.parse_non_jsdoc_comment_at(&block_node.get_end(), false);
-        self.add_extra_trailing_comment(ast, node, last_comment);
+        if !self.closure_unaware_code_ranges.is_empty() || !self.non_jsdoc_tracker.is_done() {
+            let block_end = self.arena.end(block_node);
+            let last_comment = self.parse_non_jsdoc_comment_at(&block_end, false);
+            self.add_extra_trailing_comment(ast, node, last_comment);
+        }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processBreakStatement
-    fn process_break_statement(&mut self, ast: &mut Ast, statement_node: &ParseTree) -> P<NodeId> {
+    fn process_break_statement(&mut self, ast: &mut Ast, statement_node: Tree) -> P<NodeId> {
         let node = self.new_node(ast, Token::BREAK);
-        if let Some(name) = &statement_node.as_break_statement().name {
-            let label = self.transform_label_name(ast, name);
+        if let Some(name) = self.arena.get(statement_node).as_break_statement().name {
+            let label = self.transform_label_name(ast, self.arena.token(name));
             node.add_child_to_back(ast, label);
         }
         Ok(node)
@@ -1580,109 +1724,97 @@ impl<'a> IRFactory<'a> {
         label
     }
     // port: IRFactory.TransformDispatcher#processConditionalExpression
-    fn process_conditional_expression(
-        &mut self,
-        ast: &mut Ast,
-        expr_node: &ParseTree,
-    ) -> P<NodeId> {
-        let expr_node = expr_node.as_conditional_expression();
-        let condition = self.transform(ast, &expr_node.condition)?;
-        let left = self.transform(ast, &expr_node.left)?;
-        let right = self.transform(ast, &expr_node.right)?;
+    fn process_conditional_expression(&mut self, ast: &mut Ast, expr_node: Tree) -> P<NodeId> {
+        let expr_node = *self.arena.get(expr_node).as_conditional_expression();
+        let condition = self.transform(ast, expr_node.condition)?;
+        let left = self.transform(ast, expr_node.left)?;
+        let right = self.transform(ast, expr_node.right)?;
         Ok(self.new_node3(ast, Token::HOOK, condition, left, right))
     }
     // port: IRFactory.TransformDispatcher#processContinueStatement
-    fn process_continue_statement(
-        &mut self,
-        ast: &mut Ast,
-        statement_node: &ParseTree,
-    ) -> P<NodeId> {
+    fn process_continue_statement(&mut self, ast: &mut Ast, statement_node: Tree) -> P<NodeId> {
         let node = self.new_node(ast, Token::CONTINUE);
-        if let Some(name) = &statement_node.as_continue_statement().name {
-            let label = self.transform_label_name(ast, name);
+        if let Some(name) = self.arena.get(statement_node).as_continue_statement().name {
+            let label = self.transform_label_name(ast, self.arena.token(name));
             node.add_child_to_back(ast, label);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processDoLoop
-    fn process_do_loop(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_do_while_statement();
-        let body = self.transform_block(ast, &tree.body)?;
-        let condition = self.transform(ast, &tree.condition)?;
+    fn process_do_loop(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_do_while_statement();
+        let body = self.transform_block(ast, tree.body)?;
+        let condition = self.transform(ast, tree.condition)?;
         Ok(self.new_node2(ast, Token::DO, body, condition))
     }
     // port: IRFactory.TransformDispatcher#processElementGet
-    fn process_element_get(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_member_lookup_expression();
-        let operand = self.transform(ast, &tree.operand)?;
-        let member_expression = self.transform(ast, &tree.member_expression)?;
+    fn process_element_get(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_member_lookup_expression();
+        let operand = self.transform(ast, tree.operand)?;
+        let member_expression = self.transform(ast, tree.member_expression)?;
         Ok(self.new_node2(ast, Token::GETELEM, operand, member_expression))
     }
     // port: IRFactory.TransformDispatcher#processOptChainElementGet
-    fn process_opt_chain_element_get(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_opt_chain_element_get(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::OPTIONAL_CHAINING);
-        let tree = tree.as_optional_member_lookup_expression();
-        let operand = self.transform(ast, &tree.operand)?;
-        let member_expression = self.transform(ast, &tree.member_expression)?;
+        let tree = *self.arena.get(tree).as_optional_member_lookup_expression();
+        let operand = self.transform(ast, tree.operand)?;
+        let member_expression = self.transform(ast, tree.member_expression)?;
         let get_elem = self.new_node2(ast, Token::OPTCHAIN_GETELEM, operand, member_expression);
         get_elem.set_is_optional_chain_start(ast, tree.is_start_of_optional_chain);
         Ok(get_elem)
     }
     // port: IRFactory.TransformDispatcher#processEmptyStatement
-    fn process_empty_statement(&mut self, ast: &mut Ast, _tree: &ParseTree) -> P<NodeId> {
+    fn process_empty_statement(&mut self, ast: &mut Ast, _tree: Tree) -> P<NodeId> {
         Ok(self.new_node(ast, Token::EMPTY))
     }
     // port: IRFactory.TransformDispatcher#processExpressionStatement
-    fn process_expression_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_expression_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         let node = self.new_node(ast, Token::EXPR_RESULT);
-        let expression = self.transform(ast, &tree.as_expression_statement().expression)?;
+        let expression = self.arena.get(tree).as_expression_statement().expression;
+        let expression = self.transform(ast, expression)?;
         node.add_child_to_back(ast, expression);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processForInLoop
-    fn process_for_in_loop(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_for_in_statement();
-        let initializer = self.transform(ast, &tree.initializer)?;
-        let collection = self.transform(ast, &tree.collection)?;
-        let body = self.transform_block(ast, &tree.body)?;
+    fn process_for_in_loop(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_for_in_statement();
+        let initializer = self.transform(ast, tree.initializer)?;
+        let collection = self.transform(ast, tree.collection)?;
+        let body = self.transform_block(ast, tree.body)?;
         Ok(self.new_node3(ast, Token::FOR_IN, initializer, collection, body))
     }
     // port: IRFactory.TransformDispatcher#processForOf
-    fn process_for_of(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_for_of(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::FOR_OF);
-        let tree = tree.as_for_of_statement();
-        let initializer = self.transform(ast, &tree.initializer)?;
-        let collection = self.transform(ast, &tree.collection)?;
-        let body = self.transform_block(ast, &tree.body)?;
+        let tree = *self.arena.get(tree).as_for_of_statement();
+        let initializer = self.transform(ast, tree.initializer)?;
+        let collection = self.transform(ast, tree.collection)?;
+        let body = self.transform_block(ast, tree.body)?;
         Ok(self.new_node3(ast, Token::FOR_OF, initializer, collection, body))
     }
     // port: IRFactory.TransformDispatcher#processForAwaitOf
-    fn process_for_await_of(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_for_await_of(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::FOR_AWAIT_OF);
-        let tree = tree.as_for_await_of_statement();
-        let initializer = self.transform(ast, &tree.initializer)?;
-        let collection = self.transform(ast, &tree.collection)?;
-        let body = self.transform_block(ast, &tree.body)?;
+        let tree = *self.arena.get(tree).as_for_await_of_statement();
+        let initializer = self.transform(ast, tree.initializer)?;
+        let collection = self.transform(ast, tree.collection)?;
+        let body = self.transform_block(ast, tree.body)?;
         Ok(self.new_node3(ast, Token::FOR_AWAIT_OF, initializer, collection, body))
     }
     // port: IRFactory.TransformDispatcher#processForLoop
-    fn process_for_loop(&mut self, ast: &mut Ast, loop_node: &ParseTree) -> P<NodeId> {
-        let tree = loop_node.as_for_statement();
-        let initializer = self.transform_or_empty(ast, tree.initializer.as_deref(), loop_node)?;
-        let condition = self.transform_or_empty(ast, tree.condition.as_deref(), loop_node)?;
-        let increment = self.transform_or_empty(ast, tree.increment.as_deref(), loop_node)?;
+    fn process_for_loop(&mut self, ast: &mut Ast, loop_node: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(loop_node).as_for_statement();
+        let initializer = self.transform_or_empty(ast, tree.initializer, loop_node)?;
+        let condition = self.transform_or_empty(ast, tree.condition, loop_node)?;
+        let increment = self.transform_or_empty(ast, tree.increment, loop_node)?;
         let node = self.new_node3(ast, Token::FOR, initializer, condition, increment);
-        let body = self.transform_block(ast, &tree.body)?;
+        let body = self.transform_block(ast, tree.body)?;
         node.add_child_to_back(ast, body);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#transformOrEmpty(ParseTree, ParseTree)
-    fn transform_or_empty(
-        &mut self,
-        ast: &mut Ast,
-        tree: Option<&ParseTree>,
-        parent: &ParseTree,
-    ) -> P<NodeId> {
+    fn transform_or_empty(&mut self, ast: &mut Ast, tree: Option<Tree>, parent: Tree) -> P<NodeId> {
         match tree {
             None => {
                 let n = self.new_node(ast, Token::EMPTY);
@@ -1697,7 +1829,7 @@ impl<'a> IRFactory<'a> {
         &mut self,
         ast: &mut Ast,
         token: Option<&ParserToken>,
-        parent: &ParseTree,
+        parent: Tree,
     ) -> P<NodeId> {
         match token {
             None => {
@@ -1709,22 +1841,34 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processFunctionCall
-    fn process_function_call(&mut self, ast: &mut Ast, call_node: &ParseTree) -> P<NodeId> {
-        let call_node = call_node.as_call_expression();
-        let operand = self.transform(ast, &call_node.operand)?;
+    fn process_function_call(&mut self, ast: &mut Ast, call_node: Tree) -> P<NodeId> {
+        let call_node = *self.arena.get(call_node).as_call_expression();
+        let operand = self.transform(ast, call_node.operand)?;
         let node = self.new_node1(ast, Token::CALL, operand);
-        let arguments_tree = call_node.arguments.as_argument_list();
+        let arguments_tree = *self.arena.get(call_node.arguments).as_argument_list();
         node.set_trailing_comma(ast, arguments_tree.has_trailing_comma);
-        let zones = Self::get_end_of_arg_comment_zones(
-            &arguments_tree.arguments,
-            &arguments_tree.comma_positions,
-            &call_node.arguments.location.end,
-        );
-        let arg_count = 0; // Java intentionally never increments this counter for calls.
-        for child in &arguments_tree.arguments {
-            let child_node = self.transform(ast, child)?;
-            node.add_child_to_back(ast, child_node);
-            self.attach_possible_trailing_comments_for_arg(ast, child_node, &zones[arg_count]);
+        let args = self.arena.tree_list(arguments_tree.arguments);
+        if !args.is_empty() {
+            if self.closure_unaware_code_ranges.is_empty() && self.non_jsdoc_tracker.is_done() {
+                for &child in args {
+                    let child_node = self.transform(ast, child)?;
+                    node.add_child_to_back(ast, child_node);
+                }
+            } else {
+                // Rust-only (performance divergence): compute zone 0 in O(1) without allocating a Vec.
+                // Java intentionally never increments `argCount` for calls, so every argument uses zone 0.
+                let zone0 = self.end_of_arg_comment_zone(
+                    args,
+                    self.arena.pos_list(arguments_tree.comma_positions),
+                    self.arena.end(call_node.arguments),
+                    0,
+                );
+                for &child in args {
+                    let child_node = self.transform(ast, child)?;
+                    node.add_child_to_back(ast, child_node);
+                    self.attach_possible_trailing_comments_for_arg(ast, child_node, &zone0);
+                }
+            }
         }
         Self::annotate_calls(ast, node);
         Ok(node)
@@ -1759,30 +1903,25 @@ impl<'a> IRFactory<'a> {
             || n.is_opt_chain_get_elem(ast)
     }
     // port: IRFactory.TransformDispatcher#getEndOfArgCommentZones
-    fn get_end_of_arg_comment_zones(
+    #[inline]
+    fn end_of_arg_comment_zone(
+        &self,
         args: &[Tree],
         comma_positions: &[SourcePosition],
-        arg_list_end_position: &SourcePosition,
-    ) -> Vec<SourcePosition> {
-        let mut zones = Vec::new();
-        for (comma_count, arg) in args.iter().enumerate() {
-            if args.len() > comma_count + 1 {
-                let next_param = &args[comma_count + 1];
-                if next_param.location.start.line > arg.location.end.line {
-                    zones.push(SourcePosition::new(
-                        None,
-                        i32::MAX,
-                        arg.location.end.line,
-                        i32::MAX,
-                    ));
-                } else {
-                    zones.push(comma_positions[comma_count].clone());
-                }
+        arg_list_end_position: SourcePosition,
+        comma_count: usize,
+    ) -> SourcePosition {
+        if args.len() > comma_count + 1 {
+            let arg_end_line = self.arena.get(args[comma_count]).location.end_line;
+            let next_start_line = self.arena.get(args[comma_count + 1]).location.start_line;
+            if next_start_line > arg_end_line {
+                SourcePosition::new(None, i32::MAX, arg_end_line, i32::MAX)
             } else {
-                zones.push(arg_list_end_position.clone());
+                comma_positions[comma_count]
             }
+        } else {
+            arg_list_end_position
         }
-        zones
     }
     // port: IRFactory.TransformDispatcher#attachPossibleTrailingCommentsForArg
     fn attach_possible_trailing_comments_for_arg(
@@ -1796,12 +1935,18 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#attachPossibleTrailingComment
+    #[inline]
     fn attach_possible_trailing_comment(
         &mut self,
         ast: &mut Ast,
         node: NodeId,
         token_end: &SourcePosition,
     ) {
+        if self.config.js_doc_parsing_mode() != JsDocParsing::INCLUDE_ALL_COMMENTS
+            || self.non_jsdoc_tracker.is_done()
+        {
+            return;
+        }
         let next_line = SourcePosition::new(None, i32::MAX, token_end.line + 1, 0);
         if let Some(trailing_comment) =
             self.parse_trailing_non_jsdoc_comment_at(token_end, &next_line)
@@ -1828,7 +1973,7 @@ impl<'a> IRFactory<'a> {
             let new_start = SourcePosition::new(None, end.offset - 1, end.line - 1, 0);
             let newline_comment = NonJSDocComment::new(
                 new_start,
-                end.clone(),
+                *end,
                 Some(JsString::from("\n").concat(&last_comment.get_comment_string())),
             );
             last_child.set_trailing_non_jsdoc_comment(ast, Some(Arc::new(newline_comment)));
@@ -1850,8 +1995,8 @@ impl<'a> IRFactory<'a> {
         }
         comment.extend_from_slice(last_comment.get_comment_string().as_units());
         let mut all_comments = NonJSDocComment::new(
-            current_comment.get_start_position().clone(),
-            last_comment.get_end_position().clone(),
+            *current_comment.get_start_position(),
+            *last_comment.get_end_position(),
             Some(JsString::from_units(comment)),
         );
         all_comments.set_ends_as_line_comment(last_comment.is_ending_as_line_comment());
@@ -1859,13 +2004,14 @@ impl<'a> IRFactory<'a> {
         last_child.set_trailing_non_jsdoc_comment(ast, Some(Arc::new(all_comments)));
     }
     // port: IRFactory.TransformDispatcher#processOptChainFunctionCall
-    fn process_opt_chain_function_call(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_opt_chain_function_call(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::OPTIONAL_CHAINING);
-        let tree = tree.as_opt_chain_call_expression();
-        let operand = self.transform(ast, &tree.operand)?;
+        let tree = *self.arena.get(tree).as_opt_chain_call_expression();
+        let operand = self.transform(ast, tree.operand)?;
         let node = self.new_node1(ast, Token::OPTCHAIN_CALL, operand);
         node.set_trailing_comma(ast, tree.has_trailing_comma);
-        for child in &tree.arguments.as_argument_list().arguments {
+        let args = self.arena.get(tree.arguments).as_argument_list().arguments;
+        for &child in self.arena.tree_list(args) {
             let c = self.transform(ast, child)?;
             node.add_child_to_back(ast, c);
         }
@@ -1874,15 +2020,15 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processFunction
-    fn process_function(&mut self, ast: &mut Ast, function_tree: &ParseTree) -> P<NodeId> {
+    fn process_function(&mut self, ast: &mut Ast, function_tree: Tree) -> P<NodeId> {
         use function_declaration_tree::Kind;
-        let tree = function_tree.as_function_declaration();
+        let tree = *self.arena.get(function_tree).as_function_declaration();
         let is_declaration = tree.kind == Kind::DECLARATION;
         let is_member = tree.kind == Kind::MEMBER;
         let is_arrow = tree.kind == Kind::ARROW;
         let is_async = tree.is_async;
         let is_generator = tree.is_generator;
-        let is_signature = tree.function_body.type_ == ParseTreeType::EMPTY_STATEMENT;
+        let is_signature = self.arena.type_of(tree.function_body) == ParseTreeType::EMPTY_STATEMENT;
         let identifier_type = if tree.is_class_member {
             IdentifierType::CAN_BE_PRIVATE
         } else {
@@ -1903,15 +2049,15 @@ impl<'a> IRFactory<'a> {
         if is_generator && is_async {
             self.maybe_warn_for_feature(function_tree, Feature::ASYNC_GENERATORS);
         }
-        let new_name = if let Some(name) = &tree.name {
-            self.process_name_with_inline_comments(ast, name, identifier_type)
+        let new_name = if let Some(name) = tree.name {
+            self.process_name_with_inline_comments(ast, self.arena.token(name), identifier_type)
         } else {
             let new_name = if is_declaration || is_member {
                 self.error_reporter.error(
                     "unnamed function statement",
                     &self.source_name,
-                    Self::lineno(function_tree),
-                    Self::charno(function_tree),
+                    self.lineno(function_tree),
+                    self.charno(function_tree),
                 );
                 self.create_missing_name_node(ast)
             } else {
@@ -1925,9 +2071,9 @@ impl<'a> IRFactory<'a> {
             new_name.set_string(ast, "");
         }
         node.add_child_to_back(ast, new_name);
-        let params = self.transform(ast, &tree.formal_parameter_list)?;
+        let params = self.transform(ast, tree.formal_parameter_list)?;
         node.add_child_to_back(ast, params);
-        let mut body_node = self.transform(ast, &tree.function_body)?;
+        let mut body_node = self.transform(ast, tree.function_body)?;
         if !is_arrow && !is_signature && !body_node.is_block(ast) {
             check_state!(self.config.run_mode() == RunMode::KEEP_GOING);
             body_node = IR::block(ast);
@@ -1938,10 +2084,11 @@ impl<'a> IRFactory<'a> {
         node.set_is_arrow_function(ast, is_arrow);
         node.set_is_async_function(ast, is_async);
         node.put_boolean_prop(ast, NodeId::OPT_ES6_TYPED, tree.is_optional);
-        self.attach_possible_trailing_comment(ast, node, &function_tree.get_end());
+        let fn_end = self.arena.end(function_tree);
+        self.attach_possible_trailing_comment(ast, node, &fn_end);
         if is_member {
             self.set_source_info(ast, node, function_tree);
-            let name = required(tree.name.as_ref())?;
+            let name = self.arena.token(required(tree.name)?);
             let member = self.new_string_node_from_identifier(
                 ast,
                 Token::MEMBER_FUNCTION_DEF,
@@ -1957,11 +2104,12 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processField
-    fn process_field(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let field = tree.as_field_declaration();
+    fn process_field(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let field = *self.arena.get(tree).as_field_declaration();
+        let name = self.arena.token(field.name);
         self.maybe_warn_for_feature(
             tree,
-            if field.name.is_private_identifier() {
+            if name.is_private_identifier() {
                 Feature::PRIVATE_ELEMENTS
             } else {
                 Feature::PUBLIC_CLASS_FIELDS
@@ -1971,23 +2119,25 @@ impl<'a> IRFactory<'a> {
             ast,
             Token::MEMBER_FIELD_DEF,
             IdentifierType::CAN_BE_PRIVATE,
-            &field.name,
+            name,
         );
-        self.maybe_add_non_js_doc_comment(ast, node, &tree.get_start());
-        if let Some(initializer) = &field.initializer {
+        let start = self.arena.start(tree);
+        self.maybe_add_non_js_doc_comment(ast, node, &start);
+        if let Some(initializer) = field.initializer {
             let initializer = self.transform(ast, initializer)?;
             node.add_child_to_back(ast, initializer);
-            self.set_length(ast, node, &tree.location.start, &tree.location.end);
+            let loc = self.arena.get(tree).location;
+            node.set_length(ast, loc.end_offset - loc.start_offset);
         }
         node.put_boolean_prop(ast, NodeId::STATIC_MEMBER, field.is_static);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processComputedPropertyField
-    fn process_computed_property_field(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_computed_property_field(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::PUBLIC_CLASS_FIELDS);
-        let tree = tree.as_computed_property_field();
-        let key = self.transform(ast, &tree.property)?;
-        let node = if let Some(initializer) = &tree.initializer {
+        let tree = *self.arena.get(tree).as_computed_property_field();
+        let key = self.transform(ast, tree.property)?;
+        let node = if let Some(initializer) = tree.initializer {
             let initializer = self.transform(ast, initializer)?;
             self.new_node2(ast, Token::COMPUTED_FIELD_DEF, key, initializer)
         } else {
@@ -1997,20 +2147,28 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processFormalParameterList
-    fn process_formal_parameter_list(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let formal = tree.as_formal_parameter_list();
+    fn process_formal_parameter_list(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let formal = *self.arena.get(tree).as_formal_parameter_list();
         let params = self.new_node(ast, Token::PARAM_LIST);
         params.set_trailing_comma(ast, formal.has_trailing_comma);
         if !self.check_parameters(tree) {
             return Ok(params);
         }
-        let zones = Self::get_end_of_arg_comment_zones(
-            &formal.parameters,
-            &formal.comma_positions,
-            &tree.location.end,
-        );
-        for (arg_count, param) in formal.parameters.iter().enumerate() {
-            let param_node = match param.type_ {
+        let parameters = self.arena.tree_list(formal.parameters);
+        let check_arg_comments =
+            !self.closure_unaware_code_ranges.is_empty() || !self.non_jsdoc_tracker.is_done();
+        let comma_positions = if check_arg_comments {
+            self.arena.pos_list(formal.comma_positions)
+        } else {
+            &[]
+        };
+        let tree_end = if check_arg_comments {
+            self.arena.end(tree)
+        } else {
+            SourcePosition::new(None, 0, 0, 0)
+        };
+        for (arg_count, &param) in parameters.iter().enumerate() {
+            let param_node = match self.arena.type_of(param) {
                 ParseTreeType::DEFAULT_PARAMETER => self.process_default_parameter(ast, param)?,
                 ParseTreeType::ITER_REST => {
                     self.maybe_warn_for_feature(param, Feature::REST_PARAMETERS);
@@ -2018,11 +2176,15 @@ impl<'a> IRFactory<'a> {
                 }
                 _ => {
                     let param_node = self.transform_node_with_inline_comments(ast, param)?;
-                    self.attach_possible_trailing_comments_for_arg(
-                        ast,
-                        param_node,
-                        &zones[arg_count],
-                    );
+                    if check_arg_comments {
+                        let zone = self.end_of_arg_comment_zone(
+                            parameters,
+                            comma_positions,
+                            tree_end,
+                            arg_count,
+                        );
+                        self.attach_possible_trailing_comments_for_arg(ast, param_node, &zone);
+                    }
                     param_node
                 }
             };
@@ -2038,25 +2200,17 @@ impl<'a> IRFactory<'a> {
         Ok(params)
     }
     // port: IRFactory.TransformDispatcher#processDefaultParameter
-    fn process_default_parameter(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_default_parameter(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::DEFAULT_PARAMETERS);
-        let default = tree.as_default_parameter();
-        let target_tree = &default.lhs;
-        let target_node = if target_tree.type_ == ParseTreeType::IDENTIFIER_EXPRESSION {
-            self.process_name_with_inline_comments(
-                ast,
-                required(
-                    target_tree
-                        .as_identifier_expression()
-                        .identifier_token
-                        .as_ref(),
-                )?,
-                IdentifierType::STANDARD,
-            )
+        let default = *self.arena.get(tree).as_default_parameter();
+        let target_tree = default.lhs;
+        let target_node = if self.arena.type_of(target_tree) == ParseTreeType::IDENTIFIER_EXPRESSION
+        {
+            self.process_name_tree_with_inline_comments(ast, target_tree, IdentifierType::STANDARD)?
         } else {
             self.transform_node_with_inline_comments(ast, target_tree)?
         };
-        let default_value_expression = self.transform(ast, &default.default_value)?;
+        let default_value_expression = self.transform(ast, default.default_value)?;
         let default_value_node = self.new_node2(
             ast,
             Token::DEFAULT_VALUE,
@@ -2067,40 +2221,42 @@ impl<'a> IRFactory<'a> {
         Ok(default_value_node)
     }
     // port: IRFactory.TransformDispatcher#processIterRest
-    fn process_iter_rest(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let target =
-            self.transform_node_with_inline_comments(ast, &tree.as_iter_rest().assignment_target)?;
+    fn process_iter_rest(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let assignment_target = self.arena.get(tree).as_iter_rest().assignment_target;
+        let target = self.transform_node_with_inline_comments(ast, assignment_target)?;
         Ok(self.new_node1(ast, Token::ITER_REST, target))
     }
     // port: IRFactory.TransformDispatcher#processIterSpread
-    fn process_iter_spread(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_iter_spread(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::SPREAD_EXPRESSIONS);
-        let expression = self.transform(ast, &tree.as_iter_spread().expression)?;
+        let expression = self.arena.get(tree).as_iter_spread().expression;
+        let expression = self.transform(ast, expression)?;
         Ok(self.new_node1(ast, Token::ITER_SPREAD, expression))
     }
     // port: IRFactory.TransformDispatcher#processObjectSpread
-    fn process_object_spread(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_object_spread(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::OBJECT_LITERALS_WITH_SPREAD);
-        let expression = self.transform(ast, &tree.as_object_spread().expression)?;
+        let expression = self.arena.get(tree).as_object_spread().expression;
+        let expression = self.transform(ast, expression)?;
         Ok(self.new_node1(ast, Token::OBJECT_SPREAD, expression))
     }
     // port: IRFactory.TransformDispatcher#processIfStatement
-    fn process_if_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_if_statement();
+    fn process_if_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_if_statement();
         let node = self.new_node(ast, Token::IF);
-        let condition = self.transform(ast, &tree.condition)?;
+        let condition = self.transform(ast, tree.condition)?;
         node.add_child_to_back(ast, condition);
-        let if_clause = self.transform_block(ast, &tree.if_clause)?;
+        let if_clause = self.transform_block(ast, tree.if_clause)?;
         node.add_child_to_back(ast, if_clause);
-        if let Some(else_clause) = &tree.else_clause {
+        if let Some(else_clause) = tree.else_clause {
             let else_clause = self.transform_block(ast, else_clause)?;
             node.add_child_to_back(ast, else_clause);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#markBinaryExpressionFeatures
-    fn mark_binary_expression_features(&mut self, expr_node: &ParseTree) {
-        match expr_node.as_binary_operator().operator.type_ {
+    fn mark_binary_expression_features(&mut self, expr_node: Tree) {
+        match self.arena.get(expr_node).as_binary_operator().operator_type {
             TokenType::STAR_STAR | TokenType::STAR_STAR_EQUAL => {
                 self.maybe_warn_for_feature(expr_node, Feature::EXPONENT_OP)
             }
@@ -2118,21 +2274,25 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processBinaryExpression
-    fn process_binary_expression(&mut self, ast: &mut Ast, expr_node: &ParseTree) -> P<NodeId> {
-        let expr = expr_node.as_binary_operator();
+    fn process_binary_expression(&mut self, ast: &mut Ast, expr_node: Tree) -> P<NodeId> {
+        let expr = *self.arena.get(expr_node).as_binary_operator();
+        let right_loc = self.arena.get(expr.right).location;
         if self
             .jsdoc_tracker
-            .has_pending_comment_before(&expr.right.location.start)
+            .has_pending_comment_before_line_offset(right_loc.start_line, right_loc.start_offset)
             || self
                 .non_jsdoc_tracker
-                .has_pending_comment_before(&expr.right.location.start)
+                .has_pending_comment_before_line_offset(
+                    right_loc.start_line,
+                    right_loc.start_offset,
+                )
         {
             self.mark_binary_expression_features(expr_node);
             let left = self.transform_lhs_of_binary_tree(ast, expr_node)?;
-            let right = self.transform(ast, &expr.right)?;
+            let right = self.transform(ast, expr.right)?;
             Ok(self.new_node2(
                 ast,
-                Self::transform_binary_token_type(expr.operator.type_),
+                Self::transform_binary_token_type(expr.operator_type),
                 left,
                 right,
             ))
@@ -2141,22 +2301,18 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processBinaryExpressionHelper
-    fn process_binary_expression_helper(
-        &mut self,
-        ast: &mut Ast,
-        expr_tree: &ParseTree,
-    ) -> P<NodeId> {
+    fn process_binary_expression_helper(&mut self, ast: &mut Ast, expr_tree: Tree) -> P<NodeId> {
         let mut root = None;
         let mut current: Option<NodeId> = None;
         let mut expr_tree = Some(expr_tree);
         while let Some(tree) = expr_tree {
             self.mark_binary_expression_features(tree);
             let previous = current;
-            let expr = tree.as_binary_operator();
-            let right = self.transform(ast, &expr.right)?;
+            let expr = *self.arena.get(tree).as_binary_operator();
+            let right = self.transform(ast, expr.right)?;
             let n = self.new_node1(
                 ast,
-                Self::transform_binary_token_type(expr.operator.type_),
+                Self::transform_binary_token_type(expr.operator_type),
                 right,
             );
             current = Some(n);
@@ -2164,8 +2320,8 @@ impl<'a> IRFactory<'a> {
             if let Some(previous) = previous {
                 previous.add_child_to_front(ast, n);
             }
-            if expr.left.type_ == ParseTreeType::BINARY_OPERATOR {
-                expr_tree = Some(&expr.left);
+            if self.arena.type_of(expr.left) == ParseTreeType::BINARY_OPERATOR {
+                expr_tree = Some(expr.left);
             } else {
                 let left_node = self.transform_lhs_of_binary_tree(ast, tree)?;
                 n.add_child_to_front(ast, left_node);
@@ -2178,35 +2334,41 @@ impl<'a> IRFactory<'a> {
         Ok(root.unwrap())
     }
     // port: IRFactory.TransformDispatcher#transformLhsOfBinaryTree
-    fn transform_lhs_of_binary_tree(&mut self, ast: &mut Ast, expr_tree: &ParseTree) -> P<NodeId> {
-        let expr = expr_tree.as_binary_operator();
-        let lhs_of_in_is_private_id = expr.operator.type_ == TokenType::IN
-            && expr.left.type_ == ParseTreeType::IDENTIFIER_EXPRESSION
-            && required(
-                expr.left
-                    .as_identifier_expression()
-                    .identifier_token
-                    .as_ref(),
-            )?
-            .is_private_identifier();
-        let _decrement = self
-            .transform_dispatcher
-            .private_id_lhs_of_in_scope
-            .maybe_increment(lhs_of_in_is_private_id);
-        self.transform(ast, &expr.left)
+    fn transform_lhs_of_binary_tree(&mut self, ast: &mut Ast, expr_tree: Tree) -> P<NodeId> {
+        let expr = *self.arena.get(expr_tree).as_binary_operator();
+        let lhs_of_in_is_private_id = expr.operator_type == TokenType::IN
+            && self.arena.type_of(expr.left) == ParseTreeType::IDENTIFIER_EXPRESSION
+            && self
+                .arena
+                .ident(required(
+                    self.arena.get(expr.left).as_identifier_expression().ident,
+                )?)
+                .is_private_identifier();
+        if lhs_of_in_is_private_id {
+            self.transform_dispatcher
+                .private_id_lhs_of_in_scope
+                .increment();
+            let res = self.transform(ast, expr.left);
+            self.transform_dispatcher
+                .private_id_lhs_of_in_scope
+                .decrement();
+            res
+        } else {
+            self.transform(ast, expr.left)
+        }
     }
     // port: IRFactory.TransformDispatcher#processDebuggerStatement
-    fn process_debugger_statement(&mut self, ast: &mut Ast, _tree: &ParseTree) -> P<NodeId> {
+    fn process_debugger_statement(&mut self, ast: &mut Ast, _tree: Tree) -> P<NodeId> {
         Ok(self.new_node(ast, Token::DEBUGGER))
     }
     // port: IRFactory.TransformDispatcher#processThisExpression
-    fn process_this_expression(&mut self, ast: &mut Ast, _tree: &ParseTree) -> P<NodeId> {
+    fn process_this_expression(&mut self, ast: &mut Ast, _tree: Tree) -> P<NodeId> {
         Ok(self.new_node(ast, Token::THIS))
     }
     // port: IRFactory.TransformDispatcher#processLabeledStatement
-    fn process_labeled_statement(&mut self, ast: &mut Ast, label_tree: &ParseTree) -> P<NodeId> {
-        let tree = label_tree.as_labelled_statement();
-        let statement = self.transform(ast, &tree.statement)?;
+    fn process_labeled_statement(&mut self, ast: &mut Ast, label_tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(label_tree).as_labelled_statement();
+        let statement = self.transform(ast, tree.statement)?;
         if statement.is_function(ast)
             || statement.is_class(ast)
             || statement.is_let(ast)
@@ -2215,29 +2377,28 @@ impl<'a> IRFactory<'a> {
             self.error_reporter.error(
                 "Lexical declarations are only allowed at top level or inside a block.",
                 &self.source_name,
-                Self::lineno(label_tree),
-                Self::charno(label_tree),
+                self.lineno(label_tree),
+                self.charno(label_tree),
             );
             return Ok(statement);
         }
-        let name = self.transform_label_name(ast, required(tree.name.as_ref())?);
+        let name = self.transform_label_name(ast, self.arena.token(required(tree.name)?));
         Ok(self.new_node2(ast, Token::LABEL, name, statement))
     }
     // port: IRFactory.TransformDispatcher#processName(IdentifierExpressionTree, IdentifierType)
     fn process_name_tree(
         &mut self,
         ast: &mut Ast,
-        name_node: &ParseTree,
+        name_node: Tree,
         identifier_type: IdentifierType,
     ) -> P<NodeId> {
-        self.process_name(
+        let tree = self.arena.get(name_node);
+        let ident = self
+            .arena
+            .ident(required(tree.as_identifier_expression().ident)?);
+        self.process_name_parts(
             ast,
-            required(
-                name_node
-                    .as_identifier_expression()
-                    .identifier_token
-                    .as_ref(),
-            )?,
+            IdentParts::from_ident(ident, tree.location),
             Token::NAME,
             identifier_type,
         )
@@ -2250,30 +2411,69 @@ impl<'a> IRFactory<'a> {
         output: Token,
         identifier_type: IdentifierType,
     ) -> P<NodeId> {
-        let comment = self.parse_non_jsdoc_comment_at(&token.get_start(), true);
-        let node = self.new_string_node_from_identifier(ast, output, identifier_type, token);
+        self.process_name_parts(ast, IdentParts::from_token(token), output, identifier_type)
+    }
+    fn process_name_parts(
+        &mut self,
+        ast: &mut Ast,
+        ident: IdentParts<'_>,
+        output: Token,
+        identifier_type: IdentifierType,
+    ) -> P<NodeId> {
+        let comment = if !self.closure_unaware_code_ranges.is_empty()
+            || self
+                .non_jsdoc_tracker
+                .has_pending_comment_before_line_offset(
+                    ident.loc.start_line,
+                    ident.loc.start_offset,
+                ) {
+            let start = ident.loc.start_position(None);
+            self.parse_non_jsdoc_comment_at(&start, true)
+        } else {
+            None
+        };
+        let node = self.new_string_node_from_ident_parts(ast, output, identifier_type, ident);
         if output == Token::NAME {
-            self.maybe_warn_reserved_keyword(token);
-            if let Some(info) = self.parse_jsdoc_info_on_token(ast, token) {
-                node.set_jsdoc_info(ast, Some(info));
+            self.maybe_warn_reserved_keyword(ident);
+            if self.jsdoc_tracker.has_pending_comment_before_line_offset(
+                ident.loc.start_line,
+                ident.loc.start_offset,
+            ) {
+                let jsdoc = self
+                    .get_jsdoc_comment_at_line_offset(ident.loc.start_line, ident.loc.start_offset);
+                if let Some(info) = self.parse_jsdoc_info_from(ast, jsdoc) {
+                    node.set_jsdoc_info(ast, Some(info));
+                }
             }
         }
         if let Some(comment) = comment {
             node.set_non_jsdoc_comment(ast, Some(comment));
         }
-        self.set_source_info_token(ast, node, token);
+        self.set_source_info_range(ast, node, ident.loc);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processString
     fn process_string(&mut self, ast: &mut Ast, token: &ParserToken) -> P<NodeId> {
         check_argument!(token.type_ == TokenType::STRING);
-        let comment = self.parse_non_jsdoc_comment_at(&token.get_start(), true);
-        let value = self.normalize_string(token, false)?;
+        self.process_string_at(ast, CompactRange::from_source_range(token.location))
+    }
+    fn process_string_at(&mut self, ast: &mut Ast, loc: CompactRange) -> P<NodeId> {
+        let comment = if !self.closure_unaware_code_ranges.is_empty()
+            || self
+                .non_jsdoc_tracker
+                .has_pending_comment_before_line_offset(loc.start_line, loc.start_offset)
+        {
+            let start = loc.start_position(None);
+            self.parse_non_jsdoc_comment_at(&start, true)
+        } else {
+            None
+        };
+        let value = self.normalize_string_at(loc, None)?;
         let node = self.new_string_node(ast, Token::STRINGLIT, value);
         if let Some(comment) = comment {
             node.set_non_jsdoc_comment(ast, Some(comment));
         }
-        self.set_source_info_token(ast, node, token);
+        self.set_source_info_range(ast, node, loc);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processTemplateLiteralToken
@@ -2286,30 +2486,30 @@ impl<'a> IRFactory<'a> {
                 | TokenType::TEMPLATE_TAIL
         ));
         let template = token.as_template_literal();
+        let loc = CompactRange::from_source_range(token.location);
         let cooked = if template.has_error() {
             None
         } else {
-            Some(self.normalize_string(token, true)?)
+            Some(self.normalize_string_at(loc, Some(&template.literal.value))?)
         };
         let node = self.new_template_lit_string_node(ast, cooked, template.literal.value.clone());
-        self.set_source_info_token(ast, node, token);
+        self.set_source_info_range(ast, node, loc);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processNameWithInlineComments(IdentifierExpressionTree, IdentifierType)
     fn process_name_tree_with_inline_comments(
         &mut self,
         ast: &mut Ast,
-        expression: &ParseTree,
+        expression: Tree,
         identifier_type: IdentifierType,
     ) -> P<NodeId> {
-        Ok(self.process_name_with_inline_comments(
+        let tree = self.arena.get(expression);
+        let ident = self
+            .arena
+            .ident(required(tree.as_identifier_expression().ident)?);
+        Ok(self.process_name_parts_with_inline_comments(
             ast,
-            required(
-                expression
-                    .as_identifier_expression()
-                    .identifier_token
-                    .as_ref(),
-            )?,
+            IdentParts::from_ident(ident, tree.location),
             identifier_type,
         ))
     }
@@ -2320,17 +2520,30 @@ impl<'a> IRFactory<'a> {
         token: &ParserToken,
         identifier_type: IdentifierType,
     ) -> NodeId {
-        let info = self.parse_inline_jsdoc_at(ast, &token.get_start());
-        let comment = self.parse_non_jsdoc_comment_at(&token.get_start(), false);
-        self.maybe_warn_reserved_keyword(token);
-        let node = self.new_string_node_from_identifier(ast, Token::NAME, identifier_type, token);
+        self.process_name_parts_with_inline_comments(
+            ast,
+            IdentParts::from_token(token),
+            identifier_type,
+        )
+    }
+    fn process_name_parts_with_inline_comments(
+        &mut self,
+        ast: &mut Ast,
+        ident: IdentParts<'_>,
+        identifier_type: IdentifierType,
+    ) -> NodeId {
+        let start = ident.loc.start_position(None);
+        let info = self.parse_inline_jsdoc_at(ast, &start);
+        let comment = self.parse_non_jsdoc_comment_at(&start, false);
+        self.maybe_warn_reserved_keyword(ident);
+        let node = self.new_string_node_from_ident_parts(ast, Token::NAME, identifier_type, ident);
         if let Some(info) = info {
             node.set_jsdoc_info(ast, Some(info));
         }
         if let Some(comment) = comment {
             node.set_non_jsdoc_comment(ast, Some(comment));
         }
-        self.set_source_info_token(ast, node, token);
+        self.set_source_info_range(ast, node, ident.loc);
         node
     }
     // port: IRFactory.TransformDispatcher#maybeWarnKeywordProperty
@@ -2338,7 +2551,7 @@ impl<'a> IRFactory<'a> {
         if self.current_file_is_externs {
             return;
         }
-        if !TokenStream::is_keyword(&node.get_string(ast)) {
+        if !TokenStream::is_keyword(node.get_string_ref(ast)) {
             return;
         }
         self.features = self.features.with(Feature::KEYWORDS_AS_PROPERTIES);
@@ -2352,14 +2565,14 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#maybeWarnReservedKeyword
-    fn maybe_warn_reserved_keyword(&mut self, token: &ParserToken) {
-        let identifier = token.get_maybe_private_value();
+    fn maybe_warn_reserved_keyword(&mut self, ident: IdentParts<'_>) {
+        let identifier = ident.value;
         let mut is_identifier = false;
         if TokenStream::is_keyword(identifier) {
             self.features = self.features.with(Feature::ES3_KEYWORDS_AS_IDENTIFIERS);
             is_identifier = self.config.language_mode() == LanguageMode::ECMASCRIPT3;
         }
-        if token.is_keyword()
+        if ident.is_keyword
             && self
                 .reserved_keywords
                 .is_some_and(|keywords| keywords.iter().any(|s| identifier == s))
@@ -2371,19 +2584,20 @@ impl<'a> IRFactory<'a> {
             self.error_reporter.error(
                 "identifier is a reserved word",
                 &self.source_name,
-                Self::lineno_token(token),
-                Self::charno_token(token),
+                ident.loc.start_line + 1,
+                ident.loc.start_column,
             );
         }
     }
     // port: IRFactory.TransformDispatcher#processNewExpression
-    fn process_new_expression(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_new_expression();
-        let operand = self.transform(ast, &tree.operand)?;
+    fn process_new_expression(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_new_expression();
+        let operand = self.transform(ast, tree.operand)?;
         let node = self.new_node1(ast, Token::NEW, operand);
         node.set_trailing_comma(ast, tree.has_trailing_comma);
-        if let Some(args) = &tree.arguments {
-            for arg in &args.as_argument_list().arguments {
+        if let Some(args) = tree.arguments {
+            let args = self.arena.get(args).as_argument_list().arguments;
+            for &arg in self.arena.tree_list(args) {
                 let arg = self.transform(ast, arg)?;
                 node.add_child_to_back(ast, arg);
             }
@@ -2391,39 +2605,46 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processNumberLiteral
-    fn process_number_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let value = self.normalize_number(&tree.as_literal_expression().literal_token)?;
+    fn process_number_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let t = self.arena.get(tree);
+        let loc = t.location;
+        let has_sep = t.as_literal_expression().has_numeric_separator;
+        let value = self.normalize_number_at(loc, has_sep)?;
         let number = self.new_number_node(ast, value);
-        self.set_source_info(ast, number, tree);
+        self.set_source_info_range(ast, number, loc);
         Ok(number)
     }
     // port: IRFactory.TransformDispatcher#processBigIntLiteral
-    fn process_big_int_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_big_int_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::BIGINT);
-        let value = self.normalize_big_int(&tree.as_literal_expression().literal_token)?;
+        let t = self.arena.get(tree);
+        let loc = t.location;
+        let has_sep = t.as_literal_expression().has_numeric_separator;
+        let value = self.normalize_big_int_at(loc, has_sep)?;
         let bigint = self.new_big_int_node(ast, value);
-        self.set_source_info(ast, bigint, tree);
+        self.set_source_info_range(ast, bigint, loc);
         Ok(bigint)
     }
     // port: IRFactory.TransformDispatcher#processObjectLiteral
-    fn process_object_literal(&mut self, ast: &mut Ast, obj_tree: &ParseTree) -> P<NodeId> {
-        let tree = obj_tree.as_object_literal_expression();
+    fn process_object_literal(&mut self, ast: &mut Ast, obj_tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(obj_tree).as_object_literal_expression();
         let node = self.new_node(ast, Token::OBJECTLIT);
         node.set_trailing_comma(ast, tree.has_trailing_comma);
         let mut maybe_warn = false;
-        for el in &tree.property_name_and_values {
-            if el.type_ == ParseTreeType::DEFAULT_PARAMETER {
-                self.error_reporter.error(
-                    "Default value cannot appear at top level of an object literal.",
-                    &self.source_name,
-                    Self::lineno(el),
-                    0,
-                );
-                continue;
-            } else if el.type_ == ParseTreeType::GET_ACCESSOR && self.maybe_report_getter(el) {
-                continue;
-            } else if el.type_ == ParseTreeType::SET_ACCESSOR && self.maybe_report_setter(el) {
-                continue;
+        for &el in self.arena.tree_list(tree.property_name_and_values) {
+            match self.arena.type_of(el) {
+                ParseTreeType::DEFAULT_PARAMETER => {
+                    self.error_reporter.error(
+                        "Default value cannot appear at top level of an object literal.",
+                        &self.source_name,
+                        self.lineno(el),
+                        0,
+                    );
+                    continue;
+                }
+                ParseTreeType::GET_ACCESSOR if self.maybe_report_getter(el) => continue,
+                ParseTreeType::SET_ACCESSOR if self.maybe_report_setter(el) => continue,
+                _ => {}
             }
             let key = self.transform(ast, el)?;
             if !key.is_computed_prop(ast)
@@ -2444,36 +2665,37 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processComputedPropertyDefinition
-    fn process_computed_property_definition(
-        &mut self,
-        ast: &mut Ast,
-        tree: &ParseTree,
-    ) -> P<NodeId> {
+    fn process_computed_property_definition(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::COMPUTED_PROPERTIES);
-        let tree = tree.as_computed_property_definition();
-        let property = self.transform(ast, &tree.property)?;
-        let value = self.transform(ast, &tree.value)?;
+        let tree = *self.arena.get(tree).as_computed_property_definition();
+        let property = self.transform(ast, tree.property)?;
+        let value = self.transform(ast, tree.value)?;
         Ok(self.new_node2(ast, Token::COMPUTED_PROP, property, value))
     }
     // port: IRFactory.TransformDispatcher#processComputedPropertyMethod
-    fn process_computed_property_method(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_computed_property_method(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::COMPUTED_PROPERTIES);
-        let tree = tree.as_computed_property_method();
-        let property = self.transform(ast, &tree.property)?;
-        let method = self.transform(ast, &tree.method)?;
+        let tree = *self.arena.get(tree).as_computed_property_method();
+        let property = self.transform(ast, tree.property)?;
+        let method = self.transform(ast, tree.method)?;
         let n = self.new_node2(ast, Token::COMPUTED_PROP, property, method);
         n.put_boolean_prop(ast, NodeId::COMPUTED_PROP_METHOD, true);
-        if tree.method.as_function_declaration().is_static {
+        if self
+            .arena
+            .get(tree.method)
+            .as_function_declaration()
+            .is_static
+        {
             n.set_static_member(ast, true);
         }
         Ok(n)
     }
     // port: IRFactory.TransformDispatcher#processComputedPropertyGetter
-    fn process_computed_property_getter(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_computed_property_getter(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::COMPUTED_PROPERTIES);
-        let tree = tree.as_computed_property_getter();
-        let key = self.transform(ast, &tree.property)?;
-        let body = self.transform(ast, &tree.body)?;
+        let tree = *self.arena.get(tree).as_computed_property_getter();
+        let key = self.transform(ast, tree.property)?;
+        let body = self.transform(ast, tree.body)?;
         let name = IR::name(ast, "");
         let params = IR::param_list(ast, &[]);
         let function = IR::function(ast, name, params, body);
@@ -2484,13 +2706,13 @@ impl<'a> IRFactory<'a> {
         Ok(n)
     }
     // port: IRFactory.TransformDispatcher#processComputedPropertySetter
-    fn process_computed_property_setter(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_computed_property_setter(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::COMPUTED_PROPERTIES);
-        let tree = tree.as_computed_property_setter();
-        let key = self.transform(ast, &tree.property)?;
-        let params = self.process_formal_parameter_list(ast, &tree.parameter)?;
-        self.set_source_info(ast, params, &tree.parameter);
-        let body = self.transform(ast, &tree.body)?;
+        let tree = *self.arena.get(tree).as_computed_property_setter();
+        let key = self.transform(ast, tree.property)?;
+        let params = self.process_formal_parameter_list(ast, tree.parameter)?;
+        self.set_source_info(ast, params, tree.parameter);
+        let body = self.transform(ast, tree.body)?;
         let name = IR::name(ast, "");
         let function = IR::function(ast, name, params, body);
         function.srcref_tree_if_missing(ast, body);
@@ -2500,8 +2722,8 @@ impl<'a> IRFactory<'a> {
         Ok(n)
     }
     // port: IRFactory.TransformDispatcher#processGetAccessor
-    fn process_get_accessor(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_get_accessor();
+    fn process_get_accessor(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_get_accessor();
         let identifier_type = if tree.is_class_member {
             IdentifierType::CAN_BE_PRIVATE
         } else {
@@ -2509,61 +2731,59 @@ impl<'a> IRFactory<'a> {
         };
         let key = self.process_object_lit_key(
             ast,
-            Some(&tree.property_name),
+            Some(self.arena.token(tree.property_name)),
             Token::GETTER_DEF,
             identifier_type,
         )?;
-        let body = self.transform(ast, &tree.body)?;
+        let body = self.transform(ast, tree.body)?;
         let dummy_name = self.new_string_node(ast, Token::NAME, "");
-        self.set_source_info(ast, dummy_name, &tree.body);
+        self.set_source_info(ast, dummy_name, tree.body);
         let param_list = self.new_node(ast, Token::PARAM_LIST);
-        self.set_source_info(ast, param_list, &tree.body);
+        self.set_source_info(ast, param_list, tree.body);
         let value = self.new_node3(ast, Token::FUNCTION, dummy_name, param_list, body);
-        self.set_source_info(ast, value, &tree.body);
+        self.set_source_info(ast, value, tree.body);
         key.add_child_to_front(ast, value);
         key.set_static_member(ast, tree.is_static);
         Ok(key)
     }
     // port: IRFactory.TransformDispatcher#processSetAccessor
-    fn process_set_accessor(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_set_accessor();
+    fn process_set_accessor(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_set_accessor();
         let identifier_type = if tree.is_class_member {
             IdentifierType::CAN_BE_PRIVATE
         } else {
             IdentifierType::STANDARD
         };
-        let key = self.process_object_lit_key(
-            ast,
-            Some(&tree.property_name),
-            Token::SETTER_DEF,
-            identifier_type,
-        )?;
-        let param_list = self.process_formal_parameter_list(ast, &tree.parameter)?;
-        self.set_source_info(ast, param_list, &tree.parameter);
-        let body = self.transform(ast, &tree.body)?;
+        let prop_name = self.arena.token(tree.property_name);
+        let key =
+            self.process_object_lit_key(ast, Some(prop_name), Token::SETTER_DEF, identifier_type)?;
+        let param_list = self.process_formal_parameter_list(ast, tree.parameter)?;
+        self.set_source_info(ast, param_list, tree.parameter);
+        let body = self.transform(ast, tree.body)?;
         let dummy_name = self.new_string_node(ast, Token::NAME, "");
-        self.set_source_info_token(ast, dummy_name, &tree.property_name);
+        self.set_source_info_token(ast, dummy_name, prop_name);
         let value = self.new_node3(ast, Token::FUNCTION, dummy_name, param_list, body);
-        self.set_source_info(ast, value, &tree.body);
+        self.set_source_info(ast, value, tree.body);
         key.add_child_to_front(ast, value);
         key.set_static_member(ast, tree.is_static);
         Ok(key)
     }
     // port: IRFactory.TransformDispatcher#processPropertyNameAssignment
-    fn process_property_name_assignment(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_property_name_assignment();
+    fn process_property_name_assignment(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_property_name_assignment();
+        let name = self.arena.token(tree.name);
         let key = self.process_object_lit_key(
             ast,
-            Some(&tree.name),
+            Some(name),
             Token::STRING_KEY,
             IdentifierType::STANDARD,
         )?;
-        if let Some(value) = &tree.value {
+        if let Some(value) = tree.value {
             let value = self.transform(ast, value)?;
             key.add_child_to_front(ast, value);
         } else {
             let value = self.new_string_node(ast, Token::NAME, key.get_string(ast));
-            self.maybe_add_non_js_doc_comment(ast, value, &tree.name.get_start());
+            self.maybe_add_non_js_doc_comment(ast, value, &name.get_start());
             value.srcref(ast, key);
             key.set_shorthand_property(ast, true);
             key.add_child_to_front(ast, value);
@@ -2571,59 +2791,80 @@ impl<'a> IRFactory<'a> {
         Ok(key)
     }
     // port: IRFactory.TransformDispatcher#checkParenthesizedExpression
-    fn check_parenthesized_expression(&mut self, expr_node: &ParseTree) {
-        let expression = &expr_node.as_paren_expression().expression;
-        if expression.type_ == ParseTreeType::COMMA_EXPRESSION {
-            let last_child = expression.as_comma_expression().expressions.last().unwrap();
-            if last_child.type_ == ParseTreeType::ITER_REST {
+    fn check_parenthesized_expression(&mut self, expr_node: Tree) {
+        let expression = self.arena.get(expr_node).as_paren_expression().expression;
+        if self.arena.type_of(expression) == ParseTreeType::COMMA_EXPRESSION {
+            let exprs = self.arena.get(expression).as_comma_expression().expressions;
+            let last_child = *self.arena.tree_list(exprs).last().unwrap();
+            if self.arena.type_of(last_child) == ParseTreeType::ITER_REST {
                 self.error_reporter.error(
                     "A rest parameter must be in a parameter list.",
                     &self.source_name,
-                    Self::lineno(last_child),
-                    Self::charno(last_child),
+                    self.lineno(last_child),
+                    self.charno(last_child),
                 );
             }
         }
     }
     // port: IRFactory.TransformDispatcher#processParenthesizedExpression
-    fn process_parenthesized_expression(
-        &mut self,
-        ast: &mut Ast,
-        expr_node: &ParseTree,
-    ) -> P<NodeId> {
+    fn process_parenthesized_expression(&mut self, ast: &mut Ast, expr_node: Tree) -> P<NodeId> {
         self.check_parenthesized_expression(expr_node);
-        let expr = self.transform(ast, &expr_node.as_paren_expression().expression)?;
+        let expression = self.arena.get(expr_node).as_paren_expression().expression;
+        let expr = self.transform(ast, expression)?;
         expr.set_is_parenthesized(ast, true);
         Ok(expr)
     }
     // port: IRFactory.TransformDispatcher#processPropertyGet
-    fn process_property_get(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let get_node = tree.as_member_expression();
-        let left_child = self.transform(ast, &get_node.operand)?;
-        let Some(prop_name) = &get_node.member_name else {
+    fn process_property_get(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let t = self.arena.get(tree);
+        let tree_loc = t.location;
+        let get_node = *t.as_member_expression();
+        let left_child = self.transform(ast, get_node.operand)?;
+        let Some(prop_name_id) = get_node.member_name else {
             return Ok(left_child);
+        };
+        let prop_ident = self.arena.ident(prop_name_id);
+        let prop_loc = CompactRange {
+            start_offset: get_node.name_start_offset,
+            start_line: get_node.name_start_line,
+            start_column: get_node.name_start_column,
+            end_offset: tree_loc.end_offset,
+            end_line: tree_loc.end_line,
+            end_column: tree_loc.end_column,
         };
         let identifier_type = if left_child.is_super(ast) {
             IdentifierType::STANDARD
         } else {
             IdentifierType::CAN_BE_PRIVATE
         };
-        let get_prop =
-            self.new_string_node_from_identifier(ast, Token::GETPROP, identifier_type, prop_name);
-        self.maybe_add_non_js_doc_comment(ast, get_prop, &prop_name.get_start());
+        let get_prop = self.new_string_node_from_ident_parts(
+            ast,
+            Token::GETPROP,
+            identifier_type,
+            IdentParts::from_ident(prop_ident, prop_loc),
+        );
+        if !self.closure_unaware_code_ranges.is_empty()
+            || self
+                .non_jsdoc_tracker
+                .has_pending_comment_before_line_offset(prop_loc.start_line, prop_loc.start_offset)
+        {
+            let start = prop_loc.start_position(None);
+            self.maybe_add_non_js_doc_comment(ast, get_prop, &start);
+        }
         get_prop.add_child_to_back(ast, left_child);
-        self.set_source_info_token(ast, get_prop, prop_name);
+        self.set_source_info_range(ast, get_prop, prop_loc);
         self.maybe_warn_keyword_property(ast, get_prop);
         Ok(get_prop)
     }
     // port: IRFactory.TransformDispatcher#processOptChainPropertyGet
-    fn process_opt_chain_property_get(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_opt_chain_property_get(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::OPTIONAL_CHAINING);
-        let get_node = tree.as_optional_member_expression();
-        let left_child = self.transform(ast, &get_node.operand)?;
-        let Some(prop_name) = &get_node.member_name else {
+        let get_node = *self.arena.get(tree).as_optional_member_expression();
+        let left_child = self.transform(ast, get_node.operand)?;
+        let Some(prop_name_id) = get_node.member_name else {
             return Ok(left_child);
         };
+        let prop_name = self.arena.token(prop_name_id);
         let identifier_type = if left_child.is_super(ast) {
             IdentifierType::STANDARD
         } else {
@@ -2643,31 +2884,34 @@ impl<'a> IRFactory<'a> {
         Ok(get_prop)
     }
     // port: IRFactory.TransformDispatcher#processRegExpLiteral
-    fn process_reg_exp_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let token = &tree.as_literal_expression().literal_token;
-        let raw_regex = &token.as_literal().value;
-        let last_slash = raw_regex.last_index_of_char(b'/' as u16);
-        let flags = raw_regex.substring_from((last_slash + 1) as usize);
+    fn process_reg_exp_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let loc = self.arena.get(tree).location;
+        let raw_units = self.range_source_units(loc);
+        let last_slash = raw_units
+            .iter()
+            .rposition(|&c| c == u16::from(b'/'))
+            .expect("regex slash");
+        let flags = JsString::from_slice(&raw_units[last_slash + 1..]);
+        let body = Self::normalize_regex(raw_units, last_slash, &flags);
         self.validate_reg_exp_flags(tree, &flags);
-        let literal_string_node =
-            self.new_string_literal_node(ast, Self::normalize_regex(token, &flags));
-        self.set_source_info_token(ast, literal_string_node, token);
+        let literal_string_node = self.new_string_literal_node(ast, body);
+        self.set_source_info_range(ast, literal_string_node, loc);
         let node = self.new_node1(ast, Token::REGEXP, literal_string_node);
         if !flags.is_empty() {
             let flags_node = self.new_string_literal_node(ast, flags);
-            self.set_source_info_token(ast, flags_node, token);
+            self.set_source_info_range(ast, flags_node, loc);
             node.add_child_to_back(ast, flags_node);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#validateRegExpFlags
-    fn validate_reg_exp_flags(&mut self, tree: &ParseTree, flags: &JsString) {
+    fn validate_reg_exp_flags(&mut self, tree: Tree, flags: &JsString) {
         if flags.index_of_char(b'u' as u16) != -1 && flags.index_of_char(b'v' as u16) != -1 {
             self.error_reporter.error(
                 "Invalid RegExp flags: cannot specify both 'u' and 'v'",
                 &self.source_name,
-                Self::lineno(tree),
-                Self::charno(tree),
+                self.lineno(tree),
+                self.charno(tree),
             );
         }
         for &flag in flags.as_units() {
@@ -2695,38 +2939,39 @@ impl<'a> IRFactory<'a> {
                         .concat(&JsString::from_units(vec![flag]))
                         .concat(&"'".into()),
                     &self.source_name,
-                    Self::lineno(tree),
-                    Self::charno(tree),
+                    self.lineno(tree),
+                    self.charno(tree),
                 ),
             }
         }
     }
     // port: IRFactory.TransformDispatcher#processReturnStatement
-    fn process_return_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_return_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         let node = self.new_node(ast, Token::RETURN);
-        if let Some(expression) = &tree.as_return_statement().expression {
+        if let Some(expression) = self.arena.get(tree).as_return_statement().expression {
             let n = self.transform(ast, expression)?;
             node.add_child_to_back(ast, n);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processStringLiteral
-    fn process_string_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        self.process_string(ast, &tree.as_literal_expression().literal_token)
+    fn process_string_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let loc = self.arena.get(tree).location;
+        self.process_string_at(ast, loc)
     }
     // port: IRFactory.TransformDispatcher#processTemplateLiteral
-    fn process_template_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_template_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::TEMPLATE_LITERALS);
         let template_lit_node = self.new_node(ast, Token::TEMPLATELIT);
         self.set_source_info(ast, template_lit_node, tree);
-        let tree = tree.as_template_literal_expression();
-        let node = if let Some(operand) = &tree.operand {
+        let tree = *self.arena.get(tree).as_template_literal_expression();
+        let node = if let Some(operand) = tree.operand {
             let operand = self.transform(ast, operand)?;
             self.new_node2(ast, Token::TAGGED_TEMPLATELIT, operand, template_lit_node)
         } else {
             template_lit_node
         };
-        for child in &tree.elements {
+        for &child in self.arena.tree_list(tree.elements) {
             let child = self.transform(ast, child)?;
             template_lit_node.add_child_to_back(ast, child);
         }
@@ -2736,23 +2981,25 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processTemplateLiteralPortion
-    fn process_template_literal_portion(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        self.process_template_literal_token(ast, &tree.as_template_literal_portion().value)
+    fn process_template_literal_portion(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let value = self.arena.get(tree).as_template_literal_portion().value;
+        self.process_template_literal_token(ast, self.arena.token(value))
     }
     // port: IRFactory.TransformDispatcher#processTemplateSubstitution
-    fn process_template_substitution(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let expression = self.transform(ast, &tree.as_template_substitution().expression)?;
+    fn process_template_substitution(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let expression = self.arena.get(tree).as_template_substitution().expression;
+        let expression = self.transform(ast, expression)?;
         Ok(self.new_node1(ast, Token::TEMPLATELIT_SUB, expression))
     }
     // port: IRFactory.TransformDispatcher#processSwitchCase
-    fn process_switch_case(&mut self, ast: &mut Ast, case_node: &ParseTree) -> P<NodeId> {
-        let tree = case_node.as_case_clause();
-        let expr = self.transform(ast, &tree.expression)?;
+    fn process_switch_case(&mut self, ast: &mut Ast, case_node: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(case_node).as_case_clause();
+        let expr = self.transform(ast, tree.expression)?;
         let node = self.new_node1(ast, Token::CASE, expr);
         let block = self.new_node(ast, Token::BLOCK);
         block.set_is_added_block(ast, true);
         self.set_source_info(ast, block, case_node);
-        for child in &tree.statements {
+        for &child in self.arena.tree_list(tree.statements) {
             let n = self.transform(ast, child)?;
             block.add_child_to_back(ast, n);
         }
@@ -2760,12 +3007,13 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processSwitchDefault
-    fn process_switch_default(&mut self, ast: &mut Ast, case_node: &ParseTree) -> P<NodeId> {
+    fn process_switch_default(&mut self, ast: &mut Ast, case_node: Tree) -> P<NodeId> {
         let node = self.new_node(ast, Token::DEFAULT_CASE);
         let block = self.new_node(ast, Token::BLOCK);
         block.set_is_added_block(ast, true);
         self.set_source_info(ast, block, case_node);
-        for child in &case_node.as_default_clause().statements {
+        let statements = self.arena.get(case_node).as_default_clause().statements;
+        for &child in self.arena.tree_list(statements) {
             let n = self.transform(ast, child)?;
             block.add_child_to_back(ast, n);
         }
@@ -2773,69 +3021,71 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processSwitchStatement
-    fn process_switch_statement(&mut self, ast: &mut Ast, statement_node: &ParseTree) -> P<NodeId> {
-        let tree = statement_node.as_switch_statement();
-        let expression = self.transform(ast, &tree.expression)?;
+    fn process_switch_statement(&mut self, ast: &mut Ast, statement_node: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(statement_node).as_switch_statement();
+        let expression = self.transform(ast, tree.expression)?;
         let node = self.new_node1(ast, Token::SWITCH, expression);
         let switch_body = self.new_node(ast, Token::SWITCH_BODY);
         self.set_source_info(ast, switch_body, statement_node);
         node.add_child_to_back(ast, switch_body);
-        for child in &tree.case_clauses {
+        for &child in self.arena.tree_list(tree.case_clauses) {
             let n = self.transform(ast, child)?;
             switch_body.add_child_to_back(ast, n);
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processThrowStatement
-    fn process_throw_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let value = self.transform(ast, required(tree.as_throw_statement().value.as_deref())?)?;
+    fn process_throw_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let value = required(self.arena.get(tree).as_throw_statement().value)?;
+        let value = self.transform(ast, value)?;
         Ok(self.new_node1(ast, Token::THROW, value))
     }
     // port: IRFactory.TransformDispatcher#processTryStatement
-    fn process_try_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_try_statement();
-        let body = self.transform_block(ast, &tree.body)?;
+    fn process_try_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_try_statement();
+        let body = self.transform_block(ast, tree.body)?;
         let node = self.new_node1(ast, Token::TRY, body);
         let block = self.new_node(ast, Token::BLOCK);
         let mut line_set = false;
-        if let Some(cc) = &tree.catch_block {
+        if let Some(cc) = tree.catch_block {
             self.set_source_info(ast, block, cc);
             line_set = true;
             let cc = self.transform(ast, cc)?;
             block.add_child_to_back(ast, cc);
         }
         node.add_child_to_back(ast, block);
-        if let Some(finally_block) = &tree.finally_block {
+        if let Some(finally_block) = tree.finally_block {
             let n = self.transform_block(ast, finally_block)?;
             node.add_child_to_back(ast, n);
         }
         if !line_set {
-            if let Some(finally_block) = &tree.finally_block {
+            if let Some(finally_block) = tree.finally_block {
                 self.set_source_info(ast, block, finally_block);
             }
         }
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processCatchClause
-    fn process_catch_clause(&mut self, ast: &mut Ast, clause_node: &ParseTree) -> P<NodeId> {
-        let tree = clause_node.as_catch();
-        let exception = required(tree.exception.as_deref())?;
-        if exception.type_ == ParseTreeType::EMPTY_STATEMENT {
+    fn process_catch_clause(&mut self, ast: &mut Ast, clause_node: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(clause_node).as_catch();
+        let exception = required(tree.exception)?;
+        if self.arena.type_of(exception) == ParseTreeType::EMPTY_STATEMENT {
             self.maybe_warn_for_feature(clause_node, Feature::OPTIONAL_CATCH_BINDING);
         }
         let exception = self.transform(ast, exception)?;
-        let body = self.transform_block(ast, &tree.catch_body)?;
+        let body = self.transform_block(ast, tree.catch_body)?;
         Ok(self.new_node2(ast, Token::CATCH, exception, body))
     }
     // port: IRFactory.TransformDispatcher#processFinally
-    fn process_finally(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        self.transform_block(ast, &tree.as_finally().block)
+    fn process_finally(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let block = self.arena.get(tree).as_finally().block;
+        self.transform_block(ast, block)
     }
     // port: IRFactory.TransformDispatcher#processUnaryExpression
-    fn process_unary_expression(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_unary_expression();
-        let type_ = Self::transform_unary_token_type(tree.operator.type_);
-        let operand = self.transform(ast, &tree.operand)?;
+    fn process_unary_expression(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_unary_expression();
+        let type_ = Self::transform_unary_token_type(tree.operator_type);
+        let operand = self.transform(ast, tree.operand)?;
         match type_ {
             Token::DELPROP => {
                 if !(operand.is_get_prop(ast)
@@ -2867,10 +3117,10 @@ impl<'a> IRFactory<'a> {
         Ok(self.new_node1(ast, type_, operand))
     }
     // port: IRFactory.TransformDispatcher#processUpdateExpression
-    fn process_update_expression(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_update_expression();
-        let type_ = Self::transform_update_token_type(tree.operator.type_);
-        let operand = self.transform(ast, &tree.operand)?;
+    fn process_update_expression(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_update_expression();
+        let type_ = Self::transform_update_token_type(tree.operator_type);
+        let operand = self.transform(ast, tree.operand)?;
         Ok(self.create_update_node(
             ast,
             type_,
@@ -2910,12 +3160,13 @@ impl<'a> IRFactory<'a> {
         node
     }
     // port: IRFactory.TransformDispatcher#processVariableStatement
-    fn process_variable_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        self.process(ast, &tree.as_variable_statement().declarations)
+    fn process_variable_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let declarations = self.arena.get(tree).as_variable_statement().declarations;
+        self.process(ast, declarations)
     }
     // port: IRFactory.TransformDispatcher#processVariableDeclarationList
-    fn process_variable_declaration_list(&mut self, ast: &mut Ast, decl: &ParseTree) -> P<NodeId> {
-        let tree = decl.as_variable_declaration_list();
+    fn process_variable_declaration_list(&mut self, ast: &mut Ast, decl: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(decl).as_variable_declaration_list();
         let decl_type = match tree.declaration_type {
             TokenType::CONST => {
                 self.maybe_warn_for_feature(decl, Feature::CONST_DECLARATIONS);
@@ -2934,45 +3185,47 @@ impl<'a> IRFactory<'a> {
             }
         };
         let node = self.new_node(ast, decl_type);
-        for child in &tree.declarations {
+        for &child in self.arena.tree_list(tree.declarations) {
             let c = self.transform_node_with_inline_comments(ast, child)?;
             node.add_child_to_back(ast, c);
         }
-        self.attach_possible_trailing_comment(ast, node, &decl.get_end());
+        let decl_end = self.arena.end(decl);
+        self.attach_possible_trailing_comment(ast, node, &decl_end);
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processVariableDeclaration
-    fn process_variable_declaration(&mut self, ast: &mut Ast, decl: &ParseTree) -> P<NodeId> {
-        let tree = decl.as_variable_declaration();
-        let node = self.transform_node_with_inline_comments(ast, &tree.lvalue)?;
+    fn process_variable_declaration(&mut self, ast: &mut Ast, decl: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(decl).as_variable_declaration();
+        let node = self.transform_node_with_inline_comments(ast, tree.lvalue)?;
         let lhs = if node.is_destructuring_pattern(ast) {
             self.new_node1(ast, Token::DESTRUCTURING_LHS, node)
         } else {
             node
         };
-        if let Some(initializer) = &tree.initializer {
+        if let Some(initializer) = tree.initializer {
             let initializer = self.transform(ast, initializer)?;
             lhs.add_child_to_back(ast, initializer);
-            self.set_length(ast, lhs, &decl.location.start, &decl.location.end);
+            let loc = self.arena.get(decl).location;
+            lhs.set_length(ast, loc.end_offset - loc.start_offset);
         }
         Ok(lhs)
     }
     // port: IRFactory.TransformDispatcher#processWhileLoop
-    fn process_while_loop(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_while_statement();
-        let condition = self.transform(ast, &tree.condition)?;
-        let body = self.transform_block(ast, &tree.body)?;
+    fn process_while_loop(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_while_statement();
+        let condition = self.transform(ast, tree.condition)?;
+        let body = self.transform_block(ast, tree.body)?;
         Ok(self.new_node2(ast, Token::WHILE, condition, body))
     }
     // port: IRFactory.TransformDispatcher#processWithStatement
-    fn process_with_statement(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_with_statement();
-        let expression = self.transform(ast, &tree.expression)?;
-        let body = self.transform_block(ast, &tree.body)?;
+    fn process_with_statement(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_with_statement();
+        let expression = self.transform(ast, tree.expression)?;
+        let body = self.transform_block(ast, tree.body)?;
         Ok(self.new_node2(ast, Token::WITH, expression, body))
     }
     // port: IRFactory.TransformDispatcher#processMissingExpression
-    fn process_missing_expression(&mut self, ast: &mut Ast, _tree: &ParseTree) -> P<NodeId> {
+    fn process_missing_expression(&mut self, ast: &mut Ast, _tree: Tree) -> P<NodeId> {
         Ok(self.create_missing_expression_node(ast))
     }
     // port: IRFactory.TransformDispatcher#createMissingNameNode
@@ -2984,23 +3237,23 @@ impl<'a> IRFactory<'a> {
         self.new_string_node(ast, Token::NAME, "__missing_expression__")
     }
     // port: IRFactory.TransformDispatcher#processIllegalToken
-    fn process_illegal_token(&mut self, ast: &mut Ast, node: &ParseTree) -> P<NodeId> {
+    fn process_illegal_token(&mut self, ast: &mut Ast, node: Tree) -> P<NodeId> {
         self.error_reporter.error(
-            &format!("Unsupported syntax: {:?}", node.type_),
+            &format!("Unsupported syntax: {:?}", self.arena.type_of(node)),
             &self.source_name,
-            Self::lineno(node),
+            self.lineno(node),
             0,
         );
         Ok(self.new_node(ast, Token::EMPTY))
     }
     // port: IRFactory.TransformDispatcher#maybeReportGetter
-    fn maybe_report_getter(&mut self, node: &ParseTree) -> bool {
+    fn maybe_report_getter(&mut self, node: Tree) -> bool {
         self.features = self.features.with(Feature::GETTER);
         if self.config.language_mode() == LanguageMode::ECMASCRIPT3 {
             self.error_reporter.error(
                 GETTER_ERROR_MESSAGE,
                 &self.source_name,
-                Self::lineno(node),
+                self.lineno(node),
                 0,
             );
             true
@@ -3009,13 +3262,13 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#maybeReportSetter
-    fn maybe_report_setter(&mut self, node: &ParseTree) -> bool {
+    fn maybe_report_setter(&mut self, node: Tree) -> bool {
         self.features = self.features.with(Feature::SETTER);
         if self.config.language_mode() == LanguageMode::ECMASCRIPT3 {
             self.error_reporter.error(
                 SETTER_ERROR_MESSAGE,
                 &self.source_name,
-                Self::lineno(node),
+                self.lineno(node),
                 0,
             );
             true
@@ -3024,54 +3277,57 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processBooleanLiteral
-    fn process_boolean_literal(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_boolean_literal(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         Ok(self.new_node(
             ast,
-            Self::transform_boolean_token_type(tree.as_literal_expression().literal_token.type_),
+            Self::transform_boolean_token_type(
+                self.arena.get(tree).as_literal_expression().literal_type,
+            ),
         ))
     }
     // port: IRFactory.TransformDispatcher#processNullLiteral
-    fn process_null_literal(&mut self, ast: &mut Ast, _tree: &ParseTree) -> P<NodeId> {
+    fn process_null_literal(&mut self, ast: &mut Ast, _tree: Tree) -> P<NodeId> {
         Ok(self.new_node(ast, Token::NULL))
     }
     // port: IRFactory.TransformDispatcher#processNull
-    fn process_null(&mut self, ast: &mut Ast, _tree: &ParseTree) -> P<NodeId> {
+    fn process_null(&mut self, ast: &mut Ast, _tree: Tree) -> P<NodeId> {
         Ok(self.new_node(ast, Token::EMPTY))
     }
     // port: IRFactory.TransformDispatcher#processCommaExpression
-    fn process_comma_expression(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_comma_expression();
+    fn process_comma_expression(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let expr_list = self.arena.get(tree).as_comma_expression().expressions;
+        let expressions = self.arena.tree_list(expr_list);
         let mut root = self.new_node(ast, Token::COMMA);
-        let start = &tree.expressions[0].location.start;
-        let mut end = &tree.expressions[1].location.end;
-        self.set_source_info_position(ast, root, start, end);
-        for expr in &tree.expressions {
+        let start = self.arena.start(expressions[0]);
+        let mut end = self.arena.end(expressions[1]);
+        self.set_source_info_position(ast, root, &start, &end);
+        for &expr in expressions {
             let count = root.get_child_count(ast);
             if count < 2 {
                 let n = self.transform(ast, expr)?;
                 root.add_child_to_back(ast, n);
             } else {
-                end = &expr.location.end;
+                end = self.arena.end(expr);
                 let n = self.transform(ast, expr)?;
                 root = self.new_node2(ast, Token::COMMA, root, n);
-                self.set_source_info_position(ast, root, start, end);
+                self.set_source_info_position(ast, root, &start, &end);
             }
         }
         Ok(root)
     }
     // port: IRFactory.TransformDispatcher#processClassDeclaration
-    fn process_class_declaration(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_class_declaration(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::CLASSES);
-        let class = tree.as_class_declaration();
-        let name = self.transform_or_empty_token(ast, class.name.as_ref(), tree)?;
-        let super_class = self.transform_or_empty(ast, class.super_class.as_deref(), tree)?;
+        let class = *self.arena.get(tree).as_class_declaration();
+        let name = self.transform_or_empty_token(ast, self.arena.opt_token(class.name), tree)?;
+        let super_class = self.transform_or_empty(ast, class.super_class, tree)?;
         let class_members = self.new_node(ast, Token::CLASS_MEMBERS);
         self.set_source_info(ast, class_members, tree);
-        {
-            let _decrement = self.transform_dispatcher.class_scope.increment();
+        self.transform_dispatcher.class_scope.increment();
+        let members_result = (|| -> P<()> {
             let mut has_constructor = false;
-            for child in &class.elements {
-                match child.type_ {
+            for &child in self.arena.tree_list(class.elements) {
+                match self.arena.type_of(child) {
                     ParseTreeType::COMPUTED_PROPERTY_GETTER
                     | ParseTreeType::COMPUTED_PROPERTY_SETTER
                     | ParseTreeType::GET_ACCESSOR
@@ -3089,8 +3345,8 @@ impl<'a> IRFactory<'a> {
                         self.error_reporter.error(
                             "Class may have only one constructor.",
                             &self.source_name,
-                            Self::lineno(child),
-                            Self::charno(child),
+                            self.lineno(child),
+                            self.charno(child),
                         );
                     }
                     has_constructor = true;
@@ -3098,13 +3354,17 @@ impl<'a> IRFactory<'a> {
                 let n = self.transform(ast, child)?;
                 class_members.add_child_to_back(ast, n);
             }
-        }
+            Ok(())
+        })();
+        self.transform_dispatcher.class_scope.decrement();
+        members_result?;
         if !self.transform_dispatcher.class_scope.in_scope() {
             let names = self.get_private_props_and_validate_uniqueness(ast, class_members);
             self.validate_private_property_usage(ast, &names, class_members);
         }
         let class_node = self.new_node3(ast, Token::CLASS, name, super_class, class_members);
-        self.attach_possible_trailing_comment(ast, class_node, &tree.get_end());
+        let tree_end = self.arena.end(tree);
+        self.attach_possible_trailing_comment(ast, class_node, &tree_end);
         Ok(class_node)
     }
     // port: IRFactory.TransformDispatcher#validatePrivatePropertyUsage
@@ -3276,12 +3536,16 @@ impl<'a> IRFactory<'a> {
         private_prop_names
     }
     // port: IRFactory.TransformDispatcher#validateClassConstructorMember
-    fn validate_class_constructor_member(&mut self, member: &ParseTree) -> P<bool> {
-        let (member_name, is_static, has_illegal_modifier) = match &member.data {
-            ParseTreeData::GetAccessorTree(t) => (&t.property_name, t.is_static, true),
-            ParseTreeData::SetAccessorTree(t) => (&t.property_name, t.is_static, true),
+    fn validate_class_constructor_member(&mut self, member: Tree) -> P<bool> {
+        let (member_name, is_static, has_illegal_modifier) = match self.arena.get(member).data {
+            ParseTreeData::GetAccessorTree(t) => {
+                (self.arena.token(t.property_name), t.is_static, true)
+            }
+            ParseTreeData::SetAccessorTree(t) => {
+                (self.arena.token(t.property_name), t.is_static, true)
+            }
             ParseTreeData::FunctionDeclarationTree(t) => (
-                required(t.name.as_ref())?,
+                self.arena.token(required(t.name)?),
                 t.is_static,
                 t.is_generator || t.is_async,
             ),
@@ -3291,7 +3555,7 @@ impl<'a> IRFactory<'a> {
             return Ok(false);
         }
         if member_name.type_ != TokenType::IDENTIFIER
-            || !member_name.value_equals(&JsString::from("constructor"))
+            || member_name.get_maybe_private_value() != "constructor"
         {
             return Ok(false);
         }
@@ -3299,28 +3563,28 @@ impl<'a> IRFactory<'a> {
             self.error_reporter.error(
                 "Class constructor may not be getter, setter, async, or generator.",
                 &self.source_name,
-                Self::lineno(member),
-                Self::charno(member),
+                self.lineno(member),
+                self.charno(member),
             );
             return Ok(false);
         }
         Ok(true)
     }
     // port: IRFactory.TransformDispatcher#processSuper
-    fn process_super(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_super(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::SUPER);
         Ok(self.new_node(ast, Token::SUPER))
     }
     // port: IRFactory.TransformDispatcher#processNewTarget
-    fn process_new_target(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_new_target(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::NEW_TARGET);
         Ok(self.new_node(ast, Token::NEW_TARGET))
     }
     // port: IRFactory.TransformDispatcher#processYield
-    fn process_yield(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_yield_statement();
+    fn process_yield(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_yield_statement();
         let n = self.new_node(ast, Token::YIELD);
-        if let Some(expression) = &tree.expression {
+        if let Some(expression) = tree.expression {
             let n2 = self.transform(ast, expression)?;
             n.add_child_to_back(ast, n2);
         }
@@ -3328,34 +3592,38 @@ impl<'a> IRFactory<'a> {
         Ok(n)
     }
     // port: IRFactory.TransformDispatcher#processAwait
-    fn process_await(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_await(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::ASYNC_FUNCTIONS);
         let n = self.new_node(ast, Token::AWAIT);
-        let expression = self.transform(ast, &tree.as_await_expression().expression)?;
+        let expression = self.arena.get(tree).as_await_expression().expression;
+        let expression = self.transform(ast, expression)?;
         n.add_child_to_back(ast, expression);
         Ok(n)
     }
     // port: IRFactory.TransformDispatcher#processExportDecl
-    fn process_export_decl(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_export_decl(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::MODULES);
-        let export = tree.as_export_declaration();
+        let export = *self.arena.get(tree).as_export_declaration();
         let decls = if export.is_export_all {
-            check_state!(export.declaration.is_none() && export.export_specifier_list.is_none());
+            check_state!(
+                export.declaration.is_none() && export.export_specifier_list.as_list().is_none()
+            );
             self.new_node(ast, Token::EMPTY)
-        } else if let Some(declaration) = &export.declaration {
-            check_state!(export.export_specifier_list.is_none());
+        } else if let Some(declaration) = export.declaration {
+            check_state!(export.export_specifier_list.as_list().is_none());
             self.transform(ast, declaration)?
         } else {
             self.transform_list(
                 ast,
                 Token::EXPORT_SPECS,
-                required(export.export_specifier_list.as_deref())?,
+                self.arena
+                    .tree_list(required(export.export_specifier_list.as_list())?),
             )?
         };
         self.set_source_info(ast, decls, tree);
         let node = self.new_node1(ast, Token::EXPORT, decls);
-        if let Some(from) = &export.from {
-            let from = self.process_string(ast, from)?;
+        if let Some(from) = export.from {
+            let from = self.process_string(ast, self.arena.token(from))?;
             node.add_child_to_back(ast, from);
         }
         node.put_boolean_prop(ast, NodeId::EXPORT_ALL_FROM, export.is_export_all);
@@ -3363,18 +3631,22 @@ impl<'a> IRFactory<'a> {
         Ok(node)
     }
     // port: IRFactory.TransformDispatcher#processExportSpec
-    fn process_export_spec(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_export_specifier();
+    fn process_export_spec(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_export_specifier();
         let imported_name = self.process_name(
             ast,
-            &tree.imported_name,
+            self.arena.token(tree.imported_name),
             Token::NAME,
             IdentifierType::STANDARD,
         )?;
         let export_spec = self.new_node1(ast, Token::EXPORT_SPEC, imported_name);
-        if let Some(destination) = &tree.destination_name {
-            let destination =
-                self.process_name(ast, destination, Token::NAME, IdentifierType::STANDARD)?;
+        if let Some(destination) = tree.destination_name {
+            let destination = self.process_name(
+                ast,
+                self.arena.token(destination),
+                Token::NAME,
+                IdentifierType::STANDARD,
+            )?;
             export_spec.add_child_to_back(ast, destination);
         } else {
             export_spec.set_shorthand_property(ast, true);
@@ -3384,12 +3656,16 @@ impl<'a> IRFactory<'a> {
         Ok(export_spec)
     }
     // port: IRFactory.TransformDispatcher#processImportDecl
-    fn process_import_decl(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_import_decl(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::MODULES);
-        let import = tree.as_import_declaration();
-        let first_child =
-            self.transform_or_empty_token(ast, import.default_binding_identifier.as_ref(), tree)?;
-        let second_child = if let Some(identifier) = &import.name_space_import_identifier {
+        let import = *self.arena.get(tree).as_import_declaration();
+        let first_child = self.transform_or_empty_token(
+            ast,
+            self.arena.opt_token(import.default_binding_identifier),
+            tree,
+        )?;
+        let second_child = if let Some(identifier) = import.name_space_import_identifier {
+            let identifier = self.arena.token(identifier);
             let n = self.new_string_node_from_identifier(
                 ast,
                 Token::IMPORT_STAR,
@@ -3402,27 +3678,32 @@ impl<'a> IRFactory<'a> {
             let n = self.transform_list_or_empty(
                 ast,
                 Token::IMPORT_SPECS,
-                import.import_specifier_list.as_deref(),
+                self.arena.opt_tree_list(import.import_specifier_list),
             )?;
             self.set_source_info(ast, n, tree);
             n
         };
-        let third_child = self.process_string(ast, required(import.module_specifier.as_ref())?)?;
+        let third_child =
+            self.process_string(ast, self.arena.token(required(import.module_specifier)?))?;
         Ok(self.new_node3(ast, Token::IMPORT, first_child, second_child, third_child))
     }
     // port: IRFactory.TransformDispatcher#processImportSpec
-    fn process_import_spec(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
-        let tree = tree.as_import_specifier();
+    fn process_import_spec(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
+        let tree = *self.arena.get(tree).as_import_specifier();
         let imported_name = self.process_name(
             ast,
-            &tree.imported_name,
+            self.arena.token(tree.imported_name),
             Token::NAME,
             IdentifierType::STANDARD,
         )?;
         let import_spec = self.new_node1(ast, Token::IMPORT_SPEC, imported_name);
-        if let Some(destination) = &tree.destination_name {
-            let destination =
-                self.process_name(ast, destination, Token::NAME, IdentifierType::STANDARD)?;
+        if let Some(destination) = tree.destination_name {
+            let destination = self.process_name(
+                ast,
+                self.arena.token(destination),
+                Token::NAME,
+                IdentifierType::STANDARD,
+            )?;
             import_spec.add_child_to_back(ast, destination);
         } else {
             import_spec.set_shorthand_property(ast, true);
@@ -3432,37 +3713,39 @@ impl<'a> IRFactory<'a> {
         Ok(import_spec)
     }
     // port: IRFactory.TransformDispatcher#processDynamicImport
-    fn process_dynamic_import(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_dynamic_import(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::DYNAMIC_IMPORT);
-        let argument = self.transform(ast, &tree.as_dynamic_import_expression().argument)?;
+        let argument = self.arena.get(tree).as_dynamic_import_expression().argument;
+        let argument = self.transform(ast, argument)?;
         Ok(self.new_node1(ast, Token::DYNAMIC_IMPORT, argument))
     }
     // port: IRFactory.TransformDispatcher#processImportMeta
-    fn process_import_meta(&mut self, ast: &mut Ast, tree: &ParseTree) -> P<NodeId> {
+    fn process_import_meta(&mut self, ast: &mut Ast, tree: Tree) -> P<NodeId> {
         self.maybe_warn_for_feature(tree, Feature::MODULES);
         self.maybe_warn_for_feature(tree, Feature::IMPORT_META);
         Ok(self.new_node(ast, Token::IMPORT_META))
     }
     // port: IRFactory.TransformDispatcher#checkParameters
-    fn check_parameters(&mut self, tree: &ParseTree) -> bool {
-        let params = tree.as_formal_parameter_list();
+    fn check_parameters(&mut self, tree: Tree) -> bool {
+        let params = *self.arena.get(tree).as_formal_parameter_list();
+        let param_slice = self.arena.tree_list(params.parameters);
         let mut good = true;
-        for (i, param) in params.parameters.iter().enumerate() {
-            if param.type_ == ParseTreeType::ITER_REST {
-                if i != params.parameters.len() - 1 {
+        for (i, &param) in param_slice.iter().enumerate() {
+            if self.arena.type_of(param) == ParseTreeType::ITER_REST {
+                if i != param_slice.len() - 1 {
                     self.error_reporter.error(
                         "A rest parameter must be last in a parameter list.",
                         &self.source_name,
-                        Self::lineno(param),
-                        Self::charno(param),
+                        self.lineno(param),
+                        self.charno(param),
                     );
                     good = false;
                 } else if params.has_trailing_comma {
                     self.error_reporter.error(
                         "A trailing comma must not follow a rest parameter.",
                         &self.source_name,
-                        Self::lineno(param),
-                        Self::charno(param),
+                        self.lineno(param),
+                        self.charno(param),
                     );
                     good = false;
                 }
@@ -3473,7 +3756,7 @@ impl<'a> IRFactory<'a> {
     // port: IRFactory.TransformDispatcher#transformList
     fn transform_list(&mut self, ast: &mut Ast, type_: Token, list: &[Tree]) -> P<NodeId> {
         let n = self.new_node(ast, type_);
-        for tree in list {
+        for &tree in list {
             let c = self.transform(ast, tree)?;
             n.add_child_to_back(ast, c);
         }
@@ -3493,16 +3776,28 @@ impl<'a> IRFactory<'a> {
         }
     }
     // port: IRFactory.TransformDispatcher#processLiteralExpression
-    fn process_literal_expression(&mut self, ast: &mut Ast, expr: &ParseTree) -> P<NodeId> {
-        match expr.as_literal_expression().literal_token.type_ {
-            TokenType::NUMBER => self.process_number_literal(ast, expr), TokenType::STRING => self.process_string_literal(ast, expr), TokenType::BIGINT => self.process_big_int_literal(ast, expr),
-            TokenType::FALSE | TokenType::TRUE => self.process_boolean_literal(ast, expr), TokenType::NULL => self.process_null_literal(ast, expr), TokenType::REGULAR_EXPRESSION => self.process_reg_exp_literal(ast, expr),
-            type_ => Err(ParseError { class: "java.lang.IllegalStateException", message: Some(format!("Unexpected literal type: class com.google.javascript.jscomp.parsing.parser.Token type: {type_}").into()) }),
+    fn process_literal_expression(&mut self, ast: &mut Ast, expr: Tree) -> P<NodeId> {
+        match self.arena.get(expr).as_literal_expression().literal_type {
+            TokenType::NUMBER => self.process_number_literal(ast, expr),
+            TokenType::STRING => self.process_string_literal(ast, expr),
+            TokenType::BIGINT => self.process_big_int_literal(ast, expr),
+            TokenType::FALSE | TokenType::TRUE => self.process_boolean_literal(ast, expr),
+            TokenType::NULL => self.process_null_literal(ast, expr),
+            TokenType::REGULAR_EXPRESSION => self.process_reg_exp_literal(ast, expr),
+            type_ => Err(ParseError {
+                class: "java.lang.IllegalStateException",
+                message: Some(
+                    format!(
+                        "Unexpected literal type: class com.google.javascript.jscomp.parsing.parser.Token type: {type_}"
+                    )
+                    .into(),
+                ),
+            }),
         }
     }
     // port: IRFactory.TransformDispatcher#process
-    fn process(&mut self, ast: &mut Ast, node: &ParseTree) -> P<NodeId> {
-        match node.type_ {
+    fn process(&mut self, ast: &mut Ast, node: Tree) -> P<NodeId> {
+        match self.arena.type_of(node) {
             ParseTreeType::BINARY_OPERATOR => self.process_binary_expression(ast, node),
             ParseTreeType::ARRAY_LITERAL_EXPRESSION => self.process_array_literal(ast, node),
             ParseTreeType::TEMPLATE_LITERAL_EXPRESSION => self.process_template_literal(ast, node),
@@ -3619,21 +3914,27 @@ impl<'a> IRFactory<'a> {
             _ => self.process_illegal_token(ast, node),
         }
     }
+    /// Rust-only (performance divergence): slice a source-backed literal's UTF-16 code units
+    /// directly from `file_with_content` without allocating an intermediate `JsString`.
+    #[inline]
+    fn range_source_units(&self, loc: CompactRange) -> &[u16] {
+        &self.file_with_content.contents.as_units()
+            [loc.start_offset as usize..loc.end_offset as usize]
+    }
     // port: IRFactory#normalizeRegex
-    fn normalize_regex(token: &ParserToken, flags: &JsString) -> JsString {
-        let value = &token.as_literal().value;
-        let last_slash = value.last_index_of_char(b'/' as u16) as usize;
-        let mut cur = value.index_of_char(b'\\' as u16);
-        if cur == -1 {
-            return value.substring(1, last_slash);
-        }
+    fn normalize_regex(value: &[u16], last_slash: usize, flags: &JsString) -> JsString {
+        let Some(mut cur) = value.iter().position(|&c| c == u16::from(b'\\')) else {
+            return closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get_slice(
+                &value[1..last_slash],
+            );
+        };
         let is_unicode_sets = flags.index_of_char(b'v' as u16) != -1;
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(last_slash);
         let mut start = 1;
-        while cur != -1 {
-            result.extend_from_slice(&value.as_units()[start..cur as usize]);
+        loop {
+            result.extend_from_slice(&value[start..cur]);
             cur += 1; // skip the escape char.
-            let c = value.char_at(cur as usize);
+            let c = value[cur];
             match u8::try_from(c).unwrap_or(0) {
                 // Characters for which the backslash is semantically important only in ES2024 /v
                 // mode: `q` (unicodeSets string disjunctions) and the ClassSetReservedPunctuators.
@@ -3685,46 +3986,82 @@ impl<'a> IRFactory<'a> {
                 _ => {}
             }
             result.push(c);
-            start = cur as usize + 1;
-            cur = value.index_of_from("\\", start as i32);
+            start = cur + 1;
+            match value[start..].iter().position(|&ch| ch == u16::from(b'\\')) {
+                Some(rel) => cur = start + rel,
+                None => break,
+            }
         }
-        result.extend_from_slice(&value.as_units()[start..last_slash]);
+        result.extend_from_slice(&value[start..last_slash]);
         JsString::from_units(result)
     }
     // port: IRFactory#normalizeString
-    fn normalize_string(&mut self, token: &ParserToken, template_literal: bool) -> P<JsString> {
-        let mut value = token.as_literal().value.clone();
-        if value.index_of_char(b'\r' as u16) >= 0 {
-            let mut replaced = Vec::new();
-            let mut i = 0;
-            while i < value.length() {
-                let c = value.char_at(i);
-                if c == b'\r' as u16 {
-                    replaced.push(b'\n' as u16);
-                    if i + 1 < value.length() && value.char_at(i + 1) == b'\n' as u16 {
-                        i += 1;
+    fn normalize_string_at(
+        &mut self,
+        loc: CompactRange,
+        template_raw: Option<&JsString>,
+    ) -> P<JsString> {
+        let template_literal = template_raw.is_some();
+        // Rust-only (performance divergence): inspect the UTF-16 slice directly so plain
+        // unescaped string literals intern straight from the source buffer with zero temporary
+        // `JsString` allocations.
+        let (owned_buf, first_escape) = {
+            let raw: &[u16] = match template_raw {
+                Some(raw) => raw.as_units(),
+                None => self.range_source_units(loc),
+            };
+            let has_cr = raw.contains(&u16::from(b'\r'));
+            if !has_cr {
+                match raw.iter().position(|&c| c == u16::from(b'\\')) {
+                    None => {
+                        return Ok(match template_raw {
+                            Some(raw) => raw.clone(),
+                            None => {
+                                closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get_slice(
+                                    &raw[1..raw.len() - 1],
+                                )
+                            }
+                        });
                     }
-                } else {
-                    replaced.push(c);
+                    Some(pos) => (raw.to_vec(), pos),
                 }
-                i += 1;
-            }
-            value = JsString::from_units(replaced);
-        }
-        let mut start = if template_literal { 0 } else { 1 };
-        let mut cur = value.index_of_char(b'\\' as u16);
-        if cur == -1 {
-            return Ok(if template_literal {
-                value
             } else {
-                value.substring(1, value.length() - 1)
-            });
-        }
-        let mut result = Vec::new();
-        while cur != -1 {
-            result.extend_from_slice(&value.as_units()[start..cur as usize]);
+                let mut replaced = Vec::with_capacity(raw.len());
+                let mut i = 0;
+                while i < raw.len() {
+                    let c = raw[i];
+                    if c == u16::from(b'\r') {
+                        replaced.push(u16::from(b'\n'));
+                        if i + 1 < raw.len() && raw[i + 1] == u16::from(b'\n') {
+                            i += 1;
+                        }
+                    } else {
+                        replaced.push(c);
+                    }
+                    i += 1;
+                }
+                match replaced.iter().position(|&c| c == u16::from(b'\\')) {
+                    None => {
+                        return Ok(if template_literal {
+                            JsString::from_units(replaced)
+                        } else {
+                            closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get_slice(
+                                &replaced[1..replaced.len() - 1],
+                            )
+                        });
+                    }
+                    Some(pos) => (replaced, pos),
+                }
+            }
+        };
+        let value = &owned_buf;
+        let mut start = if template_literal { 0 } else { 1 };
+        let mut cur = first_escape;
+        let mut result = Vec::with_capacity(value.len());
+        loop {
+            result.extend_from_slice(&value[start..cur]);
             cur += 1;
-            let c = value.char_at(cur as usize);
+            let c = value[cur];
             match c {
                 c if c == u16::from(b'b') => result.push(u16::from(b'\x08')),
                 c if c == u16::from(b'f') => result.push(u16::from(b'\x0c')),
@@ -3734,54 +4071,56 @@ impl<'a> IRFactory<'a> {
                 c if c == u16::from(b'v') => result.push(u16::from(b'\x0b')),
                 c if c == u16::from(b'\n') || c == 0x2028 || c == 0x2029 => {
                     // line continuation, skip the line break
-                    self.maybe_warn_for_feature_token(token, Feature::STRING_CONTINUATION);
+                    self.maybe_warn_for_feature_at(
+                        loc.start_line,
+                        loc.start_column,
+                        Feature::STRING_CONTINUATION,
+                    );
                     self.error_reporter.warning(
                         STRING_CONTINUATION_WARNING,
                         &self.source_name,
-                        Self::lineno_token(token),
-                        Self::charno_token(token),
+                        loc.start_line + 1,
+                        loc.start_column,
                     );
                 }
                 c if (u16::from(b'0')..=u16::from(b'7')).contains(&c) => {
-                    let num_digits = if cur as usize + 1 < value.length()
-                        && Self::is_octal_digit(value.char_at(cur as usize + 1))
-                    {
-                        // A three digit escape is only legal when the leading digit is 0-3; with a
-                        // leading digit of 4-7 the value would exceed \377, so only two digits are
-                        // consumed and the third octal digit is a literal character (ECMAScript
-                        // Annex B.1.2 LegacyOctalEscapeSequence).
-                        if c <= u16::from(b'3')
-                            && cur as usize + 2 < value.length()
-                            && Self::is_octal_digit(value.char_at(cur as usize + 2))
-                        {
-                            3
+                    let num_digits =
+                        if cur + 1 < value.len() && Self::is_octal_digit(value[cur + 1]) {
+                            // A three digit escape is only legal when the leading digit is 0-3; with a
+                            // leading digit of 4-7 the value would exceed \377, so only two digits are
+                            // consumed and the third octal digit is a literal character (ECMAScript
+                            // Annex B.1.2 LegacyOctalEscapeSequence).
+                            if c <= u16::from(b'3')
+                                && cur + 2 < value.len()
+                                && Self::is_octal_digit(value[cur + 2])
+                            {
+                                3
+                            } else {
+                                2
+                            }
                         } else {
-                            2
-                        }
-                    } else {
-                        1
-                    };
+                            1
+                        };
                     if (self.in_strict_context() || template_literal)
                         && !(c == u16::from(b'0') && num_digits == 1)
                     {
                         self.error_reporter.warning(
                             OCTAL_STRING_LITERAL_WARNING,
                             &self.source_name,
-                            Self::lineno_token(token),
-                            Self::charno_token(token),
+                            loc.start_line + 1,
+                            loc.start_column,
                         );
                     }
-                    let digits = &value.as_units()[cur as usize..cur as usize + num_digits];
+                    let digits = &value[cur..cur + num_digits];
                     result.push(
                         closure_rhino::java_lang::parse_int(digits, 8)
                             .map_err(number_format_error)? as u16,
                     );
-                    cur += num_digits as i32 - 1;
+                    cur += num_digits - 1;
                 }
                 c if c == u16::from(b'x') => {
                     result.push(
-                        (Self::hex_digit(value.char_at(cur as usize + 1)) * 0x10
-                            + Self::hex_digit(value.char_at(cur as usize + 2)))
+                        (Self::hex_digit(value[cur + 1]) * 0x10 + Self::hex_digit(value[cur + 2]))
                             as u16,
                     );
                     cur += 2;
@@ -3789,30 +4128,28 @@ impl<'a> IRFactory<'a> {
                 c if c == u16::from(b'u') => {
                     let mut escape_end;
                     let hex_digits;
-                    if value.char_at(cur as usize + 1) != u16::from(b'{') {
-                        escape_end = cur as usize + 5;
-                        hex_digits = value.substring(cur as usize + 1, escape_end);
+                    if value[cur + 1] != u16::from(b'{') {
+                        escape_end = cur + 5;
+                        hex_digits = &value[cur + 1..escape_end];
                     } else {
-                        escape_end = cur as usize + 2;
-                        while closure_rhino::java_lang::digit(value.char_at(escape_end), 0x10) >= 0
-                        {
+                        escape_end = cur + 2;
+                        while closure_rhino::java_lang::digit(value[escape_end], 0x10) >= 0 {
                             escape_end += 1;
                         }
-                        hex_digits = value.substring(cur as usize + 2, escape_end);
+                        hex_digits = &value[cur + 2..escape_end];
                         escape_end += 1;
                     }
-                    let code_point_value =
-                        closure_rhino::java_lang::parse_int(hex_digits.as_units(), 0x10)
-                            .map_err(number_format_error)?;
+                    let code_point_value = closure_rhino::java_lang::parse_int(hex_digits, 0x10)
+                        .map_err(number_format_error)?;
                     if code_point_value > 0x10ffff {
                         self.error_reporter.error(
                             "Undefined Unicode code-point",
                             &self.source_name,
-                            Self::lineno_token(token),
-                            Self::charno_token(token),
+                            loc.start_line + 1,
+                            loc.start_column,
                         );
                         result.extend("\\u{".encode_utf16());
-                        result.extend_from_slice(hex_digits.as_units());
+                        result.extend_from_slice(hex_digits);
                         result.push(u16::from(b'}'));
                     } else if code_point_value < 0x10000 {
                         result.push(code_point_value as u16);
@@ -3821,21 +4158,28 @@ impl<'a> IRFactory<'a> {
                         result.push((0xd800 + (v >> 10)) as u16);
                         result.push((0xdc00 + (v & 0x3ff)) as u16);
                     }
-                    cur = escape_end as i32 - 1;
+                    cur = escape_end - 1;
                 }
                 _ => result.push(c),
             }
-            start = cur as usize + 1;
-            cur = value.index_of_from("\\", start as i32);
+            start = cur + 1;
+            match value[start..].iter().position(|&ch| ch == u16::from(b'\\')) {
+                Some(rel) => cur = start + rel,
+                None => break,
+            }
         }
         result.extend_from_slice(
-            &value.as_units()[start..if template_literal {
-                value.length()
+            &value[start..if template_literal {
+                value.len()
             } else {
-                value.length() - 1
+                value.len() - 1
             }],
         );
-        Ok(JsString::from_units(result))
+        if template_literal {
+            Ok(JsString::from_units(result))
+        } else {
+            Ok(closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get_slice(&result))
+        }
     }
     // port: IRFactory#isSupportedForInputLanguageMode
     fn is_supported_for_input_language_mode(&self, feature: Feature) -> bool {
@@ -3846,84 +4190,129 @@ impl<'a> IRFactory<'a> {
         self.config.strict_mode().is_strict()
     }
     // port: IRFactory#normalizeNumber
-    fn normalize_number(&mut self, token: &ParserToken) -> P<f64> {
-        let mut value = token.as_literal().value.clone();
-        if value.index_of_char(u16::from(b'_')) >= 0 {
-            value = self.remove_numeric_separators(value, token);
-        }
-        let length = value.length();
+    fn normalize_number_at(&mut self, loc: CompactRange, has_numeric_separator: bool) -> P<f64> {
+        let owned: Vec<u16>;
+        let units: &[u16] = if has_numeric_separator {
+            owned = self.remove_numeric_separators_units(loc);
+            &owned
+        } else {
+            self.range_source_units(loc)
+        };
+        let length = units.len();
         check_state!(length > 0);
-        check_state!(value.char_at(0) != u16::from(b'-') && value.char_at(0) != u16::from(b'+'));
-        if value.char_at(0) == u16::from(b'.') {
-            return closure_rhino::java_lang::parse_double(&JsString::from("0").concat(&value))
+        let first = units[0];
+        check_state!(first != u16::from(b'-') && first != u16::from(b'+'));
+        // Rust-only (performance divergence): fast-path exact decimal integers (<=15 digits,
+        // < 10^15 < 2^53) and single-digit `0` directly on `&[u16]` with zero allocation.
+        if length == 1 && first == u16::from(b'0') {
+            return Ok(0.0);
+        }
+        if first != u16::from(b'0') && first != u16::from(b'.') && length <= 15 {
+            let mut acc: u64 = 0;
+            let mut all_digits = true;
+            for &u in units {
+                if (u16::from(b'0')..=u16::from(b'9')).contains(&u) {
+                    acc = acc * 10 + u64::from(u - u16::from(b'0'));
+                } else {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if all_digits {
+                return Ok(acc as f64);
+            }
+        }
+        if first == u16::from(b'.') {
+            let mut buf = Vec::with_capacity(length + 1);
+            buf.push(u16::from(b'0'));
+            buf.extend_from_slice(units);
+            return closure_rhino::java_lang::parse_double(&JsString::from_units(buf))
                 .map_err(number_format_error);
-        } else if value.char_at(0) == u16::from(b'0') && length > 1 {
-            match value.char_at(1) {
+        } else if first == u16::from(b'0') && length > 1 {
+            match units[1] {
                 c if c == u16::from(b'.') || c == u16::from(b'e') || c == u16::from(b'E') => {
-                    closure_rhino::java_lang::parse_double(&value).map_err(number_format_error)
+                    closure_rhino::java_lang::parse_double(&JsString::from_slice(units))
+                        .map_err(number_format_error)
                 }
                 c if c == u16::from(b'b') || c == u16::from(b'B') => {
-                    self.maybe_warn_for_feature_token(token, Feature::BINARY_LITERALS);
                     let mut v = 0.0;
-                    for c in 2..length {
-                        v = v * 2.0 + Self::binary_digit(value.char_at(c)) as f64;
+                    for &ch in &units[2..] {
+                        v = v * 2.0 + Self::binary_digit(ch) as f64;
                     }
-                    Self::round_large_radix_literal(v, &value.substring_from(2), 2)
+                    let res = Self::round_large_radix_literal_units(v, &units[2..], 2);
+                    self.maybe_warn_for_feature_at(
+                        loc.start_line,
+                        loc.start_column,
+                        Feature::BINARY_LITERALS,
+                    );
+                    res
                 }
                 c if c == u16::from(b'o') || c == u16::from(b'O') => {
-                    self.maybe_warn_for_feature_token(token, Feature::OCTAL_LITERALS);
                     let mut v = 0.0;
-                    for c in 2..length {
-                        v = v * 8.0 + Self::octal_digit(value.char_at(c)) as f64;
+                    for &ch in &units[2..] {
+                        v = v * 8.0 + Self::octal_digit(ch) as f64;
                     }
-                    Self::round_large_radix_literal(v, &value.substring_from(2), 8)
+                    let res = Self::round_large_radix_literal_units(v, &units[2..], 8);
+                    self.maybe_warn_for_feature_at(
+                        loc.start_line,
+                        loc.start_column,
+                        Feature::OCTAL_LITERALS,
+                    );
+                    res
                 }
                 c if c == u16::from(b'x') || c == u16::from(b'X') => {
-                    let mut v = 0.0;
-                    for c in 2..length {
-                        v = v * 16.0 + Self::hex_digit(value.char_at(c)) as f64;
+                    if length <= 15 {
+                        let mut acc: u64 = 0;
+                        for &ch in &units[2..] {
+                            acc = (acc << 4) | (Self::hex_digit(ch) as u64);
+                        }
+                        return Ok(acc as f64);
                     }
-                    Self::round_large_radix_literal(v, &value.substring_from(2), 16)
+                    let mut v = 0.0;
+                    for &ch in &units[2..] {
+                        v = v * 16.0 + Self::hex_digit(ch) as f64;
+                    }
+                    Self::round_large_radix_literal_units(v, &units[2..], 16)
                 }
                 c if (u16::from(b'0')..=u16::from(b'7')).contains(&c) => {
                     let mut v = 0.0;
-                    for c in 1..length {
-                        let digit = value.char_at(c);
+                    for &digit in &units[1..] {
                         if Self::is_octal_digit(digit) {
                             v = v * 8.0 + Self::octal_digit(digit) as f64;
                         } else {
                             self.error_reporter.error(
                                 INVALID_OCTAL_DIGIT,
                                 &self.source_name,
-                                Self::lineno_token(token),
-                                Self::charno_token(token),
+                                loc.start_line + 1,
+                                loc.start_column,
                             );
                             return Ok(0.0);
                         }
                     }
+                    let res = Self::round_large_radix_literal_units(v, &units[1..], 8);
                     if self.in_strict_context() {
                         self.error_reporter.error(
                             INVALID_ES5_STRICT_OCTAL,
                             &self.source_name,
-                            Self::lineno_token(token),
-                            Self::charno_token(token),
+                            loc.start_line + 1,
+                            loc.start_column,
                         );
                     } else {
                         self.error_reporter.warning(
                             INVALID_ES5_STRICT_OCTAL,
                             &self.source_name,
-                            Self::lineno_token(token),
-                            Self::charno_token(token),
+                            loc.start_line + 1,
+                            loc.start_column,
                         );
                     }
-                    Self::round_large_radix_literal(v, &value.substring_from(1), 8)
+                    res
                 }
                 c if c == u16::from(b'8') || c == u16::from(b'9') => {
                     self.error_reporter.error(
                         INVALID_OCTAL_DIGIT,
                         &self.source_name,
-                        Self::lineno_token(token),
-                        Self::charno_token(token),
+                        loc.start_line + 1,
+                        loc.start_column,
                     );
                     Ok(0.0)
                 }
@@ -3936,34 +4325,70 @@ impl<'a> IRFactory<'a> {
                 }),
             }
         } else {
-            closure_rhino::java_lang::parse_double(&value).map_err(number_format_error)
+            closure_rhino::java_lang::parse_double(&JsString::from_slice(units))
+                .map_err(number_format_error)
         }
     }
     // port: IRFactory#normalizeBigInt
-    fn normalize_big_int(&mut self, token: &ParserToken) -> P<num_bigint::BigInt> {
-        let raw = &token.as_literal().value;
-        let mut value = raw.substring(0, raw.index_of_char(u16::from(b'n')) as usize);
-        if value.index_of_char(u16::from(b'_')) >= 0 {
-            value = self.remove_numeric_separators(value, token);
-        }
-        let length = value.length();
+    fn normalize_big_int_at(
+        &mut self,
+        loc: CompactRange,
+        has_numeric_separator: bool,
+    ) -> P<num_bigint::BigInt> {
+        let owned: Vec<u16>;
+        let units: &[u16] = if has_numeric_separator {
+            let filtered: Vec<u16> = {
+                let raw = self.range_source_units(loc);
+                let n_pos = raw.iter().position(|&c| c == u16::from(b'n')).unwrap();
+                raw[..n_pos]
+                    .iter()
+                    .copied()
+                    .filter(|&u| u != u16::from(b'_'))
+                    .collect()
+            };
+            self.maybe_warn_for_feature_at(
+                loc.start_line,
+                loc.start_column,
+                Feature::NUMERIC_SEPARATOR,
+            );
+            owned = filtered;
+            &owned
+        } else {
+            let raw = self.range_source_units(loc);
+            let n_pos = raw.iter().position(|&c| c == u16::from(b'n')).unwrap();
+            &raw[..n_pos]
+        };
+        let length = units.len();
         check_state!(length > 0);
-        check_state!(value.char_at(0) != u16::from(b'-') && value.char_at(0) != u16::from(b'+'));
-        if value.char_at(0) == u16::from(b'0') && length > 1 {
-            match value.char_at(1) {
+        check_state!(units[0] != u16::from(b'-') && units[0] != u16::from(b'+'));
+        if units[0] == u16::from(b'0') && length > 1 {
+            match units[1] {
                 c if c == u16::from(b'b') || c == u16::from(b'B') => {
-                    self.maybe_warn_for_feature_token(token, Feature::BINARY_LITERALS);
-                    closure_rhino::java_lang::parse_big_integer(&value.substring_from(2), 2)
+                    let digits = JsString::from_slice(&units[2..]);
+                    self.maybe_warn_for_feature_at(
+                        loc.start_line,
+                        loc.start_column,
+                        Feature::BINARY_LITERALS,
+                    );
+                    closure_rhino::java_lang::parse_big_integer(&digits, 2)
                         .map_err(big_integer_error)
                 }
                 c if c == u16::from(b'o') || c == u16::from(b'O') => {
-                    self.maybe_warn_for_feature_token(token, Feature::OCTAL_LITERALS);
-                    closure_rhino::java_lang::parse_big_integer(&value.substring_from(2), 8)
+                    let digits = JsString::from_slice(&units[2..]);
+                    self.maybe_warn_for_feature_at(
+                        loc.start_line,
+                        loc.start_column,
+                        Feature::OCTAL_LITERALS,
+                    );
+                    closure_rhino::java_lang::parse_big_integer(&digits, 8)
                         .map_err(big_integer_error)
                 }
                 c if c == u16::from(b'x') || c == u16::from(b'X') => {
-                    closure_rhino::java_lang::parse_big_integer(&value.substring_from(2), 16)
-                        .map_err(big_integer_error)
+                    closure_rhino::java_lang::parse_big_integer(
+                        &JsString::from_slice(&units[2..]),
+                        16,
+                    )
+                    .map_err(big_integer_error)
                 }
                 c if (u16::from(b'0')..=u16::from(b'9')).contains(&c) => Err(ParseError {
                     class: "java.lang.IllegalStateException",
@@ -3978,20 +4403,24 @@ impl<'a> IRFactory<'a> {
                 }),
             }
         } else {
-            closure_rhino::java_lang::parse_big_integer(&value, 10).map_err(big_integer_error)
+            closure_rhino::java_lang::parse_big_integer(&JsString::from_slice(units), 10)
+                .map_err(big_integer_error)
         }
     }
     // port: IRFactory#removeNumericSeparators
-    fn remove_numeric_separators(&mut self, value: JsString, token: &ParserToken) -> JsString {
-        self.maybe_warn_for_feature_token(token, Feature::NUMERIC_SEPARATOR);
-        JsString::from_units(
-            value
-                .as_units()
-                .iter()
-                .copied()
-                .filter(|&u| u != u16::from(b'_'))
-                .collect::<Vec<_>>(),
-        )
+    fn remove_numeric_separators_units(&mut self, loc: CompactRange) -> Vec<u16> {
+        let filtered: Vec<u16> = self
+            .range_source_units(loc)
+            .iter()
+            .copied()
+            .filter(|&u| u != u16::from(b'_'))
+            .collect();
+        self.maybe_warn_for_feature_at(
+            loc.start_line,
+            loc.start_column,
+            Feature::NUMERIC_SEPARATOR,
+        );
+        filtered
     }
     /// Returns the value of a binary, octal, or hex integer literal whose digits were accumulated
     /// into `v` one at a time.
@@ -4000,11 +4429,11 @@ impl<'a> IRFactory<'a> {
     /// and the error compounds, so the literal can land on a neighbor of the correctly rounded
     /// double. For those, parse the full integer and round it once, matching `normalizeBigInt`.
     // port: IRFactory#roundLargeRadixLiteral
-    fn round_large_radix_literal(v: f64, digits: &JsString, radix: i32) -> P<f64> {
+    fn round_large_radix_literal_units(v: f64, digits: &[u16], radix: i32) -> P<f64> {
         if v < 9007199254740992.0 {
             Ok(v)
         } else {
-            closure_rhino::java_lang::parse_big_integer(digits, radix)
+            closure_rhino::java_lang::parse_big_integer(&JsString::from_slice(digits), radix)
                 .map(|b| closure_rhino::java_lang::big_integer::double_value(&b))
                 .map_err(big_integer_error)
         }
@@ -4221,26 +4650,48 @@ struct ParsedJsDoc {
     fileoverview: Option<Arc<JSDocInfo>>,
     info: Option<Arc<JSDocInfo>>,
 }
-struct CommentTracker {
-    source: Vec<Comment>,
+struct CommentTracker<'a> {
+    source: &'a [Comment],
     filter_jsdoc: bool,
     index: i32,
     previous_index: i32,
+    // Rust-only (performance divergence): cache the next pending comment's end position inline
+    // (`i32::MAX` when exhausted) so every AST node checks comment presence in 1 integer compare
+    // without indexing into `source`.
+    next_end_line: i32,
+    next_end_offset: i32,
 }
-impl CommentTracker {
+impl<'a> CommentTracker<'a> {
     // port: IRFactory.CommentTracker#CommentTracker
-    fn new(source: Vec<Comment>, filter_jsdoc: bool) -> Self {
+    fn new(source: &'a [Comment], filter_jsdoc: bool) -> Self {
         let mut tracker = Self {
             source,
             filter_jsdoc,
             index: -1,
             previous_index: -1,
+            next_end_line: i32::MAX,
+            next_end_offset: i32::MAX,
         };
         tracker.advance();
         tracker
     }
+    #[inline]
+    fn sync_cached_end(&mut self) {
+        if let Some(c) = self.current() {
+            self.next_end_line = c.location.end.line;
+            self.next_end_offset = c.location.end.offset;
+        } else {
+            self.next_end_line = i32::MAX;
+            self.next_end_offset = i32::MAX;
+        }
+    }
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.next_end_offset == i32::MAX
+    }
     // port: IRFactory.CommentTracker#current
-    fn current(&self) -> Option<&Comment> {
+    #[inline]
+    fn current(&self) -> Option<&'a Comment> {
         self.source.get(self.index as usize)
     }
     // port: IRFactory.CommentTracker#advance
@@ -4255,15 +4706,21 @@ impl CommentTracker {
                 break;
             }
         }
+        self.sync_cached_end();
     }
     // port: IRFactory.CommentTracker#backtrack
     fn backtrack(&mut self) {
         self.index = self.previous_index;
+        self.sync_cached_end();
     }
     // port: IRFactory.CommentTracker#hasPendingCommentBefore
+    #[inline]
     fn has_pending_comment_before(&self, pos: &SourcePosition) -> bool {
-        self.current()
-            .is_some_and(|c| c.location.end.line <= pos.line && c.location.end.offset <= pos.offset)
+        self.has_pending_comment_before_line_offset(pos.line, pos.offset)
+    }
+    #[inline]
+    fn has_pending_comment_before_line_offset(&self, line: i32, offset: i32) -> bool {
+        self.next_end_offset <= offset && self.next_end_line <= line
     }
 }
 #[derive(Default)]
@@ -4271,54 +4728,29 @@ struct TransformDispatcher {
     class_scope: ScopeTracker,
     private_id_lhs_of_in_scope: ScopeTracker,
 }
+// Rust-only (performance divergence): track scope nesting depth as a plain `i32` instead of
+// `Rc<Cell<i32>>` so binary expressions don't clone/drop an `Rc` on every LHS.
 #[derive(Default)]
 struct ScopeTracker {
-    usage_count: std::rc::Rc<std::cell::Cell<i32>>,
+    usage_count: i32,
 }
 impl ScopeTracker {
     // port: IRFactory.TransformDispatcher.ScopeTracker#inScope
+    #[inline]
     fn in_scope(&self) -> bool {
-        self.usage_count.get() > 0
+        self.usage_count > 0
     }
     // port: IRFactory.TransformDispatcher.ScopeTracker#increment
-    fn increment(&self) -> AutoDecrement {
-        self.maybe_increment(true)
+    #[inline]
+    fn increment(&mut self) {
+        check_state!(self.usage_count >= 0);
+        self.usage_count += 1;
     }
-    // port: IRFactory.TransformDispatcher.ScopeTracker#maybeIncrement
-    fn maybe_increment(&self, condition: bool) -> AutoDecrement {
-        if condition {
-            check_state!(self.usage_count.get() >= 0);
-            self.usage_count.set(self.usage_count.get() + 1);
-        }
-        AutoDecrement {
-            usage_count: self.usage_count.clone(),
-            condition,
-            closed: false,
-        }
-    }
-}
-struct AutoDecrement {
-    usage_count: std::rc::Rc<std::cell::Cell<i32>>,
-    condition: bool,
-    closed: bool,
-}
-impl AutoDecrement {
     // port: IRFactory.TransformDispatcher.AutoDecrement#close
-    fn close(&mut self) {
-        check_state!(!self.closed);
-        if self.condition {
-            self.usage_count.set(self.usage_count.get() - 1);
-            check_state!(self.usage_count.get() >= 0);
-        }
-        self.closed = true;
-    }
-}
-impl Drop for AutoDecrement {
-    // port: IRFactory.TransformDispatcher.AutoDecrement#close
-    fn drop(&mut self) {
-        if !self.closed {
-            self.close();
-        }
+    #[inline]
+    fn decrement(&mut self) {
+        self.usage_count -= 1;
+        check_state!(self.usage_count >= 0);
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]

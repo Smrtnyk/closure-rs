@@ -19,17 +19,13 @@
 //! Port of SuperExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct SuperExpressionTree {}
 
 impl SuperExpressionTree {
     // port: SuperExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::SUPER_EXPRESSION,
-            location,
-            ParseTreeData::SuperExpressionTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::SuperExpressionTree(Self {}))
     }
 }

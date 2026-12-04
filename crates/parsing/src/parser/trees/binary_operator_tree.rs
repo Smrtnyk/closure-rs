@@ -19,25 +19,32 @@
 //! Port of BinaryOperatorTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+// Rust-only (performance divergence): store only `operator_type: TokenType` (1B) instead of a
+// full 64B `Token`; no caller reads `operator.location` or `operator.data`.
+#[derive(Clone, Copy, Debug)]
 pub struct BinaryOperatorTree {
     pub left: Tree,
-    pub operator: Token,
     pub right: Tree,
+    pub operator_type: TokenType,
 }
 
 impl BinaryOperatorTree {
     // port: BinaryOperatorTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, left: Tree, operator: Token, right: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::BINARY_OPERATOR,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        left: Tree,
+        operator: Token,
+        right: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::BinaryOperatorTree(Box::new(Self {
+            ParseTreeData::BinaryOperatorTree(Self {
                 left,
-                operator,
                 right,
-            })),
+                operator_type: operator.type_,
+            }),
         )
     }
 }

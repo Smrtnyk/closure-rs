@@ -19,7 +19,7 @@
 //! Port of ParenExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ParenExpressionTree {
     pub expression: Tree,
 }
@@ -27,9 +27,8 @@ pub struct ParenExpressionTree {
 impl ParenExpressionTree {
     // port: ParenExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::PAREN_EXPRESSION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expression: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ParenExpressionTree(Self { expression }),
         )

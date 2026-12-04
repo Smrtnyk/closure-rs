@@ -20,27 +20,27 @@
 use super::*;
 
 // Template literal production in ES6.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct TemplateLiteralExpressionTree {
     pub operand: Option<Tree>,
-    pub elements: Vec<Tree>,
+    pub elements: TreeList,
 }
 
 impl TemplateLiteralExpressionTree {
     // port: TemplateLiteralExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         operand: impl Into<Option<Tree>>,
-        elements: Vec<Tree>,
+        elements: TreeList,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::TEMPLATE_LITERAL_EXPRESSION,
+        arena.alloc(
             location,
-            ParseTreeData::TemplateLiteralExpressionTree(Box::new(Self {
+            ParseTreeData::TemplateLiteralExpressionTree(Self {
                 operand: operand.into(),
                 elements,
-            })),
+            }),
         )
     }
 }

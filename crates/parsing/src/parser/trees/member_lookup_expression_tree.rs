@@ -19,7 +19,7 @@
 //! Port of MemberLookupExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct MemberLookupExpressionTree {
     pub operand: Tree,
     pub member_expression: Tree,
@@ -28,9 +28,13 @@ pub struct MemberLookupExpressionTree {
 impl MemberLookupExpressionTree {
     // port: MemberLookupExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, operand: Tree, member_expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::MEMBER_LOOKUP_EXPRESSION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        operand: Tree,
+        member_expression: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::MemberLookupExpressionTree(Self {
                 operand,

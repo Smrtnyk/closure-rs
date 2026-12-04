@@ -19,7 +19,7 @@
 //! Port of ThrowStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ThrowStatementTree {
     pub value: Option<Tree>,
 }
@@ -27,9 +27,12 @@ pub struct ThrowStatementTree {
 impl ThrowStatementTree {
     // port: ThrowStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, value: impl Into<Option<Tree>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::THROW_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        value: impl Into<Option<Tree>>,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ThrowStatementTree(Self {
                 value: value.into(),

@@ -19,17 +19,13 @@
 //! Port of ThisExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ThisExpressionTree {}
 
 impl ThisExpressionTree {
     // port: ThisExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::THIS_EXPRESSION,
-            location,
-            ParseTreeData::ThisExpressionTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::ThisExpressionTree(Self {}))
     }
 }

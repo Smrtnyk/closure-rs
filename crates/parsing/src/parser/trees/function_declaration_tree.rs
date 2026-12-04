@@ -26,9 +26,9 @@ pub enum Kind {
     ARROW,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct FunctionDeclarationTree {
-    pub name: Option<Token>,
+    pub name: Option<TokenId>,
     pub formal_parameter_list: Tree,
     pub function_body: Tree,
     pub is_class_member: bool,
@@ -44,21 +44,25 @@ impl FunctionDeclarationTree {
         Builder::new(kind)
     }
     // port: FunctionDeclarationTree#<init>
-    fn from_builder(builder: &Builder, location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::FUNCTION_DECLARATION,
+    fn from_builder(
+        builder: &mut Builder,
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+    ) -> Tree {
+        let name = arena.alloc_opt_token(builder.name.take());
+        arena.alloc(
             location,
-            ParseTreeData::FunctionDeclarationTree(Box::new(Self {
-                name: builder.name.clone(),
+            ParseTreeData::FunctionDeclarationTree(Self {
+                name,
                 is_class_member: builder.is_class_member,
                 is_static: builder.is_static,
                 is_generator: builder.is_generator,
                 is_optional: builder.is_optional,
                 kind: builder.kind,
-                formal_parameter_list: builder.formal_parameter_list.clone().expect("null"),
-                function_body: builder.function_body.clone().expect("null"),
+                formal_parameter_list: builder.formal_parameter_list.expect("null"),
+                function_body: builder.function_body.expect("null"),
                 is_async: builder.is_async,
-            })),
+            }),
         )
     }
 }
@@ -155,7 +159,7 @@ impl Builder {
     // <p>The location is provided at this point because it cannot be correctly calculated until the
     // whole function has been parsed.
     // port: FunctionDeclarationTree.Builder#build
-    pub fn build(&mut self, location: SourceRange) -> Tree {
-        FunctionDeclarationTree::from_builder(self, location)
+    pub fn build(&mut self, arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        FunctionDeclarationTree::from_builder(self, arena, location)
     }
 }

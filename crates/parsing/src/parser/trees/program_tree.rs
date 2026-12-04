@@ -19,27 +19,22 @@
 //! Port of ProgramTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProgramTree {
-    pub source_elements: Vec<Tree>,
-    pub source_comments: Vec<Comment>,
+    pub source_elements: TreeList,
 }
 
 impl ProgramTree {
     // port: ProgramTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
-        source_elements: Vec<Tree>,
-        source_comments: Vec<Comment>,
+        source_elements: TreeList,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::PROGRAM,
+        arena.alloc(
             location,
-            ParseTreeData::ProgramTree(Box::new(Self {
-                source_elements,
-                source_comments,
-            })),
+            ParseTreeData::ProgramTree(Self { source_elements }),
         )
     }
 }

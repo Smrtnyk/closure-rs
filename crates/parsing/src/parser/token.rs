@@ -19,19 +19,25 @@
 use super::{
     JsString,
     identifier_token::IdentifierToken,
-    literal_token::LiteralToken,
-    string_literal_token::StringLiteralToken,
+    keywords::Keywords,
     template_literal_token::TemplateLiteralToken,
     token_type::TokenType,
     util::{SourcePosition, SourceRange},
 };
 
+pub(super) const FLAG_PRIVATE_IDENTIFIER: u8 = 1 << 0;
+pub(super) const FLAG_UNESCAPED_UNICODE_SEP: u8 = 1 << 1;
+pub(super) const FLAG_HAS_NUMERIC_SEPARATOR: u8 = 1 << 2;
+
+// Rust-only (performance divergence): literal tokens (NUMBER, STRING, BIGINT, REGULAR_EXPRESSION)
+// store no JsString — their raw text is sliced directly from the SourceFile using `location` in
+// IRFactory. Identifier metadata (`flags` + `keyword`) sits next to `type_` on `Token`, keeping
+// `Token` 64 bytes (one cache line).
 #[derive(Clone, Debug)]
 pub enum TokenData {
     Plain,
-    Identifier(IdentifierToken),
-    Literal(LiteralToken),
-    StringLiteral(StringLiteralToken),
+    Identifier(JsString),
+    SourceLiteral,
     // Template diagnostics include a message and position. Only a template token needs them.
     TemplateLiteral(Box<TemplateLiteralToken>),
 }
@@ -42,51 +48,38 @@ pub enum TokenData {
 #[derive(Clone, Debug)]
 pub struct Token {
     pub location: SourceRange,
-    pub type_: TokenType,
     pub data: TokenData,
+    pub type_: TokenType,
+    pub(super) flags: u8,
+    pub(super) keyword: Option<Keywords>,
 }
+const _: () = assert!(std::mem::size_of::<Token>() == 64);
 
 impl Token {
     // port: Token#<init>
+    #[inline]
     pub fn new(type_: TokenType, location: SourceRange) -> Self {
         Self {
             type_,
             location,
             data: TokenData::Plain,
+            flags: 0,
+            keyword: None,
         }
     }
 
     // port: Token#getStart
+    #[inline]
     pub fn get_start(&self) -> SourcePosition {
-        self.location.start.clone()
+        self.location.start
     }
 
     // port: Token#toString
     pub fn to_string_utf16(&self) -> JsString {
         match &self.data {
-            TokenData::Plain => self.type_.to_string_utf16(),
-            TokenData::Identifier(value) => value.to_string_utf16(),
-            TokenData::Literal(value) => value.to_string_utf16(),
-            TokenData::StringLiteral(value) => value.literal.to_string_utf16(),
+            TokenData::Plain | TokenData::SourceLiteral => self.type_.to_string_utf16(),
+            TokenData::Identifier(value) => value.clone(),
             TokenData::TemplateLiteral(value) => value.to_string_utf16(),
-        }
-    }
-
-    // port: Token#asIdentifier
-    pub fn as_identifier(&self) -> &IdentifierToken {
-        match &self.data {
-            TokenData::Identifier(value) => value,
-            _ => panic!("ClassCastException: IdentifierToken"),
-        }
-    }
-
-    // port: Token#asLiteral
-    pub fn as_literal(&self) -> &LiteralToken {
-        match &self.data {
-            TokenData::Literal(value) => value,
-            TokenData::StringLiteral(value) => &value.literal,
-            TokenData::TemplateLiteral(value) => &value.literal,
-            _ => panic!("ClassCastException: LiteralToken"),
         }
     }
 
@@ -98,20 +91,56 @@ impl Token {
         }
     }
 
+    #[inline]
+    pub(super) fn keyword(&self) -> Option<Keywords> {
+        debug_assert!(matches!(self.data, TokenData::Identifier(_)));
+        self.keyword
+    }
+
+    #[inline]
+    pub fn has_unescaped_unicode_line_or_paragraph_separator(&self) -> bool {
+        (self.flags & FLAG_UNESCAPED_UNICODE_SEP) != 0
+    }
+
+    #[inline]
+    pub fn has_numeric_separator(&self) -> bool {
+        (self.flags & FLAG_HAS_NUMERIC_SEPARATOR) != 0
+    }
+
+    #[inline]
     pub fn value_equals(&self, string: &JsString) -> bool {
-        self.as_identifier().value_equals(string)
+        self.get_maybe_private_value() == string
     }
+    #[inline]
     pub fn is_keyword(&self) -> bool {
-        self.as_identifier().is_keyword()
+        debug_assert!(matches!(self.data, TokenData::Identifier(_)));
+        self.keyword.is_some()
     }
+    #[inline]
     pub fn is_private_identifier(&self) -> bool {
-        self.as_identifier().is_private_identifier()
+        debug_assert!(matches!(self.data, TokenData::Identifier(_)));
+        (self.flags & FLAG_PRIVATE_IDENTIFIER) != 0
     }
+    #[inline]
     pub fn get_value(&self) -> &JsString {
-        self.as_identifier().get_value()
+        assert!(!self.is_private_identifier());
+        self.get_maybe_private_value()
     }
+    #[inline]
     pub fn get_maybe_private_value(&self) -> &JsString {
-        self.as_identifier().get_maybe_private_value()
+        match &self.data {
+            TokenData::Identifier(value) => value,
+            _ => panic!("ClassCastException: IdentifierToken"),
+        }
+    }
+    #[inline]
+    pub(crate) fn into_identifier(self) -> IdentifierToken {
+        let private = (self.flags & FLAG_PRIVATE_IDENTIFIER) != 0;
+        let keyword = self.keyword;
+        match self.data {
+            TokenData::Identifier(value) => IdentifierToken::from_parts(value, private, keyword),
+            _ => panic!("ClassCastException: IdentifierToken"),
+        }
     }
 }
 

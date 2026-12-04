@@ -20,7 +20,7 @@
 use super::*;
 
 // Represents a for-await-of statement, which was added in ES2018
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ForAwaitOfStatementTree {
     pub initializer: Tree,
     pub collection: Tree,
@@ -30,9 +30,14 @@ pub struct ForAwaitOfStatementTree {
 impl ForAwaitOfStatementTree {
     // port: ForAwaitOfStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, initializer: Tree, collection: Tree, body: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::FOR_AWAIT_OF_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        initializer: Tree,
+        collection: Tree,
+        body: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ForAwaitOfStatementTree(Self {
                 initializer,
