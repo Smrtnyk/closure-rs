@@ -29,10 +29,11 @@
 //! it.
 
 use crate::abstract_compiler::AbstractCompiler;
-use crate::accessor_summary::PropertyAccessKind;
-use crate::ast_analyzer::{AstAnalyzer, AstAnalyzerContext};
+use crate::abstract_scope::ImplicitVar;
+use crate::accessor_summary::{AccessorSummary, PropertyAccessKind};
+use crate::ast_analyzer::{AstAnalyzer, AstAnalyzerContext, TypedAstAnalyzerContext};
 use crate::check_level::CheckLevel;
-use crate::coding_convention::Cache;
+use crate::coding_convention::{Cache, CodingConvention};
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;
 use crate::graph::di_graph::DiGraphNode;
@@ -44,10 +45,12 @@ use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
 use crate::optimize_calls::{CallGraphCompilerPass, OptimizeCalls, ReferenceMap};
+use crate::parallel_parse::{parallel_thread_count, run_scoped_indexed};
 use crate::scope::ScopeId;
+use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
 use crate::warnings_guard::WarningsGuard;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexSet, LookupMap, LookupSet};
 use closure_rhino::ir::IR;
 use closure_rhino::java_lang::hash_map as java_hash_map;
 use closure_rhino::js_string::JsString;
@@ -56,6 +59,7 @@ use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 
 // port: PureFunctionIdentifier#UNUSED_ARTIFICIAL_PURE_ANNOTATION
 // Enable this error if you are debugging why a `@nosideeffects` annotation seems to be ignored.
@@ -91,17 +95,24 @@ pub struct PureFunctionIdentifier {
     ///
     /// Variable names are recorded as-is. Property names are prefixed with
     /// `PROP_NAME_PREFIX` to differentiate them from variable names.
-    summaries_by_name: IndexMap<JsString, SummaryId>,
+    /// Rust-only (performance divergence): lookup-only table (`LookupMap`); never iterated.
+    summaries_by_name: LookupMap<JsString, SummaryId>,
     /// Rust-only (performance divergence): parallel lookup table for property names without
     /// `PROP_NAME_PREFIX`, avoiding a `"." + name` allocation on every method call lookup.
-    summaries_by_prop_name: IndexMap<JsString, SummaryId>,
+    summaries_by_prop_name: LookupMap<JsString, SummaryId>,
 
     /// Mapping from function node to summaries for all names associated with that node (Java's
     /// `ArrayListMultimap`).
     ///
     /// This is a multimap because you can construct situations in which a function node has
     /// multiple names, and therefore multiple associated summaries.
-    summaries_for_all_names_of_function_by_node: IndexMap<NodeId, Vec<SummaryId>>,
+    /// Rust-only (performance divergence): lookup-only table (`LookupMap`); extern function keys
+    /// are recorded in `extern_functions_with_summaries` for the extern fast path.
+    summaries_for_all_names_of_function_by_node: LookupMap<NodeId, Vec<SummaryId>>,
+    /// Rust-only (performance divergence): extern FUNCTION keys inserted into
+    /// `summaries_for_all_names_of_function_by_node` in insertion order, so extern annotation
+    /// analysis avoids iterating non-extern functions or needing an ordered map.
+    extern_functions_with_summaries: Vec<NodeId>,
 
     /// Set of FUNCTION nodes which are artificially marked as pure, via a `@nosideeffects` JSDoc
     /// tag in source code, which triggers the compiler to ignore any actual side effects.
@@ -167,6 +178,27 @@ impl PureFunctionIdentifier {
         assume_getters_are_pure: bool,
         validate_artificial_purity: bool,
     ) -> Self {
+        // port: PureFunctionIdentifier#IMPLICIT_PURE_FN
+        let implicit_pure_fn = {
+            let name = IR::name(compiler, "");
+            let params = IR::param_list(compiler, &[]);
+            let body = IR::block(compiler);
+            IR::function(compiler, name, params, body)
+        };
+        Self::new_with_implicit_pure_fn(
+            compiler,
+            assume_getters_are_pure,
+            validate_artificial_purity,
+            implicit_pure_fn,
+        )
+    }
+
+    fn new_with_implicit_pure_fn(
+        compiler: &AbstractCompiler,
+        assume_getters_are_pure: bool,
+        validate_artificial_purity: bool,
+        implicit_pure_fn: NodeId,
+    ) -> Self {
         let mut summaries = Vec::new();
         let mut reverse_call_graph = LinkedDirectedGraph::create_without_annotations();
         let unknown_function_summary = AmbiguatedFunctionSummary::create_in_graph(
@@ -176,20 +208,14 @@ impl PureFunctionIdentifier {
         );
         summaries[unknown_function_summary.0]
             .set_mutates_global_state_and_all_other_flags(compiler, None);
-        // port: PureFunctionIdentifier#IMPLICIT_PURE_FN
-        let implicit_pure_fn = {
-            let name = IR::name(compiler, "");
-            let params = IR::param_list(compiler, &[]);
-            let body = IR::block(compiler);
-            IR::function(compiler, name, params, body)
-        };
         Self {
             ast_analyzer: compiler.get_ast_analyzer(),
             validate_artificial_purity,
             summaries,
-            summaries_by_name: IndexMap::<_, _>::default(),
-            summaries_by_prop_name: IndexMap::<_, _>::default(),
-            summaries_for_all_names_of_function_by_node: IndexMap::<_, _>::default(),
+            summaries_by_name: LookupMap::default(),
+            summaries_by_prop_name: LookupMap::default(),
+            summaries_for_all_names_of_function_by_node: LookupMap::default(),
+            extern_functions_with_summaries: Vec::new(),
             artificially_pure_literals_for_debugging: IndexSet::<_>::default(),
             all_function_calls: Vec::new(),
             reverse_call_graph,
@@ -216,11 +242,19 @@ impl PureFunctionIdentifier {
     }
 
     /// Java's `summariesForAllNamesOfFunctionByNode.put(node, summary)`.
-    fn put_summary_for_function(&mut self, function: NodeId, summary: SummaryId) {
-        self.summaries_for_all_names_of_function_by_node
-            .entry(function)
-            .or_default()
-            .push(summary);
+    fn put_summary_for_function(&mut self, ast: &Ast, function: NodeId, summary: SummaryId) {
+        if let Some(list) = self
+            .summaries_for_all_names_of_function_by_node
+            .get_mut(&function)
+        {
+            list.push(summary);
+        } else {
+            if function.is_from_externs(ast) {
+                self.extern_functions_with_summaries.push(function);
+            }
+            self.summaries_for_all_names_of_function_by_node
+                .insert(function, vec![summary]);
+        }
     }
 
     /// Check whether any function literals marked as artificially pure still have an overall
@@ -725,7 +759,7 @@ impl PureFunctionIdentifier {
             &mut self.reverse_call_graph,
             JsString::from("<implicit pure class ctor"),
         );
-        self.put_summary_for_function(self.implicit_pure_fn, implicit);
+        self.put_summary_for_function(compiler, self.implicit_pure_fn, implicit);
     }
 
     /// For a name and its set of references, record the set of functions that may define that
@@ -798,7 +832,7 @@ impl PureFunctionIdentifier {
             for callables in rvalues_assigned_to_name {
                 for rvalue in callables {
                     if rvalue.is_function(compiler) {
-                        self.put_summary_for_function(rvalue, summary_for_name);
+                        self.put_summary_for_function(compiler, rvalue, summary_for_name);
                     } else if NodeUtil::is_undefined(compiler, rvalue) {
                     } else {
                         let rvalue_summary = self.lookup_summary_for_reference(compiler, rvalue);
@@ -833,18 +867,58 @@ impl PureFunctionIdentifier {
         .compute_fixed_point(&mut self.reverse_call_graph);
     }
 
-    /// Set no side effect property at pure-function call sites.
-    // port: PureFunctionIdentifier#markPureFunctionCalls
-    fn mark_pure_function_calls(&self, compiler: &mut AbstractCompiler) {
-        for &call_node in &self.all_function_calls {
+    /// Rust-only (performance divergence): compute `SideEffectFlags` for one invocation without
+    /// allocating a `Vec<NodeId>`/`Vec<SummaryId>` on the common single-NAME/GETPROP callee path.
+    fn compute_call_side_effect_flags(
+        &self,
+        compiler: &mut AbstractCompiler,
+        call_node: NodeId,
+    ) -> SideEffectFlags {
+        let mut flags = SideEffectFlags::new();
+        let is_call_or_ttl = Self::is_call_or_tagged_template_lit(compiler, call_node);
+        let first_child = call_node.get_first_child(compiler).unwrap();
+
+        // Fast path: direct `f(...)` or `obj.m(...)` not via `.call`/`.apply` and not a
+        // `goog.reflect.cache` call.
+        let fast_summary = if matches!(
+            first_child.get_token(compiler),
+            Token::NAME | Token::GETPROP | Token::OPTCHAIN_GETPROP
+        ) && !Self::is_invocation_via_call_or_apply(compiler, call_node)
+            && compiler
+                .get_coding_convention()
+                .describe_caching_call(compiler, call_node)
+                .is_none()
+        {
+            Some(self.lookup_summary_for_reference(compiler, first_child))
+        } else {
+            None
+        };
+
+        if let Some(callee_summary) = fast_summary {
+            flags.clear_all_flags();
+            let callee_summary = &self.summaries[callee_summary.0];
+            if callee_summary.mutates_global_state() {
+                flags.set_mutates_global_state();
+            }
+            if callee_summary.mutates_arguments() {
+                flags.set_mutates_arguments();
+            }
+            if callee_summary.function_throws() {
+                flags.set_throws();
+            }
+            if is_call_or_ttl && callee_summary.mutates_this() {
+                flags.set_mutates_this();
+            }
+        } else {
             let callee_summaries = self.get_summaries_for_callee(compiler, call_node);
 
             // Default to side effects, non-local results
-            let mut flags = SideEffectFlags::new();
             if callee_summaries.is_empty() {
                 flags.set_all_flags();
             } else {
                 flags.clear_all_flags();
+                let via_call_or_apply =
+                    is_call_or_ttl && Self::is_invocation_via_call_or_apply(compiler, call_node);
                 for callee_summary in callee_summaries {
                     let callee_summary = &self.summaries[callee_summary.0];
                     if callee_summary.mutates_global_state() {
@@ -859,11 +933,9 @@ impl PureFunctionIdentifier {
                         flags.set_throws();
                     }
 
-                    if Self::is_call_or_tagged_template_lit(compiler, call_node)
-                        && callee_summary.mutates_this()
-                    {
+                    if is_call_or_ttl && callee_summary.mutates_this() {
                         // A summary for "f" maps to both "f()" and "f.call()" nodes.
-                        if Self::is_invocation_via_call_or_apply(compiler, call_node) {
+                        if via_call_or_apply {
                             flags.set_mutates_arguments(); // `this` is actually an argument.
                         } else {
                             flags.set_mutates_this();
@@ -871,21 +943,19 @@ impl PureFunctionIdentifier {
                     }
                 }
             }
+        }
 
-            if call_node
-                .get_first_child(compiler)
-                .unwrap()
-                .is_super(compiler)
-            {
-                // All `super()` calls (i.e. from subclass constructors) implicitly mutate `this`;
-                // they determine its value in the caller scope. Concretely, `super()` calls must
-                // not be removed or reordered. Marking them this way ensures that without pinning
-                // the enclosing function.
-                flags.set_mutates_this();
-            }
+        if first_child.is_super(compiler) {
+            // All `super()` calls (i.e. from subclass constructors) implicitly mutate `this`;
+            // they determine its value in the caller scope. Concretely, `super()` calls must
+            // not be removed or reordered. Marking them this way ensures that without pinning
+            // the enclosing function.
+            flags.set_mutates_this();
+        }
 
-            // Handle special cases (Math, RegExp)
-            if Self::is_call_or_tagged_template_lit(compiler, call_node) {
+        // Handle special cases (Math, RegExp) — skip when `flags` is already cleared.
+        if flags.value_of() != SideEffectFlags::NO_SIDE_EFFECTS {
+            if is_call_or_ttl {
                 if !self
                     .ast_analyzer
                     .function_call_has_side_effects(compiler, call_node)
@@ -901,6 +971,16 @@ impl PureFunctionIdentifier {
                     flags.clear_all_flags();
                 }
             }
+        }
+
+        flags
+    }
+
+    /// Set no side effect property at pure-function call sites.
+    // port: PureFunctionIdentifier#markPureFunctionCalls
+    fn mark_pure_function_calls(&self, compiler: &mut AbstractCompiler) {
+        for &call_node in &self.all_function_calls {
+            let flags = self.compute_call_side_effect_flags(compiler, call_node);
 
             if call_node.get_side_effect_flags(compiler) != flags.value_of() {
                 call_node.set_side_effect_flags_from_flags(compiler, &flags);
@@ -1035,22 +1115,90 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
         self.has_processed = true;
 
         self.populate_datastructures_for_analysis_traversal(compiler, references);
+        self.analyze_externs(compiler, externs);
 
+        let initial_summary_count = self.summaries.len();
+        let mode = *PFI_PARALLEL_MODE;
+        if mode != PfiParallelMode::Off && self.artificially_pure_literals_for_debugging.is_empty()
+        {
+            self.run_function_body_analysis_parallel(
+                compiler,
+                root,
+                mode == PfiParallelMode::Verify,
+            );
+        } else {
+            NodeTraversal::traverse(compiler, root, &mut FunctionBodyAnalyzer::new(self, true));
+        }
+
+        self.propagate_side_effects(compiler);
+
+        if mode == PfiParallelMode::Verify
+            && self.artificially_pure_literals_for_debugging.is_empty()
+        {
+            let mut serial = Self::new_with_implicit_pure_fn(
+                compiler,
+                self.assume_getters_are_pure,
+                self.validate_artificial_purity,
+                self.implicit_pure_fn,
+            );
+            serial.populate_datastructures_for_analysis_traversal(compiler, references);
+            serial.analyze_externs(compiler, externs);
+            NodeTraversal::traverse(
+                compiler,
+                root,
+                &mut FunctionBodyAnalyzer::new(&mut serial, true),
+            );
+            serial.propagate_side_effects(compiler);
+            assert_eq!(
+                self.all_function_calls, serial.all_function_calls,
+                "CLOSURE_RS_PFI_PARALLEL=verify: all_function_calls mismatch"
+            );
+            for i in 0..initial_summary_count {
+                assert_eq!(
+                    (
+                        self.summaries[i].bitmask,
+                        self.summaries[i].mutated_param_mask
+                    ),
+                    (
+                        serial.summaries[i].bitmask,
+                        serial.summaries[i].mutated_param_mask
+                    ),
+                    "CLOSURE_RS_PFI_PARALLEL=verify: summary #{} ({}) mismatch",
+                    i,
+                    self.summaries[i].java_name().to_string_lossy()
+                );
+            }
+            for &call_node in &self.all_function_calls {
+                let par_flags = self.compute_call_side_effect_flags(compiler, call_node);
+                let ser_flags = serial.compute_call_side_effect_flags(compiler, call_node);
+                assert_eq!(
+                    par_flags.value_of(),
+                    ser_flags.value_of(),
+                    "CLOSURE_RS_PFI_PARALLEL=verify: invocation {} flags mismatch (par={:?}, ser={:?})",
+                    call_node.to_string(compiler),
+                    par_flags,
+                    ser_flags
+                );
+            }
+        }
+
+        self.validate_artificial_purity(compiler);
+
+        self.mark_pure_function_calls(compiler);
+    }
+}
+
+impl PureFunctionIdentifier {
+    fn analyze_externs(&mut self, compiler: &mut AbstractCompiler, externs: NodeId) {
         // Rust-only (performance divergence): when artificial-purity debugging reasons are not
         // collected, `update_side_effects_for_extern_function` only ORs side-effect bitmask flags
         // for extern FUNCTION nodes present in `summaries_for_all_names_of_function_by_node`
-        // (order-independent). Iterate those map entries directly instead of traversing all ~250K
-        // extern AST nodes.
+        // (order-independent). Iterate `extern_functions_with_summaries` directly instead of
+        // traversing all ~250K extern AST nodes.
         if self.artificially_pure_literals_for_debugging.is_empty() {
-            let len = self.summaries_for_all_names_of_function_by_node.len();
+            let extern_fns = std::mem::take(&mut self.extern_functions_with_summaries);
             let mut analyzer = ExternFunctionAnnotationAnalyzer { pfi: self };
-            for i in 0..len {
-                let fn_node = *analyzer
-                    .pfi
-                    .summaries_for_all_names_of_function_by_node
-                    .get_index(i)
-                    .unwrap()
-                    .0;
+            for &fn_node in &extern_fns {
                 if !fn_node.is_function(compiler) || !fn_node.is_from_externs(compiler) {
                     continue;
                 }
@@ -1069,20 +1217,18 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
                 let summary_count = analyzer
                     .pfi
                     .summaries_for_all_names_of_function_by_node
-                    .get_index(i)
-                    .unwrap()
-                    .1
-                    .len();
+                    .get(&fn_node)
+                    .map_or(0, Vec::len);
                 for j in 0..summary_count {
                     let summary = analyzer
                         .pfi
                         .summaries_for_all_names_of_function_by_node
-                        .get_index(i)
-                        .unwrap()
-                        .1[j];
+                        .get(&fn_node)
+                        .unwrap()[j];
                     analyzer.update_side_effects_for_extern_function(compiler, fn_node, summary);
                 }
             }
+            self.extern_functions_with_summaries = extern_fns;
         } else {
             NodeTraversal::traverse(
                 compiler,
@@ -1090,13 +1236,6 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
                 &mut ExternFunctionAnnotationAnalyzer { pfi: self },
             );
         }
-        NodeTraversal::traverse(compiler, root, &mut FunctionBodyAnalyzer::new(self));
-
-        self.propagate_side_effects(compiler);
-
-        self.validate_artificial_purity(compiler);
-
-        self.mark_pure_function_calls(compiler);
     }
 }
 
@@ -1180,8 +1319,9 @@ struct FunctionEntryId(usize);
 /// literal, and pop the entry when leaving the function literal.
 struct FunctionStackEntry {
     root: Option<NodeId>,
-    skiplisted_vars: IndexSet<VarId>,
-    tainted_vars: IndexSet<VarId>,
+    /// Rust-only (performance divergence): lookup-only sets (`LookupSet`); never iterated.
+    skiplisted_vars: LookupSet<VarId>,
+    tainted_vars: LookupSet<VarId>,
     // Whether this function was marked as artificially pure, i.e. had a `@nosideeffects`
     // annotation. This tells the compiler to ignore side effects from within the function body
     // when deciding whether the given function as a whole is pure. Note that within the function
@@ -1202,8 +1342,8 @@ impl FunctionStackEntry {
     fn new(root: Option<NodeId>, is_artificially_pure: bool) -> Self {
         Self {
             root,
-            skiplisted_vars: IndexSet::<_>::default(),
-            tainted_vars: IndexSet::<_>::default(),
+            skiplisted_vars: LookupSet::default(),
+            tainted_vars: LookupSet::default(),
             is_artificially_pure,
             catch_depth: 0,
             summaries: Vec::new(),
@@ -1233,14 +1373,18 @@ struct FunctionBodyAnalyzer<'a> {
     pfi: &'a mut PureFunctionIdentifier,
     // Preloaded with an entry to represent the global scope.
     function_scope_stack: Vec<FunctionEntryId>,
+    /// Rust-only: whether to append invocations to `pfi.all_function_calls` (false during
+    /// single-function serial fallback after the parallel phase already collected invocations).
+    collect_calls: bool,
 }
 
 impl<'a> FunctionBodyAnalyzer<'a> {
-    fn new(pfi: &'a mut PureFunctionIdentifier) -> Self {
+    fn new(pfi: &'a mut PureFunctionIdentifier, collect_calls: bool) -> Self {
         let global = pfi.add_function_stack_entry(FunctionStackEntry::new(None, false));
         Self {
             pfi,
             function_scope_stack: vec![global],
+            collect_calls,
         }
     }
 
@@ -1263,11 +1407,9 @@ impl<'a> FunctionBodyAnalyzer<'a> {
     /// that order.
     fn lhs_nodes_in_node(compiler: &mut AbstractCompiler, node: NodeId) -> Vec<NodeId> {
         let mut lhs_nodes = Vec::new();
-        NodeUtil::visit_lhs_nodes_in_node(
-            compiler,
-            node,
-            &mut |_: &mut AbstractCompiler, lhs_node: NodeId| lhs_nodes.push(lhs_node),
-        );
+        NodeUtil::visit_lhs_nodes_in_node_readonly(compiler, node, &mut |lhs_node: NodeId| {
+            lhs_nodes.push(lhs_node)
+        });
         lhs_nodes
     }
 
@@ -1292,21 +1434,37 @@ impl<'a> FunctionBodyAnalyzer<'a> {
                 // lhs = rhs;
                 // ({x, y} = object);
                 let lhs = node.get_first_child(traversal).unwrap();
-                // Consider destructured properties or values to be nonlocal.
-                let rhs_locality = if lhs.is_destructuring_pattern(traversal) {
-                    PureFunctionIdentifier::RHS_IS_NEVER_LOCAL
-                } else {
-                    PureFunctionIdentifier::FIND_RHS_AND_CHECK_FOR_LOCAL_VALUE
-                };
-                for lhs_node in Self::lhs_nodes_in_node(traversal.get_compiler(), node) {
+                // Rust-only (performance divergence): zero-alloc fast path for direct
+                // non-destructuring `NAME`/`GETPROP`/`GETELEM` assignments.
+                if matches!(
+                    lhs.get_token(traversal),
+                    Token::NAME | Token::GETPROP | Token::GETELEM
+                ) {
                     let scope = traversal.get_scope();
                     self.visit_lhs_node(
                         traversal.get_compiler(),
                         encloser_summary,
                         scope,
-                        lhs_node,
-                        rhs_locality,
+                        lhs,
+                        PureFunctionIdentifier::FIND_RHS_AND_CHECK_FOR_LOCAL_VALUE,
                     );
+                } else {
+                    // Consider destructured properties or values to be nonlocal.
+                    let rhs_locality = if lhs.is_destructuring_pattern(traversal) {
+                        PureFunctionIdentifier::RHS_IS_NEVER_LOCAL
+                    } else {
+                        PureFunctionIdentifier::FIND_RHS_AND_CHECK_FOR_LOCAL_VALUE
+                    };
+                    for lhs_node in Self::lhs_nodes_in_node(traversal.get_compiler(), node) {
+                        let scope = traversal.get_scope();
+                        self.visit_lhs_node(
+                            traversal.get_compiler(),
+                            encloser_summary,
+                            scope,
+                            lhs_node,
+                            rhs_locality,
+                        );
+                    }
                 }
             }
 
@@ -1410,8 +1568,7 @@ impl<'a> FunctionBodyAnalyzer<'a> {
                         && !NodeUtil::evaluates_to_local_value(traversal, value)
                     {
                         let scope = traversal.get_scope();
-                        let name = node.get_string(traversal);
-                        let var = scope.get_var(traversal.get_compiler(), name);
+                        let var = scope.get_var_of_node(traversal.get_compiler(), node);
                         // Java adds the possibly-null var; a null entry never matches a lookup.
                         if let Some(var) = var {
                             self.last_entry().skiplisted_vars.insert(var);
@@ -1472,8 +1629,11 @@ impl<'a> FunctionBodyAnalyzer<'a> {
                     // This is an l-value STRING_KEY.
                     // Assumption: GETELEM (via a COMPUTED_PROP) is never side-effectful.
                     let compiler = traversal.get_compiler();
-                    let name = node.get_string(compiler);
-                    if self.pfi.get_property_kind(compiler, &name).has_getter() {
+                    if self
+                        .pfi
+                        .get_property_kind(compiler, node.get_string_ref(compiler))
+                        .has_getter()
+                    {
                         self.summary(encloser_summary)
                             .set_mutates_global_state_and_all_other_flags(compiler, Some(node));
                     }
@@ -1483,10 +1643,9 @@ impl<'a> FunctionBodyAnalyzer<'a> {
             Token::OPTCHAIN_GETPROP | Token::GETPROP => {
                 // Assumption: GETELEM and OPTCHAIN_GETELEM are never side-effectful.
                 let compiler = traversal.get_compiler();
-                let name = node.get_string(compiler);
                 if self
                     .pfi
-                    .get_property_kind(compiler, &name)
+                    .get_property_kind(compiler, node.get_string_ref(compiler))
                     .has_getter_or_setter()
                 {
                     self.summary(encloser_summary)
@@ -1620,8 +1779,7 @@ impl<'a> FunctionBodyAnalyzer<'a> {
             } else {
                 let object_node = lhs.get_first_child(compiler).unwrap();
                 if object_node.is_name(compiler) {
-                    let name = object_node.get_string(compiler);
-                    let var = scope.get_var(compiler, name);
+                    let var = scope.get_var_of_node(compiler, object_node);
                     if Self::is_var_declared_in_same_container_scope(compiler, var, scope) {
                         // Maybe a local object modification.  We won't know for sure until
                         // we exit the scope and can validate the value of the local.
@@ -1638,8 +1796,7 @@ impl<'a> FunctionBodyAnalyzer<'a> {
             }
         } else {
             check_state!(lhs.is_name(compiler), "%s", lhs.to_string(compiler));
-            let name = lhs.get_string(compiler);
-            let var = scope.get_var(compiler, name);
+            let var = scope.get_var_of_node(compiler, lhs);
             if Self::is_var_declared_in_same_container_scope(compiler, var, scope) {
                 if !has_local_rhs(compiler, lhs) {
                     // Assigned value is not guaranteed to be a local value,
@@ -1763,7 +1920,7 @@ impl Callback for FunctionBodyAnalyzer<'_> {
     fn visit(&mut self, traversal: &mut NodeTraversal<'_>, node: NodeId, _parent: Option<NodeId>) {
         self.add_to_catch_depth_if_try_block(traversal, node, -1);
 
-        if NodeUtil::is_invocation(traversal, node) {
+        if self.collect_calls && NodeUtil::is_invocation(traversal, node) {
             // We collect these after filtering for side-effects because there's no point
             // re-processing a known pure call. This analysis is run multiple times, but no
             // optimization will make a pure function impure.
@@ -1827,7 +1984,7 @@ impl ScopedCallback for FunctionBodyAnalyzer<'_> {
                 &mut self.pfi.reverse_call_graph,
                 JsString::from("<anonymous>"),
             );
-            self.pfi.put_summary_for_function(function, summary);
+            self.pfi.put_summary_for_function(t, function, summary);
         }
         self.pfi.function_stack_entries[entry.0].summaries =
             self.pfi.summaries_for_function(function);
@@ -1901,6 +2058,20 @@ impl ScopedCallback for FunctionBodyAnalyzer<'_> {
     }
 }
 
+/// Rust-only (performance divergence): call-site argument and receiver locality precomputed on an
+/// `&Ast` worker once the enclosing function's `skiplisted_vars` set is final, so
+/// `propagate_side_effects` evaluates locality without arena `SyntacticScope`s or AST arg walks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PrecomputedCallLocality {
+    /// Bit `i` (0..64) is 1 iff argument `i` does NOT hold a local value.
+    non_local_arg_mask: u64,
+    /// True if `!arguments_match_parameters && !all_args_unescaped_local`, OR any arg is SPREAD,
+    /// OR any arg at index >= 64 does not hold a local value.
+    args_always_non_local: bool,
+    /// Precomputed `receiver_is_local`.
+    receiver_is_local: bool,
+}
+
 /// This class stores all the information about a connection between functions needed to
 /// propagate side effects from one instance of [`AmbiguatedFunctionSummary`] to another.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1934,6 +2105,10 @@ struct SideEffectPropagation {
     // Whether the i-th argument of the invocation is passed as the i-th parameter of the callee,
     // in the absence of spread arguments.
     arguments_match_parameters: bool,
+
+    /// Rust-only (performance divergence): precomputed locality when created by the parallel
+    /// `&Ast` analyzer (`call_scope` and `caller_entry` are `None`).
+    precomputed: Option<PrecomputedCallLocality>,
 }
 
 impl GraphvizValue for SideEffectPropagation {
@@ -1974,6 +2149,26 @@ impl SideEffectPropagation {
             call_scope,
             caller_entry,
             arguments_match_parameters,
+            precomputed: None,
+        }
+    }
+
+    fn for_precomputed_invocation(
+        invocation: NodeId,
+        callee_this_equals_caller_this: bool,
+        propagate_throws: bool,
+        arguments_match_parameters: bool,
+        precomputed: PrecomputedCallLocality,
+    ) -> Self {
+        Self {
+            caller_is_alias: false,
+            callee_this_equals_caller_this,
+            propagate_throws,
+            invocation: Some(invocation),
+            call_scope: None,
+            caller_entry: None,
+            arguments_match_parameters,
+            precomputed: Some(precomputed),
         }
     }
 
@@ -2027,8 +2222,7 @@ impl SideEffectPropagation {
         NodeUtil::evaluates_to_local_value(compiler, expr)
             || (expr.is_name(compiler) && {
                 let call_scope = self.call_scope.unwrap();
-                let name = expr.get_string(compiler);
-                let v = call_scope.get_var(compiler, name);
+                let v = call_scope.get_var_of_node(compiler, expr);
                 entries[self.caller_entry.unwrap().0].is_local_var(compiler, v, call_scope)
             })
     }
@@ -2041,6 +2235,13 @@ impl SideEffectPropagation {
         entries: &[FunctionStackEntry],
         mutated_param_mask: i64,
     ) -> bool {
+        if let Some(pre) = self.precomputed {
+            if !self.arguments_match_parameters {
+                return !pre.args_always_non_local;
+            }
+            return !pre.args_always_non_local
+                && (pre.non_local_arg_mask & (mutated_param_mask as u64)) == 0;
+        }
         let invocation = self.invocation.unwrap();
         if !self.arguments_match_parameters {
             return NodeUtil::all_args_unescaped_local(compiler, invocation);
@@ -2069,6 +2270,9 @@ impl SideEffectPropagation {
         compiler: &mut AbstractCompiler,
         entries: &[FunctionStackEntry],
     ) -> bool {
+        if let Some(pre) = self.precomputed {
+            return pre.receiver_is_local;
+        }
         let invocation = self.invocation.unwrap();
         let callee = invocation.get_first_child(compiler).unwrap();
         !PureFunctionIdentifier::is_invocation_via_call_or_apply(compiler, invocation)
@@ -2450,5 +2654,2249 @@ impl CompilerPass for Driver {
             .add_pass(Box::new(pass))
             .build()
             .process(compiler, externs, root);
+    }
+}
+
+// ============================================================================
+// Rust-only (performance divergence): parallel `&Ast` function-body analysis
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PfiParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// Rust-only (performance divergence): `CLOSURE_RS_PFI_PARALLEL=off` runs serial
+/// `FunctionBodyAnalyzer` via `NodeTraversal`; `=verify` runs both and asserts identical
+/// summaries, `all_function_calls`, and invocation `SideEffectFlags`.
+static PFI_PARALLEL_MODE: std::sync::LazyLock<PfiParallelMode> =
+    std::sync::LazyLock::new(
+        || match std::env::var("CLOSURE_RS_PFI_PARALLEL").as_deref() {
+            Ok("off") => PfiParallelMode::Off,
+            Ok("verify") => PfiParallelMode::Verify,
+            _ => PfiParallelMode::On,
+        },
+    );
+
+const PFI_IIFE_CHUNK_STMTS: usize = 64;
+const PFI_SCOPE_LINEAR_LIMIT: usize = 16;
+const PFI_ALL_FLAGS: i32 = AmbiguatedFunctionSummary::THROWS
+    | AmbiguatedFunctionSummary::MUTATES_THIS
+    | AmbiguatedFunctionSummary::MUTATES_ARGUMENTS
+    | AmbiguatedFunctionSummary::MUTATES_GLOBAL_STATE;
+
+#[inline]
+fn pfi_name_bit(name: &JsString) -> u64 {
+    let units = name.as_units();
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15 ^ (units.len() as u64);
+    if let Some(&first) = units.first() {
+        h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(first);
+    }
+    if let Some(&last) = units.last() {
+        h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(last);
+    }
+    1u64 << ((h >> 58) as u32)
+}
+
+struct PfiShared<'a> {
+    ast: &'a Ast,
+    convention: &'a dyn CodingConvention,
+    ast_analyzer: &'a AstAnalyzer,
+    accessor_summary: Option<&'a AccessorSummary>,
+    assume_getters_are_pure: bool,
+    use_types_for_local_optimization: bool,
+    implicit_pure_fn: NodeId,
+    unknown_function_summary: SummaryId,
+    summaries_by_name: &'a LookupMap<JsString, SummaryId>,
+    summaries_by_prop_name: &'a LookupMap<JsString, SummaryId>,
+    summaries_for_fn: &'a LookupMap<NodeId, Vec<SummaryId>>,
+    summary_already_global: Vec<bool>,
+}
+
+impl PfiShared<'_> {
+    #[inline]
+    fn get_property_kind(&self, name: &JsString) -> PropertyAccessKind {
+        if self.assume_getters_are_pure {
+            PropertyAccessKind::NORMAL
+        } else {
+            self.accessor_summary
+                .expect("accessor_summary required when !assume_getters_are_pure")
+                .get_kind(name)
+        }
+    }
+
+    #[inline]
+    fn fn_already_global(&self, fn_node: NodeId) -> bool {
+        self.summaries_for_fn.get(&fn_node).is_some_and(|list| {
+            !list.is_empty() && list.iter().all(|s| self.summary_already_global[s.0])
+        })
+    }
+
+    #[inline]
+    fn lookup_summary_for_reference(&self, name_ref: NodeId) -> SummaryId {
+        match name_ref.get_token(self.ast) {
+            Token::NAME => self
+                .summaries_by_name
+                .get(name_ref.get_string_ref(self.ast))
+                .copied()
+                .unwrap_or(self.unknown_function_summary),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => self
+                .summaries_by_prop_name
+                .get(name_ref.get_string_ref(self.ast))
+                .copied()
+                .unwrap_or(self.unknown_function_summary),
+            _ => panic!(
+                "Unexpected name reference: {}",
+                name_ref.to_string(self.ast)
+            ),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PfiLocalVar {
+    name: JsString,
+    is_param: bool,
+    is_catch: bool,
+    is_from_destructuring: bool,
+    param_index: i32,
+}
+
+struct PfiScopeFrame {
+    var_start: usize,
+    var_end: usize,
+    is_function_block: bool,
+    map: Option<LookupMap<JsString, usize>>,
+}
+
+#[derive(Clone, Copy)]
+enum CalleeTarget {
+    Summary(SummaryId),
+    Function(NodeId),
+}
+
+struct FinishedCallEdge {
+    invocation: NodeId,
+    callee: CalleeTarget,
+    callee_this_equals_caller_this: bool,
+    propagate_throws: bool,
+    arguments_match_parameters: bool,
+    precomputed: PrecomputedCallLocality,
+}
+
+struct FinishedFunctionResult {
+    function: NodeId,
+    needs_anonymous_summary: bool,
+    fallback: bool,
+    direct_bitmask: i32,
+    direct_mutated_param_mask: i64,
+    edges: Vec<FinishedCallEdge>,
+}
+
+struct PendingCall {
+    invocation: NodeId,
+    callee_start: usize,
+    callee_len: usize,
+    callee_this_equals_caller_this: bool,
+    propagate_throws: bool,
+    arguments_match_parameters: bool,
+    receiver_always_local: bool,
+    receiver_local_var: Option<usize>,
+    args_always_non_local: bool,
+    base_non_local_arg_mask: u64,
+    arg_var_start: usize,
+    arg_var_len: usize,
+}
+
+struct IifeDeferredCall {
+    invocation: NodeId,
+    callees: Vec<CalleeTarget>,
+    callee_this_equals_caller_this: bool,
+    propagate_throws: bool,
+    arguments_match_parameters: bool,
+    receiver_always_local: bool,
+    receiver_header_var: Option<usize>,
+    args_always_non_local: bool,
+    base_non_local_arg_mask: u64,
+    arg_header_vars: Vec<(u32, usize)>,
+}
+
+struct IifePfiHeader {
+    fn_node: NodeId,
+    call_node: NodeId,
+    call_args_start: Option<NodeId>,
+    needs_anonymous_summary: bool,
+    skip_body_analysis: bool,
+    vars: Vec<PfiLocalVar>,
+    scope0_end: usize,
+    scope1_end: usize,
+    scope0_map: Option<LookupMap<JsString, usize>>,
+    scope1_map: Option<LookupMap<JsString, usize>>,
+    name_mask: u64,
+}
+
+enum PfiWorkUnit {
+    WholeScript {
+        script_idx: usize,
+        script: NodeId,
+    },
+    IifeBodyChunk {
+        script_idx: usize,
+        header_idx: usize,
+        first: NodeId,
+        count: usize,
+    },
+}
+
+impl PfiWorkUnit {
+    fn script_idx(&self) -> usize {
+        match *self {
+            PfiWorkUnit::WholeScript { script_idx, .. }
+            | PfiWorkUnit::IifeBodyChunk { script_idx, .. } => script_idx,
+        }
+    }
+}
+
+struct PfiUnitOutput {
+    unit_idx: usize,
+    results: Vec<FinishedFunctionResult>,
+    all_function_calls: Vec<NodeId>,
+    /// Populated only for `IifeBodyChunk` when `!header.skip_body_analysis`.
+    iife_direct_bitmask: i32,
+    iife_direct_mutated_param_mask: i64,
+    iife_header_skiplisted: Vec<usize>,
+    iife_header_tainted: Vec<usize>,
+    iife_deferred_calls: Vec<IifeDeferredCall>,
+}
+
+struct PfiFnFrame {
+    is_arrow: bool,
+    /// Non-zero only for the synthetic bottom frame of an `IifeBodyChunk`.
+    iife_header_var_len: usize,
+    scope_base: usize,
+    catch_depth: i32,
+    name_mask: u64,
+    direct_bitmask: i32,
+    direct_mutated_param_mask: i64,
+    hit_global_mutation: bool,
+}
+
+struct PfiWorker<'a> {
+    shared: &'a PfiShared<'a>,
+    iife_header: Option<&'a IifePfiHeader>,
+    fn_stack: Vec<PfiFnFrame>,
+    scopes: Vec<PfiScopeFrame>,
+    vars: Vec<PfiLocalVar>,
+    skiplisted: Vec<bool>,
+    tainted: Vec<bool>,
+    header_skiplisted: Vec<bool>,
+    header_tainted: Vec<bool>,
+    pending_calls: Vec<PendingCall>,
+    pending_callees: Vec<CalleeTarget>,
+    pending_arg_vars: Vec<(u32, usize)>,
+    results: Vec<FinishedFunctionResult>,
+    all_function_calls: Vec<NodeId>,
+}
+
+impl<'a> PfiWorker<'a> {
+    fn new(shared: &'a PfiShared<'a>, iife_header: Option<&'a IifePfiHeader>) -> Self {
+        let header_len = iife_header.map_or(0, |h| h.vars.len());
+        Self {
+            shared,
+            iife_header,
+            fn_stack: Vec::with_capacity(8),
+            scopes: Vec::with_capacity(16),
+            vars: Vec::with_capacity(64),
+            skiplisted: Vec::with_capacity(64),
+            tainted: Vec::with_capacity(64),
+            header_skiplisted: vec![false; header_len],
+            header_tainted: vec![false; header_len],
+            pending_calls: Vec::with_capacity(32),
+            pending_callees: Vec::with_capacity(32),
+            pending_arg_vars: Vec::with_capacity(32),
+            results: Vec::new(),
+            all_function_calls: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ast(&self) -> &'a Ast {
+        self.shared.ast
+    }
+
+    fn traversal_creates_block_scope(ast: &Ast, n: NodeId) -> Result<bool, ()> {
+        Ok(match n.get_token(ast) {
+            Token::BLOCK => {
+                if n.is_synthetic_block(ast) {
+                    return Err(());
+                }
+                n.get_parent(ast)
+                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => true,
+            _ => false,
+        })
+    }
+
+    fn add_to_catch_depth_if_try_block(&mut self, n: NodeId, delta: i32) {
+        let ast = self.ast();
+        let Some(parent) = n.get_parent(ast) else {
+            return;
+        };
+        if !n.is_block(ast) || !parent.is_try(ast) || !n.is_first_child_of(ast, Some(parent)) {
+            return;
+        }
+        let js_catch = n.get_next(ast).unwrap().get_first_child(ast);
+        if js_catch.is_none() {
+            return;
+        }
+        if let Some(frame) = self.fn_stack.last_mut() {
+            frame.catch_depth += delta;
+        }
+    }
+
+    /// Exact post-order invocation collector matching `NodeTraversal` (including `CLASS` and
+    /// `CLASS_MEMBERS` child ordering).
+    fn collect_calls_only(&mut self, n: NodeId) {
+        let ast = self.ast();
+        match n.get_token(ast) {
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                self.collect_calls_only(extends_clause);
+                self.collect_calls_only(class_name);
+                self.collect_calls_only_class_members(body);
+            }
+            Token::CLASS_MEMBERS => {
+                self.collect_calls_only_class_members(n);
+            }
+            _ => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.collect_calls_only(c);
+                    child = c.get_next(ast);
+                }
+            }
+        }
+        if NodeUtil::is_invocation(ast, n) {
+            self.all_function_calls.push(n);
+        }
+    }
+
+    fn collect_calls_only_class_members(&mut self, n: NodeId) {
+        let ast = self.ast();
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                self.collect_calls_only(c.get_first_child(ast).unwrap());
+            }
+            child = c.get_next(ast);
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            match c.get_token(ast) {
+                Token::COMPUTED_PROP => {
+                    self.collect_calls_only(c.get_last_child(ast).unwrap());
+                }
+                Token::COMPUTED_FIELD_DEF => {
+                    if c.has_two_children(ast) {
+                        self.collect_calls_only(c.get_last_child(ast).unwrap());
+                    }
+                }
+                Token::MEMBER_FIELD_DEF => {
+                    if let Some(first) = c.get_first_child(ast) {
+                        self.collect_calls_only(first);
+                    }
+                }
+                _ => self.collect_calls_only(c),
+            }
+            child = c.get_next(ast);
+        }
+    }
+
+    fn walk_global_node(&mut self, n: NodeId) {
+        let ast = self.ast();
+        match n.get_token(ast) {
+            Token::FUNCTION => {
+                self.walk_function(n);
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                self.walk_global_node(extends_clause);
+                self.walk_global_node(class_name);
+                self.walk_global_class_members(body);
+                return;
+            }
+            Token::CLASS_MEMBERS => {
+                self.walk_global_class_members(n);
+                return;
+            }
+            _ => {}
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            self.walk_global_node(c);
+            child = c.get_next(ast);
+        }
+        if NodeUtil::is_invocation(ast, n) {
+            self.all_function_calls.push(n);
+        }
+    }
+
+    fn walk_global_class_members(&mut self, n: NodeId) {
+        let ast = self.ast();
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                self.walk_global_node(c.get_first_child(ast).unwrap());
+            }
+            child = c.get_next(ast);
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            match c.get_token(ast) {
+                Token::COMPUTED_PROP => {
+                    self.walk_global_node(c.get_last_child(ast).unwrap());
+                }
+                Token::COMPUTED_FIELD_DEF => {
+                    if c.has_two_children(ast) {
+                        self.walk_global_node(c.get_last_child(ast).unwrap());
+                    }
+                }
+                Token::MEMBER_FIELD_DEF => {
+                    if let Some(first) = c.get_first_child(ast) {
+                        self.walk_global_node(first);
+                    }
+                }
+                _ => self.walk_global_node(c),
+            }
+            child = c.get_next(ast);
+        }
+    }
+
+    fn walk_function(&mut self, fn_node: NodeId) {
+        let ast = self.ast();
+        let is_artificially_pure =
+            NodeUtil::get_best_jsdoc_info(ast, fn_node).is_some_and(|j| j.is_no_side_effects());
+        let needs_anonymous_summary = !self.shared.summaries_for_fn.contains_key(&fn_node);
+        let skip_body_analysis = is_artificially_pure
+            || (!needs_anonymous_summary && self.shared.fn_already_global(fn_node));
+
+        let fn_res_idx = self.results.len();
+        self.results.push(FinishedFunctionResult {
+            function: fn_node,
+            needs_anonymous_summary,
+            fallback: false,
+            direct_bitmask: 0,
+            direct_mutated_param_mask: 0,
+            edges: Vec::new(),
+        });
+
+        let calls_start = self.all_function_calls.len();
+        let scope_base = self.scopes.len();
+        let var_base = self.vars.len();
+        let pending_call_base = self.pending_calls.len();
+        let pending_callee_base = self.pending_callees.len();
+        let pending_arg_var_base = self.pending_arg_vars.len();
+
+        let fn_name = fn_node.get_first_child(ast).unwrap();
+        let params = fn_name.get_next(ast).unwrap();
+        let body = params.get_next(ast).unwrap();
+
+        if skip_body_analysis {
+            // Still traverse params and body to collect `all_function_calls` and analyze nested
+            // functions (which do not inherit artificial purity or global-mutation status).
+            self.fn_stack.push(PfiFnFrame {
+                is_arrow: fn_node.is_arrow_function(ast),
+                iife_header_var_len: 0,
+                scope_base,
+                catch_depth: 0,
+                name_mask: 0,
+                direct_bitmask: 0,
+                direct_mutated_param_mask: 0,
+                hit_global_mutation: false,
+            });
+            let _ = self.walk_skip_node(params);
+            let _ = self.walk_skip_node(body);
+            self.fn_stack.pop();
+            return;
+        }
+
+        self.fn_stack.push(PfiFnFrame {
+            is_arrow: fn_node.is_arrow_function(ast),
+            iife_header_var_len: 0,
+            scope_base,
+            catch_depth: 0,
+            name_mask: 0,
+            direct_bitmask: 0,
+            direct_mutated_param_mask: 0,
+            hit_global_mutation: false,
+        });
+
+        let res = self.analyze_fn_body(fn_node, fn_name, params, body);
+        let frame = self.fn_stack.pop().unwrap();
+
+        match res {
+            Ok(()) => {
+                let mut direct_bitmask = frame.direct_bitmask;
+                let mut direct_mutated_param_mask = frame.direct_mutated_param_mask;
+                let mut hit_global = frame.hit_global_mutation;
+
+                if !hit_global {
+                    // Finalize deferred local variable modifications (`exit_scope`).
+                    for idx in var_base..self.vars.len() {
+                        if !self.tainted[idx] {
+                            continue;
+                        }
+                        let v = &self.vars[idx];
+                        let is_skip = self.skiplisted[idx];
+                        if v.is_param && !v.is_from_destructuring && !is_skip {
+                            let param_bit: i64 = if v.param_index < i64::BITS as i32 {
+                                1i64 << v.param_index
+                            } else {
+                                !0
+                            };
+                            direct_mutated_param_mask |= param_bit;
+                            direct_bitmask |= AmbiguatedFunctionSummary::MUTATES_ARGUMENTS;
+                        } else if is_skip || v.is_param || v.is_catch {
+                            direct_bitmask |= PFI_ALL_FLAGS;
+                            direct_mutated_param_mask = !0;
+                            hit_global = true;
+                            break;
+                        }
+                    }
+                }
+
+                let mut edges = Vec::new();
+                if !hit_global && pending_call_base < self.pending_calls.len() {
+                    edges.reserve(self.pending_callees.len() - pending_callee_base);
+                    for pc in &self.pending_calls[pending_call_base..] {
+                        let receiver_is_local = pc.receiver_always_local
+                            || pc.receiver_local_var.is_some_and(|v| !self.skiplisted[v]);
+                        let mut args_always_non_local = pc.args_always_non_local;
+                        let mut non_local_arg_mask = pc.base_non_local_arg_mask;
+                        if !args_always_non_local {
+                            for &(arg_idx, var_idx) in &self.pending_arg_vars
+                                [pc.arg_var_start..pc.arg_var_start + pc.arg_var_len]
+                            {
+                                if self.skiplisted[var_idx] {
+                                    if arg_idx >= 64 {
+                                        args_always_non_local = true;
+                                        break;
+                                    }
+                                    non_local_arg_mask |= 1u64 << arg_idx;
+                                }
+                            }
+                        }
+                        let precomputed = PrecomputedCallLocality {
+                            non_local_arg_mask,
+                            args_always_non_local,
+                            receiver_is_local,
+                        };
+                        for &callee in
+                            &self.pending_callees[pc.callee_start..pc.callee_start + pc.callee_len]
+                        {
+                            edges.push(FinishedCallEdge {
+                                invocation: pc.invocation,
+                                callee,
+                                callee_this_equals_caller_this: pc.callee_this_equals_caller_this,
+                                propagate_throws: pc.propagate_throws,
+                                arguments_match_parameters: pc.arguments_match_parameters,
+                                precomputed,
+                            });
+                        }
+                    }
+                }
+
+                let slot = &mut self.results[fn_res_idx];
+                slot.direct_bitmask = direct_bitmask;
+                slot.direct_mutated_param_mask = direct_mutated_param_mask;
+                slot.edges = edges;
+            }
+            Err(()) => {
+                // Fall back just this single function to serial `FunctionBodyAnalyzer`.
+                // Discard any nested function results inside this function and collect its
+                // exact post-order `all_function_calls` so the caller stays unaffected.
+                self.results.truncate(fn_res_idx);
+                self.results.push(FinishedFunctionResult {
+                    function: fn_node,
+                    needs_anonymous_summary,
+                    fallback: true,
+                    direct_bitmask: 0,
+                    direct_mutated_param_mask: 0,
+                    edges: Vec::new(),
+                });
+                self.all_function_calls.truncate(calls_start);
+                self.collect_calls_only(fn_node);
+            }
+        }
+
+        // Restore flat worker buffers.
+        self.scopes.truncate(scope_base);
+        self.vars.truncate(var_base);
+        self.skiplisted.truncate(var_base);
+        self.tainted.truncate(var_base);
+        self.pending_calls.truncate(pending_call_base);
+        self.pending_callees.truncate(pending_callee_base);
+        self.pending_arg_vars.truncate(pending_arg_var_base);
+    }
+
+    fn walk_skip_node(&mut self, n: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        match n.get_token(ast) {
+            Token::FUNCTION => {
+                self.walk_function(n);
+                return Ok(());
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                self.walk_skip_node(extends_clause)?;
+                self.walk_skip_node(class_name)?;
+                self.walk_skip_class_members(body)?;
+                return Ok(());
+            }
+            Token::CLASS_MEMBERS => {
+                self.walk_skip_class_members(n)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            self.walk_skip_node(c)?;
+            child = c.get_next(ast);
+        }
+        if NodeUtil::is_invocation(ast, n) {
+            self.all_function_calls.push(n);
+        }
+        Ok(())
+    }
+
+    fn walk_skip_class_members(&mut self, n: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                self.walk_skip_node(c.get_first_child(ast).unwrap())?;
+            }
+            child = c.get_next(ast);
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            match c.get_token(ast) {
+                Token::COMPUTED_PROP => {
+                    self.walk_skip_node(c.get_last_child(ast).unwrap())?;
+                }
+                Token::COMPUTED_FIELD_DEF => {
+                    if c.has_two_children(ast) {
+                        self.walk_skip_node(c.get_last_child(ast).unwrap())?;
+                    }
+                }
+                Token::MEMBER_FIELD_DEF => {
+                    if let Some(first) = c.get_first_child(ast) {
+                        self.walk_skip_node(first)?;
+                    }
+                }
+                _ => self.walk_skip_node(c)?,
+            }
+            child = c.get_next(ast);
+        }
+        Ok(())
+    }
+
+    fn analyze_fn_body(
+        &mut self,
+        fn_node: NodeId,
+        fn_name: NodeId,
+        params: NodeId,
+        body: NodeId,
+    ) -> Result<(), ()> {
+        let ast = self.ast();
+        // Push function scope (scope 0): parameters + named function expression name.
+        let s0 = self.push_empty_scope(false);
+        if !params.is_param_list(ast) {
+            return Err(());
+        }
+        self.declare_lhs(s0, params)?;
+        if !fn_name.get_string_ref(ast).is_empty() && NodeUtil::is_function_expression(ast, fn_node)
+        {
+            self.declare_var(s0, fn_name)?;
+        }
+
+        // Walk params (may contain default values / destructuring expressions).
+        self.walk_fn_node(params)?;
+        // Walk body (if BLOCK, `walk_fn_node` enters the function block scope).
+        self.walk_fn_node(body)?;
+        Ok(())
+    }
+
+    fn push_empty_scope(&mut self, is_function_block: bool) -> usize {
+        let var_start = self.vars.len();
+        self.scopes.push(PfiScopeFrame {
+            var_start,
+            var_end: var_start,
+            is_function_block,
+            map: None,
+        });
+        self.scopes.len() - 1
+    }
+
+    fn scope_has_name(&self, scope_idx: usize, name: &JsString) -> bool {
+        let sc = &self.scopes[scope_idx];
+        if let Some(map) = &sc.map {
+            map.contains_key(name)
+        } else {
+            self.vars[sc.var_start..sc.var_end]
+                .iter()
+                .any(|v| &v.name == name)
+        }
+    }
+
+    fn scope_has_param(&self, scope_idx: usize, name: &JsString) -> bool {
+        let sc = &self.scopes[scope_idx];
+        if let Some(map) = &sc.map {
+            map.get(name).is_some_and(|&i| self.vars[i].is_param)
+        } else {
+            self.vars[sc.var_start..sc.var_end]
+                .iter()
+                .any(|v| &v.name == name && v.is_param)
+        }
+    }
+
+    fn declare_lhs(&mut self, scope_idx: usize, n: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        if n.has_one_child(ast)
+            && let Some(first) = n.get_first_child(ast)
+            && first.is_name(ast)
+        {
+            return self.declare_var(scope_idx, first);
+        }
+        let mut lhs_nodes = Vec::new();
+        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| lhs_nodes.push(lhs));
+        for lhs in lhs_nodes {
+            self.declare_var(scope_idx, lhs)?;
+        }
+        Ok(())
+    }
+
+    fn declare_var(&mut self, scope_idx: usize, name_node: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        if !name_node.is_name(ast) {
+            return Err(());
+        }
+        let name_ref = name_node.get_string_ref(ast);
+        if ImplicitVar::of(name_ref).is_some() {
+            return Err(());
+        }
+        if self.scope_has_name(scope_idx, name_ref) {
+            return Ok(());
+        }
+        // `SyntacticScopeCreator.ScopeScanner#isShadowingAllowed`: a var in the function block
+        // scope with the same name as a parameter redeclares the parameter instead of adding a
+        // new variable.
+        let fn_scope_base = self.fn_stack.last().unwrap().scope_base;
+        if self.scopes[scope_idx].is_function_block && self.scope_has_param(fn_scope_base, name_ref)
+        {
+            return Ok(());
+        }
+        let decl_type = pfi_declaration_type(ast, name_node).ok_or(())?;
+        let is_param = decl_type == Token::PARAM_LIST;
+        let is_catch = decl_type == Token::CATCH;
+        let is_from_destructuring = is_param && NodeUtil::is_lhs_by_destructuring(ast, name_node);
+        let param_index = if is_param && !is_from_destructuring {
+            let is_default_param = name_node.get_parent(ast).is_some_and(|p| {
+                p.is_default_value(ast)
+                    && p.get_first_child(ast) == Some(name_node)
+                    && p.get_parent(ast).is_some_and(|gp| gp.is_param_list(ast))
+            });
+            let node = if is_default_param {
+                name_node.get_parent(ast).unwrap()
+            } else {
+                name_node
+            };
+            node.get_parent(ast).unwrap().get_index_of_child(ast, node)
+        } else {
+            -1
+        };
+
+        let name = name_ref.clone();
+        let bit = pfi_name_bit(&name);
+        let var_idx = self.vars.len();
+        self.vars.push(PfiLocalVar {
+            name: name.clone(),
+            is_param,
+            is_catch,
+            is_from_destructuring,
+            param_index,
+        });
+        self.skiplisted.push(false);
+        self.tainted.push(false);
+        self.fn_stack.last_mut().unwrap().name_mask |= bit;
+
+        let sc = &mut self.scopes[scope_idx];
+        sc.var_end = self.vars.len();
+        if let Some(map) = &mut sc.map {
+            map.insert(name, var_idx);
+        } else if sc.var_end - sc.var_start > PFI_SCOPE_LINEAR_LIMIT {
+            let mut map = LookupMap::with_capacity((sc.var_end - sc.var_start) * 2);
+            for i in sc.var_start..sc.var_end {
+                map.insert(self.vars[i].name.clone(), i);
+            }
+            sc.map = Some(map);
+        }
+        Ok(())
+    }
+
+    fn scan_vars(
+        &mut self,
+        n: NodeId,
+        hoist_scope: Option<usize>,
+        block_scope: Option<usize>,
+        block_root: NodeId,
+    ) -> Result<(), ()> {
+        let ast = self.ast();
+        match n.get_token(ast) {
+            Token::VAR => {
+                if let Some(hs) = hoist_scope {
+                    self.declare_lhs(hs, n)?;
+                }
+                return Ok(());
+            }
+            Token::LET | Token::CONST => {
+                if let Some(bs) = block_scope {
+                    self.declare_lhs(bs, n)?;
+                }
+                return Ok(());
+            }
+            Token::IMPORT | Token::EXPORT | Token::SCRIPT | Token::MODULE_BODY | Token::CLASS => {
+                return Err(());
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(ast, n) || block_scope.is_none() {
+                    return Ok(());
+                }
+                let fn_name = n.get_first_child(ast).ok_or(())?;
+                if fn_name.get_string_ref(ast).is_empty() {
+                    return Ok(());
+                }
+                return self.declare_var(block_scope.unwrap(), fn_name);
+            }
+            Token::CATCH => {
+                if !n.has_two_children(ast) {
+                    return Err(());
+                }
+                if let Some(bs) = block_scope {
+                    self.declare_lhs(bs, n)?;
+                }
+                let block = n.get_second_child(ast).ok_or(())?;
+                return self.scan_vars(block, hoist_scope, block_scope, block_root);
+            }
+            _ => {}
+        }
+
+        let is_block_start = block_scope.is_some() && n == block_root;
+        let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+        if entering_new_block && hoist_scope.is_none() {
+            return Ok(());
+        }
+        if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                if entering_new_block {
+                    self.scan_vars(c, hoist_scope, None, block_root)?;
+                } else {
+                    self.scan_vars(c, hoist_scope, block_scope, block_root)?;
+                }
+                child = c.get_next(ast);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves `name_node` in the current function's scopes.
+    /// Returns:
+    /// - `Err(())` if `name` is an `ImplicitVar` (falls back to serial).
+    /// - `Ok(Some(idx))` where:
+    ///   - For an `IifeBodyChunk` bottom frame (`iife_header_var_len > 0`):
+    ///     `idx < iife_header_var_len` indexes into `iife_header.vars`, and
+    ///     `idx >= iife_header_var_len` indexes into `self.vars[idx - iife_header_var_len]`.
+    ///   - For a regular function frame (`iife_header_var_len == 0`):
+    ///     `idx` indexes directly into `self.vars[idx]`.
+    /// - `Ok(None)` if not declared in the current function's container scope.
+    fn resolve_local_var(&self, name_node: NodeId) -> Result<Option<usize>, ()> {
+        let ast = self.ast();
+        let name = name_node.get_string_ref(ast);
+        if ImplicitVar::of(name).is_some() {
+            return Err(());
+        }
+        let frame = self.fn_stack.last().unwrap();
+        if (frame.name_mask & pfi_name_bit(name)) == 0 {
+            return Ok(None);
+        }
+        let offset = frame.iife_header_var_len;
+        for sc in self.scopes[frame.scope_base..].iter().rev() {
+            if let Some(map) = &sc.map {
+                if let Some(&idx) = map.get(name) {
+                    return Ok(Some(offset + idx));
+                }
+            } else {
+                for i in sc.var_start..sc.var_end {
+                    if &self.vars[i].name == name {
+                        return Ok(Some(offset + i));
+                    }
+                }
+            }
+        }
+        if offset > 0
+            && let Some(header) = self.iife_header
+        {
+            // Check header scope 1 (function block), then header scope 0 (params).
+            if let Some(map) = &header.scope1_map {
+                if let Some(&idx) = map.get(name) {
+                    return Ok(Some(idx));
+                }
+            } else {
+                for i in header.scope0_end..header.scope1_end {
+                    if &header.vars[i].name == name {
+                        return Ok(Some(i));
+                    }
+                }
+            }
+            if let Some(map) = &header.scope0_map {
+                if let Some(&idx) = map.get(name) {
+                    return Ok(Some(idx));
+                }
+            } else {
+                for i in 0..header.scope0_end {
+                    if &header.vars[i].name == name {
+                        return Ok(Some(i));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn var_is_param_or_catch(&self, var_idx: usize) -> bool {
+        let offset = self.fn_stack.last().unwrap().iife_header_var_len;
+        if var_idx < offset {
+            let v = &self.iife_header.unwrap().vars[var_idx];
+            v.is_param || v.is_catch
+        } else {
+            let v = &self.vars[var_idx - offset];
+            v.is_param || v.is_catch
+        }
+    }
+
+    #[inline]
+    fn mark_skiplisted(&mut self, var_idx: usize) {
+        let offset = self.fn_stack.last().unwrap().iife_header_var_len;
+        if var_idx < offset {
+            self.header_skiplisted[var_idx] = true;
+        } else {
+            self.skiplisted[var_idx - offset] = true;
+        }
+    }
+
+    #[inline]
+    fn mark_tainted(&mut self, var_idx: usize) {
+        let offset = self.fn_stack.last().unwrap().iife_header_var_len;
+        if var_idx < offset {
+            self.header_tainted[var_idx] = true;
+        } else {
+            self.tainted[var_idx - offset] = true;
+        }
+    }
+
+    #[inline]
+    fn set_global_mutation(&mut self) {
+        let frame = self.fn_stack.last_mut().unwrap();
+        frame.direct_bitmask |= PFI_ALL_FLAGS;
+        frame.direct_mutated_param_mask = !0;
+        frame.hit_global_mutation = true;
+    }
+
+    fn walk_fn_node(&mut self, n: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        let token = n.get_token(ast);
+        if token == Token::FUNCTION {
+            self.walk_function(n);
+            return Ok(());
+        }
+        if token == Token::CLASS {
+            if self.fn_stack.last().unwrap().hit_global_mutation {
+                return self.walk_skip_node(n);
+            }
+            return Err(());
+        }
+
+        let is_global_mut = self.fn_stack.last().unwrap().hit_global_mutation;
+        if is_global_mut {
+            return self.walk_skip_node(n);
+        }
+
+        self.add_to_catch_depth_if_try_block(n, 1);
+
+        let creates_scope = Self::traversal_creates_block_scope(ast, n)?;
+        let pushed_scope = if creates_scope {
+            let is_fn_block = NodeUtil::is_function_block(ast, n);
+            let sc_idx = self.push_empty_scope(is_fn_block);
+            let hoist = is_fn_block.then_some(sc_idx);
+            self.scan_vars(n, hoist, Some(sc_idx), n)?;
+            Some(sc_idx)
+        } else {
+            None
+        };
+
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            self.walk_fn_node(c)?;
+            child = c.get_next(ast);
+        }
+
+        if let Some(sc_idx) = pushed_scope {
+            // Match `NodeTraversal::traverse_branch`: pop the block scope (including `FOR_IN` /
+            // `FOR_OF` / `FOR_AWAIT_OF`) BEFORE calling `visit(n)`. Keep block-scope vars in
+            // `self.vars` until function/chunk exit so any `PendingCall` indices stay valid.
+            debug_assert_eq!(sc_idx, self.scopes.len() - 1);
+            self.scopes.pop();
+        }
+
+        self.add_to_catch_depth_if_try_block(n, -1);
+
+        if NodeUtil::is_invocation(ast, n) {
+            self.all_function_calls.push(n);
+        }
+
+        if !self.fn_stack.last().unwrap().hit_global_mutation {
+            self.visit_node_in_fn(n)?;
+        }
+        Ok(())
+    }
+
+    fn visit_node_in_fn(&mut self, node: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        match node.get_token(ast) {
+            Token::ASSIGN => {
+                let lhs = node.get_first_child(ast).unwrap();
+                if matches!(
+                    lhs.get_token(ast),
+                    Token::NAME | Token::GETPROP | Token::GETELEM
+                ) {
+                    self.visit_lhs_node_in_fn(
+                        lhs,
+                        PureFunctionIdentifier::FIND_RHS_AND_CHECK_FOR_LOCAL_VALUE,
+                    )?;
+                } else {
+                    let rhs_locality = if lhs.is_destructuring_pattern(ast) {
+                        PureFunctionIdentifier::RHS_IS_NEVER_LOCAL
+                    } else {
+                        PureFunctionIdentifier::FIND_RHS_AND_CHECK_FOR_LOCAL_VALUE
+                    };
+                    let mut lhs_nodes = Vec::new();
+                    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, node, &mut |l| {
+                        lhs_nodes.push(l)
+                    });
+                    for lhs_node in lhs_nodes {
+                        self.visit_lhs_node_in_fn(lhs_node, rhs_locality)?;
+                        if self.fn_stack.last().unwrap().hit_global_mutation {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Token::INC | Token::DEC | Token::DELPROP => {
+                let only_child = node.get_only_child(ast);
+                self.visit_lhs_node_in_fn(only_child, PureFunctionIdentifier::RHS_IS_ALWAYS_LOCAL)?;
+            }
+
+            token @ (Token::FOR_AWAIT_OF | Token::FOR_OF) => {
+                if token == Token::FOR_AWAIT_OF {
+                    self.record_throws_in_fn();
+                }
+                let mut lhs_nodes = Vec::new();
+                NodeUtil::visit_lhs_nodes_in_node_readonly(ast, node, &mut |l| lhs_nodes.push(l));
+                for lhs_node in lhs_nodes {
+                    self.visit_lhs_node_in_fn(
+                        lhs_node,
+                        PureFunctionIdentifier::RHS_IS_NEVER_LOCAL,
+                    )?;
+                    if self.fn_stack.last().unwrap().hit_global_mutation {
+                        return Ok(());
+                    }
+                }
+                if NodeUtil::iterates_impure_iterable(ast, node) {
+                    self.set_global_mutation();
+                }
+            }
+
+            Token::FOR_IN => {
+                let first = node.get_first_child(ast).unwrap();
+                if matches!(
+                    first.get_token(ast),
+                    Token::NAME | Token::GETPROP | Token::GETELEM
+                ) {
+                    self.visit_lhs_node_in_fn(first, PureFunctionIdentifier::RHS_IS_ALWAYS_LOCAL)?;
+                } else if NodeUtil::is_name_declaration(ast, Some(first))
+                    && first.has_one_child(ast)
+                    && first.get_first_child(ast).unwrap().is_name(ast)
+                {
+                    let name_node = first.get_first_child(ast).unwrap();
+                    self.visit_lhs_node_in_fn(
+                        name_node,
+                        PureFunctionIdentifier::RHS_IS_ALWAYS_LOCAL,
+                    )?;
+                } else {
+                    let mut lhs_nodes = Vec::new();
+                    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, node, &mut |l| {
+                        lhs_nodes.push(l)
+                    });
+                    for lhs_node in lhs_nodes {
+                        self.visit_lhs_node_in_fn(
+                            lhs_node,
+                            PureFunctionIdentifier::RHS_IS_ALWAYS_LOCAL,
+                        )?;
+                        if self.fn_stack.last().unwrap().hit_global_mutation {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Token::OPTCHAIN_CALL | Token::CALL | Token::NEW | Token::TAGGED_TEMPLATELIT => {
+                self.visit_call_in_fn(node)?;
+            }
+
+            Token::DESTRUCTURING_LHS => {
+                let parent = node.get_parent(ast).unwrap();
+                if NodeUtil::is_any_for(ast, parent) {
+                    return Ok(());
+                }
+                let mut lhs_nodes = Vec::new();
+                NodeUtil::visit_lhs_nodes_in_node_readonly(ast, parent, &mut |l| lhs_nodes.push(l));
+                for lhs_node in lhs_nodes {
+                    self.visit_lhs_node_in_fn(
+                        lhs_node,
+                        PureFunctionIdentifier::RHS_IS_NEVER_LOCAL,
+                    )?;
+                    if self.fn_stack.last().unwrap().hit_global_mutation {
+                        break;
+                    }
+                }
+            }
+
+            Token::NAME => {
+                if NodeUtil::is_name_declaration(ast, node.get_parent(ast))
+                    && let Some(value) = node.get_first_child(ast)
+                    && !NodeUtil::evaluates_to_local_value(ast, value)
+                    && let Some(var_idx) = self.resolve_local_var(node)?
+                {
+                    self.mark_skiplisted(var_idx);
+                }
+            }
+
+            Token::THROW | Token::AWAIT => {
+                self.record_throws_in_fn();
+            }
+
+            Token::YIELD => {
+                if NodeUtil::iterates_impure_iterable(ast, node) {
+                    self.set_global_mutation();
+                } else {
+                    self.record_throws_in_fn();
+                }
+            }
+
+            Token::OBJECT_REST | Token::OBJECT_SPREAD => {
+                if !self.shared.assume_getters_are_pure {
+                    self.set_global_mutation();
+                }
+            }
+
+            Token::ITER_REST | Token::ITER_SPREAD => {
+                if NodeUtil::iterates_impure_iterable(ast, node) {
+                    self.set_global_mutation();
+                }
+            }
+
+            Token::STRING_KEY => {
+                if node.get_parent(ast).unwrap().is_object_pattern(ast)
+                    && self
+                        .shared
+                        .get_property_kind(node.get_string_ref(ast))
+                        .has_getter()
+                {
+                    self.set_global_mutation();
+                }
+            }
+
+            Token::OPTCHAIN_GETPROP | Token::GETPROP => {
+                if self
+                    .shared
+                    .get_property_kind(node.get_string_ref(ast))
+                    .has_getter_or_setter()
+                {
+                    self.set_global_mutation();
+                }
+            }
+
+            Token::DYNAMIC_IMPORT => {
+                self.set_global_mutation();
+            }
+
+            _ => {
+                if NodeUtil::is_compound_assignment_op(ast, node) {
+                    let first_child = node.get_first_child(ast).unwrap();
+                    self.visit_lhs_node_in_fn(
+                        first_child,
+                        PureFunctionIdentifier::RHS_IS_ALWAYS_LOCAL,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn record_throws_in_fn(&mut self) {
+        let frame = self.fn_stack.last_mut().unwrap();
+        if frame.catch_depth == 0 {
+            frame.direct_bitmask |= AmbiguatedFunctionSummary::THROWS;
+        }
+    }
+
+    fn visit_lhs_node_in_fn(&mut self, lhs: NodeId, has_local_rhs: Predicate) -> Result<(), ()> {
+        let ast = self.ast();
+        if NodeUtil::is_normal_or_opt_chain_get(ast, lhs) {
+            let object_node = lhs.get_first_child(ast).unwrap();
+            if object_node.is_this(ast) {
+                if self.fn_stack.last().unwrap().is_arrow {
+                    self.set_global_mutation();
+                } else {
+                    self.fn_stack.last_mut().unwrap().direct_bitmask |=
+                        AmbiguatedFunctionSummary::MUTATES_THIS;
+                }
+            } else if object_node.is_name(ast) {
+                if let Some(var_idx) = self.resolve_local_var(object_node)? {
+                    self.mark_tainted(var_idx);
+                } else {
+                    self.set_global_mutation();
+                }
+            } else {
+                self.set_global_mutation();
+            }
+        } else {
+            check_state!(lhs.is_name(ast), "%s", lhs.to_string(ast));
+            if let Some(var_idx) = self.resolve_local_var(lhs)? {
+                if !has_local_rhs(ast, lhs) {
+                    self.mark_skiplisted(var_idx);
+                }
+            } else {
+                self.set_global_mutation();
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_callable_leaves_readonly(
+        &self,
+        expr: NodeId,
+        results: &mut Vec<NodeId>,
+    ) -> Result<bool, ()> {
+        let ast = self.ast();
+        match expr.get_token(ast) {
+            Token::FUNCTION | Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::NAME => {
+                results.push(expr);
+                Ok(true)
+            }
+            Token::SUPER => {
+                let clazz = check_not_null!(NodeUtil::get_enclosing_class(ast, expr));
+                let superclass = clazz.get_second_child(ast).unwrap();
+                self.collect_callable_leaves_readonly(superclass, results)
+            }
+            Token::CLASS => {
+                let members = expr.get_last_child(ast);
+                if let Some(members) = members
+                    && members.is_class_members(ast)
+                {
+                    let mut member = members.get_first_child(ast);
+                    while let Some(m) = member {
+                        let initializer = m.get_last_child(ast);
+                        if let Some(initializer) = initializer
+                            && NodeUtil::is_non_static_class_field_initializer(ast, initializer)
+                        {
+                            if self.shared.use_types_for_local_optimization {
+                                return Err(());
+                            }
+                            let mut cx = TypedAstAnalyzerContext {
+                                ast,
+                                type_registry: None,
+                            };
+                            if self
+                                .shared
+                                .ast_analyzer
+                                .may_have_side_effects(&mut cx, initializer)
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        member = m.get_next(ast);
+                    }
+                }
+                let ctor_def = NodeUtil::get_es6_class_constructor_member_function_def(ast, expr);
+                if let Some(ctor_def) = ctor_def {
+                    let ctor = ctor_def.get_only_child(ast);
+                    self.collect_callable_leaves_readonly(ctor, results)
+                } else if expr.get_second_child(ast).unwrap().is_empty(ast) {
+                    results.push(self.shared.implicit_pure_fn);
+                    Ok(true)
+                } else {
+                    let superclass = expr.get_second_child(ast).unwrap();
+                    self.collect_callable_leaves_readonly(superclass, results)
+                }
+            }
+            Token::AND | Token::OR | Token::COALESCE => {
+                let first = expr.get_first_child(ast).unwrap();
+                let second = expr.get_second_child(ast).unwrap();
+                Ok(self.collect_callable_leaves_readonly(first, results)?
+                    && self.collect_callable_leaves_readonly(second, results)?)
+            }
+            Token::COMMA | Token::ASSIGN => {
+                let second = expr.get_second_child(ast).unwrap();
+                self.collect_callable_leaves_readonly(second, results)
+            }
+            Token::HOOK => {
+                let second = expr.get_second_child(ast).unwrap();
+                let third = expr.get_child_at_index(ast, 2).unwrap();
+                Ok(self.collect_callable_leaves_readonly(second, results)?
+                    && self.collect_callable_leaves_readonly(third, results)?)
+            }
+            Token::NEW_TARGET | Token::THIS => Ok(false),
+            _ => Ok(false),
+        }
+    }
+
+    fn visit_call_in_fn(&mut self, invocation: NodeId) -> Result<(), ()> {
+        let ast = self.ast();
+        let callee = invocation.get_first_child(ast).unwrap();
+
+        if invocation.is_call(ast) {
+            if self.shared.use_types_for_local_optimization
+                && (callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast))
+            {
+                let receiver = callee.get_first_child(ast).unwrap();
+                if receiver.get_color_ref(ast).is_none() && receiver.get_jstype(ast).is_some() {
+                    return Err(());
+                }
+            }
+            let mut cx = TypedAstAnalyzerContext {
+                ast,
+                type_registry: None,
+            };
+            if !self
+                .shared
+                .ast_analyzer
+                .function_call_has_side_effects(&mut cx, invocation)
+            {
+                return Ok(());
+            }
+        }
+
+        if invocation.is_new(ast)
+            && !self
+                .shared
+                .ast_analyzer
+                .constructor_call_has_side_effects(ast, invocation)
+        {
+            return Ok(());
+        }
+
+        let cache_call = self
+            .shared
+            .convention
+            .describe_caching_call(ast, invocation);
+        let is_via_call_or_apply =
+            PureFunctionIdentifier::is_invocation_via_call_or_apply(ast, invocation);
+
+        let callee_start = self.pending_callees.len();
+        if cache_call.is_none()
+            && !is_via_call_or_apply
+            && matches!(
+                callee.get_token(ast),
+                Token::NAME | Token::GETPROP | Token::OPTCHAIN_GETPROP
+            )
+        {
+            let summary = self.shared.lookup_summary_for_reference(callee);
+            self.pending_callees.push(CalleeTarget::Summary(summary));
+        } else {
+            let mut leaves = Vec::new();
+            let valid = if let Some(cache_call) = cache_call {
+                let mut ok =
+                    self.collect_callable_leaves_readonly(cache_call.value_fn, &mut leaves)?;
+                if ok && let Some(key_fn) = cache_call.key_fn {
+                    ok = self.collect_callable_leaves_readonly(key_fn, &mut leaves)?;
+                }
+                if !ok {
+                    // `get_goog_cache_callable_expression` panics on None; fall back to serial.
+                    return Err(());
+                }
+                true
+            } else if is_via_call_or_apply {
+                leaves.push(invocation.get_first_first_child(ast).unwrap());
+                true
+            } else {
+                self.collect_callable_leaves_readonly(callee, &mut leaves)?
+            };
+
+            if !valid {
+                self.pending_callees
+                    .push(CalleeTarget::Summary(self.shared.unknown_function_summary));
+            } else {
+                for leaf in leaves {
+                    if leaf.is_function(ast) {
+                        self.pending_callees.push(CalleeTarget::Function(leaf));
+                    } else {
+                        let summary = self.shared.lookup_summary_for_reference(leaf);
+                        self.pending_callees.push(CalleeTarget::Summary(summary));
+                    }
+                }
+            }
+        }
+        let callee_len = self.pending_callees.len() - callee_start;
+
+        let frame = self.fn_stack.last().unwrap();
+        let propagate_throws = frame.catch_depth == 0;
+        let caller_is_arrow = frame.is_arrow;
+        let callee_this_equals_caller_this =
+            SideEffectPropagation::callee_and_caller_share_this(ast, invocation)
+                && !caller_is_arrow;
+        let arguments_match_parameters = !invocation.is_tagged_template_lit(ast)
+            && !is_via_call_or_apply
+            && cache_call.is_none();
+
+        let (receiver_always_local, receiver_local_var) = if !is_via_call_or_apply
+            && NodeUtil::is_normal_or_opt_chain_get_prop(ast, callee)
+        {
+            let recv = callee.get_first_child(ast).unwrap();
+            if NodeUtil::evaluates_to_local_value(ast, recv) {
+                (true, None)
+            } else if recv.is_name(ast) {
+                match self.resolve_local_var(recv)? {
+                    Some(var_idx) if !self.var_is_param_or_catch(var_idx) => (false, Some(var_idx)),
+                    _ => (false, None),
+                }
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+
+        let mut args_always_non_local = false;
+        let mut base_non_local_arg_mask = 0u64;
+        let arg_var_start = self.pending_arg_vars.len();
+        if !arguments_match_parameters {
+            args_always_non_local = !NodeUtil::all_args_unescaped_local(ast, invocation);
+        } else {
+            let mut index: u32 = 0;
+            let mut arg = invocation.get_second_child(ast);
+            while let Some(a) = arg {
+                if a.is_spread(ast) {
+                    args_always_non_local = true;
+                    break;
+                }
+                if !NodeUtil::evaluates_to_local_value(ast, a) {
+                    if a.is_name(ast) {
+                        match self.resolve_local_var(a)? {
+                            Some(var_idx) if !self.var_is_param_or_catch(var_idx) => {
+                                self.pending_arg_vars.push((index, var_idx));
+                            }
+                            _ => {
+                                if index >= 64 {
+                                    args_always_non_local = true;
+                                    break;
+                                }
+                                base_non_local_arg_mask |= 1u64 << index;
+                            }
+                        }
+                    } else if index >= 64 {
+                        args_always_non_local = true;
+                        break;
+                    } else {
+                        base_non_local_arg_mask |= 1u64 << index;
+                    }
+                }
+                arg = a.get_next(ast);
+                index += 1;
+            }
+        }
+        let arg_var_len = self.pending_arg_vars.len() - arg_var_start;
+
+        self.pending_calls.push(PendingCall {
+            invocation,
+            callee_start,
+            callee_len,
+            callee_this_equals_caller_this,
+            propagate_throws,
+            arguments_match_parameters,
+            receiver_always_local,
+            receiver_local_var,
+            args_always_non_local,
+            base_non_local_arg_mask,
+            arg_var_start,
+            arg_var_len,
+        });
+        Ok(())
+    }
+
+    fn run_iife_chunk(&mut self, first: NodeId, count: usize) -> Result<PfiUnitOutput, ()> {
+        let ast = self.ast();
+        let header = self.iife_header.unwrap();
+        let header_len = header.vars.len();
+        self.fn_stack.push(PfiFnFrame {
+            is_arrow: header.fn_node.is_arrow_function(ast),
+            iife_header_var_len: header_len,
+            scope_base: 0,
+            catch_depth: 0,
+            name_mask: header.name_mask,
+            direct_bitmask: 0,
+            direct_mutated_param_mask: 0,
+            hit_global_mutation: header.skip_body_analysis,
+        });
+
+        let mut cur = Some(first);
+        let mut rem = count;
+        while rem > 0
+            && let Some(stmt) = cur
+        {
+            if header.skip_body_analysis {
+                self.walk_skip_node(stmt)?;
+            } else {
+                self.walk_fn_node(stmt)?;
+            }
+            cur = stmt.get_next(ast);
+            rem -= 1;
+        }
+
+        let frame = self.fn_stack.pop().unwrap();
+        if header.skip_body_analysis {
+            return Ok(PfiUnitOutput {
+                unit_idx: 0,
+                results: std::mem::take(&mut self.results),
+                all_function_calls: std::mem::take(&mut self.all_function_calls),
+                iife_direct_bitmask: 0,
+                iife_direct_mutated_param_mask: 0,
+                iife_header_skiplisted: Vec::new(),
+                iife_header_tainted: Vec::new(),
+                iife_deferred_calls: Vec::new(),
+            });
+        }
+
+        let mut direct_bitmask = frame.direct_bitmask;
+        let mut direct_mutated_param_mask = frame.direct_mutated_param_mask;
+        let mut hit_global = frame.hit_global_mutation;
+
+        // Finalize chunk-local block variables (not shared across chunks).
+        if !hit_global {
+            for idx in 0..self.vars.len() {
+                if !self.tainted[idx] {
+                    continue;
+                }
+                let v = &self.vars[idx];
+                if self.skiplisted[idx] || v.is_param || v.is_catch {
+                    direct_bitmask |= PFI_ALL_FLAGS;
+                    direct_mutated_param_mask = !0;
+                    hit_global = true;
+                    break;
+                }
+            }
+        }
+
+        let mut iife_header_skiplisted = Vec::new();
+        let mut iife_header_tainted = Vec::new();
+        for (i, &s) in self.header_skiplisted.iter().enumerate() {
+            if s {
+                iife_header_skiplisted.push(i);
+            }
+        }
+        for (i, &t) in self.header_tainted.iter().enumerate() {
+            if t {
+                iife_header_tainted.push(i);
+            }
+        }
+
+        let mut iife_deferred_calls = Vec::new();
+        if !hit_global {
+            for pc in &self.pending_calls {
+                let mut receiver_always_local = pc.receiver_always_local;
+                let mut receiver_header_var = None;
+                if let Some(v) = pc.receiver_local_var {
+                    if v < header_len {
+                        receiver_header_var = Some(v);
+                    } else if !self.skiplisted[v - header_len] {
+                        receiver_always_local = true;
+                    }
+                }
+                let mut args_always_non_local = pc.args_always_non_local;
+                let mut base_non_local_arg_mask = pc.base_non_local_arg_mask;
+                let mut arg_header_vars = Vec::new();
+                if !args_always_non_local {
+                    for &(arg_idx, var_idx) in
+                        &self.pending_arg_vars[pc.arg_var_start..pc.arg_var_start + pc.arg_var_len]
+                    {
+                        if var_idx < header_len {
+                            arg_header_vars.push((arg_idx, var_idx));
+                        } else if self.skiplisted[var_idx - header_len] {
+                            if arg_idx >= 64 {
+                                args_always_non_local = true;
+                                break;
+                            }
+                            base_non_local_arg_mask |= 1u64 << arg_idx;
+                        }
+                    }
+                }
+                iife_deferred_calls.push(IifeDeferredCall {
+                    invocation: pc.invocation,
+                    callees: self.pending_callees[pc.callee_start..pc.callee_start + pc.callee_len]
+                        .to_vec(),
+                    callee_this_equals_caller_this: pc.callee_this_equals_caller_this,
+                    propagate_throws: pc.propagate_throws,
+                    arguments_match_parameters: pc.arguments_match_parameters,
+                    receiver_always_local,
+                    receiver_header_var,
+                    args_always_non_local,
+                    base_non_local_arg_mask,
+                    arg_header_vars,
+                });
+            }
+        }
+
+        Ok(PfiUnitOutput {
+            unit_idx: 0,
+            results: std::mem::take(&mut self.results),
+            all_function_calls: std::mem::take(&mut self.all_function_calls),
+            iife_direct_bitmask: direct_bitmask,
+            iife_direct_mutated_param_mask: direct_mutated_param_mask,
+            iife_header_skiplisted,
+            iife_header_tainted,
+            iife_deferred_calls,
+        })
+    }
+}
+
+fn pfi_declaration_type(ast: &Ast, name_node: NodeId) -> Option<Token> {
+    let mut current = Some(name_node);
+    while let Some(n) = current {
+        let token = n.get_token(ast);
+        if matches!(
+            token,
+            Token::VAR
+                | Token::LET
+                | Token::CONST
+                | Token::FUNCTION
+                | Token::CLASS
+                | Token::CATCH
+                | Token::IMPORT
+                | Token::PARAM_LIST
+        ) {
+            return Some(token);
+        }
+        current = n.get_parent(ast);
+    }
+    None
+}
+
+type IifePfiSplit = (Arc<IifePfiHeader>, Vec<(NodeId, usize)>);
+
+fn try_build_iife_pfi_header(shared: &PfiShared<'_>, script: NodeId) -> Option<IifePfiSplit> {
+    let ast = shared.ast;
+    if !script.has_one_child(ast) {
+        return None;
+    }
+    let expr_result = script.get_first_child(ast)?;
+    if !expr_result.is_expr_result(ast) {
+        return None;
+    }
+    let call_node = expr_result.get_first_child(ast)?;
+    if !call_node.is_call(ast) {
+        return None;
+    }
+    let fn_node = call_node.get_first_child(ast)?;
+    if !fn_node.is_function(ast) {
+        return None;
+    }
+    let fn_name = fn_node.get_first_child(ast)?;
+    let params = fn_name.get_next(ast)?;
+    if !params.is_param_list(ast) {
+        return None;
+    }
+    // Only split when params are plain identifier NAMEs (no default values / destructuring).
+    let mut p = params.get_first_child(ast);
+    while let Some(param) = p {
+        if !param.is_name(ast) || param.has_children(ast) {
+            return None;
+        }
+        p = param.get_next(ast);
+    }
+    let body = params.get_next(ast)?;
+    if !body.is_block(ast) || body.is_synthetic_block(ast) {
+        return None;
+    }
+
+    let mut chunks: Vec<(NodeId, usize)> = Vec::new();
+    let mut total_stmts = 0usize;
+    let mut cur = body.get_first_child(ast);
+    while let Some(stmt) = cur {
+        let chunk_first = stmt;
+        let mut count = 0usize;
+        while count < PFI_IIFE_CHUNK_STMTS
+            && let Some(s) = cur
+        {
+            count += 1;
+            total_stmts += 1;
+            cur = s.get_next(ast);
+        }
+        chunks.push((chunk_first, count));
+    }
+    if total_stmts < PFI_IIFE_CHUNK_STMTS {
+        return None;
+    }
+
+    let is_artificially_pure =
+        NodeUtil::get_best_jsdoc_info(ast, fn_node).is_some_and(|j| j.is_no_side_effects());
+    let needs_anonymous_summary = !shared.summaries_for_fn.contains_key(&fn_node);
+    let skip_body_analysis =
+        is_artificially_pure || (!needs_anonymous_summary && shared.fn_already_global(fn_node));
+
+    let mut worker = PfiWorker::new(shared, None);
+    let (vars, scope0_end, scope1_end, scope0_map, scope1_map, name_mask) = if skip_body_analysis {
+        (Vec::new(), 0, 0, None, None, 0)
+    } else {
+        worker.fn_stack.push(PfiFnFrame {
+            is_arrow: fn_node.is_arrow_function(ast),
+            iife_header_var_len: 0,
+            scope_base: 0,
+            catch_depth: 0,
+            name_mask: 0,
+            direct_bitmask: 0,
+            direct_mutated_param_mask: 0,
+            hit_global_mutation: false,
+        });
+        let s0 = worker.push_empty_scope(false);
+        worker.declare_lhs(s0, params).ok()?;
+        if !fn_name.get_string_ref(ast).is_empty() && NodeUtil::is_function_expression(ast, fn_node)
+        {
+            worker.declare_var(s0, fn_name).ok()?;
+        }
+        let s1 = worker.push_empty_scope(true);
+        worker.scan_vars(body, Some(s1), Some(s1), body).ok()?;
+        let frame = worker.fn_stack.pop().unwrap();
+        let sc1 = worker.scopes.pop().unwrap();
+        let sc0 = worker.scopes.pop().unwrap();
+        (
+            worker.vars,
+            sc0.var_end,
+            sc1.var_end,
+            sc0.map,
+            sc1.map,
+            frame.name_mask,
+        )
+    };
+
+    Some((
+        Arc::new(IifePfiHeader {
+            fn_node,
+            call_node,
+            call_args_start: fn_node.get_next(ast),
+            needs_anonymous_summary,
+            skip_body_analysis,
+            vars,
+            scope0_end,
+            scope1_end,
+            scope0_map,
+            scope1_map,
+            name_mask,
+        }),
+        chunks,
+    ))
+}
+
+impl PureFunctionIdentifier {
+    fn run_function_body_analysis_parallel(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        verify: bool,
+    ) {
+        let scripts: Vec<NodeId> = if root.is_root(compiler) {
+            let mut s = Vec::new();
+            let mut cur = root.get_first_child(compiler);
+            while let Some(c) = cur {
+                s.push(c);
+                cur = c.get_next(compiler);
+            }
+            s
+        } else {
+            vec![root]
+        };
+
+        let summary_already_global: Vec<bool> = self
+            .summaries
+            .iter()
+            .map(AmbiguatedFunctionSummary::mutates_global_state)
+            .collect();
+
+        let shared = PfiShared {
+            ast: &compiler.ast,
+            convention: compiler.get_coding_convention(),
+            ast_analyzer: &self.ast_analyzer,
+            accessor_summary: compiler.get_accessor_summary().map(|v| &**v),
+            assume_getters_are_pure: self.assume_getters_are_pure,
+            use_types_for_local_optimization: compiler
+                .get_options()
+                .should_use_types_for_local_optimization(),
+            implicit_pure_fn: self.implicit_pure_fn,
+            unknown_function_summary: self.unknown_function_summary,
+            summaries_by_name: &self.summaries_by_name,
+            summaries_by_prop_name: &self.summaries_by_prop_name,
+            summaries_for_fn: &self.summaries_for_all_names_of_function_by_node,
+            summary_already_global,
+        };
+
+        let mut headers: Vec<Arc<IifePfiHeader>> = Vec::new();
+        let mut script_header: Vec<Option<usize>> = Vec::with_capacity(scripts.len());
+        let mut units: Vec<PfiWorkUnit> = Vec::with_capacity(scripts.len());
+
+        for (script_idx, &script) in scripts.iter().enumerate() {
+            if let Some((header, chunks)) = try_build_iife_pfi_header(&shared, script) {
+                let header_idx = headers.len();
+                headers.push(header);
+                script_header.push(Some(header_idx));
+                for (first, count) in chunks {
+                    units.push(PfiWorkUnit::IifeBodyChunk {
+                        script_idx,
+                        header_idx,
+                        first,
+                        count,
+                    });
+                }
+            } else {
+                script_header.push(None);
+                units.push(PfiWorkUnit::WholeScript { script_idx, script });
+            }
+        }
+
+        let threads = parallel_thread_count(units.len(), 2, 16);
+        if !verify && threads <= 1 && units.len() <= 1 {
+            drop(shared);
+            NodeTraversal::traverse(compiler, root, &mut FunctionBodyAnalyzer::new(self, true));
+            return;
+        }
+
+        let run_one = |idx: usize, unit: &PfiWorkUnit| -> Result<PfiUnitOutput, usize> {
+            match *unit {
+                PfiWorkUnit::WholeScript { script, .. } => {
+                    let mut worker = PfiWorker::new(&shared, None);
+                    worker.walk_global_node(script);
+                    Ok(PfiUnitOutput {
+                        unit_idx: idx,
+                        results: worker.results,
+                        all_function_calls: worker.all_function_calls,
+                        iife_direct_bitmask: 0,
+                        iife_direct_mutated_param_mask: 0,
+                        iife_header_skiplisted: Vec::new(),
+                        iife_header_tainted: Vec::new(),
+                        iife_deferred_calls: Vec::new(),
+                    })
+                }
+                PfiWorkUnit::IifeBodyChunk {
+                    script_idx,
+                    header_idx,
+                    first,
+                    count,
+                } => {
+                    let header = &headers[header_idx];
+                    let mut worker = PfiWorker::new(&shared, Some(header));
+                    match worker.run_iife_chunk(first, count) {
+                        Ok(mut out) => {
+                            out.unit_idx = idx;
+                            Ok(out)
+                        }
+                        Err(()) => Err(script_idx),
+                    }
+                }
+            }
+        };
+
+        let mut per_unit: Vec<Option<PfiUnitOutput>> = (0..units.len()).map(|_| None).collect();
+        let mut fallback_script: Vec<bool> = vec![false; scripts.len()];
+
+        let batches = run_scoped_indexed("pfi-body", threads, &units, |idx, unit| {
+            Some(run_one(idx, unit))
+        });
+        for batch in batches {
+            for (_, res) in batch {
+                match res {
+                    Ok(out) => {
+                        let unit_idx = out.unit_idx;
+                        per_unit[unit_idx] = Some(out);
+                    }
+                    Err(script_idx) => fallback_script[script_idx] = true,
+                }
+            }
+        }
+
+        drop(shared);
+
+        // Merge pass 1: create `<anonymous>` summaries, apply direct flags, collect calls in
+        // exact post-order, and collect edges & fallback functions/scripts.
+        let mut pending_fn_edges: Vec<(NodeId, Vec<FinishedCallEdge>)> = Vec::new();
+        let mut fallback_functions: Vec<NodeId> = Vec::new();
+        let mut fallback_scripts: Vec<NodeId> = Vec::new();
+
+        let mut cursor = 0usize;
+        for (script_idx, &script) in scripts.iter().enumerate() {
+            let start = cursor;
+            while cursor < units.len() && units[cursor].script_idx() == script_idx {
+                cursor += 1;
+            }
+            if fallback_script[script_idx] {
+                fallback_scripts.push(script);
+                continue;
+            }
+
+            if let Some(h_idx) = script_header[script_idx] {
+                let header = &headers[h_idx];
+                if header.needs_anonymous_summary
+                    && !self
+                        .summaries_for_all_names_of_function_by_node
+                        .contains_key(&header.fn_node)
+                {
+                    let summary = AmbiguatedFunctionSummary::create_in_graph(
+                        &mut self.summaries,
+                        &mut self.reverse_call_graph,
+                        JsString::from("<anonymous>"),
+                    );
+                    self.put_summary_for_function(compiler, header.fn_node, summary);
+                }
+
+                let mut iife_bitmask = 0i32;
+                let mut iife_param_mask = 0i64;
+                let mut iife_skiplisted = vec![false; header.vars.len()];
+                let mut iife_tainted = vec![false; header.vars.len()];
+                let mut iife_deferred: Vec<IifeDeferredCall> = Vec::new();
+
+                for slot in &mut per_unit[start..cursor] {
+                    let Some(mut out) = slot.take() else {
+                        continue;
+                    };
+                    self.all_function_calls.extend(out.all_function_calls);
+                    if !header.skip_body_analysis {
+                        iife_bitmask |= out.iife_direct_bitmask;
+                        iife_param_mask |= out.iife_direct_mutated_param_mask;
+                        for v in out.iife_header_skiplisted {
+                            iife_skiplisted[v] = true;
+                        }
+                        for v in out.iife_header_tainted {
+                            iife_tainted[v] = true;
+                        }
+                        if (iife_bitmask & AmbiguatedFunctionSummary::MUTATES_GLOBAL_STATE) == 0 {
+                            iife_deferred.extend(out.iife_deferred_calls);
+                        }
+                    }
+                    self.merge_finished_functions(
+                        compiler,
+                        std::mem::take(&mut out.results),
+                        &mut pending_fn_edges,
+                        &mut fallback_functions,
+                    );
+                }
+
+                // Collect invocations in IIFE call arguments + the IIFE call itself.
+                let mut arg = header.call_args_start;
+                while let Some(a) = arg {
+                    collect_calls_into(&compiler.ast, a, &mut self.all_function_calls);
+                    arg = a.get_next(compiler);
+                }
+                self.all_function_calls.push(header.call_node);
+
+                if !header.skip_body_analysis {
+                    let mut hit_global =
+                        (iife_bitmask & AmbiguatedFunctionSummary::MUTATES_GLOBAL_STATE) != 0;
+                    if !hit_global {
+                        for (idx, v) in header.vars.iter().enumerate() {
+                            if !iife_tainted[idx] {
+                                continue;
+                            }
+                            let is_skip = iife_skiplisted[idx];
+                            if v.is_param && !v.is_from_destructuring && !is_skip {
+                                let param_bit: i64 = if v.param_index < i64::BITS as i32 {
+                                    1i64 << v.param_index
+                                } else {
+                                    !0
+                                };
+                                iife_param_mask |= param_bit;
+                                iife_bitmask |= AmbiguatedFunctionSummary::MUTATES_ARGUMENTS;
+                            } else if is_skip || v.is_param || v.is_catch {
+                                iife_bitmask |= PFI_ALL_FLAGS;
+                                iife_param_mask = !0;
+                                hit_global = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    self.apply_direct_flags(header.fn_node, iife_bitmask, iife_param_mask);
+
+                    if !hit_global && !iife_deferred.is_empty() {
+                        let mut edges = Vec::new();
+                        for dc in iife_deferred {
+                            let receiver_is_local = dc.receiver_always_local
+                                || dc.receiver_header_var.is_some_and(|v| !iife_skiplisted[v]);
+                            let mut args_always_non_local = dc.args_always_non_local;
+                            let mut non_local_arg_mask = dc.base_non_local_arg_mask;
+                            if !args_always_non_local {
+                                for (arg_idx, var_idx) in dc.arg_header_vars {
+                                    if iife_skiplisted[var_idx] {
+                                        if arg_idx >= 64 {
+                                            args_always_non_local = true;
+                                            break;
+                                        }
+                                        non_local_arg_mask |= 1u64 << arg_idx;
+                                    }
+                                }
+                            }
+                            let precomputed = PrecomputedCallLocality {
+                                non_local_arg_mask,
+                                args_always_non_local,
+                                receiver_is_local,
+                            };
+                            for callee in dc.callees {
+                                edges.push(FinishedCallEdge {
+                                    invocation: dc.invocation,
+                                    callee,
+                                    callee_this_equals_caller_this: dc
+                                        .callee_this_equals_caller_this,
+                                    propagate_throws: dc.propagate_throws,
+                                    arguments_match_parameters: dc.arguments_match_parameters,
+                                    precomputed,
+                                });
+                            }
+                        }
+                        if !edges.is_empty() {
+                            pending_fn_edges.push((header.fn_node, edges));
+                        }
+                    }
+                }
+            } else {
+                for slot in &mut per_unit[start..cursor] {
+                    let Some(mut out) = slot.take() else {
+                        continue;
+                    };
+                    self.all_function_calls.extend(out.all_function_calls);
+                    self.merge_finished_functions(
+                        compiler,
+                        std::mem::take(&mut out.results),
+                        &mut pending_fn_edges,
+                        &mut fallback_functions,
+                    );
+                }
+            }
+        }
+
+        // Run any per-script or per-function serial fallbacks before connecting edges so all
+        // `<anonymous>` summaries exist for any `CalleeTarget::Function`.
+        if !fallback_scripts.is_empty() || !fallback_functions.is_empty() {
+            let mut scope_creator = SyntacticScopeCreator::new();
+            let global_scope = scope_creator.create_scope(compiler, root, None);
+            for script in fallback_scripts {
+                let mut analyzer = FunctionBodyAnalyzer::new(self, true);
+                NodeTraversal::builder()
+                    .set_compiler(compiler)
+                    .set_callback(&mut analyzer)
+                    .set_scope_creator(&mut scope_creator)
+                    .traverse_with_scope(script, global_scope);
+            }
+            for fn_node in fallback_functions {
+                let mut analyzer = FunctionBodyAnalyzer::new(self, false);
+                NodeTraversal::builder()
+                    .set_compiler(compiler)
+                    .set_callback(&mut analyzer)
+                    .set_scope_creator(&mut scope_creator)
+                    .traverse_with_scope(fn_node, global_scope);
+            }
+        }
+
+        // Merge pass 2: connect reverse call graph edges for summaries that do not already have
+        // `MUTATES_GLOBAL_STATE`.
+        for (caller_fn, edges) in pending_fn_edges {
+            let caller_summaries = self.summaries_for_function(caller_fn);
+            for caller_summary in caller_summaries {
+                if self.summaries[caller_summary.0].mutates_global_state() {
+                    continue;
+                }
+                let caller_graph_node = self.summaries[caller_summary.0].graph_node;
+                for edge in &edges {
+                    let prop = SideEffectPropagation::for_precomputed_invocation(
+                        edge.invocation,
+                        edge.callee_this_equals_caller_this,
+                        edge.propagate_throws,
+                        edge.arguments_match_parameters,
+                        edge.precomputed,
+                    );
+                    match edge.callee {
+                        CalleeTarget::Summary(callee_summary) => {
+                            let callee_graph_node = self.summaries[callee_summary.0].graph_node;
+                            self.reverse_call_graph.connect_nodes(
+                                callee_graph_node,
+                                prop,
+                                caller_graph_node,
+                            );
+                        }
+                        CalleeTarget::Function(callee_fn) => {
+                            let callee_summaries = self.summaries_for_function(callee_fn);
+                            check_state!(
+                                !callee_summaries.is_empty(),
+                                "Function missed during analysis: %s",
+                                callee_fn.to_string(compiler)
+                            );
+                            for callee_summary in callee_summaries {
+                                let callee_graph_node = self.summaries[callee_summary.0].graph_node;
+                                self.reverse_call_graph.connect_nodes(
+                                    callee_graph_node,
+                                    prop,
+                                    caller_graph_node,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_direct_flags(&mut self, fn_node: NodeId, bitmask: i32, mutated_param_mask: i64) {
+        if bitmask == 0 && mutated_param_mask == 0 {
+            return;
+        }
+        let Some(list) = self
+            .summaries_for_all_names_of_function_by_node
+            .get(&fn_node)
+        else {
+            return;
+        };
+        for &summary_id in list {
+            let summary = &mut self.summaries[summary_id.0];
+            if summary.mutates_global_state() {
+                continue;
+            }
+            summary.bitmask |= bitmask;
+            summary.mutated_param_mask |= mutated_param_mask;
+        }
+    }
+
+    fn merge_finished_functions(
+        &mut self,
+        ast: &Ast,
+        results: Vec<FinishedFunctionResult>,
+        pending_fn_edges: &mut Vec<(NodeId, Vec<FinishedCallEdge>)>,
+        fallback_functions: &mut Vec<NodeId>,
+    ) {
+        for res in results {
+            if res.fallback {
+                fallback_functions.push(res.function);
+                continue;
+            }
+            if res.needs_anonymous_summary
+                && !self
+                    .summaries_for_all_names_of_function_by_node
+                    .contains_key(&res.function)
+            {
+                let summary = AmbiguatedFunctionSummary::create_in_graph(
+                    &mut self.summaries,
+                    &mut self.reverse_call_graph,
+                    JsString::from("<anonymous>"),
+                );
+                self.put_summary_for_function(ast, res.function, summary);
+            }
+            self.apply_direct_flags(
+                res.function,
+                res.direct_bitmask,
+                res.direct_mutated_param_mask,
+            );
+            if !res.edges.is_empty() {
+                pending_fn_edges.push((res.function, res.edges));
+            }
+        }
+    }
+}
+
+fn collect_calls_into(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+    match n.get_token(ast) {
+        Token::CLASS => {
+            let class_name = n.get_first_child(ast).unwrap();
+            let extends_clause = class_name.get_next(ast).unwrap();
+            let body = extends_clause.get_next(ast).unwrap();
+            collect_calls_into(ast, extends_clause, out);
+            collect_calls_into(ast, class_name, out);
+            collect_calls_class_members_into(ast, body, out);
+        }
+        Token::CLASS_MEMBERS => {
+            collect_calls_class_members_into(ast, n, out);
+        }
+        _ => {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                collect_calls_into(ast, c, out);
+                child = c.get_next(ast);
+            }
+        }
+    }
+    if NodeUtil::is_invocation(ast, n) {
+        out.push(n);
+    }
+}
+
+fn collect_calls_class_members_into(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+            collect_calls_into(ast, c.get_first_child(ast).unwrap(), out);
+        }
+        child = c.get_next(ast);
+    }
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        match c.get_token(ast) {
+            Token::COMPUTED_PROP => {
+                collect_calls_into(ast, c.get_last_child(ast).unwrap(), out);
+            }
+            Token::COMPUTED_FIELD_DEF => {
+                if c.has_two_children(ast) {
+                    collect_calls_into(ast, c.get_last_child(ast).unwrap(), out);
+                }
+            }
+            Token::MEMBER_FIELD_DEF => {
+                if let Some(first) = c.get_first_child(ast) {
+                    collect_calls_into(ast, first, out);
+                }
+            }
+            _ => collect_calls_into(ast, c, out),
+        }
+        child = c.get_next(ast);
     }
 }

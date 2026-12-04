@@ -2805,68 +2805,191 @@ impl AbstractPeepholeOptimization for PeepholeFoldConstants {
         }
     }
 
-    crate::abstract_peephole_optimization::token_rules! {
-        // port: PeepholeFoldConstants#optimizeSubtree
-        fn optimize_subtree(&mut self, compiler, subtree) {
+    // Rust-only (performance divergence): omit no-op tokens for the current `late` mode
+    // (`Token::ASSIGN` is a no-op when `!self.late`; `Token::ASSIGN_ADD` / `Token::ASSIGN_EXPONENT`
+    // are no-ops when `self.late`; `Token::OPTCHAIN_CALL` is always rejected by
+    // `is_object_define_properties_definition`).
+    fn candidate_tokens(&self) -> Option<&'static [Token]> {
+        if self.late {
+            Some(&[
+                Token::CALL,
+                Token::NEW,
+                Token::TYPEOF,
+                Token::ITER_SPREAD,
+                Token::ARRAYLIT,
+                Token::OBJECTLIT,
+                Token::NOT,
+                Token::POS,
+                Token::NEG,
+                Token::BITNOT,
+                Token::VOID,
+                Token::OPTCHAIN_GETPROP,
+                Token::GETPROP,
+                Token::TEMPLATELIT,
+                Token::GETELEM,
+                Token::OPTCHAIN_GETELEM,
+                Token::INSTANCEOF,
+                Token::AND,
+                Token::OR,
+                Token::COALESCE,
+                Token::LSH,
+                Token::RSH,
+                Token::URSH,
+                Token::ASSIGN,
+                Token::ASSIGN_BITOR,
+                Token::ASSIGN_BITXOR,
+                Token::ASSIGN_BITAND,
+                Token::ASSIGN_LSH,
+                Token::ASSIGN_RSH,
+                Token::ASSIGN_URSH,
+                Token::ASSIGN_SUB,
+                Token::ASSIGN_MUL,
+                Token::ASSIGN_DIV,
+                Token::ASSIGN_MOD,
+                Token::ADD,
+                Token::SUB,
+                Token::DIV,
+                Token::MOD,
+                Token::MUL,
+                Token::EXPONENT,
+                Token::BITAND,
+                Token::BITOR,
+                Token::BITXOR,
+                Token::LT,
+                Token::GT,
+                Token::LE,
+                Token::GE,
+                Token::EQ,
+                Token::NE,
+                Token::SHEQ,
+                Token::SHNE,
+            ])
+        } else {
+            Some(&[
+                Token::CALL,
+                Token::NEW,
+                Token::TYPEOF,
+                Token::ITER_SPREAD,
+                Token::ARRAYLIT,
+                Token::OBJECTLIT,
+                Token::NOT,
+                Token::POS,
+                Token::NEG,
+                Token::BITNOT,
+                Token::VOID,
+                Token::OPTCHAIN_GETPROP,
+                Token::GETPROP,
+                Token::TEMPLATELIT,
+                Token::GETELEM,
+                Token::OPTCHAIN_GETELEM,
+                Token::INSTANCEOF,
+                Token::AND,
+                Token::OR,
+                Token::COALESCE,
+                Token::LSH,
+                Token::RSH,
+                Token::URSH,
+                Token::ASSIGN_BITOR,
+                Token::ASSIGN_BITXOR,
+                Token::ASSIGN_BITAND,
+                Token::ASSIGN_LSH,
+                Token::ASSIGN_RSH,
+                Token::ASSIGN_URSH,
+                Token::ASSIGN_ADD,
+                Token::ASSIGN_SUB,
+                Token::ASSIGN_MUL,
+                Token::ASSIGN_DIV,
+                Token::ASSIGN_MOD,
+                Token::ASSIGN_EXPONENT,
+                Token::ADD,
+                Token::SUB,
+                Token::DIV,
+                Token::MOD,
+                Token::MUL,
+                Token::EXPONENT,
+                Token::BITAND,
+                Token::BITOR,
+                Token::BITXOR,
+                Token::LT,
+                Token::GT,
+                Token::LE,
+                Token::GE,
+                Token::EQ,
+                Token::NE,
+                Token::SHEQ,
+                Token::SHNE,
+            ])
+        }
+    }
+
+    // port: PeepholeFoldConstants#optimizeSubtree
+    fn optimize_subtree(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        subtree: NodeId,
+    ) -> Option<NodeId> {
+        let result = match subtree.get_token(compiler) {
             Token::OPTCHAIN_CALL | Token::CALL => {
                 self.try_fold_useless_object_dot_define_properties_call(compiler, subtree)
-            },
+            }
             Token::NEW => self.try_fold_ctor_call(compiler, subtree),
             Token::TYPEOF => self.try_fold_typeof(compiler, subtree),
             Token::ITER_SPREAD => self.try_fold_spread(compiler, subtree),
             Token::ARRAYLIT | Token::OBJECTLIT => {
                 self.try_flatten_array_or_object_lit(compiler, subtree)
-            },
+            }
             Token::NOT | Token::POS | Token::NEG | Token::BITNOT => {
                 self.try_reduce_operands_for_op(compiler, subtree);
                 self.try_fold_unary_operator(compiler, subtree)
-            },
+            }
             Token::VOID => self.try_reduce_void(compiler, subtree),
             Token::OPTCHAIN_GETPROP | Token::GETPROP => self.try_fold_get_prop(compiler, subtree),
             Token::TEMPLATELIT => self.try_fold_template_literal_substitutions(compiler, subtree),
             // Java sends the remaining operators to its operand-reduction and binary rules.
             Token::GETELEM
-                | Token::OPTCHAIN_GETELEM
-                | Token::INSTANCEOF
-                | Token::AND
-                | Token::OR
-                | Token::COALESCE
-                | Token::LSH
-                | Token::RSH
-                | Token::URSH
-                | Token::ASSIGN
-                | Token::ASSIGN_BITOR
-                | Token::ASSIGN_BITXOR
-                | Token::ASSIGN_BITAND
-                | Token::ASSIGN_LSH
-                | Token::ASSIGN_RSH
-                | Token::ASSIGN_URSH
-                | Token::ASSIGN_ADD
-                | Token::ASSIGN_SUB
-                | Token::ASSIGN_MUL
-                | Token::ASSIGN_DIV
-                | Token::ASSIGN_MOD
-                | Token::ASSIGN_EXPONENT
-                | Token::ADD
-                | Token::SUB
-                | Token::DIV
-                | Token::MOD
-                | Token::MUL
-                | Token::EXPONENT
-                | Token::BITAND
-                | Token::BITOR
-                | Token::BITXOR
-                | Token::LT
-                | Token::GT
-                | Token::LE
-                | Token::GE
-                | Token::EQ
-                | Token::NE
-                | Token::SHEQ
-                | Token::SHNE => {
+            | Token::OPTCHAIN_GETELEM
+            | Token::INSTANCEOF
+            | Token::AND
+            | Token::OR
+            | Token::COALESCE
+            | Token::LSH
+            | Token::RSH
+            | Token::URSH
+            | Token::ASSIGN
+            | Token::ASSIGN_BITOR
+            | Token::ASSIGN_BITXOR
+            | Token::ASSIGN_BITAND
+            | Token::ASSIGN_LSH
+            | Token::ASSIGN_RSH
+            | Token::ASSIGN_URSH
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::ASSIGN_MUL
+            | Token::ASSIGN_DIV
+            | Token::ASSIGN_MOD
+            | Token::ASSIGN_EXPONENT
+            | Token::ADD
+            | Token::SUB
+            | Token::DIV
+            | Token::MOD
+            | Token::MUL
+            | Token::EXPONENT
+            | Token::BITAND
+            | Token::BITOR
+            | Token::BITXOR
+            | Token::LT
+            | Token::GT
+            | Token::LE
+            | Token::GE
+            | Token::EQ
+            | Token::NE
+            | Token::SHEQ
+            | Token::SHNE => {
                 self.try_reduce_operands_for_op(compiler, subtree);
                 self.try_fold_binary_operator(compiler, subtree)
-            },
-        }
+            }
+            _ => subtree,
+        };
+        Some(result)
     }
 }
