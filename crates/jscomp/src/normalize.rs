@@ -43,16 +43,18 @@
 use crate::{
     abstract_compiler::{AbstractCompiler, LifeCycleStage},
     ast_factory::AstFactory,
+    coding_convention::CodingConvention,
     compiler_input::CompilerInput,
     compiler_pass::CompilerPass,
     make_declared_names_unique::MakeDeclaredNamesUnique,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
+    parallel_parse::{parallel_thread_count, run_scoped_indexed},
     rewrite_logical_assignment_operators_helper::RewriteLogicalAssignmentOperatorsHelper,
     scope::ScopeId,
     syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator},
 };
-use closure_rhino::fast_hash::IndexSet;
+use closure_rhino::fast_hash::{IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_state,
     ir::IR,
@@ -60,12 +62,31 @@ use closure_rhino::{
     node::{Ast, NodeId, Prop},
     token::Token,
 };
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Rust-only (performance divergence): see `Normalize::process`.
 static NORMALIZE_SCOPE_ROUND: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_NORMALIZE_SCOPE_ROUND").as_deref() != Ok("off"));
+
+/// Rust-only (performance divergence): `CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=off` uses serial
+/// `NodeTraversal` + `SyntacticScopeCreator`; `=verify` runs both the `&Ast` worker path and
+/// serial Pass 2 and asserts identical rewrites and `IS_CONSTANT_NAME` markings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass2ParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+static NORMALIZE_PASS2_PARALLEL: LazyLock<Pass2ParallelMode> = LazyLock::new(
+    || match std::env::var("CLOSURE_RS_NORMALIZE_PASS2_PARALLEL").as_deref() {
+        Ok("off") => Pass2ParallelMode::Off,
+        Ok("verify") => Pass2ParallelMode::Verify,
+        _ => Pass2ParallelMode::On,
+    },
+);
 
 pub struct Normalize {
     ast_factory: AstFactory,
@@ -184,16 +205,32 @@ impl CompilerPass for Normalize {
             compiler.start_scope_handout_round();
         }
 
-        let mut propagate_constant_property_over_vars =
-            PropagateConstantPropertyOverVars::new(self.assert_on_change);
-        let mut scope_creator = SyntacticScopeCreator::new_with_redeclaration_handler(Box::new(
-            DuplicateDeclarationHandler::new(self),
-        ));
-        NodeTraversal::builder()
-            .set_compiler(compiler)
-            .set_callback(&mut propagate_constant_property_over_vars)
-            .set_scope_creator(&mut scope_creator)
-            .traverse_roots(externs, root);
+        let pass2_mode = *NORMALIZE_PASS2_PARALLEL;
+        let global_root = root.get_parent(compiler);
+        if pass2_mode != Pass2ParallelMode::Off
+            && !self.assert_on_change
+            && let Some(global_root) = global_root
+            && externs.get_parent(compiler) == Some(global_root)
+        {
+            self.run_pass2_parallel(
+                compiler,
+                global_root,
+                externs,
+                root,
+                pass2_mode == Pass2ParallelMode::Verify,
+            );
+        } else {
+            let mut propagate_constant_property_over_vars =
+                PropagateConstantPropertyOverVars::new(self.assert_on_change);
+            let mut scope_creator = SyntacticScopeCreator::new_with_redeclaration_handler(
+                Box::new(DuplicateDeclarationHandler::new(self)),
+            );
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut propagate_constant_property_over_vars)
+                .set_scope_creator(&mut scope_creator)
+                .traverse_roots(externs, root);
+        }
 
         if !compiler.get_life_cycle_stage().is_normalized() {
             compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
@@ -246,6 +283,9 @@ struct PropagateConstantPropertyOverVars {
     /// variable names declared in the current scope chain, skipping `scope.get_var_of_node` for
     /// non-matching `NAME`s.
     scope_const_masks: Vec<u64>,
+    /// Rust-only (performance divergence): optional verification log for
+    /// `CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify`.
+    verify_const_marks: Option<Vec<NodeId>>,
 }
 
 impl PropagateConstantPropertyOverVars {
@@ -255,6 +295,7 @@ impl PropagateConstantPropertyOverVars {
             assert_on_change: forbid_changes,
             var_const_cache: Vec::new(),
             scope_const_masks: Vec::new(),
+            verify_const_marks: None,
         }
     }
 }
@@ -445,6 +486,9 @@ impl Callback for PropagateConstantPropertyOverVars {
                     n.get_parent(t).unwrap().to_string_tree(t)
                 );
             }
+            if let Some(log) = &mut self.verify_const_marks {
+                log.push(n);
+            }
             n.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
         }
     }
@@ -622,44 +666,193 @@ impl NormalizeStatements {
     /// Do normalizations that introduce new siblings or parents.
     // port: Normalize.NormalizeStatements#doStatementNormalizations
     fn do_statement_normalizations(&self, compiler: &mut AbstractCompiler, n: NodeId) {
-        if n.is_label(compiler) {
-            self.normalize_labels(compiler, n);
+        // Rust-only (performance divergence): dispatch on `n.get_token` once per node (instead of
+        // 7 separate token probes) and fuse `extract_for_initializer` + `split_var_declarations`
+        // (and `move_named_functions` on class static blocks) into a single child scan when
+        // `!self.assert_on_change`.
+        match n.get_token(compiler) {
+            Token::LABEL => {
+                self.normalize_labels(compiler, n);
+                self.extract_for_initializer(compiler, n, None, None);
+            }
+            Token::ROOT | Token::SCRIPT | Token::BLOCK | Token::MODULE_BODY => {
+                if self.assert_on_change {
+                    self.extract_for_initializer(compiler, n, None, None);
+                    self.split_var_declarations(compiler, n);
+                    if NodeUtil::is_class_static_block(compiler, n) {
+                        self.move_named_functions(compiler, n);
+                    }
+                } else {
+                    self.normalize_statement_block_children(compiler, n);
+                }
+            }
+            Token::FUNCTION => {
+                self.normalize_blockless_function(compiler, n);
+                let body = n.get_last_child(compiler).unwrap();
+                self.move_named_functions(compiler, body);
+            }
+            Token::EXPORT => {
+                // Perform the split in pre-order traversal to accurately normalize destructuring
+                // declarations.
+                self.split_export_declaration(compiler, n);
+            }
+            Token::ASSIGN_BITOR
+            | Token::ASSIGN_BITXOR
+            | Token::ASSIGN_BITAND
+            | Token::ASSIGN_LSH
+            | Token::ASSIGN_RSH
+            | Token::ASSIGN_URSH
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::ASSIGN_MUL
+            | Token::ASSIGN_DIV
+            | Token::ASSIGN_MOD
+            | Token::ASSIGN_EXPONENT => {
+                // Logical assignments should be handled in visit(), not here
+                self.normalize_assign_shorthand(compiler, n);
+            }
+            _ => {}
         }
+    }
 
-        // Only inspect the children of SCRIPTs, BLOCKs and LABELs, as all these
-        // are the only legal place for VARs and FOR statements.
-        if NodeUtil::is_statement_block(compiler, n) || n.is_label(compiler) {
-            // makes sure that var [a,b] destructuring from for-loop initializer is also extracted
-            self.extract_for_initializer(compiler, n, None, None);
+    /// Rust-only (performance divergence): single-pass fusion of `extract_for_initializer`,
+    /// `split_var_declarations`, and (for class static blocks) `move_named_functions` over the
+    /// children of a statement block `n`.
+    fn normalize_statement_block_children(&self, compiler: &mut AbstractCompiler, n: NodeId) {
+        let is_static_block = n.is_block(compiler) && NodeUtil::is_class_static_block(compiler, n);
+        let mut insert_after: Option<NodeId> = None;
+        let mut seen_non_fn_decl = false;
+
+        let mut c = n.get_first_child(compiler);
+        while let Some(cur) = c {
+            let next = cur.get_next(compiler);
+            match cur.get_token(compiler) {
+                Token::LABEL => {
+                    let prev = cur.get_previous(compiler);
+                    self.extract_for_initializer(compiler, cur, Some(cur), Some(n));
+                    // Split any VAR/LET/CONST extracted before `cur`.
+                    let mut inserted = match prev {
+                        Some(p) => p.get_next(compiler),
+                        None => n.get_first_child(compiler),
+                    };
+                    while let Some(st) = inserted {
+                        if st == cur {
+                            break;
+                        }
+                        let st_next = st.get_next(compiler);
+                        if NodeUtil::is_name_declaration(compiler, Some(st)) {
+                            self.split_single_var_declaration(compiler, n, st);
+                        }
+                        inserted = st_next;
+                    }
+                    seen_non_fn_decl = true;
+                }
+                Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                    let first = cur.get_first_child(compiler).unwrap();
+                    if first.is_var(compiler) {
+                        let lhs = first.get_first_child(compiler).unwrap();
+                        if lhs.is_destructuring_lhs(compiler) {
+                            NodeUtil::visit_lhs_nodes_in_node(
+                                &mut **compiler,
+                                lhs,
+                                &mut |ast: &mut Ast, name: NodeId| {
+                                    check_state!(
+                                        name.is_name(ast),
+                                        "lhs in destructuring declaration should be a simple name. (%s)",
+                                        name.to_string(ast)
+                                    );
+                                    let name_string = name.get_string(ast);
+                                    let new_name = IR::name(ast, name_string).srcref(ast, name);
+                                    let new_var = IR::var(ast, new_name).srcref(ast, name);
+                                    new_var.insert_before(ast, cur);
+                                },
+                            );
+                            let destructuring_pattern = lhs.remove_first_child(compiler).unwrap();
+                            first.replace_with(compiler, destructuring_pattern);
+                        } else {
+                            let new_statement = first;
+                            let name = new_statement
+                                .get_first_child(compiler)
+                                .unwrap()
+                                .clone_node(compiler);
+                            first.replace_with(compiler, name);
+                            new_statement.insert_before(compiler, cur);
+                        }
+                        self.report_code_change(compiler, "FOR-IN var declaration", n);
+                    }
+                    seen_non_fn_decl = true;
+                }
+                Token::FOR => {
+                    if !cur.get_first_child(compiler).unwrap().is_empty(compiler) {
+                        let init = cur.get_first_child(compiler).unwrap();
+                        if !(init.is_let(compiler)
+                            || init.is_const(compiler)
+                            || init.is_class(compiler)
+                            || init.is_function(compiler))
+                        {
+                            let empty = IR::empty(compiler);
+                            empty.srcref_if_missing(compiler, cur);
+                            init.replace_with(compiler, empty);
+                            let is_var = init.is_var(compiler);
+                            let new_statement = if is_var {
+                                init
+                            } else {
+                                NodeUtil::new_expr(compiler, init)
+                            };
+                            new_statement.insert_before(compiler, cur);
+                            self.report_code_change(compiler, "FOR initializer", n);
+                            if is_var {
+                                self.split_single_var_declaration(compiler, n, new_statement);
+                            }
+                        }
+                    }
+                    seen_non_fn_decl = true;
+                }
+                Token::VAR | Token::LET | Token::CONST => {
+                    self.split_single_var_declaration(compiler, n, cur);
+                    seen_non_fn_decl = true;
+                }
+                Token::FUNCTION if is_static_block => {
+                    if NodeUtil::is_function_declaration(compiler, cur) {
+                        if seen_non_fn_decl {
+                            cur.detach(compiler);
+                            insert_after = Some(Self::add_to_front(compiler, n, cur, insert_after));
+                            self.report_code_change(
+                                compiler,
+                                "Move function declaration not at top of function or class static block",
+                                n,
+                            );
+                        } else {
+                            insert_after = Some(cur);
+                        }
+                    } else {
+                        seen_non_fn_decl = true;
+                    }
+                }
+                _ => {
+                    seen_non_fn_decl = true;
+                }
+            }
+            c = next;
         }
+    }
 
-        // Only inspect the children of SCRIPTs, BLOCKs, as all these
-        // are the only legal place for VARs.
-        if NodeUtil::is_statement_block(compiler, n) {
-            self.split_var_declarations(compiler, n);
-        }
-
-        if n.is_function(compiler) {
-            self.normalize_blockless_function(compiler, n);
-            let body = n.get_last_child(compiler).unwrap();
-            self.move_named_functions(compiler, body);
-        }
-
-        if NodeUtil::is_class_static_block(compiler, n) {
-            self.move_named_functions(compiler, n);
-        }
-
-        if n.is_export(compiler) {
-            // Perform the split in pre-order traversal to accurately normalize destructuring
-            // declarations.
-            self.split_export_declaration(compiler, n);
-        }
-
-        if NodeUtil::is_compound_assignment_op(compiler, n)
-            && !NodeUtil::is_logical_assignment_op(compiler, n)
-        {
-            // Logical assignments should be handled in visit(), not here
-            self.normalize_assign_shorthand(compiler, n);
+    #[inline]
+    fn split_single_var_declaration(
+        &self,
+        compiler: &mut AbstractCompiler,
+        parent: NodeId,
+        cur: NodeId,
+    ) {
+        while cur.get_first_child(compiler) != cur.get_last_child(compiler) {
+            let name = cur.get_first_child(compiler).unwrap();
+            name.detach(compiler);
+            let token = cur.get_token(compiler);
+            let new_var = compiler
+                .new_node_with_child(token, name)
+                .srcref(compiler, parent);
+            new_var.insert_before(compiler, cur);
+            self.report_code_change(compiler, "VAR with multiple children", parent);
         }
     }
 
@@ -1260,6 +1453,9 @@ struct DuplicateDeclarationHandler<'a> {
     normalize: &'a Normalize,
     // Java's LinkedHashSet<Var> compares vars as ScopedNames: by name and scope root.
     has_ok_duplicate_declaration: IndexSet<(JsString, NodeId)>,
+    /// Rust-only (`CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify`): optional log of non-global
+    /// duplicate VAR rewrites applied during serial Pass 2.
+    verify_rewrites: Option<Rc<RefCell<Vec<DuplicateVarRewrite>>>>,
 }
 
 impl<'a> DuplicateDeclarationHandler<'a> {
@@ -1268,6 +1464,18 @@ impl<'a> DuplicateDeclarationHandler<'a> {
         Self {
             normalize,
             has_ok_duplicate_declaration: IndexSet::<_>::default(),
+            verify_rewrites: None,
+        }
+    }
+
+    fn new_with_verify_log(
+        normalize: &'a Normalize,
+        log: Rc<RefCell<Vec<DuplicateVarRewrite>>>,
+    ) -> Self {
+        Self {
+            normalize,
+            has_ok_duplicate_declaration: IndexSet::<_>::default(),
+            verify_rewrites: Some(log),
         }
     }
 
@@ -1290,6 +1498,13 @@ impl<'a> DuplicateDeclarationHandler<'a> {
         parent: NodeId,
         grandparent: NodeId,
     ) {
+        if let Some(log) = &self.verify_rewrites {
+            log.borrow_mut().push(DuplicateVarRewrite {
+                name_node: n,
+                var_node: parent,
+                grandparent,
+            });
+        }
         if n.has_children(compiler) {
             // The  *  is being initialize, preserve the new value.
             n.detach(compiler);
@@ -1362,4 +1577,1277 @@ impl RedeclarationHandler for DuplicateDeclarationHandler<'_> {
             self.replace_var_with_assignment(compiler, n, parent, grandparent);
         }
     }
+}
+
+/// Rust-only (performance divergence): parallel `Normalize` Pass 2 (`PropagateConstantPropertyOverVars`
+/// and `DuplicateDeclarationHandler`) across `&Ast` workers without creating per-function arena
+/// `SyntacticScope`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DuplicateVarRewrite {
+    name_node: NodeId,
+    var_node: NodeId,
+    grandparent: NodeId,
+}
+
+const PASS2_IIFE_STMT_CHUNK: usize = 64;
+
+struct IifeScopeHeader {
+    /// Combined `fn_scope` + `body_scope` variables (`body_scope` shadows `fn_scope`), mapping
+    /// variable name -> `is_const`.
+    outer_vars: LookupMap<JsString, bool>,
+    const_mask: u64,
+    detached_vars: LookupSet<NodeId>,
+    header_rewrites: Vec<DuplicateVarRewrite>,
+    header_const_marks: Vec<NodeId>,
+}
+
+enum Pass2WorkUnit {
+    WholeScript {
+        script_idx: usize,
+        script: NodeId,
+    },
+    ScriptStmtChunk {
+        script_idx: usize,
+        first: NodeId,
+        count: usize,
+    },
+    IifeBodyChunk {
+        script_idx: usize,
+        header_idx: usize,
+        first: NodeId,
+        count: usize,
+    },
+}
+
+struct Pass2UnitOutput {
+    unit_idx: usize,
+    rewrites: Vec<DuplicateVarRewrite>,
+    const_marks: Vec<NodeId>,
+}
+
+impl Normalize {
+    fn run_pass2_parallel(
+        &self,
+        compiler: &mut AbstractCompiler,
+        global_root: NodeId,
+        externs: NodeId,
+        root: NodeId,
+        verify: bool,
+    ) {
+        // 1. Build global scope serially (runs `DuplicateDeclarationHandler` across externs + root).
+        let mut global_scope_creator = SyntacticScopeCreator::new_with_redeclaration_handler(
+            Box::new(DuplicateDeclarationHandler::new(self)),
+        );
+        let global_scope = global_scope_creator.create_scope(compiler, global_root, None);
+
+        // 2. Process externs serially (fast bundled-extern prefix skip).
+        {
+            let mut propagate_externs =
+                PropagateConstantPropertyOverVars::new(self.assert_on_change);
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut propagate_externs)
+                .set_scope_creator(&mut global_scope_creator)
+                .traverse_with_scope(externs, global_scope);
+        }
+
+        // 3. Collect global constant names + 64-bit Bloom mask.
+        let mut global_consts: LookupSet<JsString> = LookupSet::default();
+        let mut global_const_mask = 0u64;
+        for var in global_scope.get_var_iterable(compiler) {
+            let is_const = var.is_const(compiler)
+                || Normalize::is_function_expression_name_node(compiler, var.get_node(compiler))
+                || var
+                    .get_jsdoc_info(compiler)
+                    .is_some_and(|info| info.is_constant());
+            if is_const {
+                let name = var.get_name(compiler);
+                global_const_mask |= 1u64 << (name.hash_code() & 63);
+                global_consts.insert(name);
+            }
+        }
+
+        // 4. Collect scripts under `root` and partition giant IIFEs into statement chunks.
+        let mut scripts: Vec<NodeId> = Vec::new();
+        if root.is_script(compiler) {
+            scripts.push(root);
+        } else {
+            let mut child = root.get_first_child(compiler);
+            while let Some(c) = child {
+                scripts.push(c);
+                child = c.get_next(compiler);
+            }
+        }
+        if scripts.is_empty() {
+            return;
+        }
+
+        let ast: &Ast = &compiler.ast;
+        let convention: &dyn CodingConvention = compiler.get_coding_convention();
+        let mut headers: Vec<Arc<IifeScopeHeader>> = Vec::new();
+        let mut script_header: Vec<Option<usize>> = vec![None; scripts.len()];
+        let mut units: Vec<Pass2WorkUnit> = Vec::new();
+
+        for (script_idx, &script) in scripts.iter().enumerate() {
+            if let Some((iife_fn, iife_call, iife_body)) = single_large_iife_in_script(ast, script)
+                && let Some(header) = pre_scan_iife_header(
+                    ast,
+                    convention,
+                    &global_consts,
+                    global_const_mask,
+                    iife_fn,
+                    iife_call,
+                    iife_body,
+                )
+            {
+                let header_idx = headers.len();
+                headers.push(Arc::new(header));
+                script_header[script_idx] = Some(header_idx);
+                let mut cur = iife_body.get_first_child(ast);
+                while let Some(first) = cur {
+                    let mut count = 0usize;
+                    let mut c = Some(first);
+                    while let Some(node) = c {
+                        count += 1;
+                        c = node.get_next(ast);
+                        if count >= PASS2_IIFE_STMT_CHUNK {
+                            break;
+                        }
+                    }
+                    units.push(Pass2WorkUnit::IifeBodyChunk {
+                        script_idx,
+                        header_idx,
+                        first,
+                        count,
+                    });
+                    cur = c;
+                }
+                continue;
+            }
+            // Split large non-IIFE scripts (e.g. ES6 single-bundle modules) into top-level
+            // statement chunks so single-script inputs also scale across workers.
+            let mut stmt_count = 0usize;
+            let mut c = script.get_first_child(ast);
+            while let Some(node) = c {
+                stmt_count += 1;
+                if stmt_count >= PASS2_IIFE_STMT_CHUNK {
+                    break;
+                }
+                c = node.get_next(ast);
+            }
+            if script.is_script(ast) && stmt_count >= PASS2_IIFE_STMT_CHUNK {
+                let mut cur = script.get_first_child(ast);
+                while let Some(first) = cur {
+                    let mut count = 0usize;
+                    let mut s = Some(first);
+                    while let Some(node) = s {
+                        count += 1;
+                        s = node.get_next(ast);
+                        if count >= PASS2_IIFE_STMT_CHUNK {
+                            break;
+                        }
+                    }
+                    units.push(Pass2WorkUnit::ScriptStmtChunk {
+                        script_idx,
+                        first,
+                        count,
+                    });
+                    cur = s;
+                }
+            } else {
+                units.push(Pass2WorkUnit::WholeScript { script_idx, script });
+            }
+        }
+
+        let threads = parallel_thread_count(units.len(), 2, 12);
+        if !verify && (threads < 2 || units.len() < 2) {
+            let mut propagate = PropagateConstantPropertyOverVars::new(self.assert_on_change);
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut propagate)
+                .set_scope_creator(&mut global_scope_creator)
+                .traverse_with_scope(root, global_scope);
+            return;
+        }
+        let worker_batches =
+            run_scoped_indexed(
+                "normalize-pass2",
+                threads,
+                &units,
+                |idx, unit| match *unit {
+                    Pass2WorkUnit::WholeScript { script_idx, script } => {
+                        let mut walker = Pass2LocalWalker::new(
+                            ast,
+                            convention,
+                            &global_consts,
+                            global_const_mask,
+                            None,
+                        );
+                        if walker.walk_global_subtree(script).is_err() {
+                            return Some(Err((idx, script_idx)));
+                        }
+                        Some(Ok(Pass2UnitOutput {
+                            unit_idx: idx,
+                            rewrites: walker.rewrites,
+                            const_marks: walker.const_marks,
+                        }))
+                    }
+                    Pass2WorkUnit::ScriptStmtChunk {
+                        script_idx,
+                        first,
+                        count,
+                    } => {
+                        let mut walker = Pass2LocalWalker::new(
+                            ast,
+                            convention,
+                            &global_consts,
+                            global_const_mask,
+                            None,
+                        );
+                        let mut cur = Some(first);
+                        let mut rem = count;
+                        while rem > 0
+                            && let Some(stmt) = cur
+                        {
+                            if walker.walk_global_subtree(stmt).is_err() {
+                                return Some(Err((idx, script_idx)));
+                            }
+                            cur = stmt.get_next(ast);
+                            rem -= 1;
+                        }
+                        Some(Ok(Pass2UnitOutput {
+                            unit_idx: idx,
+                            rewrites: walker.rewrites,
+                            const_marks: walker.const_marks,
+                        }))
+                    }
+                    Pass2WorkUnit::IifeBodyChunk {
+                        script_idx,
+                        header_idx,
+                        first,
+                        count,
+                    } => {
+                        let header = &headers[header_idx];
+                        let mut walker = Pass2LocalWalker::new(
+                            ast,
+                            convention,
+                            &global_consts,
+                            global_const_mask,
+                            Some(header),
+                        );
+                        let mut cur = Some(first);
+                        let mut rem = count;
+                        while rem > 0
+                            && let Some(stmt) = cur
+                        {
+                            if !header.detached_vars.contains(&stmt)
+                                && walker.walk_local_node(stmt, stmt.get_parent(ast)).is_err()
+                            {
+                                return Some(Err((idx, script_idx)));
+                            }
+                            cur = stmt.get_next(ast);
+                            rem -= 1;
+                        }
+                        Some(Ok(Pass2UnitOutput {
+                            unit_idx: idx,
+                            rewrites: walker.rewrites,
+                            const_marks: walker.const_marks,
+                        }))
+                    }
+                },
+            );
+
+        let mut per_unit: Vec<Option<Pass2UnitOutput>> = (0..units.len()).map(|_| None).collect();
+        let mut fallback_script: Vec<bool> = vec![false; scripts.len()];
+        for batch in worker_batches {
+            for (_, res) in batch {
+                match res {
+                    Ok(out) => {
+                        let unit_idx = out.unit_idx;
+                        per_unit[unit_idx] = Some(out);
+                    }
+                    Err((_, script_idx)) => fallback_script[script_idx] = true,
+                }
+            }
+        }
+
+        if verify {
+            let mut par_rewrites: Vec<DuplicateVarRewrite> = Vec::new();
+            let mut par_consts: Vec<NodeId> = Vec::new();
+            let all_parallel = fallback_script.iter().all(|&f| !f);
+            if all_parallel {
+                let mut cursor = 0usize;
+                for (script_idx, header_opt) in script_header.iter().enumerate() {
+                    let start = cursor;
+                    while cursor < units.len() && unit_script_idx(&units[cursor]) == script_idx {
+                        cursor += 1;
+                    }
+                    if let Some(h_idx) = *header_opt {
+                        let h = &headers[h_idx];
+                        par_rewrites.extend_from_slice(&h.header_rewrites);
+                        par_consts.extend_from_slice(&h.header_const_marks);
+                    }
+                    for out in per_unit[start..cursor].iter().flatten() {
+                        par_rewrites.extend_from_slice(&out.rewrites);
+                        par_consts.extend_from_slice(&out.const_marks);
+                    }
+                }
+            }
+
+            let serial_rewrites_log = Rc::new(RefCell::new(Vec::new()));
+            let mut propagate = PropagateConstantPropertyOverVars::new(self.assert_on_change);
+            propagate.verify_const_marks = Some(Vec::new());
+            let mut verify_scope_creator = SyntacticScopeCreator::new_with_redeclaration_handler(
+                Box::new(DuplicateDeclarationHandler::new_with_verify_log(
+                    self,
+                    serial_rewrites_log.clone(),
+                )),
+            );
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut propagate)
+                .set_scope_creator(&mut verify_scope_creator)
+                .traverse_with_scope(root, global_scope);
+
+            if all_parallel {
+                let ser_rewrites = serial_rewrites_log.borrow();
+                let ser_consts = propagate.verify_const_marks.unwrap_or_default();
+                assert_eq!(
+                    par_rewrites.len(),
+                    ser_rewrites.len(),
+                    "CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify: duplicate var rewrite count mismatch (parallel={}, serial={})",
+                    par_rewrites.len(),
+                    ser_rewrites.len()
+                );
+                for (i, (p, s)) in par_rewrites.iter().zip(ser_rewrites.iter()).enumerate() {
+                    assert_eq!(
+                        p, s,
+                        "CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify: rewrite #{i} mismatch"
+                    );
+                }
+                // Compare sets of marked const nodes (IIFE outer call args may be logged right
+                // before vs after body statements; the set of nodes receiving IS_CONSTANT_NAME=true
+                // must be 100% identical).
+                let par_set: LookupSet<NodeId> = par_consts.iter().copied().collect();
+                let ser_set: LookupSet<NodeId> = ser_consts.iter().copied().collect();
+                assert_eq!(
+                    par_set.len(),
+                    ser_set.len(),
+                    "CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify: const mark count mismatch (parallel={}, serial={})",
+                    par_set.len(),
+                    ser_set.len()
+                );
+                for &n in &ser_consts {
+                    assert!(
+                        par_set.contains(&n),
+                        "CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify: parallel missed const mark on {}",
+                        n.to_string_tree(compiler)
+                    );
+                }
+            }
+            return;
+        }
+
+        // 5. Apply rewrites and constant markings serially in exact script order; fall back
+        // serially only for scripts that encountered unsupported constructs.
+        let handler = DuplicateDeclarationHandler::new(self);
+        let mut cursor = 0usize;
+        for (script_idx, &script_node) in scripts.iter().enumerate() {
+            let start = cursor;
+            while cursor < units.len() && unit_script_idx(&units[cursor]) == script_idx {
+                cursor += 1;
+            }
+            if fallback_script[script_idx] {
+                let mut propagate = PropagateConstantPropertyOverVars::new(self.assert_on_change);
+                NodeTraversal::builder()
+                    .set_compiler(compiler)
+                    .set_callback(&mut propagate)
+                    .set_scope_creator(&mut global_scope_creator)
+                    .traverse_with_scope(script_node, global_scope);
+                continue;
+            }
+            if let Some(h_idx) = script_header[script_idx] {
+                let h = &headers[h_idx];
+                for &rw in &h.header_rewrites {
+                    handler.replace_var_with_assignment(
+                        compiler,
+                        rw.name_node,
+                        rw.var_node,
+                        rw.grandparent,
+                    );
+                }
+                for &n in &h.header_const_marks {
+                    n.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+                }
+            }
+            for out in per_unit[start..cursor].iter().flatten() {
+                for &rw in &out.rewrites {
+                    handler.replace_var_with_assignment(
+                        compiler,
+                        rw.name_node,
+                        rw.var_node,
+                        rw.grandparent,
+                    );
+                }
+                for &n in &out.const_marks {
+                    n.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn unit_script_idx(unit: &Pass2WorkUnit) -> usize {
+    match *unit {
+        Pass2WorkUnit::WholeScript { script_idx, .. }
+        | Pass2WorkUnit::ScriptStmtChunk { script_idx, .. }
+        | Pass2WorkUnit::IifeBodyChunk { script_idx, .. } => script_idx,
+    }
+}
+
+/// Returns `(iife_fn, iife_call, iife_body)` if `script` consists solely of one top-level IIFE
+/// statement whose body has more than `PASS2_IIFE_STMT_CHUNK` statements.
+fn single_large_iife_in_script(ast: &Ast, script: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+    if !script.is_script(ast) {
+        return None;
+    }
+    let stmt = script.get_first_child(ast)?;
+    if stmt.get_next(ast).is_some() || !stmt.is_expr_result(ast) {
+        return None;
+    }
+    let mut expr = stmt.get_first_child(ast)?;
+    if matches!(
+        expr.get_token(ast),
+        Token::NOT | Token::POS | Token::NEG | Token::VOID | Token::BITNOT
+    ) {
+        expr = expr.get_first_child(ast)?;
+    }
+    if !expr.is_call(ast) {
+        return None;
+    }
+    let callee = expr.get_first_child(ast)?;
+    if !callee.is_function(ast) {
+        return None;
+    }
+    let body = callee.get_last_child(ast)?;
+    if !body.is_block(ast) {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut cur = body.get_first_child(ast);
+    while let Some(c) = cur {
+        count += 1;
+        if count > PASS2_IIFE_STMT_CHUNK {
+            return Some((callee, expr, body));
+        }
+        cur = c.get_next(ast);
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct LocalDeclSlot {
+    name_node: NodeId,
+    decl_parent: NodeId,
+    is_param: bool,
+    is_const: bool,
+}
+
+fn compute_decl_is_const(ast: &Ast, name_node: NodeId, decl_parent: NodeId) -> bool {
+    decl_parent.is_const(ast)
+        || Normalize::is_function_expression_name_node(ast, Some(name_node))
+        || NodeUtil::get_best_jsdoc_info(ast, name_node).is_some_and(|info| info.is_constant())
+}
+
+fn pre_scan_iife_header(
+    ast: &Ast,
+    convention: &dyn CodingConvention,
+    global_consts: &LookupSet<JsString>,
+    global_const_mask: u64,
+    iife_fn: NodeId,
+    iife_call: NodeId,
+    iife_body: NodeId,
+) -> Option<IifeScopeHeader> {
+    let mut header_rewrites = Vec::new();
+    let mut detached_vars: LookupSet<NodeId> = LookupSet::default();
+
+    // 1. Scan IIFE function scope (params + optional function expression name).
+    let fn_name = iife_fn.get_first_child(ast)?;
+    let params = fn_name.get_next(ast)?;
+    let mut fn_slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
+    let mut outer_vars: LookupMap<JsString, bool> = LookupMap::default();
+    let mut const_mask = global_const_mask;
+    let mut param = params.get_first_child(ast);
+    while let Some(p) = param {
+        if !p.is_name(ast) {
+            return None; // default / rest / destructuring param -> fall back
+        }
+        let name = p.get_string_ref(ast);
+        if *name != "arguments" && !fn_slots.contains_key(name) {
+            let is_const = compute_decl_is_const(ast, p, params);
+            if is_const {
+                const_mask |= 1u64 << (name.hash_code() & 63);
+            }
+            outer_vars.insert(name.clone(), is_const);
+            fn_slots.insert(
+                name.clone(),
+                LocalDeclSlot {
+                    name_node: p,
+                    decl_parent: params,
+                    is_param: true,
+                    is_const,
+                },
+            );
+        }
+        param = p.get_next(ast);
+    }
+    if !fn_name.get_string_ref(ast).is_empty() && NodeUtil::is_function_expression(ast, iife_fn) {
+        let name = fn_name.get_string_ref(ast);
+        if *name != "arguments" && !fn_slots.contains_key(name) {
+            let is_const = compute_decl_is_const(ast, fn_name, iife_fn);
+            if is_const {
+                const_mask |= 1u64 << (name.hash_code() & 63);
+            }
+            outer_vars.insert(name.clone(), is_const);
+            fn_slots.insert(
+                name.clone(),
+                LocalDeclSlot {
+                    name_node: fn_name,
+                    decl_parent: iife_fn,
+                    is_param: false,
+                    is_const,
+                },
+            );
+        }
+    }
+
+    // 2. Scan IIFE body shallow hoist/block declarations.
+    let mut body_slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
+    scan_pass2_scope_decls(
+        ast,
+        iife_body,
+        iife_body,
+        true,
+        true,
+        true,
+        Some(&fn_slots),
+        &mut body_slots,
+        Some(&mut outer_vars),
+        &mut const_mask,
+        &mut header_rewrites,
+        &mut detached_vars,
+    )
+    .ok()?;
+
+    // 4. Collect const marks for fn_name, params, and IIFE call arguments outside `iife_body`.
+    let mut header_const_marks = Vec::new();
+    let check_name_with_fn_scope = |n: NodeId, marks: &mut Vec<NodeId>| {
+        if !n.is_name(ast)
+            || n.get_string_ref(ast).is_empty()
+            || n.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+        {
+            return;
+        }
+        let name = n.get_string_ref(ast);
+        let var_is_const = match fn_slots.get(name) {
+            Some(slot) => slot.is_const,
+            None => global_consts.contains(name),
+        };
+        if var_is_const || NodeUtil::is_constant_by_convention(ast, convention, n) {
+            marks.push(n);
+        }
+    };
+    check_name_with_fn_scope(fn_name, &mut header_const_marks);
+    let mut p = params.get_first_child(ast);
+    while let Some(param) = p {
+        check_name_with_fn_scope(param, &mut header_const_marks);
+        p = param.get_next(ast);
+    }
+    let mut arg = iife_fn.get_next(ast);
+    while let Some(a) = arg {
+        let mut arg_walker =
+            Pass2LocalWalker::new(ast, convention, global_consts, global_const_mask, None);
+        arg_walker.walk_global_subtree(a).ok()?;
+        if !arg_walker.rewrites.is_empty() {
+            return None;
+        }
+        header_const_marks.extend(arg_walker.const_marks);
+        arg = a.get_next(ast);
+    }
+    // Check for any other children of iife_call (already walked fn_name/params/args).
+    debug_assert_eq!(iife_call.get_first_child(ast), Some(iife_fn));
+
+    Some(IifeScopeHeader {
+        outer_vars,
+        const_mask,
+        detached_vars,
+        header_rewrites,
+        header_const_marks,
+    })
+}
+
+struct Pass2ScopeFrame {
+    slots: LookupMap<JsString, LocalDeclSlot>,
+    const_mask: u64,
+    is_function_scope: bool,
+}
+
+struct Pass2LocalWalker<'a> {
+    ast: &'a Ast,
+    convention: &'a dyn CodingConvention,
+    global_consts: &'a LookupSet<JsString>,
+    global_const_mask: u64,
+    iife_header: Option<&'a IifeScopeHeader>,
+    scopes: Vec<Pass2ScopeFrame>,
+    detached_vars: LookupSet<NodeId>,
+    rewrites: Vec<DuplicateVarRewrite>,
+    const_marks: Vec<NodeId>,
+}
+
+impl<'a> Pass2LocalWalker<'a> {
+    fn new(
+        ast: &'a Ast,
+        convention: &'a dyn CodingConvention,
+        global_consts: &'a LookupSet<JsString>,
+        global_const_mask: u64,
+        iife_header: Option<&'a IifeScopeHeader>,
+    ) -> Self {
+        Self {
+            ast,
+            convention,
+            global_consts,
+            global_const_mask,
+            iife_header,
+            scopes: Vec::new(),
+            detached_vars: LookupSet::default(),
+            rewrites: Vec::new(),
+            const_marks: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn current_const_mask(&self) -> u64 {
+        if let Some(top) = self.scopes.last() {
+            top.const_mask
+        } else if let Some(h) = self.iife_header {
+            h.const_mask
+        } else {
+            self.global_const_mask
+        }
+    }
+
+    #[inline]
+    fn resolve_var_is_const(&self, name: &JsString) -> bool {
+        let mask = self.current_const_mask();
+        let bit = 1u64 << (name.hash_code() & 63);
+        if (mask & bit) == 0 {
+            return false;
+        }
+        for frame in self.scopes.iter().rev() {
+            if let Some(slot) = frame.slots.get(name) {
+                return slot.is_const;
+            }
+        }
+        if let Some(h) = self.iife_header
+            && let Some(&is_const) = h.outer_vars.get(name)
+        {
+            return is_const;
+        }
+        self.global_consts.contains(name)
+    }
+
+    #[inline]
+    fn visit_name(&mut self, n: NodeId) {
+        let name = n.get_string_ref(self.ast);
+        if name.is_empty() || n.get_boolean_prop(self.ast, Prop::IS_CONSTANT_NAME) {
+            return;
+        }
+        let should_be_constant = self.resolve_var_is_const(name)
+            || NodeUtil::is_constant_by_convention(self.ast, self.convention, n);
+        if should_be_constant {
+            self.const_marks.push(n);
+        }
+    }
+
+    fn walk_global_subtree(&mut self, n: NodeId) -> Result<(), ()> {
+        let token = n.get_token(self.ast);
+        match token {
+            Token::WITH
+            | Token::DESTRUCTURING_LHS
+            | Token::ARRAY_PATTERN
+            | Token::OBJECT_PATTERN
+            | Token::IMPORT
+            | Token::EXPORT
+            | Token::MODULE_BODY => return Err(()),
+            Token::CLASS => return self.walk_class(n),
+            Token::CLASS_MEMBERS => return self.walk_class_members(n),
+            Token::CALL => {
+                if n.get_first_child(self.ast)
+                    .is_some_and(|c| c.is_name(self.ast) && c.get_string_ref(self.ast) == "eval")
+                {
+                    return Err(());
+                }
+            }
+            Token::FUNCTION => {
+                return self.walk_function(n, n.get_parent(self.ast));
+            }
+            _ => {}
+        }
+        if NodeUtil::creates_block_scope(self.ast, n) {
+            return self.walk_block_scoped(n);
+        }
+        let mut child = n.get_first_child(self.ast);
+        while let Some(c) = child {
+            self.walk_global_subtree(c)?;
+            child = c.get_next(self.ast);
+        }
+        if token == Token::NAME {
+            self.visit_name(n);
+        }
+        Ok(())
+    }
+
+    fn walk_function(&mut self, n: NodeId, parent: Option<NodeId>) -> Result<(), ()> {
+        let fn_name = n.get_first_child(self.ast).unwrap();
+        let is_function_declaration =
+            parent.is_some() && NodeUtil::is_function_declaration(self.ast, n);
+        if is_function_declaration {
+            if self.scopes.is_empty() && self.iife_header.is_none() {
+                self.visit_name(fn_name);
+            } else {
+                self.walk_local_node(fn_name, Some(n))?;
+            }
+        }
+
+        // Push FUNCTION scope (params + optional function expression name).
+        let args = fn_name.get_next(self.ast).unwrap();
+        let body = args.get_next(self.ast).unwrap();
+        let mut slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
+        let mut mask = self.current_const_mask();
+        let mut param = args.get_first_child(self.ast);
+        while let Some(p) = param {
+            if !p.is_name(self.ast) {
+                return Err(());
+            }
+            let name = p.get_string_ref(self.ast);
+            if *name != "arguments" && !slots.contains_key(name) {
+                let is_const = compute_decl_is_const(self.ast, p, args);
+                if is_const {
+                    mask |= 1u64 << (name.hash_code() & 63);
+                }
+                slots.insert(
+                    name.clone(),
+                    LocalDeclSlot {
+                        name_node: p,
+                        decl_parent: args,
+                        is_param: true,
+                        is_const,
+                    },
+                );
+            }
+            param = p.get_next(self.ast);
+        }
+        if !fn_name.get_string_ref(self.ast).is_empty()
+            && NodeUtil::is_function_expression(self.ast, n)
+        {
+            let name = fn_name.get_string_ref(self.ast);
+            if *name != "arguments" && !slots.contains_key(name) {
+                let is_const = compute_decl_is_const(self.ast, fn_name, n);
+                if is_const {
+                    mask |= 1u64 << (name.hash_code() & 63);
+                }
+                slots.insert(
+                    name.clone(),
+                    LocalDeclSlot {
+                        name_node: fn_name,
+                        decl_parent: n,
+                        is_param: false,
+                        is_const,
+                    },
+                );
+            }
+        }
+        self.scopes.push(Pass2ScopeFrame {
+            slots,
+            const_mask: mask,
+            is_function_scope: true,
+        });
+
+        if !is_function_declaration {
+            self.walk_local_node(fn_name, Some(n))?;
+        }
+        self.walk_local_node(args, Some(n))?;
+        self.walk_local_node(body, Some(n))?;
+
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn walk_block_scoped(&mut self, n: NodeId) -> Result<(), ()> {
+        let is_function_block = n.is_block(self.ast) && NodeUtil::is_function_block(self.ast, n);
+        let hoist = is_function_block || NodeUtil::is_class_static_block(self.ast, n);
+        let mut slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
+        let parent_fn_slots: Option<&LookupMap<JsString, LocalDeclSlot>> = if is_function_block {
+            self.scopes
+                .last()
+                .filter(|f| f.is_function_scope)
+                .map(|f| &f.slots)
+        } else {
+            None
+        };
+        let mut mask = self.current_const_mask();
+        scan_pass2_scope_decls(
+            self.ast,
+            n,
+            n,
+            hoist,
+            true,
+            is_function_block,
+            parent_fn_slots,
+            &mut slots,
+            None,
+            &mut mask,
+            &mut self.rewrites,
+            &mut self.detached_vars,
+        )?;
+        self.scopes.push(Pass2ScopeFrame {
+            slots,
+            const_mask: mask,
+            is_function_scope: false,
+        });
+
+        let mut child = n.get_first_child(self.ast);
+        while let Some(c) = child {
+            if !self.detached_vars.contains(&c) {
+                self.walk_local_node(c, Some(n))?;
+            }
+            child = c.get_next(self.ast);
+        }
+
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn walk_class(&mut self, n: NodeId) -> Result<(), ()> {
+        let class_name = n.get_first_child(self.ast).unwrap();
+        let extends_clause = class_name.get_next(self.ast).unwrap();
+        let body = extends_clause.get_next(self.ast).unwrap();
+        let is_class_expr = NodeUtil::is_class_expression(self.ast, n);
+        let in_global = self.scopes.is_empty() && self.iife_header.is_none();
+
+        if in_global {
+            self.walk_global_subtree(extends_clause)?;
+            if !is_class_expr {
+                self.walk_global_subtree(class_name)?;
+            }
+        } else {
+            self.walk_local_node(extends_clause, Some(n))?;
+            if !is_class_expr {
+                self.walk_local_node(class_name, Some(n))?;
+            }
+        }
+
+        let mut slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
+        let mut mask = self.current_const_mask();
+        if is_class_expr
+            && !class_name.is_empty(self.ast)
+            && !class_name.get_string_ref(self.ast).is_empty()
+        {
+            let name = class_name.get_string_ref(self.ast);
+            if *name != "arguments" {
+                let is_const = compute_decl_is_const(self.ast, class_name, n);
+                if is_const {
+                    mask |= 1u64 << (name.hash_code() & 63);
+                }
+                slots.insert(
+                    name.clone(),
+                    LocalDeclSlot {
+                        name_node: class_name,
+                        decl_parent: n,
+                        is_param: false,
+                        is_const,
+                    },
+                );
+            }
+        }
+        self.scopes.push(Pass2ScopeFrame {
+            slots,
+            const_mask: mask,
+            is_function_scope: false,
+        });
+
+        if is_class_expr {
+            self.walk_local_node(class_name, Some(n))?;
+        }
+        self.walk_class_members(body)?;
+
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn walk_class_members(&mut self, n: NodeId) -> Result<(), ()> {
+        let mut child = n.get_first_child(self.ast);
+        while let Some(c) = child {
+            if c.is_computed_prop(self.ast) || c.is_computed_field_def(self.ast) {
+                self.walk_local_node(c.get_first_child(self.ast).unwrap(), Some(c))?;
+            }
+            child = c.get_next(self.ast);
+        }
+        let mut child = n.get_first_child(self.ast);
+        while let Some(c) = child {
+            match c.get_token(self.ast) {
+                Token::COMPUTED_PROP => {
+                    self.walk_local_node(c.get_last_child(self.ast).unwrap(), Some(c))?;
+                }
+                Token::COMPUTED_FIELD_DEF => {
+                    let mask = self.current_const_mask();
+                    self.scopes.push(Pass2ScopeFrame {
+                        slots: LookupMap::default(),
+                        const_mask: mask,
+                        is_function_scope: false,
+                    });
+                    if c.has_two_children(self.ast) {
+                        self.walk_local_node(c.get_last_child(self.ast).unwrap(), Some(c))?;
+                    }
+                    self.scopes.pop();
+                }
+                Token::MEMBER_FIELD_DEF => {
+                    let mask = self.current_const_mask();
+                    self.scopes.push(Pass2ScopeFrame {
+                        slots: LookupMap::default(),
+                        const_mask: mask,
+                        is_function_scope: false,
+                    });
+                    if let Some(first) = c.get_first_child(self.ast) {
+                        self.walk_local_node(first, Some(c))?;
+                    }
+                    self.scopes.pop();
+                }
+                Token::BLOCK
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_VARIABLE_DEF
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF => {
+                    self.walk_local_node(c, Some(n))?;
+                }
+                _ => return Err(()),
+            }
+            child = c.get_next(self.ast);
+        }
+        Ok(())
+    }
+
+    fn walk_local_node(&mut self, n: NodeId, parent: Option<NodeId>) -> Result<(), ()> {
+        let token = n.get_token(self.ast);
+        match token {
+            Token::WITH
+            | Token::DESTRUCTURING_LHS
+            | Token::ARRAY_PATTERN
+            | Token::OBJECT_PATTERN
+            | Token::IMPORT
+            | Token::EXPORT
+            | Token::MODULE_BODY => return Err(()),
+            Token::CLASS => return self.walk_class(n),
+            Token::CLASS_MEMBERS => return self.walk_class_members(n),
+            Token::CALL => {
+                if n.get_first_child(self.ast)
+                    .is_some_and(|c| c.is_name(self.ast) && c.get_string_ref(self.ast) == "eval")
+                {
+                    return Err(());
+                }
+            }
+            Token::FUNCTION => {
+                return self.walk_function(n, parent);
+            }
+            _ => {}
+        }
+        if NodeUtil::creates_block_scope(self.ast, n) {
+            return self.walk_block_scoped(n);
+        }
+        let mut child = n.get_first_child(self.ast);
+        while let Some(c) = child {
+            if !self.detached_vars.contains(&c) {
+                self.walk_local_node(c, Some(n))?;
+            }
+            child = c.get_next(self.ast);
+        }
+        if token == Token::NAME {
+            self.visit_name(n);
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_pass2_scope_decls(
+    ast: &Ast,
+    n: NodeId,
+    scope_root: NodeId,
+    hoist_scope: bool,
+    block_scope: bool,
+    is_function_block: bool,
+    parent_fn_slots: Option<&LookupMap<JsString, LocalDeclSlot>>,
+    slots: &mut LookupMap<JsString, LocalDeclSlot>,
+    mut outer_vars: Option<&mut LookupMap<JsString, bool>>,
+    const_mask: &mut u64,
+    rewrites: &mut Vec<DuplicateVarRewrite>,
+    detached_vars: &mut LookupSet<NodeId>,
+) -> Result<(), ()> {
+    match n.get_token(ast) {
+        Token::VAR => {
+            if hoist_scope {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if !c.is_name(ast) {
+                        return Err(());
+                    }
+                    declare_pass2_var(
+                        ast,
+                        c,
+                        n,
+                        is_function_block,
+                        parent_fn_slots,
+                        slots,
+                        outer_vars.as_deref_mut(),
+                        const_mask,
+                        rewrites,
+                        detached_vars,
+                    )?;
+                    child = c.get_next(ast);
+                }
+            }
+            return Ok(());
+        }
+        Token::LET | Token::CONST => {
+            if block_scope {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if !c.is_name(ast) {
+                        return Err(());
+                    }
+                    declare_pass2_var(
+                        ast,
+                        c,
+                        n,
+                        is_function_block,
+                        parent_fn_slots,
+                        slots,
+                        outer_vars.as_deref_mut(),
+                        const_mask,
+                        rewrites,
+                        detached_vars,
+                    )?;
+                    child = c.get_next(ast);
+                }
+            }
+            return Ok(());
+        }
+        Token::IMPORT | Token::EXPORT | Token::MODULE_BODY => return Err(()),
+        Token::CLASS => {
+            if NodeUtil::is_class_expression(ast, n) || !block_scope {
+                return Ok(());
+            }
+            let class_name_node = n.get_first_child(ast).unwrap();
+            if !class_name_node.get_string_ref(ast).is_empty() {
+                declare_pass2_var(
+                    ast,
+                    class_name_node,
+                    n,
+                    is_function_block,
+                    parent_fn_slots,
+                    slots,
+                    outer_vars.as_deref_mut(),
+                    const_mask,
+                    rewrites,
+                    detached_vars,
+                )?;
+            }
+            return Ok(());
+        }
+        Token::FUNCTION => {
+            if NodeUtil::is_function_expression(ast, n) || !block_scope {
+                return Ok(());
+            }
+            let fn_name_node = n.get_first_child(ast).unwrap();
+            if !fn_name_node.get_string_ref(ast).is_empty() {
+                declare_pass2_var(
+                    ast,
+                    fn_name_node,
+                    n,
+                    is_function_block,
+                    parent_fn_slots,
+                    slots,
+                    outer_vars.as_deref_mut(),
+                    const_mask,
+                    rewrites,
+                    detached_vars,
+                )?;
+            }
+            return Ok(());
+        }
+        Token::CATCH => {
+            if block_scope {
+                let catch_var = n.get_first_child(ast).unwrap();
+                if catch_var.is_name(ast) {
+                    declare_pass2_var(
+                        ast,
+                        catch_var,
+                        n,
+                        is_function_block,
+                        parent_fn_slots,
+                        slots,
+                        outer_vars.as_deref_mut(),
+                        const_mask,
+                        rewrites,
+                        detached_vars,
+                    )?;
+                } else if !catch_var.is_empty(ast) {
+                    return Err(());
+                }
+            }
+            let block = n.get_second_child(ast).unwrap();
+            return scan_pass2_scope_decls(
+                ast,
+                block,
+                scope_root,
+                hoist_scope,
+                block_scope,
+                is_function_block,
+                parent_fn_slots,
+                slots,
+                outer_vars,
+                const_mask,
+                rewrites,
+                detached_vars,
+            );
+        }
+        _ => {}
+    }
+
+    let is_block_start = block_scope && n == scope_root;
+    let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+    if entering_new_block && !hoist_scope {
+        return Ok(());
+    }
+    if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+        let mut child = n.get_first_child(ast);
+        while let Some(current) = child {
+            scan_pass2_scope_decls(
+                ast,
+                current,
+                scope_root,
+                hoist_scope,
+                if entering_new_block {
+                    false
+                } else {
+                    block_scope
+                },
+                is_function_block,
+                parent_fn_slots,
+                slots,
+                outer_vars.as_deref_mut(),
+                const_mask,
+                rewrites,
+                detached_vars,
+            )?;
+            child = current.get_next(ast);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn declare_pass2_var(
+    ast: &Ast,
+    name_node: NodeId,
+    decl_parent: NodeId,
+    is_function_block: bool,
+    parent_fn_slots: Option<&LookupMap<JsString, LocalDeclSlot>>,
+    slots: &mut LookupMap<JsString, LocalDeclSlot>,
+    outer_vars: Option<&mut LookupMap<JsString, bool>>,
+    const_mask: &mut u64,
+    rewrites: &mut Vec<DuplicateVarRewrite>,
+    detached_vars: &mut LookupSet<NodeId>,
+) -> Result<(), ()> {
+    let name = name_node.get_string_ref(ast);
+    let existing = slots.get(name).copied();
+    if let Some(ex) = existing
+        && ex.name_node == name_node
+    {
+        return Ok(());
+    }
+    let shadowed_param = is_function_block
+        && parent_fn_slots
+            .and_then(|pf| pf.get(name))
+            .is_some_and(|p| p.is_param);
+    let is_arguments_redecl = is_function_block && *name == "arguments";
+
+    if existing.is_some() || shadowed_param || is_arguments_redecl {
+        if decl_parent.is_function(ast) {
+            if is_arguments_redecl && existing.is_none() {
+                return Err(());
+            }
+            if let Some(ex) = existing
+                && ex.decl_parent.is_var(ast)
+            {
+                let grandparent = ex.decl_parent.get_parent(ast).unwrap();
+                rewrites.push(DuplicateVarRewrite {
+                    name_node: ex.name_node,
+                    var_node: ex.decl_parent,
+                    grandparent,
+                });
+                if !ex.name_node.has_children(ast) {
+                    detached_vars.insert(ex.decl_parent);
+                }
+                let is_const = compute_decl_is_const(ast, name_node, decl_parent);
+                if is_const {
+                    *const_mask |= 1u64 << (name.hash_code() & 63);
+                }
+                if let Some(ov) = outer_vars {
+                    ov.insert(name.clone(), is_const);
+                }
+                slots.insert(
+                    name.clone(),
+                    LocalDeclSlot {
+                        name_node,
+                        decl_parent,
+                        is_param: false,
+                        is_const,
+                    },
+                );
+            }
+        } else if decl_parent.is_var(ast) {
+            if !decl_parent.has_one_child(ast) {
+                return Err(());
+            }
+            let grandparent = decl_parent.get_parent(ast).unwrap();
+            rewrites.push(DuplicateVarRewrite {
+                name_node,
+                var_node: decl_parent,
+                grandparent,
+            });
+            if !name_node.has_children(ast) {
+                detached_vars.insert(decl_parent);
+            }
+        }
+    } else {
+        let is_const = compute_decl_is_const(ast, name_node, decl_parent);
+        if is_const {
+            *const_mask |= 1u64 << (name.hash_code() & 63);
+        }
+        if let Some(ov) = outer_vars {
+            ov.insert(name.clone(), is_const);
+        }
+        slots.insert(
+            name.clone(),
+            LocalDeclSlot {
+                name_node,
+                decl_parent,
+                is_param: false,
+                is_const,
+            },
+        );
+    }
+    Ok(())
 }
