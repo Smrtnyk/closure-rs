@@ -51,24 +51,107 @@ use crate::{
     type_string_builder::TypeStringBuilder,
 };
 use closure_rhino::{
-    check_state, error_reporter::ErrorReporter, fast_hash::IndexSet, jscomp_base::Tri, node::Ast,
+    check_state, error_reporter::ErrorReporter, fast_hash::LookupSet, jscomp_base::Tri, node::Ast,
     outcome::Outcome,
 };
 use std::sync::Arc;
 
 const MAX_UNION_SIZE: usize = 30;
 pub(crate) struct UnionTypeData {
-    pub(crate) alternates: Arc<Vec<TypeId>>,
+    /// Rust-only (performance divergence): `Arc<UnionAlternates>` stores up to 4 alternates inline
+    /// inside the single `Arc` allocation (same 24-byte inner size as `Vec<TypeId>`, eliminating
+    /// the second heap allocation for 99%+ of JS unions) and spills larger unions to `Arc<[TypeId]>`.
+    pub(crate) alternates: Arc<UnionAlternates>,
     pub(crate) alternates_resolved_before_build: bool,
     pub(crate) resolved_alternates_at_last_build: i32,
 }
+
+/// Rust-only (performance divergence): stack-inlined storage for up to 4 union alternates in
+/// `UnionTypeBuilder`, avoiding a `Vec<TypeId>` heap allocation on almost every union build.
+enum BuilderAlternates {
+    Inline { buf: [TypeId; 4], len: u8 },
+    Heap(Vec<TypeId>),
+}
+
+impl BuilderAlternates {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [TypeId(0); 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[TypeId] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [TypeId] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn push(&mut self, value: TypeId) {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n < buf.len() {
+                    buf[n] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(&buf[..n]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) -> TypeId {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                let removed = buf[index];
+                buf.copy_within(index + 1..n, index);
+                *len -= 1;
+                removed
+            }
+            Self::Heap(v) => v.remove(index),
+        }
+    }
+}
+
 pub struct UnionTypeBuilder {
     rebuild_target: Option<TypeId>,
-    alternates: Vec<TypeId>,
+    alternates: BuilderAlternates,
     /// The alternates by identity once there are `IDENTITY_SET_THRESHOLD` of them (Java: an
     /// `IdentityHashMap`; point lookups only, never iterated).
-    alternate_identity_set: Option<IndexSet<TypeId>>,
-    final_alternates: Option<Arc<Vec<TypeId>>>,
+    alternate_identity_set: Option<LookupSet<TypeId>>,
+    built: bool,
     contains_void_type: bool,
     is_all_type: bool,
     is_native_unknown_type: bool,
@@ -93,9 +176,9 @@ impl UnionTypeBuilder {
     pub fn new() -> Self {
         Self {
             rebuild_target: None,
-            alternates: Vec::new(),
+            alternates: BuilderAlternates::new(),
             alternate_identity_set: None,
-            final_alternates: None,
+            built: false,
             contains_void_type: false,
             is_all_type: false,
             is_native_unknown_type: false,
@@ -173,7 +256,7 @@ impl UnionTypeBuilder {
             return self;
         }
         if alternate.is_function_type(reg) && self.function_type_position != -1 {
-            let other = self.alternates[self.function_type_position as usize]
+            let other = self.alternates.as_slice()[self.function_type_position as usize]
                 .to_maybe_function_type(reg)
                 .unwrap();
             let supremum = alternate
@@ -192,7 +275,7 @@ impl UnionTypeBuilder {
         let mut index = 0;
         while index < self.alternates.len() {
             let mut remove_current = false;
-            let current = self.alternates[index];
+            let current = self.alternates.as_slice()[index];
             if !current.is_resolved(reg) {
                 index += 1;
                 continue;
@@ -280,18 +363,17 @@ impl UnionTypeBuilder {
         if let Some(set) = &self.alternate_identity_set {
             return set.contains(&candidate);
         }
-        self.alternates.contains(&candidate)
+        self.alternates.as_slice().contains(&candidate)
     }
     // port: UnionType.Builder#appendAlternate
     fn append_alternate(&mut self, alternate: TypeId) {
         if let Some(set) = &mut self.alternate_identity_set {
             set.insert(alternate);
         } else if self.alternates.len() >= Self::IDENTITY_SET_THRESHOLD {
-            let mut set = IndexSet::with_capacity_and_hasher(
-                (self.alternates.len() + 2) * 2,
-                Default::default(),
-            );
-            set.extend(self.alternates.iter().copied());
+            let mut set = LookupSet::with_capacity((self.alternates.len() + 2) * 2);
+            for &existing in self.alternates.as_slice() {
+                set.insert(existing);
+            }
             set.insert(alternate);
             self.alternate_identity_set = Some(set);
         }
@@ -299,11 +381,11 @@ impl UnionTypeBuilder {
     }
     // port: UnionType.Builder#replaceAlternate
     fn replace_alternate(&mut self, index: usize, previous: TypeId, replacement: TypeId) {
-        self.alternates[index] = replacement;
+        self.alternates.as_mut_slice()[index] = replacement;
         if let Some(set) = &mut self.alternate_identity_set
             && previous != replacement
         {
-            set.swap_remove(&previous);
+            set.remove(&previous);
             set.insert(replacement);
         }
     }
@@ -311,7 +393,7 @@ impl UnionTypeBuilder {
     fn remove_alternate_at(&mut self, index: usize) {
         let removed = self.alternates.remove(index);
         if let Some(set) = &mut self.alternate_identity_set {
-            set.swap_remove(&removed);
+            set.remove(&removed);
         }
     }
     // port: UnionType.Builder#isDisjointValueType
@@ -336,7 +418,7 @@ impl UnionTypeBuilder {
         matches!(reg.data(t).kind, JSTypeKind::InstanceObject(_))
             && !t.is_unknown_type(reg, ast)
             && !t.is_templatized_type(reg)
-            && t.get_template_type_map(reg).is_empty()
+            && crate::js_type::template_type_map_ref(t, reg).is_empty()
             && !t.has_any_template_types(reg, ast)
     }
     /// Fast disjointness check for common resolved alternates that cannot be subtypes of or
@@ -382,37 +464,53 @@ impl UnionTypeBuilder {
     }
     // port: UnionType.Builder#build
     pub fn build(&mut self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
-        self.build_internal(reg);
-        if let Some(target) = self.rebuild_target {
-            fill_from_builder(target, reg, self);
-        }
-        let alts = self.final_alternates.as_ref().unwrap();
-        if alts.len() == 1 {
-            alts[0]
-        } else if let Some(target) = self.rebuild_target {
-            target
-        } else {
-            new(reg, ast, self)
-        }
-    }
-    // port: UnionType.Builder#buildInternal
-    fn build_internal(&mut self, reg: &JSTypeRegistry) -> &mut Self {
         self.check_has_not_built();
-        let wildcard = self.get_native_wildcard_type(reg);
-        self.final_alternates = Some(Arc::new(if let Some(wildcard) = wildcard {
-            if self.contains_void_type {
-                vec![wildcard, reg.get_native_type(JSTypeNative::VOID_TYPE)]
+        self.built = true;
+        // Rust-only (performance divergence): when the result collapses to a single type (and is
+        // not rebuilding an existing union in place), return that `TypeId` directly with zero heap
+        // allocation instead of allocating an `Arc` and immediately discarding it.
+        let single_or_multi: Result<TypeId, Arc<UnionAlternates>> =
+            if let Some(wildcard) = self.get_native_wildcard_type(reg) {
+                if self.contains_void_type {
+                    Err(Arc::new(UnionAlternates::from_slice(&[
+                        wildcard,
+                        reg.get_native_type(JSTypeNative::VOID_TYPE),
+                    ])))
+                } else {
+                    Ok(wildcard)
+                }
+            } else if self.alternates.is_empty() {
+                Ok(reg.get_native_type(JSTypeNative::NO_TYPE))
+            } else if self.alternates.len() > MAX_UNION_SIZE {
+                Ok(reg.get_native_type(JSTypeNative::UNKNOWN_TYPE))
+            } else if self.alternates.len() == 1 {
+                Ok(self.alternates.as_slice()[0])
             } else {
-                vec![wildcard]
+                Err(Arc::new(UnionAlternates::from_slice(
+                    self.alternates.as_slice(),
+                )))
+            };
+        match single_or_multi {
+            Ok(single) => {
+                if let Some(target) = self.rebuild_target {
+                    fill_from_alternates(
+                        target,
+                        reg,
+                        Arc::new(UnionAlternates::from_slice(&[single])),
+                        self.alternates_resolved_before_build,
+                    );
+                }
+                single
             }
-        } else if self.alternates.is_empty() {
-            vec![reg.get_native_type(JSTypeNative::NO_TYPE)]
-        } else if self.alternates.len() > MAX_UNION_SIZE {
-            vec![reg.get_native_type(JSTypeNative::UNKNOWN_TYPE)]
-        } else {
-            self.alternates.clone()
-        }));
-        self
+            Err(alts) => {
+                if let Some(target) = self.rebuild_target {
+                    fill_from_alternates(target, reg, alts, self.alternates_resolved_before_build);
+                    target
+                } else {
+                    new(reg, ast, alts, self.alternates_resolved_before_build)
+                }
+            }
+        }
     }
     // port: UnionType.Builder#getNativeWildcardType
     fn get_native_wildcard_type(&self, reg: &JSTypeRegistry) -> Option<TypeId> {
@@ -431,22 +529,27 @@ impl UnionTypeBuilder {
     // port: UnionType.Builder#checkHasNotBuilt
     fn check_has_not_built(&self) {
         check_state!(
-            self.final_alternates.is_none(),
+            !self.built,
             "Cannot reuse a `UnionType.Builder` that has already built."
         );
     }
 }
 // port: UnionType#UnionType
-fn new(reg: &mut JSTypeRegistry, ast: &Ast, builder: &UnionTypeBuilder) -> TypeId {
+fn new(
+    reg: &mut JSTypeRegistry,
+    ast: &Ast,
+    alternates: Arc<UnionAlternates>,
+    alternates_resolved_before_build: bool,
+) -> TypeId {
+    check_state!(!alternates.is_empty());
     let t = reg.alloc(
         JSTypeKind::Union(UnionTypeData {
-            alternates: Arc::new(Vec::new()),
-            alternates_resolved_before_build: false,
+            alternates,
+            alternates_resolved_before_build,
             resolved_alternates_at_last_build: -1,
         }),
         None,
     );
-    fill_from_builder(t, reg, builder);
     reg.finish_construction(t, ast);
     t
 }
@@ -463,13 +566,17 @@ fn data_mut(t: TypeId, reg: &mut JSTypeRegistry) -> &mut UnionTypeData {
     }
 }
 // port: UnionType#fillFromBuilder
-fn fill_from_builder(t: TypeId, reg: &mut JSTypeRegistry, builder: &UnionTypeBuilder) {
+fn fill_from_alternates(
+    t: TypeId,
+    reg: &mut JSTypeRegistry,
+    final_alternates: Arc<UnionAlternates>,
+    alternates_resolved_before_build: bool,
+) {
     check_state!(!data(t, reg).alternates_resolved_before_build);
-    let final_alternates = builder.final_alternates.as_ref().unwrap();
     check_state!(!final_alternates.is_empty());
     let d = data_mut(t, reg);
-    d.alternates = final_alternates.clone();
-    d.alternates_resolved_before_build = builder.alternates_resolved_before_build;
+    d.alternates = final_alternates;
+    d.alternates_resolved_before_build = alternates_resolved_before_build;
 }
 // port: UnionType#countResolvedAlternates
 fn count_resolved_alternates(t: TypeId, reg: &JSTypeRegistry) -> i32 {
@@ -485,7 +592,20 @@ fn count_resolved_alternates(t: TypeId, reg: &JSTypeRegistry) -> i32 {
 #[derive(Clone, Debug)]
 pub enum UnionAlternates {
     Inline([TypeId; 4], u8),
-    Heap(Arc<Vec<TypeId>>),
+    Heap(Arc<[TypeId]>),
+}
+impl UnionAlternates {
+    #[inline]
+    pub fn from_slice(slice: &[TypeId]) -> Self {
+        let len = slice.len();
+        if len <= 4 {
+            let mut buf = [TypeId(0); 4];
+            buf[..len].copy_from_slice(slice);
+            Self::Inline(buf, len as u8)
+        } else {
+            Self::Heap(Arc::from(slice))
+        }
+    }
 }
 impl std::ops::Deref for UnionAlternates {
     type Target = [TypeId];
@@ -520,6 +640,13 @@ impl PartialEq for UnionAlternates {
 }
 impl Eq for UnionAlternates {}
 
+/// Rust-only (performance divergence): inline snapshot of `data(t, reg).alternates` without
+/// triggering `rebuild_alternates_if_needed`, matching `data(t, reg).alternates.clone()`.
+#[inline]
+fn alternates_snapshot(t: TypeId, reg: &JSTypeRegistry) -> UnionAlternates {
+    (*data(t, reg).alternates).clone()
+}
+
 #[cold]
 #[inline(never)]
 fn rebuild_alternates_if_needed(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) {
@@ -527,7 +654,7 @@ fn rebuild_alternates_if_needed(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) 
     if resolved != data(t, reg).resolved_alternates_at_last_build {
         data_mut(t, reg).resolved_alternates_at_last_build = resolved;
         let mut b = UnionTypeBuilder::for_rebuild(t);
-        let alternates = data(t, reg).alternates.clone();
+        let alternates = alternates_snapshot(t, reg);
         b.add_alternates(reg, ast, &alternates);
         if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
             b.build(reg, ast);
@@ -537,7 +664,7 @@ fn rebuild_alternates_if_needed(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) 
     }
 }
 // port: UnionType#getAlternates
-pub fn get_alternates(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<Vec<TypeId>> {
+pub fn get_alternates(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<UnionAlternates> {
     if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
         rebuild_alternates_if_needed(t, reg, ast);
     }
@@ -550,24 +677,16 @@ pub fn get_alternates_inline(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> 
     if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
         rebuild_alternates_if_needed(t, reg, ast);
     }
-    let alts = &data(t, reg).alternates;
-    let len = alts.len();
-    if len <= 4 {
-        let mut buf = [TypeId(0); 4];
-        buf[..len].copy_from_slice(alts);
-        UnionAlternates::Inline(buf, len as u8)
-    } else {
-        UnionAlternates::Heap(Arc::clone(alts))
-    }
+    alternates_snapshot(t, reg)
 }
 pub trait UnionType {
-    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<Vec<TypeId>>;
+    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<UnionAlternates>;
     fn contains(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> bool;
     fn get_restricted_union(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> TypeId;
 }
 impl UnionType for TypeId {
     // port: UnionType#getAlternates
-    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<Vec<TypeId>> {
+    fn get_alternates(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Arc<UnionAlternates> {
         get_alternates(self, reg, ast)
     }
     // port: UnionType#contains
@@ -582,7 +701,7 @@ impl UnionType for TypeId {
     // port: UnionType#getRestrictedUnion
     fn get_restricted_union(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> TypeId {
         let mut restricted = UnionTypeBuilder::new();
-        for t in data(self, reg).alternates.clone().iter().copied() {
+        for t in alternates_snapshot(self, reg).iter().copied() {
             if t.is_unknown_type(reg, ast) || !t.is_subtype_of(reg, ast, type_) {
                 restricted.add_alternate(reg, ast, t);
             }
@@ -605,7 +724,7 @@ pub(crate) fn find_property_type_without_considering_template_types(
     name: PropertyKey,
 ) -> Option<TypeId> {
     let mut property_type: Option<TypeId> = None;
-    for alternate in data(t, reg).alternates.clone().iter().copied() {
+    for alternate in alternates_snapshot(t, reg).iter().copied() {
         if alternate.is_null_type(reg) || alternate.is_void_type(reg) {
             continue;
         }
@@ -628,7 +747,7 @@ pub(crate) fn test_for_equality(
     that: TypeId,
 ) -> Option<Tri> {
     let mut result = None;
-    for element in data(t, reg).alternates.clone().iter().copied() {
+    for element in alternates_snapshot(t, reg).iter().copied() {
         let test = element.test_for_equality(reg, ast, that);
         if result.is_none() {
             result = test;
@@ -646,7 +765,7 @@ pub(crate) fn get_least_supertype(
     that: TypeId,
 ) -> TypeId {
     if !that.is_unknown_type(reg, ast) && !that.is_union_type(reg) {
-        for alternate in data(t, reg).alternates.clone().iter().copied() {
+        for alternate in alternates_snapshot(t, reg).iter().copied() {
             if !alternate.is_unknown_type(reg, ast) && that.is_subtype_of(reg, ast, alternate) {
                 return t;
             }
@@ -662,7 +781,7 @@ pub(crate) fn get_greatest_subtype(
     that: TypeId,
 ) -> TypeId {
     let mut builder = UnionTypeBuilder::new();
-    for alternate in data(union, reg).alternates.clone().iter().copied() {
+    for alternate in alternates_snapshot(union, reg).iter().copied() {
         if alternate.is_subtype_of(reg, ast, that) {
             builder.add_alternate(reg, ast, alternate);
         }
@@ -695,7 +814,7 @@ pub(crate) fn get_property_kind(
 ) -> HasPropertyKind {
     let mut found = false;
     let mut always = true;
-    for alternate in data(t, reg).alternates.clone().iter().copied() {
+    for alternate in alternates_snapshot(t, reg).iter().copied() {
         if alternate.is_null_type(reg) || alternate.is_void_type(reg) {
             continue;
         }
@@ -742,7 +861,7 @@ pub(crate) fn append_to(
 ) {
     sb.append("(");
     let mut names = Vec::new();
-    for alt in data(t, reg).alternates.clone().iter().copied() {
+    for alt in alternates_snapshot(t, reg).iter().copied() {
         names.push(sb.clone_with_config().append_type(reg, ast, alt).build());
     }
     names.sort();
@@ -791,7 +910,7 @@ pub(crate) fn resolve_internal(
     if data(t, reg).alternates_resolved_before_build {
         return t;
     }
-    let alternates = data(t, reg).alternates.clone();
+    let alternates = alternates_snapshot(t, reg);
     for &alt in alternates.iter() {
         alt.resolve_with_reporter(reg, ast, reporter);
     }
@@ -803,7 +922,7 @@ pub(crate) fn resolve_internal(
 pub(crate) fn collapse_union(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> Option<TypeId> {
     let mut current_value = None;
     let mut current_common_super = None;
-    for a in data(t, reg).alternates.clone().iter().copied() {
+    for a in alternates_snapshot(t, reg).iter().copied() {
         if a.is_unknown_type(reg, ast) {
             return Some(reg.get_native_type(JSTypeNative::UNKNOWN_TYPE));
         }
@@ -826,7 +945,7 @@ pub(crate) fn collapse_union(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> 
 }
 // port: UnionType#matchConstraint
 pub(crate) fn match_constraint(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast, constraint: TypeId) {
-    for alternate in data(t, reg).alternates.clone().iter().copied() {
+    for alternate in alternates_snapshot(t, reg).iter().copied() {
         alternate.match_constraint(reg, ast, constraint);
     }
 }
@@ -1004,7 +1123,7 @@ pub(crate) fn get_types_under_equality(
 ) -> TypePair {
     let mut this_restricted = UnionTypeBuilder::new();
     let mut that_restricted = UnionTypeBuilder::new();
-    for element in data(t, reg).alternates.clone().iter().copied() {
+    for element in alternates_snapshot(t, reg).iter().copied() {
         let p = element.get_types_under_equality(reg, ast, that);
         if let Some(a) = p.type_a {
             this_restricted.add_alternate(reg, ast, a);
@@ -1027,7 +1146,7 @@ pub(crate) fn get_types_under_inequality(
 ) -> TypePair {
     let mut this_restricted = UnionTypeBuilder::new();
     let mut that_restricted = UnionTypeBuilder::new();
-    for element in data(t, reg).alternates.clone().iter().copied() {
+    for element in alternates_snapshot(t, reg).iter().copied() {
         let p = element.get_types_under_inequality(reg, ast, that);
         if let Some(a) = p.type_a {
             this_restricted.add_alternate(reg, ast, a);
@@ -1050,7 +1169,7 @@ pub(crate) fn get_types_under_shallow_inequality(
 ) -> TypePair {
     let mut this_restricted = UnionTypeBuilder::new();
     let mut that_restricted = UnionTypeBuilder::new();
-    for element in data(t, reg).alternates.clone().iter().copied() {
+    for element in alternates_snapshot(t, reg).iter().copied() {
         let p = element.get_types_under_shallow_inequality(reg, ast, that);
         if let Some(a) = p.type_a {
             this_restricted.add_alternate(reg, ast, a);

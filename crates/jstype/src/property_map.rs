@@ -41,7 +41,7 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
@@ -52,7 +52,7 @@ use crate::{
     object_type::ObjectType,
     property::{OwnedProperty, Property, PropertyId, PropertyKey},
 };
-use closure_rhino::{check_state, fast_hash::IndexMap, js_string::JsString, node::Ast};
+use closure_rhino::{check_state, fast_hash::LookupMap, js_string::JsString, node::Ast};
 
 #[derive(Debug, Default)]
 pub(crate) struct KeyCache {
@@ -61,48 +61,352 @@ pub(crate) struct KeyCache {
     pub(crate) symbol_keys: Option<Arc<Vec<TypeId>>>,
 }
 
+const SMALL_PROP_CAP: usize = 4;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmallPropertyTable {
+    len: u8,
+    entries: [Option<(JsString, PropertyId)>; SMALL_PROP_CAP],
+}
+
+impl SmallPropertyTable {
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            entries: [None, None, None, None],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    fn get(&self, name: &JsString) -> Option<PropertyId> {
+        for slot in &self.entries[..usize::from(self.len)] {
+            if let Some((k, v)) = slot
+                && k == name
+            {
+                return Some(*v);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, name: JsString, prop: PropertyId) -> Result<(), (JsString, PropertyId)> {
+        let len = usize::from(self.len);
+        for slot in &mut self.entries[..len] {
+            if let Some((k, v)) = slot
+                && *k == name
+            {
+                *v = prop;
+                return Ok(());
+            }
+        }
+        if len < SMALL_PROP_CAP {
+            self.entries[len] = Some((name, prop));
+            self.len += 1;
+            Ok(())
+        } else {
+            Err((name, prop))
+        }
+    }
+
+    fn shift_insert(
+        &mut self,
+        index: usize,
+        name: JsString,
+        prop: PropertyId,
+    ) -> Result<(), (JsString, PropertyId)> {
+        let len = usize::from(self.len);
+        for slot in &mut self.entries[..len] {
+            if let Some((k, v)) = slot
+                && *k == name
+            {
+                *v = prop;
+                return Ok(());
+            }
+        }
+        if len < SMALL_PROP_CAP {
+            let mut pos = len;
+            while pos > index {
+                self.entries[pos] = self.entries[pos - 1].take();
+                pos -= 1;
+            }
+            self.entries[index] = Some((name, prop));
+            self.len += 1;
+            Ok(())
+        } else {
+            Err((name, prop))
+        }
+    }
+
+    fn into_large(self, extra_cap: usize) -> LargePropertyTable {
+        let len = usize::from(self.len);
+        let cap = len + extra_cap;
+        let mut map = LookupMap::with_capacity(cap);
+        let mut keys = Vec::with_capacity(cap);
+        for (k, v) in self.entries.into_iter().take(len).flatten() {
+            map.insert(k.clone(), v);
+            keys.push(k);
+        }
+        LargePropertyTable { map, keys }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LargePropertyTable {
+    map: LookupMap<JsString, PropertyId>,
+    /// Insertion-ordered keys kept for deterministic iteration and `snapshot.rs` wire parity.
+    keys: Vec<JsString>,
+}
+
+impl LargePropertyTable {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            map: LookupMap::with_capacity(cap),
+            keys: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    fn get(&self, name: &JsString) -> Option<PropertyId> {
+        self.map.get(name).copied()
+    }
+
+    fn insert(&mut self, name: JsString, prop: PropertyId) {
+        if self.map.insert(name.clone(), prop).is_none() {
+            self.keys.push(name);
+        }
+    }
+
+    fn shift_insert(&mut self, index: usize, name: JsString, prop: PropertyId) {
+        if self.map.insert(name.clone(), prop).is_none() {
+            self.keys.insert(index, name);
+        }
+    }
+}
+
 /// Rust-only (performance divergence): Java's `TreeMap<String, Property>` of a property map, kept
-/// as a hash map since lookups by name (by the string's cached hash) are far more frequent than
-/// walks in key order. It offers no walk in any other order: `sorted_values` and `key_set` give
-/// Java's.
+/// as an inline 4-entry array for small maps (the common case for JS objects/records) and a flat
+/// `LookupMap` + insertion-ordered key list for larger maps. Lookups avoid `IndexMap` indirection
+/// while `sorted_values` and `key_set` give Java's order and `for_each_entry` preserves exact
+/// insertion order for `snapshot.rs`.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PropertyTable(pub(crate) Option<Arc<IndexMap<JsString, PropertyId>>>);
+pub(crate) enum PropertyTable {
+    #[default]
+    Empty,
+    Small(Arc<SmallPropertyTable>),
+    Large(Arc<LargePropertyTable>),
+}
 
 impl PropertyTable {
+    #[inline]
     pub(crate) fn get(&self, name: &JsString) -> Option<PropertyId> {
-        self.0.as_ref()?.get(name).copied()
+        match self {
+            Self::Empty => None,
+            Self::Small(s) => s.get(name),
+            Self::Large(l) => l.get(name),
+        }
     }
+    #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, |map| map.len())
+        match self {
+            Self::Empty => 0,
+            Self::Small(s) => s.len(),
+            Self::Large(l) => l.len(),
+        }
     }
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.len() == 0
+    }
+    /// Whether this table has an allocated backing table (matching `Option::is_some` in
+    /// `snapshot.rs`).
+    #[inline]
+    pub(crate) fn is_allocated(&self) -> bool {
+        !matches!(self, Self::Empty)
+    }
+    /// Pointer identity of the backing `Arc` for `snapshot.rs` sharing deduplication.
+    #[inline]
+    pub(crate) fn shared_ptr(&self) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::Small(s) => Some(Arc::as_ptr(s) as usize),
+            Self::Large(l) => Some(Arc::as_ptr(l) as usize),
+        }
+    }
+    #[inline]
+    pub(crate) fn same_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Small(a), Self::Small(b)) => Arc::ptr_eq(a, b),
+            (Self::Large(a), Self::Large(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
     fn insert(&mut self, name: JsString, prop: PropertyId) {
-        Arc::make_mut(self.0.get_or_insert_with(Arc::default)).insert(name, prop);
+        match self {
+            Self::Empty => {
+                let mut small = SmallPropertyTable::empty();
+                let _ = small.insert(name, prop);
+                *self = Self::Small(Arc::new(small));
+            }
+            Self::Small(arc) => {
+                let small = Arc::make_mut(arc);
+                if let Err((name, prop)) = small.insert(name, prop) {
+                    let mut large = small.clone().into_large(4);
+                    large.insert(name, prop);
+                    *self = Self::Large(Arc::new(large));
+                }
+            }
+            Self::Large(arc) => {
+                Arc::make_mut(arc).insert(name, prop);
+            }
+        }
     }
-    pub(crate) fn entries(&self) -> &indexmap::map::Slice<JsString, PropertyId> {
-        self.0
-            .as_deref()
-            .map(IndexMap::as_slice)
-            .unwrap_or_default()
+    /// Inserts at an exact insertion-order index (used by `snapshot.rs` synthetic extern restore).
+    pub(crate) fn shift_insert(&mut self, index: usize, name: JsString, prop: PropertyId) {
+        match self {
+            Self::Empty => {
+                let mut small = SmallPropertyTable::empty();
+                let _ = small.shift_insert(0, name, prop);
+                *self = Self::Small(Arc::new(small));
+            }
+            Self::Small(arc) => {
+                let small = Arc::make_mut(arc);
+                if let Err((name, prop)) = small.shift_insert(index, name, prop) {
+                    let mut large = small.clone().into_large(4);
+                    large.shift_insert(index, name, prop);
+                    *self = Self::Large(Arc::new(large));
+                }
+            }
+            Self::Large(arc) => {
+                Arc::make_mut(arc).shift_insert(index, name, prop);
+            }
+        }
+    }
+    pub(crate) fn from_snapshot_entries(
+        len: usize,
+        mut next_entry: impl FnMut() -> (JsString, PropertyId),
+    ) -> Self {
+        if len <= SMALL_PROP_CAP {
+            let mut small = SmallPropertyTable::empty();
+            for _ in 0..len {
+                let (name, prop) = next_entry();
+                let _ = small.insert(name, prop);
+            }
+            Self::Small(Arc::new(small))
+        } else {
+            let mut large = LargePropertyTable::with_capacity(len);
+            for _ in 0..len {
+                let (name, prop) = next_entry();
+                large.insert(name, prop);
+            }
+            Self::Large(Arc::new(large))
+        }
+    }
+    /// Visits all `(name, prop)` pairs in exact insertion order.
+    pub(crate) fn for_each_entry(&self, mut visit: impl FnMut(&JsString, PropertyId)) {
+        match self {
+            Self::Empty => {}
+            Self::Small(s) => {
+                for (k, v) in s.entries[..s.len()].iter().flatten() {
+                    visit(k, *v);
+                }
+            }
+            Self::Large(l) => {
+                for k in &l.keys {
+                    if let Some(&v) = l.map.get(k) {
+                        visit(k, v);
+                    }
+                }
+            }
+        }
+    }
+    /// Visits all keys in insertion order.
+    pub(crate) fn for_each_key(&self, mut visit: impl FnMut(&JsString)) {
+        match self {
+            Self::Empty => {}
+            Self::Small(s) => {
+                for (k, _) in s.entries[..s.len()].iter().flatten() {
+                    visit(k);
+                }
+            }
+            Self::Large(l) => {
+                for k in &l.keys {
+                    visit(k);
+                }
+            }
+        }
+    }
+    /// Returns `(start_index, last k entries)` in insertion order, or `None` if `self.len() < k`.
+    pub(crate) fn tail_entries(&self, k: usize) -> Option<(usize, Vec<(JsString, PropertyId)>)> {
+        let total = self.len();
+        if total < k {
+            return None;
+        }
+        let start = total - k;
+        let mut out = Vec::with_capacity(k);
+        match self {
+            Self::Empty => {}
+            Self::Small(s) => {
+                for (name, prop) in s.entries[start..total].iter().flatten() {
+                    out.push((name.clone(), *prop));
+                }
+            }
+            Self::Large(l) => {
+                for name in &l.keys[start..total] {
+                    if let Some(&prop) = l.map.get(name) {
+                        out.push((name.clone(), prop));
+                    }
+                }
+            }
+        }
+        Some((start, out))
     }
     /// The values in key order.
     fn sorted_values(&self) -> Vec<PropertyId> {
-        let mut entries: Vec<(&JsString, PropertyId)> =
-            self.entries().iter().map(|(k, v)| (k, *v)).collect();
+        let mut entries: Vec<(&JsString, PropertyId)> = Vec::with_capacity(self.len());
+        match self {
+            Self::Empty => return Vec::new(),
+            Self::Small(s) => {
+                for (k, v) in s.entries[..s.len()].iter().flatten() {
+                    entries.push((k, *v));
+                }
+            }
+            Self::Large(l) => {
+                for k in &l.keys {
+                    if let Some(&v) = l.map.get(k) {
+                        entries.push((k, v));
+                    }
+                }
+            }
+        }
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
         entries.into_iter().map(|(_, v)| v).collect()
     }
     /// The keys, sorted.
     fn key_set(&self) -> BTreeSet<JsString> {
-        self.entries().keys().cloned().collect()
+        let mut set = BTreeSet::new();
+        self.for_each_key(|k| {
+            set.insert(k.clone());
+        });
+        set
     }
     /// The sum of the keys' hash codes (Java `AbstractSet#hashCode`, order-free).
     fn key_hash_sum(&self) -> i32 {
-        self.entries()
-            .keys()
-            .fold(0_i32, |hash, key| hash.wrapping_add(key.hash_code()))
+        let mut hash = 0_i32;
+        self.for_each_key(|key| {
+            hash = hash.wrapping_add(key.hash_code());
+        });
+        hash
     }
 }
 
@@ -114,7 +418,11 @@ pub struct PropertyMap {
     // is O(1) instead of a deep copy; the snapshot semantics are unchanged.
     pub(crate) properties: PropertyTable,
     pub(crate) known_symbols: Option<Arc<Vec<(TypeId, PropertyId)>>>,
-    pub(crate) cache: Arc<Mutex<KeyCache>>,
+    /// Rust-only (performance divergence): inline mutation counter + lazily initialized
+    /// `KeyCache` so 99%+ of `PropertyMap`s that never call `get_all_keys` pay zero heap
+    /// allocation and zero `Mutex` locking on construction, mutation, or snapshot restore.
+    pub(crate) key_counter: i32,
+    pub(crate) cache: OnceLock<Arc<Mutex<KeyCache>>>,
     pub(crate) immutable_empty: bool,
 }
 impl Default for PropertyMap {
@@ -159,7 +467,8 @@ impl PropertyMap {
             parent_source: None,
             properties,
             known_symbols,
-            cache: Arc::new(Mutex::new(KeyCache::default())),
+            key_counter: 0,
+            cache: OnceLock::new(),
             immutable_empty,
         }
     }
@@ -325,11 +634,25 @@ impl PropertyMap {
     }
     /// Visit the keys in Java TreeMap order without constructing an owned set.
     pub(crate) fn for_each_own_property_name(&self, mut visit: impl FnMut(&JsString)) {
-        let keys = self.properties.entries().keys();
-        if keys.len() <= 1 {
-            keys.for_each(visit);
+        let len = self.properties.len();
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
+            self.properties.for_each_key(visit);
         } else {
-            let mut sorted: Vec<_> = keys.collect();
+            let mut sorted: Vec<&JsString> = Vec::with_capacity(len);
+            match &self.properties {
+                PropertyTable::Empty => {}
+                PropertyTable::Small(s) => {
+                    for (k, _) in s.entries[..s.len()].iter().flatten() {
+                        sorted.push(k);
+                    }
+                }
+                PropertyTable::Large(l) => {
+                    sorted.extend(l.keys.iter());
+                }
+            }
             sorted.sort_unstable();
             for name in sorted {
                 visit(name);
@@ -344,30 +667,86 @@ impl PropertyMap {
                 symbols.iter().map(|(s, _)| *s).collect()
             })
     }
+    #[inline]
+    fn current_counter(&self) -> i32 {
+        if let Some(cache) = self.cache.get() {
+            cache.lock().unwrap().counter
+        } else {
+            self.key_counter
+        }
+    }
     // port: PropertyMap#getAllKeys
     pub fn get_all_keys(&self, reg: &mut JSTypeRegistry, ast: &Ast) -> AllKeys {
-        let mut ancestors = Vec::new();
-        self.collect_all_ancestors(reg, ast, &mut ancestors);
+        if self.immutable_empty {
+            let cache = Self::immutable_empty_map().cache.get_or_init(|| {
+                Arc::new(Mutex::new(KeyCache {
+                    counter: 0,
+                    string_keys: Some(Arc::new(BTreeSet::new())),
+                    symbol_keys: Some(Arc::new(Vec::new())),
+                }))
+            });
+            let guard = cache.lock().unwrap();
+            return AllKeys::new(
+                guard.string_keys.clone().unwrap(),
+                guard.symbol_keys.clone().unwrap(),
+            );
+        }
+        let self_cache = self.cache.get_or_init(|| {
+            if let Some(owner) = self.parent_source
+                && let Some(live) = reg.prototype_data_opt(owner)
+                && live.properties.key_counter == self.key_counter
+                && live.properties.properties.same_storage(&self.properties)
+            {
+                return Arc::clone(live.properties.cache.get_or_init(|| {
+                    Arc::new(Mutex::new(KeyCache {
+                        counter: live.properties.key_counter,
+                        string_keys: None,
+                        symbol_keys: None,
+                    }))
+                }));
+            }
+            Arc::new(Mutex::new(KeyCache {
+                counter: self.key_counter,
+                string_keys: None,
+                symbol_keys: None,
+            }))
+        });
+        let mut ancestors: Vec<(Option<TypeId>, PropertyMap)> = Vec::new();
+        let mut visited_owners: Vec<TypeId> = Vec::new();
+        self.collect_all_ancestors_inner(reg, ast, None, &mut ancestors, &mut visited_owners);
         let max_ancestor_counter = ancestors
             .iter()
-            .map(|m| m.cache.lock().unwrap().counter)
+            .map(|(_, m)| m.current_counter())
             .max()
             .unwrap_or(0);
         let invalid = {
-            let cache = self.cache.lock().unwrap();
+            let cache = self_cache.lock().unwrap();
             max_ancestor_counter != cache.counter || cache.string_keys.is_none()
         };
         if invalid {
             let mut keys = BTreeSet::new();
             let mut known_symbol_keys = Vec::new();
-            for ancestor in &ancestors {
-                {
-                    let mut cache = ancestor.cache.lock().unwrap();
-                    cache.counter = max_ancestor_counter;
-                    cache.string_keys = None;
-                    cache.symbol_keys = None;
+            for (owner_id, ancestor) in &ancestors {
+                if let Some(cache) = ancestor.cache.get() {
+                    let mut guard = cache.lock().unwrap();
+                    guard.counter = max_ancestor_counter;
+                    guard.string_keys = None;
+                    guard.symbol_keys = None;
                 }
-                keys.extend(ancestor.get_own_property_names());
+                if let Some(owner) = *owner_id
+                    && let Some(live) = reg.prototype_data_opt_mut(owner)
+                {
+                    live.properties.key_counter = max_ancestor_counter;
+                    if let Some(cache) = live.properties.cache.get() {
+                        let mut guard = cache.lock().unwrap();
+                        guard.counter = max_ancestor_counter;
+                        guard.string_keys = None;
+                        guard.symbol_keys = None;
+                    }
+                }
+                ancestor.properties.for_each_key(|k| {
+                    keys.insert(k.clone());
+                });
                 for symbol in ancestor.get_own_known_symbols() {
                     if !known_symbol_keys.iter().any(|&s: &TypeId| {
                         s.hash_code(reg) == symbol.hash_code(reg) && s.equals(reg, ast, symbol)
@@ -376,33 +755,72 @@ impl PropertyMap {
                     }
                 }
             }
-            let mut cache = self.cache.lock().unwrap();
+            if let Some(owner) = self.parent_source
+                && let Some(live) = reg.prototype_data_opt_mut(owner)
+                && live
+                    .properties
+                    .cache
+                    .get()
+                    .is_some_and(|c| Arc::ptr_eq(c, self_cache))
+            {
+                live.properties.key_counter = max_ancestor_counter;
+            }
+            let mut cache = self_cache.lock().unwrap();
+            cache.counter = max_ancestor_counter;
             cache.string_keys = Some(Arc::new(keys));
             cache.symbol_keys = Some(Arc::new(known_symbol_keys));
         }
-        let cache = self.cache.lock().unwrap();
+        let cache = self_cache.lock().unwrap();
         AllKeys::new(
             cache.string_keys.clone().unwrap(),
             cache.symbol_keys.clone().unwrap(),
         )
     }
     // port: PropertyMap#collectAllAncestors
-    fn collect_all_ancestors(
+    fn collect_all_ancestors_inner(
         &self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-        ancestors: &mut Vec<PropertyMap>,
+        owner_id: Option<TypeId>,
+        ancestors: &mut Vec<(Option<TypeId>, PropertyMap)>,
+        visited_owners: &mut Vec<TypeId>,
     ) {
-        if ancestors.iter().any(|m| Arc::ptr_eq(&m.cache, &self.cache)) {
+        if let Some(cache) = self.cache.get()
+            && ancestors
+                .iter()
+                .any(|(_, m)| m.cache.get().is_some_and(|c| Arc::ptr_eq(c, cache)))
+        {
             return;
         }
-        ancestors.push(self.clone());
-        if let Some(primary_parent) = self.get_primary_parent(reg, ast) {
-            primary_parent.collect_all_ancestors(reg, ast, ancestors);
+        if let Some(id) = owner_id {
+            if visited_owners.contains(&id) {
+                return;
+            }
+            visited_owners.push(id);
+        }
+        ancestors.push((owner_id, self.clone()));
+        if let Some(primary_type) = self
+            .parent_source
+            .and_then(|t| t.get_implicit_prototype(reg, ast))
+        {
+            let primary_map = primary_type.get_property_map(reg).clone();
+            primary_map.collect_all_ancestors_inner(
+                reg,
+                ast,
+                Some(primary_type),
+                ancestors,
+                visited_owners,
+            );
         }
         for parent_type in self.get_secondary_parent_objects(reg, ast) {
             let parent_map = parent_type.get_property_map(reg).clone();
-            parent_map.collect_all_ancestors(reg, ast, ancestors);
+            parent_map.collect_all_ancestors_inner(
+                reg,
+                ast,
+                Some(parent_type),
+                ancestors,
+                visited_owners,
+            );
         }
     }
     // port: PropertyMap#putProperty
@@ -508,9 +926,24 @@ impl PropertyMap {
     }
     // port: PropertyMap#incrementCachedKeySetCounter
     fn increment_cached_key_set_counter(&mut self) {
-        let mut cache = self.cache.lock().unwrap();
-        cache.counter = cache.counter.wrapping_add(1);
-        cache.string_keys = None;
-        check_state!(cache.counter >= 0);
+        if let Some(cache) = self.cache.get() {
+            let mut cache = cache.lock().unwrap();
+            let next = cache.counter.wrapping_add(1);
+            cache.counter = next;
+            cache.string_keys = None;
+            check_state!(next >= 0);
+            self.key_counter = next;
+        } else {
+            self.key_counter = self.key_counter.wrapping_add(1);
+            check_state!(self.key_counter >= 0);
+        }
+    }
+
+    /// Adjusts the cached key counter by `delta` (used by `snapshot.rs` synthetic extern restore).
+    pub(crate) fn add_cached_key_set_counter(&mut self, delta: i32) {
+        self.key_counter += delta;
+        if let Some(cache) = self.cache.get() {
+            cache.lock().unwrap().counter += delta;
+        }
     }
 }

@@ -2386,7 +2386,11 @@ fn pipe_node(ast: &mut Ast, children: &[NodeId]) -> NodeId {
 }
 
 /// `type.toMaybeUnionType().getAlternates()`.
-fn alternates_of(registry: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> Arc<Vec<TypeId>> {
+fn alternates_of(
+    registry: &mut JSTypeRegistry,
+    ast: &Ast,
+    type_: TypeId,
+) -> Arc<closure_jstype::union_type::UnionAlternates> {
     type_
         .to_maybe_union_type(registry)
         .unwrap()

@@ -57,7 +57,6 @@ use closure_jstype::{
     js_type_registry::PropDefinitionKind,
     prelude::{
         EnumElementType, EnumType, FunctionType, JSType, NamedType, ObjectType, TemplatizedType,
-        UnionType,
     },
     property::{Property, PropertyKey, StringKey, SymbolKey},
     rhino::js_type_expression::JSTypeExpressionExt,
@@ -550,12 +549,13 @@ pub struct TypeCheck {
 
     /// Rust-only (performance divergence): memoizes `JSTypeRegistry::can_property_be_defined`
     /// for `UNKNOWN_TYPE`, invalidated if `property_registration_epoch()` advances.
-    unknown_prop_defined_cache: closure_rhino::fast_hash::IndexMap<JsString, PropDefinitionKind>,
+    unknown_prop_defined_cache: closure_rhino::fast_hash::LookupMap<JsString, PropDefinitionKind>,
     unknown_prop_cache_epoch: u64,
 
-    /// Rust-only (performance divergence): caches `(has_unknown_or_empty_supertype,
-    /// super_class_constructor, all_implemented_interfaces)` per constructor `TypeId`.
-    ctor_nominal_info: closure_rhino::fast_hash::IndexMap<TypeId, CtorNominalInfo>,
+    /// Rust-only (performance divergence): dense per-`TypeId` cache of
+    /// `(has_unknown_or_empty_supertype, super_class_constructor, all_implemented_interfaces)`
+    /// for constructors.
+    ctor_nominal_info: Vec<Option<Box<CtorNominalInfo>>>,
 }
 
 impl TypeCheck {
@@ -590,9 +590,9 @@ impl TypeCheck {
             cached_number_type: None,
             cached_readonly_array_type: None,
             type_check_flags: Vec::new(),
-            unknown_prop_defined_cache: closure_rhino::fast_hash::IndexMap::default(),
+            unknown_prop_defined_cache: closure_rhino::fast_hash::LookupMap::default(),
             unknown_prop_cache_epoch: 0,
-            ctor_nominal_info: closure_rhino::fast_hash::IndexMap::default(),
+            ctor_nominal_info: Vec::new(),
         }
     }
 
@@ -2620,8 +2620,10 @@ impl TypeCheck {
 
         // Rust-only (performance divergence): memoize superclass/interface hierarchy info per
         // constructor so classes with hundreds of prototype methods don't re-walk superchains.
+        let ctor_idx = ctor_type.0 as usize;
         let (has_unknown_super, super_ctor, implemented_interfaces) =
-            if let Some((has_unk, super_c, ifaces)) = self.ctor_nominal_info.get(&ctor_type) {
+            if let Some(Some(info)) = self.ctor_nominal_info.get(ctor_idx) {
+                let (has_unk, super_c, ifaces) = info.as_ref();
                 (*has_unk, *super_c, Arc::clone(ifaces))
             } else {
                 let has_unk = Self::has_unknown_or_empty_supertype(compiler, ctor_type);
@@ -2633,8 +2635,11 @@ impl TypeCheck {
                     let ifaces = ctor_type.get_all_implemented_interfaces(reg, ast).into();
                     (super_c, ifaces)
                 };
-                self.ctor_nominal_info
-                    .insert(ctor_type, (has_unk, super_c, Arc::clone(&ifaces)));
+                if ctor_idx >= self.ctor_nominal_info.len() {
+                    self.ctor_nominal_info.resize(ctor_idx + 1, None);
+                }
+                self.ctor_nominal_info[ctor_idx] =
+                    Some(Box::new((has_unk, super_c, Arc::clone(&ifaces))));
                 (has_unk, super_c, ifaces)
             };
 
@@ -5443,10 +5448,11 @@ impl TypeCheck {
 
         // For union type every alternate must be stringifiable.
         if type_.is_union_type(reg) {
-            let alternates = type_
-                .to_maybe_union_type(reg)
-                .unwrap()
-                .get_alternates(reg, ast);
+            let alternates = closure_jstype::union_type::get_alternates_inline(
+                type_.to_maybe_union_type(reg).unwrap(),
+                reg,
+                ast,
+            );
             for &alternate_type in alternates.iter() {
                 if !self.is_reasonable_object_property_key(compiler, alternate_type) {
                     return false;
@@ -5537,10 +5543,11 @@ impl TypeCheck {
         }
         let (reg, ast) = compiler.get_type_registry_and_ast();
         if type_.is_union_type(reg) {
-            let alternates = type_
-                .to_maybe_union_type(reg)
-                .unwrap()
-                .get_alternates(reg, ast);
+            let alternates = closure_jstype::union_type::get_alternates_inline(
+                type_.to_maybe_union_type(reg).unwrap(),
+                reg,
+                ast,
+            );
             for &alternate_type in alternates.iter() {
                 let result = self.find_object_with_non_stringifiable_key(
                     compiler,
@@ -5651,7 +5658,7 @@ impl TypeCheck {
             flags |= TC_FLAG_IS_UNION;
         }
         let may_be_ro = if let Some(union) = type_.to_maybe_union_type(reg) {
-            let alternates = union.get_alternates(reg, ast);
+            let alternates = closure_jstype::union_type::get_alternates_inline(union, reg, ast);
             alternates.iter().any(|&alt| {
                 let referenced = alt
                     .to_maybe_templatized_type(reg)
@@ -5722,7 +5729,7 @@ impl TypeCheck {
         if let Some(union) = union {
             let alternates = {
                 let (reg, ast) = compiler.get_type_registry_and_ast();
-                union.get_alternates(reg, ast)
+                closure_jstype::union_type::get_alternates_inline(union, reg, ast)
             };
             for &type_ in alternates.iter() {
                 let matches = {

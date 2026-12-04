@@ -82,17 +82,25 @@ impl Base64VLQ {
     #[inline]
     pub(crate) fn encode_to_bytes(out: &mut Vec<u8>, value: i32) {
         let mut value = Self::to_vlq_signed(value) as u32;
+        if value < Self::VLQ_BASE as u32 {
+            out.push(Base64::BASE64_MAP[value as usize]);
+            return;
+        }
+        let mut buf = [0u8; 7];
+        let mut len = 0usize;
         loop {
             let mut digit = (value & (Self::VLQ_BASE_MASK as u32)) as usize;
             value >>= Self::VLQ_BASE_SHIFT;
             if value > 0 {
                 digit |= Self::VLQ_CONTINUATION_BIT as usize;
             }
-            out.push(Base64::BASE64_MAP[digit]);
+            buf[len] = Base64::BASE64_MAP[digit];
+            len += 1;
             if value == 0 {
                 break;
             }
         }
+        out.extend_from_slice(&buf[..len]);
     }
     // port: Base64VLQ#decode
     pub fn decode(input: &mut dyn CharIterator) -> i32 {

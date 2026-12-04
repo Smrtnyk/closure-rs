@@ -45,14 +45,16 @@ use crate::node_util::NodeUtil;
 use crate::type_mismatch::TypeMismatch;
 use closure_jstype::prelude::*;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::js_string::JsString;
+use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jscomp_colors::color_id::ColorId;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
 use closure_sourcemap::gson::stream::json_writer::JsonWriter;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// port: SerializeTypesToPointers
 ///
@@ -60,7 +62,7 @@ use std::rc::Rc;
 /// pointers.
 pub struct SerializeTypesToPointers {
     jstype_reconserializer: JSTypeReconserializer,
-    properties_referenced_in_ast: Rc<RefCell<IndexMap<JsString, Option<i32>>>>,
+    properties_referenced_in_ast: Rc<RefCell<LookupSet<JsString>>>,
     type_pointers_by_jstype: IndexMap<TypeId, i32>,
     type_pool: Option<TypePool>,
 }
@@ -69,7 +71,7 @@ impl SerializeTypesToPointers {
     // port: SerializeTypesToPointers#<init>
     fn new(
         jstype_reconserializer: JSTypeReconserializer,
-        properties_referenced_in_ast: Rc<RefCell<IndexMap<JsString, Option<i32>>>>,
+        properties_referenced_in_ast: Rc<RefCell<LookupSet<JsString>>>,
     ) -> Self {
         Self {
             jstype_reconserializer,
@@ -91,10 +93,9 @@ impl SerializeTypesToPointers {
             .add_all_type_mismatches(registry, ast, &mismatches)
             .build(registry, ast);
 
-        // The AST walk records which properties matter. On the first encounter in a type,
-        // store its offset from the shared string pool, preserving serialization order.
-        let properties_referenced_in_ast =
-            Rc::new(RefCell::new(IndexMap::<_, Option<i32>>::default()));
+        // The AST walk records which properties matter; `generate_type_pool` interns only those
+        // that appear on serialized object types.
+        let properties_referenced_in_ast = Rc::new(RefCell::new(LookupSet::default()));
         let js_type_reconserializer = JSTypeReconserializer::with_ast_properties(
             registry,
             invalidating_types,
@@ -105,6 +106,101 @@ impl SerializeTypesToPointers {
         Self::new(js_type_reconserializer, properties_referenced_in_ast)
     }
 
+    /// Rust-only (performance divergence): direct single-shard in-memory `JSType -> Color`
+    /// lowering for `ConvertTypesToColors` when debug logging is disabled, skipping `TypePool`,
+    /// `StringPoolBuilder`, and `type_pointers_by_jstype` `IndexMap`.
+    pub(super) fn gather_and_lower_direct(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        serialization_options: SerializationOptions,
+        color_pool_builder: &mut super::color_pool::Builder,
+    ) -> (Arc<super::color_pool::ColorPool>, Vec<Option<Color>>) {
+        let mismatches: Vec<TypeMismatch> = compiler.get_type_mismatches().to_vec();
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        let invalidating_types = invalidating_types::Builder::new(registry)
+            .add_all_type_mismatches(registry, ast, &mismatches)
+            .build(registry, ast);
+        let mut reconserializer =
+            JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
+
+        let mut properties = LookupSet::default();
+        let mut seen_pointers: Vec<i32> = Vec::new();
+        let mut search = DirectTypeSearchCallback {
+            jstype_reconserializer: &mut reconserializer,
+            seen_pointers: &mut seen_pointers,
+            properties: Some(&mut properties),
+        };
+        search.traverse(compiler, root);
+
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        for mismatch in &mismatches {
+            reconserializer.serialize_type(registry, ast, mismatch.found());
+            reconserializer.serialize_type(registry, ast, mismatch.required());
+        }
+
+        let (color_pool, direct_colors) =
+            reconserializer.into_color_pool_direct(registry, ast, &properties, color_pool_builder);
+        let mut colors_by_type_id = vec![None; seen_pointers.len()];
+        for (idx, &pointer) in seen_pointers.iter().enumerate() {
+            if pointer >= 0 {
+                colors_by_type_id[idx] = direct_colors[pointer as usize].clone();
+            }
+        }
+        (color_pool, colors_by_type_id)
+    }
+
+    /// Rust-only (verification): runs `gather_and_lower_direct` and also returns the reference
+    /// protobuf `(TypePool, Vec<ColorId>, Vec<JsString>, Vec<i32>)` gathered from the same single
+    /// pass for `CLOSURE_RS_DIRECT_COLOR_POOL=verify`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn gather_and_lower_direct_with_verify(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        serialization_options: SerializationOptions,
+        color_pool_builder: &mut super::color_pool::Builder,
+    ) -> (
+        Arc<super::color_pool::ColorPool>,
+        Vec<Option<Color>>,
+        (TypePool, Vec<ColorId>, Vec<JsString>, Vec<i32>),
+    ) {
+        let mismatches: Vec<TypeMismatch> = compiler.get_type_mismatches().to_vec();
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        let invalidating_types = invalidating_types::Builder::new(registry)
+            .add_all_type_mismatches(registry, ast, &mismatches)
+            .build(registry, ast);
+        let mut reconserializer =
+            JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
+
+        let mut properties = LookupSet::default();
+        let mut seen_pointers: Vec<i32> = Vec::new();
+        let mut search = DirectTypeSearchCallback {
+            jstype_reconserializer: &mut reconserializer,
+            seen_pointers: &mut seen_pointers,
+            properties: Some(&mut properties),
+        };
+        search.traverse(compiler, root);
+
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        for mismatch in &mismatches {
+            reconserializer.serialize_type(registry, ast, mismatch.found());
+            reconserializer.serialize_type(registry, ast, mismatch.required());
+        }
+
+        let (color_pool, direct_colors, (type_pool, color_ids, strings)) = reconserializer
+            .into_color_pool_direct_with_reference(registry, ast, &properties, color_pool_builder);
+        let mut colors_by_type_id = vec![None; seen_pointers.len()];
+        for (idx, &pointer) in seen_pointers.iter().enumerate() {
+            if pointer >= 0 {
+                colors_by_type_id[idx] = direct_colors[pointer as usize].clone();
+            }
+        }
+        (
+            color_pool,
+            colors_by_type_id,
+            (type_pool, color_ids, strings, seen_pointers),
+        )
+    }
+
     // port: SerializeTypesToPointers#gatherTypesOnAst
     pub fn gather_types_on_ast(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
         check_state!(self.type_pool.is_none(), "Cannot call process() twice");
@@ -113,7 +209,7 @@ impl SerializeTypesToPointers {
         // each type. Closure-unaware shadows contribute types only.
         // Rust-only (performance divergence): direct post-order walk with a dense `seen_types`
         // table indexed by `TypeId.0`, avoiding `NodeTraversal` and per-node hash lookups.
-        let mut properties = IndexMap::default();
+        let mut properties = LookupSet::default();
         let mut seen_types = Vec::new();
         let mut search = TypeSearchCallback {
             jstype_reconserializer: &mut self.jstype_reconserializer,
@@ -264,14 +360,14 @@ fn gson_to_json(mismatches: &[TypeMismatchJson]) -> String {
 }
 
 // port: SerializeTypesToPointers.PropertySearchCallback#visit
-fn collect_property(properties: &mut IndexMap<JsString, Option<i32>>, ast: &Ast, n: NodeId) {
+fn collect_property(properties: &mut LookupSet<JsString>, ast: &Ast, n: NodeId) {
     match n.get_token(ast) {
         // "name" from (someObject.name)
         // "name" from (someObject?.name)
         Token::GETPROP | Token::OPTCHAIN_GETPROP => {
             let s = n.get_string_ref(ast);
-            if !properties.contains_key(s) {
-                properties.insert(s.clone(), None);
+            if !properties.contains(s) {
+                properties.insert(s.clone());
             }
         }
         // "name" from obj = {name: 0}
@@ -287,11 +383,70 @@ fn collect_property(properties: &mut IndexMap<JsString, Option<i32>>, ast: &Ast,
             if !n.is_quoted_string_key(ast) =>
         {
             let s = n.get_string_ref(ast);
-            if !properties.contains_key(s) {
-                properties.insert(s.clone(), None);
+            if !properties.contains(s) {
+                properties.insert(s.clone());
             }
         }
         _ => {}
+    }
+}
+
+/// Rust-only (performance divergence): direct AST type gatherer that records `TypeId -> pointer`
+/// in a dense `Vec<i32>` without building `type_pointers_by_jstype: IndexMap<TypeId, i32>`.
+struct DirectTypeSearchCallback<'a> {
+    jstype_reconserializer: &'a mut JSTypeReconserializer,
+    seen_pointers: &'a mut Vec<i32>,
+    properties: Option<&'a mut LookupSet<JsString>>,
+}
+
+impl DirectTypeSearchCallback<'_> {
+    fn traverse(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
+        if n.is_script(compiler) && NodeUtil::is_from_type_summary(compiler, n) {
+            return;
+        }
+        let mut child = n.get_first_child(compiler);
+        while let Some(c) = child {
+            let next = c.get_next(compiler);
+            self.traverse(compiler, c);
+            child = next;
+        }
+        self.visit_node(compiler, n);
+    }
+
+    fn visit_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
+        if let Some(properties) = self.properties.as_deref_mut() {
+            collect_property(properties, compiler, n);
+        }
+        if n.is_root(compiler) {
+            return;
+        }
+        if let Some(r#type) = n.get_jstype(compiler) {
+            let idx = r#type.0 as usize;
+            if self.seen_pointers.get(idx).copied().unwrap_or(-1) < 0 {
+                if idx >= self.seen_pointers.len() {
+                    self.seen_pointers.resize(idx + 1, -1);
+                }
+                let (registry, ast) = compiler.get_type_registry_and_ast();
+                let pointer = self
+                    .jstype_reconserializer
+                    .serialize_type(registry, ast, r#type);
+                self.seen_pointers[idx] = pointer;
+            }
+        }
+        let shadow = n.get_closure_unaware_shadow(compiler);
+        if let Some(shadow) = shadow {
+            let function = shadow
+                .get_first_first_child(compiler)
+                .unwrap()
+                .get_first_child(compiler)
+                .unwrap();
+            let mut shadow_search = DirectTypeSearchCallback {
+                jstype_reconserializer: &mut *self.jstype_reconserializer,
+                seen_pointers: &mut *self.seen_pointers,
+                properties: None,
+            };
+            shadow_search.traverse(compiler, function);
+        }
     }
 }
 
@@ -300,7 +455,7 @@ struct TypeSearchCallback<'a> {
     jstype_reconserializer: &'a mut JSTypeReconserializer,
     type_pointers_by_jstype: &'a mut IndexMap<TypeId, i32>,
     seen_types: &'a mut Vec<bool>,
-    properties: Option<&'a mut IndexMap<JsString, Option<i32>>>,
+    properties: Option<&'a mut LookupSet<JsString>>,
 }
 
 impl TypeSearchCallback<'_> {

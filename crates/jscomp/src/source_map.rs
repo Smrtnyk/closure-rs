@@ -18,15 +18,20 @@
 
 #![allow(clippy::collapsible_if, clippy::unnecessary_unwrap)] // Retain Java nested conditionals and null checks.
 use crate::{node_util::NodeUtil, source_file_mapping::SourceFileMapping};
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::LookupMap;
 use closure_rhino::{
     js_string::JsString,
     node::{Ast, NodeId},
     rhino_string_pool::RhinoStringPool,
 };
 use closure_sourcemap::{
-    file_position::FilePosition, proto::mapping::OriginalMapping,
+    file_position::FilePosition,
+    proto::mapping::OriginalMapping,
     source_map_generator::SourceMapGenerator,
+    source_map_generator_v3::{
+        BuiltMappingSlice, ParallelV3Tail, RawSourceContent, RawSourceContentReader,
+        SliceSegmentBuilder, SourceMapGeneratorV3,
+    },
 };
 use std::fmt;
 
@@ -46,9 +51,7 @@ impl Format {
     // port: SourceMap.Format.DEFAULT#getInstance
     // port: SourceMap.Format.V3#getInstance
     pub fn get_instance(self) -> SourceMap {
-        SourceMap::new(Box::new(
-            closure_sourcemap::source_map_generator_v3::SourceMapGeneratorV3::new(),
-        ))
+        SourceMap::new_v3(SourceMapGeneratorV3::new())
     }
 }
 impl fmt::Display for Format {
@@ -178,6 +181,119 @@ impl Mapping {
         )
     }
 }
+/// Rust-only (performance divergence): concrete V3 generator avoids dynamic dispatch on every
+/// mapping and exposes the intra-chunk parallel V3 pipeline and direct UTF-8 `sourcesContent`
+/// reader while preserving `SourceMap::new(Box<dyn SourceMapGenerator + Send>)` for custom ones.
+enum Generator {
+    V3(Box<SourceMapGeneratorV3>),
+    Dynamic(Box<dyn SourceMapGenerator + Send>),
+}
+
+/// Rust-only (performance divergence): per-worker node/input-map resolver for the intra-chunk
+/// parallel V3 pipeline. Borrows no `SourceMapGeneratorV3` state and caches `StaticSourceFile`
+/// by pointer identity for the duration of a single immutable `&Ast` borrow.
+pub struct SourceMapResolver {
+    prefix_mappings: std::sync::Arc<[Box<dyn LocationMapping>]>,
+    source_location_fixup_cache: LookupMap<JsString, JsString>,
+    mapping: Option<Box<dyn SourceFileMapping + Send>>,
+    last_source_file_ptr: usize,
+    last_source_file_name: Option<(String, JsString, JsString)>,
+    mapping_cache: crate::source_file_mapping::SourceMappingCache,
+}
+
+impl SourceMapResolver {
+    fn fixup_source_location(&mut self, source_file: &JsString) -> JsString {
+        if self.prefix_mappings.is_empty() {
+            return source_file.to_owned();
+        }
+        if let Some(fixed) = self.source_location_fixup_cache.get(source_file) {
+            return fixed.clone();
+        }
+        let mut fixed = None;
+        for mapping in self.prefix_mappings.iter() {
+            fixed = mapping.map(source_file);
+            if fixed.is_some() {
+                break;
+            }
+        }
+        let fixed = RhinoStringPool::add_or_get(fixed.unwrap_or_else(|| source_file.to_owned()));
+        self.source_location_fixup_cache
+            .insert(source_file.to_owned(), fixed.clone());
+        fixed
+    }
+
+    /// Resolve `mapping` against `ast` and feed the V3 slice builder directly.
+    #[allow(clippy::unnecessary_unwrap)]
+    pub fn add_mapping(&mut self, ast: &Ast, mapping: &Mapping, builder: &mut SliceSegmentBuilder) {
+        let node = mapping.node;
+        let source_file = node.get_static_source_file_ref(ast);
+        if source_file.is_none() || node.get_lineno(ast) < 0 {
+            return;
+        }
+        let source_file = source_file.unwrap();
+        let ptr = std::sync::Arc::as_ptr(source_file) as *const () as usize;
+        if ptr != self.last_source_file_ptr || self.last_source_file_name.is_none() {
+            let name = source_file.get_name();
+            if self
+                .last_source_file_name
+                .as_ref()
+                .is_none_or(|(prev, _, _)| prev != name)
+            {
+                let js_name = RhinoStringPool::add_or_get(name);
+                let fixed_name = if self.prefix_mappings.is_empty() {
+                    js_name.clone()
+                } else {
+                    self.fixup_source_location(&js_name)
+                };
+                self.last_source_file_name = Some((name.to_owned(), js_name, fixed_name));
+            }
+            self.last_source_file_ptr = ptr;
+        }
+        let mut line_no = node.get_lineno(ast);
+        let mut char_no = node.get_charno(ast);
+        let mut original_name = SourceMap::get_original_name(ast, node);
+        let source_file_name = if let Some(input_mapping) = &self.mapping {
+            let raw_source_file_name = &self.last_source_file_name.as_ref().unwrap().1;
+            let source_mapping = input_mapping.get_source_mapping_cached(
+                &mut self.mapping_cache,
+                raw_source_file_name,
+                line_no,
+                char_no,
+            );
+            if source_mapping.is_none() {
+                self.last_source_file_name.as_ref().unwrap().2.clone()
+            } else if source_mapping.as_ref().unwrap() == OriginalMapping::get_default_instance() {
+                return;
+            } else {
+                let source_mapping = source_mapping.unwrap();
+                let mut mapped_file = source_mapping.get_original_file();
+                line_no = source_mapping.get_line_number();
+                char_no = source_mapping.get_column_position();
+                let identifier = source_mapping.get_identifier();
+                if source_mapping.has_identifier() && !identifier.is_empty() {
+                    original_name = Some(identifier);
+                }
+                if !self.prefix_mappings.is_empty() {
+                    mapped_file = self.fixup_source_location(&mapped_file);
+                }
+                mapped_file
+            }
+        } else {
+            self.last_source_file_name.as_ref().unwrap().2.clone()
+        };
+        let line_base_offset = 1;
+        builder.add_mapping(
+            Some(source_file_name),
+            original_name,
+            FilePosition::new(line_no - line_base_offset, char_no),
+            mapping.start,
+            mapping
+                .end
+                .expect("NullPointerException: source mapping end"),
+        );
+    }
+}
+
 /// Collects information mapping the generated (compiled) source back to its original source for
 /// debugging purposes.
 ///
@@ -185,10 +301,10 @@ impl Mapping {
 /// @see CodeGenerator
 /// @see CodePrinter
 pub struct SourceMap {
-    generator: Box<dyn SourceMapGenerator + Send>,
+    generator: Generator,
     /// Rust-only: shared (it is never changed in place) so that `try_clone` copies no mapping.
     prefix_mappings: std::sync::Arc<[Box<dyn LocationMapping>]>,
-    source_location_fixup_cache: IndexMap<JsString, JsString>,
+    source_location_fixup_cache: LookupMap<JsString, JsString>,
     /// A mapping derived from input source maps. Maps back to input sources that inputs to this
     /// compilation job have been generated from, and used to create a source map that maps all the way
     /// back to original inputs. {@code null} if no such mapping is wanted.
@@ -203,9 +319,19 @@ impl SourceMap {
     // port: SourceMap#SourceMap
     pub fn new(generator: Box<dyn SourceMapGenerator + Send>) -> Self {
         Self {
-            generator,
+            generator: Generator::Dynamic(generator),
             prefix_mappings: std::sync::Arc::new([]),
-            source_location_fixup_cache: IndexMap::<_, _>::default(),
+            source_location_fixup_cache: LookupMap::default(),
+            last_source_file_name: None,
+            mapping: None,
+            mapping_cache: Default::default(),
+        }
+    }
+    fn new_v3(generator: SourceMapGeneratorV3) -> Self {
+        Self {
+            generator: Generator::V3(Box::new(generator)),
+            prefix_mappings: std::sync::Arc::new([]),
+            source_location_fixup_cache: LookupMap::default(),
             last_source_file_name: None,
             mapping: None,
             mapping_cache: Default::default(),
@@ -221,8 +347,12 @@ impl SourceMap {
             Some(mapping) => Some(mapping.try_clone()?),
             None => None,
         };
+        let generator = match &self.generator {
+            Generator::V3(v3) => Generator::V3(v3.clone()),
+            Generator::Dynamic(g) => Generator::Dynamic(g.try_clone()?),
+        };
         Some(Self {
-            generator: self.generator.try_clone()?,
+            generator,
             prefix_mappings: self.prefix_mappings.clone(),
             source_location_fixup_cache: self.source_location_fixup_cache.clone(),
             mapping,
@@ -230,11 +360,61 @@ impl SourceMap {
             mapping_cache: self.mapping_cache.clone(),
         })
     }
+    /// Rust-only (performance divergence): clone only the node/input-map resolver for a parallel
+    /// slice worker without duplicating `SourceMapGeneratorV3`'s `sourcesContent` map.
+    pub fn try_clone_resolver(&self) -> Option<SourceMapResolver> {
+        let mapping = match &self.mapping {
+            Some(mapping) => Some(mapping.try_clone()?),
+            None => None,
+        };
+        Some(SourceMapResolver {
+            prefix_mappings: self.prefix_mappings.clone(),
+            source_location_fixup_cache: self.source_location_fixup_cache.clone(),
+            mapping,
+            last_source_file_ptr: 0,
+            last_source_file_name: self.last_source_file_name.clone(),
+            mapping_cache: self.mapping_cache.clone(),
+        })
+    }
+    /// Rust-only (performance divergence): whether this map can use the intra-chunk parallel V3
+    /// segment builder and VLQ encoder.
+    pub fn can_build_parallel(&self) -> bool {
+        matches!(&self.generator, Generator::V3(v3) if v3.can_build_parallel())
+    }
+    /// Rust-only (performance divergence): create a streaming segment builder for one contiguous
+    /// script slice of this V3 map.
+    pub fn new_slice_builder(
+        &self,
+        is_first_slice: bool,
+        estimated_mappings: usize,
+    ) -> SliceSegmentBuilder {
+        match &self.generator {
+            Generator::V3(v3) => v3.new_slice_builder(is_first_slice, estimated_mappings),
+            Generator::Dynamic(_) => panic!("parallel slice builder requires V3 generator"),
+        }
+    }
+    /// Rust-only (performance divergence): stitch ordered `BuiltMappingSlice`s and encode the V3
+    /// map in parallel.
+    pub fn assemble_parallel(
+        &mut self,
+        file_name: impl Into<JsString>,
+        slices: Vec<BuiltMappingSlice>,
+        threads: usize,
+    ) -> Option<(Vec<String>, ParallelV3Tail)> {
+        let name = self.fixup_source_location(&file_name.into());
+        match &self.generator {
+            Generator::V3(v3) => v3.assemble_parallel(Some(name), slices, threads),
+            Generator::Dynamic(_) => None,
+        }
+    }
     /// Rust-only, not in Java (performance divergence): room for `additional` more mappings in
     /// the generator (`SourceMapGenerator::reserve_mappings`), for a caller that knows how many
     /// it will add at most.
     pub fn reserve_mappings(&mut self, additional: usize) {
-        self.generator.reserve_mappings(additional);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.reserve_mappings(additional),
+            Generator::Dynamic(g) => g.reserve_mappings(additional),
+        }
     }
     // port: SourceMap#addMapping(Mapping)
     pub fn add_mapping(&mut self, ast: &Ast, mapping: &Mapping) {
@@ -318,18 +498,36 @@ impl SourceMap {
         // Rhino source lines are one based but for v3 source maps, we make
         // them zero based.
         let line_base_offset = 1;
-        self.generator.add_mapping(
-            Some(source_file_name),
-            original_name,
-            FilePosition::new(line_no - line_base_offset, char_no),
-            output_start_position,
-            output_end_position.expect("NullPointerException: source mapping end"),
-        );
+        let orig = FilePosition::new(line_no - line_base_offset, char_no);
+        let end = output_end_position.expect("NullPointerException: source mapping end");
+        match &mut self.generator {
+            Generator::V3(v3) => {
+                v3.add_mapping(
+                    Some(source_file_name),
+                    original_name,
+                    orig,
+                    output_start_position,
+                    end,
+                );
+            }
+            Generator::Dynamic(g) => {
+                g.add_mapping(
+                    Some(source_file_name),
+                    original_name,
+                    orig,
+                    output_start_position,
+                    end,
+                );
+            }
+        }
     }
     // port: SourceMap#addSourceFile
     pub fn add_source_file(&mut self, name: &JsString, code: Option<&JsString>) {
         let name = self.fixup_source_location(name);
-        self.generator.add_sources_content(name, code.cloned());
+        match &mut self.generator {
+            Generator::V3(v3) => v3.add_sources_content(name, code.cloned()),
+            Generator::Dynamic(g) => g.add_sources_content(name, code.cloned()),
+        }
     }
     /// Rust-only (performance divergence): `add_source_file` with the code `read` gives, read
     /// when a map that names the file is written (`add_sources_content_read_later`).
@@ -339,7 +537,32 @@ impl SourceMap {
         read: closure_sourcemap::source_map_generator::SourceContentReader,
     ) {
         let name = self.fixup_source_location(name);
-        self.generator.add_sources_content_read_later(name, read);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.add_sources_content_read_later(name, read),
+            Generator::Dynamic(g) => g.add_sources_content_read_later(name, read),
+        }
+    }
+    /// Rust-only (performance divergence): `add_source_file_read_later` with raw UTF-8 bytes from
+    /// disk so V3 map emission escapes UTF-8 directly without UTF-16 decode or caching.
+    pub fn add_source_file_read_later_raw(
+        &mut self,
+        name: &JsString,
+        read: RawSourceContentReader,
+    ) {
+        let name = self.fixup_source_location(name);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.add_sources_content_read_later_raw(name, read),
+            Generator::Dynamic(g) => g.add_sources_content_read_later(
+                name,
+                std::sync::Arc::new(move || match read() {
+                    RawSourceContent::Utf8(bytes) => {
+                        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                        JsString::from(std::str::from_utf8(slice).expect("validated UTF-8"))
+                    }
+                    RawSourceContent::Text(text) => text,
+                }),
+            ),
+        }
     }
     // port: SourceMap#getOriginalName
     fn get_original_name(ast: &Ast, node: NodeId) -> Option<JsString> {
@@ -398,33 +621,49 @@ impl SourceMap {
         name: impl Into<JsString>,
     ) -> fmt::Result {
         let name = self.fixup_source_location(&name.into());
-        self.generator.write_to(out, Some(name))
+        match &mut self.generator {
+            Generator::V3(v3) => v3.write_to(out, Some(name)),
+            Generator::Dynamic(g) => g.write_to(out, Some(name)),
+        }
     }
     // port: SourceMap#reset
     pub fn reset(&mut self) {
-        self.generator.reset();
+        match &mut self.generator {
+            Generator::V3(v3) => v3.reset(),
+            Generator::Dynamic(g) => g.reset(),
+        }
         self.source_location_fixup_cache.clear();
         self.last_source_file_name = None;
     }
     // port: SourceMap#setStartingPosition
     pub fn set_starting_position(&mut self, offset_line: i32, offset_index: i32) {
-        self.generator
-            .set_starting_position(offset_line, offset_index);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.set_starting_position(offset_line, offset_index),
+            Generator::Dynamic(g) => g.set_starting_position(offset_line, offset_index),
+        }
     }
     // port: SourceMap#setWrapperPrefix
     pub fn set_wrapper_prefix(&mut self, prefix: &JsString) {
-        self.generator.set_wrapper_prefix(prefix.clone());
+        match &mut self.generator {
+            Generator::V3(v3) => v3.set_wrapper_prefix(prefix.clone()),
+            Generator::Dynamic(g) => g.set_wrapper_prefix(prefix.clone()),
+        }
     }
     // port: SourceMap#validate
     pub fn validate(&mut self, validate: bool) {
-        self.generator.validate(validate);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.validate(validate),
+            Generator::Dynamic(g) => g.validate(validate),
+        }
     }
     /// Sets whether to omit a mapped segment whose original position and name are identical to
     /// those of the previous segment on the same generated line.
     // port: SourceMap#setMergeIdenticalSegments
     pub fn set_merge_identical_segments(&mut self, merge_identical_segments: bool) {
-        self.generator
-            .set_merge_identical_segments(merge_identical_segments);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.set_merge_identical_segments(merge_identical_segments),
+            Generator::Dynamic(g) => g.set_merge_identical_segments(merge_identical_segments),
+        }
     }
     /// Provides the generated code so mapped segments whose span contains only separator
     /// characters (`, ) ; :` and whitespace) are omitted when `append_to` writes the map. Pass
@@ -435,8 +674,10 @@ impl SourceMap {
     /// final offset/wrapped output, including any prefix or preceding buffer text.
     // port: SourceMap#setGeneratedCodeForSeparatorPruning
     pub fn set_generated_code_for_separator_pruning(&mut self, generated_code: Option<JsString>) {
-        self.generator
-            .set_generated_code_for_separator_pruning(generated_code);
+        match &mut self.generator {
+            Generator::V3(v3) => v3.set_generated_code_for_separator_pruning(generated_code),
+            Generator::Dynamic(g) => g.set_generated_code_for_separator_pruning(generated_code),
+        }
     }
     ///
     // port: SourceMap#setPrefixMappings
