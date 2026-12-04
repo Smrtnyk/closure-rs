@@ -21,23 +21,49 @@
 //! and also to obfuscate the code.
 use crate::{
     AbstractCompiler,
+    abstract_scope::{ImplicitVar, view_is_made_by_scope},
+    coding_convention::CodingConvention,
     compiler_pass::CompilerPass,
     make_declared_names_unique::ContextualRenameInverter,
     name_generator::{NameGenerator, ReservedNames},
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
-    scope::ScopeId,
+    parallel_parse,
+    scope::{ScopeArena, ScopeId},
+    syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
     variable_map::VariableMap,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
-    check_state, js_string::JsString, node::NodeId, rhino_string_pool::RhinoStringPool,
+    check_state,
+    js_string::JsString,
+    node::{Ast, NodeId},
+    rhino_string_pool::RhinoStringPool,
+    token::Token,
 };
 use std::{
     cmp::Ordering,
-    sync::{Arc, RwLock},
+    sync::{Arc, LazyLock, RwLock},
 };
+
+/// Rust-only (performance divergence): controls parallel local/global variable counting and
+/// collection on `&Ast` worker threads in `RenameVars` (`CLOSURE_RS_RENAME_VARS_PARALLEL=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameVarsParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+static RENAME_VARS_PARALLEL_MODE: LazyLock<RenameVarsParallelMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_RENAME_VARS_PARALLEL").as_deref() {
+            Ok("off") => RenameVarsParallelMode::Off,
+            Ok("verify") => RenameVarsParallelMode::Verify,
+            _ => RenameVarsParallelMode::On,
+        },
+    );
 
 /// RenameVars renames all the variables names into short names, to reduce code size and also to
 /// obfuscate the code.
@@ -213,25 +239,180 @@ impl RenameVars {
         self.extern_names = NodeUtil::collect_extern_variable_names(compiler, externs);
 
         // Do variable reference counting.
-        {
-            let mut reserved_names = self.reserved_names.write().unwrap();
-            let mut visitor = ProcessVars {
-                global_name_nodes: &mut self.global_name_nodes,
-                local_name_nodes: &mut self.local_name_nodes,
-                local_temp_assignments: &mut self.local_temp_assignments,
-                pseudo_name_map: &mut self.pseudo_name_map,
-                reserved_names: &mut reserved_names,
-                assignment_count: &mut self.assignment_count,
-                local_bleeding_functions: &mut self.local_bleeding_functions,
-                local_bleeding_functions_per_scope: &mut self.local_bleeding_functions_per_scope,
-                assignments: &mut self.assignments,
-                local_renaming_only: self.local_renaming_only,
-                prefer_stable_names: self.prefer_stable_names,
-            };
-            NodeTraversal::traverse(compiler, root, &mut visitor);
+        // Rust-only (performance divergence): collect per-unit variable references in parallel on
+        // `&Ast` worker threads and merge in exact traversal order, preserving `order_of_occurrence`
+        // and local temporary indices.
+        let mode = *RENAME_VARS_PARALLEL_MODE;
+        let can_parallel = mode != RenameVarsParallelMode::Off
+            && (root.is_root(compiler) || root.is_script(compiler));
+        if can_parallel {
+            let units = collect_rename_vars_units(&compiler.ast, root);
+            let batches = pack_rename_vars_batches(&compiler.ast, &units);
+            let threads = parallel_parse::parallel_thread_count(batches.len(), 1, 8);
+            if mode == RenameVarsParallelMode::Verify {
+                let global_vars = collect_global_var_names(compiler, root);
+                let may_contain_synthetic_blocks = compiler
+                    .get_options_opt()
+                    .is_none_or(|options| options.get_synthetic_block_start_marker().is_some());
+                let parallel_events = run_parallel_process_vars(
+                    &compiler.ast,
+                    compiler.get_coding_convention(),
+                    &global_vars,
+                    &batches,
+                    threads.max(2),
+                    self.local_renaming_only,
+                    self.prefer_stable_names,
+                    self.pseudo_name_map.is_some(),
+                    may_contain_synthetic_blocks,
+                );
+                // Run serial traversal first (with O(1) offset verification against Java's
+                // `get_local_var_index`) so the authoritative state & any de-uniquify AST edits
+                // are produced by the serial reference implementation.
+                let mut serial_deuniquify = Vec::new();
+                {
+                    let mut reserved_names = self.reserved_names.write().unwrap();
+                    let mut p_reserved = reserved_names.clone();
+                    let mut visitor = ProcessVars {
+                        global_name_nodes: &mut self.global_name_nodes,
+                        local_name_nodes: &mut self.local_name_nodes,
+                        local_temp_assignments: &mut self.local_temp_assignments,
+                        pseudo_name_map: &mut self.pseudo_name_map,
+                        reserved_names: &mut reserved_names,
+                        assignment_count: &mut self.assignment_count,
+                        local_bleeding_functions: &mut self.local_bleeding_functions,
+                        local_bleeding_functions_per_scope: &mut self
+                            .local_bleeding_functions_per_scope,
+                        assignments: &mut self.assignments,
+                        local_renaming_only: self.local_renaming_only,
+                        prefer_stable_names: self.prefer_stable_names,
+                        scope_stack: Vec::new(),
+                        verify_offsets: true,
+                        deuniquified_for_verify: Some(&mut serial_deuniquify),
+                    };
+                    NodeTraversal::traverse(compiler, root, &mut visitor);
 
-            // Make sure that new names don't overlap with extern names.
-            reserved_names.extend(self.extern_names.iter().cloned());
+                    // Verify parallel worker output matches serial bit-for-bit.
+                    if let Some(events) = parallel_events {
+                        let mut p_global = Vec::new();
+                        let mut p_local = Vec::new();
+                        let mut p_temp = Vec::new();
+                        let mut p_pseudo = self
+                            .pseudo_name_map
+                            .as_ref()
+                            .map(|_| IndexMap::<NodeId, JsString>::default());
+                        let mut p_count = 0i32;
+                        let mut p_assignments = IndexMap::<JsString, Assignment>::default();
+                        let mut p_deuniquify = Vec::new();
+                        merge_parallel_events(
+                            compiler,
+                            &events,
+                            &mut p_global,
+                            &mut p_local,
+                            &mut p_temp,
+                            &mut p_pseudo,
+                            &mut p_reserved,
+                            &mut p_count,
+                            &mut p_assignments,
+                            false,
+                            Some(&mut p_deuniquify),
+                        );
+                        assert_eq!(
+                            p_count, self.assignment_count,
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: assignment_count mismatch"
+                        );
+                        assert_eq!(
+                            p_global, self.global_name_nodes,
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: global_name_nodes mismatch"
+                        );
+                        assert_eq!(
+                            p_local, self.local_name_nodes,
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: local_name_nodes mismatch"
+                        );
+                        assert_eq!(
+                            p_deuniquify, serial_deuniquify,
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: deuniquify list mismatch"
+                        );
+                        assert_eq!(
+                            p_assignments.len(),
+                            self.assignments.len(),
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: assignments len mismatch"
+                        );
+                        for (i, ((pk, pa), (sk, sa))) in p_assignments
+                            .iter()
+                            .zip(self.assignments.iter())
+                            .enumerate()
+                        {
+                            assert_eq!(
+                                (
+                                    pk,
+                                    pa.is_local,
+                                    &pa.old_name,
+                                    pa.order_of_occurrence,
+                                    pa.count
+                                ),
+                                (
+                                    sk,
+                                    sa.is_local,
+                                    &sa.old_name,
+                                    sa.order_of_occurrence,
+                                    sa.count
+                                ),
+                                "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: assignment[{i}] mismatch"
+                            );
+                        }
+                        assert_eq!(
+                            p_pseudo, self.pseudo_name_map,
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: pseudo_name_map mismatch"
+                        );
+                        assert_eq!(
+                            p_reserved, *reserved_names,
+                            "CLOSURE_RS_RENAME_VARS_PARALLEL=verify: reserved_names mismatch"
+                        );
+                    }
+
+                    // Make sure that new names don't overlap with extern names.
+                    reserved_names.extend(self.extern_names.iter().cloned());
+                }
+            } else if threads >= 2 {
+                let global_vars = collect_global_var_names(compiler, root);
+                let may_contain_synthetic_blocks = compiler
+                    .get_options_opt()
+                    .is_none_or(|options| options.get_synthetic_block_start_marker().is_some());
+                if let Some(events) = run_parallel_process_vars(
+                    &compiler.ast,
+                    compiler.get_coding_convention(),
+                    &global_vars,
+                    &batches,
+                    threads,
+                    self.local_renaming_only,
+                    self.prefer_stable_names,
+                    self.pseudo_name_map.is_some(),
+                    may_contain_synthetic_blocks,
+                ) {
+                    let mut reserved_names = self.reserved_names.write().unwrap();
+                    merge_parallel_events(
+                        compiler,
+                        &events,
+                        &mut self.global_name_nodes,
+                        &mut self.local_name_nodes,
+                        &mut self.local_temp_assignments,
+                        &mut self.pseudo_name_map,
+                        &mut reserved_names,
+                        &mut self.assignment_count,
+                        &mut self.assignments,
+                        true,
+                        None,
+                    );
+                    // Make sure that new names don't overlap with extern names.
+                    reserved_names.extend(self.extern_names.iter().cloned());
+                } else {
+                    self.run_serial_process_vars(compiler, root);
+                }
+            } else {
+                self.run_serial_process_vars(compiler, root);
+            }
+        } else {
+            self.run_serial_process_vars(compiler, root);
         }
 
         // Rename vars, sorted by frequency of occurrence to minimize code size.
@@ -606,12 +787,48 @@ impl RenameVars {
         let temp_name = JsString::from(format!("{}{}", Self::LOCAL_VAR_PREFIX, index));
         Self::inc_count_ref(assignments, assignment_count, &temp_name)
     }
+
+    /// Rust-only (performance divergence): serial `ProcessVars` traversal using the O(1)
+    /// `scope_base_offset` stack (fallback for single-unit inputs or `CLOSURE_RS_RENAME_VARS_PARALLEL=off`).
+    fn run_serial_process_vars(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+        let mut reserved_names = self.reserved_names.write().unwrap();
+        let mut visitor = ProcessVars {
+            global_name_nodes: &mut self.global_name_nodes,
+            local_name_nodes: &mut self.local_name_nodes,
+            local_temp_assignments: &mut self.local_temp_assignments,
+            pseudo_name_map: &mut self.pseudo_name_map,
+            reserved_names: &mut reserved_names,
+            assignment_count: &mut self.assignment_count,
+            local_bleeding_functions: &mut self.local_bleeding_functions,
+            local_bleeding_functions_per_scope: &mut self.local_bleeding_functions_per_scope,
+            assignments: &mut self.assignments,
+            local_renaming_only: self.local_renaming_only,
+            prefer_stable_names: self.prefer_stable_names,
+            scope_stack: Vec::new(),
+            verify_offsets: false,
+            deuniquified_for_verify: None,
+        };
+        NodeTraversal::traverse(compiler, root, &mut visitor);
+
+        // Make sure that new names don't overlap with extern names.
+        reserved_names.extend(self.extern_names.iter().cloned());
+    }
 }
 
 impl CompilerPass for RenameVars {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         RenameVars::process(self, compiler, externs, root);
     }
+}
+
+/// Rust-only (performance divergence): O(1) per-scope base offset frame maintained by
+/// `ProcessVars::enter_scope` / `exit_scope` to avoid walking the scope parent chain in
+/// `get_local_var_index`.
+struct SerialScopeFrame {
+    base_offset: i32,
+    var_count: i32,
+    should_temp_rename: bool,
+    bleeding_count: i32,
 }
 
 /// Iterate through the nodes, collect all the NAME nodes that need to be renamed, and count how
@@ -643,6 +860,13 @@ struct ProcessVars<'a> {
     assignments: &'a mut IndexMap<JsString, Assignment>,
     local_renaming_only: bool,
     prefer_stable_names: bool,
+    /// Rust-only (performance divergence): active scope offset stack indexed by scope depth.
+    scope_stack: Vec<SerialScopeFrame>,
+    /// Rust-only: when true (`CLOSURE_RS_RENAME_VARS_PARALLEL=verify`), cross-check the O(1)
+    /// offset stack against Java's `get_local_var_index` on every local variable reference.
+    verify_offsets: bool,
+    /// Rust-only: records de-uniquified nodes during `verify`.
+    deuniquified_for_verify: Option<&'a mut Vec<NodeId>>,
 }
 
 impl Callback for ProcessVars<'_> {
@@ -727,6 +951,9 @@ impl Callback for ProcessVars<'_> {
                 let name = n.get_string(t);
                 let new_name = ContextualRenameInverter::get_original_name(&name);
                 if new_name != name {
+                    if let Some(log) = self.deuniquified_for_verify.as_mut() {
+                        log.push(n);
+                    }
                     n.set_string(t, new_name);
                 }
             }
@@ -749,13 +976,29 @@ impl Callback for ProcessVars<'_> {
             // Give local variables a temporary name based on the
             // variable's index in the scope to enable name reuse across
             // locals in independent scopes.
-            let index = RenameVars::get_local_var_index(
-                self.local_bleeding_functions,
-                self.local_bleeding_functions_per_scope,
-                self.prefer_stable_names,
-                t.get_compiler(),
-                var.unwrap(),
-            );
+            // Rust-only (performance divergence): O(1) lookup from `scope_stack` instead of
+            // walking the scope parent chain on every local reference.
+            let var_id = var.unwrap();
+            let index = {
+                let compiler = t.get_compiler();
+                let var_scope = var_id.get_scope(compiler);
+                let depth = var_scope.get_depth(compiler) as usize;
+                let fast_index = self.scope_stack[depth].base_offset + var_id.get_index(compiler);
+                if self.verify_offsets {
+                    let ref_index = RenameVars::get_local_var_index(
+                        self.local_bleeding_functions,
+                        self.local_bleeding_functions_per_scope,
+                        self.prefer_stable_names,
+                        compiler,
+                        var_id,
+                    );
+                    assert_eq!(
+                        fast_index, ref_index,
+                        "RenameVars O(1) scope_base_offset mismatch"
+                    );
+                }
+                fast_index
+            };
             let assign_idx = RenameVars::inc_local_temp_count(
                 self.assignments,
                 self.assignment_count,
@@ -783,29 +1026,1094 @@ impl Callback for ProcessVars<'_> {
 impl ScopedCallback for ProcessVars<'_> {
     // port: RenameVars.ProcessVars#enterScope
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
-        if t.in_global_hoist_scope() || {
-            let scope = t.get_scope();
-            !RenameVars::should_temporarily_rename_locals_in_scope(
-                self.prefer_stable_names,
-                t.get_compiler(),
-                scope,
-            )
-        } {
+        let in_global_hoist = t.in_global_hoist_scope();
+        let scope = t.get_scope();
+        let compiler = t.get_compiler();
+        let var_count = scope.get_var_count(compiler);
+        let should_temp_rename = !self.prefer_stable_names
+            || var_count <= RenameVars::MAX_LOCALS_IN_SCOPE_TO_TEMP_RENAME;
+
+        if !in_global_hoist && should_temp_rename {
+            // Rust-only (performance divergence): only a named FUNCTION expression scope can
+            // declare a bleeding function var; avoid allocating `get_var_iterable()` on every scope.
+            let root_node = scope.get_root_node(compiler);
+            if root_node.is_function(compiler)
+                && NodeUtil::is_function_expression(compiler, root_node)
+            {
+                let fn_name = root_node.get_first_child(compiler).unwrap();
+                let name_ref = fn_name.get_string_ref(compiler);
+                if !name_ref.is_empty() {
+                    let name_owned = name_ref.clone();
+                    if let Some(current) = scope.get_own_slot(compiler, &name_owned)
+                        && current.is_bleeding_function(compiler)
+                    {
+                        if let Some(parent_frame) = self.scope_stack.last_mut() {
+                            parent_frame.bleeding_count += 1;
+                        }
+                        if self.verify_offsets {
+                            self.local_bleeding_functions.insert(current);
+                            let parent = scope.get_parent(compiler).unwrap();
+                            self.local_bleeding_functions_per_scope
+                                .entry(parent)
+                                .or_default()
+                                .push(current);
+                        }
+                    }
+                }
+            }
+        }
+
+        let base_offset = if self.scope_stack.len() <= 1 {
+            0
+        } else {
+            let parent = self.scope_stack.last().unwrap();
+            parent.base_offset
+                + parent.bleeding_count
+                + if parent.should_temp_rename {
+                    parent.var_count
+                } else {
+                    0
+                }
+        };
+        self.scope_stack.push(SerialScopeFrame {
+            base_offset,
+            var_count,
+            should_temp_rename,
+            bleeding_count: 0,
+        });
+    }
+
+    // port: RenameVars.ProcessVars#exitScope
+    fn exit_scope(&mut self, _t: &mut NodeTraversal<'_>) {
+        self.scope_stack.pop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rust-only (performance divergence): parallel ProcessVars on `&Ast` workers.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum RenameVarEvent {
+    Reserve(NodeId),
+    Deuniquify(NodeId),
+    LocalTemp { node: NodeId, temp_index: i32 },
+    Named(NodeId),
+    PseudoOnly(NodeId),
+}
+
+struct RenameVarsBatch {
+    units: Vec<NodeId>,
+    weight: u64,
+}
+
+fn collect_global_var_names(compiler: &mut AbstractCompiler, root: NodeId) -> LookupSet<JsString> {
+    let global_scope = SyntacticScopeCreator::new().create_scope(compiler, root, None);
+    let arena = ScopeArena::read(compiler);
+    let vars = &arena.scopes[global_scope.index()].abstract_scope.vars;
+    let mut names = LookupSet::with_capacity(vars.len());
+    for (name, _) in vars.iter() {
+        names.insert(name.clone());
+    }
+    names
+}
+
+/// Collects top-level units under `root` whose local scopes are independent of one another:
+/// each child statement of every non-module `SCRIPT`, and each `MODULE_BODY` as a whole unit
+/// (since sibling statements inside a `MODULE_BODY` share the module's local bleeding count).
+fn collect_rename_vars_units(ast: &Ast, root: NodeId) -> Vec<NodeId> {
+    fn push_children(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            out.push(c);
+            child = c.get_next(ast);
+        }
+    }
+    let mut units = Vec::new();
+    if root.is_root(ast) {
+        let mut child = root.get_first_child(ast);
+        while let Some(c) = child {
+            if c.is_script(ast) {
+                push_children(ast, c, &mut units);
+            } else {
+                units.push(c);
+            }
+            child = c.get_next(ast);
+        }
+    } else if root.is_script(ast) {
+        push_children(ast, root, &mut units);
+    }
+    units
+}
+
+fn pack_rename_vars_batches(ast: &Ast, units: &[NodeId]) -> Vec<RenameVarsBatch> {
+    const TARGET_WEIGHT: u64 = 4096;
+    const MAX_UNITS_PER_BATCH: usize = 64;
+    let mut batches = Vec::new();
+    let mut current_units = Vec::new();
+    let mut current_weight = 0u64;
+    for &unit in units {
+        let w = (unit.get_length(ast).max(64)) as u64;
+        if !current_units.is_empty()
+            && (current_weight + w > TARGET_WEIGHT || current_units.len() >= MAX_UNITS_PER_BATCH)
+        {
+            batches.push(RenameVarsBatch {
+                units: std::mem::take(&mut current_units),
+                weight: current_weight,
+            });
+            current_weight = 0;
+        }
+        current_units.push(unit);
+        current_weight += w;
+        if current_weight >= TARGET_WEIGHT {
+            batches.push(RenameVarsBatch {
+                units: std::mem::take(&mut current_units),
+                weight: current_weight,
+            });
+            current_weight = 0;
+        }
+    }
+    if !current_units.is_empty() {
+        batches.push(RenameVarsBatch {
+            units: current_units,
+            weight: current_weight,
+        });
+    }
+    batches
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_process_vars(
+    ast: &Ast,
+    coding_convention: &dyn CodingConvention,
+    global_vars: &LookupSet<JsString>,
+    batches: &[RenameVarsBatch],
+    threads: usize,
+    local_renaming_only: bool,
+    prefer_stable_names: bool,
+    generate_pseudo_names: bool,
+    may_contain_synthetic_blocks: bool,
+) -> Option<Vec<RenameVarEvent>> {
+    if batches.is_empty() {
+        return Some(Vec::new());
+    }
+    // Schedule heaviest batches first so long functions/modules start immediately while merging
+    // back in exact `0..batches.len()` source order.
+    let mut order: Vec<usize> = (0..batches.len()).collect();
+    order.sort_by(|&a, &b| batches[b].weight.cmp(&batches[a].weight));
+
+    let results = parallel_parse::run_scoped_indexed(
+        "closure-rename-vars",
+        threads,
+        &order,
+        |_, &batch_idx| {
+            let batch = &batches[batch_idx];
+            Some((
+                batch_idx,
+                parallel_parse::catch_unwind_quietly(|| {
+                    let mut worker = WorkerProcessVars {
+                        ast,
+                        coding_convention,
+                        global_vars,
+                        local_renaming_only,
+                        prefer_stable_names,
+                        generate_pseudo_names,
+                        may_contain_synthetic_blocks,
+                        in_local_hoist: false,
+                        frames: Vec::new(),
+                        events: Vec::new(),
+                    };
+                    for &unit in &batch.units {
+                        let parent = unit.get_parent(ast);
+                        worker.traverse_node(unit, parent);
+                    }
+                    worker.events
+                }),
+            ))
+        },
+    );
+
+    let mut ordered: Vec<Option<Vec<RenameVarEvent>>> = (0..batches.len()).map(|_| None).collect();
+    let mut total_events = 0usize;
+    for (_, (batch_idx, events)) in results.into_iter().flatten() {
+        let events = events?;
+        total_events += events.len();
+        ordered[batch_idx] = Some(events);
+    }
+    let mut merged = Vec::with_capacity(total_events);
+    for chunk in ordered {
+        merged.extend(chunk?);
+    }
+    Some(merged)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_parallel_events(
+    compiler: &mut AbstractCompiler,
+    events: &[RenameVarEvent],
+    global_name_nodes: &mut Vec<(NodeId, u32)>,
+    local_name_nodes: &mut Vec<(NodeId, u32)>,
+    local_temp_assignments: &mut Vec<Option<usize>>,
+    pseudo_name_map: &mut Option<IndexMap<NodeId, JsString>>,
+    reserved_names: &mut IndexSet<JsString>,
+    assignment_count: &mut i32,
+    assignments: &mut IndexMap<JsString, Assignment>,
+    apply_deuniquify: bool,
+    mut deuniquified_log: Option<&mut Vec<NodeId>>,
+) {
+    for &event in events {
+        match event {
+            RenameVarEvent::Reserve(n) => {
+                let name = n.get_string_ref(compiler);
+                if !reserved_names.contains(name) {
+                    reserved_names.insert(name.clone());
+                }
+            }
+            RenameVarEvent::Deuniquify(n) => {
+                if let Some(log) = deuniquified_log.as_mut() {
+                    log.push(n);
+                }
+                if apply_deuniquify {
+                    let name = n.get_string(compiler);
+                    let new_name = ContextualRenameInverter::get_original_name(&name);
+                    if new_name != name {
+                        n.set_string(compiler, new_name);
+                    }
+                }
+            }
+            RenameVarEvent::LocalTemp { node, temp_index } => {
+                if let Some(pseudo) = pseudo_name_map.as_mut() {
+                    RenameVars::record_pseudo_name(pseudo, compiler, node);
+                }
+                let assign_idx = RenameVars::inc_local_temp_count(
+                    assignments,
+                    assignment_count,
+                    local_temp_assignments,
+                    temp_index,
+                );
+                local_name_nodes.push((node, assign_idx as u32));
+            }
+            RenameVarEvent::Named(node) => {
+                if let Some(pseudo) = pseudo_name_map.as_mut() {
+                    RenameVars::record_pseudo_name(pseudo, compiler, node);
+                }
+                let assign_idx = RenameVars::inc_count_ref(
+                    assignments,
+                    assignment_count,
+                    node.get_string_ref(compiler),
+                );
+                global_name_nodes.push((node, assign_idx as u32));
+            }
+            RenameVarEvent::PseudoOnly(node) => {
+                if let Some(pseudo) = pseudo_name_map.as_mut() {
+                    RenameVars::record_pseudo_name(pseudo, compiler, node);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WorkerVar {
+    index: i32,
+    is_param: bool,
+    is_bleeding: bool,
+}
+
+enum WorkerVarTable {
+    Small(Vec<(JsString, WorkerVar)>),
+    Large(LookupMap<JsString, WorkerVar>),
+}
+
+impl WorkerVarTable {
+    const LARGE_THRESHOLD: usize = 12;
+
+    fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(v) => v.len(),
+            Self::Large(m) => m.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &JsString) -> Option<WorkerVar> {
+        match self {
+            Self::Small(v) => v.iter().find(|(k, _)| k == name).map(|(_, var)| *var),
+            Self::Large(m) => m.get(name).copied(),
+        }
+    }
+
+    fn insert(&mut self, name: JsString, var: WorkerVar) {
+        match self {
+            Self::Small(v) => {
+                if v.len() >= Self::LARGE_THRESHOLD {
+                    let mut map = LookupMap::with_capacity(v.len() * 2);
+                    for (k, val) in v.drain(..) {
+                        map.insert(k, val);
+                    }
+                    map.insert(name, var);
+                    *self = Self::Large(map);
+                } else {
+                    v.push((name, var));
+                }
+            }
+            Self::Large(m) => {
+                m.insert(name, var);
+            }
+        }
+    }
+}
+
+const IMPLICIT_ARGUMENTS: u8 = 1 << 0;
+const IMPLICIT_EXPORTS: u8 = 1 << 1;
+const IMPLICIT_SUPER: u8 = 1 << 2;
+const IMPLICIT_THIS: u8 = 1 << 3;
+
+#[inline]
+fn implicit_mask(ast: &Ast, root: NodeId) -> u8 {
+    let mut mask = 0u8;
+    if view_is_made_by_scope(ast, root, ImplicitVar::ARGUMENTS) {
+        mask |= IMPLICIT_ARGUMENTS;
+    }
+    if view_is_made_by_scope(ast, root, ImplicitVar::EXPORTS) {
+        mask |= IMPLICIT_EXPORTS;
+    }
+    if view_is_made_by_scope(ast, root, ImplicitVar::SUPER) {
+        mask |= IMPLICIT_SUPER;
+    }
+    if view_is_made_by_scope(ast, root, ImplicitVar::THIS) {
+        mask |= IMPLICIT_THIS;
+    }
+    mask
+}
+
+#[inline]
+fn implicit_bit(iv: ImplicitVar) -> u8 {
+    match iv {
+        ImplicitVar::ARGUMENTS => IMPLICIT_ARGUMENTS,
+        ImplicitVar::EXPORTS => IMPLICIT_EXPORTS,
+        ImplicitVar::SUPER => IMPLICIT_SUPER,
+        ImplicitVar::THIS => IMPLICIT_THIS,
+    }
+}
+
+#[inline]
+fn name_bloom_bit(name: &JsString) -> u64 {
+    1u64 << (name.hash_code() as u32 & 63)
+}
+
+struct WorkerScopeFrame {
+    vars: WorkerVarTable,
+    name_bits: u64,
+    implicit_bits: u8,
+    is_function_scope: bool,
+    base_offset: i32,
+    var_count: i32,
+    should_temp_rename: bool,
+    bleeding_count: i32,
+}
+
+#[derive(Clone, Copy)]
+enum WorkerResolvedVar {
+    Global,
+    Local {
+        is_arguments: bool,
+        is_bleeding: bool,
+        parent_is_local: bool,
+        should_temp_rename: bool,
+        temp_index: i32,
+    },
+}
+
+struct WorkerProcessVars<'a> {
+    ast: &'a Ast,
+    coding_convention: &'a dyn CodingConvention,
+    global_vars: &'a LookupSet<JsString>,
+    local_renaming_only: bool,
+    prefer_stable_names: bool,
+    generate_pseudo_names: bool,
+    may_contain_synthetic_blocks: bool,
+    in_local_hoist: bool,
+    frames: Vec<WorkerScopeFrame>,
+    events: Vec<RenameVarEvent>,
+}
+
+impl<'a> WorkerProcessVars<'a> {
+    #[inline]
+    fn creates_block_scope(&self, n: NodeId) -> bool {
+        match n.get_token(self.ast) {
+            Token::BLOCK => {
+                if self.may_contain_synthetic_blocks && n.is_synthetic_block(self.ast) {
+                    return false;
+                }
+                n.get_parent(self.ast).is_some_and(|parent| {
+                    !NodeUtil::is_switch_case(self.ast, parent) && !parent.is_catch(self.ast)
+                })
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY
+            | Token::CLASS => true,
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn declare_worker_var(
+        &self,
+        vars: &mut WorkerVarTable,
+        name_bits: &mut u64,
+        implicit_bits: u8,
+        is_fn_scope: bool,
+        is_fn_block: bool,
+        parent_frame: Option<&WorkerScopeFrame>,
+        name_node: NodeId,
+        is_param: bool,
+        is_bleeding: bool,
+    ) -> bool {
+        let name = name_node.get_string_ref(self.ast);
+        if (is_fn_scope || is_fn_block) && name == "arguments" {
+            return false;
+        }
+        if let Some(iv) = ImplicitVar::of(name)
+            && implicit_bits & implicit_bit(iv) != 0
+        {
+            return false;
+        }
+        let bit = name_bloom_bit(name);
+        if *name_bits & bit != 0 && vars.get(name).is_some() {
+            return false;
+        }
+        if is_fn_block
+            && let Some(parent) = parent_frame
+            && parent.name_bits & bit != 0
+            && parent.vars.get(name).is_some_and(|v| v.is_param)
+        {
+            return false;
+        }
+        let index = vars.len() as i32;
+        vars.insert(
+            name.clone(),
+            WorkerVar {
+                index,
+                is_param,
+                is_bleeding,
+            },
+        );
+        *name_bits |= bit;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn declare_lhs(
+        &self,
+        vars: &mut WorkerVarTable,
+        name_bits: &mut u64,
+        implicit_bits: u8,
+        is_fn_scope: bool,
+        is_fn_block: bool,
+        parent_frame: Option<&WorkerScopeFrame>,
+        n: NodeId,
+        is_param: bool,
+    ) {
+        if n.has_one_child(self.ast) && n.get_first_child(self.ast).unwrap().is_name(self.ast) {
+            let name_node = n.get_first_child(self.ast).unwrap();
+            self.declare_worker_var(
+                vars,
+                name_bits,
+                implicit_bits,
+                is_fn_scope,
+                is_fn_block,
+                parent_frame,
+                name_node,
+                is_param,
+                false,
+            );
+        } else {
+            NodeUtil::visit_lhs_nodes_in_node_readonly(self.ast, n, &mut |lhs| {
+                self.declare_worker_var(
+                    vars,
+                    name_bits,
+                    implicit_bits,
+                    is_fn_scope,
+                    is_fn_block,
+                    parent_frame,
+                    lhs,
+                    is_param,
+                    false,
+                );
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_vars(
+        &self,
+        vars: &mut WorkerVarTable,
+        name_bits: &mut u64,
+        implicit_bits: u8,
+        scope_root: NodeId,
+        is_fn_block: bool,
+        parent_frame: Option<&WorkerScopeFrame>,
+        n: NodeId,
+        hoist: bool,
+        block: bool,
+    ) {
+        match n.get_token(self.ast) {
+            Token::VAR => {
+                if hoist {
+                    self.declare_lhs(
+                        vars,
+                        name_bits,
+                        implicit_bits,
+                        false,
+                        is_fn_block,
+                        parent_frame,
+                        n,
+                        false,
+                    );
+                }
+                return;
+            }
+            Token::LET | Token::CONST => {
+                if block {
+                    self.declare_lhs(
+                        vars,
+                        name_bits,
+                        implicit_bits,
+                        false,
+                        is_fn_block,
+                        parent_frame,
+                        n,
+                        false,
+                    );
+                }
+                return;
+            }
+            Token::IMPORT => {
+                if hoist {
+                    self.declare_lhs(
+                        vars,
+                        name_bits,
+                        implicit_bits,
+                        false,
+                        is_fn_block,
+                        parent_frame,
+                        n,
+                        false,
+                    );
+                }
+                return;
+            }
+            Token::EXPORT => {
+                let decl = n.get_first_child(self.ast).unwrap();
+                self.scan_vars(
+                    vars,
+                    name_bits,
+                    implicit_bits,
+                    scope_root,
+                    is_fn_block,
+                    parent_frame,
+                    decl,
+                    hoist,
+                    block,
+                );
+                return;
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(self.ast, n) || !block {
+                    return;
+                }
+                let fn_name = n.get_first_child(self.ast).unwrap();
+                if fn_name.get_string_ref(self.ast).is_empty() {
+                    return;
+                }
+                self.declare_worker_var(
+                    vars,
+                    name_bits,
+                    implicit_bits,
+                    false,
+                    is_fn_block,
+                    parent_frame,
+                    fn_name,
+                    false,
+                    false,
+                );
+                return;
+            }
+            Token::CLASS => {
+                if NodeUtil::is_class_expression(self.ast, n) || !block {
+                    return;
+                }
+                let class_name = n.get_first_child(self.ast).unwrap();
+                if class_name.get_string_ref(self.ast).is_empty() {
+                    return;
+                }
+                self.declare_worker_var(
+                    vars,
+                    name_bits,
+                    implicit_bits,
+                    false,
+                    is_fn_block,
+                    parent_frame,
+                    class_name,
+                    false,
+                    false,
+                );
+                return;
+            }
+            Token::CATCH => {
+                if block {
+                    self.declare_lhs(
+                        vars,
+                        name_bits,
+                        implicit_bits,
+                        false,
+                        is_fn_block,
+                        parent_frame,
+                        n,
+                        false,
+                    );
+                }
+                let body = n.get_second_child(self.ast).unwrap();
+                self.scan_vars(
+                    vars,
+                    name_bits,
+                    implicit_bits,
+                    scope_root,
+                    is_fn_block,
+                    parent_frame,
+                    body,
+                    hoist,
+                    block,
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let is_block_start = block && n == scope_root;
+        let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(self.ast, n);
+        if entering_new_block && !hoist {
             return;
         }
-        let scope = t.get_scope();
-        for current in scope.get_var_iterable(t.get_compiler()) {
-            if current.is_bleeding_function(t.get_compiler()) {
-                self.local_bleeding_functions.insert(current);
-                let parent = scope.get_parent(t.get_compiler()).unwrap();
-                self.local_bleeding_functions_per_scope
-                    .entry(parent)
-                    .or_default()
-                    .push(current);
+        if NodeUtil::is_shallow_statement_tree(self.ast, Some(n)) {
+            let child_block = if entering_new_block { false } else { block };
+            let mut child = n.get_first_child(self.ast);
+            while let Some(c) = child {
+                self.scan_vars(
+                    vars,
+                    name_bits,
+                    implicit_bits,
+                    scope_root,
+                    is_fn_block,
+                    parent_frame,
+                    c,
+                    hoist,
+                    child_block,
+                );
+                child = c.get_next(self.ast);
             }
         }
     }
 
-    // port: RenameVars.ProcessVars#exitScope
-    fn exit_scope(&mut self, _t: &mut NodeTraversal<'_>) {}
+    fn push_scope(&mut self, root: NodeId) {
+        let mut vars = WorkerVarTable::new();
+        let mut name_bits = 0u64;
+        let implicit_bits = implicit_mask(self.ast, root);
+        let mut is_function_scope = false;
+        let mut has_bleeding = false;
+
+        match root.get_token(self.ast) {
+            Token::FUNCTION => {
+                is_function_scope = true;
+                let fn_name = root.get_first_child(self.ast).unwrap();
+                let args = fn_name.get_next(self.ast).unwrap();
+                self.declare_lhs(
+                    &mut vars,
+                    &mut name_bits,
+                    implicit_bits,
+                    true,
+                    false,
+                    None,
+                    args,
+                    true,
+                );
+                if !fn_name.get_string_ref(self.ast).is_empty()
+                    && NodeUtil::is_function_expression(self.ast, root)
+                    && self.declare_worker_var(
+                        &mut vars,
+                        &mut name_bits,
+                        implicit_bits,
+                        true,
+                        false,
+                        None,
+                        fn_name,
+                        false,
+                        true,
+                    )
+                {
+                    has_bleeding = true;
+                }
+            }
+            Token::CLASS => {
+                let class_name = root.get_first_child(self.ast).unwrap();
+                if !class_name.is_empty(self.ast) && NodeUtil::is_class_expression(self.ast, root) {
+                    self.declare_worker_var(
+                        &mut vars,
+                        &mut name_bits,
+                        implicit_bits,
+                        false,
+                        false,
+                        None,
+                        class_name,
+                        false,
+                        false,
+                    );
+                }
+            }
+            Token::MODULE_BODY => {
+                self.scan_vars(
+                    &mut vars,
+                    &mut name_bits,
+                    implicit_bits,
+                    root,
+                    false,
+                    None,
+                    root,
+                    true,
+                    true,
+                );
+            }
+            Token::FOR
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::FOR_IN
+            | Token::SWITCH_BODY => {
+                self.scan_vars(
+                    &mut vars,
+                    &mut name_bits,
+                    implicit_bits,
+                    root,
+                    false,
+                    None,
+                    root,
+                    false,
+                    true,
+                );
+            }
+            Token::BLOCK => {
+                let is_fn_block = NodeUtil::is_function_block(self.ast, root);
+                let is_static_block = NodeUtil::is_class_static_block(self.ast, root);
+                let hoist = is_fn_block || is_static_block;
+                let parent_frame = self.frames.last();
+                self.scan_vars(
+                    &mut vars,
+                    &mut name_bits,
+                    implicit_bits,
+                    root,
+                    is_fn_block,
+                    parent_frame,
+                    root,
+                    hoist,
+                    true,
+                );
+            }
+            Token::COMPUTED_FIELD_DEF | Token::MEMBER_FIELD_DEF => {}
+            other => panic!("Illegal worker scope root: {other}"),
+        }
+
+        let var_count = vars.len() as i32;
+        let should_temp_rename = !self.prefer_stable_names
+            || var_count <= RenameVars::MAX_LOCALS_IN_SCOPE_TO_TEMP_RENAME;
+
+        if self.in_local_hoist
+            && should_temp_rename
+            && has_bleeding
+            && let Some(parent) = self.frames.last_mut()
+        {
+            parent.bleeding_count += 1;
+        }
+
+        let base_offset = match self.frames.last() {
+            None => 0,
+            Some(parent) => {
+                parent.base_offset
+                    + parent.bleeding_count
+                    + if parent.should_temp_rename {
+                        parent.var_count
+                    } else {
+                        0
+                    }
+            }
+        };
+
+        self.frames.push(WorkerScopeFrame {
+            vars,
+            name_bits,
+            implicit_bits,
+            is_function_scope,
+            base_offset,
+            var_count,
+            should_temp_rename,
+            bleeding_count: 0,
+        });
+    }
+
+    #[inline]
+    fn pop_scope(&mut self) {
+        self.frames.pop();
+    }
+
+    #[inline]
+    fn resolve(&self, name: &JsString) -> Option<WorkerResolvedVar> {
+        let bit = name_bloom_bit(name);
+        let implicit = ImplicitVar::of(name);
+        let imp_bit = implicit.map(implicit_bit).unwrap_or(0);
+        for idx in (0..self.frames.len()).rev() {
+            let frame = &self.frames[idx];
+            if frame.name_bits & bit != 0
+                && let Some(var) = frame.vars.get(name)
+            {
+                return Some(WorkerResolvedVar::Local {
+                    is_arguments: false,
+                    is_bleeding: var.is_bleeding,
+                    parent_is_local: idx > 0,
+                    should_temp_rename: frame.should_temp_rename,
+                    temp_index: frame.base_offset + var.index,
+                });
+            }
+            if imp_bit != 0 && frame.implicit_bits & imp_bit != 0 {
+                let is_arguments =
+                    implicit == Some(ImplicitVar::ARGUMENTS) && frame.is_function_scope;
+                return Some(WorkerResolvedVar::Local {
+                    is_arguments,
+                    is_bleeding: false,
+                    parent_is_local: idx > 0,
+                    should_temp_rename: frame.should_temp_rename,
+                    temp_index: frame.base_offset - 1,
+                });
+            }
+        }
+        if self.global_vars.contains(name) {
+            Some(WorkerResolvedVar::Global)
+        } else {
+            None
+        }
+    }
+
+    fn visit_name(&mut self, n: NodeId, parent: Option<NodeId>) {
+        let name = n.get_string_ref(self.ast);
+        if name.is_empty() {
+            return;
+        }
+        let parent = parent.unwrap();
+        if parent.is_import_spec(self.ast)
+            && parent.has_two_children(self.ast)
+            && parent.get_first_child(self.ast) == Some(n)
+        {
+            return;
+        }
+
+        let resolved = self.resolve(name);
+        let local = matches!(
+            resolved,
+            Some(WorkerResolvedVar::Local {
+                parent_is_local,
+                is_bleeding,
+                ..
+            }) if parent_is_local || !is_bleeding
+        );
+
+        if matches!(
+            resolved,
+            Some(WorkerResolvedVar::Local {
+                is_arguments: true,
+                ..
+            })
+        ) {
+            self.events.push(RenameVarEvent::Reserve(n));
+            return;
+        }
+
+        if !local && self.local_renaming_only {
+            self.events.push(RenameVarEvent::Reserve(n));
+            return;
+        }
+
+        if self.coding_convention.is_exported(name, local) {
+            if local {
+                let new_name = ContextualRenameInverter::get_original_name(name);
+                if new_name != *name {
+                    self.events.push(RenameVarEvent::Deuniquify(n));
+                }
+            }
+            return;
+        }
+
+        match resolved {
+            Some(WorkerResolvedVar::Local {
+                should_temp_rename: true,
+                temp_index,
+                ..
+            }) if local => {
+                self.events.push(RenameVarEvent::LocalTemp {
+                    node: n,
+                    temp_index,
+                });
+            }
+            Some(_) => {
+                self.events.push(RenameVarEvent::Named(n));
+            }
+            None => {
+                if self.generate_pseudo_names {
+                    self.events.push(RenameVarEvent::PseudoOnly(n));
+                }
+            }
+        }
+    }
+
+    fn traverse_node(&mut self, n: NodeId, parent: Option<NodeId>) {
+        let token = n.get_token(self.ast);
+        match token {
+            Token::NAME | Token::IMPORT_STAR => {
+                let mut child = n.get_first_child(self.ast);
+                while let Some(c) = child {
+                    self.traverse_node(c, Some(n));
+                    child = c.get_next(self.ast);
+                }
+                self.visit_name(n, parent);
+                return;
+            }
+            Token::FUNCTION => {
+                let fn_name = n.get_first_child(self.ast).unwrap();
+                let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(self.ast, n);
+                if is_fn_decl {
+                    self.traverse_node(fn_name, Some(n));
+                }
+                let prev_hoist = self.in_local_hoist;
+                self.in_local_hoist = true;
+                self.push_scope(n);
+                if !is_fn_decl {
+                    self.traverse_node(fn_name, Some(n));
+                }
+                let args = fn_name.get_next(self.ast).unwrap();
+                let body = args.get_next(self.ast).unwrap();
+                self.traverse_node(args, Some(n));
+                self.traverse_node(body, Some(n));
+                self.pop_scope();
+                self.in_local_hoist = prev_hoist;
+                return;
+            }
+            Token::MODULE_BODY => {
+                let prev_hoist = self.in_local_hoist;
+                self.in_local_hoist = true;
+                self.push_scope(n);
+                let mut child = n.get_first_child(self.ast);
+                while let Some(c) = child {
+                    self.traverse_node(c, Some(n));
+                    child = c.get_next(self.ast);
+                }
+                self.pop_scope();
+                self.in_local_hoist = prev_hoist;
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(self.ast).unwrap();
+                let extends_clause = class_name.get_next(self.ast).unwrap();
+                let body = extends_clause.get_next(self.ast).unwrap();
+                let is_class_expr = NodeUtil::is_class_expression(self.ast, n);
+                self.traverse_node(extends_clause, Some(n));
+                if !is_class_expr {
+                    self.traverse_node(class_name, Some(n));
+                }
+                self.push_scope(n);
+                if is_class_expr {
+                    self.traverse_node(class_name, Some(n));
+                }
+                self.traverse_node(body, Some(n));
+                self.pop_scope();
+                return;
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(self.ast);
+                while let Some(c) = child {
+                    if c.is_computed_prop(self.ast) || c.is_computed_field_def(self.ast) {
+                        self.traverse_node(c.get_first_child(self.ast).unwrap(), Some(c));
+                    }
+                    child = c.get_next(self.ast);
+                }
+                let mut child = n.get_first_child(self.ast);
+                while let Some(c) = child {
+                    match c.get_token(self.ast) {
+                        Token::COMPUTED_PROP => {
+                            self.traverse_node(c.get_last_child(self.ast).unwrap(), Some(c));
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            let prev_hoist = self.in_local_hoist;
+                            self.in_local_hoist = true;
+                            self.push_scope(c);
+                            if c.has_two_children(self.ast) {
+                                self.traverse_node(c.get_last_child(self.ast).unwrap(), Some(c));
+                            }
+                            self.pop_scope();
+                            self.in_local_hoist = prev_hoist;
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            let prev_hoist = self.in_local_hoist;
+                            self.in_local_hoist = true;
+                            self.push_scope(c);
+                            self.traverse_node(c, Some(n));
+                            self.pop_scope();
+                            self.in_local_hoist = prev_hoist;
+                        }
+                        Token::BLOCK
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_VARIABLE_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => {
+                            self.traverse_node(c, Some(n));
+                        }
+                        other => panic!("Invalid class member: {other}"),
+                    }
+                    child = c.get_next(self.ast);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let creates_scope = matches!(
+            token,
+            Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY
+        ) && self.creates_block_scope(n);
+        let prev_hoist = self.in_local_hoist;
+        if creates_scope {
+            self.push_scope(n);
+            if NodeUtil::is_class_static_block(self.ast, n) {
+                self.in_local_hoist = true;
+            }
+        }
+        let mut child = n.get_first_child(self.ast);
+        while let Some(c) = child {
+            self.traverse_node(c, Some(n));
+            child = c.get_next(self.ast);
+        }
+        if creates_scope {
+            self.pop_scope();
+            self.in_local_hoist = prev_hoist;
+        }
+    }
 }

@@ -179,6 +179,9 @@ pub struct Compiler {
     /// What StrictModeCheck's traversal found out for the check passes after it
     /// (`strict_mode_check::CheckLookahead`).
     pub(crate) check_lookahead: Option<crate::strict_mode_check::CheckLookahead>,
+    /// Rust-only (performance divergence): `JSCOMPILER_PRESERVE` calls injected by
+    /// `CheckSideEffects::protect_side_effects`, for `StripProtection`.
+    pub(crate) side_effect_protections: Option<crate::check_side_effects::SideEffectProtections>,
     accessor_summary: Option<Arc<crate::accessor_summary::AccessorSummary>>,
     unique_name_id: Arc<std::sync::atomic::AtomicI32>,
     unique_id_supplier: crate::unique_id_supplier::UniqueIdSupplier,
@@ -341,6 +344,7 @@ impl Compiler {
             fsiv_unit_cache: Default::default(),
             infer_consts_handoff: None,
             check_lookahead: None,
+            side_effect_protections: None,
             accessor_summary: None,
             unique_name_id: Arc::new(std::sync::atomic::AtomicI32::new(0)),
             unique_id_supplier: crate::unique_id_supplier::UniqueIdSupplier::default(),
@@ -1621,6 +1625,7 @@ impl Compiler {
         self.fsiv_unit_cache = Default::default();
         self.infer_consts_handoff = None;
         self.check_lookahead = None;
+        self.side_effect_protections = None;
         self.extern_and_js_root = Some(IR::root(self, &[externs, js]));
     }
     // port: Compiler#getChunkGraph
@@ -6425,6 +6430,7 @@ impl Compiler {
         self.fsiv_unit_cache = Default::default();
         self.infer_consts_handoff = None;
         self.check_lookahead = None;
+        self.side_effect_protections = None;
         self.js_root = Some(js_root);
         self.inputs_by_id.clear();
         self.excerpt_provider.files.lock().unwrap().clear();

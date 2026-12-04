@@ -293,9 +293,11 @@ pub(crate) struct InlineVarsCleanCache {
     /// and reference NAME nodes (`MotionMemo`).
     pub(crate) motion_memos: LookupMap<(NodeId, NodeId), MotionMemo>,
     /// Rust-only (performance divergence): functions in which no scope exit inlined a variable or
-    /// looked up a variable declared outside them, in `Mode::ALL` (`InliningBehavior::
-    /// clean_subtree_cache`).
+    /// looked up a variable declared outside them (`InliningBehavior::clean_subtree_cache`).
     pub(crate) clean_subtrees: KeptCleanSubtrees,
+    /// Rust-only (performance divergence): whether `clean_subtrees` has already completed its
+    /// initial full-tree leaf-screen precompute pass for the current `InlineVarsEnvKey`.
+    pub(crate) clean_subtrees_seeded: bool,
     /// Rust-only (performance divergence): per mode, how many var experts the last run made,
     /// which the next run of that mode reserves (only capacity depends on it; kept when the
     /// cache is cleared).
@@ -315,6 +317,7 @@ impl InlineVarsCleanCache {
         self.clean_locals_only_global_fns.clear();
         self.motion_memos.clear();
         self.clean_subtrees.clear();
+        self.clean_subtrees_seeded = false;
     }
 }
 
@@ -591,7 +594,7 @@ impl Behavior for InliningBehavior {
     }
 
     fn use_inline_vars_clean_cache(&self) -> bool {
-        self.use_cache
+        self.use_cache && !crate::reference_collector::clean_subtrees_enabled()
     }
 
     // Rust-only (performance divergence): in `Mode::ALL` the filter accepts every variable. At a
@@ -606,7 +609,12 @@ impl Behavior for InliningBehavior {
     // whether the initialization's scope contains it (`can_inline`), which a reference in the
     // function never reaches.
     fn clean_subtree_cache(&self) -> Option<CacheOf> {
-        (self.use_cache && self.mode == Mode::ALL)
+        // Rust-only (performance divergence): enable clean subtree caching and leaf screening
+        // across all modes (`ALL`, `LOCALS_ONLY`, and `CONSTANTS_ONLY`). Every variable declared
+        // inside a function is local (so `LOCALS_ONLY` behaves identically to `ALL` inside a
+        // function, while `try_skip_clean_subtree` filters free outer references via `var_filter`),
+        // and `InlineVarsEnvKey::mode_tag` isolates cached entries per mode.
+        self.use_cache
             .then_some(|compiler| &mut compiler.inline_vars_clean_cache.clean_subtrees)
     }
 
@@ -615,13 +623,24 @@ impl Behavior for InliningBehavior {
     }
 
     // Rust-only (performance divergence): `leaf_screen` decides as `do_inlines_for_scope` does in
-    // `Mode::ALL`, the only mode with `clean_subtree_cache`.
+    // `Mode::ALL` / `Mode::LOCALS_ONLY`, and uses the stricter constants-only screen in
+    // `Mode::CONSTANTS_ONLY`.
     fn leaf_screen(&self) -> LeafScreen {
         if self.clean_subtree_cache().is_some() {
-            LeafScreen::InlineVariables
+            if self.mode == Mode::CONSTANTS_ONLY {
+                LeafScreen::InlineVariablesConstantsOnly
+            } else {
+                LeafScreen::InlineVariables
+            }
         } else {
             LeafScreen::None
         }
+    }
+
+    fn take_leaf_screen_seed_all(&self, compiler: &mut AbstractCompiler) -> bool {
+        let first = !compiler.inline_vars_clean_cache.clean_subtrees_seeded;
+        compiler.inline_vars_clean_cache.clean_subtrees_seeded = true;
+        first
     }
 
     fn can_skip_global_function_if_no_pending_hoist(
@@ -661,6 +680,28 @@ impl Behavior for InliningBehavior {
             && t.in_global_scope()
         {
             self.global_fn_stack.push((n, false));
+        }
+    }
+
+    fn after_visit_node(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        _parent: Option<NodeId>,
+        _added_reference: Option<&Reference>,
+    ) {
+        // Rust-only (performance divergence): if `try_skip_clean_subtree` skipped a top-level
+        // function in `Mode::LOCALS_ONLY`, `after_exit_scope` did not run; pop and record it here.
+        if self.global_fn_stack.last().is_some_and(|&(f, _)| f == n) {
+            let (fn_node, dirty) = self.global_fn_stack.pop().unwrap();
+            if self.use_cache && self.mode == Mode::LOCALS_ONLY && !dirty {
+                let compiler = t.get_compiler();
+                let fn_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+                compiler
+                    .inline_vars_clean_cache
+                    .clean_locals_only_global_fns
+                    .insert(fn_node, fn_stamp);
+            }
         }
     }
 
@@ -814,8 +855,10 @@ impl InliningBehavior {
         self.current_scope_did_inline = false;
         let scope = t.get_scope();
         let compiler = t.get_compiler();
-        let is_body_scope = self.use_cache && scope.is_function_block_scope(compiler);
-        let is_fn_scope = self.use_cache && scope.is_function_scope(compiler);
+        let track_clean_leaves =
+            self.use_cache && !crate::reference_collector::clean_subtrees_enabled();
+        let is_body_scope = track_clean_leaves && scope.is_function_block_scope(compiler);
+        let is_fn_scope = track_clean_leaves && scope.is_function_scope(compiler);
         let track_body = if is_body_scope {
             let body = scope.get_root_node(compiler);
             body.get_parent(compiler).and_then(|fn_node| {
@@ -837,7 +880,7 @@ impl InliningBehavior {
         };
         // A block scope nested in a function: what happens in it decides, with the scopes of the
         // body and of the function, whether the function is a clean leaf.
-        let nested_fn_scope = if self.use_cache && !is_body_scope && !is_fn_scope {
+        let nested_fn_scope = if track_clean_leaves && !is_body_scope && !is_fn_scope {
             Self::function_scope_around(compiler, scope)
         } else {
             None
