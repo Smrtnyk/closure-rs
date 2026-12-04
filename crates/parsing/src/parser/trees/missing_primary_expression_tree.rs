@@ -19,17 +19,16 @@
 //! Port of MissingPrimaryExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct MissingPrimaryExpressionTree {}
 
 impl MissingPrimaryExpressionTree {
     // port: MissingPrimaryExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::MISSING_PRIMARY_EXPRESSION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::MissingPrimaryExpressionTree(Box::new(Self {})),
+            ParseTreeData::MissingPrimaryExpressionTree(Self {}),
         )
     }
 }

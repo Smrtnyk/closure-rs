@@ -19,19 +19,15 @@
 //! Port of BlockTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct BlockTree {
-    pub statements: Vec<Tree>,
+    pub statements: TreeList,
 }
 
 impl BlockTree {
     // port: BlockTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, statements: Vec<Tree>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::BLOCK,
-            location,
-            ParseTreeData::BlockTree(Self { statements }),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, statements: TreeList) -> Tree {
+        arena.alloc(location, ParseTreeData::BlockTree(Self { statements }))
     }
 }

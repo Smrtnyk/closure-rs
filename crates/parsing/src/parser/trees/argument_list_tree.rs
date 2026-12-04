@@ -19,30 +19,30 @@
 //! Port of ArgumentListTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ArgumentListTree {
-    pub arguments: Vec<Tree>,
+    pub arguments: TreeList,
+    pub comma_positions: PosList,
     pub has_trailing_comma: bool,
-    pub comma_positions: Vec<SourcePosition>,
 }
 
 impl ArgumentListTree {
     // port: ArgumentListTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
-        arguments: Vec<Tree>,
+        arguments: TreeList,
         has_trailing_comma: bool,
-        comma_positions: Vec<SourcePosition>,
+        comma_positions: PosList,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::ARGUMENT_LIST,
+        arena.alloc(
             location,
-            ParseTreeData::ArgumentListTree(Box::new(Self {
+            ParseTreeData::ArgumentListTree(Self {
                 arguments,
-                has_trailing_comma,
                 comma_positions,
-            })),
+                has_trailing_comma,
+            }),
         )
     }
 }

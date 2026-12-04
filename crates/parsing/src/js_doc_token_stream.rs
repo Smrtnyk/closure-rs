@@ -19,8 +19,9 @@
 //! Port of `com.google.javascript.jscomp.parsing.JsDocTokenStream`.
 
 use closure_rhino::js_string::JsString;
+use closure_rhino::rhino_string_pool::RhinoStringPool;
 use closure_rhino::token_util::TokenUtil;
-use std::{ops::Range, sync::OnceLock};
+use std::{cell::OnceCell, ops::Range};
 
 use crate::js_doc_token::JsDocToken;
 
@@ -40,7 +41,8 @@ pub struct JsDocTokenStream {
     // something to retrieve even if an error has occurred and no
     // string is found.  Fosters one class of error, but saves lots of
     // code.
-    string: OnceLock<JsString>,
+    // Rust-only (performance divergence): `OnceCell` instead of `OnceLock` (single-threaded).
+    string: OnceCell<JsString>,
     /// Source spelling of the last text token when it needed no character normalization.
     string_range: Range<usize>,
 
@@ -90,7 +92,7 @@ impl JsDocTokenStream {
         let source_string: JsString = source_string.into();
         let source_end = source_string.length() as i32;
         Self {
-            string: OnceLock::from(JsString::default()),
+            string: OnceCell::from(JsString::default()),
             string_range: 0..0,
             string_buffer: Vec::new(),
             unget_buffer: [0; 3],
@@ -355,9 +357,138 @@ impl JsDocTokenStream {
             .clone()
     }
 
+    /// Rust-only (performance divergence): borrow the current token's UTF-16 code units directly
+    /// without materializing a `JsString`.
+    #[inline]
+    pub(crate) fn current_units(&self) -> &[u16] {
+        if let Some(s) = self.string.get() {
+            s.as_units()
+        } else {
+            &self.source_string.as_units()[self.string_range.clone()]
+        }
+    }
+
+    /// Rust-only (performance divergence): intern the current token directly from the source
+    /// slice so type names and parameter names avoid allocating a temporary `JsString`.
+    #[inline]
+    pub(crate) fn get_interned_string(&self) -> JsString {
+        if let Some(s) = self.string.get() {
+            RhinoStringPool::add_or_get(s.clone())
+        } else {
+            RhinoStringPool::add_or_get_slice(
+                &self.source_string.as_units()[self.string_range.clone()],
+            )
+        }
+    }
+
+    /// Rust-only (performance divergence): fast-skip discarded prose up to `EOL`, `EOC`, or
+    /// `EOF` by scanning the UTF-16 slice directly instead of tokenizing word-by-word.
+    pub(crate) fn skip_to_eol_or_eoc(&mut self) -> JsDocToken {
+        self.string_buffer.clear();
+        if self.unget_cursor == 1 {
+            let c = self.unget_buffer[0];
+            if c == '\n' as i32 {
+                self.unget_cursor = 0;
+                self.cursor += 1;
+                self.charno = self.get_line_offset();
+                return JsDocToken::EOL;
+            }
+            if c == EOF_CHAR {
+                self.unget_cursor = 0;
+                self.cursor += 1;
+                self.charno = self.get_line_offset();
+                return JsDocToken::EOF;
+            }
+            if self.line_end_char < 0
+                && (0..128).contains(&c)
+                && c != '\r' as i32
+                && c != '*' as i32
+            {
+                self.unget_cursor = 0;
+                self.cursor += 1;
+            }
+        }
+        if self.line_end_char < 0 && self.unget_cursor == 0 {
+            let units = self.source_string.as_units();
+            let start = self.source_cursor as usize;
+            let mut i = start;
+            while i < units.len() {
+                let ch = units[i];
+                if ch >= 128 {
+                    self.source_cursor = i as i32;
+                    self.cursor += (i - start) as i32;
+                    break;
+                }
+                if ch == u16::from(b'\n') || ch == u16::from(b'\r') {
+                    self.source_cursor = (i + 1) as i32;
+                    self.cursor += (i + 1 - start) as i32;
+                    self.line_end_char = i32::from(ch);
+                    self.charno = self.get_line_offset();
+                    return JsDocToken::EOL;
+                }
+                if ch == u16::from(b'*') && i + 1 < units.len() {
+                    let next = units[i + 1];
+                    if next == u16::from(b'/') {
+                        self.charno = (i as i32) - self.line_start;
+                        self.source_cursor = (i + 2) as i32;
+                        self.cursor += (i + 2 - start) as i32;
+                        return JsDocToken::EOC;
+                    }
+                    if next >= 128 {
+                        self.source_cursor = i as i32;
+                        self.cursor += (i - start) as i32;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if i == units.len() {
+                self.source_cursor = i as i32;
+                self.cursor += (i - start) as i32;
+                self.charno = self.get_line_offset();
+                return JsDocToken::EOF;
+            }
+        }
+        loop {
+            let token = self.get_js_doc_token();
+            if matches!(token, JsDocToken::EOL | JsDocToken::EOC | JsDocToken::EOF) {
+                return token;
+            }
+        }
+    }
+
+    /// Rust-only (performance divergence): returns true if the remaining comment body reaches
+    /// `*/` using pure ASCII without encountering any `@` annotation.
+    pub(crate) fn has_no_annotations_before_eoc(&self) -> bool {
+        for &c in &self.unget_buffer[..self.unget_cursor] {
+            if !(0..128).contains(&c) || c == '@' as i32 || c == '*' as i32 {
+                return false;
+            }
+        }
+        let units = self.source_string.as_units();
+        let mut i = self.source_cursor as usize;
+        while i < units.len() {
+            let ch = units[i];
+            if ch >= 128 || ch == u16::from(b'@') {
+                return false;
+            }
+            if ch == u16::from(b'*') && i + 1 < units.len() {
+                let next = units[i + 1];
+                if next == u16::from(b'/') {
+                    return true;
+                }
+                if next >= 128 {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
     // port: JsDocTokenStream#getStringFromBuffer
     fn finish_buffered_string(&mut self) {
-        self.string = OnceLock::from(JsString::from_slice(&self.string_buffer));
+        self.string = OnceCell::from(JsString::from_slice(&self.string_buffer));
         self.string_buffer.clear();
     }
 

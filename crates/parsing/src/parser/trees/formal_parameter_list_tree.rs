@@ -19,38 +19,38 @@
 //! Port of FormalParameterListTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct FormalParameterListTree {
-    pub parameters: Vec<Tree>,
+    pub parameters: TreeList,
+    pub comma_positions: PosList,
     pub has_trailing_comma: bool,
-    pub comma_positions: Vec<SourcePosition>,
 }
 
 impl FormalParameterListTree {
     // port: FormalParameterListTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
-        parameters: Vec<Tree>,
+        parameters: TreeList,
         has_trailing_comma: bool,
-        comma_positions: Vec<SourcePosition>,
+        comma_positions: PosList,
     ) -> Tree {
         let num_params = parameters.len() as i32;
         let num_commas = comma_positions.len() as i32;
         assert!(
             num_commas <= num_params && num_commas >= num_params - 1,
             "Unexpected # of comma and formal params.\nparams: {:?}\ncomma positions: {:?}",
-            parameters,
-            comma_positions
+            arena.tree_list(parameters),
+            arena.pos_list(comma_positions)
         );
-        ParseTree::new(
-            ParseTreeType::FORMAL_PARAMETER_LIST,
+        arena.alloc(
             location,
-            ParseTreeData::FormalParameterListTree(Box::new(Self {
+            ParseTreeData::FormalParameterListTree(Self {
                 parameters,
-                has_trailing_comma,
                 comma_positions,
-            })),
+                has_trailing_comma,
+            }),
         )
     }
 }

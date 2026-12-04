@@ -21,7 +21,7 @@ use super::*;
 
 // A production representing the expression to be evaluated and substituted
 // into a template literal. Eg: ${hello}.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct TemplateSubstitutionTree {
     pub expression: Tree,
 }
@@ -29,9 +29,8 @@ pub struct TemplateSubstitutionTree {
 impl TemplateSubstitutionTree {
     // port: TemplateSubstitutionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::TEMPLATE_SUBSTITUTION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expression: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::TemplateSubstitutionTree(Self { expression }),
         )

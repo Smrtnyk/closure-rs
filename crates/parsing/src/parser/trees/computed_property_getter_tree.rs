@@ -19,7 +19,7 @@
 //! Port of ComputedPropertyGetterTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ComputedPropertyGetterTree {
     pub property: Tree,
     pub is_static: bool,
@@ -29,9 +29,14 @@ pub struct ComputedPropertyGetterTree {
 impl ComputedPropertyGetterTree {
     // port: ComputedPropertyGetterTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, property: Tree, is_static: bool, body: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::COMPUTED_PROPERTY_GETTER,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        property: Tree,
+        is_static: bool,
+        body: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ComputedPropertyGetterTree(Self {
                 property,

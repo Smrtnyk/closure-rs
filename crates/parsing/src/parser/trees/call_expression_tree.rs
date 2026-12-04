@@ -19,7 +19,7 @@
 //! Port of CallExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct CallExpressionTree {
     pub operand: Tree,
     pub arguments: Tree,
@@ -28,9 +28,13 @@ pub struct CallExpressionTree {
 impl CallExpressionTree {
     // port: CallExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, operand: Tree, arguments: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::CALL_EXPRESSION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        operand: Tree,
+        arguments: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::CallExpressionTree(Self { operand, arguments }),
         )

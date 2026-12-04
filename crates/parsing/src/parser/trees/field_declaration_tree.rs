@@ -20,9 +20,9 @@
 use super::*;
 
 // Tree for public property fields
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct FieldDeclarationTree {
-    pub name: Token,
+    pub name: TokenId,
     pub is_static: bool,
     pub initializer: Option<Tree>,
 }
@@ -31,19 +31,20 @@ impl FieldDeclarationTree {
     // port: FieldDeclarationTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         name: Token,
         is_static: bool,
         initializer: impl Into<Option<Tree>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::FIELD_DECLARATION,
+        let name = arena.alloc_token(name);
+        arena.alloc(
             location,
-            ParseTreeData::FieldDeclarationTree(Box::new(Self {
+            ParseTreeData::FieldDeclarationTree(Self {
                 name,
                 is_static,
                 initializer: initializer.into(),
-            })),
+            }),
         )
     }
 }

@@ -19,23 +19,27 @@
 //! Port of ArrayLiteralExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ArrayLiteralExpressionTree {
-    pub elements: Vec<Tree>,
+    pub elements: TreeList,
     pub has_trailing_comma: bool,
 }
 
 impl ArrayLiteralExpressionTree {
     // port: ArrayLiteralExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, elements: Vec<Tree>, has_trailing_comma: bool) -> Tree {
-        ParseTree::new(
-            ParseTreeType::ARRAY_LITERAL_EXPRESSION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        elements: TreeList,
+        has_trailing_comma: bool,
+    ) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::ArrayLiteralExpressionTree(Box::new(Self {
+            ParseTreeData::ArrayLiteralExpressionTree(Self {
                 elements,
                 has_trailing_comma,
-            })),
+            }),
         )
     }
 }

@@ -19,19 +19,15 @@
 //! Port of ArrayPatternTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ArrayPatternTree {
-    pub elements: Vec<Tree>,
+    pub elements: TreeList,
 }
 
 impl ArrayPatternTree {
     // port: ArrayPatternTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, elements: Vec<Tree>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::ARRAY_PATTERN,
-            location,
-            ParseTreeData::ArrayPatternTree(Self { elements }),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, elements: TreeList) -> Tree {
+        arena.alloc(location, ParseTreeData::ArrayPatternTree(Self { elements }))
     }
 }

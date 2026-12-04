@@ -19,7 +19,7 @@
 //! Port of DoWhileStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DoWhileStatementTree {
     pub body: Tree,
     pub condition: Tree,
@@ -28,9 +28,13 @@ pub struct DoWhileStatementTree {
 impl DoWhileStatementTree {
     // port: DoWhileStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, body: Tree, condition: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::DO_WHILE_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        body: Tree,
+        condition: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::DoWhileStatementTree(Self { body, condition }),
         )

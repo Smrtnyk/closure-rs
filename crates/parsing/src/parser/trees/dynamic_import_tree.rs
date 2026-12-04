@@ -22,7 +22,7 @@ use super::*;
 // Represents a dynamic import expression.
 //
 // <p>e.g. `import(myModuleName)` in `const modulePromise = import(myModuleName)`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DynamicImportTree {
     pub argument: Tree,
 }
@@ -30,9 +30,8 @@ pub struct DynamicImportTree {
 impl DynamicImportTree {
     // port: DynamicImportTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, argument: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::DYNAMIC_IMPORT_EXPRESSION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, argument: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::DynamicImportTree(Self { argument }),
         )

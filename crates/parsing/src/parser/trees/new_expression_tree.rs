@@ -19,7 +19,7 @@
 //! Port of NewExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct NewExpressionTree {
     pub operand: Tree,
     pub arguments: Option<Tree>,
@@ -30,13 +30,13 @@ impl NewExpressionTree {
     // port: NewExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         operand: Tree,
         arguments: impl Into<Option<Tree>>,
         has_trailing_comma: bool,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::NEW_EXPRESSION,
+        arena.alloc(
             location,
             ParseTreeData::NewExpressionTree(Self {
                 operand,

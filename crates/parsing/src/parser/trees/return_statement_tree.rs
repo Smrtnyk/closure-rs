@@ -19,7 +19,7 @@
 //! Port of ReturnStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ReturnStatementTree {
     pub expression: Option<Tree>,
 }
@@ -27,9 +27,12 @@ pub struct ReturnStatementTree {
 impl ReturnStatementTree {
     // port: ReturnStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: impl Into<Option<Tree>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::RETURN_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        expression: impl Into<Option<Tree>>,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ReturnStatementTree(Self {
                 expression: expression.into(),

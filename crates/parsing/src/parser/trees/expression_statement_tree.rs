@@ -19,7 +19,7 @@
 //! Port of ExpressionStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExpressionStatementTree {
     pub expression: Tree,
 }
@@ -27,9 +27,8 @@ pub struct ExpressionStatementTree {
 impl ExpressionStatementTree {
     // port: ExpressionStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::EXPRESSION_STATEMENT,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expression: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ExpressionStatementTree(Self { expression }),
         )

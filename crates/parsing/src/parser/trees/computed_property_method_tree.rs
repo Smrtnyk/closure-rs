@@ -19,7 +19,7 @@
 //! Port of ComputedPropertyMethodTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ComputedPropertyMethodTree {
     pub property: Tree,
     pub method: Tree,
@@ -28,9 +28,13 @@ pub struct ComputedPropertyMethodTree {
 impl ComputedPropertyMethodTree {
     // port: ComputedPropertyMethodTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, property: Tree, method: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::COMPUTED_PROPERTY_METHOD,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        property: Tree,
+        method: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ComputedPropertyMethodTree(Self { property, method }),
         )

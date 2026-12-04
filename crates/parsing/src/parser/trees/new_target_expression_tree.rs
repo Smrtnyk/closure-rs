@@ -20,17 +20,13 @@
 use super::*;
 
 // Represents 'new.target'.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct NewTargetExpressionTree {}
 
 impl NewTargetExpressionTree {
     // port: NewTargetExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::NEW_TARGET_EXPRESSION,
-            location,
-            ParseTreeData::NewTargetExpressionTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::NewTargetExpressionTree(Self {}))
     }
 }

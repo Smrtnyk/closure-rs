@@ -19,17 +19,16 @@
 //! Port of DefaultClauseTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DefaultClauseTree {
-    pub statements: Vec<Tree>,
+    pub statements: TreeList,
 }
 
 impl DefaultClauseTree {
     // port: DefaultClauseTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, statements: Vec<Tree>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::DEFAULT_CLAUSE,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, statements: TreeList) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::DefaultClauseTree(Self { statements }),
         )

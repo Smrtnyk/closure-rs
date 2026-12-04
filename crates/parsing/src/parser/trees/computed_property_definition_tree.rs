@@ -20,7 +20,7 @@
 use super::*;
 
 // Represents a computed property in an object literal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ComputedPropertyDefinitionTree {
     pub property: Tree,
     pub value: Tree,
@@ -29,9 +29,13 @@ pub struct ComputedPropertyDefinitionTree {
 impl ComputedPropertyDefinitionTree {
     // port: ComputedPropertyDefinitionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, property: Tree, value: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::COMPUTED_PROPERTY_DEFINITION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        property: Tree,
+        value: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ComputedPropertyDefinitionTree(Self { property, value }),
         )

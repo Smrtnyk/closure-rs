@@ -19,7 +19,7 @@
 //! Port of IfStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct IfStatementTree {
     pub condition: Tree,
     pub if_clause: Tree,
@@ -30,13 +30,13 @@ impl IfStatementTree {
     // port: IfStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         condition: Tree,
         if_clause: Tree,
         else_clause: impl Into<Option<Tree>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::IF_STATEMENT,
+        arena.alloc(
             location,
             ParseTreeData::IfStatementTree(Self {
                 condition,

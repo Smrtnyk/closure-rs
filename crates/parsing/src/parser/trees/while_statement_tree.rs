@@ -19,7 +19,7 @@
 //! Port of WhileStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct WhileStatementTree {
     pub condition: Tree,
     pub body: Tree,
@@ -28,9 +28,13 @@ pub struct WhileStatementTree {
 impl WhileStatementTree {
     // port: WhileStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, condition: Tree, body: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::WHILE_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        condition: Tree,
+        body: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::WhileStatementTree(Self { condition, body }),
         )

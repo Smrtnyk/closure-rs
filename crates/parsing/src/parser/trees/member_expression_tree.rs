@@ -19,27 +19,49 @@
 //! Port of MemberExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+// Rust-only (performance divergence): store `member_name` in compact 32B `arena.identifiers`
+// plus its start position inline (end matches the tree's end), avoiding 64B `Token` entries for
+// the hottest member-access expression node.
+#[derive(Clone, Copy, Debug)]
 pub struct MemberExpressionTree {
     pub operand: Tree,
-    pub member_name: Option<Token>,
+    pub member_name: Option<IdentId>,
+    pub name_start_offset: i32,
+    pub name_start_line: i32,
+    pub name_start_column: i32,
 }
 
 impl MemberExpressionTree {
     // port: MemberExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         operand: Tree,
         member_name: impl Into<Option<Token>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::MEMBER_EXPRESSION,
+        let (member_name, name_start_offset, name_start_line, name_start_column) =
+            match member_name.into() {
+                Some(tok) => {
+                    let start = tok.location.start;
+                    (
+                        Some(arena.alloc_ident(tok)),
+                        start.offset,
+                        start.line,
+                        start.column,
+                    )
+                }
+                None => (None, 0, 0, 0),
+            };
+        arena.alloc(
             location,
-            ParseTreeData::MemberExpressionTree(Box::new(Self {
+            ParseTreeData::MemberExpressionTree(Self {
                 operand,
-                member_name: member_name.into(),
-            })),
+                member_name,
+                name_start_offset,
+                name_start_line,
+                name_start_column,
+            }),
         )
     }
 }

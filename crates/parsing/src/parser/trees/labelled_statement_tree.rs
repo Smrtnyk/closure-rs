@@ -19,23 +19,25 @@
 //! Port of LabelledStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct LabelledStatementTree {
-    pub name: Option<Token>,
+    pub name: Option<TokenId>,
     pub statement: Tree,
 }
 
 impl LabelledStatementTree {
     // port: LabelledStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, name: impl Into<Option<Token>>, statement: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::LABELLED_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        name: impl Into<Option<Token>>,
+        statement: Tree,
+    ) -> Tree {
+        let name = arena.alloc_opt_token(name.into());
+        arena.alloc(
             location,
-            ParseTreeData::LabelledStatementTree(Box::new(Self {
-                name: name.into(),
-                statement,
-            })),
+            ParseTreeData::LabelledStatementTree(Self { name, statement }),
         )
     }
 }

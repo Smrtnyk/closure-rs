@@ -17,95 +17,464 @@
 //   src/com/google/javascript/jscomp/parsing/parser/trees/ParseTree.java.
 
 use super::*;
-use std::rc::Rc;
+use crate::parser::{
+    identifier_token::IdentifierToken, literal_token::LiteralToken,
+    string_literal_token::StringLiteralToken,
+};
+use closure_rhino::jscomp_parsing_parser::util::source_position::SourceFileId;
+use std::num::NonZeroU32;
 
-pub type Tree = Rc<ParseTree>;
+// Rust-only (performance divergence): store every ParseTree node, child list, comma position
+// list, identifier payload, and token in a flat per-parse arena (`ParseTreeArena`) indexed by
+// 4-byte `Copy` handles (`TreeId` / `TokenId` / `IdentId`), eliminating all `Rc<ParseTree>`,
+// `Box<XTree>`, per-node `Vec<Tree>`, and recursive tree-drop traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TreeId(NonZeroU32);
 
-// Rust-only (performance divergence): keep payloads of up to three words in the tree's Rc.
-// Larger variants stay boxed so their fields do not enlarge every tree. A Box around a
-// zero-sized marker already uses no allocation.
-#[derive(Clone, Debug)]
+pub type Tree = TreeId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TokenId(NonZeroU32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IdentId(NonZeroU32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeList {
+    start: u32,
+    len: u32,
+}
+impl TreeList {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+    #[inline]
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptTreeList {
+    start: u32,
+    /// `u32::MAX` encodes `None` so `OptTreeList` stays 8 bytes (`Copy`).
+    len: u32,
+}
+impl OptTreeList {
+    pub const NONE: Self = Self {
+        start: 0,
+        len: u32::MAX,
+    };
+    #[inline]
+    pub fn from_option(opt: Option<TreeList>) -> Self {
+        match opt {
+            None => Self::NONE,
+            Some(list) => {
+                debug_assert_ne!(list.len, u32::MAX);
+                Self {
+                    start: list.start,
+                    len: list.len,
+                }
+            }
+        }
+    }
+    #[inline]
+    pub fn as_list(self) -> Option<TreeList> {
+        if self.len == u32::MAX {
+            None
+        } else {
+            Some(TreeList {
+                start: self.start,
+                len: self.len,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PosList {
+    start: u32,
+    len: u32,
+}
+impl PosList {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+    #[inline]
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Rust-only (performance divergence): 24-byte `SourceRange` omitting the per-file `SourceFileId`
+/// stored once on `ParseTreeArena`.
+#[derive(Clone, Copy, Debug)]
+pub struct CompactRange {
+    pub start_offset: i32,
+    pub start_line: i32,
+    pub start_column: i32,
+    pub end_offset: i32,
+    pub end_line: i32,
+    pub end_column: i32,
+}
+impl CompactRange {
+    #[inline]
+    pub fn from_source_range(range: SourceRange) -> Self {
+        Self {
+            start_offset: range.start.offset,
+            start_line: range.start.line,
+            start_column: range.start.column,
+            end_offset: range.end.offset,
+            end_line: range.end.line,
+            end_column: range.end.column,
+        }
+    }
+    #[inline]
+    pub fn start_position(self, source: Option<SourceFileId>) -> SourcePosition {
+        SourcePosition::new(
+            source,
+            self.start_offset,
+            self.start_line,
+            self.start_column,
+        )
+    }
+    #[inline]
+    pub fn end_position(self, source: Option<SourceFileId>) -> SourcePosition {
+        SourcePosition::new(source, self.end_offset, self.end_line, self.end_column)
+    }
+    #[inline]
+    pub fn to_source_range(self, source: Option<SourceFileId>) -> SourceRange {
+        SourceRange::new(self.start_position(source), self.end_position(source))
+    }
+}
+
+#[derive(Debug)]
+pub struct ParseTreeArena {
+    source_file_id: Option<SourceFileId>,
+    trees: Vec<ParseTree>,
+    lists: Vec<TreeId>,
+    positions: Vec<SourcePosition>,
+    identifiers: Vec<IdentifierToken>,
+    tokens: Vec<Token>,
+}
+
+impl ParseTreeArena {
+    pub fn with_estimated_capacity(
+        source_file_id: Option<SourceFileId>,
+        source_len: usize,
+    ) -> Self {
+        // Rust-only (performance divergence): only pre-reserve for larger files (>= 16 KiB) with
+        // ratios tuned to real JS inputs so small modules never bloat parallel-parse RSS while
+        // large files avoid repeated doubling copies.
+        let (trees_cap, lists_cap, idents_cap) = if source_len >= 16384 {
+            (source_len / 8, source_len / 32, source_len / 20)
+        } else {
+            (0, 0, 0)
+        };
+        Self {
+            source_file_id,
+            trees: Vec::with_capacity(trees_cap),
+            lists: Vec::with_capacity(lists_cap),
+            positions: Vec::new(),
+            identifiers: Vec::with_capacity(idents_cap),
+            tokens: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn alloc(&mut self, location: SourceRange, data: ParseTreeData) -> TreeId {
+        self.trees.push(ParseTree {
+            location: CompactRange::from_source_range(location),
+            data,
+        });
+        TreeId(
+            NonZeroU32::new(u32::try_from(self.trees.len()).expect("ParseTreeArena overflow"))
+                .unwrap(),
+        )
+    }
+
+    #[inline]
+    pub fn alloc_list(&mut self, items: &[TreeId]) -> TreeList {
+        if items.is_empty() {
+            return TreeList::EMPTY;
+        }
+        let start = u32::try_from(self.lists.len()).expect("ParseTreeArena list overflow");
+        let len = u32::try_from(items.len()).expect("ParseTreeArena list overflow");
+        self.lists.extend_from_slice(items);
+        TreeList { start, len }
+    }
+
+    #[inline]
+    pub fn alloc_single_tree_list(&mut self, item: TreeId) -> TreeList {
+        let start = u32::try_from(self.lists.len()).expect("ParseTreeArena list overflow");
+        self.lists.push(item);
+        TreeList { start, len: 1 }
+    }
+
+    #[inline]
+    pub fn alloc_positions(&mut self, items: &[SourcePosition]) -> PosList {
+        if items.is_empty() {
+            return PosList::EMPTY;
+        }
+        let start = u32::try_from(self.positions.len()).expect("ParseTreeArena pos overflow");
+        let len = u32::try_from(items.len()).expect("ParseTreeArena pos overflow");
+        self.positions.extend_from_slice(items);
+        PosList { start, len }
+    }
+
+    #[inline]
+    pub fn alloc_token(&mut self, token: Token) -> TokenId {
+        self.tokens.push(token);
+        TokenId(
+            NonZeroU32::new(
+                u32::try_from(self.tokens.len()).expect("ParseTreeArena token overflow"),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[inline]
+    pub fn alloc_opt_token(&mut self, token: Option<Token>) -> Option<TokenId> {
+        token.map(|t| self.alloc_token(t))
+    }
+
+    #[inline]
+    pub fn alloc_ident(&mut self, token: Token) -> IdentId {
+        self.identifiers.push(token.into_identifier());
+        IdentId(
+            NonZeroU32::new(
+                u32::try_from(self.identifiers.len()).expect("ParseTreeArena ident overflow"),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[inline]
+    pub fn alloc_opt_ident(&mut self, token: Option<Token>) -> Option<IdentId> {
+        token.map(|t| self.alloc_ident(t))
+    }
+
+    #[inline]
+    pub fn get(&self, id: TreeId) -> &ParseTree {
+        &self.trees[(id.0.get() - 1) as usize]
+    }
+
+    #[inline]
+    pub fn type_of(&self, id: TreeId) -> ParseTreeType {
+        self.get(id).type_()
+    }
+
+    #[inline]
+    pub fn start(&self, id: TreeId) -> SourcePosition {
+        self.get(id).location.start_position(self.source_file_id)
+    }
+
+    #[inline]
+    pub fn end(&self, id: TreeId) -> SourcePosition {
+        self.get(id).location.end_position(self.source_file_id)
+    }
+
+    #[inline]
+    pub fn location(&self, id: TreeId) -> SourceRange {
+        self.get(id).location.to_source_range(self.source_file_id)
+    }
+
+    #[inline]
+    pub fn tree_list(&self, list: TreeList) -> &[TreeId] {
+        let start = list.start as usize;
+        &self.lists[start..start + list.len as usize]
+    }
+
+    #[inline]
+    pub fn opt_tree_list(&self, list: OptTreeList) -> Option<&[TreeId]> {
+        list.as_list().map(|l| self.tree_list(l))
+    }
+
+    #[inline]
+    pub fn pos_list(&self, list: PosList) -> &[SourcePosition] {
+        let start = list.start as usize;
+        &self.positions[start..start + list.len as usize]
+    }
+
+    #[inline]
+    pub fn token(&self, id: TokenId) -> &Token {
+        &self.tokens[(id.0.get() - 1) as usize]
+    }
+
+    #[inline]
+    pub fn opt_token(&self, id: Option<TokenId>) -> Option<&Token> {
+        id.map(|id| self.token(id))
+    }
+
+    #[inline]
+    pub fn ident(&self, id: IdentId) -> &IdentifierToken {
+        &self.identifiers[(id.0.get() - 1) as usize]
+    }
+
+    #[inline]
+    pub fn opt_ident(&self, id: Option<IdentId>) -> Option<&IdentifierToken> {
+        id.map(|id| self.ident(id))
+    }
+
+    /// Reconstructs a `Token` from a `LiteralExpressionTree` (used by `parse_object_pattern_field`
+    /// when a literal key is parsed via `parse_literal_expression`).
+    pub fn literal_token(&self, id: TreeId) -> Token {
+        let tree = self.get(id);
+        let lit = tree.as_literal_expression();
+        let location = tree.location.to_source_range(self.source_file_id);
+        match lit.literal_type {
+            TokenType::STRING => {
+                StringLiteralToken::new_source_backed(location, lit.has_unescaped_unicode_sep)
+            }
+            TokenType::NUMBER | TokenType::BIGINT | TokenType::REGULAR_EXPRESSION => {
+                LiteralToken::new_source_backed(
+                    lit.literal_type,
+                    location,
+                    lit.has_numeric_separator,
+                )
+            }
+            other => Token::new(other, location),
+        }
+    }
+
+    // port: ParseTree#isPattern
+    pub fn is_pattern(&self, mut id: TreeId) -> bool {
+        while let ParseTreeData::ParenExpressionTree(p) = self.get(id).data {
+            id = p.expression;
+        }
+        matches!(
+            self.type_of(id),
+            ParseTreeType::ARRAY_PATTERN | ParseTreeType::OBJECT_PATTERN
+        )
+    }
+
+    // Is valid assignment target for non-vanilla assignment operators like `+=`, `-+`, `**=`, etc
+    // port: ParseTree#isValidNonVanillaAssignmentTarget
+    pub fn is_valid_non_vanilla_assignment_target(&self, mut id: TreeId) -> bool {
+        while let ParseTreeData::ParenExpressionTree(p) = self.get(id).data {
+            id = p.expression;
+        }
+        matches!(
+            self.type_of(id),
+            ParseTreeType::IDENTIFIER_EXPRESSION
+                | ParseTreeType::MEMBER_EXPRESSION
+                | ParseTreeType::MEMBER_LOOKUP_EXPRESSION
+                | ParseTreeType::DEFAULT_PARAMETER
+        )
+    }
+
+    // Is valid assignment target for any assignment operator like `=`, `+=`, `-+`, `**=`, etc
+    // port: ParseTree#isValidAssignmentTarget
+    pub fn is_valid_assignment_target(&self, mut id: TreeId) -> bool {
+        while let ParseTreeData::ParenExpressionTree(p) = self.get(id).data {
+            id = p.expression;
+        }
+        matches!(
+            self.type_of(id),
+            ParseTreeType::IDENTIFIER_EXPRESSION
+                | ParseTreeType::MEMBER_EXPRESSION
+                | ParseTreeType::MEMBER_LOOKUP_EXPRESSION
+                | ParseTreeType::ARRAY_PATTERN
+                | ParseTreeType::OBJECT_PATTERN
+                | ParseTreeType::DEFAULT_PARAMETER
+        )
+    }
+
+    // port: ParseTree#isRestParameter
+    #[inline]
+    pub fn is_rest_parameter(&self, id: TreeId) -> bool {
+        self.type_of(id) == ParseTreeType::ITER_REST
+    }
+}
+
+// Rust-only (performance divergence): every variant is `Copy`, <= 20 bytes, and stored inline
+// inside `ParseTreeArena::trees` with zero `Box` or `Rc` allocations and no `Drop` impl.
+#[derive(Clone, Copy, Debug)]
 pub enum ParseTreeData {
-    ArgumentListTree(Box<ArgumentListTree>),
-    ArrayLiteralExpressionTree(Box<ArrayLiteralExpressionTree>),
+    ArgumentListTree(ArgumentListTree),
+    ArrayLiteralExpressionTree(ArrayLiteralExpressionTree),
     ArrayPatternTree(ArrayPatternTree),
     AwaitExpressionTree(AwaitExpressionTree),
-    BinaryOperatorTree(Box<BinaryOperatorTree>),
+    BinaryOperatorTree(BinaryOperatorTree),
     BlockTree(BlockTree),
-    BreakStatementTree(Box<BreakStatementTree>),
+    BreakStatementTree(BreakStatementTree),
     CallExpressionTree(CallExpressionTree),
-    CaseClauseTree(Box<CaseClauseTree>),
+    CaseClauseTree(CaseClauseTree),
     CatchTree(CatchTree),
-    ClassDeclarationTree(Box<ClassDeclarationTree>),
+    ClassDeclarationTree(ClassDeclarationTree),
     CommaExpressionTree(CommaExpressionTree),
     ComputedPropertyDefinitionTree(ComputedPropertyDefinitionTree),
     ComputedPropertyFieldTree(ComputedPropertyFieldTree),
     ComputedPropertyGetterTree(ComputedPropertyGetterTree),
     ComputedPropertyMethodTree(ComputedPropertyMethodTree),
-    ComputedPropertySetterTree(Box<ComputedPropertySetterTree>),
+    ComputedPropertySetterTree(ComputedPropertySetterTree),
     ConditionalExpressionTree(ConditionalExpressionTree),
-    ContinueStatementTree(Box<ContinueStatementTree>),
-    DebuggerStatementTree(Box<DebuggerStatementTree>),
+    ContinueStatementTree(ContinueStatementTree),
+    DebuggerStatementTree(DebuggerStatementTree),
     DefaultClauseTree(DefaultClauseTree),
     DefaultParameterTree(DefaultParameterTree),
     DoWhileStatementTree(DoWhileStatementTree),
     DynamicImportTree(DynamicImportTree),
-    EmptyStatementTree(Box<EmptyStatementTree>),
-    ExportDeclarationTree(Box<ExportDeclarationTree>),
-    ExportSpecifierTree(Box<ExportSpecifierTree>),
+    EmptyStatementTree(EmptyStatementTree),
+    ExportDeclarationTree(ExportDeclarationTree),
+    ExportSpecifierTree(ExportSpecifierTree),
     ExpressionStatementTree(ExpressionStatementTree),
-    FieldDeclarationTree(Box<FieldDeclarationTree>),
+    FieldDeclarationTree(FieldDeclarationTree),
     FinallyTree(FinallyTree),
     ForAwaitOfStatementTree(ForAwaitOfStatementTree),
     ForInStatementTree(ForInStatementTree),
     ForOfStatementTree(ForOfStatementTree),
-    ForStatementTree(Box<ForStatementTree>),
-    FormalParameterListTree(Box<FormalParameterListTree>),
-    GetAccessorTree(Box<GetAccessorTree>),
-    IdentifierExpressionTree(Box<IdentifierExpressionTree>),
+    ForStatementTree(ForStatementTree),
+    FormalParameterListTree(FormalParameterListTree),
+    GetAccessorTree(GetAccessorTree),
+    IdentifierExpressionTree(IdentifierExpressionTree),
     IfStatementTree(IfStatementTree),
-    ImportDeclarationTree(Box<ImportDeclarationTree>),
-    ImportMetaExpressionTree(Box<ImportMetaExpressionTree>),
-    ImportSpecifierTree(Box<ImportSpecifierTree>),
+    ImportDeclarationTree(ImportDeclarationTree),
+    ImportMetaExpressionTree(ImportMetaExpressionTree),
+    ImportSpecifierTree(ImportSpecifierTree),
     IterRestTree(IterRestTree),
     IterSpreadTree(IterSpreadTree),
-    LabelledStatementTree(Box<LabelledStatementTree>),
-    LiteralExpressionTree(Box<LiteralExpressionTree>),
-    MemberExpressionTree(Box<MemberExpressionTree>),
+    LabelledStatementTree(LabelledStatementTree),
+    LiteralExpressionTree(LiteralExpressionTree),
+    MemberExpressionTree(MemberExpressionTree),
     MemberLookupExpressionTree(MemberLookupExpressionTree),
-    MissingPrimaryExpressionTree(Box<MissingPrimaryExpressionTree>),
+    MissingPrimaryExpressionTree(MissingPrimaryExpressionTree),
     NewExpressionTree(NewExpressionTree),
-    NewTargetExpressionTree(Box<NewTargetExpressionTree>),
-    NullTree(Box<NullTree>),
-    ObjectLiteralExpressionTree(Box<ObjectLiteralExpressionTree>),
+    NewTargetExpressionTree(NewTargetExpressionTree),
+    NullTree(NullTree),
+    ObjectLiteralExpressionTree(ObjectLiteralExpressionTree),
     ObjectPatternTree(ObjectPatternTree),
     ObjectRestTree(ObjectRestTree),
     ObjectSpreadTree(ObjectSpreadTree),
     OptChainCallExpressionTree(OptChainCallExpressionTree),
-    OptionalMemberExpressionTree(Box<OptionalMemberExpressionTree>),
+    OptionalMemberExpressionTree(OptionalMemberExpressionTree),
     OptionalMemberLookupExpressionTree(OptionalMemberLookupExpressionTree),
     ParenExpressionTree(ParenExpressionTree),
-    ProgramTree(Box<ProgramTree>),
-    PropertyNameAssignmentTree(Box<PropertyNameAssignmentTree>),
+    ProgramTree(ProgramTree),
+    PropertyNameAssignmentTree(PropertyNameAssignmentTree),
     ReturnStatementTree(ReturnStatementTree),
-    SetAccessorTree(Box<SetAccessorTree>),
-    SuperExpressionTree(Box<SuperExpressionTree>),
-    SwitchStatementTree(Box<SwitchStatementTree>),
-    TemplateLiteralExpressionTree(Box<TemplateLiteralExpressionTree>),
-    TemplateLiteralPortionTree(Box<TemplateLiteralPortionTree>),
+    SetAccessorTree(SetAccessorTree),
+    SuperExpressionTree(SuperExpressionTree),
+    SwitchStatementTree(SwitchStatementTree),
+    TemplateLiteralExpressionTree(TemplateLiteralExpressionTree),
+    TemplateLiteralPortionTree(TemplateLiteralPortionTree),
     TemplateSubstitutionTree(TemplateSubstitutionTree),
-    ThisExpressionTree(Box<ThisExpressionTree>),
+    ThisExpressionTree(ThisExpressionTree),
     ThrowStatementTree(ThrowStatementTree),
     TryStatementTree(TryStatementTree),
-    UnaryExpressionTree(Box<UnaryExpressionTree>),
-    UpdateExpressionTree(Box<UpdateExpressionTree>),
-    VariableDeclarationListTree(Box<VariableDeclarationListTree>),
+    UnaryExpressionTree(UnaryExpressionTree),
+    UpdateExpressionTree(UpdateExpressionTree),
+    VariableDeclarationListTree(VariableDeclarationListTree),
     VariableDeclarationTree(VariableDeclarationTree),
     VariableStatementTree(VariableStatementTree),
     WhileStatementTree(WhileStatementTree),
     WithStatementTree(WithStatementTree),
     YieldExpressionTree(YieldExpressionTree),
-    FunctionDeclarationTree(Box<FunctionDeclarationTree>),
+    FunctionDeclarationTree(FunctionDeclarationTree),
 }
 
 // An abstract syntax tree for JavaScript parse trees.
@@ -121,35 +490,121 @@ pub enum ParseTreeData {
 // When adding a new subclass of ParseTree you must also do the following:
 //   - add a new entry to ParseTreeType
 //   - add ParseTree.asXTree()
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ParseTree {
-    pub type_: ParseTreeType,
-    pub location: SourceRange,
+    pub location: CompactRange,
     pub data: ParseTreeData,
 }
+const _: () = assert!(std::mem::size_of::<ParseTree>() == 48);
+const _: () = assert!(!std::mem::needs_drop::<ParseTree>());
+
 impl ParseTree {
-    // port: ParseTree#<init>
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new(type_: ParseTreeType, location: SourceRange, data: ParseTreeData) -> Tree {
-        Rc::new(Self {
-            type_,
-            location,
-            data,
-        })
+    #[inline]
+    pub fn type_(&self) -> ParseTreeType {
+        match self.data {
+            ParseTreeData::ArgumentListTree(_) => ParseTreeType::ARGUMENT_LIST,
+            ParseTreeData::ArrayLiteralExpressionTree(_) => ParseTreeType::ARRAY_LITERAL_EXPRESSION,
+            ParseTreeData::ArrayPatternTree(_) => ParseTreeType::ARRAY_PATTERN,
+            ParseTreeData::AwaitExpressionTree(_) => ParseTreeType::AWAIT_EXPRESSION,
+            ParseTreeData::BinaryOperatorTree(_) => ParseTreeType::BINARY_OPERATOR,
+            ParseTreeData::BlockTree(_) => ParseTreeType::BLOCK,
+            ParseTreeData::BreakStatementTree(_) => ParseTreeType::BREAK_STATEMENT,
+            ParseTreeData::CallExpressionTree(_) => ParseTreeType::CALL_EXPRESSION,
+            ParseTreeData::CaseClauseTree(_) => ParseTreeType::CASE_CLAUSE,
+            ParseTreeData::CatchTree(_) => ParseTreeType::CATCH,
+            ParseTreeData::ClassDeclarationTree(_) => ParseTreeType::CLASS_DECLARATION,
+            ParseTreeData::CommaExpressionTree(_) => ParseTreeType::COMMA_EXPRESSION,
+            ParseTreeData::ComputedPropertyDefinitionTree(_) => {
+                ParseTreeType::COMPUTED_PROPERTY_DEFINITION
+            }
+            ParseTreeData::ComputedPropertyFieldTree(_) => ParseTreeType::COMPUTED_PROPERTY_FIELD,
+            ParseTreeData::ComputedPropertyGetterTree(_) => ParseTreeType::COMPUTED_PROPERTY_GETTER,
+            ParseTreeData::ComputedPropertyMethodTree(_) => ParseTreeType::COMPUTED_PROPERTY_METHOD,
+            ParseTreeData::ComputedPropertySetterTree(_) => ParseTreeType::COMPUTED_PROPERTY_SETTER,
+            ParseTreeData::ConditionalExpressionTree(_) => ParseTreeType::CONDITIONAL_EXPRESSION,
+            ParseTreeData::ContinueStatementTree(_) => ParseTreeType::CONTINUE_STATEMENT,
+            ParseTreeData::DebuggerStatementTree(_) => ParseTreeType::DEBUGGER_STATEMENT,
+            ParseTreeData::DefaultClauseTree(_) => ParseTreeType::DEFAULT_CLAUSE,
+            ParseTreeData::DefaultParameterTree(_) => ParseTreeType::DEFAULT_PARAMETER,
+            ParseTreeData::DoWhileStatementTree(_) => ParseTreeType::DO_WHILE_STATEMENT,
+            ParseTreeData::DynamicImportTree(_) => ParseTreeType::DYNAMIC_IMPORT_EXPRESSION,
+            ParseTreeData::EmptyStatementTree(_) => ParseTreeType::EMPTY_STATEMENT,
+            ParseTreeData::ExportDeclarationTree(_) => ParseTreeType::EXPORT_DECLARATION,
+            ParseTreeData::ExportSpecifierTree(_) => ParseTreeType::EXPORT_SPECIFIER,
+            ParseTreeData::ExpressionStatementTree(_) => ParseTreeType::EXPRESSION_STATEMENT,
+            ParseTreeData::FieldDeclarationTree(_) => ParseTreeType::FIELD_DECLARATION,
+            ParseTreeData::FinallyTree(_) => ParseTreeType::FINALLY,
+            ParseTreeData::ForAwaitOfStatementTree(_) => ParseTreeType::FOR_AWAIT_OF_STATEMENT,
+            ParseTreeData::ForInStatementTree(_) => ParseTreeType::FOR_IN_STATEMENT,
+            ParseTreeData::ForOfStatementTree(_) => ParseTreeType::FOR_OF_STATEMENT,
+            ParseTreeData::ForStatementTree(_) => ParseTreeType::FOR_STATEMENT,
+            ParseTreeData::FormalParameterListTree(_) => ParseTreeType::FORMAL_PARAMETER_LIST,
+            ParseTreeData::GetAccessorTree(_) => ParseTreeType::GET_ACCESSOR,
+            ParseTreeData::IdentifierExpressionTree(_) => ParseTreeType::IDENTIFIER_EXPRESSION,
+            ParseTreeData::IfStatementTree(_) => ParseTreeType::IF_STATEMENT,
+            ParseTreeData::ImportDeclarationTree(_) => ParseTreeType::IMPORT_DECLARATION,
+            ParseTreeData::ImportMetaExpressionTree(_) => ParseTreeType::IMPORT_META_EXPRESSION,
+            ParseTreeData::ImportSpecifierTree(_) => ParseTreeType::IMPORT_SPECIFIER,
+            ParseTreeData::IterRestTree(_) => ParseTreeType::ITER_REST,
+            ParseTreeData::IterSpreadTree(_) => ParseTreeType::ITER_SPREAD,
+            ParseTreeData::LabelledStatementTree(_) => ParseTreeType::LABELLED_STATEMENT,
+            ParseTreeData::LiteralExpressionTree(_) => ParseTreeType::LITERAL_EXPRESSION,
+            ParseTreeData::MemberExpressionTree(_) => ParseTreeType::MEMBER_EXPRESSION,
+            ParseTreeData::MemberLookupExpressionTree(_) => ParseTreeType::MEMBER_LOOKUP_EXPRESSION,
+            ParseTreeData::MissingPrimaryExpressionTree(_) => {
+                ParseTreeType::MISSING_PRIMARY_EXPRESSION
+            }
+            ParseTreeData::NewExpressionTree(_) => ParseTreeType::NEW_EXPRESSION,
+            ParseTreeData::NewTargetExpressionTree(_) => ParseTreeType::NEW_TARGET_EXPRESSION,
+            ParseTreeData::NullTree(_) => ParseTreeType::NULL,
+            ParseTreeData::ObjectLiteralExpressionTree(_) => {
+                ParseTreeType::OBJECT_LITERAL_EXPRESSION
+            }
+            ParseTreeData::ObjectPatternTree(_) => ParseTreeType::OBJECT_PATTERN,
+            ParseTreeData::ObjectRestTree(_) => ParseTreeType::OBJECT_REST,
+            ParseTreeData::ObjectSpreadTree(_) => ParseTreeType::OBJECT_SPREAD,
+            ParseTreeData::OptChainCallExpressionTree(_) => {
+                ParseTreeType::OPT_CHAIN_CALL_EXPRESSION
+            }
+            ParseTreeData::OptionalMemberExpressionTree(_) => {
+                ParseTreeType::OPT_CHAIN_MEMBER_EXPRESSION
+            }
+            ParseTreeData::OptionalMemberLookupExpressionTree(_) => {
+                ParseTreeType::OPT_CHAIN_MEMBER_LOOKUP_EXPRESSION
+            }
+            ParseTreeData::ParenExpressionTree(_) => ParseTreeType::PAREN_EXPRESSION,
+            ParseTreeData::ProgramTree(_) => ParseTreeType::PROGRAM,
+            ParseTreeData::PropertyNameAssignmentTree(_) => ParseTreeType::PROPERTY_NAME_ASSIGNMENT,
+            ParseTreeData::ReturnStatementTree(_) => ParseTreeType::RETURN_STATEMENT,
+            ParseTreeData::SetAccessorTree(_) => ParseTreeType::SET_ACCESSOR,
+            ParseTreeData::SuperExpressionTree(_) => ParseTreeType::SUPER_EXPRESSION,
+            ParseTreeData::SwitchStatementTree(_) => ParseTreeType::SWITCH_STATEMENT,
+            ParseTreeData::TemplateLiteralExpressionTree(_) => {
+                ParseTreeType::TEMPLATE_LITERAL_EXPRESSION
+            }
+            ParseTreeData::TemplateLiteralPortionTree(_) => ParseTreeType::TEMPLATE_LITERAL_PORTION,
+            ParseTreeData::TemplateSubstitutionTree(_) => ParseTreeType::TEMPLATE_SUBSTITUTION,
+            ParseTreeData::ThisExpressionTree(_) => ParseTreeType::THIS_EXPRESSION,
+            ParseTreeData::ThrowStatementTree(_) => ParseTreeType::THROW_STATEMENT,
+            ParseTreeData::TryStatementTree(_) => ParseTreeType::TRY_STATEMENT,
+            ParseTreeData::UnaryExpressionTree(_) => ParseTreeType::UNARY_EXPRESSION,
+            ParseTreeData::UpdateExpressionTree(_) => ParseTreeType::UPDATE_EXPRESSION,
+            ParseTreeData::VariableDeclarationListTree(_) => {
+                ParseTreeType::VARIABLE_DECLARATION_LIST
+            }
+            ParseTreeData::VariableDeclarationTree(_) => ParseTreeType::VARIABLE_DECLARATION,
+            ParseTreeData::VariableStatementTree(_) => ParseTreeType::VARIABLE_STATEMENT,
+            ParseTreeData::WhileStatementTree(_) => ParseTreeType::WHILE_STATEMENT,
+            ParseTreeData::WithStatementTree(_) => ParseTreeType::WITH_STATEMENT,
+            ParseTreeData::YieldExpressionTree(_) => ParseTreeType::YIELD_EXPRESSION,
+            ParseTreeData::FunctionDeclarationTree(_) => ParseTreeType::FUNCTION_DECLARATION,
+        }
     }
     pub fn as_argument_list(&self) -> &ArgumentListTree {
         match &self.data {
             ParseTreeData::ArgumentListTree(value) => value,
             _ => panic!("ClassCastException: ArgumentListTree"),
         }
-    }
-    // port: ParseTree#getStart
-    pub fn get_start(&self) -> SourcePosition {
-        self.location.start.clone()
-    }
-    // port: ParseTree#getEnd
-    pub fn get_end(&self) -> SourcePosition {
-        self.location.end.clone()
     }
     // port: ParseTree#asArrayLiteralExpression
     pub fn as_array_literal_expression(&self) -> &ArrayLiteralExpressionTree {
@@ -704,58 +1159,11 @@ impl ParseTree {
             _ => panic!("ClassCastException: FieldDeclarationTree"),
         }
     }
-    // port: ParseTree#isPattern
-    pub fn is_pattern(&self) -> bool {
-        let mut parse_tree = self;
-        while parse_tree.type_ == ParseTreeType::PAREN_EXPRESSION {
-            parse_tree = &parse_tree.as_paren_expression().expression;
-        }
-        matches!(
-            parse_tree.type_,
-            ParseTreeType::ARRAY_PATTERN | ParseTreeType::OBJECT_PATTERN
-        )
-    }
-    // Is valid assignment target for non-vanilla assignment operators like `+=`, `-+`, `**=`, etc
-    // port: ParseTree#isValidNonVanillaAssignmentTarget
-    pub fn is_valid_non_vanilla_assignment_target(&self) -> bool {
-        let mut parse_tree = self;
-        while parse_tree.type_ == ParseTreeType::PAREN_EXPRESSION {
-            parse_tree = &parse_tree.as_paren_expression().expression;
-        }
-        matches!(
-            parse_tree.type_,
-            ParseTreeType::IDENTIFIER_EXPRESSION
-                | ParseTreeType::MEMBER_EXPRESSION
-                | ParseTreeType::MEMBER_LOOKUP_EXPRESSION
-                | ParseTreeType::DEFAULT_PARAMETER
-        )
-    }
-    // Is valid assignment target for any assignment operator like `=`, `+=`, `-+`, `**=`, etc
-    // port: ParseTree#isValidAssignmentTarget
-    pub fn is_valid_assignment_target(&self) -> bool {
-        let mut parse_tree = self;
-        while parse_tree.type_ == ParseTreeType::PAREN_EXPRESSION {
-            parse_tree = &parse_tree.as_paren_expression().expression;
-        }
-        matches!(
-            parse_tree.type_,
-            ParseTreeType::IDENTIFIER_EXPRESSION
-                | ParseTreeType::MEMBER_EXPRESSION
-                | ParseTreeType::MEMBER_LOOKUP_EXPRESSION
-                | ParseTreeType::ARRAY_PATTERN
-                | ParseTreeType::OBJECT_PATTERN
-                | ParseTreeType::DEFAULT_PARAMETER
-        )
-    }
-    // port: ParseTree#isRestParameter
-    pub fn is_rest_parameter(&self) -> bool {
-        self.type_ == ParseTreeType::ITER_REST
-    }
 }
 
 impl std::fmt::Display for ParseTree {
     // port: ParseTree#toString
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}@{}", self.type_, self.location)
+        write!(f, "{:?}@{:?}", self.type_(), self.location)
     }
 }

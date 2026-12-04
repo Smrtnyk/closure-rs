@@ -33,38 +33,55 @@ pub enum OperatorPosition {
 //     { ++ | -- } UnaryExpression
 //     LeftHandSideExpression [no LineTerminator here] { ++ | -- }
 // </code></pre>
-#[derive(Clone, Debug)]
+// Rust-only (performance divergence): store only `operator_type: TokenType` (1B).
+#[derive(Clone, Copy, Debug)]
 pub struct UpdateExpressionTree {
-    pub operator: Token,
-    pub operator_position: OperatorPosition,
     pub operand: Tree,
+    pub operator_type: TokenType,
+    pub operator_position: OperatorPosition,
 }
 
 impl UpdateExpressionTree {
     // port: UpdateExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         operator: Token,
         operator_position: OperatorPosition,
         operand: Tree,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::UPDATE_EXPRESSION,
+        arena.alloc(
             location,
-            ParseTreeData::UpdateExpressionTree(Box::new(Self {
-                operator,
-                operator_position,
+            ParseTreeData::UpdateExpressionTree(Self {
                 operand,
-            })),
+                operator_type: operator.type_,
+                operator_position,
+            }),
         )
     }
     // port: UpdateExpressionTree#prefix
-    pub fn prefix(location: SourceRange, operator: Token, operand: Tree) -> Tree {
-        Self::new(location, operator, OperatorPosition::PREFIX, operand)
+    pub fn prefix(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        operator: Token,
+        operand: Tree,
+    ) -> Tree {
+        Self::new(arena, location, operator, OperatorPosition::PREFIX, operand)
     }
     // port: UpdateExpressionTree#postfix
-    pub fn postfix(location: SourceRange, operator: Token, operand: Tree) -> Tree {
-        Self::new(location, operator, OperatorPosition::POSTFIX, operand)
+    pub fn postfix(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        operator: Token,
+        operand: Tree,
+    ) -> Tree {
+        Self::new(
+            arena,
+            location,
+            operator,
+            OperatorPosition::POSTFIX,
+            operand,
+        )
     }
 }
