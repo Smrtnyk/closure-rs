@@ -31,7 +31,7 @@
 //! `RemoveUnusedCode::verify_same_summary`.
 
 use super::{
-    LeafFunctionSummary, MAX_LEAF_OUTER_VARS, NESTED_LEAF_RECORDING, RemoveUnusedCode,
+    CleanRun, LeafFunctionSummary, MAX_LEAF_OUTER_VARS, NESTED_LEAF_RECORDING, RemoveUnusedCode,
     expr_reads_call_flags, expr_reads_new_flags, is_assignment_to_prototype, is_dot_prototype,
     is_jscomp_polyfill, is_name_dot_prototype, is_object_define_properties_second_argument,
     maybe_unwrap_qname_or_default_value_node,
@@ -173,6 +173,10 @@ impl RemoveUnusedCode {
                             break;
                         }
                         if c.is_function(ast) {
+                            if seen.contains(&c) {
+                                under_root = true;
+                                break;
+                            }
                             enclosing.push(c);
                         }
                         cur = c.get_parent(ast);
@@ -214,13 +218,37 @@ impl RemoveUnusedCode {
         };
 
         // Fast exit on quiet later runs without touching polyfills or spawning workers.
-        if let Some(fns) = &changed_fns
-            && (fns.is_empty() || (mode != ParallelPrefillMode::Verify && fns.len() < 1_024))
-        {
-            compiler.remove_unused_code_cache.prefill_flags = Some(flags);
-            compiler.remove_unused_code_cache.prefill_mark = Some(now_mark);
-            return;
-        }
+        let incr_threads = if let Some(fns) = &changed_fns {
+            if fns.is_empty() {
+                compiler.remove_unused_code_cache.prefill_flags = Some(flags);
+                compiler.remove_unused_code_cache.prefill_mark = Some(now_mark);
+                return;
+            }
+            let threads = if mode == ParallelPrefillMode::Verify {
+                parallel_thread_count(fns.len(), 1, 8).max(1)
+            } else {
+                let ast: &Ast = compiler;
+                // Cap per-function char contribution so one giant enclosing IIFE doesn't trigger
+                // thread spawning when only a handful of inner functions changed.
+                let capped_chars: usize = fns
+                    .iter()
+                    .map(|&(f, _)| (f.get_length(ast).max(0) as usize).min(32_000))
+                    .sum();
+                if fns.len() < 256 && !(fns.len() >= 32 && capped_chars >= 128_000) {
+                    1
+                } else {
+                    parallel_thread_count(fns.len(), 16, 12)
+                }
+            };
+            if mode != ParallelPrefillMode::Verify && threads < 2 {
+                compiler.remove_unused_code_cache.prefill_flags = Some(flags);
+                compiler.remove_unused_code_cache.prefill_mark = Some(now_mark);
+                return;
+            }
+            threads
+        } else {
+            0
+        };
 
         // Collect polyfill keys from previous runs + top-level `$jscomp.polyfill(...)` statements.
         let mut polyfill_keys: LookupSet<JsString> = LookupSet::default();
@@ -242,16 +270,7 @@ impl RemoveUnusedCode {
             let ast: &Ast = compiler;
             // Longest-processing-time-first for balanced worker tails.
             fns.sort_unstable_by_key(|b| std::cmp::Reverse(b.0.get_length(ast)));
-            let threads = if mode == ParallelPrefillMode::Verify {
-                parallel_thread_count(fns.len(), 1, 8).max(1)
-            } else {
-                parallel_thread_count(fns.len(), 128, 12)
-            };
-            if mode != ParallelPrefillMode::Verify && threads < 2 {
-                compiler.remove_unused_code_cache.prefill_flags = Some(flags);
-                compiler.remove_unused_code_cache.prefill_mark = Some(now_mark);
-                return;
-            }
+            let threads = incr_threads;
             let ctx = SharedCtx {
                 ast: &compiler.ast,
                 ast_analyzer: &self.ast_analyzer,
@@ -296,34 +315,35 @@ impl RemoveUnusedCode {
             }
             out
         } else {
-            // Full run (Run 1 or flags/environment reset): partition scripts/statements in parallel.
+            // Full run (Run 1 or flags/environment reset): partition scripts/statements/sub-IIFE
+            // bodies into balanced chunks in parallel.
             let ast: &Ast = compiler;
-            let mut work_units: Vec<NodeId> = Vec::new();
+            let mut work_units: Vec<WorkUnit> = Vec::new();
             let mut total_chars = 0usize;
             let mut script = root.get_first_child(ast);
             while let Some(s) = script {
                 let len = s.get_length(ast).max(0) as usize;
                 total_chars += len;
-                if len >= 32_000 {
+                if len >= WORK_UNIT_SPLIT_CHARS {
                     let container = s
                         .get_first_child(ast)
                         .filter(|c| c.is_module_body(ast))
                         .unwrap_or(s);
-                    let mut stmt = container.get_first_child(ast);
-                    while let Some(st_node) = stmt {
-                        work_units.push(st_node);
-                        stmt = st_node.get_next(ast);
-                    }
+                    push_sibling_chunks(ast, container.get_first_child(ast), &mut work_units, 0);
                 } else {
-                    work_units.push(s);
+                    work_units.push(WorkUnit {
+                        first: s,
+                        count: 1,
+                        weight: len.min(u32::MAX as usize) as u32,
+                    });
                 }
                 script = s.get_next(ast);
             }
-            work_units.sort_unstable_by_key(|b| std::cmp::Reverse(b.get_length(ast)));
+            work_units.sort_unstable_by_key(|u| std::cmp::Reverse(u.weight));
 
             let threads = if mode == ParallelPrefillMode::Verify {
                 parallel_thread_count(work_units.len(), 1, 8).max(1)
-            } else if total_chars < 10_000_000 {
+            } else if total_chars < 500_000 {
                 1
             } else {
                 parallel_thread_count(work_units.len(), 4, 12)
@@ -358,7 +378,7 @@ impl RemoveUnusedCode {
             let saw_nested_polyfill = AtomicBool::new(false);
             let batches =
                 run_scoped_indexed("closure-ruc-leaf", threads, &work_units, |_, &unit| {
-                    let out = summarize_unit(&ctx, scope_cache, unit, &saw_nested_polyfill);
+                    let out = summarize_work_unit(&ctx, scope_cache, unit, &saw_nested_polyfill);
                     (!out.is_empty()).then_some(out)
                 });
             if saw_nested_polyfill.load(Ordering::Relaxed) {
@@ -408,11 +428,481 @@ impl RemoveUnusedCode {
         }
         compiler.remove_unused_code_cache.prefill_flags = Some(flags);
         compiler.remove_unused_code_cache.prefill_mark = Some(now_mark);
-        let new_len = compiler.remove_unused_code_cache.prop_universe.len();
-        if self.pinned_prop_ids.len() < new_len {
-            self.pinned_prop_ids.resize(new_len, false);
+        let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
+        let old_len = self.pinned_prop_ids.len();
+        let new_len = prop_universe.len();
+        if old_len < new_len {
+            self.pinned_prop_ids.reserve(new_len - old_len);
+            for i in old_len..new_len {
+                self.pinned_prop_ids
+                    .push(self.pinned_property_names.contains(&prop_universe[i]));
+            }
         }
     }
+
+    /// Rust-only (performance divergence): verifies changed functions covered by a previous
+    /// `CleanRun` in parallel on `&Ast` via `summarize_leaf`, returning `None` if any function's
+    /// contribution changed, or `Some(fallback)` for functions outside `summarize_leaf`'s subset
+    /// that must be verified serially with `verifier.verify_contribution`.
+    pub(super) fn verify_clean_contributions_parallel(
+        &self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        clean: &mut CleanRun,
+        candidates: &[NodeId],
+    ) -> Option<Vec<NodeId>> {
+        let mode = *PARALLEL_PREFILL_MODE;
+        if mode == ParallelPrefillMode::Off {
+            return Some(candidates.to_vec());
+        }
+        let Some(accessor_summary) = compiler.get_accessor_summary().cloned() else {
+            return Some(candidates.to_vec());
+        };
+        let flags = self.flags_bits();
+        let mut polyfill_keys: LookupSet<JsString> = LookupSet::default();
+        let mut polyfill_key_mask = 0u64;
+        if self.remove_unused_polyfills {
+            for key in &compiler.remove_unused_code_cache.polyfill_universe {
+                polyfill_key_mask |= 1u64 << (key.hash_code() as u32 & 63);
+                polyfill_keys.insert(key.clone());
+            }
+            let ast: &Ast = compiler;
+            let mut script = root.get_first_child(ast);
+            while let Some(s) = script {
+                collect_top_level_polyfills(ast, s, &mut polyfill_keys, &mut polyfill_key_mask);
+                script = s.get_next(ast);
+            }
+        }
+
+        let threads = if mode == ParallelPrefillMode::Verify {
+            parallel_thread_count(candidates.len(), 1, 8).max(1)
+        } else if candidates.len() >= 16 {
+            parallel_thread_count(candidates.len(), 4, 12).max(1)
+        } else {
+            1
+        };
+
+        let ctx = SharedCtx {
+            ast: &compiler.ast,
+            ast_analyzer: &self.ast_analyzer,
+            accessor_summary: &accessor_summary,
+            coding_convention: compiler.get_coding_convention(),
+            extern_properties: &clean.extern_properties,
+            polyfill_keys: &polyfill_keys,
+            polyfill_key_mask,
+            prop_universe: &compiler.remove_unused_code_cache.prop_universe,
+            summaries: &compiler.remove_unused_code_cache.summaries,
+            flags,
+            nested_enabled: *NESTED_LEAF_RECORDING,
+            tracks_removable_properties: self.tracks_removable_properties(),
+            remove_local_vars: self.remove_local_vars,
+            remove_globals: self.remove_globals,
+            remove_unused_this_properties: self.remove_unused_this_properties,
+            remove_unused_polyfills: self.remove_unused_polyfills,
+            assume_getters_are_pure: self.assume_getters_are_pure,
+        };
+        let scope_cache = &compiler.syntactic_scope_cache;
+        let saw_nested_polyfill = AtomicBool::new(false);
+        let any_mismatch = AtomicBool::new(false);
+        let covered = &clean.covered;
+        let clean_pinned = &clean.pinned;
+
+        let batches = run_scoped_indexed(
+            "closure-ruc-clean",
+            threads,
+            candidates,
+            |_, &function| -> Option<CleanVerifyOutcome> {
+                if any_mismatch.load(Ordering::Relaxed)
+                    || saw_nested_polyfill.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                let old = covered.get(&function)?;
+                if old.name_non_local
+                    || old.required_used_polyfills != 0
+                    || (ctx.remove_globals
+                        && RemoveUnusedCode::trailing_parameter_is_empty_pattern(ctx.ast, function))
+                    || !function_has_standard_enclosing_scope(ctx.ast, root, function)
+                {
+                    return Some(CleanVerifyOutcome::Fallback(function));
+                }
+                let stamp = scope_cache.recorded_deep_stamp(function);
+                let empty_local: Vec<PrecomputedLeaf> = Vec::new();
+                let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
+                let Some(leaf) = summarize_leaf(
+                    &ctx,
+                    scope_cache,
+                    &empty_local,
+                    &empty_map,
+                    function,
+                    stamp,
+                    &saw_nested_polyfill,
+                ) else {
+                    return Some(CleanVerifyOutcome::Fallback(function));
+                };
+                if leaf_matches_clean_old(ctx.ast, ctx.prop_universe, clean_pinned, &leaf, old) {
+                    Some(CleanVerifyOutcome::Matched(leaf))
+                } else {
+                    any_mismatch.store(true, Ordering::Relaxed);
+                    Some(CleanVerifyOutcome::Mismatch)
+                }
+            },
+        );
+
+        if saw_nested_polyfill.load(Ordering::Relaxed) {
+            return Some(candidates.to_vec());
+        }
+        if any_mismatch.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut ordered: Vec<(usize, CleanVerifyOutcome)> = Vec::new();
+        for batch in batches {
+            ordered.extend(batch);
+        }
+        ordered.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut fallback: Vec<NodeId> = Vec::new();
+        for (_, outcome) in ordered {
+            match outcome {
+                CleanVerifyOutcome::Mismatch => return None,
+                CleanVerifyOutcome::Fallback(f) => fallback.push(f),
+                CleanVerifyOutcome::Matched(leaf) => {
+                    let pinned_props: Box<[u32]> = leaf
+                        .pinned_props
+                        .into_iter()
+                        .map(|prop| compiler.remove_unused_code_cache.intern_prop(prop))
+                        .collect();
+                    let required_pinned_props: Box<[u32]> = leaf
+                        .required_pinned_props
+                        .into_iter()
+                        .map(|prop| compiler.remove_unused_code_cache.intern_prop(prop))
+                        .collect();
+                    let summary = Arc::new(LeafFunctionSummary {
+                        stamp: leaf.stamp,
+                        reads_flags: leaf.reads_flags,
+                        parent: leaf.parent,
+                        name_value_used: leaf.name_value_used,
+                        name_non_local: false,
+                        flags,
+                        polyfill_mask: u128::MAX,
+                        required_used_polyfills: 0,
+                        outer_vars: leaf.outer_vars,
+                        pinned_props,
+                        required_pinned_props,
+                    });
+                    clean.covered.insert(leaf.function, Arc::clone(&summary));
+                    compiler
+                        .remove_unused_code_cache
+                        .summaries
+                        .insert(leaf.function, summary);
+                }
+            }
+        }
+        Some(fallback)
+    }
+}
+
+enum CleanVerifyOutcome {
+    Matched(PrecomputedLeaf),
+    Mismatch,
+    Fallback(NodeId),
+}
+
+fn function_has_standard_enclosing_scope(ast: &Ast, root: NodeId, function: NodeId) -> bool {
+    let mut cur = function;
+    while let Some(parent) = cur.get_parent(ast) {
+        if parent == root {
+            return true;
+        }
+        match parent.get_token(ast) {
+            Token::BLOCK | Token::SWITCH_BODY
+                if parent
+                    .get_parent(ast)
+                    .is_some_and(|gp| gp.is_class_members(ast)) =>
+            {
+                return false;
+            }
+            Token::CLASS if parent.get_last_child(ast) != Some(cur) => {
+                return false;
+            }
+            _ => {}
+        }
+        cur = parent;
+    }
+    false
+}
+
+fn leaf_matches_clean_old(
+    ast: &Ast,
+    prop_universe: &IndexSet<JsString>,
+    clean_pinned: &LookupSet<JsString>,
+    leaf: &PrecomputedLeaf,
+    old: &LeafFunctionSummary,
+) -> bool {
+    if leaf.outer_vars.len() != old.outer_vars.len() {
+        return false;
+    }
+    if !leaf
+        .required_pinned_props
+        .iter()
+        .all(|prop| clean_pinned.contains(prop))
+    {
+        return false;
+    }
+    if leaf.pinned_props.len() != old.pinned_props.len()
+        || leaf.required_pinned_props.len() != old.required_pinned_props.len()
+    {
+        return false;
+    }
+    if !leaf.pinned_props.is_empty() {
+        let mut old_pinned: LookupSet<&JsString> = LookupSet::with_capacity(old.pinned_props.len());
+        for &id in &old.pinned_props {
+            old_pinned.insert(&prop_universe[id as usize]);
+        }
+        if old_pinned.len() != leaf.pinned_props.len()
+            || !leaf.pinned_props.iter().all(|p| old_pinned.contains(p))
+        {
+            return false;
+        }
+    }
+    if !leaf.required_pinned_props.is_empty() {
+        let mut old_req: LookupSet<&JsString> =
+            LookupSet::with_capacity(old.required_pinned_props.len());
+        for &id in &old.required_pinned_props {
+            old_req.insert(&prop_universe[id as usize]);
+        }
+        if old_req.len() != leaf.required_pinned_props.len()
+            || !leaf
+                .required_pinned_props
+                .iter()
+                .all(|p| old_req.contains(p))
+        {
+            return false;
+        }
+    }
+    if !leaf.outer_vars.is_empty() {
+        let mut old_outer: LookupSet<(&JsString, bool)> =
+            LookupSet::with_capacity(old.outer_vars.len());
+        for &(node, mark) in &old.outer_vars {
+            old_outer.insert((node.get_string_ref(ast), mark));
+        }
+        if old_outer.len() != leaf.outer_vars.len()
+            || !leaf
+                .outer_vars
+                .iter()
+                .all(|&(node, mark)| old_outer.contains(&(node.get_string_ref(ast), mark)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+const WORK_UNIT_SPLIT_CHARS: usize = 16_000;
+const WORK_UNIT_CHUNK_CHARS: usize = 20_000;
+
+#[derive(Clone, Copy)]
+struct WorkUnit {
+    first: NodeId,
+    count: u32,
+    weight: u32,
+}
+
+fn unwrap_iife_call(ast: &Ast, stmt: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+    let expr = match stmt.get_token(ast) {
+        Token::EXPR_RESULT => stmt.get_first_child(ast)?,
+        Token::VAR | Token::LET | Token::CONST => {
+            let name = stmt.get_first_child(ast)?;
+            if name.get_next(ast).is_some() || !name.is_name(ast) {
+                return None;
+            }
+            name.get_first_child(ast)?
+        }
+        _ => return None,
+    };
+    let mut cur = expr;
+    let mut assign_lhs = None;
+    for _ in 0..3 {
+        match cur.get_token(ast) {
+            Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
+                cur = cur.get_first_child(ast)?;
+            }
+            Token::ASSIGN => {
+                if assign_lhs.is_none() {
+                    assign_lhs = cur.get_first_child(ast);
+                }
+                cur = cur.get_last_child(ast)?;
+            }
+            Token::CALL => return Some((cur, assign_lhs)),
+            _ => return None,
+        }
+    }
+    cur.is_call(ast).then_some((cur, assign_lhs))
+}
+
+fn callee_iife_function(ast: &Ast, callee: NodeId) -> Option<NodeId> {
+    if callee.is_function(ast) {
+        Some(callee)
+    } else if callee.is_get_prop(ast) {
+        let prop = callee.get_string_ref(ast);
+        if prop == "call" || prop == "apply" {
+            callee.get_first_child(ast).filter(|r| r.is_function(ast))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn is_splittable_iife_fn(ast: &Ast, f: NodeId) -> bool {
+    if (f.get_length(ast).max(0) as usize) < WORK_UNIT_SPLIT_CHARS {
+        return false;
+    }
+    let Some(body) = f.get_last_child(ast).filter(|b| b.is_block(ast)) else {
+        return false;
+    };
+    // Require at least 4 top-level body statements so a single giant leaf function is kept whole.
+    body.get_first_child(ast)
+        .and_then(|c| c.get_next(ast))
+        .and_then(|c| c.get_next(ast))
+        .and_then(|c| c.get_next(ast))
+        .is_some()
+}
+
+fn can_split_giant_iife_stmt(ast: &Ast, stmt: NodeId) -> bool {
+    let Some((call, _)) = unwrap_iife_call(ast, stmt) else {
+        return false;
+    };
+    let Some(callee) = call.get_first_child(ast) else {
+        return false;
+    };
+    let Some(callee_fn) = callee_iife_function(ast, callee) else {
+        return false;
+    };
+    if is_splittable_iife_fn(ast, callee_fn) {
+        return true;
+    }
+    let mut arg = callee.get_next(ast);
+    while let Some(a) = arg {
+        if a.is_function(ast) && is_splittable_iife_fn(ast, a) {
+            return true;
+        }
+        arg = a.get_next(ast);
+    }
+    false
+}
+
+fn split_giant_iife_stmt(ast: &Ast, stmt: NodeId, out: &mut Vec<WorkUnit>, depth: u8) {
+    let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt) else {
+        return;
+    };
+    if let Some(lhs) = assign_lhs
+        && !lhs.is_name(ast)
+    {
+        out.push(WorkUnit {
+            first: lhs,
+            count: 1,
+            weight: (lhs.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+        });
+    }
+    let Some(callee) = call.get_first_child(ast) else {
+        return;
+    };
+    let push_fn_or_split = |f: NodeId, orig: NodeId, out: &mut Vec<WorkUnit>| {
+        if is_splittable_iife_fn(ast, f) {
+            let paramlist = f.get_second_child(ast);
+            if let Some(pl) = paramlist
+                && pl.has_children(ast)
+            {
+                out.push(WorkUnit {
+                    first: pl,
+                    count: 1,
+                    weight: (pl.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+                });
+            }
+            if let Some(body) = f.get_last_child(ast) {
+                push_sibling_chunks(ast, body.get_first_child(ast), out, depth + 1);
+            }
+        } else {
+            out.push(WorkUnit {
+                first: orig,
+                count: 1,
+                weight: (orig.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+            });
+        }
+    };
+    if let Some(callee_fn) = callee_iife_function(ast, callee) {
+        push_fn_or_split(callee_fn, callee, out);
+    } else {
+        out.push(WorkUnit {
+            first: callee,
+            count: 1,
+            weight: (callee.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+        });
+    }
+    let mut arg = callee.get_next(ast);
+    while let Some(a) = arg {
+        if a.is_function(ast) {
+            push_fn_or_split(a, a, out);
+        } else if !a.is_name(ast) && !a.is_this(ast) {
+            out.push(WorkUnit {
+                first: a,
+                count: 1,
+                weight: (a.get_length(ast).max(0) as usize).min(u32::MAX as usize) as u32,
+            });
+        }
+        arg = a.get_next(ast);
+    }
+}
+
+fn push_sibling_chunks(ast: &Ast, first_child: Option<NodeId>, out: &mut Vec<WorkUnit>, depth: u8) {
+    let mut chunk_first: Option<NodeId> = None;
+    let mut chunk_count: u32 = 0;
+    let mut chunk_weight: usize = 0;
+    let flush = |first: &mut Option<NodeId>,
+                 count: &mut u32,
+                 weight: &mut usize,
+                 out: &mut Vec<WorkUnit>| {
+        if let Some(f) = first.take() {
+            out.push(WorkUnit {
+                first: f,
+                count: *count,
+                weight: (*weight).min(u32::MAX as usize) as u32,
+            });
+            *count = 0;
+            *weight = 0;
+        }
+    };
+    let mut cur = first_child;
+    while let Some(stmt) = cur {
+        let len = stmt.get_length(ast).max(0) as usize;
+        if len >= WORK_UNIT_SPLIT_CHARS && depth < 4 && can_split_giant_iife_stmt(ast, stmt) {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_weight, out);
+            split_giant_iife_stmt(ast, stmt, out, depth);
+            cur = stmt.get_next(ast);
+            continue;
+        }
+        if len >= WORK_UNIT_CHUNK_CHARS {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_weight, out);
+            out.push(WorkUnit {
+                first: stmt,
+                count: 1,
+                weight: len.min(u32::MAX as usize) as u32,
+            });
+            cur = stmt.get_next(ast);
+            continue;
+        }
+        if chunk_first.is_some() && chunk_weight + len > WORK_UNIT_CHUNK_CHARS {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_weight, out);
+        }
+        if chunk_first.is_none() {
+            chunk_first = Some(stmt);
+        }
+        chunk_count += 1;
+        chunk_weight += len.max(64);
+        cur = stmt.get_next(ast);
+    }
+    flush(&mut chunk_first, &mut chunk_count, &mut chunk_weight, out);
 }
 
 fn collect_top_level_polyfills(
@@ -447,70 +937,81 @@ fn collect_top_level_polyfills(
     }
 }
 
-fn summarize_unit(
+fn summarize_work_unit(
     ctx: &SharedCtx<'_>,
     scope_cache: &SyntacticScopeCache,
-    unit: NodeId,
+    unit: WorkUnit,
     saw_nested_polyfill: &AtomicBool,
 ) -> Vec<PrecomputedLeaf> {
     let ast = ctx.ast;
     let mut out: Vec<PrecomputedLeaf> = Vec::new();
     let mut local_map: LookupMap<NodeId, usize> = LookupMap::default();
     let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
-    stack.push((unit, false));
-    while let Some((n, is_exit)) = stack.pop() {
-        if is_exit {
-            let stamp = scope_cache.recorded_deep_stamp(n);
-            let parent = n.get_parent(ast);
-            let nvu = RemoveUnusedCode::function_name_value_used_ast(ast, n);
-            let already_valid = ctx.summaries.get(&n).is_some_and(|s| {
-                s.flags == ctx.flags
-                    && s.parent == parent
-                    && s.name_value_used == nvu
-                    && if s.reads_flags {
-                        s.stamp == stamp
-                    } else {
-                        s.stamp.structural_eq(stamp)
-                    }
-            });
-            if !already_valid
-                && (!ctx.remove_globals
-                    || !RemoveUnusedCode::trailing_parameter_is_empty_pattern(ast, n))
-                && let Some(leaf) = summarize_leaf(
-                    ctx,
-                    scope_cache,
-                    &out,
-                    &local_map,
-                    n,
-                    stamp,
-                    saw_nested_polyfill,
-                )
-            {
-                let idx = out.len();
-                local_map.insert(n, idx);
-                out.push(leaf);
+    let mut cur = Some(unit.first);
+    for _ in 0..unit.count {
+        let Some(node) = cur else {
+            break;
+        };
+        stack.clear();
+        stack.push((node, false));
+        while let Some((n, is_exit)) = stack.pop() {
+            if is_exit {
+                let stamp = scope_cache.recorded_deep_stamp(n);
+                let parent = n.get_parent(ast);
+                let nvu = RemoveUnusedCode::function_name_value_used_ast(ast, n);
+                let already_valid = ctx.summaries.get(&n).is_some_and(|s| {
+                    s.flags == ctx.flags
+                        && s.parent == parent
+                        && s.name_value_used == nvu
+                        && if s.reads_flags {
+                            s.stamp == stamp
+                        } else {
+                            s.stamp.structural_eq(stamp)
+                        }
+                });
+                if !already_valid
+                    && (!ctx.remove_globals
+                        || !RemoveUnusedCode::trailing_parameter_is_empty_pattern(ast, n))
+                    && let Some(leaf) = summarize_leaf(
+                        ctx,
+                        scope_cache,
+                        &out,
+                        &local_map,
+                        n,
+                        stamp,
+                        saw_nested_polyfill,
+                    )
+                {
+                    let idx = out.len();
+                    local_map.insert(n, idx);
+                    out.push(leaf);
+                }
+                continue;
             }
-            continue;
+            let tok = n.get_token(ast);
+            if tok == Token::FUNCTION {
+                stack.push((n, true));
+            } else if ctx.remove_unused_polyfills
+                && (tok == Token::CALL || tok == Token::OPTCHAIN_CALL)
+                && let Some(callee) = n.get_first_child(ast)
+                && is_jscomp_polyfill(ast, callee)
+                && !n.get_parent(ast).is_some_and(|p| {
+                    p.is_expr_result(ast) && p.get_parent(ast).is_some_and(|g| g.is_script(ast))
+                })
+            {
+                saw_nested_polyfill.store(true, Ordering::Relaxed);
+                return Vec::new();
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                stack.push((c, false));
+                child = c.get_next(ast);
+            }
         }
-        let tok = n.get_token(ast);
-        if tok == Token::FUNCTION {
-            stack.push((n, true));
-        } else if ctx.remove_unused_polyfills
-            && (tok == Token::CALL || tok == Token::OPTCHAIN_CALL)
-            && let Some(callee) = n.get_first_child(ast)
-            && is_jscomp_polyfill(ast, callee)
-            && !n.get_parent(ast).is_some_and(|p| {
-                p.is_expr_result(ast) && p.get_parent(ast).is_some_and(|g| g.is_script(ast))
-            })
-        {
-            saw_nested_polyfill.store(true, Ordering::Relaxed);
+        if saw_nested_polyfill.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            stack.push((c, false));
-            child = c.get_next(ast);
-        }
+        cur = node.get_next(ast);
     }
     out
 }
@@ -588,6 +1089,9 @@ impl<'a> LeafSim<'a> {
 
     fn record_outer(&mut self, name_node: NodeId, mark_not_removable: bool) -> bool {
         let name = name_node.get_string_ref(self.ctx.ast);
+        if name == "arguments" {
+            return false;
+        }
         for (existing, _, not_rem) in &mut self.outer_vars {
             if existing == name {
                 if mark_not_removable {
@@ -819,7 +1323,15 @@ impl<'a> LeafSim<'a> {
                 let parent = n.get_parent(ast).unwrap();
                 if !parent.is_param_list(ast) {
                     let name = n.get_string_ref(ast);
-                    if let Some(idx) = self.resolve_local(scope_idx, name) {
+                    if name == "arguments" {
+                        if self.ctx.remove_local_vars {
+                            let param_count = self.scopes[0].vars.len();
+                            for i in 0..param_count {
+                                let idx = self.scopes[0].vars[i].1;
+                                self.mark_local_not_removable(idx);
+                            }
+                        }
+                    } else if let Some(idx) = self.resolve_local(scope_idx, name) {
                         self.mark_local_not_removable(idx);
                     } else if !self.record_outer(n, true) {
                         return None;
@@ -1301,12 +1813,14 @@ fn summarize_leaf(
                 }
                 continue;
             }
+            Token::INSTANCEOF if n.get_second_child(ast).is_none_or(|rhs| rhs.is_name(ast)) => {
+                return None;
+            }
             Token::CLASS
             | Token::CLASS_MEMBERS
             | Token::WITH
             | Token::MODULE_BODY
             | Token::EXPORT
-            | Token::INSTANCEOF
             | Token::OBJECT_PATTERN
             | Token::ARRAY_PATTERN
             | Token::ITER_REST
@@ -1324,7 +1838,10 @@ fn summarize_leaf(
                     return None;
                 }
                 let name = n.get_string_ref(ast);
-                if name == "arguments" || name == "eval" || sim.may_match_polyfill(name) {
+                if (name == "arguments" && function.is_arrow_function(ast))
+                    || name == "eval"
+                    || sim.may_match_polyfill(name)
+                {
                     return None;
                 }
             }
