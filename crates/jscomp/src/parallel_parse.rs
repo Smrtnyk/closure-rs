@@ -684,46 +684,48 @@ fn machine_is_busy(cpus: usize) -> bool {
 }
 
 fn work(shared: &Shared) {
-    let mut configs: Vec<(Config, Config)> = Vec::new();
-    while !shared.stop.load(Ordering::Relaxed) {
-        let i = if let Some(imports) = &shared.imports {
-            let Some(i) = imports.next(&shared.stop) else {
+    // Rust-only (performance divergence): keep one thread-local string-pool cache across all jobs
+    // on this worker instead of creating and dropping an empty cache for every parsed file.
+    closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
+        let mut configs: Vec<(Config, Config)> = Vec::new();
+        while !shared.stop.load(Ordering::Relaxed) {
+            let i = if let Some(imports) = &shared.imports {
+                let Some(i) = imports.next(&shared.stop) else {
+                    break;
+                };
+                i
+            } else {
+                let pos = shared.next.fetch_add(1, Ordering::Relaxed);
+                let Some(&i) = shared.order.get(pos) else {
+                    break;
+                };
+                i
+            };
+            let Some(job) = shared.jobs.get(i) else {
                 break;
             };
-            i
-        } else {
-            let pos = shared.next.fetch_add(1, Ordering::Relaxed);
-            let Some(&i) = shared.order.get(pos) else {
-                break;
-            };
-            i
-        };
-        let Some(job) = shared.jobs.get(i) else {
-            break;
-        };
-        let (slot, ready) = &shared.slots[i];
-        {
-            let mut slot = slot.lock().unwrap();
-            if !matches!(*slot, Slot::Waiting) {
-                continue; // The compiler parses it itself.
+            let (slot, ready) = &shared.slots[i];
+            {
+                let mut slot = slot.lock().unwrap();
+                if !matches!(*slot, Slot::Waiting) {
+                    continue; // The compiler parses it itself.
+                }
+                *slot = Slot::Parsing;
             }
-            *slot = Slot::Parsing;
-        }
-        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
+            let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let parsed = parse(job, &mut configs)?;
                 if let Some(imports) = &shared.imports {
                     imports.follow(job.input.get_name(), &parsed);
                 }
                 Some(parsed)
-            })
-        }))
-        .ok()
-        .flatten()
-        .map(Box::new);
-        *slot.lock().unwrap() = Slot::Parsed(parsed);
-        ready.notify_all();
-    }
+            }))
+            .ok()
+            .flatten()
+            .map(Box::new);
+            *slot.lock().unwrap() = Slot::Parsed(parsed);
+            ready.notify_all();
+        }
+    });
 }
 
 /// `finish`, unless `start_early` started the workers (`parse_inputs` after the externs).

@@ -39,9 +39,9 @@
 //   src/com/google/javascript/rhino/RhinoStringPool.java.
 
 //! Interning pool used by Rhino nodes.
-use crate::fast_hash::HashTable;
+use crate::fast_hash::{FastHasher, HashTable};
 use crate::js_string::JsString;
-use std::hash::BuildHasher;
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -65,9 +65,29 @@ fn refcounted_names() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CLOSURE_RS_REFCOUNTED_NAMES").is_some())
 }
+/// Rust-only (performance divergence): hash `&[u16]` four code units at a time into 64-bit words
+/// instead of calling `Hasher::write_u16` per code unit.
 #[inline]
 fn hash_units(units: &[u16]) -> u64 {
-    crate::fast_hash::FastBuildHasher::default().hash_one(units)
+    let mut hasher = FastHasher::default();
+    hasher.write_usize(units.len());
+    let mut chunks = units.chunks_exact(4);
+    for chunk in &mut chunks {
+        let word = u64::from(chunk[0])
+            | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32)
+            | (u64::from(chunk[3]) << 48);
+        hasher.write_u64(word);
+    }
+    let mut rest = chunks.remainder();
+    if rest.len() >= 2 {
+        hasher.write_u32(u32::from(rest[0]) | (u32::from(rest[1]) << 16));
+        rest = &rest[2..];
+    }
+    if let Some(&u) = rest.first() {
+        hasher.write_u16(u);
+    }
+    hasher.finish()
 }
 
 fn shard(hash: u64) -> &'static Mutex<Interner> {
@@ -131,13 +151,21 @@ impl RhinoStringPool {
     }
     /// Rust-only (performance divergence): runs `f` with a cache, private to this thread, in front
     /// of the shared pool. The cache holds pool entries (so it returns exactly what the pool would)
-    /// and keeps them alive while `f` runs; it spares a thread that parses many strings (jscomp
-    /// `parallel_parse`) a shared lock per string.
+    /// and keeps them alive while `f` runs; it spares a thread that interns many strings (parse
+    /// workers and the compiler thread) a shared lock per string. Nested calls on the same thread
+    /// reuse the active cache instead of discarding it.
     pub fn with_thread_cache<R>(f: impl FnOnce() -> R) -> R {
-        let previous = THREAD_CACHE.replace(Some(Interner::new()));
-        let result = f();
-        THREAD_CACHE.set(previous);
-        result
+        struct Reset(Option<Interner>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                THREAD_CACHE.set(self.0.take());
+            }
+        }
+        if THREAD_CACHE.with_borrow(|cache| cache.is_some()) {
+            return f();
+        }
+        let _guard = Reset(THREAD_CACHE.replace(Some(Interner::new())));
+        f()
     }
     /// Rust-only: `addOrGet` of the string of `units` without a temporary string on a hit, through
     /// the thread's cache when it has one (parse workers), so that it takes no shared lock per call.

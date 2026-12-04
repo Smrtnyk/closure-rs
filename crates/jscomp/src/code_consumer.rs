@@ -33,6 +33,111 @@ pub(crate) fn ascii_token(c: u8) -> &'static JsString {
     TOKENS[c as usize].get_or_init(|| JsString::from_slice(&[u16::from(c)]))
 }
 
+/// Rust-only (performance divergence): borrow cached static UTF-16 tokens for common multi-char
+/// JS keywords and operators when a `CodeConsumer` (such as `InlineCostEstimator`) falls back to
+/// `append(&JsString)`.
+fn common_ascii_token(s: &str) -> Option<&'static JsString> {
+    macro_rules! cached {
+        ($lit:literal) => {{
+            static TOK: OnceLock<JsString> = OnceLock::new();
+            Some(TOK.get_or_init(|| JsString::from($lit)))
+        }};
+    }
+    match s {
+        "var " => cached!("var "),
+        "let " => cached!("let "),
+        "const " => cached!("const "),
+        "return" => cached!("return"),
+        "function" => cached!("function"),
+        "async function" => cached!("async function"),
+        "this" => cached!("this"),
+        "if" => cached!("if"),
+        "else" => cached!("else"),
+        "for" => cached!("for"),
+        "while" => cached!("while"),
+        "do" => cached!("do"),
+        "new " => cached!("new "),
+        "try" => cached!("try"),
+        "catch" => cached!("catch"),
+        "finally" => cached!("finally"),
+        "throw" => cached!("throw"),
+        "typeof" => cached!("typeof"),
+        "void" => cached!("void"),
+        "delete " => cached!("delete "),
+        "case " => cached!("case "),
+        "default" => cached!("default"),
+        "switch(" => cached!("switch("),
+        "break" => cached!("break"),
+        "continue" => cached!("continue"),
+        "in" => cached!("in"),
+        "of" => cached!("of"),
+        "instanceof" => cached!("instanceof"),
+        "null" => cached!("null"),
+        "true" => cached!("true"),
+        "false" => cached!("false"),
+        "class" => cached!("class"),
+        "extends" => cached!("extends"),
+        "super" => cached!("super"),
+        "static " => cached!("static "),
+        "static" => cached!("static"),
+        "get " => cached!("get "),
+        "set " => cached!("set "),
+        "async" => cached!("async"),
+        "async " => cached!("async "),
+        "await " => cached!("await "),
+        "yield" => cached!("yield"),
+        "export" => cached!("export"),
+        "import" => cached!("import"),
+        "from" => cached!("from"),
+        "as" => cached!("as"),
+        "..." => cached!("..."),
+        "debugger" => cached!("debugger"),
+        "with(" => cached!("with("),
+        "(0," => cached!("(0,"),
+        "?." => cached!("?."),
+        "new.target" => cached!("new.target"),
+        "import(" => cached!("import("),
+        "import.meta" => cached!("import.meta"),
+        "for await" => cached!("for await"),
+        "${" => cached!("${"),
+        ", " => cached!(", "),
+        "'use strict';" => cached!("'use strict';"),
+        "[]" => cached!("[]"),
+        "==" => cached!("=="),
+        "===" => cached!("==="),
+        "!=" => cached!("!="),
+        "!==" => cached!("!=="),
+        "&&" => cached!("&&"),
+        "||" => cached!("||"),
+        "??" => cached!("??"),
+        "<=" => cached!("<="),
+        ">=" => cached!(">="),
+        "<<" => cached!("<<"),
+        ">>" => cached!(">>"),
+        ">>>" => cached!(">>>"),
+        "++" => cached!("++"),
+        "--" => cached!("--"),
+        "+=" => cached!("+="),
+        "-=" => cached!("-="),
+        "*=" => cached!("*="),
+        "/=" => cached!("/="),
+        "%=" => cached!("%="),
+        "&=" => cached!("&="),
+        "|=" => cached!("|="),
+        "^=" => cached!("^="),
+        "<<=" => cached!("<<="),
+        ">>=" => cached!(">>="),
+        ">>>=" => cached!(">>>="),
+        "**" => cached!("**"),
+        "**=" => cached!("**="),
+        "&&=" => cached!("&&="),
+        "||=" => cached!("||="),
+        "??=" => cached!("??="),
+        "=>" => cached!("=>"),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct CodeConsumerState {
     pub statement_needs_ended: bool,
@@ -141,6 +246,72 @@ pub trait CodeConsumer {
     /// characters should either be ignored or cause an {@link Exception}.
     // port: CodeConsumer#append
     fn append(&mut self, str: &JsString);
+    /// Rust-only (performance divergence): zero-allocation ASCII equivalent of `append`, avoiding
+    /// temporary `JsString` heap allocations for keywords, operators, and formatted numbers.
+    fn append_ascii(&mut self, s: &str) {
+        match s.as_bytes() {
+            [] => {}
+            [c] if c.is_ascii() => self.append(ascii_token(*c)),
+            _ => {
+                if let Some(tok) = common_ascii_token(s) {
+                    self.append(tok);
+                } else {
+                    self.append(&s.into());
+                }
+            }
+        }
+    }
+    /// Rust-only (performance divergence): zero-allocation ASCII equivalent of `add`.
+    fn add_ascii(&mut self, newcode: &str) {
+        self.maybe_end_statement();
+        let bytes = newcode.as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        debug_assert!(newcode.is_ascii());
+        let c = u16::from(bytes[0]);
+        let last = self.get_last_char();
+        if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
+            self.append_ascii(" ");
+        } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
+            self.append_ascii(" ");
+        } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
+            self.maybe_insert_space();
+        }
+        if !bytes.contains(&b'\n') {
+            self.append_ascii(newcode);
+            return;
+        }
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                if i > start {
+                    self.append_ascii(&newcode[start..i]);
+                }
+                self.start_new_line();
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.append_ascii(&newcode[start..]);
+        }
+    }
+    /// Rust-only (performance divergence): ASCII equivalent of `add_constant`. Consumers that do
+    /// not override `add_constant` (such as `CodePrinter`) can override this to route straight to
+    /// `add_ascii`; consumers that override `add_constant` (such as `InlineCostEstimator`) still
+    /// dispatch through `add_constant`.
+    fn add_constant_ascii(&mut self, newcode: &str) {
+        match newcode.as_bytes() {
+            [c] if c.is_ascii() => self.add_constant(ascii_token(*c)),
+            _ => {
+                if let Some(tok) = common_ascii_token(newcode) {
+                    self.add_constant(tok);
+                } else {
+                    self.add_constant(&newcode.into());
+                }
+            }
+        }
+    }
     // port: CodeConsumer#addIdentifier
     fn add_identifier(&mut self, identifier: &JsString) {
         self.add(identifier);
@@ -253,7 +424,7 @@ pub trait CodeConsumer {
     fn begin_template_lit(&mut self) {
         check_state!(self.state().template_lit_depth == self.state().template_lit_sub_depth);
         self.maybe_end_statement();
-        self.append(&"`".into());
+        self.append_ascii("`");
         self.state_mut().template_lit_depth += 1;
     }
     // port: CodeConsumer#beginTemplateLitSub
@@ -261,7 +432,7 @@ pub trait CodeConsumer {
         // This method pair exists because '$' behaves differently inside template literals. We want to
         // append it without sanitizing in the generic way {@link #add()} would.
         check_state!(self.is_in_template_literal());
-        self.append(&"${".into());
+        self.append_ascii("${");
         self.state_mut().template_lit_sub_depth += 1;
     }
     // port: CodeConsumer#endTemplateLitSub
@@ -270,14 +441,14 @@ pub trait CodeConsumer {
         // append it without sanitizing in the generic way {@link #add()} would.
         check_state!(self.state().template_lit_sub_depth > 0);
         check_state!(self.state().template_lit_depth == self.state().template_lit_sub_depth);
-        self.append(ascii_token(b'}'));
+        self.append_ascii("}");
         self.state_mut().template_lit_sub_depth -= 1;
     }
     // port: CodeConsumer#endTemplateLit
     fn end_template_lit(&mut self) {
         check_state!(self.state().template_lit_depth > 0);
         check_state!(self.is_in_template_literal());
-        self.append(&"`".into());
+        self.append_ascii("`");
         self.state_mut().template_lit_depth -= 1;
     }
     // port: CodeConsumer#isInTemplateLiteral
@@ -287,28 +458,37 @@ pub trait CodeConsumer {
     }
     // port: CodeConsumer#appendOp
     fn append_op(&mut self, op: &str, _bin_op: bool) {
-        match op.as_bytes() {
-            [c] if c.is_ascii() => self.append(ascii_token(*c)),
-            _ => self.append(&op.into()),
+        if op.is_ascii() {
+            self.append_ascii(op);
+        } else {
+            self.append(&op.into());
         }
     }
     // port: CodeConsumer#addOp
     fn add_op(&mut self, op: &str, bin_op: bool) {
         self.maybe_end_statement();
-        let first = op.encode_utf16().next().unwrap();
+        let first = match op.as_bytes().first() {
+            Some(&b) if b < 0x80 => u16::from(b),
+            _ => op.encode_utf16().next().unwrap(),
+        };
         let prev = self.get_last_char();
+        let first_is_letter = if first < 0x80 {
+            (first as u8).is_ascii_alphabetic()
+        } else {
+            java_lang::is_letter(first)
+        };
         if (first == b'+' as u16 || first == b'-' as u16) && prev == first {
             // This is not pretty printing. This is to prevent misparsing of
             // things like "x + ++y" or "x++ + ++y"
-            self.append(ascii_token(b' '));
-        } else if java_lang::is_letter(first) && is_word_char(prev) {
+            self.append_ascii(" ");
+        } else if first_is_letter && is_word_char(prev) {
             // Make sure there is a space after e.g. instanceof , typeof
-            self.append(ascii_token(b' '));
+            self.append_ascii(" ");
         } else if (prev == b'-' as u16 && first == b'>' as u16)
             || (prev == b'<' as u16 && first == b'!' as u16)
         {
             // Make sure that we don't emit "<!--" or "-->"
-            self.append(ascii_token(b' '));
+            self.append_ascii(" ");
         }
         // Allow formatting around the operator.
         self.append_op(op, bin_op);
@@ -372,8 +552,101 @@ pub fn add_number<C: CodeConsumer + ?Sized>(cc: &mut C, x: f64) {
         "%s",
         java_lang::double_to_string(x)
     );
-    cc.add_constant(&format_number(x).into());
+    // Rust-only (performance divergence): stack-format integer literals into a fixed ASCII buffer
+    // to avoid double heap allocation (`String` + `JsString`) on every emitted integer.
+    let mut buf = [0u8; 32];
+    if let Some(s) = format_integer_into(x, &mut buf) {
+        cc.add_constant_ascii(s);
+    } else {
+        let formatted = format_number(x);
+        cc.add_constant_ascii(&formatted);
+    }
 }
+
+/// Rust-only helper: formats a non-negative `i64`-exact `f64` into `buf` with the exact same
+/// output as `format_number(x)`, returning `None` for non-integer or negative values.
+fn format_integer_into(x: f64, buf: &mut [u8; 32]) -> Option<&str> {
+    if (x as i64) as f64 != x {
+        return None;
+    }
+    let value = x as i64;
+    if value < 0 {
+        return None;
+    }
+    let mut mantissa = value;
+    let mut exp = 0u32;
+    if x >= 100.0 {
+        while mantissa % 10 == 0 {
+            mantissa /= 10;
+            exp += 1;
+        }
+    }
+    if exp > 2 {
+        let mut len = write_u64_dec(mantissa as u64, buf);
+        buf[len] = b'E';
+        len += 1;
+        let mut exp_buf = [0u8; 16];
+        let exp_len = write_u64_dec(u64::from(exp), &mut exp_buf);
+        buf[len..len + exp_len].copy_from_slice(&exp_buf[..exp_len]);
+        len += exp_len;
+        return std::str::from_utf8(&buf[..len]).ok();
+    }
+    let dec_len = write_u64_dec(value as u64, buf);
+    // Values <=1E12 are shorter in decimal
+    if value <= 1_000_000_000_000 {
+        return std::str::from_utf8(&buf[..dec_len]).ok();
+    }
+    let mut hex_buf = [0u8; 16];
+    let hex_len = write_u64_hex(value as u64, &mut hex_buf);
+    if hex_len + 2 < dec_len {
+        buf[0] = b'0';
+        buf[1] = b'x';
+        buf[2..2 + hex_len].copy_from_slice(&hex_buf[..hex_len]);
+        std::str::from_utf8(&buf[..2 + hex_len]).ok()
+    } else {
+        std::str::from_utf8(&buf[..dec_len]).ok()
+    }
+}
+
+#[inline]
+fn write_u64_dec(mut v: u64, out: &mut [u8]) -> usize {
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 0;
+    while v > 0 {
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        i += 1;
+    }
+    for j in 0..i {
+        out[j] = tmp[i - 1 - j];
+    }
+    i
+}
+
+#[inline]
+fn write_u64_hex(mut v: u64, out: &mut [u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 16];
+    let mut i = 0;
+    while v > 0 {
+        tmp[i] = HEX[(v & 0xf) as usize];
+        v >>= 4;
+        i += 1;
+    }
+    for j in 0..i {
+        out[j] = tmp[i - 1 - j];
+    }
+    i
+}
+
 // port: CodeConsumer#formatNumber
 pub fn format_number(x: f64) -> String {
     if (x as i64) as f64 != x {
@@ -408,5 +681,12 @@ pub fn format_number(x: f64) -> String {
 }
 // port: CodeConsumer#isWordChar
 pub fn is_word_char(ch: u16) -> bool {
-    ch == b'_' as u16 || ch == b'$' as u16 || java_lang::is_letter(ch) || java_lang::is_digit(ch)
+    if ch < 0x80 {
+        matches!(
+            ch as u8,
+            b'_' | b'$' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+        )
+    } else {
+        java_lang::is_letter(ch) || java_lang::is_digit(ch)
+    }
 }

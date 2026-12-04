@@ -28,6 +28,7 @@ use crate::{
 };
 use closure_jstype::{JSTypeRegistry, TypeId, prelude::*};
 use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::token::Token;
 
 // port: J2clChecksPass#J2CL_REFERENCE_EQUALITY
 pub static J2CL_REFERENCE_EQUALITY: DiagnosticType = DiagnosticType::warning(
@@ -163,18 +164,94 @@ impl J2clChecksPass {
     fn is_equality(ast: &Ast, n: NodeId) -> bool {
         n.is_sheq(ast) || n.is_eq(ast) || n.is_shne(ast) || n.is_ne(ast)
     }
+
+    /// Rust-only (performance divergence): `check_reference_equality` only ever reports when a
+    /// constructor's `StaticSourceFile` name ends with one of `REFERENCE_EQUALITY_TYPE_PATTERNS`.
+    /// Returns `false` only when all scripts under `externs` and `root` carry source filenames and
+    /// none match those three J2CL/Closure-Long patterns.
+    fn any_script_matches_patterns(
+        compiler: &AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+    ) -> bool {
+        if compiler.get_options().get_merged_precompiled_libraries()
+            || !externs.is_root(compiler)
+            || !root.is_root(compiler)
+        {
+            return true;
+        }
+        for container in [externs, root] {
+            let mut child = container.get_first_child(compiler);
+            while let Some(c) = child {
+                if !c.is_script(compiler) {
+                    return true;
+                }
+                let Some(file) = c.get_static_source_file_ref(compiler) else {
+                    return true;
+                };
+                let name = file.get_name();
+                if REFERENCE_EQUALITY_TYPE_PATTERNS
+                    .iter()
+                    .any(|(_, pat)| name.ends_with(pat))
+                {
+                    return true;
+                }
+                child = c.get_next(compiler);
+            }
+        }
+        false
+    }
 }
 
-/// `CLOSURE_RS_J2CL_CHECKS_WALK=off` checks the equality operators in a `NodeTraversal`.
-static DIRECT_WALK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var("CLOSURE_RS_J2CL_CHECKS_WALK").as_deref() != Ok("off")
-});
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkMode {
+    On,
+    Off,
+    Verify,
+}
+
+/// `CLOSURE_RS_J2CL_CHECKS_WALK=off|verify` controls the early exit and direct walk.
+static WALK_MODE: std::sync::LazyLock<WalkMode> =
+    std::sync::LazyLock::new(
+        || match std::env::var("CLOSURE_RS_J2CL_CHECKS_WALK").as_deref() {
+            Ok("off") => WalkMode::Off,
+            Ok("verify") => WalkMode::Verify,
+            _ => WalkMode::On,
+        },
+    );
 
 impl CompilerPass for J2clChecksPass {
     // port: J2clChecksPass#process
-    fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
-        if !*DIRECT_WALK {
+    fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        let mode = *WALK_MODE;
+        if mode == WalkMode::Off {
             NodeTraversal::traverse(compiler, root, self);
+            return;
+        }
+        // Rust-only (performance divergence): `check_reference_equality` only inspects equality
+        // operators whose operands carry a `TypeId` whose constructor comes from one of the three
+        // J2CL/Closure-Long files, so skip when no `JSTypeRegistry` exists, no node in the AST has
+        // types, type checking never ran, no equality operator exists, or no script filename
+        // matches `REFERENCE_EQUALITY_TYPE_PATTERNS`.
+        let can_skip = compiler.type_registry_if_present().is_none()
+            || !compiler.ast.has_types()
+            || !(compiler.has_seen_token(Token::SHEQ)
+                || compiler.has_seen_token(Token::EQ)
+                || compiler.has_seen_token(Token::SHNE)
+                || compiler.has_seen_token(Token::NE))
+            || !compiler.has_type_checking_run()
+            || !Self::any_script_matches_patterns(compiler, externs, root);
+        if can_skip {
+            if mode == WalkMode::Verify {
+                let before_errs = compiler.get_error_count();
+                let before_warns = compiler.get_warning_count();
+                NodeTraversal::traverse(compiler, root, self);
+                assert_eq!(
+                    (compiler.get_error_count(), compiler.get_warning_count()),
+                    (before_errs, before_warns),
+                    "CLOSURE_RS_J2CL_CHECKS_WALK=verify: skipped J2clChecksPass would have reported diagnostics"
+                );
+            }
             return;
         }
         // Rust-only (performance divergence): the visitor acts on equality operators alone and
@@ -190,9 +267,14 @@ impl CompilerPass for J2clChecksPass {
                 }
                 continue;
             }
-            pending.push((n, true));
-            let first = pending.len();
             let mut child = n.get_first_child(compiler);
+            if child.is_none() {
+                continue;
+            }
+            if Self::is_equality(compiler, n) {
+                pending.push((n, true));
+            }
+            let first = pending.len();
             while let Some(c) = child {
                 pending.push((c, false));
                 child = c.get_next(compiler);

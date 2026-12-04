@@ -339,6 +339,10 @@ impl<'a> CodeGenerator<'a> {
     pub fn add(&mut self, str: impl Into<JsString>) {
         CodeGeneration::add(self, &str.into())
     }
+    /// Rust-only (performance divergence): emits an ASCII literal without allocating a `JsString`.
+    pub fn add_ascii(&mut self, str: &str) {
+        CodeGeneration::add_ascii(self, str)
+    }
     // Rust receiver adapter for CodeGeneration.
     pub fn add_node(&mut self, ast: &Ast, n: NodeId) {
         CodeGeneration::add_node(self, ast, n)
@@ -426,12 +430,12 @@ pub trait CodeGeneration<'a> {
     /// Insert a top-level identifying file as .i.js generated typing file.
     // port: CodeGenerator#tagAsTypeSummary
     fn tag_as_type_summary(&mut self) {
-        self.add(&("/** @fileoverview @typeSummary */\n").into());
+        self.add_ascii("/** @fileoverview @typeSummary */\n");
     }
     /// Insert a ECMASCRIPT 5 strict annotation.
     // port: CodeGenerator#tagAsStrict
     fn tag_as_strict(&mut self) {
-        self.add(&("'use strict';").into());
+        self.add_ascii("'use strict';");
         self.code_generator_mut().cc.end_line();
     }
 
@@ -475,31 +479,41 @@ pub trait CodeGeneration<'a> {
     /// source location.
     // port: CodeGenerator#printLeadingCommentsInOrder
     fn print_leading_comments_in_order(&mut self, ast: &Ast, node: NodeId) {
-        let js_doc_info = node.get_jsdoc_info(ast);
-        let non_jsdoc_comment = node.get_non_jsdoc_comment(ast);
-        let print_jsdoc = self.code_generator().preserve_type_annotations && js_doc_info.is_some();
-        let print_non_jsdoc =
-            self.code_generator().print_non_js_doc_comments && non_jsdoc_comment.is_some();
-        if print_jsdoc && print_non_jsdoc {
-            let js_doc_info = js_doc_info.unwrap();
-            let non_jsdoc_comment = non_jsdoc_comment.unwrap();
-            if js_doc_info.get_original_comment_position()
-                < non_jsdoc_comment.get_start_position().offset
-            {
-                self.print_js_doc_comment(ast, node, &js_doc_info);
-                self.print_non_js_doc_comment(ast, node, &non_jsdoc_comment);
-            } else {
-                self.print_non_js_doc_comment(ast, node, &non_jsdoc_comment);
-                self.print_js_doc_comment(ast, node, &js_doc_info);
+        // Rust-only (performance divergence): check option flags first so normal compiles and
+        // `InlineCostEstimator` never touch node JSDoc/comment properties or clone `Arc`s, and
+        // borrow JSDoc via `get_jsdoc_info_ref`.
+        let preserve_type_annotations = self.code_generator().preserve_type_annotations;
+        let print_non_js_doc_comments = self.code_generator().print_non_js_doc_comments;
+        if !preserve_type_annotations && !print_non_js_doc_comments {
+            return;
+        }
+        let js_doc_info = if preserve_type_annotations {
+            node.get_jsdoc_info_ref(ast)
+        } else {
+            None
+        };
+        let non_jsdoc_comment = if print_non_js_doc_comments {
+            node.get_non_jsdoc_comment(ast)
+        } else {
+            None
+        };
+        match (js_doc_info, non_jsdoc_comment) {
+            (Some(js_doc_info), Some(non_jsdoc_comment)) => {
+                if js_doc_info.get_original_comment_position()
+                    < non_jsdoc_comment.get_start_position().offset
+                {
+                    self.print_js_doc_comment(ast, node, js_doc_info);
+                    self.print_non_js_doc_comment(ast, node, &non_jsdoc_comment);
+                } else {
+                    self.print_non_js_doc_comment(ast, node, &non_jsdoc_comment);
+                    self.print_js_doc_comment(ast, node, js_doc_info);
+                }
             }
-            return;
-        }
-        if print_jsdoc {
-            self.print_js_doc_comment(ast, node, &js_doc_info.unwrap());
-            return;
-        }
-        if print_non_jsdoc {
-            self.print_non_js_doc_comment(ast, node, &non_jsdoc_comment.unwrap());
+            (Some(js_doc_info), None) => self.print_js_doc_comment(ast, node, js_doc_info),
+            (None, Some(non_jsdoc_comment)) => {
+                self.print_non_js_doc_comment(ast, node, &non_jsdoc_comment)
+            }
+            (None, None) => {}
         }
     }
     /// Returns true when a node has a trailing comment.
@@ -531,6 +545,12 @@ pub trait CodeGeneration<'a> {
     // port: CodeGenerator#add(String)
     fn add(&mut self, str: &JsString) {
         self.code_generator_mut().cc.add(str);
+    }
+
+    /// Rust-only (performance divergence): emits an ASCII literal without allocating a `JsString`.
+    #[inline]
+    fn add_ascii(&mut self, str: &str) {
+        self.code_generator_mut().cc.add_ascii(str);
     }
 
     // port: CodeGenerator#add(Node)
@@ -573,17 +593,16 @@ pub trait CodeGeneration<'a> {
         self.code_generator_mut().cc.track_licenses(ast, node);
         let type_ = node.get_token(ast);
         let opstr = NodeUtil::op_to_str(type_);
-        let child_count = node.get_child_count(ast);
         let first = node.get_first_child(ast);
         let last = node.get_last_child(ast);
         // Handle all binary operators
         if let Some(opstr) = opstr {
             if first != last {
                 check_state!(
-                    child_count == 2,
+                    node.has_two_children(ast),
                     "Bad binary operator \"%s\": expected 2 arguments but got %s",
                     opstr,
-                    child_count
+                    node.get_child_count(ast)
                 );
                 let p = self.precedence(ast, node);
                 // For right-hand-side of operations, only pass context if it's
@@ -630,9 +649,10 @@ pub trait CodeGeneration<'a> {
                                 .unwrap()
                                 .has_more_than_one_child(ast)
                     );
-                    check_state!(child_count >= 2 && child_count <= 3);
+                    let has_finally = node.has_x_children(ast, 3);
+                    check_state!(node.has_two_children(ast) || has_finally);
 
-                    self.add(&("try").into());
+                    self.add_ascii("try");
                     self.add_node(ast, first.unwrap());
 
                     // second child contains the catch block, or nothing if there
@@ -642,16 +662,16 @@ pub trait CodeGeneration<'a> {
                         self.add_node(ast, catchblock.unwrap());
                     }
 
-                    if (child_count == 3) {
+                    if (has_finally) {
                         self.code_generator_mut().cc.maybe_insert_space();
-                        self.add(&("finally").into());
+                        self.add_ascii("finally");
                         self.add_node(ast, last.unwrap());
                     }
                 }
                 Token::CATCH => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(&("catch").into());
+                    self.add_ascii("catch");
                     self.code_generator_mut().cc.maybe_insert_space();
 
                     if (!first.unwrap().is_empty(ast)) {
@@ -664,8 +684,8 @@ pub trait CodeGeneration<'a> {
                     self.add_node(ast, last.unwrap());
                 }
                 Token::THROW => {
-                    check_state!(child_count == 1, "%s", node.to_string(ast));
-                    self.add(&("throw").into());
+                    check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
+                    self.add_ascii("throw");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add_node(ast, first.unwrap());
 
@@ -679,8 +699,8 @@ pub trait CodeGeneration<'a> {
                         .end_statement_with_semicolon(true, has_trailing_comment_on_same_line);
                 }
                 Token::RETURN => {
-                    self.add(&("return").into());
-                    if (child_count == 1) {
+                    self.add_ascii("return");
+                    if (first.is_some() && first == last) {
                         self.code_generator_mut().cc.maybe_insert_space();
                         if (self.code_generator().preserve_type_annotations
                             && first.unwrap().get_jsdoc_info_ref(ast).is_some())
@@ -692,7 +712,7 @@ pub trait CodeGeneration<'a> {
                             self.add_node(ast, first.unwrap());
                         }
                     } else {
-                        check_state!(child_count == 0, "%s", node.to_string(ast));
+                        check_state!(first.is_none(), "%s", node.to_string(ast));
                     }
                     let has_trailing_comment_on_same_line =
                         self.has_trailing_comment_on_same_line(ast, node);
@@ -701,7 +721,7 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::VAR => {
-                    self.add(&("var ").into());
+                    self.add_ascii("var ");
                     self.add_list_full(
                         ast,
                         first,
@@ -718,7 +738,7 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::CONST => {
-                    self.add(&("const ").into());
+                    self.add_ascii("const ");
                     self.add_list_full(
                         ast,
                         first,
@@ -735,7 +755,7 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::LET => {
-                    self.add(&("let ").into());
+                    self.add_ascii("let ");
                     self.add_list_full(
                         ast,
                         first,
@@ -762,7 +782,7 @@ pub trait CodeGeneration<'a> {
                 Token::DESTRUCTURING_LHS => {
                     self.add_node(ast, first.unwrap());
                     if (first != last) {
-                        check_state!(child_count == 2, "%s", node.to_string(ast));
+                        check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                         self.code_generator_mut().cc.add_op("=", true);
                         self.add_expr(
                             ast,
@@ -784,7 +804,7 @@ pub trait CodeGeneration<'a> {
                     self.maybe_add_type_decl(ast, node);
 
                     if (first.is_some() && !first.unwrap().is_empty(ast)) {
-                        check_state!(child_count == 1, "%s", node.to_string(ast));
+                        check_state!(first == last, "%s", node.to_string(ast));
                         self.code_generator_mut().cc.add_op("=", true);
                         self.add_expr(
                             ast,
@@ -831,7 +851,7 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::COMMA => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     self.unroll_binary_operator(
                         ast,
                         node,
@@ -844,13 +864,13 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::NUMBER => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
                     self.code_generator_mut()
                         .cc
                         .add_number(node.get_double(ast), ast, Some(node));
                 }
                 Token::BIGINT => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
                     self.code_generator_mut()
                         .cc
                         .add_big_int(&node.get_big_int(ast));
@@ -862,7 +882,7 @@ pub trait CodeGeneration<'a> {
                 | Token::POS
                 | Token::NEG => {
                     // All of these unary operators are right-associative
-                    check_state!(child_count == 1, "%s", node.to_string(ast));
+                    check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
                     self.code_generator_mut()
                         .cc
                         .add_op(NodeUtil::op_to_str_no_fail(type_), false);
@@ -875,10 +895,10 @@ pub trait CodeGeneration<'a> {
                 }
                 Token::HOOK => {
                     check_state!(
-                        child_count == 3,
+                        node.has_x_children(ast, 3),
                         "%s wrong number of children: %s",
                         node.to_string(ast),
-                        child_count
+                        node.get_child_count(ast)
                     );
                     let mut p = NodeUtil::precedence(type_);
                     let rhs_context = CodeGenerator::get_context_for_no_in_operator(context);
@@ -893,13 +913,13 @@ pub trait CodeGeneration<'a> {
                         panic!("Expected children to be strings");
                     }
 
-                    let mut regexp = self.regexp_escape(&first.unwrap().get_string(ast));
+                    let mut regexp = self.regexp_escape(first.unwrap().get_string_ref(ast));
 
                     // I only use one .add because whitespace matters
-                    if (child_count == 2) {
-                        self.add(&(regexp.concat(&last.unwrap().get_string(ast))));
+                    if (node.has_two_children(ast)) {
+                        self.add(&(regexp.concat(last.unwrap().get_string_ref(ast))));
                     } else {
-                        check_state!(child_count == 1, "%s", node.to_string(ast));
+                        check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
                         self.add(&(regexp));
                     }
                 }
@@ -907,7 +927,7 @@ pub trait CodeGeneration<'a> {
                     if node.get_class(ast) != "com.google.javascript.rhino.Node" {
                         panic!("Unexpected Node subclass.");
                     }
-                    check_state!(child_count == 3, "%s", node.to_string(ast));
+                    check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     if (node.is_arrow_function(ast)) {
                         self.add_arrow_function(ast, node, first.unwrap(), last.unwrap(), context);
                     } else {
@@ -915,12 +935,12 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::ITER_REST | Token::OBJECT_REST => {
-                    self.add(&("...").into());
+                    self.add_ascii("...");
                     self.add_node(ast, first.unwrap());
                     self.maybe_add_type_decl(ast, node);
                 }
                 Token::ITER_SPREAD | Token::OBJECT_SPREAD => {
-                    self.add(&("...").into());
+                    self.add_ascii("...");
                     self.add_expr(
                         ast,
                         first.unwrap(),
@@ -929,9 +949,9 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::EXPORT => {
-                    self.add(&("export").into());
+                    self.add_ascii("export");
                     if (node.get_boolean_prop(ast, NodeId::EXPORT_DEFAULT)) {
-                        self.add(&("default").into());
+                        self.add_ascii("default");
                     }
                     if (node.get_boolean_prop(ast, NodeId::EXPORT_ALL_FROM)) {
                         self.add(ascii_token(b'*'));
@@ -943,14 +963,14 @@ pub trait CodeGeneration<'a> {
                     } else {
                         self.add_node(ast, first.unwrap());
                     }
-                    if (child_count == 2) {
-                        self.add(&("from").into());
+                    if (node.has_two_children(ast)) {
+                        self.add_ascii("from");
                         self.add_node(ast, last.unwrap());
                     }
                     self.process_end(ast, first.unwrap(), context);
                 }
                 Token::IMPORT => {
-                    self.add(&("import").into());
+                    self.add_ascii("import");
 
                     let mut second = first.unwrap().get_next(ast).unwrap();
                     if (!first.unwrap().is_empty(ast)) {
@@ -963,7 +983,7 @@ pub trait CodeGeneration<'a> {
                         self.add_node(ast, second);
                     }
                     if (!first.unwrap().is_empty(ast) || !second.is_empty(ast)) {
-                        self.add(&("from").into());
+                        self.add_ascii("from");
                     }
                     self.add_node(ast, last.unwrap());
                     let has_trailing_comment_on_same_line =
@@ -985,28 +1005,28 @@ pub trait CodeGeneration<'a> {
                 Token::EXPORT_SPEC | Token::IMPORT_SPEC => {
                     self.add_node(ast, first.unwrap());
                     if (node.is_shorthand_property(ast)
-                        && first.unwrap().get_string(ast) == last.unwrap().get_string(ast))
+                        && first.unwrap().get_string_ref(ast) == last.unwrap().get_string_ref(ast))
                     {
                         break 'token_switch;
                     }
-                    self.add(&("as").into());
+                    self.add_ascii("as");
                     self.add_node(ast, last.unwrap());
                 }
                 Token::IMPORT_STAR => {
                     self.add(ascii_token(b'*'));
-                    self.add(&("as").into());
-                    self.add(&(node.get_string(ast)));
+                    self.add_ascii("as");
+                    self.add(node.get_string_ref(ast));
                 }
                 Token::DYNAMIC_IMPORT => {
-                    self.add(&("import(").into());
+                    self.add_ascii("import(");
                     self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
                     self.add(ascii_token(b')'));
                 }
-                Token::IMPORT_META => self.add(&("import.meta").into()),
+                Token::IMPORT_META => self.add_ascii("import.meta"),
 
                 // CLASS -> NAME,EXPR|EMPTY,BLOCK
                 Token::CLASS => {
-                    check_state!(child_count == 3, "%s", node.to_string(ast));
+                    check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     let mut class_needs_parens = (context == Context::START_OF_EXPR);
                     if (class_needs_parens) {
                         self.add(ascii_token(b'('));
@@ -1016,7 +1036,7 @@ pub trait CodeGeneration<'a> {
                     let mut super_class = first.unwrap().get_next(ast).unwrap();
                     let mut members = last.unwrap();
 
-                    self.add(&("class").into());
+                    self.add_ascii("class");
                     if (!name.is_empty(ast)) {
                         self.add_node(ast, name);
                     }
@@ -1024,7 +1044,7 @@ pub trait CodeGeneration<'a> {
                     self.maybe_add_generic_types(ast, first.unwrap());
 
                     if (!super_class.is_empty(ast)) {
-                        self.add(&("extends").into());
+                        self.add_ascii("extends");
 
                         // ClassHeritage is `extends LeftHandSideExpression`, so parenthesize anything that
                         // binds more loosely, e.g. comma, assignment, `??`, `?:`, `await`. CALL's precedence
@@ -1044,7 +1064,7 @@ pub trait CodeGeneration<'a> {
 
                     let mut interfaces = node.get_implements(ast);
                     if (interfaces.is_some()) {
-                        self.add(&("implements").into());
+                        self.add_ascii("implements");
                         let mut child = interfaces.unwrap().get_first_child(ast).unwrap();
                         self.add_node(ast, child);
                         while let Some(next) = child.get_next(ast) {
@@ -1097,13 +1117,13 @@ pub trait CodeGeneration<'a> {
 
                     self.maybe_add_accessibility_modifier(ast, node);
                     if (node.is_static_member(ast)) {
-                        self.add(&("static ").into());
+                        self.add_ascii("static ");
                     }
 
                     if (node.is_member_function_def(ast)
                         && node.get_first_child(ast).unwrap().is_async_function(ast))
                     {
-                        self.add(&("async ").into());
+                        self.add_ascii("async ");
                     }
 
                     if (!node.is_member_variable_def(ast)
@@ -1132,7 +1152,7 @@ pub trait CodeGeneration<'a> {
                                 "%s",
                                 node.to_string(ast)
                             );
-                            self.add(&("get ").into());
+                            self.add_ascii("get ");
                         }
                         Token::SETTER_DEF => {
                             // Set methods have one parameter.
@@ -1145,7 +1165,7 @@ pub trait CodeGeneration<'a> {
                                 "%s",
                                 node.to_string(ast)
                             );
-                            self.add(&("set ").into());
+                            self.add_ascii("set ");
                         }
                         // nothing to do.
                         Token::MEMBER_FUNCTION_DEF | Token::MEMBER_VARIABLE_DEF => {}
@@ -1153,13 +1173,13 @@ pub trait CodeGeneration<'a> {
                     }
 
                     // The name is on the GET or SET node.
-                    let mut name = node.get_string(ast);
+                    let name = node.get_string_ref(ast);
                     if (node.is_member_variable_def(ast)) {
-                        self.add(&(node.get_string(ast)));
+                        self.add(name);
                         self.maybe_add_optional(ast, node);
                         self.maybe_add_type_decl(ast, node);
                     } else {
-                        check_state!(child_count == 1, "%s", node.to_string(ast));
+                        check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
                         check_state!(
                             first.unwrap().is_function(ast),
                             "%s",
@@ -1172,7 +1192,7 @@ pub trait CodeGeneration<'a> {
                                 .unwrap()
                                 .get_first_child(ast)
                                 .unwrap()
-                                .get_string(ast)
+                                .get_string_ref(ast)
                                 .is_empty(),
                             "%s",
                             first.unwrap().to_string(ast)
@@ -1188,19 +1208,19 @@ pub trait CodeGeneration<'a> {
                             // `!isLatin(name)` would turn `#π() {}` into a quoted public method
                             // `"\u03c0"() {}`). Non-Latin characters are Unicode-escaped via
                             // `addIdentifier`.
-                            self.add_identifier(name);
+                            self.add_identifier_ref(name);
                             self.maybe_add_generic_types(ast, fn_.get_first_child(ast).unwrap());
                         } else if (!node.is_quoted_string_key(ast)
-                            && JSIdentifier::is_js_identifier(&name)
+                            && JSIdentifier::is_js_identifier(name)
                             // do not encode literally any non-literal characters that were
                             // Unicode escaped.
-                            && NodeUtil::is_latin(&name))
+                            && NodeUtil::is_latin(name))
                         {
-                            self.add(&(name));
+                            self.add(name);
                             self.maybe_add_generic_types(ast, fn_.get_first_child(ast).unwrap());
                         } else {
                             // Determine if the string is a simple number.
-                            let d = CodeGenerator::get_simple_number(&name);
+                            let d = CodeGenerator::get_simple_number(name);
                             if (!d.is_nan()) {
                                 self.code_generator_mut().cc.add_number(d, ast, Some(node));
                             } else {
@@ -1219,13 +1239,13 @@ pub trait CodeGeneration<'a> {
                 Token::MEMBER_FIELD_DEF | Token::COMPUTED_FIELD_DEF => {
                     check_state!(node.get_parent(ast).unwrap().is_class_members(ast));
                     if (node.get_boolean_prop(ast, NodeId::STATIC_MEMBER)) {
-                        self.add(&("static ").into());
+                        self.add_ascii("static ");
                     }
                     let mut init = None;
                     match type_ {
                         Token::MEMBER_FIELD_DEF => {
                             // Escape non-Latin characters as in other identifiers.
-                            self.add_identifier(node.get_string(ast));
+                            self.add_identifier_ref(node.get_string_ref(ast));
                             init = first;
                         }
                         Token::COMPUTED_FIELD_DEF => {
@@ -1253,7 +1273,7 @@ pub trait CodeGeneration<'a> {
                         let mut static_block = node.is_block(ast)
                             && node.get_parent(ast).unwrap().is_class_members(ast);
                         if (static_block) {
-                            self.add(&("static").into());
+                            self.add_ascii("static");
                         }
                     }
 
@@ -1293,8 +1313,8 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::FOR => {
-                    check_state!(child_count == 4, "%s", node.to_string(ast));
-                    self.add(&("for").into());
+                    check_state!(node.has_x_children(ast, 4), "%s", node.to_string(ast));
+                    self.add_ascii("for");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     if (NodeUtil::is_name_declaration(ast, first)) {
@@ -1335,12 +1355,12 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::FOR_IN => {
-                    check_state!(child_count == 3, "%s", node.to_string(ast));
-                    self.add(&("for").into());
+                    check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
+                    self.add_ascii("for");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     self.add_node(ast, first.unwrap());
-                    self.add(&("in").into());
+                    self.add_ascii("in");
                     self.add_node(ast, first.unwrap().get_next(ast).unwrap());
                     self.add(ascii_token(b')'));
                     self.add_non_empty_statement(
@@ -1351,13 +1371,13 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::FOR_OF => {
-                    check_state!(child_count == 3, "%s", node.to_string(ast));
-                    self.add(&("for").into());
+                    check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
+                    self.add_ascii("for");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     self.add_node(ast, first.unwrap());
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(&("of").into());
+                    self.add_ascii("of");
                     self.code_generator_mut().cc.maybe_insert_space();
 
                     // the iterable must be an AssignmentExpression
@@ -1376,13 +1396,13 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::FOR_AWAIT_OF => {
-                    check_state!(child_count == 3, "%s", node.to_string(ast));
-                    self.add(&("for await").into());
+                    check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
+                    self.add_ascii("for await");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     self.add_node(ast, first.unwrap());
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(&("of").into());
+                    self.add_ascii("of");
                     self.code_generator_mut().cc.maybe_insert_space();
 
                     // the iterable must be an AssignmentExpression
@@ -1401,11 +1421,11 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::DO => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
-                    self.add(&("do").into());
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
+                    self.add_ascii("do");
                     self.add_non_empty_statement(ast, first.unwrap(), Context::OTHER, false);
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(&("while").into());
+                    self.add_ascii("while");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     self.add_node(ast, last.unwrap());
@@ -1417,8 +1437,8 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::WHILE => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
-                    self.add(&("while").into());
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
+                    self.add_ascii("while");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     self.add_node(ast, first.unwrap());
@@ -1430,17 +1450,14 @@ pub trait CodeGeneration<'a> {
                         false,
                     );
                 }
-                Token::EMPTY => check_state!(child_count == 0, "%s", node.to_string(ast)),
+                Token::EMPTY => check_state!(first.is_none(), "%s", node.to_string(ast)),
                 Token::OPTCHAIN_GETPROP => {
                     self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
-                    self.add(
-                        &(if node.is_optional_chain_start(ast) {
-                            "?."
-                        } else {
-                            "."
-                        })
-                        .into(),
-                    );
+                    self.add_ascii(if node.is_optional_chain_start(ast) {
+                        "?."
+                    } else {
+                        "."
+                    });
                     self.add_getprop_identifier(ast, node);
                 }
                 Token::GETPROP => {
@@ -1458,7 +1475,7 @@ pub trait CodeGeneration<'a> {
                             .matches(ast, node.get_first_child(ast).unwrap())
                             && node.get_parent(ast).unwrap().is_assign(ast))
                         {
-                            self.add(&("var ").into());
+                            self.add_ascii("var ");
                         }
                         self.add_getprop_identifier(ast, node);
                         break 'token_switch;
@@ -1482,7 +1499,7 @@ pub trait CodeGeneration<'a> {
                         self.add(ascii_token(b')'));
                     }
                     if (self.code_generator().quote_keyword_properties
-                        && TokenStream::is_keyword(&node.get_string(ast)))
+                        && TokenStream::is_keyword(node.get_string_ref(ast)))
                     {
                         // NOTE: We don't have to worry about quoting keyword properties in the
                         // OPTCHAIN_GETPROP case above, because we only need to quote keywords for
@@ -1490,7 +1507,7 @@ pub trait CodeGeneration<'a> {
                         // Must be a single call to `add` otherwise the generator will add a trailing space.
                         self.add(
                             &(JsString::from("[\"")
-                                .concat(&node.get_string(ast))
+                                .concat(node.get_string_ref(ast))
                                 .concat(&"\"]".into())),
                         );
                     } else {
@@ -1500,14 +1517,14 @@ pub trait CodeGeneration<'a> {
                 }
                 Token::OPTCHAIN_GETELEM => {
                     check_state!(
-                        child_count == 2,
+                        node.has_two_children(ast),
                         "Bad GETELEM node: Expected 2 children but got %s. For node: %s",
-                        child_count,
+                        node.get_child_count(ast),
                         node.to_string(ast)
                     );
                     self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
                     if (node.is_optional_chain_start(ast)) {
-                        self.add(&("?.").into());
+                        self.add_ascii("?.");
                     }
                     self.add(ascii_token(b'['));
                     self.add_node(ast, first.unwrap().get_next(ast).unwrap());
@@ -1515,9 +1532,9 @@ pub trait CodeGeneration<'a> {
                 }
                 Token::GETELEM => {
                     check_state!(
-                        child_count == 2,
+                        node.has_two_children(ast),
                         "Bad GETELEM node: Expected 2 children but got %s. For node: %s",
-                        child_count,
+                        node.get_child_count(ast),
                         node.to_string(ast)
                     );
                     let mut needs_parens = NodeUtil::is_opt_chain_node(
@@ -1537,8 +1554,8 @@ pub trait CodeGeneration<'a> {
                     self.add(ascii_token(b']'));
                 }
                 Token::WITH => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
-                    self.add(&("with(").into());
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
+                    self.add_ascii("with(");
                     self.add_node(ast, first.unwrap());
                     self.add(ascii_token(b')'));
                     self.add_non_empty_statement(
@@ -1549,7 +1566,7 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::INC | Token::DEC => {
-                    check_state!(child_count == 1, "%s", node.to_string(ast));
+                    check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
                     let mut o = if type_ == Token::INC { "++" } else { "--" };
                     let mut post_prop = node.get_boolean_prop(ast, NodeId::INCRDECR_PROP);
                     if (post_prop) {
@@ -1564,7 +1581,7 @@ pub trait CodeGeneration<'a> {
                     self.add_invocation_target(ast, node, context);
                     let mut args = first.unwrap().get_next(ast);
                     if (node.is_optional_chain_start(ast)) {
-                        self.add(&("?.").into());
+                        self.add_ascii("?.");
                     }
                     self.add(ascii_token(b'('));
                     self.add_list(ast, args);
@@ -1578,19 +1595,19 @@ pub trait CodeGeneration<'a> {
                     self.add(ascii_token(b')'));
                 }
                 Token::IF => {
+                    let has_else = node.has_x_children(ast, 3);
                     check_state!(
-                        child_count == 2 || child_count == 3,
+                        node.has_two_children(ast) || has_else,
                         "%s",
                         node.to_string(ast)
                     );
-                    let mut has_else = child_count == 3;
                     let mut ambiguous_else_clause =
                         context == Context::BEFORE_DANGLING_ELSE && !has_else;
                     if (ambiguous_else_clause) {
                         self.code_generator_mut().cc.begin_block();
                     }
 
-                    self.add(&("if").into());
+                    self.add_ascii("if");
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add(ascii_token(b'('));
                     self.add_node(ast, first.unwrap());
@@ -1604,7 +1621,7 @@ pub trait CodeGeneration<'a> {
                             false,
                         );
                         self.code_generator_mut().cc.maybe_insert_space();
-                        self.add(&("else").into());
+                        self.add_ascii("else");
                         self.add_non_empty_statement(
                             ast,
                             last.unwrap(),
@@ -1625,23 +1642,23 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::NULL => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.code_generator_mut().cc.add_constant(&("null").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.code_generator_mut().cc.add_constant_ascii("null");
                 }
                 Token::THIS => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.add(&("this").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.add_ascii("this");
                 }
                 Token::SUPER => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.add(&("super").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.add_ascii("super");
                 }
                 Token::NEW_TARGET => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.add(&("new.target").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.add_ascii("new.target");
                 }
                 Token::YIELD => {
-                    self.add(&("yield").into());
+                    self.add_ascii("yield");
                     if (node.is_yield_all(ast)) {
                         first.unwrap();
                         self.add(ascii_token(b'*'));
@@ -1657,7 +1674,7 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::AWAIT => {
-                    self.add(&("await ").into());
+                    self.add_ascii("await ");
                     self.add_expr(
                         ast,
                         first.unwrap(),
@@ -1666,17 +1683,17 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 Token::FALSE => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.code_generator_mut().cc.add_constant(&("false").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.code_generator_mut().cc.add_constant_ascii("false");
                 }
                 Token::TRUE => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.code_generator_mut().cc.add_constant(&("true").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.code_generator_mut().cc.add_constant_ascii("true");
                 }
                 Token::CONTINUE => {
-                    check_state!(child_count <= 1, "%s", node.to_string(ast));
-                    self.add(&("continue").into());
-                    if (child_count == 1) {
+                    check_state!(first == last, "%s", node.to_string(ast));
+                    self.add_ascii("continue");
+                    if (first.is_some()) {
                         if (!first.unwrap().is_label_name(ast)) {
                             panic!("Unexpected token type. Should be LABEL_NAME.");
                         }
@@ -1690,8 +1707,8 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::DEBUGGER => {
-                    check_state!(child_count == 0, "%s", node.to_string(ast));
-                    self.add(&("debugger").into());
+                    check_state!(first.is_none(), "%s", node.to_string(ast));
+                    self.add_ascii("debugger");
                     let has_trailing_comment_on_same_line =
                         self.has_trailing_comment_on_same_line(ast, node);
                     self.code_generator_mut()
@@ -1699,9 +1716,9 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::BREAK => {
-                    check_state!(child_count <= 1, "%s", node.to_string(ast));
-                    self.add(&("break").into());
-                    if (child_count == 1) {
+                    check_state!(first == last, "%s", node.to_string(ast));
+                    self.add_ascii("break");
+                    if (first.is_some()) {
                         if (!first.unwrap().is_label_name(ast)) {
                             panic!("Unexpected token type. Should be LABEL_NAME.");
                         }
@@ -1715,7 +1732,7 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::EXPR_RESULT => {
-                    check_state!(child_count == 1, "%s", node.to_string(ast));
+                    check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
                     self.add_node_with_context(ast, first.unwrap(), Context::START_OF_EXPR);
                     let has_trailing_comment_on_same_line =
                         self.has_trailing_comment_on_same_line(ast, node);
@@ -1724,7 +1741,7 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::NEW => {
-                    self.add(&("new ").into());
+                    self.add_ascii("new ");
                     let mut precedence = NodeUtil::precedence(type_);
 
                     let unwrapped_first = self
@@ -1775,7 +1792,7 @@ pub trait CodeGeneration<'a> {
                 Token::STRING_KEY => self.add_string_key(ast, node),
                 Token::STRINGLIT => {
                     check_state!(
-                        child_count == 0,
+                        first.is_none(),
                         "String node %s may not have children",
                         "%s",
                         node.to_string(ast)
@@ -1783,8 +1800,8 @@ pub trait CodeGeneration<'a> {
                     self.add_js_string(ast, node);
                 }
                 Token::DELPROP => {
-                    check_state!(child_count == 1, "%s", node.to_string(ast));
-                    self.add(&("delete ").into());
+                    check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
+                    self.add_ascii("delete ");
                     self.add_node(ast, first.unwrap());
                 }
                 Token::OBJECTLIT => {
@@ -1817,16 +1834,16 @@ pub trait CodeGeneration<'a> {
                 Token::COMPUTED_PROP => {
                     self.maybe_add_accessibility_modifier(ast, node);
                     if (node.get_boolean_prop(ast, NodeId::STATIC_MEMBER)) {
-                        self.add(&("static ").into());
+                        self.add_ascii("static ");
                     }
 
                     if (node.get_boolean_prop(ast, NodeId::COMPUTED_PROP_GETTER)) {
-                        self.add(&("get ").into());
+                        self.add_ascii("get ");
                     } else if (node.get_boolean_prop(ast, NodeId::COMPUTED_PROP_SETTER)) {
-                        self.add(&("set ").into());
+                        self.add_ascii("set ");
                     } else if (node.get_boolean_prop(ast, NodeId::COMPUTED_PROP_METHOD)) {
                         if (last.unwrap().is_async_function(ast)) {
-                            self.add(&("async").into());
+                            self.add_ascii("async");
                         }
                         if (last.unwrap().get_boolean_prop(ast, NodeId::GENERATOR_FN)) {
                             self.add(ascii_token(b'*'));
@@ -1887,7 +1904,7 @@ pub trait CodeGeneration<'a> {
                     self.maybe_add_type_decl(ast, node);
                 }
                 Token::SWITCH => {
-                    self.add(&("switch(").into());
+                    self.add_ascii("switch(");
                     self.add_node(ast, first.unwrap());
                     self.add(ascii_token(b')'));
                     self.add_node_with_context(ast, last.unwrap(), context);
@@ -1900,18 +1917,18 @@ pub trait CodeGeneration<'a> {
                         .end_block_with_end_line(context == Context::STATEMENT);
                 }
                 Token::CASE => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
-                    self.add(&("case ").into());
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
+                    self.add_ascii("case ");
                     self.add_node(ast, first.unwrap());
                     self.add_case_body(ast, last.unwrap());
                 }
                 Token::DEFAULT_CASE => {
-                    check_state!(child_count == 1, "%s", node.to_string(ast));
-                    self.add(&("default").into());
+                    check_state!(first.is_some() && first == last, "%s", node.to_string(ast));
+                    self.add_ascii("default");
                     self.add_case_body(ast, first.unwrap());
                 }
                 Token::LABEL => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     if (!first.unwrap().is_label_name(ast)) {
                         panic!("Unexpected token type. Should be LABEL_NAME.");
                     }
@@ -1963,11 +1980,11 @@ pub trait CodeGeneration<'a> {
                 }
 
                 // Type Declaration ASTs.
-                Token::STRING_TYPE => self.add(&("string").into()),
-                Token::BOOLEAN_TYPE => self.add(&("boolean").into()),
-                Token::NUMBER_TYPE => self.add(&("number").into()),
-                Token::ANY_TYPE => self.add(&("any").into()),
-                Token::VOID_TYPE => self.add(&("void").into()),
+                Token::STRING_TYPE => self.add_ascii("string"),
+                Token::BOOLEAN_TYPE => self.add_ascii("boolean"),
+                Token::NUMBER_TYPE => self.add_ascii("number"),
+                Token::ANY_TYPE => self.add_ascii("any"),
+                Token::VOID_TYPE => self.add_ascii("void"),
                 // Children are a chain of getprop nodes.
                 Token::NAMED_TYPE => self.add_node(ast, first.unwrap()),
                 Token::ARRAY_TYPE => {
@@ -1977,7 +1994,7 @@ pub trait CodeGeneration<'a> {
                         NodeUtil::precedence(Token::ARRAY_TYPE),
                         context,
                     );
-                    self.add(&("[]").into());
+                    self.add_ascii("[]");
                 }
                 Token::FUNCTION_TYPE => {
                     let mut return_type = first.unwrap();
@@ -2007,24 +2024,24 @@ pub trait CodeGeneration<'a> {
                     self.add(ascii_token(b'>'));
                 }
                 Token::GENERIC_TYPE => {
-                    self.add_identifier(node.get_string(ast));
+                    self.add_identifier_ref(node.get_string_ref(ast));
                     if (node.has_children(ast)) {
-                        self.add(&("extends").into());
+                        self.add_ascii("extends");
                         self.code_generator_mut().cc.maybe_insert_space();
                         self.add_node(ast, node.get_first_child(ast).unwrap());
                     }
                 }
                 Token::INTERFACE => {
-                    check_state!(child_count == 3, "%s", node.to_string(ast));
+                    check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     let mut name = first.unwrap();
                     let mut super_types = first.unwrap().get_next(ast).unwrap();
                     let mut members = last.unwrap();
 
-                    self.add(&("interface").into());
+                    self.add_ascii("interface");
                     self.add_node(ast, name);
                     self.maybe_add_generic_types(ast, name);
                     if (!super_types.is_empty(ast)) {
-                        self.add(&("extends").into());
+                        self.add_ascii("extends");
                         let mut super_type = super_types.get_first_child(ast).unwrap();
                         self.add_node(ast, super_type);
                         while let Some(next) = super_type.get_next(ast) {
@@ -2037,24 +2054,24 @@ pub trait CodeGeneration<'a> {
                     self.add_node(ast, members);
                 }
                 Token::ENUM => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     let mut name = first.unwrap();
                     let mut members = last.unwrap();
-                    self.add(&("enum").into());
+                    self.add_ascii("enum");
                     self.add_node(ast, name);
                     self.add_node(ast, members);
                 }
                 Token::NAMESPACE => {
-                    check_state!(child_count == 2, "%s", node.to_string(ast));
+                    check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     let mut name = first.unwrap();
                     let mut elements = last.unwrap();
-                    self.add(&("namespace").into());
+                    self.add_ascii("namespace");
                     self.add_node(ast, name);
                     self.add_node(ast, elements);
                 }
                 Token::TYPE_ALIAS => {
-                    self.add(&("type").into());
-                    self.add(&(node.get_string(ast)));
+                    self.add_ascii("type");
+                    self.add(node.get_string_ref(ast));
                     self.code_generator_mut().cc.add_op("=", true);
                     self.add_node(ast, last.unwrap());
                     let has_trailing_comment_on_same_line =
@@ -2065,7 +2082,7 @@ pub trait CodeGeneration<'a> {
                         .end_statement_with_semicolon(true, has_trailing_comment_on_same_line);
                 }
                 Token::DECLARE => {
-                    self.add(&("declare").into());
+                    self.add_ascii("declare");
                     self.add_node(ast, first.unwrap());
                     self.process_end(ast, node, context);
                 }
@@ -2083,7 +2100,7 @@ pub trait CodeGeneration<'a> {
                 }
                 Token::CALL_SIGNATURE => {
                     if (node.get_boolean_prop(ast, NodeId::CONSTRUCT_SIGNATURE)) {
-                        self.add(&("new ").into());
+                        self.add_ascii("new ");
                     }
                     self.maybe_add_generic_types(ast, node);
                     self.add_node(ast, first.unwrap());
@@ -2161,7 +2178,7 @@ pub trait CodeGeneration<'a> {
             || (node.get_boolean_prop(ast, NodeId::FREE_CALL)
                 && NodeUtil::is_normal_or_opt_chain_get(ast, unwrapped_first))
         {
-            self.add(&("(0,").into());
+            self.add_ascii("(0,");
             self.add_expr(
                 ast,
                 first,
@@ -2281,7 +2298,7 @@ pub trait CodeGeneration<'a> {
         }
         self.maybe_add_generic_types(ast, first);
         if n.is_async_function(ast) {
-            self.add(&("async").into());
+            self.add_ascii("async");
         }
         self.add_node(ast, first.get_next(ast).unwrap());
         // param list
@@ -2320,14 +2337,11 @@ pub trait CodeGeneration<'a> {
         if func_needs_parens {
             self.add(ascii_token(b'('));
         }
-        self.add(
-            &(if n.is_async_function(ast) {
-                "async function"
-            } else {
-                "function"
-            })
-            .into(),
-        );
+        self.add_ascii(if n.is_async_function(ast) {
+            "async function"
+        } else {
+            "function"
+        });
         if n.is_generator_function(ast) {
             self.add(ascii_token(b'*'));
             if !first.get_string_ref(ast).is_empty() {
@@ -2607,32 +2621,32 @@ pub trait CodeGeneration<'a> {
 
     // port: CodeGenerator#addStringKey
     fn add_string_key(&mut self, ast: &Ast, n: NodeId) {
-        let key = n.get_string(ast);
+        let key = n.get_string_ref(ast);
         // Object literal property names don't have to be quoted if they are not JavaScript keywords.
         let must_be_quoted = n.is_quoted_string_key(ast)
-            || (self.code_generator().quote_keyword_properties && TokenStream::is_keyword(&key))
-            || !JSIdentifier::is_js_identifier(&key)
+            || (self.code_generator().quote_keyword_properties && TokenStream::is_keyword(key))
+            || !JSIdentifier::is_js_identifier(key)
             // do not encode literally any non-literal characters that were Unicode escaped.
-            || !NodeUtil::is_latin(&key);
+            || !NodeUtil::is_latin(key);
         if !must_be_quoted {
             // Check if the property is eligible to be printed as shorthand.
             if n.is_shorthand_property(ast) {
                 let child = n.get_first_child(ast).unwrap();
-                if child.matches_qualified_name(ast, &key)
+                if child.matches_qualified_name(ast, key)
                     || (child.is_default_value(ast)
                         && child
                             .get_first_child(ast)
                             .unwrap()
-                            .matches_qualified_name(ast, &key))
+                            .matches_qualified_name(ast, key))
                 {
                     self.add_node(ast, child);
                     return;
                 }
             }
-            self.add(&(key));
+            self.add(key);
         } else {
             // Determine if the string is a simple number.
-            let d = CodeGenerator::get_simple_number(&key);
+            let d = CodeGenerator::get_simple_number(key);
             if !d.is_nan() {
                 self.code_generator_mut().cc.add_number(d, ast, Some(n));
             } else {

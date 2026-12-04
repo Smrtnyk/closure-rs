@@ -223,7 +223,10 @@ impl RewritePolyfills {
     fn inject(&mut self, compiler: &mut AbstractCompiler, polyfill_usage: PolyfillUsage) {
         let polyfill = polyfill_usage.polyfill();
         let output_feature_set = compiler.get_options().get_output_feature_set();
-        let features_required_by_polyfill = feature_set_value_of(&polyfill.polyfill_version);
+        // Rust-only (performance divergence): use precomputed `FeatureSet`s stored on `Polyfill`.
+        let features_required_by_polyfill = polyfill
+            .polyfill_feature_set
+            .unwrap_or_else(|| feature_set_value_of(&polyfill.polyfill_version));
         if polyfill.kind == Kind::STATIC
             && !output_feature_set.contains(features_required_by_polyfill)
         {
@@ -242,9 +245,10 @@ impl RewritePolyfills {
         // We approximate it by asking instead:
         // "Does the target platform support all of the features that existed in the language
         // version that introduced this symbol?"
-        if !output_feature_set.contains(feature_set_value_of(&polyfill.native_version))
-            && !polyfill.library.is_empty()
-        {
+        let native_features = polyfill
+            .native_feature_set
+            .unwrap_or_else(|| feature_set_value_of(&polyfill.native_version));
+        if !output_feature_set.contains(native_features) && !polyfill.library.is_empty() {
             self.libraries
                 .as_mut()
                 .unwrap()
