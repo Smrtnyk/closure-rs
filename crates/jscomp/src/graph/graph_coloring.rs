@@ -136,17 +136,21 @@ impl<N: Clone, E> GraphColoring<N, E> for GreedyGraphColoring<N, E> {
         loop {
             let color = Color::new(count);
             let mut subgraph = graph.new_sub_graph();
-            let mut i = 0;
-            while i < worklist.len() {
-                let node = worklist[i];
+            // Rust-only (performance divergence): compact uncolored nodes in-place in O(N)
+            // instead of `Vec::remove(i)` (O(N^2) shifts vs Java's O(1) `LinkedList` removal),
+            // preserving the exact relative order of remaining nodes.
+            let mut write = 0;
+            for read in 0..worklist.len() {
+                let node = worklist[read];
                 if subgraph.is_independent_of(graph, node.get_value(graph)) {
                     subgraph.add_node(graph, node.get_value(graph));
                     node.set_annotation(graph, Some(Box::new(color)));
-                    worklist.remove(i);
                 } else {
-                    i += 1;
+                    worklist[write] = node;
+                    write += 1;
                 }
             }
+            worklist.truncate(write);
             count = count.wrapping_add(1);
             if worklist.is_empty() {
                 break;

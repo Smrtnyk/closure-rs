@@ -470,11 +470,27 @@ impl AggressiveInlineAliases {
         _externs: NodeId,
         root: NodeId,
     ) {
-        NodeTraversal::traverse(
-            compiler,
-            root,
-            &mut RewriteSimpleDestructuringAliases::callback(),
-        );
+        // Rust-only (performance divergence): `RewriteSimpleDestructuringAliases` only rewrites
+        // `CONST` statements with a `DESTRUCTURING_LHS` child; skip the full-AST traversal when
+        // no live `DESTRUCTURING_LHS` under a `CONST` exists under `root`.
+        let has_const_destructuring = compiler.has_seen_token(Token::DESTRUCTURING_LHS)
+            && compiler.has_seen_token(Token::CONST)
+            && compiler
+                .ast
+                .with_token_candidates(&[Token::DESTRUCTURING_LHS], |ast, nodes| {
+                    nodes.iter().any(|&n| {
+                        n.is_destructuring_lhs(ast)
+                            && n.get_parent(ast).is_some_and(|p| p.is_const(ast))
+                            && n.is_descendant_of(ast, root)
+                    })
+                });
+        if has_const_destructuring {
+            NodeTraversal::traverse(
+                compiler,
+                root,
+                &mut RewriteSimpleDestructuringAliases::callback(),
+            );
+        }
 
         // Building the `GlobalNamespace` dominates the cost of this pass, so it is built once and
         // updated as changes are made so it can be reused for the next iteration.

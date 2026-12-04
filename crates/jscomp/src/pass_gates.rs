@@ -317,6 +317,12 @@ fn may_have_work(name: &str, compiler: &AbstractCompiler) -> bool {
             abstract_possible || asserts_possible
         }
 
+        // removePropertyRenamingCalls (remove_property_renaming_calls.rs). (1) unit struct.
+        // (2) one traversal of the sources (L1); `visit` acts only on `Token::CALL` nodes whose
+        // callee matches `coding_convention.is_property_rename_function`. (3) none. (4) none when
+        // no CALL exists.
+        "removePropertyRenamingCalls" => compiler.has_seen_token(Token::CALL),
+
         _ => true,
     }
 }
@@ -400,7 +406,7 @@ mod tests {
         (compiler, externs, root, script)
     }
 
-    const GATED: [&str; 17] = [
+    const GATED: [&str; 18] = [
         "removeCastNodes",
         "checkSuper",
         "checkTypeImportCodeReferences",
@@ -418,6 +424,7 @@ mod tests {
         "REWRITE_DYNAMIC_IMPORT",
         "renameLabels",
         "closureCodeRemoval",
+        "removePropertyRenamingCalls",
     ];
 
     /// The gated passes whose gate is open in `compiler`.
@@ -495,7 +502,7 @@ mod tests {
 
     #[test]
     fn each_gate_opens_for_its_own_trigger() {
-        let cases: [(&str, MakeNodes); 12] = [
+        let cases: [(&str, MakeNodes); 13] = [
             ("removeCastNodes", |c| {
                 let x = IR::name(c, "x");
                 IR::cast(c, x, None);
@@ -543,6 +550,9 @@ mod tests {
                 builder.record_closure_primitive_id("assertsTruthy");
                 let n = IR::name(c, "x");
                 n.set_jsdoc_info(c, builder.build());
+            }),
+            ("removePropertyRenamingCalls", |c| {
+                c.new_node(Token::CALL);
             }),
         ];
         for (name, make) in cases {

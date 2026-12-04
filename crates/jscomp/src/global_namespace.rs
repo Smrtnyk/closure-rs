@@ -45,9 +45,10 @@ use crate::{
     modules::module_metadata_map::ModuleMetadata,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse,
     scope::ScopeId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -69,6 +70,24 @@ pub type ScriptPredicate = dyn Fn(&AbstractCompiler, NodeId) -> bool + Send + Sy
 
 /// The `LogFile` Java shares between the creating pass and the namespace.
 pub type DecisionsLog = Arc<Mutex<Box<dyn LogFile>>>;
+
+/// Rust-only (performance divergence): controls lazy `t.get_scope()` and global-name prefiltering
+/// in `BuildGlobalNamespace` (`CLOSURE_RS_GLOBAL_NAMESPACE_FAST=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GnFastMode {
+    On,
+    Off,
+    Verify,
+}
+
+static GN_FAST_MODE: LazyLock<GnFastMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_GLOBAL_NAMESPACE_FAST").as_deref() {
+            Ok("off") => GnFastMode::Off,
+            Ok("verify") => GnFastMode::Verify,
+            _ => GnFastMode::On,
+        },
+    );
 
 static GOOG_PROVIDE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.provide"));
 
@@ -166,12 +185,13 @@ struct RefData {
 /// `roots`, skipping `SCRIPT`, `FUNCTION`, `BLOCK`, `FOR*`, and `SWITCH_BODY` subtrees that lie off
 /// any ancestor path to a matching `NAME`.
 struct WatchedRootsFilter {
-    roots: IndexSet<JsString>,
+    roots: LookupSet<JsString>,
     paths: Vec<u64>,
 }
 
 impl WatchedRootsFilter {
     fn build(ast: &Ast, externs_root: NodeId, root: NodeId, roots: IndexSet<JsString>) -> Self {
+        let roots: LookupSet<JsString> = roots.into_iter().collect();
         let mut paths = vec![0u64; (ast.node_count() as usize).div_ceil(64)];
         let check_goog = ast.has_seen_name(WatchedName::Goog);
         let check_exports = roots.contains(&JsString::from("exports"));
@@ -192,47 +212,78 @@ impl WatchedRootsFilter {
             }
         }
 
-        fn scan(
+        fn scan_matches(
             ast: &Ast,
-            roots: &IndexSet<JsString>,
+            roots: &LookupSet<JsString>,
             check_goog: bool,
             check_exports: bool,
-            paths: &mut [u64],
-            n: NodeId,
+            start: NodeId,
+            out: &mut Vec<NodeId>,
         ) {
-            match n.get_token(ast) {
-                Token::NAME => {
-                    let s = n.get_string_ref(ast);
-                    if roots.contains(s) || (check_goog && s == "goog") {
-                        mark_path(ast, paths, n);
+            let mut stack = vec![start];
+            while let Some(n) = stack.pop() {
+                match n.get_token(ast) {
+                    Token::NAME => {
+                        let s = n.get_string_ref(ast);
+                        if roots.contains(s) || (check_goog && s == "goog") {
+                            out.push(n);
+                        }
                     }
+                    Token::MODULE_BODY if check_exports => {
+                        out.push(n);
+                    }
+                    Token::BLOCK
+                        if check_exports && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
+                    {
+                        out.push(n);
+                    }
+                    _ => {}
                 }
-                Token::MODULE_BODY if check_exports => {
-                    mark_path(ast, paths, n);
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    stack.push(c);
+                    child = c.get_next(ast);
                 }
-                Token::BLOCK
-                    if check_exports && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
-                {
-                    mark_path(ast, paths, n);
-                }
-                _ => {}
-            }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                scan(ast, roots, check_goog, check_exports, paths, c);
-                child = c.get_next(ast);
             }
         }
 
-        scan(
-            ast,
-            &roots,
-            check_goog,
-            check_exports,
-            &mut paths,
-            externs_root,
-        );
-        scan(ast, &roots, check_goog, check_exports, &mut paths, root);
+        let mut units = parallel_parse::statement_units(ast, externs_root);
+        units.extend(parallel_parse::statement_units(ast, root));
+        let threads = parallel_parse::parallel_thread_count(units.len(), 4, 12);
+        if threads >= 2 {
+            let roots_ref = &roots;
+            let buckets = parallel_parse::run_scoped_indexed(
+                "gn-watched-roots",
+                threads,
+                &units,
+                |_idx, &unit| {
+                    let mut local = Vec::new();
+                    scan_matches(ast, roots_ref, check_goog, check_exports, unit, &mut local);
+                    if local.is_empty() { None } else { Some(local) }
+                },
+            );
+            for bucket in buckets {
+                for (_, hits) in bucket {
+                    for hit in hits {
+                        mark_path(ast, &mut paths, hit);
+                    }
+                }
+            }
+        } else {
+            let mut hits = Vec::new();
+            scan_matches(
+                ast,
+                &roots,
+                check_goog,
+                check_exports,
+                externs_root,
+                &mut hits,
+            );
+            scan_matches(ast, &roots, check_goog, check_exports, root, &mut hits);
+            for hit in hits {
+                mark_path(ast, &mut paths, hit);
+            }
+        }
         Self { roots, paths }
     }
 
@@ -469,7 +520,7 @@ impl GlobalNamespace {
         compiler: &mut AbstractCompiler,
         new_nodes: &IndexSet<AstChange>,
     ) {
-        let mut builder = BuildGlobalNamespace::new(self);
+        let mut builder = BuildGlobalNamespace::new(self, compiler);
 
         for info in new_nodes {
             if !info.node().is_qualified_name(compiler)
@@ -525,7 +576,7 @@ impl GlobalNamespace {
         let externs_root = self.externs_root;
         let root = self.root;
         {
-            let mut callback = BuildGlobalNamespace::new(self);
+            let mut callback = BuildGlobalNamespace::new(self, compiler);
             let mut traversal = NodeTraversal::builder();
             traversal.set_compiler(compiler).set_callback(&mut callback);
 
@@ -798,6 +849,12 @@ struct BuildGlobalNamespace<'g> {
     gn: &'g mut GlobalNamespace,
     cur_module_root: Option<NodeId>,
     cur_metadata: Option<Arc<ModuleMetadata>>,
+    /// Rust-only (performance divergence): whether `goog` has ever been seen in this AST arena.
+    check_goog: bool,
+    /// Rust-only (performance divergence): names declared in the global scope, populated once at
+    /// traversal entry so local variables outside module scopes can be rejected without calling
+    /// `t.get_scope()` (avoiding ~80K unneeded `SyntacticScope` allocations).
+    global_var_names: Option<LookupSet<JsString>>,
 }
 
 impl Callback for BuildGlobalNamespace<'_> {
@@ -809,12 +866,13 @@ impl Callback for BuildGlobalNamespace<'_> {
         n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
-        if n.is_script(t) && !(self.gn.should_traverse_script)(t.get_compiler(), n) {
+        let tok = n.get_token(t);
+        if tok == Token::SCRIPT && !(self.gn.should_traverse_script)(t.get_compiler(), n) {
             return false;
         }
         if let Some(filter) = &self.gn.watched_roots
             && matches!(
-                n.get_token(t),
+                tok,
                 Token::SCRIPT
                     | Token::FUNCTION
                     | Token::BLOCK
@@ -828,23 +886,62 @@ impl Callback for BuildGlobalNamespace<'_> {
         {
             return false;
         }
-        if self.gn.has_externs_root() && n.is_script(t) {
+        if self.gn.has_externs_root() && tok == Token::SCRIPT {
             // When checking type-summary files, we want to consider them like normal code
             // for some things (like alias inlining) but like externs for other things.
             self.gn.source_kind = Some(SourceKind::from_script_node(t, n));
         } else if n == self.gn.root {
             self.gn.source_kind = Some(SourceKind::CODE);
         }
-        if n.is_module_body(t) || NodeUtil::is_bundled_goog_module_scope_root(t, n) {
+        if tok == Token::MODULE_BODY
+            || (self.check_goog
+                && tok == Token::BLOCK
+                && NodeUtil::is_bundled_goog_module_scope_root(t, n))
+        {
             self.setup_module_metadata(t.get_compiler(), n);
-        } else if n.is_script(t) || NodeUtil::is_bundled_goog_module_call(t, n) {
+        } else if tok == Token::SCRIPT
+            || (self.check_goog
+                && tok == Token::CALL
+                && NodeUtil::is_bundled_goog_module_call(t, n))
+        {
             self.cur_module_root = None;
             self.cur_metadata = None;
         }
 
-        let scope = t.get_scope();
-        let (compiler, chunk) = t.get_compiler_and_chunk();
-        self.collect(compiler, Some(scope), chunk, n);
+        let mode = *GN_FAST_MODE;
+        if mode == GnFastMode::Off {
+            let scope = t.get_scope();
+            let (compiler, chunk) = t.get_compiler_and_chunk();
+            self.collect(compiler, Some(scope), chunk, n);
+            return true;
+        }
+
+        // Rust-only (performance divergence): snapshot global-scope symbol names once while at
+        // global scope, then defer `t.get_scope()` inside `collect_in_traversal` until after
+        // token/parent/qname/watched-root/global-name filters pass.
+        if self.global_var_names.is_none() && t.in_global_scope() {
+            let global_scope = t.get_scope();
+            let symbols = global_scope.get_all_symbols(t.get_compiler());
+            let mut names = LookupSet::with_capacity(symbols.len());
+            for var in symbols {
+                names.insert(var.get_name(t.get_compiler()));
+            }
+            self.global_var_names = Some(names);
+        }
+        if matches!(
+            tok,
+            Token::NAME
+                | Token::GETPROP
+                | Token::OPTCHAIN_GETPROP
+                | Token::STRING_KEY
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_FIELD_DEF
+        ) || (tok == Token::CALL && self.check_goog)
+        {
+            self.collect_in_traversal(t, n, tok, mode == GnFastMode::Verify);
+        }
 
         true
     }
@@ -855,11 +952,13 @@ impl Callback for BuildGlobalNamespace<'_> {
 
 impl<'g> BuildGlobalNamespace<'g> {
     // port: GlobalNamespace.BuildGlobalNamespace#BuildGlobalNamespace
-    fn new(gn: &'g mut GlobalNamespace) -> Self {
+    fn new(gn: &'g mut GlobalNamespace, ast: &Ast) -> Self {
         Self {
             gn,
             cur_module_root: None,
             cur_metadata: None,
+            check_goog: ast.has_seen_name(WatchedName::Goog),
+            global_var_names: None,
         }
     }
 
@@ -893,6 +992,129 @@ impl<'g> BuildGlobalNamespace<'g> {
         }
     }
 
+    /// Rust-only (performance divergence): lazy-scope variant of `collect` used during
+    /// `BuildGlobalNamespace::should_traverse` so `t.get_scope()` is only invoked for nodes that
+    /// pass token, parent, qname, `watched_roots`, and `global_var_names` filtering.
+    fn collect_in_traversal(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        tok: Token,
+        verify: bool,
+    ) {
+        // Zero-alloc early reject for `NAME` and `GETPROP` (over 95% of calls): when `parent` is
+        // not a `CALL`/`OPTCHAIN_CALL` (so `hasOwnProperty` side effects cannot fire), reject
+        // nested GETPROPs, `this.*`, non-qname bases, non-watched roots, and non-global names
+        // using `&JsString` before cloning `JsString` or classifying `parent`/`rvalue`.
+        if !verify && matches!(tok, Token::NAME | Token::GETPROP) {
+            let compiler: &Ast = t;
+            let parent = check_not_null!(n.get_parent(compiler));
+            let parent_tok = parent.get_token(compiler);
+            if parent_tok == Token::GETPROP {
+                return;
+            }
+            let maybe_has_own_prop = matches!(parent_tok, Token::CALL | Token::OPTCHAIN_CALL)
+                && tok == Token::GETPROP
+                && n.is_first_child_of(compiler, Some(parent))
+                && {
+                    let p = n.get_string_ref(compiler);
+                    p == "hasOwnProperty" || p == "propertyIsEnumerable"
+                };
+            if !maybe_has_own_prop {
+                let mut base = n;
+                if tok == Token::GETPROP {
+                    while base.is_get_prop(compiler) {
+                        base.get_string_ref(compiler);
+                        base = base.get_first_child(compiler).unwrap();
+                    }
+                }
+                if !base.is_name(compiler) {
+                    // `this` / `this.x` is never a global var or `IS_PROVIDED` name, and any
+                    // other base (e.g. `foo().x`, `arr[i].x`, `super.x`) is not a qualified name.
+                    return;
+                }
+                let top = base.get_string_ref(compiler);
+                if let Some(filter) = &self.gn.watched_roots
+                    && !filter.roots.contains(top)
+                {
+                    return;
+                }
+                if self.cur_module_root.is_none()
+                    && let Some(global_names) = &self.global_var_names
+                    && !global_names.contains(top)
+                    && !self
+                        .gn
+                        .name_map
+                        .get(top)
+                        .is_some_and(|p| p.get_boolean_property(self.gn, NameProp::IS_PROVIDED))
+                {
+                    return;
+                }
+            }
+        }
+
+        let Some((name, needs_full_name, is_set, r#type)) = self.classify_node(t.get_compiler(), n)
+        else {
+            return;
+        };
+
+        if let Some(filter) = &self.gn.watched_roots
+            && !filter.matches_name(&name)
+        {
+            return;
+        }
+
+        // Outside a module scope, a name whose top-level identifier is neither declared in the
+        // global scope nor marked `IS_PROVIDED` can only resolve to a local var or `None`, so
+        // `is_top_level_scope_root` is guaranteed false without constructing `t.get_scope()`.
+        if self.cur_module_root.is_none()
+            && let Some(global_names) = &self.global_var_names
+        {
+            let dot = name.index_of_char(u16::from(b'.'));
+            let maybe_global = if dot < 0 {
+                global_names.contains(&name)
+                    || self
+                        .gn
+                        .name_map
+                        .get(&name)
+                        .is_some_and(|p| p.get_boolean_property(self.gn, NameProp::IS_PROVIDED))
+            } else {
+                let top = name.substring(0, dot as usize);
+                global_names.contains(&top)
+                    || self
+                        .gn
+                        .name_map
+                        .get(&top)
+                        .is_some_and(|p| p.get_boolean_property(self.gn, NameProp::IS_PROVIDED))
+            };
+            if !maybe_global {
+                if verify {
+                    let scope = t.get_scope();
+                    let compiler = t.get_compiler();
+                    let root = self.gn.get_root_node_for_name(compiler, &name, Some(scope));
+                    assert!(
+                        !self.is_top_level_scope_root(compiler, root),
+                        "CLOSURE_RS_GLOBAL_NAMESPACE_FAST=verify: falsely skipped global name {name}"
+                    );
+                }
+                return;
+            }
+        }
+
+        let scope = t.get_scope();
+        let (compiler, chunk) = t.get_compiler_and_chunk();
+        self.finish_collect(
+            compiler,
+            Some(scope),
+            chunk,
+            n,
+            name,
+            needs_full_name,
+            is_set,
+            r#type,
+        );
+    }
+
     // port: GlobalNamespace.BuildGlobalNamespace#collect
     fn collect(
         &mut self,
@@ -901,6 +1123,34 @@ impl<'g> BuildGlobalNamespace<'g> {
         chunk: Option<&JSChunk>,
         n: NodeId,
     ) {
+        let Some((name, needs_full_name, is_set, r#type)) = self.classify_node(compiler, n) else {
+            return;
+        };
+
+        if let Some(filter) = &self.gn.watched_roots
+            && !filter.matches_name(&name)
+        {
+            return;
+        }
+
+        self.finish_collect(
+            compiler,
+            scope,
+            chunk,
+            n,
+            name,
+            needs_full_name,
+            is_set,
+            r#type,
+        );
+    }
+
+    /// Scope-free pre-classification of `n` (lines 904–1096 of `collect`).
+    fn classify_node(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+    ) -> Option<(JsString, bool, bool, NameProp)> {
         let parent = n.get_parent(compiler);
 
         let mut needs_full_name = false;
@@ -916,7 +1166,7 @@ impl<'g> BuildGlobalNamespace<'g> {
                 if check_not_null!(parent).is_class_members(compiler)
                     && !n.is_static_member(compiler)
                 {
-                    return; // Within a class, only static members define global names.
+                    return None; // Within a class, only static members define global names.
                 }
                 name = NodeUtil::get_best_l_value_name(compiler, Some(n));
                 is_set = true;
@@ -970,14 +1220,14 @@ impl<'g> BuildGlobalNamespace<'g> {
                     Token::GETPROP => {
                         // This name is nested in a getprop. Return and only create a Ref for the
                         // outermost getprop in the chain.
-                        return;
+                        return None;
                     }
                     Token::FUNCTION => {
                         let grandparent = parent.get_parent(compiler);
                         if grandparent.is_none()
                             || NodeUtil::is_function_expression(compiler, parent)
                         {
-                            return;
+                            return None;
                         }
                         is_set = true;
                         r#type = NameProp::FUNCTION;
@@ -1050,7 +1300,7 @@ impl<'g> BuildGlobalNamespace<'g> {
                     }
                 }
                 if !n.is_qualified_name(compiler) {
-                    return;
+                    return None;
                 }
                 // The leftmost name determines the scope. Assemble the whole dotted name
                 // only when this is a reference the namespace actually records.
@@ -1064,7 +1314,8 @@ impl<'g> BuildGlobalNamespace<'g> {
                 name = base.get_qualified_name(compiler);
             }
             Token::CALL => {
-                if check_not_null!(parent).is_expr_result(compiler)
+                if self.check_goog
+                    && check_not_null!(parent).is_expr_result(compiler)
                     && GOOG_PROVIDE.matches(compiler, n.get_first_child(compiler).unwrap())
                     && n.get_second_child(compiler)
                         .unwrap()
@@ -1082,25 +1333,30 @@ impl<'g> BuildGlobalNamespace<'g> {
                     {
                         self.create_names_from_provide(&namespace);
                     }
-                    return;
+                    return None;
                 }
-                return;
+                return None;
             }
             _ => {
-                return;
+                return None;
             }
         }
 
-        let Some(name) = name else {
-            return;
-        };
+        name.map(|name| (name, needs_full_name, is_set, r#type))
+    }
 
-        if let Some(filter) = &self.gn.watched_roots
-            && !filter.matches_name(&name)
-        {
-            return;
-        }
-
+    #[allow(clippy::too_many_arguments)]
+    fn finish_collect(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        scope: Option<ScopeId>,
+        chunk: Option<&JSChunk>,
+        n: NodeId,
+        name: JsString,
+        needs_full_name: bool,
+        is_set: bool,
+        r#type: NameProp,
+    ) {
         let root = self.gn.get_root_node_for_name(compiler, &name, scope);
         // We are only interested in global and module names.
         if !self.is_top_level_scope_root(compiler, root) {
@@ -1663,7 +1919,7 @@ impl<'g> BuildGlobalNamespace<'g> {
             return false;
         }
         let receiver = callee.get_first_child(ast).unwrap();
-        let prop_name = callee.get_string(ast);
+        let prop_name = callee.get_string_ref(ast);
         (prop_name == "hasOwnProperty" || prop_name == "propertyIsEnumerable")
             && receiver.is_qualified_name(ast)
     }
