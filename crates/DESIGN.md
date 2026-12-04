@@ -2183,7 +2183,7 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `jscomp/graph/graph_coloring.rs`, `jscomp/global_namespace.rs`,
   `jscomp/inline_and_collapse_properties.rs`,
   `jscomp/concretize_static_inheritance_for_inlining.rs`: `Es6RewriteBlockScopedDeclaration` gates
-  Pass 1 on `LET|CONST|FOR_OF` and prunes/skips `LoopClosureTransformer` (`CLOSURE_RS_BLOCK_SCOPED_FAST=off|verify`);
+  on arena `LET|CONST|FOR_OF`, collects declarations in parallel, and prunes/skips `LoopClosureTransformer` (`CLOSURE_RS_BLOCK_SCOPED_FAST=off|verify`);
   `PolyfillUsageFinder`/`RewritePolyfills` use `LookupMap`/`LookupSet`, 256-bit Bloom masks,
   precomputed `FeatureSet`, memoized iterator-color checks, and parallel per-script scans
   (`CLOSURE_RS_POLYFILL_FAST=off|verify`); `J2clChecksPass` exits early without type checking or

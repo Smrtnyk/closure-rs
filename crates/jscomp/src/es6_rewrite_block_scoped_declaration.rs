@@ -69,12 +69,6 @@ fn transpiled_features() -> FeatureSet {
         .with(Feature::CONST_DECLARATIONS)
 }
 
-/// Rust-only: features a script must carry to contain any `LET`, `CONST`, or untranspiled `FOR_OF`
-/// (the latter preserves Pass 1's `check_state!(!parent.is_for_of)` assertion).
-fn script_gate_features() -> FeatureSet {
-    transpiled_features().with(Feature::FOR_OF)
-}
-
 /// Rust-only: returns the innermost enclosing loop node before hitting a `FUNCTION` (matching
 /// `LoopClosureTransformer`'s declaration-scope climb), or `None` if not declared in a loop.
 fn enclosing_loop_before_function(ast: &Ast, decl: NodeId) -> Option<NodeId> {
@@ -506,15 +500,6 @@ impl Es6RewriteBlockScopedDeclaration {
             let mut child = root.get_first_child(compiler);
             while let Some(c) = child {
                 if c.is_script(compiler) {
-                    if let Some(features) = NodeUtil::get_feature_set_of_script(compiler, c)
-                        && !features.contains_at_least_one_of(script_gate_features())
-                    {
-                        if mode == FastMode::Verify {
-                            assert_no_let_const_or_for_of(compiler, c);
-                        }
-                        child = c.get_next(compiler);
-                        continue;
-                    }
                     let container = match c.get_first_child(compiler) {
                         Some(body) if body.is_module_body(compiler) => body,
                         _ => c,
@@ -779,30 +764,6 @@ impl CompilerPass for Es6RewriteBlockScopedDeclaration {
 }
 
 impl Callback for Es6RewriteBlockScopedDeclaration {
-    fn should_traverse_script(
-        &mut self,
-        t: &mut NodeTraversal<'_>,
-        script: NodeId,
-        _parent: Option<NodeId>,
-    ) -> bool {
-        let mode = *FAST_MODE;
-        if mode == FastMode::Off {
-            return true;
-        }
-        // Rust-only (performance divergence): skip scripts whose `FeatureSet` contains neither
-        // `LET_DECLARATIONS`, `CONST_DECLARATIONS`, nor `FOR_OF`. Scripts with no recorded
-        // `FeatureSet` are traversed conservatively.
-        if let Some(features) = NodeUtil::get_feature_set_of_script(t, script)
-            && !features.contains_at_least_one_of(script_gate_features())
-        {
-            if mode == FastMode::Verify {
-                assert_no_let_const_or_for_of(t, script);
-            }
-            return false;
-        }
-        true
-    }
-
     fn should_traverse(
         &mut self,
         _t: &mut NodeTraversal<'_>,
