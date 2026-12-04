@@ -591,7 +591,17 @@ impl PolyfillUsageFinder {
         polyfill_consumer: &mut PolyfillConsumer<'_>,
     ) {
         let is_normalized = compiler.get_life_cycle_stage() == LifeCycleStage::NORMALIZED;
-        let threads = parallel_parse::parallel_thread_count(scripts.len(), 2, 12);
+        let script_chars: usize = scripts
+            .iter()
+            .map(|&s| s.get_length(compiler).max(0) as usize)
+            .sum();
+        let threads = parallel_parse::parallel_thread_count_for_chars(
+            scripts.len(),
+            2,
+            script_chars,
+            750_000,
+            8,
+        );
         let ast: &Ast = compiler;
         let cc: &dyn CodingConvention = compiler.get_coding_convention();
         let polyfills = &self.polyfills;

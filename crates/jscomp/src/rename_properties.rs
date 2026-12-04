@@ -259,7 +259,13 @@ impl RenameProperties {
         if can_parallel {
             let units = parallel_parse::statement_units(&compiler.ast, root);
             let batches = pack_rename_props_batches(&compiler.ast, &units);
-            let threads = parallel_parse::parallel_thread_count(batches.len(), 1, 8);
+            let threads = parallel_parse::parallel_thread_count_for_chars(
+                batches.len(),
+                1,
+                parallel_parse::root_source_chars(&compiler.ast, root),
+                500_000,
+                8,
+            );
             if mode == RenamePropsParallelMode::Verify {
                 let (constructor_externed, parallel_batches) = {
                     let mut externed_lookup: LookupSet<&JsString> =

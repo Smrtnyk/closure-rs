@@ -814,12 +814,19 @@ impl FunctionReferenceCache {
             include_empty: bool,
             skip_externs: bool,
         ) -> Vec<(NodeId, NodeId)> {
+            let root_chars = crate::parallel_parse::root_source_chars(ast, root);
             if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-                && ast.node_count() >= 50_000
+                && root_chars >= 1_000_000
                 && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
             {
                 let units = crate::parallel_parse::statement_units(ast, root);
-                let threads = crate::parallel_parse::parallel_thread_count(units.len(), 2, 8);
+                let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                    units.len(),
+                    2,
+                    root_chars,
+                    500_000,
+                    8,
+                );
                 if threads > 1
                     && let Some(fns) = crate::parallel_parse::collect_in_unit_order(
                         "closure-reffns",
@@ -838,9 +845,12 @@ impl FunctionReferenceCache {
             out
         }
 
+        let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
         match plan {
             PrecomputePlan::SitesOnly => {
-                if crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2 {
+                if root_chars < 1_000_000
+                    || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2
+                {
                     return PrecomputeOutput::default();
                 }
                 let mut dirty = Vec::new();
@@ -910,6 +920,7 @@ impl FunctionReferenceCache {
                 seed_all,
             } => {
                 if !leaf_screen::seeds_enabled()
+                    || root_chars < 1_000_000
                     || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2
                 {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
@@ -1006,7 +1017,8 @@ impl FunctionReferenceCache {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
                 if mode == ParallelAnalysisMode::On
-                    && crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2
+                    && (root_chars < 1_000_000
+                        || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2)
                 {
                     return PrecomputeOutput::default();
                 }
@@ -1095,7 +1107,8 @@ impl FunctionReferenceCache {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
                 if mode == ParallelAnalysisMode::On
-                    && crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2
+                    && (root_chars < 1_000_000
+                        || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2)
                 {
                     return PrecomputeOutput::default();
                 }

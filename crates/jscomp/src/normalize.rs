@@ -49,7 +49,7 @@ use crate::{
     make_declared_names_unique::MakeDeclaredNamesUnique,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
-    parallel_parse::{parallel_thread_count, run_scoped_indexed},
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed},
     rewrite_logical_assignment_operators_helper::RewriteLogicalAssignmentOperatorsHelper,
     scope::ScopeId,
     syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator},
@@ -1759,7 +1759,13 @@ impl Normalize {
             }
         }
 
-        let threads = parallel_thread_count(units.len(), 2, 12);
+        let threads = parallel_thread_count_for_chars(
+            units.len(),
+            2,
+            root_source_chars(&compiler.ast, root),
+            500_000,
+            8,
+        );
         if !verify && (threads < 2 || units.len() < 2) {
             let mut propagate = PropagateConstantPropertyOverVars::new(self.assert_on_change);
             NodeTraversal::builder()

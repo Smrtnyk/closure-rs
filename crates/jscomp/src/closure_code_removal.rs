@@ -379,7 +379,13 @@ impl CompilerPass for ClosureCodeRemoval {
                     Vec::new()
                 };
                 let threads = if can_parallel {
-                    parallel_parse::parallel_thread_count(units.len(), 4, 12)
+                    parallel_parse::parallel_thread_count_for_chars(
+                        units.len(),
+                        4,
+                        parallel_parse::root_source_chars(&compiler.ast, root),
+                        750_000,
+                        8,
+                    )
                 } else {
                     1
                 };

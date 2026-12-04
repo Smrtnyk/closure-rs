@@ -295,7 +295,17 @@ impl CompilerPass for PeepholeTranspilationsPass {
             if all_known {
                 if !scripts.is_empty() {
                     let ast: &Ast = &compiler.ast;
-                    let threads = parallel_parse::parallel_thread_count(scripts.len(), 2, 12);
+                    let script_chars: usize = scripts
+                        .iter()
+                        .map(|&(s, _)| s.get_length(ast).max(0) as usize)
+                        .sum();
+                    let threads = parallel_parse::parallel_thread_count_for_chars(
+                        scripts.len(),
+                        2,
+                        script_chars,
+                        750_000,
+                        8,
+                    );
                     let buckets = parallel_parse::run_scoped_indexed(
                         "peephole-transpile",
                         threads,

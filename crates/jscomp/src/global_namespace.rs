@@ -249,7 +249,13 @@ impl WatchedRootsFilter {
 
         let mut units = parallel_parse::statement_units(ast, externs_root);
         units.extend(parallel_parse::statement_units(ast, root));
-        let threads = parallel_parse::parallel_thread_count(units.len(), 4, 12);
+        let threads = parallel_parse::parallel_thread_count_for_chars(
+            units.len(),
+            4,
+            parallel_parse::root_source_chars(ast, root),
+            750_000,
+            8,
+        );
         if threads >= 2 {
             let roots_ref = &roots;
             let buckets = parallel_parse::run_scoped_indexed(

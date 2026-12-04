@@ -27,7 +27,7 @@ use crate::{
     compiler_pass::CompilerPass,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
-    parallel_parse::{parallel_thread_count, run_scoped_indexed},
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed},
     scope::ScopeId,
     var::VarId,
 };
@@ -2051,7 +2051,8 @@ impl ContextualRenameInverter {
             return;
         }
 
-        let threads = parallel_thread_count(units.len(), 2, 12);
+        let threads =
+            parallel_thread_count_for_chars(units.len(), 2, root_source_chars(ast, js), 500_000, 8);
         let worker_batches = run_scoped_indexed("invert-rename", threads, &units, |idx, unit| {
             let InvertWorkUnit::StmtRange {
                 script_idx,

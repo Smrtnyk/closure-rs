@@ -538,7 +538,12 @@ impl Es6RewriteBlockScopedDeclaration {
         }
 
         let ast: &Ast = &compiler.ast;
-        let threads = parallel_parse::parallel_thread_count(units.len(), 4, 12);
+        let unit_chars: usize = units
+            .iter()
+            .map(|&u| u.get_length(ast).max(0) as usize)
+            .sum();
+        let threads =
+            parallel_parse::parallel_thread_count_for_chars(units.len(), 4, unit_chars, 750_000, 8);
         let mut collected: Vec<NodeId> = Vec::new();
         let mut saw_for_of_child = false;
 

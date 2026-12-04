@@ -1078,11 +1078,13 @@ impl ReferenceMapBuilder<'_> {
             return;
         }
 
-        let threads = if compiler.ast.node_count() >= 20_000 {
-            parallel_thread_count(units.len(), 2, 12)
-        } else {
-            1
-        };
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            units.len(),
+            2,
+            crate::parallel_parse::root_source_chars(&compiler.ast, root),
+            500_000,
+            8,
+        );
 
         if threads <= 1 {
             let err = {
@@ -1369,11 +1371,23 @@ impl ReferenceMapBuilder<'_> {
             *rec_props = builder.rec_props;
             result
         };
-        let threads = if compiler.ast.node_count() >= 20_000 {
-            parallel_thread_count(stale.len(), 2, 12)
-        } else {
-            1
-        };
+        let stale_chars: usize = stale
+            .iter()
+            .map(|&i| {
+                units[i]
+                    .nodes
+                    .iter()
+                    .map(|&n| n.get_length(&compiler.ast).max(0) as usize)
+                    .sum::<usize>()
+            })
+            .sum();
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            stale.len(),
+            2,
+            stale_chars,
+            500_000,
+            8,
+        );
         let mut fresh: Vec<Option<Result<UnitReferences, WalkFailure>>> =
             (0..stale.len()).map(|_| None).collect();
         {
@@ -1494,8 +1508,8 @@ impl ReferenceMapBuilder<'_> {
             .flatten()
             .map(|e| e.names.keys.len() + e.props.keys.len())
             .sum();
-        let merge_threads = if total_keys >= 8_192 {
-            parallel_thread_count(total_keys, 2_048, 12)
+        let merge_threads = if total_keys >= 65_536 {
+            parallel_thread_count(total_keys, 32_768, 8)
         } else {
             1
         };

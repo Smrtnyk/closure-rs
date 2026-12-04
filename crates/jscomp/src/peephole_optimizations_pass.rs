@@ -28,7 +28,10 @@ use crate::{
     compiler_pass::CompilerPass,
     node_traversal::NodeTraversal,
     node_util::NodeUtil,
-    parallel_parse::{parallel_thread_count, run_scoped_indexed},
+    parallel_parse::{
+        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+        run_scoped_indexed,
+    },
     platform::Platform,
     syntactic_scope_cache::SyntacticScopeCache,
 };
@@ -1843,12 +1846,18 @@ impl FixpointRun {
         }
 
         let threads = if mode == PrescreenMode::Verify {
-            parallel_thread_count(units.len(), 2, 12).max(1)
+            parallel_thread_count(units.len(), 2, 8).max(1)
         } else {
             if units.len() < 4 {
                 return;
             }
-            let t = parallel_thread_count(units.len(), 2, 12);
+            let t = parallel_thread_count_for_chars(
+                units.len(),
+                2,
+                root_source_chars(ast, root),
+                500_000,
+                8,
+            );
             if t < 2 {
                 // On 1 thread, a separate pre-screen pass would double-scan the AST.
                 return;

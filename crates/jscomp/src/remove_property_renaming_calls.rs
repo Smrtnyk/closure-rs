@@ -105,7 +105,13 @@ fn collect_property_renaming_calls(compiler: &AbstractCompiler, root: NodeId) ->
         collect_in_subtree(ast, cc, root, &mut out);
         return out;
     }
-    let threads = parallel_parse::parallel_thread_count(units.len(), 4, 12);
+    let threads = parallel_parse::parallel_thread_count_for_chars(
+        units.len(),
+        4,
+        parallel_parse::root_source_chars(ast, root),
+        750_000,
+        8,
+    );
     if threads < 2 {
         let mut out = Vec::new();
         collect_in_subtree(ast, cc, root, &mut out);

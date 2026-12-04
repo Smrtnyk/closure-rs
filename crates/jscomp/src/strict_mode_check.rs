@@ -2169,10 +2169,17 @@ fn try_traverse_leading_parallel(
     let threads = if mode == crate::parallel_parse::ParallelAnalysisMode::Verify {
         crate::parallel_parse::parallel_thread_count(scripts.len(), 1, 8)
     } else {
-        if compiler.ast.node_count() < 50_000 {
-            return None;
-        }
-        let t = crate::parallel_parse::parallel_thread_count(scripts.len(), 2, 8);
+        let script_chars: usize = scripts
+            .iter()
+            .map(|&s| s.get_length(&compiler.ast).max(0) as usize)
+            .sum();
+        let t = crate::parallel_parse::parallel_thread_count_for_chars(
+            scripts.len(),
+            2,
+            script_chars,
+            500_000,
+            8,
+        );
         if t < 2 {
             return None;
         }

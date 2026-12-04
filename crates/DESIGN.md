@@ -2151,3 +2151,104 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   (`GroupedRefs`) and stores units in `LookupMap` so the serial merge probes each distinct
   spelling once per unit without cloning `JsString` on occupied entries
   (`CLOSURE_RS_OPTIMIZE_CALLS_CACHE=verify`).
+- `parsing/parser/*`, `parsing/ir_factory.rs`, `parsing/js_doc_info_parser.rs`,
+  `parsing/js_doc_token_stream.rs`, `rhino/jscomp_parsing_parser/util/source_position.rs`:
+  `SourceFileId` uses `NonZeroU32` (`SourcePosition` 16B, `SourceRange` 32B); `Parser` allocates
+  ephemeral parse trees in a flat per-parse `ParseTreeArena` (`48B` `Copy` `ParseTree` with
+  `NonZeroU32` `TreeId`/`IdentId`/`TokenId` handles and flat child/ident/token slabs) instead of
+  `Rc<ParseTree>` + `Box<XTree>`; `Scanner` uses jump-table scanning, zero-alloc source-backed
+  literals (`TokenData::SourceLiteral`), ASCII `&[u16]` identifier/keyword fast paths, a direct
+  `CommentStore` without cloning `Vec<Comment>`, and skips allocating `SourceRange`/`JsString` for
+  discarded non-JSDoc comments when `!preserve_non_jsdoc_comments` (scanning
+  `//# sourceMappingURL=` directly on `&[u16]`); `IRFactory` and `JSDocInfoParser` cache comment
+  bounds, stack-validate short parameter lists, normalize numbers/strings on `&[u16]`, and fast-path
+  prose-only JSDoc comments.
+- `rhino/rhino_string_pool.rs`, `jscomp/parallel_parse.rs`, `jscomp/compiler_executor.rs`:
+  `parallel_parse::work` keeps one `RhinoStringPool::with_thread_cache` per worker thread across
+  all jobs (instead of per file) and `CompilerExecutor` scopes a re-entrant thread cache on the
+  compiler thread; `hash_units` hashes 4 UTF-16 code units per `u64` word. `run_scoped_indexed`
+  and `run_scoped_for_each` execute work on the calling thread alongside `worker_count - 1`
+  spawned workers; `Preparser::start_jobs` scales parse workers by on-disk source bytes (skipping
+  background workers below `200 KiB`); `parallel_thread_count_for_chars` and `root_source_chars`
+  gate intra-pass parallelism on actual user-code source size rather than total `Ast::node_count()`.
+- `jscomp/code_generator.rs`, `jscomp/code_consumer.rs`, `jscomp/code_printer.rs`:
+  `CodeGenerator::add_expr` omits unconditional O(N) `get_child_count`; `print_leading_comments_in_order`
+  short-circuits before reading/cloning comment `Arc`s when comment printing is off; `CodeConsumer`
+  provides zero-alloc `append_ascii`/`add_ascii`/`add_constant_ascii` and stack-formatted integer
+  emission; `MappedCodePrinter` records `line_lengths` incrementally.
+- `jscomp/es6_rewrite_block_scoped_declaration.rs`, `jscomp/rewrite_polyfills.rs`,
+  `jscomp/polyfill_usage_finder.rs`, `jscomp/pass_gates.rs`, `jscomp/j2cl_checks_pass.rs`,
+  `jscomp/remove_property_renaming_calls.rs`, `jscomp/closure_code_removal.rs`,
+  `jscomp/const_check.rs`, `jscomp/peephole_transpilations_pass.rs`,
+  `jscomp/graph/graph_coloring.rs`, `jscomp/global_namespace.rs`,
+  `jscomp/inline_and_collapse_properties.rs`,
+  `jscomp/concretize_static_inheritance_for_inlining.rs`: `Es6RewriteBlockScopedDeclaration` gates
+  Pass 1 on `LET|CONST|FOR_OF` and prunes/skips `LoopClosureTransformer` (`CLOSURE_RS_BLOCK_SCOPED_FAST=off|verify`);
+  `PolyfillUsageFinder`/`RewritePolyfills` use `LookupMap`/`LookupSet`, 256-bit Bloom masks,
+  precomputed `FeatureSet`, memoized iterator-color checks, and parallel per-script scans
+  (`CLOSURE_RS_POLYFILL_FAST=off|verify`); `J2clChecksPass` exits early without type checking or
+  matching files (`CLOSURE_RS_J2CL_CHECKS_WALK=off|verify`); `removePropertyRenamingCalls` gates on
+  `Token::CALL` and scans in parallel (`CLOSURE_RS_REMOVE_PROP_RENAME_FAST=off|verify`);
+  `ClosureCodeRemoval` splits abstract/assert gates and scans in parallel; `ConstCheck` skips
+  unchanged bundled externs and scans scripts in parallel (`CLOSURE_RS_CONST_CHECK_FAST=off|verify`);
+  `PeepholeTranspilationsPass` uses per-script `TokenMask` and parallel scans
+  (`CLOSURE_RS_PEEPHOLE_TRANSPILATIONS_FAST=off|verify`); `GreedyGraphColoring` compacts its worklist
+  in place in O(N); `BuildGlobalNamespace` defers `t.get_scope()` behind token/qname/watched-root
+  filters (`CLOSURE_RS_GLOBAL_NAMESPACE_FAST=off|verify`); `RewriteSimpleDestructuringAliases` gates
+  on `DESTRUCTURING_LHS` + `CONST`.
+- `jscomp/check_side_effects.rs`, `jscomp/infer_consts.rs`, `jscomp/strict_mode_check.rs`,
+  `jscomp/check_reg_exp.rs`, `jscomp/check_jsdoc.rs`, `jscomp/compiler.rs`,
+  `jscomp/inline_variables.rs`, `jscomp/reference_collector.rs`,
+  `jscomp/reference_collector/leaf_screen.rs`, `jscomp/reference_collector/function_body.rs`,
+  `jscomp/variable_reference_check.rs`, `jscomp/rename_vars.rs`, `jscomp/rename_properties.rs`:
+  `CheckSideEffects::protect_side_effects` records injected `JSCOMPILER_PRESERVE` nodes
+  (`SideEffectProtections`) so `InferConstsHandoff` and `CheckLookahead::check_reg_exp` survive
+  side-effect protection and `StripProtection` skips full-tree walks (`CLOSURE_RS_STRIP_PROTECTION_FAST=off|verify`);
+  `HandoffBuilder` excludes only extern-conflicting globals instead of aborting local functions;
+  `CheckJSDoc` borrows `&JSDocInfo` and skips JSDoc validators when absent; `traverse_leading`
+  parallelizes across scripts (`CLOSURE_RS_CHECKS_PARALLEL=off|verify`); `InlineVariables` enables
+  `clean_subtree_cache` and parallel `leaf_screen` precompute in `Mode::LOCALS_ONLY` and
+  `Mode::CONSTANTS_ONLY`; `VariableReferenceCheck` and `InferConsts` analyze leaf functions in
+  parallel from `FunctionBodySites` (`CLOSURE_RS_VRC_PARALLEL_LEAF=off|verify`); `RenameVars` uses
+  an O(1) `scope_base_offset` stack and parallel batch collection (`CLOSURE_RS_RENAME_VARS_PARALLEL=off|verify`);
+  `RenameProperties` scans scripts in parallel with `LookupSet` (`CLOSURE_RS_RENAME_PROPS_PARALLEL=off|verify`).
+- `jscomp/remove_unused_code.rs`, `jscomp/remove_unused_code/parallel_leaf.rs`,
+  `jscomp/inline_functions.rs`, `jscomp/optimize_calls.rs`, `jscomp/inline_object_literals.rs`:
+  `RemoveUnusedCode` stores `u32` prop IDs in `LeafRecorder`, caches per-`ScopeId` outer-var
+  resolutions, splits large top-level IIFEs/UMD factories into balanced parallel prefill work units,
+  and expands parallel `CleanRun` verification; `InlineFunctions` adds `HAS_LOCAL_NAMES` fast-reject,
+  attaches 64/4096-bit name Bloom masks to `CachedReferenceUnit` with parallel event filtering, and
+  splits large top-level IIFEs into finer cache units; `OptimizeCalls` splits large top-level IIFEs
+  and merges large reference buckets in parallel; `InlineObjectLiterals` caches clean nested
+  functions (`CLOSURE_RS_IOL_NESTED_CLEAN=off|verify`) and pre-screens uncached leaf functions.
+- `jscomp/peephole_optimizations_pass.rs`, `jscomp/peephole_fold_constants.rs`,
+  `jscomp/peephole_substitute_alternate_syntax.rs`, `jscomp/default_pass_config.rs`,
+  `jscomp/normalize.rs`, `jscomp/make_declared_names_unique.rs`,
+  `jscomp/pure_function_identifier.rs`, `jscomp/analyze_prototype_properties.rs`:
+  `PeepholeOptimizationsPass` tightens inline `CandidateRules` filters, omits
+  `OptimizeLetAndConstPeephole` without `LET`/`CONST`, shares `PeepholeFixpoint` across passes with
+  matching rule sets, and pre-screens statements in parallel (`CLOSURE_RS_PEEPHOLE_PRESCREEN=off|verify`);
+  `Normalize` uses `FlatContextualRenamer` (`LookupMap` + flat slice stack), fuses `BLOCK` child
+  scans, and parallelizes Pass 2 (`CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=off|verify`);
+  `ContextualRenameInverter` skips `$jscomp$`-free subtrees and runs in parallel
+  (`CLOSURE_RS_INVERT_RENAME_PARALLEL=off|verify`); `PureFunctionIdentifier` avoids LHS `Vec`
+  allocations on simple assignments and parallelizes body analysis (`CLOSURE_RS_PFI_PARALLEL=off|verify`);
+  `AnalyzePrototypeProperties` pre-scans uncached scripts and sub-IIFE chunks in parallel into
+  `UnitLog`s replayed in traversal order.
+- `jstype/template_type_replacer.rs`, `jstype/union_type.rs`, `jstype/property_map.rs`,
+  `jstype/subtype_checker.rs`, `jstype/js_type_registry.rs`, `jstype/js_type_registry/snapshot.rs`,
+  `jstype/js_type.rs`, `jscomp/type_inference.rs`, `jscomp/module_import_resolver.rs`,
+  `jscomp/typed_scope_creator.rs`, `jscomp/type_check.rs`, `jscomp/check_access_controls.rs`,
+  `jscomp/serialization/{color_pool,convert_types_to_colors,js_type_reconserializer,serialize_types_to_pointers}.rs`,
+  `sourcemap/{source_map_generator_v3,util,base64_vlq}.rs`, `jscomp/source_map.rs`,
+  `jscomp/compiler.rs`, `cli/{abstract_command_line_runner,java_io}.rs`: `TemplateTypeReplacer`
+  uses an RAII drop guard and inline `[TypeId; 8]` cycle set instead of `catch_unwind`;
+  `UnionTypeBuilder` and `UnionTypeData` inline `<= 4` alternates; `PropertyMap` uses a compact
+  `PropertyTable` (`Empty | Small(<=4) | Large(LookupMap)`) and lazy `OnceLock` `KeyCache`;
+  `SubtypeChecker` borrows template maps lazily and fuses slot lookups; `TypeInference` caches ES
+  module namespace export updates via `TypedScopeArena::watch` (`CLOSURE_RS_MODULE_EXPORT_CACHE=off|verify`);
+  single-shard in-memory `ConvertTypesToColors` lowers directly into `ColorPool` without protobuf
+  round-tripping (`CLOSURE_RS_DIRECT_COLOR_POOL=off|verify`); V3 source maps for large chunks build
+  and VLQ-encode line-separated slices in parallel (`CLOSURE_RS_PARALLEL_SOURCEMAP=off|verify`),
+  escape on-disk UTF-8 `sourcesContent` directly without UTF-16 decoding or retaining source code,
+  and write `HeldCode::Narrow` bytes directly (`JavaAppendable::append_latin1`).

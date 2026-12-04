@@ -234,10 +234,10 @@ impl RemoveUnusedCode {
                     .iter()
                     .map(|&(f, _)| (f.get_length(ast).max(0) as usize).min(32_000))
                     .sum();
-                if fns.len() < 256 && !(fns.len() >= 32 && capped_chars >= 128_000) {
+                if fns.len() < 256 && !(fns.len() >= 64 && capped_chars >= 256_000) {
                     1
                 } else {
-                    parallel_thread_count(fns.len(), 16, 12)
+                    parallel_thread_count(fns.len(), 32, 8)
                 }
             };
             if mode != ParallelPrefillMode::Verify && threads < 2 {
@@ -343,10 +343,16 @@ impl RemoveUnusedCode {
 
             let threads = if mode == ParallelPrefillMode::Verify {
                 parallel_thread_count(work_units.len(), 1, 8).max(1)
-            } else if total_chars < 500_000 {
+            } else if total_chars < 1_000_000 {
                 1
             } else {
-                parallel_thread_count(work_units.len(), 4, 12)
+                crate::parallel_parse::parallel_thread_count_for_chars(
+                    work_units.len(),
+                    4,
+                    total_chars,
+                    500_000,
+                    8,
+                )
             };
             if mode != ParallelPrefillMode::Verify && threads < 2 {
                 return;
@@ -476,8 +482,8 @@ impl RemoveUnusedCode {
 
         let threads = if mode == ParallelPrefillMode::Verify {
             parallel_thread_count(candidates.len(), 1, 8).max(1)
-        } else if candidates.len() >= 16 {
-            parallel_thread_count(candidates.len(), 4, 12).max(1)
+        } else if candidates.len() >= 64 {
+            parallel_thread_count(candidates.len(), 16, 8).max(1)
         } else {
             1
         };

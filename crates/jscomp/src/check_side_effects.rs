@@ -603,8 +603,9 @@ impl StripProtection {
             return Vec::new();
         }
         let ast = &compiler.ast;
+        let root_chars = crate::parallel_parse::root_source_chars(ast, root);
         if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            && ast.node_count() >= 50_000
+            && root_chars >= 1_500_000
             && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
         {
             let units = crate::parallel_parse::statement_units(ast, root);

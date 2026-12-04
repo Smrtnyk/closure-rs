@@ -45,7 +45,9 @@ use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
 use crate::optimize_calls::{CallGraphCompilerPass, OptimizeCalls, ReferenceMap};
-use crate::parallel_parse::{parallel_thread_count, run_scoped_indexed};
+use crate::parallel_parse::{
+    parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed,
+};
 use crate::scope::ScopeId;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
@@ -4500,7 +4502,13 @@ impl PureFunctionIdentifier {
             }
         }
 
-        let threads = parallel_thread_count(units.len(), 2, 16);
+        let threads = parallel_thread_count_for_chars(
+            units.len(),
+            2,
+            root_source_chars(&compiler.ast, root),
+            500_000,
+            8,
+        );
         if !verify && threads <= 1 && units.len() <= 1 {
             drop(shared);
             NodeTraversal::traverse(compiler, root, &mut FunctionBodyAnalyzer::new(self, true));

@@ -435,11 +435,13 @@ impl CandidateNames {
                 }
             }
             if !to_prescreen.is_empty() {
-                let threads = if compiler.ast.node_count() >= 20_000 {
-                    crate::parallel_parse::parallel_thread_count(to_prescreen.len(), 16, 12)
-                } else {
-                    1
-                };
+                let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                    to_prescreen.len(),
+                    32,
+                    crate::parallel_parse::root_source_chars(&compiler.ast, root),
+                    500_000,
+                    8,
+                );
                 let mut results = vec![false; to_prescreen.len()];
                 {
                     let ast: &Ast = &compiler.ast;

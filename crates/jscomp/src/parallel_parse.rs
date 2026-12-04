@@ -104,6 +104,26 @@ pub(crate) fn can_spawn_background_worker() -> bool {
     cpus >= 2 && !machine_is_busy(cpus)
 }
 
+/// Rust-only (performance divergence): total source character length of the non-empty scripts
+/// under `root` (or `root.get_length(ast)` for a single script/block). Excludes bundled browser
+/// externs (which inflate `Ast::node_count()` to ~300K even on tiny compiles), so intra-pass
+/// parallel thresholds scale with actual user-code volume.
+pub(crate) fn root_source_chars(ast: &Ast, root: NodeId) -> usize {
+    if root.is_root(ast) {
+        let mut total = 0usize;
+        let mut child = root.get_first_child(ast);
+        while let Some(c) = child {
+            if c.get_first_child(ast).is_some() {
+                total = total.saturating_add(c.get_length(ast).max(0) as usize);
+            }
+            child = c.get_next(ast);
+        }
+        total
+    } else {
+        root.get_length(ast).max(0) as usize
+    }
+}
+
 /// Rust-only (performance divergence): worker thread budget for scoped intra-pass parallelism,
 /// scaled by `work_items / min_per_thread` and using the same busy-machine guard as `Preparser`.
 pub(crate) fn parallel_thread_count(
@@ -123,9 +143,39 @@ pub(crate) fn parallel_thread_count(
     }
 }
 
+/// Rust-only (performance divergence): worker thread budget gated on BOTH item count and actual
+/// source volume (`work_chars`), preventing thread-spawn and per-thread allocator heap overhead on
+/// small inputs while scaling smoothly across cores on large builds.
+pub(crate) fn parallel_thread_count_for_chars(
+    work_items: usize,
+    min_items_per_thread: usize,
+    work_chars: usize,
+    min_chars_per_thread: usize,
+    max_threads: usize,
+) -> usize {
+    if !*PARALLEL_ENABLED
+        || min_items_per_thread == 0
+        || min_chars_per_thread == 0
+        || work_items < min_items_per_thread.saturating_mul(2)
+        || work_chars < min_chars_per_thread.saturating_mul(2)
+    {
+        return 1;
+    }
+    let cpus = available_cpus();
+    let by_items = work_items / min_items_per_thread;
+    let by_chars = work_chars / min_chars_per_thread;
+    let threads = cpus.min(max_threads).min(by_items).min(by_chars);
+    if threads < 2 || machine_is_busy(cpus) {
+        1
+    } else {
+        threads
+    }
+}
+
 /// Rust-only (performance divergence): executes `work(index, item)` across up to `threads` scoped
 /// worker threads with atomic work stealing and `COMPILER_STACK_SIZE` stacks, collecting `Some`
-/// results per worker. Falls back to inline execution when `threads < 2` or `items.len() < 2`.
+/// results per worker. The calling thread participates as one worker so `threads` spawns only
+/// `threads - 1` OS threads. Falls back to inline execution when `threads < 2` or `items.len() < 2`.
 pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
     thread_name: &str,
     threads: usize,
@@ -148,8 +198,9 @@ pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
     let next = AtomicUsize::new(0);
     let work_ref = &work;
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        let spawn_count = worker_count - 1;
+        let mut handles = Vec::with_capacity(spawn_count);
+        for _ in 0..spawn_count {
             let next = &next;
             let handle = std::thread::Builder::new()
                 .name(thread_name.into())
@@ -170,10 +221,22 @@ pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
                 .expect("spawn scoped worker");
             handles.push(handle);
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("scoped worker panicked"))
-            .collect()
+        let mut caller_local = Vec::new();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            if let Some(res) = work_ref(idx, item) {
+                caller_local.push((idx, res));
+            }
+        }
+        let mut out = Vec::with_capacity(worker_count);
+        out.push(caller_local);
+        for h in handles {
+            out.push(h.join().expect("scoped worker panicked"));
+        }
+        out
     })
 }
 
@@ -271,8 +334,9 @@ pub(crate) fn run_scoped_for_each<T: Sync>(
     let next = AtomicUsize::new(0);
     let work_ref = &work;
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        let spawn_count = worker_count - 1;
+        let mut handles = Vec::with_capacity(spawn_count);
+        for _ in 0..spawn_count {
             let next = &next;
             let handle = std::thread::Builder::new()
                 .name(thread_name.into())
@@ -288,6 +352,13 @@ pub(crate) fn run_scoped_for_each<T: Sync>(
                 })
                 .expect("spawn scoped worker");
             handles.push(handle);
+        }
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            work_ref(idx, item);
         }
         for h in handles {
             h.join().expect("scoped worker panicked");
@@ -613,6 +684,33 @@ fn start_jobs(
     }
     if jobs.len() < 2 {
         return;
+    }
+    // Rust-only (performance divergence): avoid spawning background parse worker threads (and
+    // their stacks/allocator heaps) when the total on-disk source volume is small (~< 200 KiB),
+    // and scale worker count smoothly with source bytes up to `threads`. Unknown-size/in-memory
+    // inputs fall back to the existing count-based behavior.
+    const MIN_PARALLEL_PARSE_BYTES: u64 = 200_000;
+    const PARSE_BYTES_PER_WORKER: u64 = 128_000;
+    let mut threads = threads;
+    let mut total_bytes: u64 = 0;
+    let mut all_sized = true;
+    let cap_bytes = PARSE_BYTES_PER_WORKER * (threads as u64);
+    for job in &jobs {
+        if let Ok(meta) = std::fs::metadata(job.input.get_name()) {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_bytes >= cap_bytes {
+                break;
+            }
+        } else {
+            all_sized = false;
+            break;
+        }
+    }
+    if all_sized {
+        if total_bytes < MIN_PARALLEL_PARSE_BYTES {
+            return;
+        }
+        threads = threads.min(((total_bytes / PARSE_BYTES_PER_WORKER) as usize).max(2));
     }
     silence_worker_panics();
     let imports = ImportQueue::for_inputs(compiler, &jobs, threads);

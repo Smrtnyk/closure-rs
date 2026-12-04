@@ -248,7 +248,13 @@ impl RenameVars {
         if can_parallel {
             let units = collect_rename_vars_units(&compiler.ast, root);
             let batches = pack_rename_vars_batches(&compiler.ast, &units);
-            let threads = parallel_parse::parallel_thread_count(batches.len(), 1, 8);
+            let threads = parallel_parse::parallel_thread_count_for_chars(
+                batches.len(),
+                1,
+                parallel_parse::root_source_chars(&compiler.ast, root),
+                500_000,
+                8,
+            );
             if mode == RenameVarsParallelMode::Verify {
                 let global_vars = collect_global_var_names(compiler, root);
                 let may_contain_synthetic_blocks = compiler

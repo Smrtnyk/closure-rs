@@ -547,7 +547,7 @@ impl InlineFunctions {
                 }
             }
         }
-        let threads = crate::parallel_parse::parallel_thread_count(todo.len(), 32, 12);
+        let threads = crate::parallel_parse::parallel_thread_count(todo.len(), 64, 8);
         if threads < 2 {
             return;
         }
@@ -1485,11 +1485,13 @@ impl InlineFunctions {
             .filter(|&i| units[i].kind == CacheUnitKind::Subtree && (verify || kept[i].is_none()))
             .collect();
         type Scanned = Result<(Box<[CandidateFnEvent]>, Vec<NodeId>), ()>;
-        let threads = if compiler.ast.node_count() >= 20_000 {
-            crate::parallel_parse::parallel_thread_count(stale.len(), 4, 12)
-        } else {
-            1
-        };
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            stale.len(),
+            4,
+            crate::parallel_parse::root_source_chars(&compiler.ast, root),
+            500_000,
+            8,
+        );
         let mut scanned: Vec<Option<Scanned>> = (0..stale.len()).map(|_| None).collect();
         {
             let ast = &compiler.ast;
@@ -1698,11 +1700,13 @@ impl InlineFunctions {
             .filter(|&i| units[i].kind == CacheUnitKind::Subtree && (verify || kept[i].is_none()))
             .collect();
         type Scanned = Result<(CachedReferenceUnit, Vec<NodeId>), ()>;
-        let threads = if compiler.ast.node_count() >= 20_000 {
-            crate::parallel_parse::parallel_thread_count(stale.len(), 4, 12)
-        } else {
-            1
-        };
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            stale.len(),
+            4,
+            crate::parallel_parse::root_source_chars(&compiler.ast, root),
+            500_000,
+            8,
+        );
         let mut scanned: Vec<Option<Scanned>> = (0..stale.len()).map(|_| None).collect();
         {
             let ast = &compiler.ast;
@@ -1811,8 +1815,8 @@ impl InlineFunctions {
             Event(CandidateRefEvent),
             FallbackUnit(usize),
         }
-        let filter_threads = if total_events >= 4_096 {
-            crate::parallel_parse::parallel_thread_count(total_events, 2_048, 12)
+        let filter_threads = if total_events >= 100_000 {
+            crate::parallel_parse::parallel_thread_count(total_events, 50_000, 8)
         } else {
             1
         };

@@ -45,7 +45,7 @@ use crate::js_chunk::JSChunk;
 use crate::js_chunk_graph::JSChunkGraph;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
-use crate::parallel_parse::{parallel_thread_count, run_scoped_indexed};
+use crate::parallel_parse::{parallel_thread_count_for_chars, run_scoped_indexed};
 use crate::scope::ScopeId;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
 use crate::var::VarId;
@@ -3586,7 +3586,11 @@ fn prescan_uncached_units_parallel(
         return LookupMap::default();
     }
 
-    let threads = parallel_thread_count(work_units.len(), 2, 16);
+    let work_chars: usize = unit_nodes
+        .iter()
+        .map(|&(_, u)| u.get_length(ast).max(0) as usize)
+        .sum();
+    let threads = parallel_thread_count_for_chars(work_units.len(), 2, work_chars, 500_000, 8);
     if !verify && threads <= 1 && work_units.len() <= 1 {
         return LookupMap::default();
     }

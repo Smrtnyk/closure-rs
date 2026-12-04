@@ -206,8 +206,17 @@ impl ConstCheck {
 
         let ast: &Ast = &compiler.ast;
         if !extern_units_to_scan.is_empty() {
-            let ext_threads =
-                parallel_parse::parallel_thread_count(extern_units_to_scan.len(), 2, 12);
+            let ext_chars: usize = extern_units_to_scan
+                .iter()
+                .map(|&(_, u)| u.get_length(ast).max(0) as usize)
+                .sum();
+            let ext_threads = parallel_parse::parallel_thread_count_for_chars(
+                extern_units_to_scan.len(),
+                2,
+                ext_chars,
+                750_000,
+                8,
+            );
             let ext_buckets = parallel_parse::run_scoped_indexed(
                 "const-check-ext",
                 ext_threads,
@@ -240,7 +249,17 @@ impl ConstCheck {
 
         if !root_scripts.is_empty() {
             let ast: &Ast = &compiler.ast;
-            let threads = parallel_parse::parallel_thread_count(root_scripts.len(), 2, 12);
+            let root_chars: usize = root_scripts
+                .iter()
+                .map(|&s| s.get_length(ast).max(0) as usize)
+                .sum();
+            let threads = parallel_parse::parallel_thread_count_for_chars(
+                root_scripts.len(),
+                2,
+                root_chars,
+                750_000,
+                8,
+            );
             let buckets = parallel_parse::run_scoped_indexed(
                 "const-check",
                 threads,
