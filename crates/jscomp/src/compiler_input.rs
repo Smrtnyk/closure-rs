@@ -175,11 +175,83 @@ impl CompilerInput {
                 // Install the extern or worker result when this input is requested, preserving
                 // shared arena ids and diagnostic order. A caller tracking individual parser
                 // mutations needs the source parse.
-                let snapshot = self
-                    .source_file
-                    .extern_snapshot(&config, &code)
-                    .filter(|_| !compiler.ast.is_tracking_changes());
-                let (result, errors) = if let Some(bytes) = snapshot {
+                let fast_idx = if !compiler.ast.is_tracking_changes()
+                    && SourceFile::fast_extern_load_enabled()
+                {
+                    self.source_file.fast_extern_index(&config, &code)
+                } else {
+                    None
+                };
+                let legacy_snapshot = if fast_idx.is_none() && !compiler.ast.is_tracking_changes() {
+                    self.source_file.extern_snapshot(&config, &code)
+                } else {
+                    None
+                };
+                let from_bundled_snapshot = fast_idx.is_some() || legacy_snapshot.is_some();
+                let (result, errors) = if let Some(fast_idx) = fast_idx {
+                    let start = compiler.ast.node_count();
+                    let record_loaded_props = compiler.get_options().is_typechecking_enabled()
+                        || compiler.get_options().get_infer_types();
+                    let verify_ctx = SourceFile::fast_extern_load_verify().then(|| {
+                        (
+                            compiler.ast.presence_summary(),
+                            compiler
+                                .ast
+                                .implicit_template_bound_root()
+                                .map(|n| n.arena_index()),
+                        )
+                    });
+                    let result = SourceFile::load_fast_extern(
+                        fast_idx,
+                        &mut compiler.ast,
+                        self.source_file.clone(),
+                        record_loaded_props,
+                    );
+                    let summary = self.source_file.bundled_script_summary();
+                    if let (Some(root), Some(data)) = (result.ast, summary) {
+                        compiler.ast.watch_parsed_nodes(start, root, data);
+                    }
+                    if let Some((presence_before, bound_slot_before)) = verify_ctx {
+                        let legacy_bytes = self
+                            .source_file
+                            .extern_snapshot(&config, &code)
+                            .expect("fast bundled extern must have matching legacy snapshot");
+                        let mut shadow = closure_rhino::node::Ast::new();
+                        shadow.reserve_nodes(compiler.ast.node_count() as usize);
+                        for i in 0..start as usize {
+                            if bound_slot_before == Some(i) {
+                                closure_rhino::js_type_expression::JSTypeExpression::implicit_template_bound(&mut shadow);
+                            } else {
+                                shadow.new_node(Token::EMPTY);
+                            }
+                        }
+                        shadow.set_presence_summary(presence_before);
+                        let legacy = closure_parsing::extern_snapshot::load(
+                            legacy_bytes,
+                            &mut shadow,
+                            self.source_file.clone(),
+                        );
+                        if let (Some(legacy_root), Some(data)) = (legacy.ast, summary) {
+                            shadow.watch_parsed_nodes(start, legacy_root, data);
+                        }
+                        assert_eq!(
+                            result.features,
+                            legacy.features,
+                            "{}: fast extern features mismatch",
+                            self.source_file.get_name()
+                        );
+                        closure_rhino::node::snapshot::verify_loaded_range(
+                            &compiler.ast,
+                            &shadow,
+                            start,
+                            result.ast.expect("fast extern root"),
+                            legacy.ast.expect("legacy extern root"),
+                            record_loaded_props,
+                            self.source_file.get_name(),
+                        );
+                    }
+                    (result, Vec::new())
+                } else if let Some(bytes) = legacy_snapshot {
                     let start = compiler.ast.node_count();
                     let result = closure_parsing::extern_snapshot::load(
                         bytes,
@@ -215,7 +287,7 @@ impl CompilerInput {
                 {
                     let mut state = self.state.lock().unwrap();
                     state.ast.root = result.ast;
-                    state.ast.from_bundled_snapshot = snapshot.is_some();
+                    state.ast.from_bundled_snapshot = from_bundled_snapshot;
                     state.ast.features = Some(result.features);
                 }
                 if compiler.get_options().preserves_detailed_source_info() {

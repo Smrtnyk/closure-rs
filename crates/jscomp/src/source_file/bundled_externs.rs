@@ -18,6 +18,39 @@
 use super::*;
 use std::sync::OnceLock;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastExternLoadMode {
+    On,
+    Off,
+    Verify,
+}
+
+fn fast_extern_load_mode() -> FastExternLoadMode {
+    static MODE: OnceLock<FastExternLoadMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("CLOSURE_RS_FAST_EXTERN_LOAD")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("off" | "0" | "false") => FastExternLoadMode::Off,
+            Some("verify") => FastExternLoadMode::Verify,
+            _ => FastExternLoadMode::On,
+        }
+    })
+}
+
+static FAST_EXTERN_BUNDLE_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/bundled_externs_fast.bin"));
+
+fn fast_extern_bundle() -> &'static closure_parsing::extern_snapshot::FastExternBundle {
+    static BUNDLE: OnceLock<closure_parsing::extern_snapshot::FastExternBundle> = OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        closure_parsing::extern_snapshot::FastExternBundle::parse(FAST_EXTERN_BUNDLE_BYTES)
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct BundledSource {
     bytes: &'static [u8],
@@ -123,6 +156,37 @@ impl SourceFile {
         }
         let name = self.get_name();
         include!(concat!(env!("OUT_DIR"), "/bundled_externs.rs"))
+    }
+
+    pub(crate) fn fast_extern_load_enabled() -> bool {
+        fast_extern_load_mode() != FastExternLoadMode::Off
+    }
+
+    pub(crate) fn fast_extern_load_verify() -> bool {
+        fast_extern_load_mode() == FastExternLoadMode::Verify
+    }
+
+    pub(crate) fn fast_extern_index(
+        &self,
+        config: &closure_parsing::config::Config,
+        code: &SourceCode,
+    ) -> Option<u16> {
+        if !self.is_original_bundled_extern(Some(code))
+            || config != &*closure_parsing::extern_snapshot::CONFIG
+        {
+            return None;
+        }
+        let name = self.get_name();
+        include!(concat!(env!("OUT_DIR"), "/bundled_extern_fast_indices.rs"))
+    }
+
+    pub(crate) fn load_fast_extern(
+        index: u16,
+        ast: &mut closure_rhino::node::Ast,
+        file: Arc<dyn StaticSourceFile>,
+        record_loaded_props: bool,
+    ) -> closure_parsing::parser_runner::ParseResult {
+        fast_extern_bundle().load(index, ast, file, record_loaded_props)
     }
 
     /// Rust-only (performance divergence): how many nodes the parse of this bundled extern makes
@@ -924,5 +988,62 @@ mod tests {
         ));
         let code = file.get_code().unwrap();
         assert!(extern_snapshot::generate(file, code).is_none());
+    }
+
+    #[test]
+    fn fast_bundle_matches_legacy_snapshots_across_all_bundled_externs() {
+        for record_loaded_props in [false, true] {
+            let mut fast = Ast::new();
+            let mut legacy = Ast::new();
+            fast.new_node(Token::EMPTY);
+            legacy.new_node(Token::EMPTY);
+            let mut count = 0usize;
+            for file in SourceFile::bundled_externs(Environment::BROWSER) {
+                file.set_kind(SourceKind::EXTERN);
+                let file = Arc::new(file);
+                let code = file.read_source().unwrap();
+                let Some(fast_idx) = file.fast_extern_index(&extern_snapshot::CONFIG, &code) else {
+                    assert!(
+                        file.extern_snapshot(&extern_snapshot::CONFIG, &code)
+                            .is_none()
+                    );
+                    continue;
+                };
+                let legacy_bytes = file
+                    .extern_snapshot(&extern_snapshot::CONFIG, &code)
+                    .unwrap();
+                let start = fast.node_count();
+                let fast_res = SourceFile::load_fast_extern(
+                    fast_idx,
+                    &mut fast,
+                    file.clone(),
+                    record_loaded_props,
+                );
+                let legacy_res = extern_snapshot::load(legacy_bytes, &mut legacy, file.clone());
+                assert_eq!(fast_res.features, legacy_res.features);
+                let fast_root = fast_res.ast.unwrap();
+                let legacy_root = legacy_res.ast.unwrap();
+                if let Some(data) = file.bundled_script_summary() {
+                    fast.watch_parsed_nodes(start, fast_root, data);
+                    legacy.watch_parsed_nodes(start, legacy_root, data);
+                }
+                closure_rhino::node::snapshot::verify_loaded_range(
+                    &fast,
+                    &legacy,
+                    start,
+                    fast_root,
+                    legacy_root,
+                    record_loaded_props,
+                    file.get_name(),
+                );
+                count += 1;
+            }
+            assert!(count >= 120, "{count}");
+            if record_loaded_props {
+                assert_eq!(fast.loaded_prop_records(), legacy.loaded_prop_records());
+            } else {
+                assert_eq!(fast.loaded_prop_records(), 0);
+            }
+        }
     }
 }
