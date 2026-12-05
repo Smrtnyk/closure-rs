@@ -125,6 +125,7 @@
 use closure_rhino::js_string::JsString;
 
 // port: java.lang.String#startsWith(String,int)
+#[allow(dead_code)]
 pub(crate) fn starts_with(s: &JsString, prefix: &JsString, toffset: i32) -> bool {
     let ta = s.as_units();
     let mut to = toffset;

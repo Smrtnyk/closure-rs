@@ -192,4 +192,19 @@ impl Builder {
             self.extensions.clone(),
         )
     }
+    /// Rust-only (performance divergence): consumes the builder without cloning its vectors.
+    pub fn into_object(self) -> SourceMapObject {
+        SourceMapObject::new(
+            self.version,
+            self.line_count,
+            self.source_root,
+            self.file,
+            self.mappings,
+            self.sources,
+            self.sources_content,
+            self.names,
+            self.sections,
+            self.extensions,
+        )
+    }
 }

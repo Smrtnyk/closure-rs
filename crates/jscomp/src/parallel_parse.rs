@@ -94,6 +94,44 @@ fn available_cpus() -> usize {
         .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 }
 
+/// Rust-only (performance divergence): controls unified preparse (shared `JsString` / dependency
+/// info between `start_early` and `parse_inputs`, O(1) `ptr_eq`, and `start_early` on `PRUNE`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnifiedPreparseMode {
+    Off,
+    On,
+    Verify,
+}
+
+pub(crate) fn unified_preparse_mode() -> UnifiedPreparseMode {
+    static MODE: std::sync::LazyLock<UnifiedPreparseMode> = std::sync::LazyLock::new(|| {
+        match std::env::var("CLOSURE_RS_UNIFIED_PREPARSE").as_deref() {
+            Ok("off") => UnifiedPreparseMode::Off,
+            Ok("verify") => UnifiedPreparseMode::Verify,
+            _ => UnifiedPreparseMode::On,
+        }
+    });
+    *MODE
+}
+
+/// Rust-only (performance divergence): count of `Preparser` worker threads currently executing a
+/// parse job, subtracted from `/proc/loadavg` runnable count by helper guards so our own early
+/// parse workers do not suppress background input-sourcemap decoding or parallel regex prebuild.
+static ACTIVE_PREPARSE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActivePreparseGuard;
+impl ActivePreparseGuard {
+    fn enter() -> Self {
+        ACTIVE_PREPARSE_WORKERS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for ActivePreparseGuard {
+    fn drop(&mut self) {
+        ACTIVE_PREPARSE_WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Rust-only (performance divergence): whether spawning one background helper thread is permitted
 /// by `CLOSURE_RS_PARALLEL`, CPU count, and the busy-machine guard.
 pub(crate) fn can_spawn_background_worker() -> bool {
@@ -101,7 +139,44 @@ pub(crate) fn can_spawn_background_worker() -> bool {
         return false;
     }
     let cpus = available_cpus();
-    cpus >= 2 && !machine_is_busy(cpus)
+    let own = ACTIVE_PREPARSE_WORKERS.load(Ordering::Relaxed);
+    cpus >= 2 && !machine_is_busy_excluding(cpus, own)
+}
+
+/// Rust-only (performance divergence): worker thread budget for `prebuild_dependency_info_parallel`,
+/// gated by source volume when on-disk sizes are known (so small jobs stay serial) and excluding
+/// active `Preparser` workers from the busy-machine check.
+pub(crate) fn parallel_thread_count_for_prebuild(
+    work_items: usize,
+    total_bytes: u64,
+    all_sized: bool,
+    max_threads: usize,
+) -> usize {
+    if !*PARALLEL_ENABLED || work_items < 2 {
+        return 1;
+    }
+    let cpus = available_cpus();
+    let own = ACTIVE_PREPARSE_WORKERS.load(Ordering::Relaxed);
+    let threads = if all_sized {
+        const MIN_PREBUILD_BYTES: u64 = 200_000;
+        const PREBUILD_BYTES_PER_WORKER: u64 = 128_000;
+        if total_bytes < MIN_PREBUILD_BYTES {
+            return 1;
+        }
+        cpus.min(max_threads)
+            .min(work_items)
+            .min(((total_bytes / PREBUILD_BYTES_PER_WORKER) as usize).max(2))
+    } else {
+        if work_items < 16 {
+            return 1;
+        }
+        cpus.min(max_threads).min(work_items / 8)
+    };
+    if threads < 2 || machine_is_busy_excluding(cpus, own) {
+        1
+    } else {
+        threads
+    }
 }
 
 /// Rust-only (performance divergence): total source character length of the non-empty scripts
@@ -394,6 +469,40 @@ impl Drop for Preparser {
 static EARLY_PREPARSE: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_EARLY_PREPARSE").as_deref() != Ok("off"));
 
+pub(crate) type PrebuiltDepInfo = (
+    crate::deps::simple_dependency_info::SimpleDependencyInfo,
+    bool,
+    Vec<(crate::check_level::CheckLevel, JSError)>,
+);
+
+struct RecordingDepErrorManager {
+    errors: Vec<(crate::check_level::CheckLevel, JSError)>,
+}
+impl crate::error_handler::ErrorHandler for RecordingDepErrorManager {
+    fn report(&mut self, level: crate::check_level::CheckLevel, error: JSError) {
+        self.errors.push((level, error));
+    }
+}
+impl crate::error_manager::ErrorManager for RecordingDepErrorManager {
+    fn generate_report(&mut self, _ast: &Ast) {}
+    fn get_error_count(&self) -> i32 {
+        0
+    }
+    fn get_warning_count(&self) -> i32 {
+        0
+    }
+    fn get_errors(&self) -> Vec<JSError> {
+        Vec::new()
+    }
+    fn get_warnings(&self) -> Vec<JSError> {
+        Vec::new()
+    }
+    fn set_typed_percent(&mut self, _typed_percent: f64) {}
+    fn get_typed_percent(&self) -> f64 {
+        0.0
+    }
+}
+
 struct Shared {
     jobs: Vec<Job>,
     /// Rust-only (performance divergence): worker claim order when `imports` is `None`. Large
@@ -404,6 +513,15 @@ struct Shared {
     imports: Option<ImportQueue>,
     stop: AtomicBool,
     slots: Vec<(Mutex<Slot>, Condvar)>,
+    /// Rust-only (performance divergence): `JsString` published by each worker right after
+    /// `read_source_uncached` so `prebuild_dependency_info_parallel` / `generate_dependency_info`
+    /// can reuse the exact decoded buffer without re-reading disk, and cleared on `take`.
+    codes: Vec<Mutex<Option<JsString>>>,
+    /// Rust-only (performance divergence): regex `SimpleDependencyInfo` precomputed by `start_early`
+    /// workers when the `ModuleLoader` is already known before `parse_inputs`.
+    dep_slots: Vec<Mutex<Option<PrebuiltDepInfo>>>,
+    annotate_source_info: bool,
+    regex_dep_loader: Option<crate::deps::module_loader::ModuleLoader>,
 }
 
 /// For builds that prune from file entry points, follow relative imports on the workers.
@@ -578,6 +696,72 @@ struct Preparsed {
     result: ParseResult,
     errors: Vec<JSError>,
     code: JsString,
+    from_uncached_load: bool,
+    srcinfo_annotated: bool,
+}
+
+fn compiler_wants_srcinfo(compiler: &AbstractCompiler) -> bool {
+    let options = compiler.get_options();
+    options.get_dev_mode() == crate::compiler_options::DevMode::OFF
+        && (options.should_gather_source_map_info()
+            || options.get_extern_exports_path().is_some()
+            || !options
+                .get_replace_strings_function_descriptions()
+                .is_empty())
+}
+
+fn early_regex_dep_loader(
+    compiler: &AbstractCompiler,
+) -> Option<crate::deps::module_loader::ModuleLoader> {
+    use crate::deps::module_loader::{
+        ModuleLoader, ModuleResolverFactory, PathResolver, ResolutionMode,
+    };
+    use closure_parsing::parser::feature_set::Feature;
+    if !compiler.prefer_regex_parser()
+        || !crate::deps::js_file_regex_parser::JsFileRegexParser::is_supported()
+    {
+        return None;
+    }
+    let options = compiler.get_options();
+    if !options
+        .get_language_in()
+        .to_feature_set()
+        .has(Feature::MODULES)
+        && !options.get_process_common_js_modules()
+    {
+        return Some(crate::deps::module_loader::EMPTY.clone());
+    }
+    let factory: Arc<dyn ModuleResolverFactory> = match options.get_module_resolution_mode() {
+        ResolutionMode::BROWSER => {
+            Arc::clone(crate::deps::browser_module_resolver::BrowserModuleResolver::FACTORY)
+        }
+        ResolutionMode::BROWSER_WITH_TRANSFORMED_PREFIXES => Arc::new(
+            crate::deps::browser_with_transformed_prefixes_module_resolver::Factory::new(
+                options.get_browser_resolver_prefix_replacements().clone(),
+            ),
+        ),
+        ResolutionMode::NODE | ResolutionMode::WEBPACK => return None,
+    };
+    let inputs = compiler
+        .get_inputs_in_order()
+        .iter()
+        .map(|input| {
+            crate::deps::simple_dependency_info::SimpleDependencyInfo::builder(
+                input.get_name(),
+                input.get_name(),
+            )
+            .build()
+        })
+        .collect::<Vec<_>>();
+    Some(
+        ModuleLoader::builder()
+            .set_module_roots(options.get_module_roots().clone())
+            .set_inputs(inputs)
+            .set_factory(factory)
+            .set_path_resolver(PathResolver::RELATIVE)
+            .set_path_escaper(options.get_path_escaper())
+            .build(),
+    )
 }
 
 /// Starts parsing `inputs` that have no AST yet on worker threads, unless there is too little
@@ -604,8 +788,10 @@ pub(crate) fn start_early(compiler: &mut AbstractCompiler) {
         return;
     }
     finish(compiler);
+    let unified = unified_preparse_mode() != UnifiedPreparseMode::Off;
     let deps = compiler.get_options().get_dependency_options();
-    if deps.should_drop_moochers()
+    if !unified
+        && deps.should_drop_moochers()
         && !deps.entry_points().is_empty()
         && !compiler.get_options().get_process_common_js_modules()
     {
@@ -633,11 +819,13 @@ fn start_jobs(
     if !*PARALLEL_ENABLED {
         return;
     }
+    let unified = unified_preparse_mode() != UnifiedPreparseMode::Off;
     let cpus = available_cpus();
     let threads = cpus.min(MAX_THREADS);
     // ASTs that come from a TypedAST filesystem are not parsed.
+    let min_inputs = if early && unified { 1 } else { 2 };
     if threads < 2
-        || inputs.len() < 2
+        || inputs.len() < min_inputs
         || compiler.has_typed_ast_filesystem()
         || machine_is_busy(cpus)
     {
@@ -650,6 +838,10 @@ fn start_jobs(
             continue;
         }
         let source_file = input.get_source_file();
+        // JSON inputs are wrapped in `(...)` by `process_json_inputs` before parsing.
+        if early && unified && source_file.get_name().ends_with(".json") {
+            continue;
+        }
         let (context, slot) = if source_file.is_extern() {
             (ConfigContext::EXTERNS, 1)
         } else {
@@ -682,25 +874,30 @@ fn start_jobs(
             kind,
         });
     }
-    if jobs.len() < 2 {
+    if jobs.is_empty() || (!early && jobs.len() < 2) || (!unified && jobs.len() < 2) {
         return;
     }
     // Rust-only (performance divergence): avoid spawning background parse worker threads (and
     // their stacks/allocator heaps) when the total on-disk source volume is small (~< 200 KiB),
     // and scale worker count smoothly with source bytes up to `threads`. Unknown-size/in-memory
-    // inputs fall back to the existing count-based behavior.
+    // inputs fall back to the existing count-based behavior (except single-job or early-PRUNE
+    // spawns, which strictly require known on-disk bytes >= 200 KiB).
     const MIN_PARALLEL_PARSE_BYTES: u64 = 200_000;
     const PARSE_BYTES_PER_WORKER: u64 = 128_000;
+    let deps = compiler.get_options().get_dependency_options();
+    let is_prune_early = early
+        && deps.should_drop_moochers()
+        && !deps.entry_points().is_empty()
+        && !compiler.get_options().get_process_common_js_modules();
     let mut threads = threads;
     let mut total_bytes: u64 = 0;
     let mut all_sized = true;
-    let cap_bytes = PARSE_BYTES_PER_WORKER * (threads as u64);
+    let mut sizes: Vec<u64> = Vec::with_capacity(jobs.len());
     for job in &jobs {
         if let Ok(meta) = std::fs::metadata(job.input.get_name()) {
-            total_bytes = total_bytes.saturating_add(meta.len());
-            if total_bytes >= cap_bytes {
-                break;
-            }
+            let len = meta.len();
+            sizes.push(len);
+            total_bytes = total_bytes.saturating_add(len);
         } else {
             all_sized = false;
             break;
@@ -710,17 +907,30 @@ fn start_jobs(
         if total_bytes < MIN_PARALLEL_PARSE_BYTES {
             return;
         }
-        threads = threads.min(((total_bytes / PARSE_BYTES_PER_WORKER) as usize).max(2));
+        if jobs.len() == 1 {
+            threads = 1;
+        } else {
+            threads = threads.min(((total_bytes / PARSE_BYTES_PER_WORKER) as usize).max(2));
+        }
+    } else if jobs.len() < 2 || is_prune_early {
+        return;
     }
     silence_worker_panics();
     let imports = ImportQueue::for_inputs(compiler, &jobs, threads);
+    // On early PRUNE with more jobs than one wave, only run if entry points resolved to file
+    // paths in `ImportQueue` so workers never speculatively parse hundreds of pruned inputs.
+    if is_prune_early && jobs.len() > threads && imports.is_none() {
+        return;
+    }
     let order = if imports.is_none() && jobs.len() >= 4 {
         let mut large: Vec<(u64, usize)> = Vec::new();
         let mut rest: Vec<usize> = Vec::with_capacity(jobs.len());
         for (i, job) in jobs.iter().enumerate() {
-            let size = std::fs::metadata(job.input.get_name())
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let size = sizes.get(i).copied().unwrap_or_else(|| {
+                std::fs::metadata(job.input.get_name())
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            });
             if size >= 200_000 {
                 large.push((size, i));
             } else {
@@ -735,12 +945,24 @@ fn start_jobs(
     } else {
         (0..jobs.len()).collect()
     };
+    let annotate_source_info = compiler_wants_srcinfo(compiler)
+        && crate::source_information_annotator::parallel_srcinfo_mode()
+            != crate::source_information_annotator::ParallelSrcInfoMode::Off;
+    let regex_dep_loader = if early && unified {
+        early_regex_dep_loader(compiler)
+    } else {
+        None
+    };
+    let job_count = jobs.len();
     let shared = Arc::new(Shared {
         imports,
-        slots: jobs
-            .iter()
+        slots: (0..job_count)
             .map(|_| (Mutex::new(Slot::Waiting), Condvar::new()))
             .collect(),
+        codes: (0..job_count).map(|_| Mutex::new(None)).collect(),
+        dep_slots: (0..job_count).map(|_| Mutex::new(None)).collect(),
+        annotate_source_info,
+        regex_dep_loader,
         jobs,
         order,
         next: AtomicUsize::new(0),
@@ -770,6 +992,10 @@ fn start_jobs(
 /// threads as the CPUs available to this process, not counting this one (Linux `/proc/loadavg`;
 /// elsewhere never). Parsing on the compiler thread gives the same output.
 fn machine_is_busy(cpus: usize) -> bool {
+    machine_is_busy_excluding(cpus, 0)
+}
+
+fn machine_is_busy_excluding(cpus: usize, own_active: usize) -> bool {
     let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") else {
         return false;
     };
@@ -778,7 +1004,7 @@ fn machine_is_busy(cpus: usize) -> bool {
         .nth(3)
         .and_then(|field| field.split('/').next())
         .and_then(|n| n.parse::<usize>().ok());
-    running.is_some_and(|running| running.saturating_sub(1) * 2 >= cpus)
+    running.is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
 }
 
 fn work(shared: &Shared) {
@@ -786,6 +1012,15 @@ fn work(shared: &Shared) {
     // on this worker instead of creating and dropping an empty cache for every parsed file.
     closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
         let mut configs: Vec<(Config, Config)> = Vec::new();
+        let mut regex_state = shared.regex_dep_loader.as_ref().map(|loader| {
+            let recorder = Arc::new(Mutex::new(RecordingDepErrorManager { errors: Vec::new() }));
+            let shared_em: crate::deps::js_file_line_parser::SharedErrorManager = recorder.clone();
+            let mut parser = crate::deps::js_file_regex_parser::JsFileRegexParser::new(shared_em);
+            parser
+                .set_module_loader(loader.clone())
+                .set_include_goog_base(true);
+            (parser, recorder)
+        });
         while !shared.stop.load(Ordering::Relaxed) {
             let i = if let Some(imports) = &shared.imports {
                 let Some(i) = imports.next(&shared.stop) else {
@@ -810,8 +1045,16 @@ fn work(shared: &Shared) {
                 }
                 *slot = Slot::Parsing;
             }
+            let _active = ActivePreparseGuard::enter();
             let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let parsed = parse(job, &mut configs)?;
+                let parsed = parse(
+                    job,
+                    &mut configs,
+                    shared.annotate_source_info,
+                    Some(&shared.codes[i]),
+                    regex_state.as_mut(),
+                    Some(&shared.dep_slots[i]),
+                )?;
                 if let Some(imports) = &shared.imports {
                     imports.follow(job.input.get_name(), &parsed);
                 }
@@ -845,8 +1088,29 @@ pub(crate) fn finish(compiler: &mut AbstractCompiler) {
 }
 
 // port: CompilerInput.JsAst#parse (the ParserRunner call, into an arena of its own)
-fn parse(job: &Job, configs: &mut Vec<(Config, Config)>) -> Option<Preparsed> {
-    let code = job.input.get_source_file().load_code_uncached().ok()?;
+fn parse(
+    job: &Job,
+    configs: &mut Vec<(Config, Config)>,
+    annotate_source_info: bool,
+    code_slot: Option<&Mutex<Option<JsString>>>,
+    regex_state: Option<&mut (
+        crate::deps::js_file_regex_parser::JsFileRegexParser,
+        Arc<Mutex<RecordingDepErrorManager>>,
+    )>,
+    dep_slot: Option<&Mutex<Option<PrebuiltDepInfo>>>,
+) -> Option<Preparsed> {
+    let source_file = job.input.get_source_file();
+    let was_in_memory = source_file.has_source_in_memory();
+    let source_code = source_file.read_source_uncached().ok()?;
+    let is_text = matches!(source_code, crate::source_file::SourceCode::Text(_));
+    let bundled_dep = source_file.bundled_dependency_info(&source_code);
+    let code = source_code.into_text();
+    let from_uncached_load = !was_in_memory && is_text && !source_file.has_source_in_memory();
+    if let Some(slot) = code_slot
+        && unified_preparse_mode() != UnifiedPreparseMode::Off
+    {
+        *slot.lock().unwrap() = Some(code.clone());
+    }
     let mut ast = Ast::new_for_preparse();
     // Rust-only (performance divergence): room for the nodes the parse of a large file makes
     // (see `Ast::estimated_parse_nodes`, and a fifth more: one file can be denser than the
@@ -874,12 +1138,125 @@ fn parse(job: &Job, configs: &mut Vec<(Config, Config)>) -> Option<Preparsed> {
         &mut reporter,
     )
     .ok()?;
+    let mut srcinfo_annotated = false;
+    if annotate_source_info
+        && !source_file.is_extern()
+        && let Some(script) = result.ast
+        && !script
+            .get_jsdoc_info(&ast)
+            .is_some_and(|info| info.is_externs())
+    {
+        crate::source_information_annotator::SourceInformationAnnotator::annotate_ast(
+            &mut ast, script,
+        );
+        srcinfo_annotated = true;
+    }
+    if let (Some((parser, recorder)), Some(dep_slot)) = (regex_state, dep_slot)
+        && !source_file.is_extern()
+    {
+        recorder.lock().unwrap().errors.clear();
+        let info = if let Some(info) = bundled_dep {
+            info
+        } else {
+            parser.parse_file(job.input.get_name(), job.input.get_name(), code.clone())
+        };
+        let errs = std::mem::take(&mut recorder.lock().unwrap().errors);
+        *dep_slot.lock().unwrap() = Some((info, true, errs));
+    }
     Some(Preparsed {
         ast,
         result,
         errors: errors.errors,
         code,
+        from_uncached_load,
+        srcinfo_annotated,
     })
+}
+
+/// Rust-only (performance divergence): returns the `JsString` already loaded by a preparse worker
+/// for `input`, if any, so `prebuild_dependency_info_parallel` and `generate_dependency_info`
+/// avoid a second disk read and UTF-16 decode.
+pub(crate) fn get_loaded_code(
+    compiler: &AbstractCompiler,
+    input: &CompilerInput,
+) -> Option<JsString> {
+    if unified_preparse_mode() == UnifiedPreparseMode::Off {
+        return None;
+    }
+    let preparser = compiler.preparser.as_ref()?;
+    let &i = preparser.jobs.get(input)?;
+    preparser.shared.codes[i].lock().unwrap().clone()
+}
+
+/// Rust-only (performance divergence): takes any `SimpleDependencyInfo` precomputed by a
+/// `start_early` worker for `input`.
+pub(crate) fn take_dep_info(
+    compiler: &AbstractCompiler,
+    input: &CompilerInput,
+) -> Option<PrebuiltDepInfo> {
+    if unified_preparse_mode() == UnifiedPreparseMode::Off {
+        return None;
+    }
+    let preparser = compiler.preparser.as_ref()?;
+    let &i = preparser.jobs.get(input)?;
+    preparser.shared.dep_slots[i].lock().unwrap().take()
+}
+
+/// Rust-only (performance divergence): takes the preparsed AST AND its decoded `JsString` for
+/// `input` when the `SourceFile` has no in-memory code and the worker loaded it uncached,
+/// avoiding a second disk read, second UTF-16 decode, and O(N) string compare.
+pub(crate) fn take_unified(
+    compiler: &mut AbstractCompiler,
+    input: &CompilerInput,
+    config: &Config,
+) -> Option<(ParseResult, Vec<JSError>, JsString, bool)> {
+    if unified_preparse_mode() == UnifiedPreparseMode::Off {
+        return None;
+    }
+    let wants_srcinfo = compiler_wants_srcinfo(compiler);
+    let preparser = compiler.preparser.as_ref()?;
+    let i = *preparser.jobs.get(input)?;
+    let job = &preparser.shared.jobs[i];
+    let kind = StaticSourceFile::get_kind(input.get_source_file());
+    if job.config != *config || job.kind != kind {
+        return None;
+    }
+    let (slot, ready) = &preparser.shared.slots[i];
+    let mut slot = slot.lock().unwrap();
+    while matches!(*slot, Slot::Parsing) {
+        slot = ready.wait(slot).unwrap();
+    }
+    match &*slot {
+        Slot::Parsed(Some(preparsed)) => {
+            if !preparsed.from_uncached_load
+                || preparsed.code.as_units().first() == Some(&0xfeff)
+                || (preparsed.srcinfo_annotated && !wants_srcinfo)
+            {
+                // Leave the slot intact for the normal `read_source()` + `take()` path.
+                return None;
+            }
+        }
+        Slot::Waiting => {
+            // No worker started it yet; claim it so a worker doesn't race the main thread.
+            *slot = Slot::Taken;
+            return None;
+        }
+        Slot::Parsed(None) | Slot::Taken | Slot::Parsing => return None,
+    }
+    let Slot::Parsed(Some(preparsed)) = std::mem::replace(&mut *slot, Slot::Taken) else {
+        unreachable!();
+    };
+    drop(slot);
+    *preparser.shared.codes[i].lock().unwrap() = None;
+    let map = compiler.ast.append_preparsed(preparsed.ast);
+    let mut result = preparsed.result;
+    result.ast = result.ast.map(|root| map.map(root));
+    Some((
+        result,
+        preparsed.errors,
+        preparsed.code,
+        preparsed.srcinfo_annotated,
+    ))
 }
 
 /// The preparsed AST of `input`, moved into the compiler's arena, with the errors its parse
@@ -889,7 +1266,8 @@ pub(crate) fn take(
     input: &CompilerInput,
     config: &Config,
     code: &JsString,
-) -> Option<(ParseResult, Vec<JSError>)> {
+) -> Option<(ParseResult, Vec<JSError>, bool)> {
+    let wants_srcinfo = compiler_wants_srcinfo(compiler);
     let preparser = compiler.preparser.as_ref()?;
     let i = *preparser.jobs.get(input)?;
     let job = &preparser.shared.jobs[i];
@@ -907,14 +1285,17 @@ pub(crate) fn take(
         return None;
     };
     drop(slot);
+    *preparser.shared.codes[i].lock().unwrap() = None;
     let preparsed = preparsed?;
-    if preparsed.code != *code {
+    if (!preparsed.code.ptr_eq(code) && preparsed.code != *code)
+        || (preparsed.srcinfo_annotated && !wants_srcinfo)
+    {
         return None;
     }
     let map = compiler.ast.append_preparsed(preparsed.ast);
     let mut result = preparsed.result;
     result.ast = result.ast.map(|root| map.map(root));
-    Some((result, preparsed.errors))
+    Some((result, preparsed.errors, preparsed.srcinfo_annotated))
 }
 
 /// A panic on a worker only means that the compiler parses that input itself (and meets the
@@ -999,7 +1380,7 @@ mod tests {
             let i = queue.next(&stop).unwrap();
             queue.follow(
                 jobs[i].input.get_name(),
-                &parse(&jobs[i], &mut configs).unwrap(),
+                &parse(&jobs[i], &mut configs, false, None, None, None).unwrap(),
             );
         }
         let state = queue.state.lock().unwrap();
@@ -1015,7 +1396,7 @@ mod tests {
         let config = compiler.get_parser_config(ConfigContext::DEFAULT);
         let job = job(&config, "input.js", "var oldCode;");
         let input = job.input.clone();
-        let parsed = parse(&job, &mut Vec::new()).unwrap();
+        let parsed = parse(&job, &mut Vec::new(), false, None, None, None).unwrap();
         compiler.preparser = Some(Preparser {
             shared: Arc::new(Shared {
                 jobs: vec![job],
@@ -1027,6 +1408,10 @@ mod tests {
                     Mutex::new(Slot::Parsed(Some(Box::new(parsed)))),
                     Condvar::new(),
                 )],
+                codes: vec![Mutex::new(None)],
+                dep_slots: vec![Mutex::new(None)],
+                annotate_source_info: false,
+                regex_dep_loader: None,
             }),
             jobs: [(input.clone(), 0)].into_iter().collect(),
             workers: Vec::new(),
