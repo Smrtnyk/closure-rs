@@ -22,7 +22,7 @@ use super::malformed_typed_ast_exception::{DebugParam, MalformedTypedAstExceptio
 use super::string_pool::StringPool;
 use super::type_pointers::{OFFSET_TO_AXIOMATIC_COLOR, TypePointers};
 use super::types_proto::{TypePool, TypeProto, TypeProtoKindCase};
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::jscomp_base::tri::Tri;
 use closure_rhino::jscomp_colors::color::Color;
@@ -108,7 +108,7 @@ pub fn default_type_pool() -> Arc<TypePool> {
 ///
 /// A view of the pool based on one of the input shards.
 pub struct ShardView {
-    trimmed_offset_to_id: Vec<ColorId>,
+    trimmed_offset_to_id: Arc<[ColorId]>,
 
     // Fields only present before/while the ColorPool is being built. Null afterwards.
     pools: Mutex<Option<(Arc<TypePool>, ShardStrings)>>,
@@ -122,7 +122,7 @@ impl ShardView {
     fn new(
         type_pool: Arc<TypePool>,
         string_pool: ShardStrings,
-        trimmed_offset_to_id: Vec<ColorId>,
+        trimmed_offset_to_id: Arc<[ColorId]>,
     ) -> Self {
         Self {
             trimmed_offset_to_id,
@@ -288,19 +288,40 @@ impl Builder {
         ids: Vec<ColorId>,
         strings: Vec<JsString>,
     ) -> Arc<ShardView> {
-        debug_assert_eq!(ids, create_trimmed_offset_to_id(&type_pool));
+        debug_assert_eq!(
+            ids.as_slice(),
+            create_trimmed_offset_to_id(&type_pool).as_ref()
+        );
         self.register_shard(
             Arc::new(type_pool),
             ShardStrings::Interned(strings.into()),
-            |_| ids,
+            |_| Arc::from(ids),
         )
+    }
+
+    /// Rust-only (performance divergence): register an immutable shard whose `trimmed_offset_to_id`
+    /// table has already been computed and validated once (e.g. cached `runtime_libs.typedast`),
+    /// avoiding repeated per-compile validation and ID hashing.
+    pub(super) fn add_prevalidated_shard(
+        &mut self,
+        type_pool: Arc<TypePool>,
+        string_pool: Arc<StringPool>,
+        trimmed_offset_to_id: Arc<[ColorId]>,
+    ) -> Arc<ShardView> {
+        debug_assert_eq!(
+            trimmed_offset_to_id.as_ref(),
+            create_trimmed_offset_to_id(&type_pool).as_ref()
+        );
+        self.register_shard(type_pool, ShardStrings::Serialized(string_pool), |_| {
+            trimmed_offset_to_id
+        })
     }
 
     fn register_shard(
         &mut self,
         type_pool: Arc<TypePool>,
         string_pool: ShardStrings,
-        color_ids: impl FnOnce(&TypePool) -> Vec<ColorId>,
+        color_ids: impl FnOnce(&TypePool) -> Arc<[ColorId]>,
     ) -> Arc<ShardView> {
         check_state!(!self.has_proto_rows, "build has already been called");
 
@@ -345,7 +366,7 @@ impl Builder {
         let mut copy = Self::new();
         for (type_pool, view) in self.proto_to_shard.values() {
             let (_, strings) = view.pools();
-            let ids = view.trimmed_offset_to_id.clone();
+            let ids = Arc::clone(&view.trimmed_offset_to_id);
             copy.register_shard(type_pool.clone(), strings, |_| ids);
         }
         copy
@@ -411,23 +432,27 @@ impl Builder {
         let direct_count = direct.color_ids.len();
         let total_direct_len = axiomatic_len + direct_count;
 
-        let mut runtime_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
-        let mut required_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
-        for (trimmed, &id) in direct.color_ids.iter().enumerate() {
-            let ptr = axiomatic_len + trimmed;
-            if runtime_rows.contains_key(&id) {
-                runtime_to_direct.insert(id, ptr);
-            }
-            if color_registry::REQUIRED_IDS.contains(&id) {
-                required_to_direct.insert(id, ptr);
-            }
-        }
-
         let mut direct_colors: Vec<Option<Color>> = vec![None; total_direct_len];
+        // State: 0 = unvisited direct-only, 1 = visiting direct-only, 2 = resolved,
+        //        3 = overlaps `runtime_rows` (must resolve via `resolve_runtime`).
         let mut direct_state: Vec<u8> = vec![0; total_direct_len];
         for (i, color) in OFFSET_TO_AXIOMATIC_COLOR.iter().enumerate() {
             direct_colors[i] = Some(color.clone());
             direct_state[i] = 2;
+        }
+
+        let mut runtime_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
+        let mut required_to_direct: LookupMap<ColorId, usize> = LookupMap::default();
+        let has_runtime_rows = !runtime_rows.is_empty();
+        for (trimmed, &id) in direct.color_ids.iter().enumerate() {
+            let ptr = axiomatic_len + trimmed;
+            if has_runtime_rows && runtime_rows.contains_key(&id) {
+                runtime_to_direct.insert(id, ptr);
+                direct_state[ptr] = 3;
+            }
+            if color_registry::REQUIRED_IDS.contains(&id) {
+                required_to_direct.insert(id, ptr);
+            }
         }
         let mut direct_specs: Vec<Option<DirectTypeSpec>> =
             direct.specs.into_iter().map(Some).collect();
@@ -450,14 +475,15 @@ impl Builder {
                 }
                 let trimmed = ptr - self.axiomatic_len;
                 let id = self.direct_color_ids[trimmed];
-                if self.runtime_rows.contains_key(&id) {
-                    return self.resolve_runtime(id);
-                }
-                if self.direct_state[ptr] == 1 {
-                    MalformedTypedAstException::new(format!(
-                        "Cyclic Color structure detected: [{{{id}}}]"
-                    ))
-                    .throw();
+                match self.direct_state[ptr] {
+                    3 => return self.resolve_runtime(id),
+                    1 => {
+                        MalformedTypedAstException::new(format!(
+                            "Cyclic Color structure detected: [{{{id}}}]"
+                        ))
+                        .throw();
+                    }
+                    _ => {}
                 }
                 self.direct_state[ptr] = 1;
                 let spec = self.direct_specs[trimmed].take().expect("spec taken once");
@@ -984,9 +1010,15 @@ impl Builder {
     }
 }
 
+/// Rust-only: shared entrypoint for precomputing and validating a shard's `trimmed_offset_to_id`
+/// table once (used by cached `runtime_libs.typedast`).
+pub(super) fn compute_trimmed_offset_to_id(type_pool: &TypePool) -> Arc<[ColorId]> {
+    create_trimmed_offset_to_id(type_pool)
+}
+
 // port: ColorPool#createTrimmedOffsetToId
 #[allow(clippy::needless_range_loop)] // Java index loops over ids
-fn create_trimmed_offset_to_id(type_pool: &TypePool) -> Vec<ColorId> {
+fn create_trimmed_offset_to_id(type_pool: &TypePool) -> Arc<[ColorId]> {
     let mut ids: Vec<Option<ColorId>> = vec![None; type_pool.get_type_count() as usize];
 
     for i in 0..ids.len() {
@@ -1011,7 +1043,7 @@ fn create_trimmed_offset_to_id(type_pool: &TypePool) -> Vec<ColorId> {
         }
     }
 
-    let mut seen_ids: IndexSet<ColorId> = IndexSet::<_>::default();
+    let mut seen_ids: LookupSet<ColorId> = LookupSet::with_capacity(ids.len());
     for (i, id) in ids.iter().enumerate() {
         let proto = type_pool.get_type(i as i32);
         MalformedTypedAstException::check_well_formed_with_param(

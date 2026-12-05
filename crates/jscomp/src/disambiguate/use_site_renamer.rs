@@ -115,6 +115,35 @@ impl<'a, C: AstContext + ?Sized> UseSiteRenamer<'a, C> {
         self.renaming_index.clone()
     }
 
+    /// Rust-only (verification): computes the exact `(site, new_name)` mutations that
+    /// [`Self::rename_uses`] would perform for `prop`, without modifying the AST.
+    pub(super) fn plan_renames(
+        ast: &closure_rhino::node::Ast,
+        arena: &mut DisambiguateArena,
+        prop: PropertyClusteringId,
+        out: &mut Vec<(NodeId, JsString)>,
+    ) {
+        if prop.is_invalidated(arena) {
+            return;
+        }
+        let cluster_names = Self::create_all_cluster_names(arena, prop);
+        if cluster_names.len() <= 1 {
+            return;
+        }
+        let use_sites = prop
+            .get_use_sites(arena)
+            .iter()
+            .map(|(site, flat)| (*site, *flat))
+            .collect::<Vec<_>>();
+        for (site, usage_value) in use_sites {
+            let flat_rep = prop.get_clusters_mut(arena).find(&usage_value);
+            let new_name = cluster_names.get(&flat_rep);
+            if new_name != Some(&site.get_string(ast)) {
+                out.push((site, new_name.unwrap().clone()));
+            }
+        }
+    }
+
     /// Creates a unique name for each cluster in {@code prop} and maps it to the cluster
     /// representative.
     // port: UseSiteRenamer#createAllClusterNames
