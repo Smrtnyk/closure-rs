@@ -39,7 +39,7 @@ use crate::{
     invocation_template_type_matcher::InvocationTemplateTypeMatcher,
     js_error::JSError,
     js_iterables::JsIterables,
-    linked_flow_scope::{FlowScopeJoinOp, LinkedFlowScope},
+    linked_flow_scope::{CowFlowScopeMode, FlowScopeJoinOp, LinkedFlowScope, cow_flow_scope_mode},
     module_import_resolver::ModuleImportResolver,
     modules::{export::Export, module::Module, module_metadata_map::ModuleType},
     node_util::NodeUtil,
@@ -57,7 +57,7 @@ use closure_jstype::{
     js_type_class::JSTypeClass,
     object_type,
     prelude::{EnumElementType, FunctionType, JSType, ObjectType, TemplateType, UnionType},
-    property::PropertyKey,
+    property::{Property, PropertyKey},
     rhino::js_type_expression::JSTypeExpressionExt,
     template_type_replacer::TemplateTypeReplacer,
 };
@@ -76,8 +76,10 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-/// Java's `FlowScope` value.
-type FS = Arc<dyn FlowScope>;
+/// Rust-only (performance divergence): concrete `Arc<LinkedFlowScope>` lattice instead of
+/// `Arc<dyn FlowScope>`, eliminating trait-object fat pointers, dynamic dispatch, and `Any`
+/// downcasts across `DataFlowAnalysis` and `TypeInference`.
+type FS = Arc<LinkedFlowScope>;
 /// The lattice element of TypeInference (Java's `FlowScope`).
 pub type FlowScopeLattice = FS;
 
@@ -92,23 +94,17 @@ pub static REASSIGN_CLASS_PROTOTYPE: LazyLock<DiagnosticType> = LazyLock::new(||
 // port: TypeInference#GOOG_REQUIREDYNAMIC_NAME
 const GOOG_REQUIREDYNAMIC_NAME: &str = "goog.requireDynamic";
 
-/// Rust-only: Java's `==` on FlowScope objects (data pointer identity).
+/// Rust-only: Java's `==` on FlowScope objects (pointer identity).
+#[inline]
 fn same_scope(a: &FS, b: &FS) -> bool {
-    std::ptr::eq(
-        Arc::as_ptr(a) as *const () as *const u8,
-        Arc::as_ptr(b) as *const () as *const u8,
-    )
+    Arc::ptr_eq(a, b)
 }
 
 /// Rust-only: `LinkedFlowScope#equals` for the DataFlowAnalysis lattice comparison.
 impl LatticeEquals for FS {
+    #[inline]
     fn lattice_equals(&self, compiler: &mut AbstractCompiler, other: &Self) -> bool {
-        let linked = self
-            .as_ref()
-            .as_any()
-            .downcast_ref::<LinkedFlowScope>()
-            .unwrap_or_else(|| panic!("ClassCastException"));
-        linked.equals(compiler, other.as_ref())
+        self.equals_linked(compiler, other)
     }
 }
 
@@ -131,11 +127,13 @@ impl Annotation for FS {
 
 /// Rust-only: `LinkedFlowScope.FlowScopeJoinOp` as cfg's `FlowJoiner`.
 impl FlowJoiner<FS> for FlowScopeJoinOp {
+    #[inline]
     fn join_flow(&mut self, compiler: &mut AbstractCompiler, input: FS) {
-        FlowScopeJoinOp::join_flow(self, compiler, input)
+        FlowScopeJoinOp::join_linked(self, compiler, input)
     }
+    #[inline]
     fn finish(self: Box<Self>) -> FS {
-        check_not_null!(FlowScopeJoinOp::finish(*self))
+        check_not_null!(FlowScopeJoinOp::finish_linked(*self))
     }
 }
 
@@ -310,10 +308,65 @@ struct InferenceTransfer<'a> {
     /// Rust-only (performance divergence): per ES module scope, the export namespace update state
     /// and the `VarWatch` epoch after that (`update_module_scope`).
     module_exports: LookupMap<TypedScope, UpdatedModuleExports>,
+    /// Rust-only (performance divergence): for global-scope inference, root names (before the
+    /// first `.`) of any global `TypedVar` whose name contains `".prototype."`, plus the global
+    /// scope's var count at collection time so `get_property_type` and linear extern inference can
+    /// skip allocating `"Foo.prototype.<prop>"` and probing `global_scope` when no such var exists.
+    global_var_count: i32,
+    proto_qvar_roots: LookupSet<JsString>,
 
     // For convenience
     unknown_type: TypeId,
     number_addition_supertype: TypeId,
+}
+
+/// Rust-only (performance divergence): single-entry cache for consecutive `Foo.prototype.<prop>`
+/// and `Foo.prototype.<prop> = function(...) {}` statements in linear extern scripts.
+struct CachedExternProto {
+    root_name: JsString,
+    root_type: TypeId,
+    proto_type: TypeId,
+    proto_obj: TypeId,
+    proto_has_templates: bool,
+}
+
+static PROTOTYPE_JS_STRING: LazyLock<JsString> = LazyLock::new(|| JsString::from("prototype"));
+
+const PROTO_DOT_UNITS: &[u16] = &[
+    b'.' as u16,
+    b'p' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b't' as u16,
+    b'o' as u16,
+    b't' as u16,
+    b'y' as u16,
+    b'p' as u16,
+    b'e' as u16,
+    b'.' as u16,
+];
+
+fn collect_proto_qvar_roots(
+    compiler: &AbstractCompiler,
+    global_scope: TypedScope,
+) -> (i32, LookupSet<JsString>) {
+    let vars = &global_scope.data(compiler).abstract_scope.vars;
+    let count = vars.len() as i32;
+    let mut roots = LookupSet::default();
+    for (name, _) in vars.iter() {
+        let units = name.as_units();
+        if units.len() <= PROTO_DOT_UNITS.len() {
+            continue;
+        }
+        if let Some(first_dot) = units.iter().position(|&u| u == u16::from(b'.'))
+            && units[first_dot..]
+                .windows(PROTO_DOT_UNITS.len())
+                .any(|w| w == PROTO_DOT_UNITS)
+        {
+            roots.insert(JsString::from_slice(&units[..first_dot]));
+        }
+    }
+    (count, roots)
 }
 
 impl<'a> TypeInference<'a> {
@@ -474,6 +527,11 @@ impl<'a> InferenceTransfer<'a> {
 
         let root = syntactic_scope.get_root_node(compiler);
         let container_scope_is_global = syntactic_scope.is_global(compiler);
+        let (global_var_count, proto_qvar_roots) = if container_scope_is_global {
+            collect_proto_qvar_roots(compiler, syntactic_scope)
+        } else {
+            (0, LookupSet::default())
+        };
         let bottom = TypedScope::create_lattice_bottom(compiler, root);
         let bottom_scope: FS = LinkedFlowScope::create_entry_lattice(bottom);
         Self {
@@ -491,6 +549,8 @@ impl<'a> InferenceTransfer<'a> {
             last_inferred_unbound_scope: None,
             module_imports: LookupMap::default(),
             module_exports: LookupMap::default(),
+            global_var_count,
+            proto_qvar_roots,
             unknown_type,
             number_addition_supertype,
         }
@@ -575,12 +635,259 @@ impl<'a> InferenceTransfer<'a> {
         }
 
         // This logic is not specific to ES modules.
-        let mut output = input.with_syntactic_scope(compiler, syntactic_block_scope);
+        let mut output = input.with_syntactic_scope_owned(compiler, syntactic_block_scope);
         output = self.infer_declaratively_unbound_vars_without_types(compiler, output);
         output = self.traverse(compiler, n, output);
 
         if module.is_some() {
             self.update_module_scope(compiler, n, module, syntactic_block_scope);
+        }
+        output
+    }
+
+    #[inline]
+    fn split_prototype_getprop(
+        compiler: &AbstractCompiler,
+        gp: NodeId,
+    ) -> Option<(NodeId, NodeId)> {
+        if gp.get_string_ref(compiler) == "prototype" {
+            return None;
+        }
+        let proto_gp = gp.get_first_child(compiler)?;
+        if !proto_gp.is_get_prop(compiler) || proto_gp.get_string_ref(compiler) != "prototype" {
+            return None;
+        }
+        let root_node = proto_gp.get_first_child(compiler)?;
+        if !root_node.is_name(compiler) || root_node.get_string_ref(compiler).is_empty() {
+            return None;
+        }
+        Some((proto_gp, root_node))
+    }
+
+    fn resolve_cached_extern_proto<'b>(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        cached: &'b mut Option<CachedExternProto>,
+        root_node: NodeId,
+        proto_gp: NodeId,
+        scope: &FS,
+    ) -> Option<&'b CachedExternProto> {
+        let same = cached
+            .as_ref()
+            .is_some_and(|c| c.root_name == *root_node.get_string_ref(compiler));
+        if same {
+            return cached.as_ref();
+        }
+        let root_name = root_node.get_string(compiler);
+        if self.proto_qvar_roots.contains(&root_name) || ImplicitVar::of(&root_name).is_some() {
+            return None;
+        }
+        let var = self.container_scope.get_var(compiler, &root_name)?;
+        if var.is_type_inferred(compiler) {
+            return None;
+        }
+        let root_type = var.get_type(compiler).unwrap_or(self.unknown_type);
+        {
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            if root_type.restrict_by_not_null_or_undefined(reg, ast) != root_type {
+                return None;
+            }
+        }
+        let proto_type = self.get_property_type(
+            compiler,
+            Some(root_type),
+            &PROTOTYPE_JS_STRING,
+            proto_gp,
+            scope,
+        );
+        let (proto_obj, proto_has_templates) = {
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            let restricted = proto_type.restrict_by_not_null_or_undefined(reg, ast);
+            let proto_obj = object_type::cast(reg, Some(restricted))?;
+            if proto_obj != proto_type
+                || proto_obj.get_type_class(reg) != JSTypeClass::PROTOTYPE_OBJECT
+                || proto_obj.is_templatized_type(reg)
+                || proto_obj.is_named_type(reg)
+            {
+                return None;
+            }
+            let proto_has_templates = !proto_obj.get_template_type_map(reg).is_empty();
+            (proto_obj, proto_has_templates)
+        };
+        *cached = Some(CachedExternProto {
+            root_name,
+            root_type,
+            proto_type,
+            proto_obj,
+            proto_has_templates,
+        });
+        cached.as_ref()
+    }
+
+    /// Rust-only (performance divergence): fast-paths consecutive `Foo.prototype.<prop>;` and
+    /// `Foo.prototype.<prop> = function(...) {};` declarations in linear extern scripts by
+    /// caching the resolved `(Foo, Foo.prototype)` pair and probing `proto_obj.get_own_slot`
+    /// once per statement instead of allocating `"Foo.prototype.<prop>"` strings and probing
+    /// `global_scope` / `PropertyMap` multiple times. Gated by `CLOSURE_RS_COW_FLOW_SCOPE`.
+    fn traverse_linear_extern_statements(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        statements: &[NodeId],
+        mut output: FS,
+    ) -> FS {
+        let verify = cow_flow_scope_mode() == CowFlowScopeMode::Verify;
+        let mut cached: Option<CachedExternProto> = None;
+        for &statement in statements {
+            if output.is_empty_overlay()
+                && statement.is_expr_result(compiler)
+                && self.container_scope.get_var_count(compiler) == self.global_var_count
+                && let Some(first) = statement.get_first_child(compiler)
+            {
+                if first.is_get_prop(compiler)
+                    && let Some((proto_gp, root_node)) =
+                        Self::split_prototype_getprop(compiler, first)
+                    && let Some(entry) = self.resolve_cached_extern_proto(
+                        compiler,
+                        &mut cached,
+                        root_node,
+                        proto_gp,
+                        &output,
+                    )
+                {
+                    let (root_ty, proto_ty, proto_obj, proto_has_templates) = (
+                        entry.root_type,
+                        entry.proto_type,
+                        entry.proto_obj,
+                        entry.proto_has_templates,
+                    );
+                    let prop_name = first.get_string(compiler);
+                    let slot_ty = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        proto_obj
+                            .get_own_slot(reg, ast, prop_name)
+                            .and_then(|slot| {
+                                let ty = slot.get_type(reg);
+                                if !ty.is_unknown_type(reg, ast)
+                                    && !(proto_has_templates && ty.has_any_template_types(reg, ast))
+                                {
+                                    Some(ty)
+                                } else {
+                                    None
+                                }
+                            })
+                    };
+                    if let Some(prop_ty) = slot_ty {
+                        if verify {
+                            let ref_out = self.traverse(compiler, statement, output.clone());
+                            assert_eq!(
+                                root_node.get_jstype(compiler),
+                                Some(root_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern proto root type mismatch"
+                            );
+                            assert_eq!(
+                                proto_gp.get_jstype(compiler),
+                                Some(proto_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern proto type mismatch"
+                            );
+                            assert_eq!(
+                                first.get_jstype(compiler),
+                                Some(prop_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern prop type mismatch"
+                            );
+                            assert!(
+                                ref_out.equals_linked(compiler, &output),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern proto flow scope mismatch"
+                            );
+                            output = ref_out;
+                        } else {
+                            root_node.set_jstype(compiler, Some(root_ty));
+                            proto_gp.set_jstype(compiler, Some(proto_ty));
+                            first.set_jstype(compiler, Some(prop_ty));
+                        }
+                        continue;
+                    }
+                } else if first.is_assign(compiler)
+                    && let Some(target) = first.get_first_child(compiler)
+                    && let Some(value) = first.get_last_child(compiler)
+                    && value.is_function(compiler)
+                    && target.is_get_prop(compiler)
+                    && let Some((proto_gp, root_node)) =
+                        Self::split_prototype_getprop(compiler, target)
+                    && let Some(entry) = self.resolve_cached_extern_proto(
+                        compiler,
+                        &mut cached,
+                        root_node,
+                        proto_gp,
+                        &output,
+                    )
+                {
+                    let (root_ty, proto_ty, proto_obj, proto_has_templates) = (
+                        entry.root_type,
+                        entry.proto_type,
+                        entry.proto_obj,
+                        entry.proto_has_templates,
+                    );
+                    let prop_name = target.get_string(compiler);
+                    let slot_ty = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        proto_obj
+                            .get_own_slot(reg, ast, prop_name)
+                            .and_then(|slot| {
+                                if slot.is_type_inferred(reg) {
+                                    return None;
+                                }
+                                let ty = slot.get_type(reg);
+                                if !ty.is_unknown_type(reg, ast)
+                                    && !ty.is_constructor(reg)
+                                    && !(proto_has_templates && ty.has_any_template_types(reg, ast))
+                                {
+                                    Some(ty)
+                                } else {
+                                    None
+                                }
+                            })
+                    };
+                    if slot_ty.is_some() {
+                        let assign_ty = self.get_js_type(compiler, value);
+                        if verify {
+                            let ref_out = self.traverse(compiler, statement, output.clone());
+                            assert_eq!(
+                                root_node.get_jstype(compiler),
+                                Some(root_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern assign root type mismatch"
+                            );
+                            assert_eq!(
+                                proto_gp.get_jstype(compiler),
+                                Some(proto_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern assign proto type mismatch"
+                            );
+                            assert_eq!(
+                                target.get_jstype(compiler),
+                                Some(assign_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern assign target type mismatch"
+                            );
+                            assert_eq!(
+                                first.get_jstype(compiler),
+                                Some(assign_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern assign expr type mismatch"
+                            );
+                            assert!(
+                                ref_out.equals_linked(compiler, &output),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern assign flow scope mismatch"
+                            );
+                            output = ref_out;
+                        } else {
+                            root_node.set_jstype(compiler, Some(root_ty));
+                            proto_gp.set_jstype(compiler, Some(proto_ty));
+                            target.set_jstype(compiler, Some(assign_ty));
+                            first.set_jstype(compiler, Some(assign_ty));
+                        }
+                        continue;
+                    }
+                }
+            }
+            cached = None;
+            output = self.traverse(compiler, statement, output);
         }
         output
     }
@@ -676,11 +983,29 @@ impl<'a> InferenceTransfer<'a> {
         }
     }
 
+    #[inline]
+    fn get_preciser_scope(
+        &self,
+        compiler: &mut AbstractCompiler,
+        condition: NodeId,
+        blind_scope: FS,
+        outcome: Outcome,
+    ) -> FS {
+        let dyn_scope: Arc<dyn FlowScope> = blind_scope;
+        let result = self
+            .reverse_interpreter
+            .get_preciser_scope_knowing_condition_outcome(compiler, condition, dyn_scope, outcome);
+        result
+            .as_any_arc()
+            .downcast::<LinkedFlowScope>()
+            .unwrap_or_else(|_| panic!("ClassCastException"))
+    }
+
     fn join(&self, compiler: &mut AbstractCompiler, left: FS, right: FS) -> FS {
         let mut joiner = FlowScopeJoinOp::new();
-        joiner.join_flow(compiler, left);
-        joiner.join_flow(compiler, right);
-        check_not_null!(joiner.finish())
+        joiner.join_linked(compiler, left);
+        joiner.join_linked(compiler, right);
+        check_not_null!(joiner.finish_linked())
     }
 
     // port: TypeInference#inferDeclarativelyUnboundVarsWithoutTypes
@@ -689,7 +1014,7 @@ impl<'a> InferenceTransfer<'a> {
         compiler: &mut AbstractCompiler,
         mut flow: FS,
     ) -> FS {
-        let scope = flow.get_declaration_scope(compiler);
+        let scope = flow.get_declaration_scope_linked();
         if self.last_inferred_unbound_scope == Some(scope) {
             return flow;
         }
@@ -706,7 +1031,7 @@ impl<'a> InferenceTransfer<'a> {
 
             let name = var.get_name(compiler);
             let void_type = self.get_native_type(compiler, JSTypeNative::VOID_TYPE);
-            flow = flow.infer_slot_type(compiler, &name, Some(void_type));
+            flow = flow.infer_slot_type_owned(compiler, &name, Some(void_type));
         }
         flow
     }
@@ -1230,7 +1555,7 @@ impl<'a> InferenceTransfer<'a> {
             }
             Token::ARRAYLIT => scope = self.traverse_array_literal(compiler, n, scope),
             Token::THIS => {
-                let t = scope.get_type_of_this(compiler);
+                let t = scope.get_type_of_this_linked(compiler);
                 n.set_jstype(compiler, t);
             }
             Token::ASSIGN_LSH
@@ -1366,7 +1691,7 @@ impl<'a> InferenceTransfer<'a> {
                     // Since it caused a few new, seemingly spurious, 'Bad type annotation' and
                     // 'unknown property type' warnings, and having it in TypeInference seems to
                     // work, we just do the lookup + resolution here.
-                    let declaration_scope = scope.get_declaration_scope(compiler);
+                    let declaration_scope = scope.get_declaration_scope_linked();
                     let static_scope = declaration_scope.as_static_typed_scope_arc(compiler);
                     let (reg, ast) = compiler.get_type_registry_and_ast();
                     let evaluated = info
@@ -1682,7 +2007,7 @@ impl<'a> InferenceTransfer<'a> {
                 }
             }
             Token::GETELEM | Token::GETPROP => {
-                let current_syntactic_scope = current_scope.get_declaration_scope(compiler);
+                let current_syntactic_scope = current_scope.get_declaration_scope_linked();
                 let slot = current_syntactic_scope.get_slot(compiler, "super").unwrap();
                 let slot_type = slot.get_type(compiler);
                 let reg = compiler.get_type_registry();
@@ -2027,7 +2352,7 @@ impl<'a> InferenceTransfer<'a> {
         if self.is_unflowable_opt(compiler, declared) {
             return scope;
         }
-        scope.infer_simple_slot_type(compiler, var_name, declared, Some(var_type))
+        scope.infer_simple_slot_type_owned(compiler, var_name, declared, Some(var_type))
     }
 
     /// Rust-only: whether `scope` is the container scope or a scope nested in it.
@@ -2083,9 +2408,7 @@ impl<'a> InferenceTransfer<'a> {
         scope: &FS,
         name: impl crate::scope::NameArg,
     ) -> Option<TypedVar> {
-        scope
-            .get_declaration_scope(compiler)
-            .get_var(compiler, name)
+        scope.get_declaration_scope_linked().get_var(compiler, name)
     }
 }
 
@@ -2117,8 +2440,17 @@ impl DataFlowAnalysis<NodeId, FS> for TypeInference<'_> {
         {
             // Rust-only (performance divergence): these unconditional statements all have
             // the script's global declaration scope. Its unbound vars were inferred on entry.
-            for &statement in statements {
-                output = self.transfer.traverse(compiler, statement, output);
+            if self.transfer.container_scope_is_global
+                && node.is_from_externs(compiler)
+                && cow_flow_scope_mode() != CowFlowScopeMode::Off
+            {
+                output = self
+                    .transfer
+                    .traverse_linear_extern_statements(compiler, statements, output);
+            } else {
+                for &statement in statements {
+                    output = self.transfer.traverse(compiler, statement, output);
+                }
             }
         }
         output
@@ -2229,8 +2561,7 @@ impl<'a> FlowBrancher<FS, TypeInference<'a>> for TypeInferenceFlowBrancher {
                         .as_mut()
                         .unwrap()
                         .get_outcome_flow_scope(ti, compiler, token, branch == Branch::ON_TRUE);
-                    let reverse_interpreter = Arc::clone(&ti.reverse_interpreter);
-                    return reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
+                    return ti.get_preciser_scope(
                         compiler,
                         condition,
                         outcome_scope,
@@ -2243,8 +2574,7 @@ impl<'a> FlowBrancher<FS, TypeInference<'a>> for TypeInferenceFlowBrancher {
                     self.condition_flow_scope =
                         Some(ti.traverse(compiler, condition, self.output.clone()));
                 }
-                let reverse_interpreter = Arc::clone(&ti.reverse_interpreter);
-                reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
+                ti.get_preciser_scope(
                     compiler,
                     condition,
                     self.condition_flow_scope.clone().unwrap(),
@@ -2513,7 +2843,7 @@ impl InferenceTransfer<'_> {
                         }
                     }
                     let safe_left_type = target_type.unwrap_or(self.unknown_type);
-                    scope = scope.infer_qualified_slot(
+                    scope = scope.infer_qualified_slot_owned(
                         compiler,
                         target,
                         &qualified_name,
@@ -2943,7 +3273,7 @@ impl InferenceTransfer<'_> {
             );
             type_ = Some(result_type);
         } else {
-            let (var, declaration) = scope.get_slot_with_declaration(compiler, &var_name);
+            let (var, declaration) = scope.get_slot_with_declaration_linked(compiler, &var_name);
             if let Some(var) = var {
                 // There are two situations where we don't want to use type information
                 // from the scope, even if we have it.
@@ -3210,11 +3540,11 @@ impl InferenceTransfer<'_> {
                         self.scope_creator.create_scope_for_node(compiler, member);
                     let computed_field_def_flow_scope = scope
                         .clone()
-                        .with_syntactic_scope(compiler, computed_field_def_typed_scope);
-                    let declaration_scope = scope.get_declaration_scope(compiler);
+                        .with_syntactic_scope_owned(compiler, computed_field_def_typed_scope);
+                    let declaration_scope = scope.get_declaration_scope_linked();
                     let rhs_scope = self
                         .traverse(compiler, rhs, computed_field_def_flow_scope)
-                        .with_syntactic_scope(compiler, declaration_scope);
+                        .with_syntactic_scope_owned(compiler, declaration_scope);
                     if member.is_static_member(compiler) {
                         return rhs_scope;
                     }
@@ -3367,7 +3697,7 @@ impl InferenceTransfer<'_> {
                         var.set_type(compiler, Some(new_type));
                     }
 
-                    scope = scope.infer_qualified_slot(
+                    scope = scope.infer_qualified_slot_owned(
                         compiler,
                         k,
                         &q_key_name,
@@ -3447,19 +3777,9 @@ impl InferenceTransfer<'_> {
         scope = self.traverse(compiler, condition, scope);
 
         // reverse abstract interpret the condition to produce two new scopes
-        let reverse_interpreter = Arc::clone(&self.reverse_interpreter);
-        let true_scope = reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
-            compiler,
-            condition,
-            scope.clone(),
-            Outcome::TRUE,
-        );
-        let false_scope = reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
-            compiler,
-            condition,
-            scope.clone(),
-            Outcome::FALSE,
-        );
+        let true_scope = self.get_preciser_scope(compiler, condition, scope.clone(), Outcome::TRUE);
+        let false_scope =
+            self.get_preciser_scope(compiler, condition, scope.clone(), Outcome::FALSE);
 
         // traverse the true node with the trueScope
         let _ = self.traverse(compiler, true_node, true_scope);
@@ -3494,13 +3814,7 @@ impl InferenceTransfer<'_> {
 
         scope = self.traverse(compiler, left, scope);
 
-        let reverse_interpreter = Arc::clone(&self.reverse_interpreter);
-        let right_scope = reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
-            compiler,
-            left,
-            scope.clone(),
-            Outcome::NULLISH,
-        );
+        let right_scope = self.get_preciser_scope(compiler, left, scope.clone(), Outcome::NULLISH);
 
         let scope_after_traverse_right = self.traverse(compiler, right, right_scope);
 
@@ -3682,13 +3996,7 @@ impl InferenceTransfer<'_> {
                 // Handle arbitrary expressions within the assert.
                 // e.g. given `assert(typeof x === 'string')`, the resulting scope will infer x to
                 // be a string.
-                let reverse_interpreter = Arc::clone(&self.reverse_interpreter);
-                scope = reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
-                    compiler,
-                    asserted_node,
-                    scope,
-                    Outcome::TRUE,
-                );
+                scope = self.get_preciser_scope(compiler, asserted_node, scope, Outcome::TRUE);
                 // Build the result of the assertExpression
                 let asserted_type = self.get_js_type(compiler, asserted_node);
                 let (reg, ast) = compiler.get_type_registry_and_ast();
@@ -3741,7 +4049,7 @@ impl InferenceTransfer<'_> {
                 .get_qualified_name(compiler)
                 .expect("NullPointerException");
             let node_type = self.get_js_type(compiler, node);
-            return scope.infer_qualified_slot(
+            return scope.infer_qualified_slot_owned(
                 compiler,
                 node,
                 &qualified_name,
@@ -4032,7 +4340,7 @@ impl InferenceTransfer<'_> {
             if type_.is_type_transformation(compiler.get_type_registry()) {
                 // Lazy initialization when the first type transformation is found
                 if ttl_obj.is_none() {
-                    let declaration_scope = scope.get_declaration_scope(compiler);
+                    let declaration_scope = scope.get_declaration_scope_linked();
                     ttl_obj = Some(TypeTransformation::new(
                         declaration_scope.as_static_typed_scope_arc(compiler),
                     ));
@@ -4085,7 +4393,7 @@ impl InferenceTransfer<'_> {
         }
 
         // Try to infer the template types
-        let type_of_this = scope.get_type_of_this(compiler);
+        let type_of_this = scope.get_type_of_this_linked(compiler);
         let bindings = {
             let (reg, ast) = compiler.get_type_registry_and_ast();
             InvocationTemplateTypeMatcher::new(reg, ast, fn_type, type_of_this, n).r#match()
@@ -4214,7 +4522,7 @@ impl InferenceTransfer<'_> {
                     Some(it.to_maybe_templatized_type(reg).unwrap().get_raw_type(reg));
             }
             // If necessary, templatized the instance type based on the the constructor parameters.
-            let type_of_this = scope.get_type_of_this(compiler);
+            let type_of_this = scope.get_type_of_this_linked(compiler);
             let (reg, ast) = compiler.get_type_registry_and_ast();
             let inferred_types =
                 InvocationTemplateTypeMatcher::new(reg, ast, ctor_fn_type, type_of_this, n)
@@ -4569,16 +4877,14 @@ impl InferenceTransfer<'_> {
             let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
             let union = reg.create_union_type(ast, &[void_type, opt_chain_type]);
             opt_chain.set_jstype(compiler, Some(union));
-            let reverse_interpreter = Arc::clone(&self.reverse_interpreter);
-            let unexecuted_scope = reverse_interpreter
-                .get_preciser_scope_knowing_condition_outcome(
-                    compiler,
-                    start_node,
-                    current_chain
-                        .unconditional_scope
-                        .expect("NullPointerException"),
-                    Outcome::NULLISH,
-                );
+            let unexecuted_scope = self.get_preciser_scope(
+                compiler,
+                start_node,
+                current_chain
+                    .unconditional_scope
+                    .expect("NullPointerException"),
+                Outcome::NULLISH,
+            );
             self.join(compiler, executed_scope, unexecuted_scope)
         }
     }
@@ -4665,30 +4971,42 @@ impl InferenceTransfer<'_> {
         let mut qualified_name: Option<JsString> = None;
         let mut cached_root_var: Option<Option<TypedVar>> = None;
         if is_qname {
-            let declaration_scope = scope.get_declaration_scope(compiler);
-            let may_have_slot = if scope.has_qualified_overlay() {
-                true
-            } else {
-                match root_token {
-                    Token::NAME => {
-                        let root_str = root_node.get_string(compiler);
-                        if ImplicitVar::of(&root_str).is_some() {
-                            true
-                        } else {
-                            let (has, root_var) =
-                                declaration_scope.may_have_qualified_name(compiler, &root_str);
-                            cached_root_var = Some(root_var);
-                            has
-                        }
+            let declaration_scope = scope.get_declaration_scope_linked();
+            let may_have_slot = match root_token {
+                Token::NAME => {
+                    let root_str = root_node.get_string(compiler);
+                    if scope.may_have_qualified_overlay_for_root_linked(&root_str)
+                        || ImplicitVar::of(&root_str).is_some()
+                    {
+                        true
+                    } else if self.container_scope_is_global
+                        && declaration_scope == self.container_scope
+                        && cow_flow_scope_mode() != CowFlowScopeMode::Off
+                        && declaration_scope.get_var_count(compiler) == self.global_var_count
+                        && !self.proto_qvar_roots.contains(&root_str)
+                        && n.get_first_child(compiler).is_some_and(|parent| {
+                            parent.is_get_prop(compiler)
+                                && parent.get_string_ref(compiler) == "prototype"
+                        })
+                    {
+                        false
+                    } else {
+                        let (has, root_var) =
+                            declaration_scope.may_have_qualified_name(compiler, &root_str);
+                        cached_root_var = Some(root_var);
+                        has
                     }
-                    Token::THIS => declaration_scope.may_have_this_qualified_name(compiler),
-                    _ => true,
                 }
+                Token::THIS => {
+                    scope.may_have_qualified_overlay_for_this_linked()
+                        || declaration_scope.may_have_this_qualified_name(compiler)
+                }
+                _ => true,
             };
             if may_have_slot {
                 qualified_name = n.get_qualified_name(compiler);
                 let (var, declaration) = match &qualified_name {
-                    Some(name) => scope.get_slot_with_declaration(compiler, name),
+                    Some(name) => scope.get_slot_with_declaration_linked(compiler, name),
                     None => (None, None),
                 };
                 if let Some(var) = var {
@@ -4745,7 +5063,7 @@ impl InferenceTransfer<'_> {
                             Some(v) => v,
                             None => {
                                 scope
-                                    .get_declaration_scope(compiler)
+                                    .get_declaration_scope_linked()
                                     .may_have_qualified_name(compiler, &root_str)
                                     .1
                             }
@@ -4767,7 +5085,7 @@ impl InferenceTransfer<'_> {
                         true
                     } else {
                         let this_type = scope
-                            .get_declaration_scope(compiler)
+                            .get_declaration_scope_linked()
                             .get_type_of_this(compiler);
                         this_type.is_some_and(|t| {
                             let (reg, ast) = compiler.get_type_registry_and_ast();
@@ -4792,7 +5110,7 @@ impl InferenceTransfer<'_> {
                     qualified_name.or_else(|| n.get_qualified_name(compiler))
             {
                 // If we find this node in the registry, then we can infer its type.
-                let declaration_scope = scope.get_declaration_scope(compiler);
+                let declaration_scope = scope.get_declaration_scope_linked();
                 let view = declaration_scope.as_static_typed_scope(compiler);
                 let (reg, ast) = compiler.get_type_registry_and_ast();
                 let found = reg.get_type(ast, Some(view), qualified_name);
@@ -4889,8 +5207,7 @@ impl InferenceTransfer<'_> {
         let left_token = left.get_token(compiler);
         let outcome_scope =
             left_outcome.get_outcome_flow_scope(self, compiler, left_token, n_is_and);
-        let reverse_interpreter = Arc::clone(&self.reverse_interpreter);
-        let right_scope = reverse_interpreter.get_preciser_scope_knowing_condition_outcome(
+        let right_scope = self.get_preciser_scope(
             compiler,
             left,
             outcome_scope,

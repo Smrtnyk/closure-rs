@@ -33,7 +33,56 @@ use closure_jstype::{TypeId, prelude::JSType};
 use closure_rhino::{
     check_not_null, hamt_pmap::HamtPMap, js_string::JsString, jsdoc_info::JSDocInfo, node::NodeId,
 };
-use std::{any::Any, sync::Arc};
+use std::{
+    any::Any,
+    sync::{Arc, LazyLock},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CowFlowScopeMode {
+    On,
+    Off,
+    Verify,
+}
+
+/// Rust-only (performance divergence): gates copy-on-write `LinkedFlowScope` and `HamtPMap`
+/// in-place updates (`CLOSURE_RS_COW_FLOW_SCOPE=off|verify`, default on).
+static COW_FLOW_SCOPE_MODE: LazyLock<CowFlowScopeMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_COW_FLOW_SCOPE").as_deref() {
+            Ok("off") => CowFlowScopeMode::Off,
+            Ok("verify") => CowFlowScopeMode::Verify,
+            _ => CowFlowScopeMode::On,
+        },
+    );
+
+#[inline]
+pub(crate) fn cow_flow_scope_mode() -> CowFlowScopeMode {
+    *COW_FLOW_SCOPE_MODE
+}
+
+#[inline]
+const fn root_mask_for_units(units: &[u16]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < units.len() {
+        h = (h ^ (units[i] as u64)).wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    1u64 << ((h ^ (h >> 32)) & 63)
+}
+
+const THIS_ROOT_MASK: u64 =
+    root_mask_for_units(&[b't' as u16, b'h' as u16, b'i' as u16, b's' as u16]);
+
+#[inline]
+fn qualified_root_mask(symbol: &JsString) -> u64 {
+    let units = symbol.as_units();
+    match units.iter().position(|&u| u == u16::from(b'.')) {
+        Some(dot) => root_mask_for_units(&units[..dot]),
+        None => 0,
+    }
+}
 
 /// Rust-only (performance divergence): overlay slot map for one syntactic scope, storing
 /// `Option<TypeId>` directly by value (instead of `Arc<OverlaySlot>`) inside `HamtPMap` and
@@ -48,9 +97,10 @@ pub struct LinkedFlowScope {
     function_scope: TypedScope,
     // The TypedScope for the block that this flow scope is defined for.
     syntactic_scope: TypedScope,
-    /// Rust-only (performance divergence): conservative summary of whether any overlay scope in
-    /// `scopes` contains a qualified (dotted) slot name.
-    has_qualified_overlay: bool,
+    /// Rust-only (performance divergence): conservative 64-bit Bloom mask of root prefixes
+    /// (before the first `.`) of qualified slot names present in `scopes`. `0` means no qualified
+    /// overlay slots exist.
+    qualified_overlay_roots: u64,
 }
 
 impl LinkedFlowScope {
@@ -63,14 +113,18 @@ impl LinkedFlowScope {
         scopes: HamtPMap<TypedScope, SlotMap>,
         syntactic_scope: TypedScope,
         function_scope: TypedScope,
-        has_qualified_overlay: bool,
+        qualified_overlay_roots: u64,
     ) -> Self {
-        let has_qualified_overlay = has_qualified_overlay && !scopes.is_empty();
+        let qualified_overlay_roots = if scopes.is_empty() {
+            0
+        } else {
+            qualified_overlay_roots
+        };
         Self {
             scopes,
             syntactic_scope,
             function_scope,
-            has_qualified_overlay,
+            qualified_overlay_roots,
         }
     }
 
@@ -84,7 +138,7 @@ impl LinkedFlowScope {
         compiler: &AbstractCompiler,
         scope: TypedScope,
     ) -> HamtPMap<TypedScope, SlotMap> {
-        if self.scopes.is_empty() {
+        if self.scopes.is_empty() || self.syntactic_scope == scope {
             return self.scopes.clone();
         }
         let mut this_scope = Some(self.syntactic_scope);
@@ -109,6 +163,41 @@ impl LinkedFlowScope {
         result
     }
 
+    fn deep_clone(&self) -> Self {
+        let scopes = self
+            .scopes
+            .deep_clone_with(&mut |slots| slots.deep_clone_with(&mut |t| *t));
+        Self {
+            scopes,
+            function_scope: self.function_scope,
+            syntactic_scope: self.syntactic_scope,
+            qualified_overlay_roots: self.qualified_overlay_roots,
+        }
+    }
+
+    fn assert_cow_matches(&self, expected: &Self, op: &str) {
+        assert_eq!(
+            self.syntactic_scope, expected.syntactic_scope,
+            "CLOSURE_RS_COW_FLOW_SCOPE=verify ({op}): syntactic_scope mismatch"
+        );
+        assert_eq!(
+            self.function_scope, expected.function_scope,
+            "CLOSURE_RS_COW_FLOW_SCOPE=verify ({op}): function_scope mismatch"
+        );
+        assert_eq!(
+            self.qualified_overlay_roots, expected.qualified_overlay_roots,
+            "CLOSURE_RS_COW_FLOW_SCOPE=verify ({op}): qualified_overlay_roots mismatch"
+        );
+        self.scopes.assert_invariants();
+        assert!(
+            self.scopes.equivalent(&expected.scopes, |a, b| {
+                a.assert_invariants();
+                a.equivalent(b, |x, y| x == y)
+            }),
+            "CLOSURE_RS_COW_FLOW_SCOPE=verify ({op}): scopes mismatch"
+        );
+    }
+
     // port: LinkedFlowScope#flowsFromBottom
     /// Whether this flows from a bottom scope.
     fn flows_from_bottom(&self, compiler: &AbstractCompiler) -> bool {
@@ -118,7 +207,7 @@ impl LinkedFlowScope {
     // port: LinkedFlowScope#createEntryLattice
     /// Creates an entry lattice for the flow.
     pub fn create_entry_lattice(scope: TypedScope) -> Arc<LinkedFlowScope> {
-        Arc::new(Self::new(HamtPMap::empty(), scope, scope, false))
+        Arc::new(Self::new(HamtPMap::empty(), scope, scope, 0))
     }
 
     // port: LinkedFlowScope#getOverlayScopeForName
@@ -130,15 +219,20 @@ impl LinkedFlowScope {
         scope.unwrap_or(self.function_scope)
     }
 
-    /// The rest of `inferSlotType` once the overlay scope of `symbol` is known.
-    fn infer_slot_type_in(
+    fn infer_slot_type_in_persistent(
         self: Arc<Self>,
         scope: TypedScope,
         symbol: &JsString,
         type_: Option<TypeId>,
-    ) -> Arc<dyn FlowScope> {
+    ) -> Arc<Self> {
         let new_slots = match self.scopes.get(&scope) {
-            Some(slots) => slots.plus(symbol.clone(), type_),
+            Some(slots) => {
+                let updated = slots.plus_ref(symbol, type_);
+                if updated.ptr_eq(slots) {
+                    return self;
+                }
+                updated
+            }
             None => HamtPMap::empty().plus(symbol.clone(), type_),
         };
         // Aggressively remove empty scopes to maintain a reasonable equivalence.
@@ -148,16 +242,319 @@ impl LinkedFlowScope {
             self.scopes.minus(&scope)
         };
         if !new_scopes.ptr_eq(&self.scopes) {
-            let has_qualified =
-                self.has_qualified_overlay || symbol.as_units().contains(&u16::from(b'.'));
+            let qualified_roots = self.qualified_overlay_roots | qualified_root_mask(symbol);
             Arc::new(LinkedFlowScope::new(
                 new_scopes,
                 self.syntactic_scope,
                 self.function_scope,
-                has_qualified,
+                qualified_roots,
             ))
         } else {
             self
+        }
+    }
+
+    fn infer_slot_type_in_cow(
+        mut self: Arc<Self>,
+        scope: TypedScope,
+        symbol: &JsString,
+        type_: Option<TypeId>,
+    ) -> Arc<Self> {
+        if let Some(fs) = Arc::get_mut(&mut self) {
+            let changed = fs.scopes.upsert_in_place(scope, |existing| {
+                let mut slots = existing.unwrap_or_else(HamtPMap::empty);
+                let slot_changed = slots.plus_ref_in_place(symbol, type_);
+                (slots, slot_changed)
+            });
+            if changed {
+                fs.qualified_overlay_roots |= qualified_root_mask(symbol);
+            }
+            return self;
+        }
+        self.infer_slot_type_in_persistent(scope, symbol, type_)
+    }
+
+    /// Concrete owned `inferSlotType` once the overlay scope of `symbol` is known.
+    pub(crate) fn infer_slot_type_in_owned(
+        self: Arc<Self>,
+        scope: TypedScope,
+        symbol: &JsString,
+        type_: Option<TypeId>,
+    ) -> Arc<Self> {
+        match *COW_FLOW_SCOPE_MODE {
+            CowFlowScopeMode::On => self.infer_slot_type_in_cow(scope, symbol, type_),
+            CowFlowScopeMode::Off => self.infer_slot_type_in_persistent(scope, symbol, type_),
+            CowFlowScopeMode::Verify => {
+                let expected =
+                    Arc::new(self.deep_clone()).infer_slot_type_in_persistent(scope, symbol, type_);
+                let actual = self.infer_slot_type_in_cow(scope, symbol, type_);
+                actual.assert_cow_matches(&expected, "infer_slot_type_in");
+                actual
+            }
+        }
+    }
+
+    pub(crate) fn infer_slot_type_owned(
+        self: Arc<Self>,
+        compiler: &mut AbstractCompiler,
+        symbol: &JsString,
+        type_: Option<TypeId>,
+    ) -> Arc<Self> {
+        let scope = self.get_scope_for_name(compiler, symbol);
+        self.infer_slot_type_in_owned(scope, symbol, type_)
+    }
+
+    pub(crate) fn infer_simple_slot_type_owned(
+        self: Arc<Self>,
+        compiler: &mut AbstractCompiler,
+        symbol: &JsString,
+        declared: Option<TypedVar>,
+        type_: Option<TypeId>,
+    ) -> Arc<Self> {
+        // Rust-only (performance divergence): getOverlayScopeForName looks up the root of the
+        // name in the syntactic scope, which is the declaration scope the caller looked the
+        // (simple) name up in.
+        debug_assert!(!symbol.as_units().contains(&u16::from(b'.')));
+        let scope = declared.map_or(self.function_scope, |var| var.get_scope(compiler));
+        self.infer_slot_type_in_owned(scope, symbol, type_)
+    }
+
+    pub(crate) fn infer_qualified_slot_owned(
+        self: Arc<Self>,
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+        symbol: &JsString,
+        bottom_type: Option<TypeId>,
+        inferred_type: TypeId,
+        declared: bool,
+    ) -> Arc<Self> {
+        if self.function_scope.is_global(compiler) {
+            // Do not infer qualified names on the global scope.  Ideally these would be
+            // added to the scope by TypedScopeCreator, but if they are not, adding them
+            // here causes scaling problems (large projects can have tens of thousands of
+            // undeclared qualified names in the global scope) with no real benefit.
+            return self;
+        }
+        let mut v = self.syntactic_scope.get_var(compiler, symbol);
+        if v.is_none() && !self.function_scope.is_bottom(compiler) {
+            // NOTE(sdh): Qualified names are declared on scopes lazily via this method.
+            // The difficulty is that it's not always clear which scope they need to be
+            // defined on.  In particular, syntacticScope is wrong because it is often a
+            // nested block scope that is ignored when branches are joined; functionScope
+            // is also wrong because it could lead to ambiguity if the same root name is
+            // declared in multiple different blocks.  Instead, the qualified name is declared
+            // on the scope that owns the root, when possible. When the root is undeclared, the
+            // qualified name is declared in the global scope, as only global variables can be
+            // undeclared.
+            let root_var = self.syntactic_scope.get_var_of_root(compiler, symbol);
+            let root_scope = match root_var {
+                Some(root_var) => root_var.get_scope(compiler),
+                None => self.syntactic_scope.get_global_scope(compiler),
+            };
+            let input = NodeUtil::get_input_id(compiler, node)
+                .and_then(|input_id| compiler.get_input(&input_id).cloned());
+            v = Some(root_scope.declare(
+                compiler,
+                symbol.clone(),
+                Some(node),
+                bottom_type,
+                input,
+                !declared,
+            ));
+        }
+
+        let declared_type = v.and_then(|v| v.get_type(compiler));
+        if let Some(v) = v {
+            if !v.is_type_inferred(compiler) {
+                // Use the inferred type over the declared type only if the
+                // inferred type is a strict subtype of the declared type.
+                let (reg, ast) = compiler.get_type_registry_and_ast();
+                if declared_type.is_none()
+                    || !inferred_type.is_subtype_of(reg, ast, declared_type.unwrap())
+                    || declared_type
+                        .unwrap()
+                        .is_subtype_of(reg, ast, inferred_type)
+                    || inferred_type.equals(reg, ast, declared_type)
+                {
+                    return self;
+                }
+            } else if let Some(declared_type) = declared_type {
+                let (reg, ast) = compiler.get_type_registry_and_ast();
+                if !inferred_type.is_subtype_of(reg, ast, declared_type) {
+                    // If this inferred type is incompatible with another type previously
+                    // inferred and stored on the scope, then update the scope.
+                    let joined = declared_type.get_least_supertype(reg, ast, inferred_type);
+                    v.set_type(compiler, Some(joined));
+                }
+            }
+        }
+        self.infer_slot_type_owned(compiler, symbol, Some(inferred_type))
+    }
+
+    fn with_syntactic_scope_persistent(
+        self: Arc<Self>,
+        compiler: &AbstractCompiler,
+        scope: TypedScope,
+    ) -> Arc<Self> {
+        if scope != self.syntactic_scope {
+            Arc::new(LinkedFlowScope::new(
+                self.trim_scopes(compiler, scope),
+                scope,
+                self.function_scope,
+                self.qualified_overlay_roots,
+            ))
+        } else {
+            self
+        }
+    }
+
+    fn with_syntactic_scope_cow(
+        mut self: Arc<Self>,
+        compiler: &AbstractCompiler,
+        scope: TypedScope,
+    ) -> Arc<Self> {
+        if scope == self.syntactic_scope {
+            return self;
+        }
+        if let Some(fs) = Arc::get_mut(&mut self) {
+            if !fs.scopes.is_empty() {
+                let mut this_scope = Some(fs.syntactic_scope);
+                let mut that_scope = Some(scope);
+                let mut this_depth = fs.syntactic_scope.get_depth(compiler);
+                let mut that_depth = scope.get_depth(compiler);
+                while that_depth > this_depth {
+                    that_scope = check_not_null!(that_scope).get_parent(compiler);
+                    that_depth -= 1;
+                }
+                while this_depth > that_depth {
+                    fs.scopes.minus_in_place(&check_not_null!(this_scope));
+                    this_scope = check_not_null!(this_scope).get_parent(compiler);
+                    this_depth -= 1;
+                }
+                while this_scope != that_scope && this_scope.is_some() && that_scope.is_some() {
+                    fs.scopes.minus_in_place(&this_scope.unwrap());
+                    this_scope = this_scope.unwrap().get_parent(compiler);
+                    that_scope = that_scope.unwrap().get_parent(compiler);
+                }
+                if fs.scopes.is_empty() {
+                    fs.qualified_overlay_roots = 0;
+                }
+            }
+            fs.syntactic_scope = scope;
+            return self;
+        }
+        self.with_syntactic_scope_persistent(compiler, scope)
+    }
+
+    pub(crate) fn with_syntactic_scope_owned(
+        self: Arc<Self>,
+        compiler: &AbstractCompiler,
+        scope: TypedScope,
+    ) -> Arc<Self> {
+        if scope == self.syntactic_scope {
+            return self;
+        }
+        match *COW_FLOW_SCOPE_MODE {
+            CowFlowScopeMode::On => self.with_syntactic_scope_cow(compiler, scope),
+            CowFlowScopeMode::Off => self.with_syntactic_scope_persistent(compiler, scope),
+            CowFlowScopeMode::Verify => {
+                let expected =
+                    Arc::new(self.deep_clone()).with_syntactic_scope_persistent(compiler, scope);
+                let actual = self.with_syntactic_scope_cow(compiler, scope);
+                actual.assert_cow_matches(&expected, "with_syntactic_scope");
+                actual
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_declaration_scope_linked(&self) -> TypedScope {
+        self.syntactic_scope
+    }
+
+    #[inline]
+    pub(crate) fn get_type_of_this_linked(
+        &self,
+        compiler: &mut AbstractCompiler,
+    ) -> Option<TypeId> {
+        self.syntactic_scope.get_type_of_this(compiler)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_overlay(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_qualified_overlay_linked(&self) -> bool {
+        self.qualified_overlay_roots != 0
+    }
+
+    #[inline]
+    pub(crate) fn may_have_qualified_overlay_for_root_linked(&self, root: &JsString) -> bool {
+        self.qualified_overlay_roots != 0
+            && (self.qualified_overlay_roots & root_mask_for_units(root.as_units())) != 0
+    }
+
+    #[inline]
+    pub(crate) fn may_have_qualified_overlay_for_this_linked(&self) -> bool {
+        self.qualified_overlay_roots != 0 && (self.qualified_overlay_roots & THIS_ROOT_MASK) != 0
+    }
+
+    #[inline]
+    pub(crate) fn get_slot_linked(
+        &self,
+        compiler: &mut AbstractCompiler,
+        name: &JsString,
+    ) -> Option<FlowSlot> {
+        self.get_slot_with_declaration_linked(compiler, name).0
+    }
+
+    pub(crate) fn get_slot_with_declaration_linked(
+        &self,
+        compiler: &mut AbstractCompiler,
+        name: &JsString,
+    ) -> (Option<FlowSlot>, Option<TypedVar>) {
+        // Rust-only (performance divergence): reuse the live declaration that selected the
+        // overlay. A lookup from a different owning scope still consults that scope.
+        let var = self.syntactic_scope.get_var(compiler, name);
+        if self.scopes.is_empty() {
+            return (var.map(FlowSlot::Var), var);
+        }
+        if let Some(var) = var {
+            let owner = var.get_scope(compiler);
+            let slot = match self.scopes.get(&owner) {
+                Some(slots) if owner == self.syntactic_scope => {
+                    Some(slots.get(name).map_or(FlowSlot::Var(var), |&type_| {
+                        FlowSlot::Overlay(OverlaySlot {
+                            name: name.clone(),
+                            type_,
+                        })
+                    }))
+                }
+                Some(slots) => match slots.get(name) {
+                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
+                        name: name.clone(),
+                        type_,
+                    })),
+                    None => owner.get_slot(compiler, name).map(FlowSlot::Var),
+                },
+                None => Some(FlowSlot::Var(var)),
+            };
+            (slot, Some(var))
+        } else {
+            let scope = self.get_scope_for_name(compiler, name);
+            let slot = self
+                .scopes
+                .get(&scope)
+                .and_then(|slots| match slots.get(name) {
+                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
+                        name: name.clone(),
+                        type_,
+                    })),
+                    None => scope.get_slot(compiler, name).map(FlowSlot::Var),
+                });
+            (slot, None)
         }
     }
 
@@ -177,11 +574,15 @@ impl LinkedFlowScope {
     }
 
     // port: LinkedFlowScope#equals
-    /// Java's `equals` compares slot types with `differsFrom`, which needs the registry.
-    pub fn equals(&self, compiler: &mut AbstractCompiler, other: &dyn FlowScope) -> bool {
-        let Some(that) = other.as_any().downcast_ref::<LinkedFlowScope>() else {
-            return false;
-        };
+    /// Concrete `equals` without dynamic dispatch or downcasting.
+    pub(crate) fn equals_linked(
+        &self,
+        compiler: &mut AbstractCompiler,
+        that: &LinkedFlowScope,
+    ) -> bool {
+        if std::ptr::eq(self, that) {
+            return true;
+        }
         // If two flow scopes are in the same function, then they could have
         // two possible function scopes: the real one and the BOTTOM scope.
         // If they have different function scopes, we *should* iterate through all
@@ -194,6 +595,15 @@ impl LinkedFlowScope {
             && self.scopes.equivalent(&that.scopes, |left, right| {
                 Self::equal_scopes(compiler, left, right)
             })
+    }
+
+    // port: LinkedFlowScope#equals
+    /// Java's `equals` compares slot types with `differsFrom`, which needs the registry.
+    pub fn equals(&self, compiler: &mut AbstractCompiler, other: &dyn FlowScope) -> bool {
+        let Some(that) = other.as_any().downcast_ref::<LinkedFlowScope>() else {
+            return false;
+        };
+        self.equals_linked(compiler, that)
     }
 
     // port: LinkedFlowScope#equalScopes
@@ -321,8 +731,7 @@ impl FlowScope for LinkedFlowScope {
         symbol: &JsString,
         type_: Option<TypeId>,
     ) -> Arc<dyn FlowScope> {
-        let scope = self.get_scope_for_name(compiler, symbol);
-        self.infer_slot_type_in(scope, symbol, type_)
+        self.infer_slot_type_owned(compiler, symbol, type_)
     }
 
     fn infer_simple_slot_type(
@@ -332,12 +741,7 @@ impl FlowScope for LinkedFlowScope {
         declared: Option<TypedVar>,
         type_: Option<TypeId>,
     ) -> Arc<dyn FlowScope> {
-        // Rust-only (performance divergence): getOverlayScopeForName looks up the root of the
-        // name in the syntactic scope, which is the declaration scope the caller looked the
-        // (simple) name up in.
-        debug_assert!(!symbol.as_units().contains(&u16::from(b'.')));
-        let scope = declared.map_or(self.function_scope, |var| var.get_scope(compiler));
-        self.infer_slot_type_in(scope, symbol, type_)
+        self.infer_simple_slot_type_owned(compiler, symbol, declared, type_)
     }
     // port: LinkedFlowScope#inferQualifiedSlot
     fn infer_qualified_slot(
@@ -349,72 +753,19 @@ impl FlowScope for LinkedFlowScope {
         inferred_type: TypeId,
         declared: bool,
     ) -> Arc<dyn FlowScope> {
-        if self.function_scope.is_global(compiler) {
-            // Do not infer qualified names on the global scope.  Ideally these would be
-            // added to the scope by TypedScopeCreator, but if they are not, adding them
-            // here causes scaling problems (large projects can have tens of thousands of
-            // undeclared qualified names in the global scope) with no real benefit.
-            return self;
-        }
-        let mut v = self.syntactic_scope.get_var(compiler, symbol);
-        if v.is_none() && !self.function_scope.is_bottom(compiler) {
-            // NOTE(sdh): Qualified names are declared on scopes lazily via this method.
-            // The difficulty is that it's not always clear which scope they need to be
-            // defined on.  In particular, syntacticScope is wrong because it is often a
-            // nested block scope that is ignored when branches are joined; functionScope
-            // is also wrong because it could lead to ambiguity if the same root name is
-            // declared in multiple different blocks.  Instead, the qualified name is declared
-            // on the scope that owns the root, when possible. When the root is undeclared, the
-            // qualified name is declared in the global scope, as only global variables can be
-            // undeclared.
-            let root_var = self.syntactic_scope.get_var_of_root(compiler, symbol);
-            let root_scope = match root_var {
-                Some(root_var) => root_var.get_scope(compiler),
-                None => self.syntactic_scope.get_global_scope(compiler),
-            };
-            let input = NodeUtil::get_input_id(compiler, node)
-                .and_then(|input_id| compiler.get_input(&input_id).cloned());
-            v = Some(root_scope.declare(
-                compiler,
-                symbol.clone(),
-                Some(node),
-                bottom_type,
-                input,
-                !declared,
-            ));
-        }
-
-        let declared_type = v.and_then(|v| v.get_type(compiler));
-        if let Some(v) = v {
-            if !v.is_type_inferred(compiler) {
-                // Use the inferred type over the declared type only if the
-                // inferred type is a strict subtype of the declared type.
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                if declared_type.is_none()
-                    || !inferred_type.is_subtype_of(reg, ast, declared_type.unwrap())
-                    || declared_type
-                        .unwrap()
-                        .is_subtype_of(reg, ast, inferred_type)
-                    || inferred_type.equals(reg, ast, declared_type)
-                {
-                    return self;
-                }
-            } else if let Some(declared_type) = declared_type {
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                if !inferred_type.is_subtype_of(reg, ast, declared_type) {
-                    // If this inferred type is incompatible with another type previously
-                    // inferred and stored on the scope, then update the scope.
-                    let joined = declared_type.get_least_supertype(reg, ast, inferred_type);
-                    v.set_type(compiler, Some(joined));
-                }
-            }
-        }
-        self.infer_slot_type(compiler, symbol, Some(inferred_type))
+        self.infer_qualified_slot_owned(
+            compiler,
+            node,
+            symbol,
+            bottom_type,
+            inferred_type,
+            declared,
+        )
     }
 
     // port: LinkedFlowScope#getTypeOfThis
     fn get_type_of_this(&self, compiler: &mut AbstractCompiler) -> Option<TypeId> {
-        self.syntactic_scope.get_type_of_this(compiler)
+        self.get_type_of_this_linked(compiler)
     }
 
     // port: LinkedFlowScope#getRootNode
@@ -430,7 +781,7 @@ impl FlowScope for LinkedFlowScope {
     // port: LinkedFlowScope#getSlot
     /// Get the slot for the given symbol.
     fn get_slot(&self, compiler: &mut AbstractCompiler, name: &JsString) -> Option<FlowSlot> {
-        self.get_slot_with_declaration(compiler, name).0
+        self.get_slot_linked(compiler, name)
     }
 
     fn get_slot_with_declaration(
@@ -438,47 +789,7 @@ impl FlowScope for LinkedFlowScope {
         compiler: &mut AbstractCompiler,
         name: &JsString,
     ) -> (Option<FlowSlot>, Option<TypedVar>) {
-        // Rust-only (performance divergence): reuse the live declaration that selected the
-        // overlay. A lookup from a different owning scope still consults that scope.
-        let var = self.syntactic_scope.get_var(compiler, name);
-        if self.scopes.is_empty() {
-            return (var.map(FlowSlot::Var), var);
-        }
-        if let Some(var) = var {
-            let owner = var.get_scope(compiler);
-            let slot = match self.scopes.get(&owner) {
-                Some(slots) if owner == self.syntactic_scope => {
-                    Some(slots.get(name).map_or(FlowSlot::Var(var), |&type_| {
-                        FlowSlot::Overlay(OverlaySlot {
-                            name: name.clone(),
-                            type_,
-                        })
-                    }))
-                }
-                Some(slots) => match slots.get(name) {
-                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
-                        name: name.clone(),
-                        type_,
-                    })),
-                    None => owner.get_slot(compiler, name).map(FlowSlot::Var),
-                },
-                None => Some(FlowSlot::Var(var)),
-            };
-            (slot, Some(var))
-        } else {
-            let scope = self.get_scope_for_name(compiler, name);
-            let slot = self
-                .scopes
-                .get(&scope)
-                .and_then(|slots| match slots.get(name) {
-                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
-                        name: name.clone(),
-                        type_,
-                    })),
-                    None => scope.get_slot(compiler, name).map(FlowSlot::Var),
-                });
-            (slot, None)
-        }
+        self.get_slot_with_declaration_linked(compiler, name)
     }
 
     // port: LinkedFlowScope#getOwnSlot
@@ -492,26 +803,16 @@ impl FlowScope for LinkedFlowScope {
         compiler: &mut AbstractCompiler,
         scope: TypedScope,
     ) -> Arc<dyn FlowScope> {
-        let typed_scope = scope;
-        if scope != self.syntactic_scope {
-            Arc::new(LinkedFlowScope::new(
-                self.trim_scopes(compiler, typed_scope),
-                typed_scope,
-                self.function_scope,
-                self.has_qualified_overlay,
-            ))
-        } else {
-            self
-        }
+        self.with_syntactic_scope_owned(compiler, scope)
     }
 
     // port: LinkedFlowScope#getDeclarationScope
     fn get_declaration_scope(&self, _compiler: &AbstractCompiler) -> TypedScope {
-        self.syntactic_scope
+        self.get_declaration_scope_linked()
     }
 
     fn has_qualified_overlay(&self) -> bool {
-        self.has_qualified_overlay
+        self.has_qualified_overlay_linked()
     }
 
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -549,35 +850,24 @@ impl FlowScopeJoinOp {
         Self { result: None }
     }
 
-    // port: LinkedFlowScope.FlowScopeJoinOp#joinFlow
-    // NOTE(sdh): When joining flow scopes with different syntactic scopes,
-    // we do not attempt to recover the correct syntactic scope.  This is
-    // okay because joins only occur in two situations: (1) performed by
-    // the DataFlowAnalysis class automatically between CFG nodes, and (2)
-    // requested manually while traversing a single expression within a CFG
-    // node.  The syntactic scope is always set at the beginning of flowing
-    // through a CFG node.  In the case of (1), the join result's syntactic
-    // scope is immediately replaced with the correct one when we flow through
-    // the next node.  In the case of (2), both inputs will always have the
-    // same syntactic scope.  So simply propagating either input's scope is
-    // perfectly fine.
-    pub fn join_flow(&mut self, compiler: &mut AbstractCompiler, input: Arc<dyn FlowScope>) {
-        // To join the two scopes, we have to
-        let Some(result) = self.result.as_ref() else {
-            let linked_input: Arc<LinkedFlowScope> = input
-                .as_any_arc()
-                .downcast::<LinkedFlowScope>()
-                .unwrap_or_else(|_| panic!("ClassCastException"));
-            self.result = Some(linked_input);
+    /// Concrete `joinFlow` without dynamic dispatch or downcasting.
+    pub(crate) fn join_linked(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        input: Arc<LinkedFlowScope>,
+    ) {
+        if self.result.is_none() {
+            self.result = Some(input);
             return;
-        };
-        let linked_input = input
-            .as_ref()
-            .as_any()
-            .downcast_ref::<LinkedFlowScope>()
-            .unwrap_or_else(|| panic!("ClassCastException"));
-        if result.scopes.ptr_eq(&linked_input.scopes)
-            && result.function_scope == linked_input.function_scope
+        }
+        self.join_linked_ref(compiler, &input);
+    }
+
+    fn join_linked_ref(&mut self, compiler: &mut AbstractCompiler, linked_input: &LinkedFlowScope) {
+        let result = self.result.as_ref().unwrap();
+        if std::ptr::eq(result.as_ref(), linked_input)
+            || (result.scopes.ptr_eq(&linked_input.scopes)
+                && result.function_scope == linked_input.function_scope)
         {
             return;
         }
@@ -602,14 +892,48 @@ impl FlowScopeJoinOp {
         } else {
             result.function_scope
         };
-        let has_qualified = result.has_qualified_overlay || linked_input.has_qualified_overlay;
+        let qualified_roots = result.qualified_overlay_roots | linked_input.qualified_overlay_roots;
         let joined = LinkedFlowScope::join(compiler, result, linked_input, common);
         self.result = Some(Arc::new(LinkedFlowScope::new(
             joined,
             common,
             function_scope,
-            has_qualified,
+            qualified_roots,
         )));
+    }
+
+    /// Concrete `finish` returning `Arc<LinkedFlowScope>` without trait-object coercion.
+    pub(crate) fn finish_linked(self) -> Option<Arc<LinkedFlowScope>> {
+        self.result
+    }
+
+    // port: LinkedFlowScope.FlowScopeJoinOp#joinFlow
+    // NOTE(sdh): When joining flow scopes with different syntactic scopes,
+    // we do not attempt to recover the correct syntactic scope.  This is
+    // okay because joins only occur in two situations: (1) performed by
+    // the DataFlowAnalysis class automatically between CFG nodes, and (2)
+    // requested manually while traversing a single expression within a CFG
+    // node.  The syntactic scope is always set at the beginning of flowing
+    // through a CFG node.  In the case of (1), the join result's syntactic
+    // scope is immediately replaced with the correct one when we flow through
+    // the next node.  In the case of (2), both inputs will always have the
+    // same syntactic scope.  So simply propagating either input's scope is
+    // perfectly fine.
+    pub fn join_flow(&mut self, compiler: &mut AbstractCompiler, input: Arc<dyn FlowScope>) {
+        if self.result.is_none() {
+            let linked_input: Arc<LinkedFlowScope> = input
+                .as_any_arc()
+                .downcast::<LinkedFlowScope>()
+                .unwrap_or_else(|_| panic!("ClassCastException"));
+            self.result = Some(linked_input);
+            return;
+        }
+        let linked_input = input
+            .as_ref()
+            .as_any()
+            .downcast_ref::<LinkedFlowScope>()
+            .unwrap_or_else(|| panic!("ClassCastException"));
+        self.join_linked_ref(compiler, linked_input);
     }
 
     // port: LinkedFlowScope.FlowScopeJoinOp#finish
