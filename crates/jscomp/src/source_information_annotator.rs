@@ -100,4 +100,91 @@ impl SourceInformationAnnotator {
             n.set_original_name_from_name(ast, name);
         }
     }
+    /// Rust-only (performance divergence): direct iterative AST walk equivalent to running
+    /// `NodeTraversal::traverse` with `SourceInformationAnnotator::create()` (`DevMode::OFF`),
+    /// avoiding `NodeTraversal` scope/callback overhead and allowing preparse workers to annotate
+    /// script-local arenas in parallel.
+    pub fn annotate_ast(ast: &mut Ast, root: NodeId) {
+        let root_parent_is_object_lit = root.get_parent(ast).is_some_and(|p| p.is_object_lit(ast));
+        let mut stack = Vec::with_capacity(64);
+        stack.push((root, root_parent_is_object_lit));
+        while let Some((n, parent_is_object_lit)) = stack.pop() {
+            let token = n.get_token(ast);
+            let is_object_lit = token == Token::OBJECTLIT;
+            match token {
+                Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::NAME => {
+                    Self::set_original_name_from_node(ast, n, n);
+                }
+                Token::MEMBER_FUNCTION_DEF
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::STRING_KEY => {
+                    if parent_is_object_lit && !n.is_quoted_string_key(ast) {
+                        Self::set_original_name_from_node(ast, n, n);
+                    }
+                }
+                Token::FUNCTION => {
+                    if let Some(function_name) = NodeUtil::get_nearest_function_name(ast, n) {
+                        Self::set_original_name(ast, n, function_name);
+                    }
+                }
+                _ => {}
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                stack.push((c, is_object_lit));
+                child = c.get_next(ast);
+            }
+        }
+    }
+    /// Rust-only (performance divergence): verifies that `original_name` values produced by
+    /// `annotate_ast` (in a preparse worker or directly) match a fresh serial
+    /// `NodeTraversal::traverse` with `SourceInformationAnnotator::create()`.
+    pub(crate) fn verify_against_traversal(
+        compiler: &mut crate::abstract_compiler::AbstractCompiler,
+        root: NodeId,
+    ) {
+        let mut recorded = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            recorded.push((n, n.get_original_name(&compiler.ast)));
+            let mut child = n.get_first_child(&compiler.ast);
+            while let Some(c) = child {
+                stack.push(c);
+                child = c.get_next(&compiler.ast);
+            }
+        }
+        for &(n, _) in &recorded {
+            n.set_original_name(&mut compiler.ast, None);
+        }
+        let mut annotator = Self::create();
+        NodeTraversal::traverse(compiler, root, &mut annotator);
+        for (n, expected) in recorded {
+            let actual = n.get_original_name(&compiler.ast);
+            assert_eq!(
+                expected, actual,
+                "CLOSURE_RS_PARALLEL_SRCINFO=verify: original_name mismatch on {n:?}"
+            );
+        }
+    }
+}
+
+/// Rust-only (performance divergence): controls worker/direct `SourceInformationAnnotator`
+/// (`CLOSURE_RS_PARALLEL_SRCINFO=off|verify`, default on).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParallelSrcInfoMode {
+    Off,
+    On,
+    Verify,
+}
+
+pub(crate) fn parallel_srcinfo_mode() -> ParallelSrcInfoMode {
+    static MODE: std::sync::LazyLock<ParallelSrcInfoMode> = std::sync::LazyLock::new(|| {
+        match std::env::var("CLOSURE_RS_PARALLEL_SRCINFO").as_deref() {
+            Ok("off") => ParallelSrcInfoMode::Off,
+            Ok("verify") => ParallelSrcInfoMode::Verify,
+            _ => ParallelSrcInfoMode::On,
+        }
+    });
+    *MODE
 }

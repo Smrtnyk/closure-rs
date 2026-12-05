@@ -170,16 +170,62 @@ impl VariableMap {
     }
     // port: VariableMap#toBytes
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut writer = Vec::new();
-        for (k, v) in self.get_original_name_to_new_name_map() {
-            writer.extend_from_slice(Self::escape(&k).as_units());
-            writer.push(SEPARATOR);
-            writer.extend_from_slice(Self::escape(&v).as_units());
-            writer.push(10);
+        // Rust-only (performance divergence): sort borrowed references and stream escaped UTF-8
+        // directly (preserving StreamEncoder's surrogate-pair and '?' replacement semantics)
+        // without cloning the map or allocating escaped JsStrings / an intermediate Vec<u16>.
+        let mut entries: Vec<(&JsString, &JsString)> = self.map.iter().collect();
+        entries.sort_unstable_by_key(|(a, _)| *a);
+        let est: usize = entries
+            .iter()
+            .map(|(k, v)| k.length() + v.length() + 2)
+            .sum();
+        let mut out = Vec::with_capacity(est);
+        for (k, v) in entries {
+            Self::push_escaped_utf8(&mut out, k);
+            out.push(b':');
+            Self::push_escaped_utf8(&mut out, v);
+            out.push(b'\n');
         }
-        // StreamEncoder keeps a pending high surrogate between write calls. Encoding the
-        // complete writer contents preserves that behavior, with '?' replacement on close.
-        utf_8::encode(&JsString::from_units(writer))
+        out
+    }
+    fn push_escaped_utf8(out: &mut Vec<u8>, value: &JsString) {
+        let units = value.as_units();
+        let mut sp = 0;
+        let sl = units.len();
+        while sp < sl {
+            let c = units[sp];
+            if c < 0x80 {
+                match c as u8 {
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b':' => out.extend_from_slice(b"\\:"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b => out.push(b),
+                }
+            } else if c < 0x800 {
+                out.push((0xc0 | (c >> 6)) as u8);
+                out.push((0x80 | (c & 0x3f)) as u8);
+            } else if (0xd800..=0xdfff).contains(&c) {
+                if (0xd800..=0xdbff).contains(&c)
+                    && sp + 1 < sl
+                    && (0xdc00..=0xdfff).contains(&units[sp + 1])
+                {
+                    let uc =
+                        0x10000 + (((c as u32) - 0xd800) << 10) + (units[sp + 1] as u32) - 0xdc00;
+                    out.push((0xf0 | (uc >> 18)) as u8);
+                    out.push((0x80 | ((uc >> 12) & 0x3f)) as u8);
+                    out.push((0x80 | ((uc >> 6) & 0x3f)) as u8);
+                    out.push((0x80 | (uc & 0x3f)) as u8);
+                    sp += 1;
+                } else {
+                    out.push(b'?');
+                }
+            } else {
+                out.push((0xe0 | (c >> 12)) as u8);
+                out.push((0x80 | ((c >> 6) & 0x3f)) as u8);
+                out.push((0x80 | (c & 0x3f)) as u8);
+            }
+            sp += 1;
+        }
     }
     // port: VariableMap#fromBytes
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParseException> {

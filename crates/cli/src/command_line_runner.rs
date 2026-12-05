@@ -3225,6 +3225,7 @@ impl CommandLineRunner {
     pub fn find_js_files_sorted(patterns: &[String], sort: bool) -> std::io::Result<Vec<String>> {
         let mut inputs = IndexMap::<_, _>::default();
         let mut excludes = IndexSet::<_>::default();
+        let mut cwd: Option<PathBuf> = None;
         for pattern in patterns {
             if !pattern.contains('*') && !pattern.starts_with('!') {
                 if Path::new(pattern).is_dir() {
@@ -3232,16 +3233,17 @@ impl CommandLineRunner {
                         &format!("{}/**.js", pattern.trim_end_matches('/')),
                         &mut inputs,
                         &mut excludes,
+                        &mut cwd,
                     )?;
                 } else {
                     let path = path_string(pattern);
-                    let absolute = absolute_normalized(&path)?;
+                    let absolute = absolute_normalized(&path, &mut cwd)?;
                     if !excludes.contains(&absolute) {
                         inputs.insert(absolute, path);
                     }
                 }
             } else {
-                Self::match_paths(pattern, &mut inputs, &mut excludes)?;
+                Self::match_paths(pattern, &mut inputs, &mut excludes, &mut cwd)?;
             }
         }
         if sort {
@@ -3254,6 +3256,7 @@ impl CommandLineRunner {
         pattern: &str,
         inputs: &mut IndexMap<String, String>,
         excludes: &mut IndexSet<String>,
+        cwd: &mut Option<PathBuf>,
     ) -> std::io::Result<()> {
         let remove = pattern.starts_with('!');
         let mut pattern = pattern.strip_prefix('!').unwrap_or(pattern).to_string();
@@ -3276,6 +3279,7 @@ impl CommandLineRunner {
             remove,
             inputs,
             excludes,
+            cwd,
         };
         walk_files(Path::new(&prefix), &mut ancestors, &mut visitor)
     }
@@ -3330,15 +3334,16 @@ fn normalize_path(path: &str) -> String {
     format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"))
 }
 // port: UnixPath#toAbsolutePath
-fn absolute_normalized(path: &str) -> std::io::Result<String> {
+fn absolute_normalized(path: &str, cwd: &mut Option<PathBuf>) -> std::io::Result<String> {
     let path = normalize_path(path);
     if path.starts_with('/') {
         Ok(path)
     } else {
-        Ok(std::env::current_dir()?
-            .join(path)
-            .to_string_lossy()
-            .into_owned())
+        let dir = match cwd {
+            Some(dir) => dir,
+            None => cwd.insert(std::env::current_dir()?),
+        };
+        Ok(dir.join(path).to_string_lossy().into_owned())
     }
 }
 // port: UnixPath#normalizeAndCheck
@@ -3358,6 +3363,7 @@ struct MatchPathsVisitor<'a> {
     remove: bool,
     inputs: &'a mut IndexMap<String, String>,
     excludes: &'a mut IndexSet<String>,
+    cwd: &'a mut Option<PathBuf>,
 }
 #[derive(Clone, Copy)]
 enum FileVisitResult {
@@ -3369,7 +3375,7 @@ impl MatchPathsVisitor<'_> {
     fn visit_file(&mut self, path: &Path) -> std::io::Result<FileVisitResult> {
         let path = path.to_string_lossy();
         if self.matcher.matches(&path) || self.matcher.matches(&normalize_path(&path)) {
-            let absolute = absolute_normalized(&path)?;
+            let absolute = absolute_normalized(&path, self.cwd)?;
             if self.remove {
                 self.excludes.insert(absolute.clone());
                 self.inputs.shift_remove(&absolute);
@@ -4633,9 +4639,13 @@ impl CommandLineRunner {
         if options.get_output_js() != OutputJs::NONE && result.success {
             self.output_chunk_graph_json()?;
             if chunks.is_none() {
-                self.base.output_single_binary(options).map_err(|e| {
-                    e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_OUTPUT)
-                })?;
+                self.base
+                    .output_single_binary_for_cli(options)
+                    .map_err(|e| {
+                        e.at(
+                            crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_OUTPUT,
+                        )
+                    })?;
                 if !self.base.is_output_in_json() {
                     self.base
                         .output_source_map(options, &self.base.config.js_output_file.clone())

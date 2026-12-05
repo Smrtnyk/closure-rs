@@ -1411,6 +1411,7 @@ pub struct SliceSegmentBuilder {
     prefix_position: FilePosition,
     merge_identical_segments: bool,
     is_first_slice: bool,
+    initial_ancestor_mode: bool,
     started: bool,
     first_start: Option<FilePosition>,
     last_start: Option<FilePosition>,
@@ -1434,6 +1435,7 @@ pub struct SliceSegmentBuilder {
 /// remapping and parallel Base64-VLQ encoding.
 pub struct BuiltMappingSlice {
     is_first_slice: bool,
+    cut_at_end: bool,
     first_start: Option<FilePosition>,
     last_start: Option<FilePosition>,
     max_end: Option<FilePosition>,
@@ -1480,6 +1482,12 @@ pub struct ParallelV3Tail {
 }
 
 impl ParallelV3Tail {
+    /// Rust-only (performance divergence): overrides the worker thread budget used when
+    /// `write_to` streams `sourcesContent` in parallel batches.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
+    }
+
     pub fn write_to(&self, out: &mut dyn Write) -> fmt::Result {
         let mut appendable = JavaAppendable::new(out, None);
         let out = &mut appendable;
@@ -1528,6 +1536,18 @@ impl SliceSegmentBuilder {
         assert!(offset_line >= 0, "java.lang.IllegalStateException");
         assert!(offset_index >= 0, "java.lang.IllegalStateException");
         self.offset_position = FilePosition::new(offset_line, offset_index);
+    }
+
+    /// Rust-only (performance divergence): when enabled, `add_mapping` pushes enclosing ancestor
+    /// mappings onto the traversal stack for an intra-script slice without emitting segments or
+    /// updating slice bounds.
+    pub fn set_initial_ancestor_mode(&mut self, enabled: bool) {
+        self.initial_ancestor_mode = enabled;
+    }
+
+    /// Rust-only (performance divergence): whether at least one mapping has been accepted.
+    pub fn has_started(&self) -> bool {
+        self.started
     }
 
     #[inline]
@@ -1582,6 +1602,31 @@ impl SliceSegmentBuilder {
                 end_position.get_line().wrapping_add(offset_line),
                 end_position.get_column().wrapping_add(end_offset_position),
             );
+        }
+        if self.initial_ancestor_mode {
+            let source_file = if self.last_source_idx != UNMAPPED {
+                let last_name = self.local_sources.name(self.last_source_idx);
+                if last_name.ptr_eq(&source_name) || last_name == &source_name {
+                    self.last_source_idx
+                } else {
+                    let idx = self.local_sources.intern(source_name);
+                    self.last_source_idx = idx;
+                    idx
+                }
+            } else {
+                let idx = self.local_sources.intern(source_name);
+                self.last_source_idx = idx;
+                idx
+            };
+            let m = Mapping {
+                source_file,
+                original_name: symbol_name.map_or(UNMAPPED, |name| self.local_names.intern(name)),
+                original_position: source_start_position,
+                start_position: adjusted_start,
+                end_position: adjusted_end,
+            };
+            self.stack.push(m);
+            return;
         }
         let next_line = adjusted_start.get_line();
         let next_column = adjusted_start.get_column();
@@ -1747,6 +1792,66 @@ impl SliceSegmentBuilder {
         let emitted_names = self.local_names.take_emitted_names();
         BuiltMappingSlice {
             is_first_slice: self.is_first_slice,
+            cut_at_end: false,
+            first_start: self.first_start,
+            last_start: self.last_start,
+            max_end: self.max_end,
+            start_adj_pos: self.start_adj_pos,
+            end_adj_pos: (self.cur_line, self.cur_col),
+            max_used_end_line: self.max_used_end_line,
+            emitted_sources,
+            emitted_names,
+            segments: self.segments,
+            last_mapped: self.last_mapped,
+            last_named: self.last_named,
+        }
+    }
+
+    /// Rust-only (performance divergence): finishes an intra-script slice at `cut_position`
+    /// (the raw start position of the next slice's guaranteed-emitted first mapping), flushing
+    /// closed stack entries and advancing the enclosing parent exactly up to `cut_position`.
+    pub fn finish_at_cut(mut self, cut_position: FilePosition) -> BuiltMappingSlice {
+        if self.started {
+            let mut adjusted_cut = cut_position;
+            if self.offset_position.get_line() != 0 || self.offset_position.get_column() != 0 {
+                let offset_line = self.offset_position.get_line();
+                let cut_offset_col = if cut_position.get_line() > 0 {
+                    0
+                } else {
+                    self.offset_position.get_column()
+                };
+                adjusted_cut = FilePosition::new(
+                    cut_position.get_line().wrapping_add(offset_line),
+                    cut_position.get_column().wrapping_add(cut_offset_col),
+                );
+            }
+            let cut_l = adjusted_cut.get_line();
+            let cut_c = adjusted_cut.get_column();
+            while self.stack.last().is_some_and(|previous| {
+                let l1 = previous.end_position.get_line();
+                let c1 = previous.end_position.get_column();
+                !((l1 == cut_l && c1 >= cut_c) || l1 > cut_l)
+            }) {
+                let previous = self.stack.pop().unwrap();
+                self.maybe_visit(previous);
+            }
+            let parent = self.stack.last().copied();
+            let next_line = self.get_adjusted_line(adjusted_cut);
+            let next_col = self.get_adjusted_col(adjusted_cut);
+            assert!(
+                self.cur_line < next_line || self.cur_col <= next_col,
+                "java.lang.IllegalStateException"
+            );
+            if self.cur_line < next_line || (self.cur_line == next_line && self.cur_col < next_col)
+            {
+                self.visit(parent, next_line, next_col);
+            }
+        }
+        let emitted_sources = self.local_sources.take_emitted_names();
+        let emitted_names = self.local_names.take_emitted_names();
+        BuiltMappingSlice {
+            is_first_slice: self.is_first_slice,
+            cut_at_end: true,
             first_start: self.first_start,
             last_start: self.last_start,
             max_end: self.max_end,
@@ -1783,6 +1888,7 @@ impl SourceMapGeneratorV3 {
             prefix_position: self.prefix_position,
             merge_identical_segments: self.merge_identical_segments,
             is_first_slice,
+            initial_ancestor_mode: false,
             started: false,
             first_start: None,
             last_start: None,
@@ -1828,10 +1934,16 @@ impl SourceMapGeneratorV3 {
                 nl > pl || (nl == pl && nc >= pc),
                 "java.lang.IllegalStateException: Incorrect source mappings order, previous : ({pl},{pc})\nnew : ({nl},{nc})"
             );
-            let prev_end = prev.max_end.unwrap();
-            let (el, ec) = (prev_end.get_line(), prev_end.get_column());
-            if el > nl || (el == nl && ec > nc) || prev.end_adj_pos > cur.start_adj_pos {
-                return None;
+            if prev.cut_at_end {
+                if prev.end_adj_pos > cur.start_adj_pos {
+                    return None;
+                }
+            } else {
+                let prev_end = prev.max_end.unwrap();
+                let (el, ec) = (prev_end.get_line(), prev_end.get_column());
+                if el > nl || (el == nl && ec > nc) || prev.end_adj_pos > cur.start_adj_pos {
+                    return None;
+                }
             }
         }
         let global_max_used_end_line = non_empty
