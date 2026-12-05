@@ -16,7 +16,8 @@
 
 //! The built-in runtime carries one shared type/string shard and many independent scripts.
 //! Install the shard at the usual time, then materialize only files that a script references.
-use super::color_pool::{Builder, ShardView};
+use super::color_pool::{Builder, ShardView, compute_trimmed_offset_to_id};
+use super::convert_types_to_colors::{FastTypesToColorsMode, fast_types_to_colors_mode};
 use super::protobuf::Message;
 use super::script_node_deserializer::ScriptNodeDeserializer;
 use super::source_file_proto::SourceFileProto;
@@ -27,6 +28,7 @@ use super::types_proto::TypePool;
 use crate::compiler::{AstSupplier, Compiler};
 use crate::source_file::SourceFile;
 use closure_rhino::ir::IR;
+use closure_rhino::jscomp_colors::color_id::ColorId;
 use closure_rhino::static_source_file::StaticSourceFile;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -41,6 +43,44 @@ struct Index {
 }
 
 static INDEX: Option<Index> = include!(concat!(env!("OUT_DIR"), "/runtime_library_index.rs"));
+
+/// Rust-only (performance divergence): process-wide caches for the immutable decoded
+/// `runtime_libs.typedast` shard pieces so repeated compiles avoid re-parsing protobufs and
+/// re-validating `trimmed_offset_to_id`.
+static CACHED_SYNTHETIC_PROTO: OnceLock<SourceFileProto> = OnceLock::new();
+static CACHED_STRINGS: OnceLock<Arc<StringPool>> = OnceLock::new();
+static CACHED_TYPES: OnceLock<(Arc<TypePool>, Arc<[ColorId]>)> = OnceLock::new();
+
+#[inline]
+fn is_builtin_index(index: &'static Index) -> bool {
+    INDEX.as_ref().is_some_and(|i| std::ptr::eq(i, index))
+}
+
+fn decode_or_cached_strings(index: &'static Index, bytes: &'static [u8]) -> Arc<StringPool> {
+    let fast_mode = fast_types_to_colors_mode();
+    if fast_mode != FastTypesToColorsMode::Off && is_builtin_index(index) {
+        let cached = CACHED_STRINGS.get_or_init(|| {
+            Arc::new(StringPool::from_proto(
+                &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
+            ))
+        });
+        if fast_mode == FastTypesToColorsMode::Verify {
+            let fresh = StringPool::from_proto(
+                &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
+            );
+            let cached_list: Vec<_> = cached.get_interned_strings().stream().collect();
+            let fresh_list: Vec<_> = fresh.get_interned_strings().stream().collect();
+            assert_eq!(
+                cached_list, fresh_list,
+                "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: cached runtime_libs StringPool mismatch"
+            );
+        }
+        return Arc::clone(cached);
+    }
+    Arc::new(StringPool::from_proto(
+        &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
+    ))
+}
 
 pub(super) struct IndexedFiles {
     index: &'static Index,
@@ -63,7 +103,9 @@ pub(crate) struct RuntimeLibraries(Libraries);
 enum Libraries {
     Indexed {
         files: Arc<IndexedFiles>,
-        strings: Arc<StringPool>,
+        /// Lazily initialized when `colors.is_none()` so untyped compiles that never inject a
+        /// runtime library skip decoding `StringPoolProto` and `ExternsSummary`.
+        strings: OnceLock<Arc<StringPool>>,
         colors: Option<Arc<ShardView>>,
     },
     General(closure_rhino::fast_hash::IndexMap<String, AstSupplier>),
@@ -93,27 +135,64 @@ impl RuntimeLibraries {
         .expect("runtime_libs.typedast")
         .read_all_bytes();
         if let Some(index) = index {
+            let fast_mode = fast_types_to_colors_mode();
+            let use_fast = fast_mode != FastTypesToColorsMode::Off && is_builtin_index(index);
             let files = Arc::new(IndexedFiles {
                 index,
                 bytes,
                 files: (0..index.files.len()).map(|_| OnceLock::new()).collect(),
             });
-            synthetic.restore_cached_state_from(&files.proto(index.synthetic));
-            assert!(files.files[index.synthetic].set(synthetic).is_ok());
-            let strings = Arc::new(StringPool::from_proto(
-                &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
-            ));
-            let colors = colors.map(|builder| {
-                let pool = TypePool::parse_from(&bytes[index.types.clone()]).unwrap();
-                builder.add_shard(Arc::new(pool), strings.clone())
-            });
-            // The original loader interns the extern properties as it registers the shard.
-            for &name in ExternsSummary::parse_from(&bytes[index.summary.clone()])
-                .unwrap()
-                .get_prop_name_ptr_list()
-            {
-                strings.get(name);
+            if use_fast {
+                let proto = CACHED_SYNTHETIC_PROTO.get_or_init(|| files.proto(index.synthetic));
+                synthetic.restore_cached_state_from(proto);
+            } else {
+                synthetic.restore_cached_state_from(&files.proto(index.synthetic));
             }
+            assert!(files.files[index.synthetic].set(synthetic).is_ok());
+
+            let strings = OnceLock::new();
+            let colors = if use_fast {
+                // Fast path: when `colors.is_none()`, defer `StringPoolProto` decoding until
+                // `supplier()` is actually called, and skip `ExternsSummary` (whose only effect
+                // here was unobservable `RhinoStringPool` interning).
+                colors.map(|builder| {
+                    let s = decode_or_cached_strings(index, bytes);
+                    let _ = strings.set(Arc::clone(&s));
+                    let (pool, ids) = CACHED_TYPES.get_or_init(|| {
+                        let pool =
+                            Arc::new(TypePool::parse_from(&bytes[index.types.clone()]).unwrap());
+                        let ids = compute_trimmed_offset_to_id(&pool);
+                        (pool, ids)
+                    });
+                    if fast_mode == FastTypesToColorsMode::Verify {
+                        let fresh_pool = TypePool::parse_from(&bytes[index.types.clone()]).unwrap();
+                        let fresh_ids = compute_trimmed_offset_to_id(&fresh_pool);
+                        assert_eq!(
+                            ids.as_ref(),
+                            fresh_ids.as_ref(),
+                            "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: cached runtime_libs color IDs mismatch"
+                        );
+                    }
+                    builder.add_prevalidated_shard(Arc::clone(pool), s, Arc::clone(ids))
+                })
+            } else {
+                let s = Arc::new(StringPool::from_proto(
+                    &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
+                ));
+                let colors = colors.map(|builder| {
+                    let pool = TypePool::parse_from(&bytes[index.types.clone()]).unwrap();
+                    builder.add_shard(Arc::new(pool), Arc::clone(&s))
+                });
+                // The original loader interns the extern properties as it registers the shard.
+                for &name in ExternsSummary::parse_from(&bytes[index.summary.clone()])
+                    .unwrap()
+                    .get_prop_name_ptr_list()
+                {
+                    s.get(name);
+                }
+                let _ = strings.set(s);
+                colors
+            };
             Self(Libraries::Indexed {
                 files,
                 strings,
@@ -152,10 +231,11 @@ impl RuntimeLibraries {
                     .binary_search_by_key(&name, |&(name, _)| name)
                     .ok()?;
                 let file = index.names[position].1;
+                let strings = strings.get_or_init(|| decode_or_cached_strings(index, files.bytes));
                 let script = ScriptNodeDeserializer::from_runtime(
                     &files.bytes[index.files[file].1.clone()],
                     file,
-                    strings.clone(),
+                    Arc::clone(strings),
                     colors.clone(),
                     files.clone(),
                 );
@@ -182,6 +262,36 @@ mod tests {
     use super::*;
     use crate::compiler_options::CompilerOptions;
     use crate::serialization::color_pool::ColorPool;
+
+    #[test]
+    fn untyped_indexed_loader_defers_string_pool_until_supplier() {
+        let Some(index) = &INDEX else { return };
+        if fast_types_to_colors_mode() == FastTypesToColorsMode::Off {
+            return;
+        }
+        let mut compiler = Compiler::new();
+        compiler.init_options(CompilerOptions::new());
+        let synthetic = compiler.synthetic_externs_file();
+        let libs = RuntimeLibraries::load(&mut compiler, synthetic, None, Some(index));
+        match &libs.0 {
+            Libraries::Indexed { strings, .. } => {
+                assert!(
+                    strings.get().is_none(),
+                    "untyped load should not decode StringPoolProto eagerly"
+                );
+            }
+            Libraries::General(_) => panic!("expected Indexed"),
+        }
+        if let Some(&(name, _)) = index.names.first() {
+            let _ = libs.supplier(name).unwrap()(&mut compiler);
+            match &libs.0 {
+                Libraries::Indexed { strings, .. } => {
+                    assert!(strings.get().is_some());
+                }
+                Libraries::General(_) => panic!("expected Indexed"),
+            }
+        }
+    }
 
     #[test]
     fn indexed_and_general_loaders_materialize_the_same_runtime() {

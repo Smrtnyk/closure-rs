@@ -23,11 +23,15 @@ use crate::diagnostic_type::DiagnosticType;
 use crate::{
     abstract_compiler::AbstractCompiler,
     abstract_scope::AbstractScopeHandle,
+    black_hole_error_manager::BlackHoleErrorManager,
+    check_level::CheckLevel,
     coding_convention::SubclassType,
     compiler_pass::CompilerPass,
     destructured_target::DestructuredTarget,
     diagnostic::log_file::LogFile,
-    infer_js_doc_info::InferJSDocInfo,
+    error_handler::ErrorHandler,
+    error_manager::ErrorManager,
+    infer_js_doc_info::{InferJSDocInfo, SkipExternTypeCheckMode, skip_extern_typecheck_mode},
     j2cl_source_utils::J2clSourceUtils,
     js_error::JSError,
     js_iterables::JsIterables,
@@ -38,7 +42,8 @@ use crate::{
     reverse_abstract_interpreter::ReverseAbstractInterpreter,
     scope::ScopeId,
     scope_creator::ScopeCreator,
-    source_file::declarations,
+    source_file::{bundled_script::BundledScript, declarations},
+    thread_safe_delegating_error_manager::ThreadSafeDelegatingErrorManager,
     type_inference_pass::TypeInferencePass,
     type_validator::{self, TypeValidator},
     typed_scope::TypedScope,
@@ -67,11 +72,11 @@ use closure_rhino::{
     js_type_expression::JSTypeExpression,
     jscomp_base::tri::Tri,
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SnapshotUse},
     qualified_name::QualifiedName,
     token::Token,
 };
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 //
 // Internal errors
@@ -479,14 +484,125 @@ struct SuggestionPair {
 }
 
 /// Rust-only (performance divergence): bitflags memoized per `TypeId` in `TypeCheck`.
-const TC_FLAG_POPULATED: u8 = 1 << 0;
-const TC_FLAG_IS_DICT: u8 = 1 << 1;
-const TC_FLAG_IS_STRUCT: u8 = 1 << 2;
-const TC_FLAG_NOT_NULL_OR_UNDEF_OK: u8 = 1 << 3;
-const TC_FLAG_IS_UNION: u8 = 1 << 4;
-const TC_FLAG_MAY_BE_READONLY_ARRAY: u8 = 1 << 5;
-const TC_FLAG_IS_UNKNOWN: u8 = 1 << 6;
-const TC_FLAG_IS_EMPTY: u8 = 1 << 7;
+const TC_FLAG_POPULATED: u16 = 1 << 0;
+const TC_FLAG_IS_DICT: u16 = 1 << 1;
+const TC_FLAG_IS_STRUCT: u16 = 1 << 2;
+const TC_FLAG_NOT_NULL_OR_UNDEF_OK: u16 = 1 << 3;
+const TC_FLAG_IS_UNION: u16 = 1 << 4;
+const TC_FLAG_MAY_BE_READONLY_ARRAY: u16 = 1 << 5;
+const TC_FLAG_IS_UNKNOWN: u16 = 1 << 6;
+const TC_FLAG_IS_EMPTY: u16 = 1 << 7;
+const TC_FLAG_IS_ABSTRACT_NON_CTOR: u16 = 1 << 8;
+
+/// Rust-only (performance divergence): per-`check(externs_root, true)` state used to skip
+/// unchanged bundled browser extern declarations when no user extern or JS mutated/redeclared
+/// their owning types or global bindings.
+struct BundledExternCheckState {
+    fast_extern_active: bool,
+    typed_externs_restored: bool,
+    /// Sorted coalesced `[start, end)` arena-index ranges of verified `BundledScript` prefixes.
+    bundled_ranges: Vec<(u32, u32)>,
+    /// Memoized per-`TypeId`: 0 = unknown, 1 = clean bundled type, 2 = dirty, 3 = visiting.
+    clean_bundled_types: Vec<u8>,
+}
+
+impl BundledExternCheckState {
+    fn for_externs(compiler: &AbstractCompiler, externs_root: NodeId) -> Self {
+        let typed_externs_restored = compiler.typed_externs.outcome.as_deref() == Some("restored");
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        if externs_root.is_root(compiler) {
+            let mut child = externs_root.get_first_child(compiler);
+            while let Some(script) = child {
+                if script.is_script(compiler)
+                    && compiler
+                        .ast
+                        .parsed_script_record::<BundledScript>(
+                            script,
+                            SnapshotUse::SyntaxNamesAndJsDoc,
+                        )
+                        .is_some()
+                    && let Some((start, end)) = compiler.ast.parsed_script_range(script)
+                {
+                    ranges.push((start, end));
+                }
+                child = script.get_next(compiler);
+            }
+        }
+        ranges.sort_unstable();
+        let mut bundled_ranges: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = bundled_ranges.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            bundled_ranges.push((start, end));
+        }
+        Self {
+            fast_extern_active: !bundled_ranges.is_empty(),
+            typed_externs_restored,
+            bundled_ranges,
+            clean_bundled_types: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn in_bundled_ranges(&self, node: NodeId) -> bool {
+        let idx = node.arena_index() as u32;
+        for &(start, end) in &self.bundled_ranges {
+            if idx < start {
+                return false;
+            }
+            if idx < end {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Rust-only (verification): forwards every diagnostic to the real `ErrorManager` while also
+/// recording into a `BlackHoleErrorManager` so `CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify` can
+/// compare fast vs full diagnostics without polluting the real manager during the fast run.
+struct TeeErrorManager {
+    real: Arc<Mutex<ThreadSafeDelegatingErrorManager>>,
+    captured: Arc<Mutex<BlackHoleErrorManager>>,
+}
+
+impl ErrorHandler for TeeErrorManager {
+    fn report(&mut self, level: CheckLevel, error: JSError) {
+        self.captured.lock().unwrap().report(level, error.clone());
+        self.real.lock().unwrap().report(level, error);
+    }
+}
+
+impl ErrorManager for TeeErrorManager {
+    fn generate_report(&mut self, ast: &Ast) {
+        self.real.lock().unwrap().generate_report(ast);
+    }
+    fn get_error_count(&self) -> i32 {
+        self.real.lock().unwrap().get_error_count()
+    }
+    fn get_warning_count(&self) -> i32 {
+        self.real.lock().unwrap().get_warning_count()
+    }
+    fn get_errors(&self) -> Vec<JSError> {
+        self.real.lock().unwrap().get_errors()
+    }
+    fn get_warnings(&self) -> Vec<JSError> {
+        self.real.lock().unwrap().get_warnings()
+    }
+    fn set_typed_percent(&mut self, value: f64) {
+        self.real.lock().unwrap().set_typed_percent(value);
+    }
+    fn get_typed_percent(&self) -> f64 {
+        self.real.lock().unwrap().get_typed_percent()
+    }
+    fn has_halting_errors(&self) -> bool {
+        self.real.lock().unwrap().has_halting_errors()
+    }
+}
 
 /// Rust-only (performance divergence): cached constructor nominal inheritance summary.
 type CtorNominalInfo = (bool, Option<TypeId>, Arc<[TypeId]>);
@@ -545,7 +661,7 @@ pub struct TypeCheck {
 
     /// Rust-only (performance divergence): dense per-`TypeId` memo table of immutable type
     /// predicates queried on `GETPROP`, `ASSIGN`, and node-accounting checks.
-    type_check_flags: Vec<u8>,
+    type_check_flags: Vec<u16>,
 
     /// Rust-only (performance divergence): memoizes `JSTypeRegistry::can_property_be_defined`
     /// for `UNKNOWN_TYPE`, invalidated if `property_registration_epoch()` advances.
@@ -556,6 +672,10 @@ pub struct TypeCheck {
     /// `(has_unknown_or_empty_supertype, super_class_constructor, all_implemented_interfaces)`
     /// for constructors.
     ctor_nominal_info: Vec<Option<Box<CtorNominalInfo>>>,
+
+    /// Rust-only (performance divergence): state for the unchanged bundled browser externs
+    /// fast path during `check(externs_root, true)`.
+    bundled_extern_state: Option<BundledExternCheckState>,
 }
 
 impl TypeCheck {
@@ -593,6 +713,7 @@ impl TypeCheck {
             unknown_prop_defined_cache: closure_rhino::fast_hash::LookupMap::default(),
             unknown_prop_cache_epoch: 0,
             ctor_nominal_info: Vec::new(),
+            bundled_extern_state: None,
         }
     }
 
@@ -721,8 +842,42 @@ impl TypeCheck {
             self.unknown_prop_defined_cache.clear();
             self.unknown_prop_cache_epoch = epoch;
         }
-        let mut scope_creator = self.scope_creator.take();
         let top_scope = self.top_scope.unwrap();
+        if externs && !self.debug_logging_enabled {
+            match skip_extern_typecheck_mode() {
+                SkipExternTypeCheckMode::Off => {
+                    self.bundled_extern_state = None;
+                    self.run_traversal(compiler, node, top_scope);
+                }
+                SkipExternTypeCheckMode::On => {
+                    self.bundled_extern_state =
+                        Some(BundledExternCheckState::for_externs(compiler, node));
+                    self.run_traversal(compiler, node, top_scope);
+                    self.bundled_extern_state = None;
+                }
+                SkipExternTypeCheckMode::Verify => {
+                    self.check_externs_verified(compiler, node, top_scope);
+                }
+            }
+        } else {
+            self.bundled_extern_state = None;
+            self.run_traversal(compiler, node, top_scope);
+        }
+        let infer_js_doc_info = self.infer_js_doc_info.as_mut().unwrap();
+        if externs {
+            infer_js_doc_info.process_nullable(compiler, Some(node), None);
+        } else {
+            infer_js_doc_info.process_nullable(compiler, None, Some(node));
+        }
+    }
+
+    fn run_traversal(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+        top_scope: TypedScope,
+    ) {
+        let mut scope_creator = self.scope_creator.take();
         {
             let mut adapter = scope_creator.as_mut().map(TypedScopeCreatorAdapter);
             let mut builder = NodeTraversal::builder();
@@ -733,11 +888,99 @@ impl TypeCheck {
             builder.traverse_with_scope(node, top_scope);
         }
         self.scope_creator = scope_creator;
-        let infer_js_doc_info = self.infer_js_doc_info.as_mut().unwrap();
-        if externs {
-            infer_js_doc_info.process_nullable(compiler, Some(node), None);
-        } else {
-            infer_js_doc_info.process_nullable(compiler, None, Some(node));
+    }
+
+    /// Rust-only (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify`): runs both the fast bundled-extern
+    /// path and the full reference traversal, asserting identical diagnostics, type mismatches,
+    /// and per-node `JSType`s across `externs_root`.
+    fn check_externs_verified(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        externs_root: NodeId,
+        top_scope: TypedScope,
+    ) {
+        fn snapshot_types(ast: &Ast, n: NodeId, out: &mut Vec<(NodeId, Option<TypeId>)>) {
+            out.push((n, n.get_jstype(ast)));
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                snapshot_types(ast, c, out);
+                child = c.get_next(ast);
+            }
+        }
+
+        let mut orig_node_types = Vec::new();
+        snapshot_types(&compiler.ast, externs_root, &mut orig_node_types);
+
+        let orig_error_manager = compiler.get_error_manager_handle();
+        let orig_validator = Arc::clone(&self.validator);
+
+        // 1. Run fast path into an isolated error manager & validator.
+        compiler.set_error_manager(Box::new(BlackHoleErrorManager::new()));
+        let fast_validator = Arc::new(TypeValidator::new(compiler));
+        self.validator = Arc::clone(&fast_validator);
+        self.bundled_extern_state =
+            Some(BundledExternCheckState::for_externs(compiler, externs_root));
+        self.run_traversal(compiler, externs_root, top_scope);
+        self.bundled_extern_state = None;
+
+        let fast_errors = compiler.get_errors();
+        let fast_warnings = compiler.get_warnings();
+        let fast_mismatches = fast_validator.get_mismatches();
+        let fast_node_types: Vec<Option<TypeId>> = orig_node_types
+            .iter()
+            .map(|&(n, _)| n.get_jstype(&compiler.ast))
+            .collect();
+
+        // 2. Restore original node JSTypes, validator, and install a TeeErrorManager for the full run.
+        for &(n, orig_ty) in &orig_node_types {
+            if n.get_jstype(&compiler.ast) != orig_ty {
+                n.set_jstype(&mut compiler.ast, orig_ty);
+            }
+        }
+        self.validator = orig_validator;
+        let full_captured = Arc::new(Mutex::new(BlackHoleErrorManager::new()));
+        compiler.set_error_manager(Box::new(TeeErrorManager {
+            real: Arc::clone(&orig_error_manager),
+            captured: Arc::clone(&full_captured),
+        }));
+        let before_mismatches_len = self.validator.get_mismatches().len();
+        self.run_traversal(compiler, externs_root, top_scope);
+        compiler.set_error_manager_handle(orig_error_manager);
+
+        let full_errors = full_captured.lock().unwrap().get_errors();
+        let full_warnings = full_captured.lock().unwrap().get_warnings();
+        let full_mismatches = self.validator.get_mismatches()[before_mismatches_len..].to_vec();
+        let full_node_types: Vec<Option<TypeId>> = orig_node_types
+            .iter()
+            .map(|&(n, _)| n.get_jstype(&compiler.ast))
+            .collect();
+
+        assert_eq!(
+            fast_errors, full_errors,
+            "CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify: extern error diagnostics differ"
+        );
+        assert_eq!(
+            fast_warnings, full_warnings,
+            "CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify: extern warning diagnostics differ"
+        );
+        assert_eq!(
+            fast_mismatches, full_mismatches,
+            "CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify: extern type mismatches differ"
+        );
+        if fast_node_types != full_node_types {
+            for (idx, (&(n, _), (&ft, &rt))) in orig_node_types
+                .iter()
+                .zip(fast_node_types.iter().zip(full_node_types.iter()))
+                .enumerate()
+            {
+                if ft != rt {
+                    panic!(
+                        "CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify: node JSType mismatch at idx={idx} node={} ({}): fast={ft:?}, full={rt:?}",
+                        n.to_string(&compiler.ast),
+                        n.get_location(&compiler.ast)
+                    );
+                }
+            }
         }
     }
 
@@ -778,6 +1021,30 @@ impl TypeCheck {
                 self.subtyping_mode = SubtypingMode::NORMAL;
             }
             self.validator.set_subtyping_mode(self.subtyping_mode);
+            if self.in_externs
+                && !self.debug_logging_enabled
+                && self.subtyping_mode == SubtypingMode::NORMAL
+                && self
+                    .bundled_extern_state
+                    .as_ref()
+                    .is_some_and(|s| s.fast_extern_active)
+                && let Some((bundled, suffix)) =
+                    t.bundled_script_prefix(n, SnapshotUse::SyntaxNamesAndJsDoc)
+            {
+                let mut stmt = n.get_first_child(t);
+                for &record in bundled.declarations {
+                    let Some(s) = stmt else {
+                        break;
+                    };
+                    let next = s.get_next(t);
+                    if !self.try_check_bundled_extern_stmt(t, s, record) {
+                        t.traverse_replayed_child(s, n, self);
+                    }
+                    stmt = next;
+                }
+                t.traverse_script_suffix(n, parent, suffix, self);
+                return false;
+            }
         } else if n.is_function(t) {
             // normal type checking
             let fn_name_node = n.get_first_child(t).unwrap();
@@ -894,6 +1161,455 @@ impl TypeCheck {
             // should not be traversed by the type checker.
         }
         true
+    }
+
+    /// Rust-only (performance divergence): fast per-statement check for unchanged bundled browser
+    /// extern declarations (`BundledScript::declarations`), skipping `NodeTraversal` and
+    /// redundant checks on pristine bundled extern types while falling back to full traversal on
+    /// any collision, mutation, or non-trivial statement.
+    fn try_check_bundled_extern_stmt(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        stmt: NodeId,
+        record: u8,
+    ) -> bool {
+        let typed_externs_restored = self
+            .bundled_extern_state
+            .as_ref()
+            .is_some_and(|s| s.typed_externs_restored);
+
+        match declarations::kind(record) {
+            declarations::PROPERTY => {
+                let Some(leaf_gp) = declarations::bare_property(t, stmt) else {
+                    return false;
+                };
+                if stmt.get_jstype(t).is_some() || stmt.get_jsdoc_info_ref(t).is_some() {
+                    return false;
+                }
+                let mut spine = [leaf_gp; 8];
+                let mut len = 0usize;
+                let mut cur = leaf_gp;
+                while cur.is_get_prop(t) {
+                    if len >= spine.len() {
+                        return false;
+                    }
+                    spine[len] = cur;
+                    len += 1;
+                    cur = cur.get_first_child(t).unwrap();
+                }
+                if !cur.is_name(t) || cur.has_children(t) {
+                    return false;
+                }
+                let root_name = cur;
+                let Some(root_ty) = root_name.get_jstype(t) else {
+                    return false;
+                };
+                if root_name.get_jsdoc_info_ref(t).is_some() {
+                    return false;
+                }
+                // Fast path when `typed_externs` restored cleanly and the root type was not
+                // mutated by any user extern or JS.
+                if typed_externs_restored
+                    && self.is_bundled_type_clean(t.get_compiler(), root_ty)
+                    && spine[..len].iter().all(|&gp| gp.get_jstype(t).is_some())
+                    && spine[1..len]
+                        .iter()
+                        .all(|&gp| gp.get_jsdoc_info_ref(t).is_none())
+                {
+                    return true;
+                }
+                // Always-sound inline spine check even without `typed_externs` restore or when
+                // user code added properties to the root type.
+                let compiler = t.get_compiler();
+                let mut cur_ty = root_ty;
+                if !self
+                    .well_formed_templatized_types
+                    .get(cur_ty.0 as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    self.validator.expect_well_formed_templatized_type_cached(
+                        compiler,
+                        root_name,
+                        &mut self.well_formed_templatized_types,
+                    );
+                }
+                for i in (0..len).rev() {
+                    let gp = spine[i];
+                    let recv_flags = self.get_type_check_flags(compiler, cur_ty);
+                    if (recv_flags & (TC_FLAG_IS_DICT | TC_FLAG_IS_UNION)) != 0
+                        || (recv_flags & TC_FLAG_NOT_NULL_OR_UNDEF_OK) == 0
+                    {
+                        return false;
+                    }
+                    let Some(prop_ty) = gp.get_jstype(compiler) else {
+                        return false;
+                    };
+                    let prop_flags = self.get_type_check_flags(compiler, prop_ty);
+                    if (prop_flags & (TC_FLAG_IS_UNKNOWN | TC_FLAG_IS_ABSTRACT_NON_CTOR)) != 0 {
+                        return false;
+                    }
+                    if !self
+                        .well_formed_templatized_types
+                        .get(prop_ty.0 as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        self.validator.expect_well_formed_templatized_type_cached(
+                            compiler,
+                            gp,
+                            &mut self.well_formed_templatized_types,
+                        );
+                    }
+                    if gp.get_jsdoc_info_ref(compiler).is_some() {
+                        self.check_jsdoc_info_contains_object_with_bad_key(compiler, gp);
+                    }
+                    cur_ty = prop_ty;
+                }
+                true
+            }
+            declarations::ASSIGNMENT if (record & declarations::HAS_FUNCTION) != 0 => {
+                if !typed_externs_restored
+                    || !stmt.is_expr_result(t)
+                    || !stmt.has_one_child(t)
+                    || stmt.get_jstype(t).is_some()
+                    || stmt.get_jsdoc_info_ref(t).is_some()
+                {
+                    return false;
+                }
+                let assign = stmt.get_first_child(t).unwrap();
+                if !assign.is_assign(t) || !assign.has_two_children(t) {
+                    return false;
+                }
+                let lhs = assign.get_first_child(t).unwrap();
+                let rhs = assign.get_second_child(t).unwrap();
+                if !lhs.is_get_prop(t)
+                    || !declarations::is_plain_function_stub(t, rhs)
+                    || rhs.is_async_function(t)
+                    || rhs.is_generator_function(t)
+                {
+                    return false;
+                }
+                let fn_name = rhs.get_first_child(t).unwrap();
+                if !fn_name.get_string_ref(t).is_empty() {
+                    return false;
+                }
+                let param_list = fn_name.get_next(t).unwrap();
+                if !param_list.children(t).all(|p| p.get_jstype(t).is_some()) {
+                    return false;
+                }
+                let Some(fn_ty) = rhs.get_jstype(t) else {
+                    return false;
+                };
+                {
+                    let reg = t.get_compiler().get_type_registry();
+                    if fn_ty.is_constructor(reg) || fn_ty.is_interface(reg) {
+                        return false;
+                    }
+                }
+                // Walk lhs GETPROP spine to root NAME; require all nodes already typed.
+                let Some(lhs_obj_ty) = lhs.get_first_child(t).and_then(|o| o.get_jstype(t)) else {
+                    return false;
+                };
+                let mut cur = lhs;
+                while cur.is_get_prop(t) {
+                    if cur.get_jstype(t).is_none() {
+                        return false;
+                    }
+                    cur = cur.get_first_child(t).unwrap();
+                }
+                if !cur.is_name(t) || cur.has_children(t) {
+                    return false;
+                }
+                let Some(root_ty) = cur.get_jstype(t) else {
+                    return false;
+                };
+                let compiler = t.get_compiler();
+                if !self.is_bundled_type_clean(compiler, root_ty)
+                    || !self.is_bundled_type_clean(compiler, lhs_obj_ty)
+                {
+                    return false;
+                }
+                if assign.get_jstype(compiler).is_none() {
+                    assign.set_jstype(compiler, Some(fn_ty));
+                }
+                true
+            }
+            declarations::FUNCTION => {
+                if !typed_externs_restored
+                    || !declarations::is_plain_function_stub(t, stmt)
+                    || stmt.is_async_function(t)
+                    || stmt.is_generator_function(t)
+                {
+                    return false;
+                }
+                let fn_name = stmt.get_first_child(t).unwrap();
+                if fn_name.get_string_ref(t).is_empty() {
+                    return false;
+                }
+                let param_list = fn_name.get_next(t).unwrap();
+                if !param_list.children(t).all(|p| p.get_jstype(t).is_some()) {
+                    return false;
+                }
+                let Some(fn_ty) = stmt.get_jstype(t) else {
+                    return false;
+                };
+                let can_resolve_fn_name = fn_name.get_jstype(t).is_some()
+                    || declarations::is_plain_stub_no_scope(record)
+                    || (NodeUtil::is_function_declaration(t, stmt) && {
+                        let fn_name_str = fn_name.get_string_ref(t);
+                        fn_name_str != "arguments"
+                            && param_list
+                                .children(t)
+                                .all(|p| p.get_string_ref(t) != fn_name_str)
+                    });
+                if !can_resolve_fn_name {
+                    return false;
+                }
+                let outer_scope = t.get_typed_scope();
+                let name = fn_name.get_string(t);
+                let compiler = t.get_compiler();
+                let Some(var) = outer_scope.get_var(compiler, name) else {
+                    return false;
+                };
+                let var_in_bundled = var.get_name_node(compiler).is_some_and(|nn| {
+                    self.bundled_extern_state
+                        .as_ref()
+                        .unwrap()
+                        .in_bundled_ranges(nn)
+                });
+                if !var_in_bundled || var.get_type(compiler) != Some(fn_ty) {
+                    return false;
+                }
+                if !self.is_bundled_type_clean(compiler, fn_ty) {
+                    return false;
+                }
+                if fn_name.get_jstype(compiler).is_none() {
+                    fn_name.set_jstype(compiler, Some(fn_ty));
+                }
+                true
+            }
+            declarations::VARIABLE => {
+                if !typed_externs_restored
+                    || !matches!(stmt.get_token(t), Token::VAR | Token::LET | Token::CONST)
+                    || !stmt.has_one_child(t)
+                    || stmt.get_jstype(t).is_some()
+                {
+                    return false;
+                }
+                let name_node = stmt.get_first_child(t).unwrap();
+                if !name_node.is_name(t) || name_node.has_children(t) {
+                    return false;
+                }
+                let outer_scope = t.get_typed_scope();
+                let name = name_node.get_string(t);
+                let compiler = t.get_compiler();
+                let Some(var) = outer_scope.get_var(compiler, name) else {
+                    return false;
+                };
+                let var_in_bundled = var.get_name_node(compiler).is_some_and(|nn| {
+                    self.bundled_extern_state
+                        .as_ref()
+                        .unwrap()
+                        .in_bundled_ranges(nn)
+                });
+                let Some(var_ty) = var.get_type(compiler) else {
+                    return false;
+                };
+                if !var_in_bundled {
+                    return false;
+                }
+                if let Some(existing) = name_node.get_jstype(compiler) {
+                    if existing != var_ty {
+                        return false;
+                    }
+                } else {
+                    name_node.set_jstype(compiler, Some(var_ty));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Rust-only (performance divergence): verifies (with memoization) that a bundled browser
+    /// extern type `ty` and all of its own properties, prototype/instance properties, and
+    /// recursive supertypes/interfaces originate strictly from verified bundled extern ranges
+    /// (i.e. were not mutated or extended by user externs or user JS).
+    fn is_bundled_type_clean(&mut self, compiler: &mut AbstractCompiler, ty: TypeId) -> bool {
+        let Some(state) = self.bundled_extern_state.as_mut() else {
+            return false;
+        };
+        if !state.typed_externs_restored {
+            return false;
+        }
+        let idx = ty.0 as usize;
+        if let Some(&cached) = state.clean_bundled_types.get(idx)
+            && cached != 0
+        {
+            // 1 = clean, 2 = dirty, 3 = in-progress cycle (treat conservatively as dirty so
+            // cycle checks always run).
+            return cached == 1;
+        }
+        if idx >= state.clean_bundled_types.len() {
+            state.clean_bundled_types.resize(idx + 1, 0);
+        }
+        state.clean_bundled_types[idx] = 3;
+
+        let clean = self.compute_bundled_type_clean(compiler, ty);
+        let state = self.bundled_extern_state.as_mut().unwrap();
+        if idx >= state.clean_bundled_types.len() {
+            state.clean_bundled_types.resize(idx + 1, 0);
+        }
+        state.clean_bundled_types[idx] = if clean { 1 } else { 2 };
+        clean
+    }
+
+    fn object_own_props_in_bundled_ranges(
+        compiler: &mut AbstractCompiler,
+        state: &BundledExternCheckState,
+        obj: TypeId,
+    ) -> bool {
+        let syms = {
+            let reg = compiler.type_registry_if_present().unwrap();
+            let map = closure_jstype::object_type::get_property_map(obj, reg);
+            for prop_id in map.values() {
+                if let Some(node) = prop_id.get_node(reg)
+                    && !state.in_bundled_ranges(node)
+                {
+                    return false;
+                }
+            }
+            map.get_own_known_symbols()
+        };
+        if !syms.is_empty() {
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            for sym in syms {
+                if let Some(prop_id) = obj.get_own_slot(reg, ast, SymbolKey::new(sym))
+                    && let Some(node) = prop_id.get_node(reg)
+                    && !state.in_bundled_ranges(node)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn compute_bundled_type_clean(&mut self, compiler: &mut AbstractCompiler, ty: TypeId) -> bool {
+        use closure_jstype::js_type_class::JSTypeClass;
+        let cls = ty.get_type_class(compiler.get_type_registry());
+        match cls {
+            JSTypeClass::FUNCTION => {
+                // Check source node, own props, prototype/instance props, and collect supertypes.
+                let (source_ok, deps) = {
+                    let state = self.bundled_extern_state.as_ref().unwrap();
+                    let src_ok = FunctionType::get_source(ty, compiler.get_type_registry())
+                        .is_none_or(|n| state.in_bundled_ranges(n));
+                    if !src_ok || !Self::object_own_props_in_bundled_ranges(compiler, state, ty) {
+                        return false;
+                    }
+                    let has_inst = ty.has_instance_type(compiler.get_type_registry());
+                    if has_inst {
+                        let (proto_ty, inst_ty, proto_slot_node) = {
+                            let (reg, ast) = compiler.get_type_registry_and_ast();
+                            let proto = ty.get_prototype(reg, ast);
+                            let inst = ty.get_instance_type(reg);
+                            let slot_node = ty
+                                .get_own_slot(reg, ast, "prototype")
+                                .and_then(|s| s.get_node(reg));
+                            (proto, inst, slot_node)
+                        };
+                        let state = self.bundled_extern_state.as_ref().unwrap();
+                        if proto_slot_node.is_some_and(|n| !state.in_bundled_ranges(n)) {
+                            return false;
+                        }
+                        if !Self::object_own_props_in_bundled_ranges(compiler, state, proto_ty) {
+                            return false;
+                        }
+                        if let Some(inst) = inst_ty
+                            && !Self::object_own_props_in_bundled_ranges(compiler, state, inst)
+                        {
+                            return false;
+                        }
+                    }
+                    let mut deps = Vec::new();
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    if ty.is_constructor(reg) {
+                        if let Some(sup) = ty.get_super_class_constructor(reg, ast)
+                            && sup != ty
+                        {
+                            deps.push(sup);
+                        }
+                        for iface in ty.get_own_implemented_interfaces(reg) {
+                            let raw = iface.get_raw_type(reg);
+                            let Some(iface_ctor) = raw.get_constructor(reg) else {
+                                return false;
+                            };
+                            if !iface_ctor.is_interface(reg) {
+                                return false;
+                            }
+                            deps.push(iface_ctor);
+                        }
+                    } else if ty.is_interface(reg) {
+                        for ext in ty.get_extended_interfaces(reg) {
+                            let raw = ext.get_raw_type(reg);
+                            let Some(ext_ctor) = raw.get_constructor(reg) else {
+                                return false;
+                            };
+                            if !ext_ctor.is_interface(reg) {
+                                return false;
+                            }
+                            deps.push(ext_ctor);
+                        }
+                    }
+                    (true, deps)
+                };
+                if !source_ok {
+                    return false;
+                }
+                for dep in deps {
+                    if !self.is_bundled_type_clean(compiler, dep) {
+                        return false;
+                    }
+                }
+                true
+            }
+            JSTypeClass::INSTANCE_OBJECT | JSTypeClass::PROTOTYPE_OBJECT => {
+                let owner_or_ctor = {
+                    let reg = compiler.get_type_registry();
+                    if ty.is_function_prototype_type(reg) {
+                        ty.get_owner_function(reg)
+                    } else {
+                        ty.get_constructor(reg)
+                    }
+                };
+                if let Some(ctor) = owner_or_ctor {
+                    return self.is_bundled_type_clean(compiler, ctor);
+                }
+                let state = self.bundled_extern_state.as_ref().unwrap();
+                if !Self::object_own_props_in_bundled_ranges(compiler, state, ty) {
+                    return false;
+                }
+                let imp_proto = {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    ty.get_implicit_prototype(reg, ast)
+                };
+                if let Some(p) = imp_proto
+                    && p != ty
+                {
+                    return self.is_bundled_type_clean(compiler, p);
+                }
+                true
+            }
+            JSTypeClass::ENUM => {
+                let state = self.bundled_extern_state.as_ref().unwrap();
+                let src_ok = EnumType::get_source(ty, compiler.get_type_registry())
+                    .is_none_or(|n| state.in_bundled_ranges(n));
+                src_ok && Self::object_own_props_in_bundled_ranges(compiler, state, ty)
+            }
+            _ => false,
+        }
     }
 
     /// Rust-only: Java's `type instanceof FunctionType` (FunctionType and its subclasses
@@ -5628,7 +6344,7 @@ impl TypeCheck {
 
     /// Rust-only (performance divergence): lazily computes and caches immutable per-`TypeId`
     /// predicates queried on every `GETPROP`, `ASSIGN`, and node-accounting step.
-    fn get_type_check_flags(&mut self, compiler: &mut AbstractCompiler, type_: TypeId) -> u8 {
+    fn get_type_check_flags(&mut self, compiler: &mut AbstractCompiler, type_: TypeId) -> u16 {
         let idx = type_.0 as usize;
         if idx < self.type_check_flags.len() {
             let flags = self.type_check_flags[idx];
@@ -5641,7 +6357,7 @@ impl TypeCheck {
             .unwrap_or_else(|| self.get_native_type(compiler, READONLY_ARRAY_TYPE));
         let is_cached_unk = self.is_cached_unknown(type_);
         let (reg, ast) = compiler.get_type_registry_and_ast();
-        let mut flags = TC_FLAG_POPULATED;
+        let mut flags: u16 = TC_FLAG_POPULATED;
         if type_.is_dict(reg, ast) {
             flags |= TC_FLAG_IS_DICT;
         }
@@ -5692,6 +6408,12 @@ impl TypeCheck {
         }
         if type_.is_empty_type(reg) {
             flags |= TC_FLAG_IS_EMPTY;
+        }
+        if type_
+            .to_maybe_function_type(reg)
+            .is_some_and(|ft| ft.is_abstract(reg) && !ft.is_constructor(reg))
+        {
+            flags |= TC_FLAG_IS_ABSTRACT_NON_CTOR;
         }
         if idx >= self.type_check_flags.len() {
             self.type_check_flags.resize(idx + 1, 0);

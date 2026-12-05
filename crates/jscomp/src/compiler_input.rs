@@ -84,6 +84,8 @@ pub(crate) struct CompilerInputData {
 struct JsAst {
     root: Option<NodeId>,
     from_bundled_snapshot: bool,
+    source_info_annotated: bool,
+    from_typed_ast: bool,
     features: Option<FeatureSet>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,6 +147,9 @@ impl CompilerInput {
             let features = crate::node_util::NodeUtil::get_feature_set_of_script(compiler, root);
             let mut state = self.state.lock().unwrap();
             state.ast.root = Some(root);
+            state.ast.from_bundled_snapshot = false;
+            state.ast.source_info_annotated = false;
+            state.ast.from_typed_ast = true;
             state.ast.features = features;
         } else {
             self.parse(compiler);
@@ -163,85 +168,179 @@ impl CompilerInput {
     pub(crate) fn is_parsed(&self) -> bool {
         self.state.lock().unwrap().ast.root.is_some()
     }
+    pub(crate) fn was_source_info_annotated(&self) -> bool {
+        self.state.lock().unwrap().ast.source_info_annotated
+    }
+    pub(crate) fn was_from_typed_ast(&self) -> bool {
+        self.state.lock().unwrap().ast.from_typed_ast
+    }
     // port: CompilerInput.JsAst#parse
     fn parse(&self, compiler: &mut AbstractCompiler) {
-        match self.source_file.read_source() {
-            Ok(code) => {
-                let config = compiler.get_parser_config(if self.source_file.is_extern() {
-                    ConfigContext::EXTERNS
-                } else {
-                    ConfigContext::DEFAULT
-                });
-                // Install the extern or worker result when this input is requested, preserving
-                // shared arena ids and diagnostic order. A caller tracking individual parser
-                // mutations needs the source parse.
-                let snapshot = self
+        let config = compiler.get_parser_config(if self.source_file.is_extern() {
+            ConfigContext::EXTERNS
+        } else {
+            ConfigContext::DEFAULT
+        });
+        // Rust-only (performance divergence): when the source is not yet in memory and a preparse
+        // worker already loaded and parsed it uncached, take both the AST and its decoded
+        // `JsString` directly without reading/decoding the file a second time or scanning it.
+        let unified_taken = if !compiler.ast.is_tracking_changes()
+            && !self.source_file.has_source_in_memory()
+            && crate::parallel_parse::unified_preparse_mode()
+                != crate::parallel_parse::UnifiedPreparseMode::Off
+        {
+            crate::parallel_parse::take_unified(compiler, self, &config)
+        } else {
+            None
+        };
+        if let Some((result, errors, code, srcinfo_annotated)) = unified_taken {
+            if crate::parallel_parse::unified_preparse_mode()
+                == crate::parallel_parse::UnifiedPreparseMode::Verify
+            {
+                let disk_code = self
                     .source_file
-                    .extern_snapshot(&config, &code)
-                    .filter(|_| !compiler.ast.is_tracking_changes());
-                let (result, errors) = if let Some(bytes) = snapshot {
-                    let start = compiler.ast.node_count();
-                    let result = closure_parsing::extern_snapshot::load(
-                        bytes,
-                        &mut compiler.ast,
-                        self.source_file.clone(),
-                    );
-                    if let (Some(root), Some(data)) =
-                        (result.ast, self.source_file.bundled_script_summary())
-                    {
-                        compiler.ast.watch_parsed_nodes(start, root, data);
-                    }
-                    (result, Vec::new())
-                } else if let Some(parsed) =
-                    crate::parallel_parse::take(compiler, self, &config, code.as_text())
-                {
-                    parsed
-                } else {
-                    let mut errors = crate::rhino_error_reporter::RecordingErrorHandler::default();
-                    let mut reporter =
-                        crate::rhino_error_reporter::RhinoErrorReporter::for_old_rhino(&mut errors);
-                    let result = ParserRunner::parse(
-                        &mut compiler.ast,
-                        self.source_file.clone(),
-                        code.into_text(),
-                        &config,
-                        &mut reporter,
-                    );
-                    (result, errors.errors)
-                };
-                for error in errors {
-                    compiler.report(error);
-                }
-                {
-                    let mut state = self.state.lock().unwrap();
-                    state.ast.root = result.ast;
-                    state.ast.from_bundled_snapshot = snapshot.is_some();
-                    state.ast.features = Some(result.features);
-                }
-                if compiler.get_options().preserves_detailed_source_info() {
-                    compiler.add_comments(self.source_file.get_name(), result.comments);
-                }
-                if let Some(url) = result.source_map_url
-                    && compiler.get_options().get_resolve_source_map_annotations()
-                {
-                    if let Some(file) =
-                        crate::source_map_resolver::SourceMapResolver::extract_source_map(
-                            &self.source_file,
-                            &url.to_string_lossy(),
-                            compiler.get_options().get_parse_inline_source_maps(),
-                        )
-                    {
-                        compiler.add_input_source_map(
-                            self.source_file.get_name(),
-                            crate::source_map_input::SourceMapInput::new(Arc::new(file)),
-                        );
-                    }
-                }
+                    .load_code_uncached()
+                    .expect("CLOSURE_RS_UNIFIED_PREPARSE=verify: load_code_uncached failed");
+                assert_eq!(
+                    code,
+                    disk_code,
+                    "CLOSURE_RS_UNIFIED_PREPARSE=verify: preparsed code differs from disk for {}",
+                    self.get_name()
+                );
             }
-            Err(error) => compiler.report(JSError::make_without_location(
-                &READ_ERROR,
-                &[self.source_file.get_name(), &error.to_string()],
-            )),
+            // Populate `num_bytes`/`num_lines_pending` identically to `read_source()`;
+            // `clear_cached_source()` in `get_js_ast_root` finalizes `num_lines` and drops `code`.
+            self.source_file.set_code_deprecated(code);
+            self.finish_parse(compiler, result, errors, false, srcinfo_annotated);
+        } else {
+            match self.source_file.read_source() {
+                Ok(code) => {
+                    // Install the extern or worker result when this input is requested, preserving
+                    // shared arena ids and diagnostic order. A caller tracking individual parser
+                    // mutations needs the source parse.
+                    let fast_idx = if !compiler.ast.is_tracking_changes()
+                        && SourceFile::fast_extern_load_enabled()
+                    {
+                        self.source_file.fast_extern_index(&config, &code)
+                    } else {
+                        None
+                    };
+                    let legacy_snapshot =
+                        if fast_idx.is_none() && !compiler.ast.is_tracking_changes() {
+                            self.source_file.extern_snapshot(&config, &code)
+                        } else {
+                            None
+                        };
+                    let from_bundled_snapshot = fast_idx.is_some() || legacy_snapshot.is_some();
+                    let (result, errors, srcinfo_annotated) = if let Some(fast_idx) = fast_idx {
+                        let start = compiler.ast.node_count();
+                        let record_loaded_props = compiler.get_options().is_typechecking_enabled()
+                            || compiler.get_options().get_infer_types();
+                        let verify_ctx = SourceFile::fast_extern_load_verify().then(|| {
+                            (
+                                compiler.ast.presence_summary(),
+                                compiler
+                                    .ast
+                                    .implicit_template_bound_root()
+                                    .map(|n| n.arena_index()),
+                            )
+                        });
+                        let result = SourceFile::load_fast_extern(
+                            fast_idx,
+                            &mut compiler.ast,
+                            self.source_file.clone(),
+                            record_loaded_props,
+                        );
+                        let summary = self.source_file.bundled_script_summary();
+                        if let (Some(root), Some(data)) = (result.ast, summary) {
+                            compiler.ast.watch_parsed_nodes(start, root, data);
+                        }
+                        if let Some((presence_before, bound_slot_before)) = verify_ctx {
+                            let legacy_bytes = self
+                                .source_file
+                                .extern_snapshot(&config, &code)
+                                .expect("fast bundled extern must have matching legacy snapshot");
+                            let mut shadow = closure_rhino::node::Ast::new();
+                            shadow.reserve_nodes(compiler.ast.node_count() as usize);
+                            for i in 0..start as usize {
+                                if bound_slot_before == Some(i) {
+                                    closure_rhino::js_type_expression::JSTypeExpression::implicit_template_bound(&mut shadow);
+                                } else {
+                                    shadow.new_node(Token::EMPTY);
+                                }
+                            }
+                            shadow.set_presence_summary(presence_before);
+                            let legacy = closure_parsing::extern_snapshot::load(
+                                legacy_bytes,
+                                &mut shadow,
+                                self.source_file.clone(),
+                            );
+                            if let (Some(legacy_root), Some(data)) = (legacy.ast, summary) {
+                                shadow.watch_parsed_nodes(start, legacy_root, data);
+                            }
+                            assert_eq!(
+                                result.features,
+                                legacy.features,
+                                "{}: fast extern features mismatch",
+                                self.source_file.get_name()
+                            );
+                            closure_rhino::node::snapshot::verify_loaded_range(
+                                &compiler.ast,
+                                &shadow,
+                                start,
+                                result.ast.expect("fast extern root"),
+                                legacy.ast.expect("legacy extern root"),
+                                record_loaded_props,
+                                self.source_file.get_name(),
+                            );
+                        }
+                        (result, Vec::new(), false)
+                    } else if let Some(bytes) = legacy_snapshot {
+                        let start = compiler.ast.node_count();
+                        let result = closure_parsing::extern_snapshot::load(
+                            bytes,
+                            &mut compiler.ast,
+                            self.source_file.clone(),
+                        );
+                        if let (Some(root), Some(data)) =
+                            (result.ast, self.source_file.bundled_script_summary())
+                        {
+                            compiler.ast.watch_parsed_nodes(start, root, data);
+                        }
+                        (result, Vec::new(), false)
+                    } else if let Some(parsed) =
+                        crate::parallel_parse::take(compiler, self, &config, code.as_text())
+                    {
+                        parsed
+                    } else {
+                        let mut errors =
+                            crate::rhino_error_reporter::RecordingErrorHandler::default();
+                        let mut reporter =
+                            crate::rhino_error_reporter::RhinoErrorReporter::for_old_rhino(
+                                &mut errors,
+                            );
+                        let result = ParserRunner::parse(
+                            &mut compiler.ast,
+                            self.source_file.clone(),
+                            code.into_text(),
+                            &config,
+                            &mut reporter,
+                        );
+                        (result, errors.errors, false)
+                    };
+                    self.finish_parse(
+                        compiler,
+                        result,
+                        errors,
+                        from_bundled_snapshot,
+                        srcinfo_annotated,
+                    );
+                }
+                Err(error) => compiler.report(JSError::make_without_location(
+                    &READ_ERROR,
+                    &[self.source_file.get_name(), &error.to_string()],
+                )),
+            }
         }
         let root = self
             .state
@@ -252,6 +351,43 @@ impl CompilerInput {
             .unwrap_or_else(|| IR::script(compiler));
         self.state.lock().unwrap().ast.root = Some(root);
         root.set_static_source_file(compiler, Some(self.source_file.clone()));
+    }
+    fn finish_parse(
+        &self,
+        compiler: &mut AbstractCompiler,
+        result: closure_parsing::parser_runner::ParseResult,
+        errors: Vec<JSError>,
+        from_bundled_snapshot: bool,
+        srcinfo_annotated: bool,
+    ) {
+        for error in errors {
+            compiler.report(error);
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            state.ast.root = result.ast;
+            state.ast.from_bundled_snapshot = from_bundled_snapshot;
+            state.ast.source_info_annotated = srcinfo_annotated;
+            state.ast.from_typed_ast = false;
+            state.ast.features = Some(result.features);
+        }
+        if compiler.get_options().preserves_detailed_source_info() {
+            compiler.add_comments(self.source_file.get_name(), result.comments);
+        }
+        if let Some(url) = result.source_map_url
+            && compiler.get_options().get_resolve_source_map_annotations()
+        {
+            if let Some(file) = crate::source_map_resolver::SourceMapResolver::extract_source_map(
+                &self.source_file,
+                &url.to_string_lossy(),
+                compiler.get_options().get_parse_inline_source_maps(),
+            ) {
+                compiler.add_input_source_map(
+                    self.source_file.get_name(),
+                    crate::source_map_input::SourceMapInput::new(Arc::new(file)),
+                );
+            }
+        }
     }
     // port: CompilerInput#getInputId
     pub fn get_input_id(&self) -> &InputId {
@@ -286,6 +422,8 @@ impl CompilerInput {
         let mut state = self.state.lock().unwrap();
         state.ast.root = None;
         state.ast.from_bundled_snapshot = false;
+        state.ast.source_info_annotated = false;
+        state.ast.from_typed_ast = false;
         drop(state);
         self.source_file.clear_cached_source();
     }
@@ -296,6 +434,8 @@ impl CompilerInput {
         let mut state = self.state.lock().unwrap();
         state.ast.root = Some(shadow_script);
         state.ast.from_bundled_snapshot = false;
+        state.ast.source_info_annotated = false;
+        state.ast.from_typed_ast = false;
     }
     // port: CompilerInput#setCompiler
     pub fn set_compiler(&self, _compiler: &AbstractCompiler) {
@@ -514,60 +654,178 @@ impl CompilerInput {
                 uncached.push(input.clone());
             }
         }
-        let threads = crate::parallel_parse::parallel_thread_count(uncached.len(), 8, 8);
-        if threads < 2 {
-            return;
-        }
-        struct RecordingErrorManager {
-            errors: Vec<(crate::check_level::CheckLevel, JSError)>,
-        }
-        impl crate::error_handler::ErrorHandler for RecordingErrorManager {
-            fn report(&mut self, level: crate::check_level::CheckLevel, error: JSError) {
-                self.errors.push((level, error));
-            }
-        }
-        impl crate::error_manager::ErrorManager for RecordingErrorManager {
-            fn generate_report(&mut self, _ast: &closure_rhino::node::Ast) {}
-            fn get_error_count(&self) -> i32 {
-                0
-            }
-            fn get_warning_count(&self) -> i32 {
-                0
-            }
-            fn get_errors(&self) -> Vec<JSError> {
-                Vec::new()
-            }
-            fn get_warnings(&self) -> Vec<JSError> {
-                Vec::new()
-            }
-            fn set_typed_percent(&mut self, _typed_percent: f64) {}
-            fn get_typed_percent(&self) -> f64 {
-                0.0
-            }
-        }
         type PrebuiltEntry = (
             SimpleDependencyInfo,
             bool,
             Vec<(crate::check_level::CheckLevel, JSError)>,
         );
-        let loader = compiler.get_module_loader().clone();
-        let chunk_size = uncached.len().div_ceil(threads);
-        let mut chunks_out: Vec<Vec<PrebuiltEntry>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for chunk in uncached.chunks(chunk_size) {
-                let loader = loader.clone();
-                handles.push(scope.spawn(move || {
-                    let recorder =
-                        Arc::new(Mutex::new(RecordingErrorManager { errors: Vec::new() }));
-                    let shared: crate::deps::js_file_line_parser::SharedErrorManager =
-                        recorder.clone();
-                    let mut parser =
-                        crate::deps::js_file_regex_parser::JsFileRegexParser::new(shared);
-                    parser.set_module_loader(loader).set_include_goog_base(true);
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for input in chunk {
-                        recorder.lock().unwrap().errors.clear();
-                        let (info, lazy) = match input.source_file.read_source() {
+        let unified_mode = crate::parallel_parse::unified_preparse_mode();
+        let verify_unified = unified_mode == crate::parallel_parse::UnifiedPreparseMode::Verify;
+        let mut results: Vec<Option<PrebuiltEntry>> = (0..uncached.len()).map(|_| None).collect();
+        let mut precomputed_hits = 0usize;
+        let mut remaining: Vec<(
+            usize,
+            CompilerInput,
+            Option<PrebuiltEntry>,
+            Option<JsString>,
+        )> = Vec::new();
+        for (idx, input) in uncached.iter().enumerate() {
+            if unified_mode != crate::parallel_parse::UnifiedPreparseMode::Off
+                && !input.source_file.has_source_in_memory()
+            {
+                let pre = crate::parallel_parse::take_dep_info(compiler, input);
+                if let Some(entry) = pre {
+                    if verify_unified {
+                        let code = crate::parallel_parse::get_loaded_code(compiler, input);
+                        remaining.push((idx, input.clone(), Some(entry), code));
+                    } else {
+                        results[idx] = Some(entry);
+                        precomputed_hits += 1;
+                    }
+                    continue;
+                }
+                let code = crate::parallel_parse::get_loaded_code(compiler, input);
+                remaining.push((idx, input.clone(), None, code));
+            } else {
+                remaining.push((idx, input.clone(), None, None));
+            }
+        }
+        if !remaining.is_empty() {
+            let threads = if unified_mode == crate::parallel_parse::UnifiedPreparseMode::Off {
+                crate::parallel_parse::parallel_thread_count(remaining.len(), 8, 8)
+            } else {
+                let mut total_bytes: u64 = 0;
+                let mut all_sized = true;
+                for (_, input, _, _) in &remaining {
+                    if let Ok(meta) = std::fs::metadata(input.get_name()) {
+                        total_bytes = total_bytes.saturating_add(meta.len());
+                    } else {
+                        all_sized = false;
+                        break;
+                    }
+                }
+                crate::parallel_parse::parallel_thread_count_for_prebuild(
+                    remaining.len(),
+                    total_bytes,
+                    all_sized,
+                    8,
+                )
+            };
+            if threads < 2 && precomputed_hits == 0 {
+                return;
+            }
+            struct RecordingErrorManager {
+                errors: Vec<(crate::check_level::CheckLevel, JSError)>,
+            }
+            impl crate::error_handler::ErrorHandler for RecordingErrorManager {
+                fn report(&mut self, level: crate::check_level::CheckLevel, error: JSError) {
+                    self.errors.push((level, error));
+                }
+            }
+            impl crate::error_manager::ErrorManager for RecordingErrorManager {
+                fn generate_report(&mut self, _ast: &closure_rhino::node::Ast) {}
+                fn get_error_count(&self) -> i32 {
+                    0
+                }
+                fn get_warning_count(&self) -> i32 {
+                    0
+                }
+                fn get_errors(&self) -> Vec<JSError> {
+                    Vec::new()
+                }
+                fn get_warnings(&self) -> Vec<JSError> {
+                    Vec::new()
+                }
+                fn set_typed_percent(&mut self, _typed_percent: f64) {}
+                fn get_typed_percent(&self) -> f64 {
+                    0.0
+                }
+            }
+            let run_chunk = |chunk: &[(
+                usize,
+                CompilerInput,
+                Option<PrebuiltEntry>,
+                Option<JsString>,
+            )],
+                             loader: crate::deps::module_loader::ModuleLoader|
+             -> Vec<(usize, PrebuiltEntry)> {
+                let recorder = Arc::new(Mutex::new(RecordingErrorManager { errors: Vec::new() }));
+                let shared: crate::deps::js_file_line_parser::SharedErrorManager = recorder.clone();
+                let mut parser = crate::deps::js_file_regex_parser::JsFileRegexParser::new(shared);
+                parser.set_module_loader(loader).set_include_goog_base(true);
+                let mut out = Vec::with_capacity(chunk.len());
+                for (idx, input, precomputed, loaded_code) in chunk {
+                    if let Some((pre_info, pre_lazy, pre_errs)) = precomputed {
+                        if verify_unified {
+                            recorder.lock().unwrap().errors.clear();
+                            let (ref_info, ref_lazy) = match input.source_file.read_source() {
+                                Ok(code) => {
+                                    if let Some(info) =
+                                        input.source_file.bundled_dependency_info(&code)
+                                    {
+                                        (info, true)
+                                    } else {
+                                        let info = parser.parse_file(
+                                            input.get_name(),
+                                            input.get_name(),
+                                            code.into_text(),
+                                        );
+                                        (info, true)
+                                    }
+                                }
+                                Err(error) => {
+                                    recorder.lock().unwrap().errors.push((
+                                        crate::check_level::CheckLevel::ERROR,
+                                        JSError::make_without_location(
+                                            &READ_ERROR,
+                                            &[input.get_name(), &error.to_string()],
+                                        ),
+                                    ));
+                                    ((**SimpleDependencyInfo::EMPTY).clone(), false)
+                                }
+                            };
+                            let ref_errs = std::mem::take(&mut recorder.lock().unwrap().errors);
+                            assert_eq!(
+                                *pre_info,
+                                ref_info,
+                                "CLOSURE_RS_UNIFIED_PREPARSE=verify: precomputed dep info mismatch for {}",
+                                input.get_name()
+                            );
+                            assert_eq!(
+                                *pre_lazy,
+                                ref_lazy,
+                                "CLOSURE_RS_UNIFIED_PREPARSE=verify: precomputed dep lazy flag mismatch for {}",
+                                input.get_name()
+                            );
+                            assert_eq!(
+                                *pre_errs,
+                                ref_errs,
+                                "CLOSURE_RS_UNIFIED_PREPARSE=verify: precomputed dep errors mismatch for {}",
+                                input.get_name()
+                            );
+                        }
+                        out.push((*idx, (pre_info.clone(), *pre_lazy, pre_errs.clone())));
+                        continue;
+                    }
+                    recorder.lock().unwrap().errors.clear();
+                    let (info, lazy) = if let Some(code) = loaded_code {
+                        if verify_unified {
+                            let disk = input
+                                .source_file
+                                .load_code_uncached()
+                                .expect("CLOSURE_RS_UNIFIED_PREPARSE=verify: disk read failed");
+                            assert_eq!(
+                                *code,
+                                disk,
+                                "CLOSURE_RS_UNIFIED_PREPARSE=verify: shared preparse code mismatch for {}",
+                                input.get_name()
+                            );
+                        }
+                        let info =
+                            parser.parse_file(input.get_name(), input.get_name(), code.clone());
+                        (info, true)
+                    } else {
+                        match input.source_file.read_source() {
                             Ok(code) => {
                                 if let Some(info) = input.source_file.bundled_dependency_info(&code)
                                 {
@@ -591,27 +849,45 @@ impl CompilerInput {
                                 ));
                                 ((**SimpleDependencyInfo::EMPTY).clone(), false)
                             }
-                        };
-                        let errs = std::mem::take(&mut recorder.lock().unwrap().errors);
-                        out.push((info, lazy, errs));
+                        }
+                    };
+                    let errs = std::mem::take(&mut recorder.lock().unwrap().errors);
+                    out.push((*idx, (info, lazy, errs)));
+                }
+                out
+            };
+            let loader = compiler.get_module_loader().clone();
+            if threads < 2 {
+                for (idx, entry) in run_chunk(&remaining, loader) {
+                    results[idx] = Some(entry);
+                }
+            } else {
+                let run_chunk = &run_chunk;
+                let chunk_size = remaining.len().div_ceil(threads);
+                let chunks_out: Vec<Vec<(usize, PrebuiltEntry)>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(threads);
+                    for chunk in remaining.chunks(chunk_size) {
+                        let loader = loader.clone();
+                        handles.push(scope.spawn(move || run_chunk(chunk, loader)));
                     }
-                    out
-                }));
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for chunk in chunks_out {
+                    for (idx, entry) in chunk {
+                        results[idx] = Some(entry);
+                    }
+                }
             }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let mut iter = uncached.into_iter();
-        for chunk in chunks_out.drain(..) {
-            for (info, lazy, errors) in chunk {
-                let input = iter.next().unwrap();
-                for (level, error) in errors {
-                    compiler.get_error_manager().report(level, error);
-                }
-                let mut state = input.state.lock().unwrap();
-                if state.dependency_info.is_none() {
-                    state.dependency_info = Some(info);
-                    state.is_lazy_dependency_info = lazy;
-                }
+        }
+        for (input, entry) in uncached.into_iter().zip(results) {
+            let (info, lazy, errors) = entry.unwrap();
+            for (level, error) in errors {
+                compiler.get_error_manager().report(level, error);
+            }
+            let mut state = input.state.lock().unwrap();
+            if state.dependency_info.is_none() {
+                state.dependency_info = Some(info);
+                state.is_lazy_dependency_info = lazy;
             }
         }
     }
@@ -667,6 +943,61 @@ impl CompilerInput {
         if crate::deps::js_file_regex_parser::JsFileRegexParser::is_supported()
             && compiler.prefer_regex_parser()
         {
+            let unified_mode = crate::parallel_parse::unified_preparse_mode();
+            if unified_mode != crate::parallel_parse::UnifiedPreparseMode::Off
+                && !self.source_file.has_source_in_memory()
+            {
+                if let Some((info, lazy, errs)) =
+                    crate::parallel_parse::take_dep_info(compiler, self)
+                {
+                    if unified_mode == crate::parallel_parse::UnifiedPreparseMode::Verify {
+                        let code = self
+                            .source_file
+                            .load_code_uncached()
+                            .expect("CLOSURE_RS_UNIFIED_PREPARSE=verify: disk read failed");
+                        let mut parser = crate::deps::js_file_regex_parser::JsFileRegexParser::new(
+                            compiler.get_shared_error_manager(),
+                        );
+                        let ref_info = parser
+                            .set_module_loader(compiler.get_module_loader().clone())
+                            .set_include_goog_base(true)
+                            .parse_file(self.get_name(), self.get_name(), code);
+                        assert_eq!(
+                            info,
+                            ref_info,
+                            "CLOSURE_RS_UNIFIED_PREPARSE=verify: precomputed dep info mismatch for {}",
+                            self.get_name()
+                        );
+                        return (info, lazy);
+                    }
+                    for (level, error) in errs {
+                        compiler.get_error_manager().report(level, error);
+                    }
+                    return (info, lazy);
+                }
+                if let Some(code) = crate::parallel_parse::get_loaded_code(compiler, self) {
+                    if unified_mode == crate::parallel_parse::UnifiedPreparseMode::Verify {
+                        let disk = self
+                            .source_file
+                            .load_code_uncached()
+                            .expect("CLOSURE_RS_UNIFIED_PREPARSE=verify: disk read failed");
+                        assert_eq!(
+                            code,
+                            disk,
+                            "CLOSURE_RS_UNIFIED_PREPARSE=verify: shared preparse code mismatch for {}",
+                            self.get_name()
+                        );
+                    }
+                    let mut parser = crate::deps::js_file_regex_parser::JsFileRegexParser::new(
+                        compiler.get_shared_error_manager(),
+                    );
+                    let info = parser
+                        .set_module_loader(compiler.get_module_loader().clone())
+                        .set_include_goog_base(true)
+                        .parse_file(self.get_name(), self.get_name(), code);
+                    return (info, true);
+                }
+            }
             match self.source_file.read_source() {
                 Ok(code) => {
                     if let Some(info) = self.source_file.bundled_dependency_info(&code) {

@@ -41,7 +41,10 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::DataFlowAnalysis,
-    function_vars::{FunctionVar, FunctionVars},
+    function_vars::{
+        CollectedVars, FunctionVar, FunctionVars, IIFE_SPLIT_MAX_DEPTH, IIFE_SPLIT_MIN_CHARS,
+        callee_iife_function, lpt_indices, splittable_iife_body, unwrap_iife_call,
+    },
     graph::{adjacency_graph::AdjacencyGraph, graph_node::GraphNode},
     live_variables_analysis::{
         LiveVariableLattice, LiveVariablesAnalysis, MAX_VARIABLES_TO_ANALYZE, PreparedLiveness,
@@ -56,7 +59,7 @@ use crate::{
     var::VarId,
 };
 use closure_parsing::parser::feature_set::FeatureSet;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_not_null, check_state,
     ir::IR,
@@ -64,7 +67,31 @@ use closure_rhino::{
     node::{Ast, NodeId},
     token::Token,
 };
-use std::{cell::RefCell, collections::BTreeSet, collections::VecDeque, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, VecDeque},
+    rc::Rc,
+    sync::LazyLock,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectApplyMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_COALESCE_DIRECT_APPLY=off` disables scope-free `DirectColoring` rewriting;
+/// `=verify` compares a read-only `DirectColoring` dry run against the scope-based
+/// `NodeTraversal` rewrite on every `screen()`-handled merging function.
+static DIRECT_APPLY_MODE: LazyLock<DirectApplyMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_COALESCE_DIRECT_APPLY").as_deref() {
+            Ok("off") => DirectApplyMode::Off,
+            Ok("verify") => DirectApplyMode::Verify,
+            _ => DirectApplyMode::On,
+        },
+    );
 
 // Rust-only: Java shares one MemoizedScopeCreator object between this pass (the field) and its
 // NodeTraversal. The traversal borrows its creator mutably while it runs, so both hold this
@@ -135,12 +162,233 @@ impl Coloring {
     }
 }
 
+/// Rust-only (performance divergence): scope-free coloring metadata for a normalized function
+/// with unique variable names when `!use_pseudo_names`. Stores only variables belonging to
+/// multi-variable color groups so renames apply directly without `SyntacticScope`/`VarId`
+/// allocations.
+struct DirectColoring {
+    /// Bloom mask over `JsString::hash_code() & 63` of merged variable names so non-matching
+    /// `NAME` nodes skip `LookupMap::get` in two instructions.
+    name_bits: u64,
+    /// Maps variable name -> `(compact_var_idx, compact_color)` for multi-var colors only.
+    vars_by_name: LookupMap<JsString, (u8, u8)>,
+    /// Variable spelling, indexed by `compact_var_idx`.
+    var_names: Box<[JsString]>,
+    /// Declaration `NAME` node, indexed by `compact_var_idx`.
+    decl_nodes: Box<[NodeId]>,
+    /// Bit `compact_var_idx` set iff declaration is `let` or `const`.
+    is_let_or_const: u128,
+    /// Bit `compact_var_idx` set iff variable is a live uninitialized loop `let`.
+    live_uninit_mask: u128,
+    /// First-encountered representative `compact_var_idx` per `compact_color` (`u8::MAX` = unset).
+    representatives: Box<[u8]>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectDeclUpdate {
+    make_decl_var_node: Option<NodeId>,
+    orig_live_uninit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DirectEdit {
+    node: NodeId,
+    new_name_idx: u8,
+    decl_update: Option<DirectDeclUpdate>,
+}
+
+/// Rust-only (performance divergence): exact post-order rename/declaration edits precomputed on
+/// `&Ast` worker threads for a leaf normalized function (zero nested functions, so `too_many_vars`
+/// cannot affect traversal). Applies directly on the main thread with zero AST traversal.
+struct DirectPlan {
+    var_names: Box<[JsString]>,
+    edits: Vec<DirectEdit>,
+}
+
+enum DirectApply {
+    Plan(DirectPlan),
+    Coloring(DirectColoring),
+}
+
+impl DirectColoring {
+    #[inline]
+    fn name_bit(name: &JsString) -> u64 {
+        1u64 << (name.hash_code() as u32 & 63)
+    }
+
+    fn from_screen(vars: FunctionVars, out: &CompactColoringOutput) -> Self {
+        let len = vars.ordered.len();
+        let mut color_counts = [0u8; MAX_VARIABLES_TO_ANALYZE as usize];
+        for &c in &out.color_by_var[..len] {
+            if c != u8::MAX {
+                color_counts[usize::from(c)] += 1;
+            }
+        }
+        let mut color_remap = [u8::MAX; MAX_VARIABLES_TO_ANALYZE as usize];
+        let mut num_multi_colors = 0u8;
+        let mut merged_var_count = 0usize;
+        for c in 0..usize::from(out.num_colors) {
+            if color_counts[c] >= 2 {
+                color_remap[c] = num_multi_colors;
+                num_multi_colors += 1;
+                merged_var_count += usize::from(color_counts[c]);
+            }
+        }
+        let mut name_bits = 0u64;
+        let mut vars_by_name = LookupMap::with_capacity(merged_var_count);
+        let mut var_names = Vec::with_capacity(merged_var_count);
+        let mut decl_nodes = Vec::with_capacity(merged_var_count);
+        let mut is_let_or_const = 0u128;
+        let mut live_uninit_mask = 0u128;
+        for (orig_idx, var) in vars.ordered.into_iter().enumerate() {
+            let orig_color = out.color_by_var[orig_idx];
+            if orig_color == u8::MAX {
+                continue;
+            }
+            let compact_color = color_remap[usize::from(orig_color)];
+            if compact_color == u8::MAX {
+                continue;
+            }
+            let compact_idx = var_names.len() as u8;
+            if var.is_let_or_const() {
+                is_let_or_const |= 1u128 << compact_idx;
+            }
+            if out.live_uninit_mask & (1u128 << orig_idx) != 0 {
+                live_uninit_mask |= 1u128 << compact_idx;
+            }
+            name_bits |= Self::name_bit(&var.name);
+            vars_by_name.insert(var.name.clone(), (compact_idx, compact_color));
+            var_names.push(var.name);
+            decl_nodes.push(var.name_node);
+        }
+        Self {
+            name_bits,
+            vars_by_name,
+            var_names: var_names.into_boxed_slice(),
+            decl_nodes: decl_nodes.into_boxed_slice(),
+            is_let_or_const,
+            live_uninit_mask,
+            representatives: vec![u8::MAX; usize::from(num_multi_colors)].into_boxed_slice(),
+        }
+    }
+
+    fn try_into_plan(mut self, ast: &Ast, fn_node: NodeId, is_leaf: bool) -> DirectApply {
+        fn is_in_destructuring_assign(ast: &Ast, n: NodeId) -> bool {
+            let enclosing_target = NodeUtil::get_root_target(ast, n);
+            enclosing_target.is_destructuring_pattern(ast)
+                && enclosing_target.get_parent(ast).unwrap().is_assign(ast)
+        }
+        fn walk(
+            ast: &Ast,
+            n: NodeId,
+            parent: NodeId,
+            is_leaf: bool,
+            coloring: &mut DirectColoring,
+            edits: &mut Vec<DirectEdit>,
+        ) -> bool {
+            if !is_leaf && n.is_function(ast) {
+                // Only fall back to serial `DirectColoring` if a nested function could be skipped
+                // by `MAX_VARIABLES_TO_ANALYZE` (in which case `NodeTraversal` reuses the outer
+                // coloring inside it).
+                return !FunctionVars::might_be_too_many_for_coalesce(ast, n);
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                if !walk(ast, c, n, is_leaf, coloring, edits) {
+                    return false;
+                }
+                child = next;
+            }
+            if !n.is_name(ast) || parent.is_function(ast) {
+                return true;
+            }
+            let name_ref = n.get_string_ref(ast);
+            if coloring.name_bits & DirectColoring::name_bit(name_ref) == 0 {
+                return true;
+            }
+            let Some(&(var_idx, color)) = coloring.vars_by_name.get(name_ref) else {
+                return true;
+            };
+            let rep_slot = &mut coloring.representatives[usize::from(color)];
+            if *rep_slot == u8::MAX {
+                *rep_slot = var_idx;
+                return true;
+            }
+            let coalesced_idx = *rep_slot;
+            if var_idx == coalesced_idx {
+                return true;
+            }
+            let update_decl = NodeUtil::is_name_declaration(ast, Some(parent))
+                || (NodeUtil::get_enclosing_type(ast, n, Token::DESTRUCTURING_LHS).is_some()
+                    && NodeUtil::is_lhs_by_destructuring(ast, n)
+                    && !is_in_destructuring_assign(ast, n));
+            let decl_update = if update_decl {
+                let bit = 1u128 << coalesced_idx;
+                let make_decl_var_node = if coloring.is_let_or_const & bit != 0 {
+                    coloring.is_let_or_const &= !bit;
+                    Some(coloring.decl_nodes[usize::from(coalesced_idx)])
+                } else {
+                    None
+                };
+                let orig_live_uninit =
+                    CoalesceVariableNames::is_uninitialized_let_name_in_loop_body(ast, n)
+                        && (coloring.live_uninit_mask & (1u128 << var_idx)) != 0;
+                Some(DirectDeclUpdate {
+                    make_decl_var_node,
+                    orig_live_uninit,
+                })
+            } else {
+                None
+            };
+            edits.push(DirectEdit {
+                node: n,
+                new_name_idx: coalesced_idx,
+                decl_update,
+            });
+            true
+        }
+        let orig_is_let_or_const = self.is_let_or_const;
+        let mut edits = Vec::new();
+        let fn_name = fn_node.get_first_child(ast).unwrap();
+        let params = fn_name.get_next(ast).unwrap();
+        let body = params.get_next(ast).unwrap();
+        if walk(ast, params, fn_node, is_leaf, &mut self, &mut edits)
+            && walk(ast, body, fn_node, is_leaf, &mut self, &mut edits)
+        {
+            DirectApply::Plan(DirectPlan {
+                var_names: self.var_names,
+                edits,
+            })
+        } else {
+            self.is_let_or_const = orig_is_let_or_const;
+            self.representatives.fill(u8::MAX);
+            DirectApply::Coloring(self)
+        }
+    }
+}
+
+/// Rust-only: action log entry used by `CLOSURE_RS_COALESCE_DIRECT_APPLY=verify`.
+#[derive(Debug, PartialEq, Eq)]
+struct CoalesceVerifyAction {
+    node: NodeId,
+    new_name: JsString,
+    update_decl: bool,
+    make_decl_var_node: Option<NodeId>,
+    orig_live_uninit: bool,
+}
+
 /// Rust-only (performance divergence): what `CoalesceVariableNames::screen` settles for a function.
 enum Screened {
     /// `process` skips the function (`MAX_VARIABLES_TO_ANALYZE`).
     TooManyVariables,
     /// `process` records that the function merges no variables.
     NoMerge,
+    /// Direct scope-free rewrite plan or coloring for a normalized function with unique names.
+    DirectMerge(Box<DirectApply>),
+    /// For `CLOSURE_RS_COALESCE_DIRECT_APPLY=verify`: carries both `DirectApply` and the
+    /// scope-materializable `CompactColoringOutput`.
+    VerifyDirectMerge(Box<(DirectApply, Vec<JsString>, CompactColoringOutput)>),
     /// The job's output for the variables named, in their order; `process` materializes it with
     /// the variables of the scopes when those have the same names in the same order.
     Merge(Box<(Vec<JsString>, CompactColoringOutput)>),
@@ -160,7 +408,7 @@ struct PreparedCoalesceJob {
     fn_node: NodeId,
     prepared: PreparedLiveness,
     es3_escape_2_params: bool,
-    variables_by_name: IndexMap<JsString, u128>,
+    variables_by_name: LookupMap<JsString, u128>,
     base_eligible: u128,
     parameters: u128,
     var_indices: Vec<i32>,
@@ -327,13 +575,20 @@ pub struct CoalesceVariableNames {
     should_optimize_scope_stack: VecDeque<bool>,
     // Rust-only: the cfg-root stack of the NodeTraversal.AbstractCfgCallback superclass.
     cfgs: VecDeque<NodeId>,
-    /// Rust-only (performance divergence): precomputed colorings from parallel Phase 2 when
-    /// `!use_pseudo_names && export_tests_are_pure()`. Absent key means `should_optimize_scope`
-    /// returned `None` (too many vars).
-    precomputed: Option<IndexMap<NodeId, Option<FunctionColoring>>>,
+    /// Rust-only (performance divergence): precomputed merging colorings for fallback functions
+    /// when `!use_pseudo_names && export_tests_are_pure()`. Functions not in `too_many_vars` and
+    /// absent from `precomputed` had `NoMerge` or were already rewritten by `DirectColoring`.
+    precomputed: Option<LookupMap<NodeId, FunctionColoring>>,
+    /// Rust-only (performance divergence): with `precomputed`, functions skipped for
+    /// `MAX_VARIABLES_TO_ANALYZE` (which do NOT push a coloring frame in `enter_scope_with_cfg`).
+    too_many_vars: Option<LookupSet<NodeId>>,
     /// Rust-only (performance divergence): with `precomputed`, the nodes (by arena index, as
     /// bits) on the path from the root to a function with a coloring (see `process`).
     on_path_to_coloring: Option<Vec<u64>>,
+    /// Rust-only: active function stack & per-function action logs for
+    /// `CLOSURE_RS_COALESCE_DIRECT_APPLY=verify`.
+    verify_fn_stack: Vec<NodeId>,
+    verify_actions: Option<LookupMap<NodeId, Vec<CoalesceVerifyAction>>>,
 }
 
 impl CoalesceVariableNames {
@@ -356,7 +611,10 @@ impl CoalesceVariableNames {
             should_optimize_scope_stack: VecDeque::new(),
             cfgs: VecDeque::new(),
             precomputed: None,
+            too_many_vars: None,
             on_path_to_coloring: None,
+            verify_fn_stack: Vec::new(),
+            verify_actions: None,
         }
     }
 
@@ -405,11 +663,16 @@ impl CoalesceVariableNames {
     fn enter_scope_with_cfg(&mut self, t: &mut NodeTraversal<'_>) {
         if let Some(precomputed) = &mut self.precomputed {
             let scope_root = t.get_scope_root().unwrap();
-            if scope_root.is_function(t)
-                && let Some(coloring) = precomputed.swap_remove(&scope_root)
-            {
+            let is_too_many = self
+                .too_many_vars
+                .as_ref()
+                .is_some_and(|set| set.contains(&scope_root));
+            if scope_root.is_function(t) && !is_too_many {
                 self.should_optimize_scope_stack.push_front(true);
-                self.colorings.push(coloring);
+                self.colorings.push(precomputed.remove(&scope_root));
+                if self.verify_actions.is_some() {
+                    self.verify_fn_stack.push(scope_root);
+                }
             } else {
                 self.should_optimize_scope_stack.push_front(false);
             }
@@ -508,6 +771,9 @@ impl CoalesceVariableNames {
             return;
         }
         self.colorings.pop().unwrap();
+        if self.verify_actions.is_some() {
+            self.verify_fn_stack.pop();
+        }
     }
 
     /// Updates declarations of the given name node and the coalesced variable. Firstly, it
@@ -605,7 +871,7 @@ impl CoalesceVariableNames {
         let variables = liveness.get_all_variables_in_order();
         let mut eligible = 0u128;
         let mut parameters = 0u128;
-        let mut variables_by_name = IndexMap::<JsString, u128>::default();
+        let mut variables_by_name = LookupMap::<JsString, u128>::with_capacity(variables.len());
         let mut var_indices = Vec::with_capacity(variables.len());
         for (index, &v) in variables.iter().enumerate() {
             let bit = 1u128 << index;
@@ -666,7 +932,7 @@ impl CoalesceVariableNames {
     fn compute_coloring_readonly(
         ast: &Ast,
         liveness: &LiveVariablesAnalysis,
-        variables_by_name: &IndexMap<JsString, u128>,
+        variables_by_name: &LookupMap<JsString, u128>,
         eligible: u128,
         parameters: u128,
         var_indices: &[i32],
@@ -708,12 +974,13 @@ impl CoalesceVariableNames {
                 *row |= parameters;
             }
         }
-        let mut index_by_var =
-            IndexMap::<VarId, i32>::with_capacity_and_hasher(variables.len(), Default::default());
+        let mut index_by_var = LookupMap::<VarId, i32>::with_capacity(variables.len());
         for (&v, &idx) in variables.iter().zip(var_indices.iter()) {
             index_by_var.insert(v, idx);
         }
-        Coloring::from_interference(variables, &neighbors, eligible, |v| index_by_var[&v])
+        Coloring::from_interference(variables, &neighbors, eligible, |v| {
+            *index_by_var.get(&v).unwrap()
+        })
     }
 
     /// Returns whether this variable's declaration also declares other names.
@@ -754,6 +1021,17 @@ impl CoalesceVariableNames {
         compiler: &mut AbstractCompiler,
         name: NodeId,
         original_var: VarId,
+    ) {
+        let orig_live_uninit =
+            self.is_uninitialized_let_name_in_loop_body_and_live(compiler, name, original_var);
+        self.remove_var_declaration_inner(compiler, name, orig_live_uninit);
+    }
+
+    fn remove_var_declaration_inner(
+        &self,
+        compiler: &mut AbstractCompiler,
+        name: NodeId,
+        orig_live_uninit: bool,
     ) {
         let var = NodeUtil::get_enclosing_node(compiler, name, &|ast, n| {
             NodeUtil::is_name_declaration(ast, Some(n))
@@ -804,11 +1082,7 @@ impl CoalesceVariableNames {
                     assign = NodeUtil::new_expr(compiler, assign);
                 }
                 var.replace_with(compiler, assign);
-            } else if self.is_uninitialized_let_name_in_loop_body_and_live(
-                compiler,
-                name,
-                original_var,
-            ) {
+            } else if orig_live_uninit {
                 name.detach(compiler);
                 let undefined_value = self
                     .ast_factory
@@ -944,32 +1218,28 @@ impl CoalesceVariableNames {
         is_es3: bool,
         can_continue_after_errors: bool,
         fn_node: NodeId,
+        direct_mode: DirectApplyMode,
+        parallel_verify: bool,
     ) -> Option<Screened> {
-        let vars = FunctionVars::collect(ast, fn_node)?;
-        let count = vars.ordered.len() as i32;
-        if count > MAX_VARIABLES_TO_ANALYZE + 1 {
-            return Some(Screened::TooManyVariables);
-        }
-        if !vars.well_below_max() {
-            return None;
-        }
-        if vars.ordered.len() < 2 || vars.ordered.iter().all(FunctionVar::is_param) {
-            return Some(Screened::NoMerge);
-        }
+        let vars = match FunctionVars::collect_for_coalesce(ast, fn_node)? {
+            CollectedVars::TooManyVars => return Some(Screened::TooManyVariables),
+            CollectedVars::NoMerge => return Some(Screened::NoMerge),
+            CollectedVars::Vars(vars) => vars,
+        };
         let escaped = vars.escaped(convention);
         let prepared = PreparedLiveness::from_function_vars(ast, fn_node, &vars, &escaped, false)?;
         let mut base_eligible = 0u128;
         let mut parameters = 0u128;
-        let mut variables_by_name = IndexMap::<JsString, u128>::default();
+        let mut variables_by_name = LookupMap::<JsString, u128>::with_capacity(vars.ordered.len());
         let mut var_indices = Vec::with_capacity(vars.ordered.len());
         let mut uninit_loop_lets = Vec::new();
-        let mut name_to_index = IndexMap::<JsString, i32>::default();
+        let mut name_to_index = LookupMap::<JsString, i32>::with_capacity(vars.ordered.len());
         for (idx, v) in vars.ordered.iter().enumerate() {
             name_to_index.insert(v.name.clone(), idx as i32);
         }
         for (index, v) in vars.ordered.iter().enumerate() {
             let bit = 1u128 << index;
-            let var_index = name_to_index[&v.name];
+            let var_index = *name_to_index.get(&v.name).unwrap();
             var_indices.push(var_index);
             *variables_by_name.entry(v.name.clone()).or_default() |= bit;
             if Self::is_uninitialized_let_name_in_loop_body(ast, v.name_node) {
@@ -1002,11 +1272,295 @@ impl CoalesceVariableNames {
         };
         match job.run_borrowed(ast, can_continue_after_errors) {
             None => Some(Screened::NoMerge),
-            Some(out) => Some(Screened::Merge(Box::new((
-                vars.ordered.into_iter().map(|var| var.name).collect(),
-                out,
-            )))),
+            Some(out) => {
+                if vars.has_unique_names() {
+                    let is_leaf = !vars.has_nested_function();
+                    match direct_mode {
+                        DirectApplyMode::On if !parallel_verify => {
+                            let apply = DirectColoring::from_screen(vars, &out)
+                                .try_into_plan(ast, fn_node, is_leaf);
+                            return Some(Screened::DirectMerge(Box::new(apply)));
+                        }
+                        DirectApplyMode::Verify => {
+                            let names: Vec<JsString> =
+                                vars.ordered.iter().map(|var| var.name.clone()).collect();
+                            let apply = DirectColoring::from_screen(vars, &out)
+                                .try_into_plan(ast, fn_node, is_leaf);
+                            return Some(Screened::VerifyDirectMerge(Box::new((
+                                apply, names, out,
+                            ))));
+                        }
+                        DirectApplyMode::On | DirectApplyMode::Off => {}
+                    }
+                }
+                Some(Screened::Merge(Box::new((
+                    vars.ordered.into_iter().map(|var| var.name).collect(),
+                    out,
+                ))))
+            }
         }
+    }
+
+    /// Rust-only (performance divergence): applies a precomputed `DirectPlan` without
+    /// traversing the function's AST on the main thread. All edits belong strictly to `fn_node`
+    /// (never inside a nested function), so `report_change_to_change_scope(fn_node)` is reported
+    /// once per non-empty plan instead of walking parent chains on every renamed `NAME`.
+    fn apply_direct_plan(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+        plan: &DirectPlan,
+    ) {
+        if plan.edits.is_empty() {
+            return;
+        }
+        for edit in &plan.edits {
+            let coalesced_name = plan.var_names[usize::from(edit.new_name_idx)].clone();
+            edit.node.set_string(compiler, coalesced_name);
+            if let Some(decl) = edit.decl_update {
+                if let Some(name_node) = decl.make_decl_var_node {
+                    if Self::is_uninitialized_let_name_in_loop_body(compiler, name_node) {
+                        let undefined_value = self
+                            .ast_factory
+                            .create_undefined_value(compiler)
+                            .srcref_tree(compiler, name_node);
+                        name_node.add_child_to_front(compiler, undefined_value);
+                    }
+                    let decl_node = NodeUtil::get_enclosing_node(
+                        compiler,
+                        name_node.get_parent(compiler).unwrap(),
+                        &|ast, n| NodeUtil::is_name_declaration(ast, Some(n)),
+                    )
+                    .unwrap();
+                    decl_node.set_token(compiler, Token::VAR);
+                }
+                self.remove_var_declaration_inner(compiler, edit.node, decl.orig_live_uninit);
+            }
+        }
+        compiler.report_change_to_change_scope(fn_node);
+    }
+
+    /// Rust-only (performance divergence): applies a scope-free `DirectColoring` rewrite to
+    /// `fn_node` in exact `NodeTraversal` post-order.
+    fn apply_direct_coloring(
+        &self,
+        compiler: &mut AbstractCompiler,
+        fn_node: NodeId,
+        coloring: &mut DirectColoring,
+        too_many_vars: &LookupSet<NodeId>,
+    ) {
+        let fn_name = fn_node.get_first_child(compiler).unwrap();
+        let params = fn_name.get_next(compiler).unwrap();
+        let body = params.get_next(compiler).unwrap();
+        self.rewrite_direct_subtree(compiler, params, fn_node, coloring, too_many_vars);
+        self.rewrite_direct_subtree(compiler, body, fn_node, coloring, too_many_vars);
+    }
+
+    fn rewrite_direct_subtree(
+        &self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        parent: NodeId,
+        coloring: &mut DirectColoring,
+        too_many_vars: &LookupSet<NodeId>,
+    ) {
+        if n.is_function(compiler) {
+            if too_many_vars.contains(&n) {
+                let fn_name = n.get_first_child(compiler).unwrap();
+                let params = fn_name.get_next(compiler).unwrap();
+                let body = params.get_next(compiler).unwrap();
+                self.rewrite_direct_subtree(compiler, params, n, coloring, too_many_vars);
+                self.rewrite_direct_subtree(compiler, body, n, coloring, too_many_vars);
+            }
+            return;
+        }
+        let mut child = n.get_first_child(compiler);
+        while let Some(c) = child {
+            let next = c.get_next(compiler);
+            self.rewrite_direct_subtree(compiler, c, n, coloring, too_many_vars);
+            child = next;
+        }
+        if !n.is_name(compiler) || parent.is_function(compiler) {
+            return;
+        }
+        let name_ref = n.get_string_ref(compiler);
+        if coloring.name_bits & DirectColoring::name_bit(name_ref) == 0 {
+            return;
+        }
+        let Some(&(var_idx, color)) = coloring.vars_by_name.get(name_ref) else {
+            return;
+        };
+        let rep_slot = &mut coloring.representatives[usize::from(color)];
+        if *rep_slot == u8::MAX {
+            *rep_slot = var_idx;
+            return;
+        }
+        let coalesced_idx = *rep_slot;
+        if var_idx == coalesced_idx {
+            return;
+        }
+        let coalesced_name = coloring.var_names[usize::from(coalesced_idx)].clone();
+        n.set_string(compiler, coalesced_name);
+        compiler.report_change_to_enclosing_scope(n);
+        self.update_declarations_post_coalescing_direct(
+            compiler,
+            n,
+            coalesced_idx,
+            var_idx,
+            parent,
+            coloring,
+        );
+    }
+
+    fn update_declarations_post_coalescing_direct(
+        &self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        coalesced_idx: u8,
+        original_idx: u8,
+        parent: NodeId,
+        coloring: &mut DirectColoring,
+    ) {
+        check_state!(
+            n.is_name(compiler),
+            "trying to update the declaration of a non-name node"
+        );
+        if NodeUtil::is_name_declaration(compiler, Some(parent))
+            || (NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS).is_some()
+                && NodeUtil::is_lhs_by_destructuring(compiler, n)
+                && !self.is_name_inside_destructuring_assignment(compiler, n))
+        {
+            let bit = 1u128 << coalesced_idx;
+            if coloring.is_let_or_const & bit != 0 {
+                let name_node = coloring.decl_nodes[usize::from(coalesced_idx)];
+                if Self::is_uninitialized_let_name_in_loop_body(compiler, name_node) {
+                    let undefined_value = self
+                        .ast_factory
+                        .create_undefined_value(compiler)
+                        .srcref_tree(compiler, name_node);
+                    name_node.add_child_to_front(compiler, undefined_value);
+                }
+                let decl_node = NodeUtil::get_enclosing_node(
+                    compiler,
+                    name_node.get_parent(compiler).unwrap(),
+                    &|ast, n| NodeUtil::is_name_declaration(ast, Some(n)),
+                )
+                .unwrap();
+                decl_node.set_token(compiler, Token::VAR);
+                coloring.is_let_or_const &= !bit;
+            }
+            let orig_live_uninit = Self::is_uninitialized_let_name_in_loop_body(compiler, n)
+                && (coloring.live_uninit_mask & (1u128 << original_idx)) != 0;
+            self.remove_var_declaration_inner(compiler, n, orig_live_uninit);
+        }
+    }
+
+    /// Rust-only: read-only dry-run of `DirectApply` used by
+    /// `CLOSURE_RS_COALESCE_DIRECT_APPLY=verify` to compare against scope-based `NodeTraversal`.
+    fn dry_run_direct_apply(
+        ast: &Ast,
+        fn_node: NodeId,
+        apply: &mut DirectApply,
+        too_many_vars: &LookupSet<NodeId>,
+        out: &mut Vec<CoalesceVerifyAction>,
+    ) {
+        match apply {
+            DirectApply::Plan(plan) => {
+                for edit in &plan.edits {
+                    out.push(CoalesceVerifyAction {
+                        node: edit.node,
+                        new_name: plan.var_names[usize::from(edit.new_name_idx)].clone(),
+                        update_decl: edit.decl_update.is_some(),
+                        make_decl_var_node: edit.decl_update.and_then(|d| d.make_decl_var_node),
+                        orig_live_uninit: edit.decl_update.is_some_and(|d| d.orig_live_uninit),
+                    });
+                }
+            }
+            DirectApply::Coloring(coloring) => {
+                Self::dry_run_direct_coloring(ast, fn_node, coloring, too_many_vars, out);
+            }
+        }
+    }
+
+    fn dry_run_direct_coloring(
+        ast: &Ast,
+        fn_node: NodeId,
+        coloring: &mut DirectColoring,
+        too_many_vars: &LookupSet<NodeId>,
+        out: &mut Vec<CoalesceVerifyAction>,
+    ) {
+        fn is_in_destructuring_assign(ast: &Ast, n: NodeId) -> bool {
+            let enclosing_target = NodeUtil::get_root_target(ast, n);
+            enclosing_target.is_destructuring_pattern(ast)
+                && enclosing_target.get_parent(ast).unwrap().is_assign(ast)
+        }
+        fn walk(
+            ast: &Ast,
+            n: NodeId,
+            parent: NodeId,
+            coloring: &mut DirectColoring,
+            too_many_vars: &LookupSet<NodeId>,
+            out: &mut Vec<CoalesceVerifyAction>,
+        ) {
+            if n.is_function(ast) {
+                if too_many_vars.contains(&n) {
+                    let fn_name = n.get_first_child(ast).unwrap();
+                    let params = fn_name.get_next(ast).unwrap();
+                    let body = params.get_next(ast).unwrap();
+                    walk(ast, params, n, coloring, too_many_vars, out);
+                    walk(ast, body, n, coloring, too_many_vars, out);
+                }
+                return;
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                walk(ast, c, n, coloring, too_many_vars, out);
+                child = next;
+            }
+            if !n.is_name(ast) || parent.is_function(ast) {
+                return;
+            }
+            let Some(&(var_idx, color)) = coloring.vars_by_name.get(n.get_string_ref(ast)) else {
+                return;
+            };
+            let rep_slot = &mut coloring.representatives[usize::from(color)];
+            if *rep_slot == u8::MAX {
+                *rep_slot = var_idx;
+                return;
+            }
+            let coalesced_idx = *rep_slot;
+            if var_idx == coalesced_idx {
+                return;
+            }
+            let new_name = coloring.var_names[usize::from(coalesced_idx)].clone();
+            let update_decl = NodeUtil::is_name_declaration(ast, Some(parent))
+                || (NodeUtil::get_enclosing_type(ast, n, Token::DESTRUCTURING_LHS).is_some()
+                    && NodeUtil::is_lhs_by_destructuring(ast, n)
+                    && !is_in_destructuring_assign(ast, n));
+            let bit = 1u128 << coalesced_idx;
+            let make_decl_var_node = if update_decl && (coloring.is_let_or_const & bit != 0) {
+                coloring.is_let_or_const &= !bit;
+                Some(coloring.decl_nodes[usize::from(coalesced_idx)])
+            } else {
+                None
+            };
+            let orig_live_uninit = update_decl
+                && CoalesceVariableNames::is_uninitialized_let_name_in_loop_body(ast, n)
+                && (coloring.live_uninit_mask & (1u128 << var_idx)) != 0;
+            out.push(CoalesceVerifyAction {
+                node: n,
+                new_name,
+                update_decl,
+                make_decl_var_node,
+                orig_live_uninit,
+            });
+        }
+        let fn_name = fn_node.get_first_child(ast).unwrap();
+        let params = fn_name.get_next(ast).unwrap();
+        let body = params.get_next(ast).unwrap();
+        walk(ast, params, fn_node, coloring, too_many_vars, out);
+        walk(ast, body, fn_node, coloring, too_many_vars, out);
     }
 
     /// Rust-only (performance divergence): for `CLOSURE_RS_PARALLEL_ANALYSIS=verify`, panics
@@ -1021,6 +1575,12 @@ impl CoalesceVariableNames {
             (None, _) | (Some(Screened::NoMerge), None) => true,
             (Some(Screened::Merge(merge)), Some(out)) => {
                 let mine = &merge.1;
+                mine.num_colors == out.num_colors
+                    && mine.live_uninit_mask == out.live_uninit_mask
+                    && mine.color_by_var == out.color_by_var
+            }
+            (Some(Screened::VerifyDirectMerge(merge)), Some(out)) => {
+                let mine = &merge.2;
                 mine.num_colors == out.num_colors
                     && mine.live_uninit_mask == out.live_uninit_mask
                     && mine.color_by_var == out.color_by_var
@@ -1061,6 +1621,150 @@ impl CoalesceVariableNames {
             child = next;
         }
     }
+
+    fn push_fn_split_units(ast: &Ast, stmt: NodeId, depth: u8, out: &mut Vec<CoalesceWalkUnit>) {
+        if depth < IIFE_SPLIT_MAX_DEPTH
+            && (stmt.get_length(ast).max(0) as usize) >= IIFE_SPLIT_MIN_CHARS
+            && let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt)
+            && let Some(callee) = call.get_first_child(ast)
+        {
+            let callee_fn = callee_iife_function(ast, callee)
+                .and_then(|f| splittable_iife_body(ast, f).map(|body| (f, body)));
+            let mut any_splittable_arg = false;
+            if callee_fn.is_none() {
+                let mut arg = callee.get_next(ast);
+                while let Some(a) = arg {
+                    if a.is_function(ast) && splittable_iife_body(ast, a).is_some() {
+                        any_splittable_arg = true;
+                        break;
+                    }
+                    arg = a.get_next(ast);
+                }
+            }
+            if callee_fn.is_some() || any_splittable_arg {
+                if let Some(lhs) = assign_lhs
+                    && !(lhs.is_name(ast) && !lhs.has_children(ast))
+                {
+                    out.push(CoalesceWalkUnit::Subtree(lhs));
+                }
+                if let Some((f, body)) = callee_fn {
+                    out.push(CoalesceWalkUnit::FunctionOnly(f));
+                    if let Some(params) = f.get_second_child(ast)
+                        && params.has_children(ast)
+                    {
+                        out.push(CoalesceWalkUnit::Subtree(params));
+                    }
+                    let mut s = body.get_first_child(ast);
+                    while let Some(cur) = s {
+                        Self::push_fn_split_units(ast, cur, depth + 1, out);
+                        s = cur.get_next(ast);
+                    }
+                } else {
+                    out.push(CoalesceWalkUnit::Subtree(callee));
+                }
+                let mut arg = callee.get_next(ast);
+                while let Some(a) = arg {
+                    if a.is_function(ast)
+                        && let Some(body) = splittable_iife_body(ast, a)
+                    {
+                        out.push(CoalesceWalkUnit::FunctionOnly(a));
+                        if let Some(params) = a.get_second_child(ast)
+                            && params.has_children(ast)
+                        {
+                            out.push(CoalesceWalkUnit::Subtree(params));
+                        }
+                        let mut s = body.get_first_child(ast);
+                        while let Some(cur) = s {
+                            Self::push_fn_split_units(ast, cur, depth + 1, out);
+                            s = cur.get_next(ast);
+                        }
+                    } else {
+                        out.push(CoalesceWalkUnit::Subtree(a));
+                    }
+                    arg = a.get_next(ast);
+                }
+                return;
+            }
+        }
+        out.push(CoalesceWalkUnit::Subtree(stmt));
+    }
+
+    fn collect_functions_parallel(ast: &Ast, root: NodeId) -> Vec<NodeId> {
+        let root_chars = crate::parallel_parse::root_source_chars(ast, root);
+        if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
+            && crate::parallel_parse::parallel_thread_count_for_chars(
+                usize::MAX,
+                2,
+                root_chars,
+                500_000,
+                8,
+            ) > 1
+        {
+            let mut units = Vec::new();
+            for stmt in crate::parallel_parse::statement_units(ast, root) {
+                Self::push_fn_split_units(ast, stmt, 0, &mut units);
+            }
+            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                units.len(),
+                2,
+                root_chars,
+                500_000,
+                8,
+            );
+            if threads > 1 {
+                let runs: Vec<&[CoalesceWalkUnit]> = units
+                    .chunks(units.len().div_ceil((threads * 4).max(1)).max(1))
+                    .collect();
+                let mut outputs: Vec<Option<Vec<NodeId>>> = (0..runs.len()).map(|_| None).collect();
+                let batches = crate::parallel_parse::run_scoped_indexed(
+                    "closure-coalesce",
+                    threads,
+                    &runs,
+                    |_, run| {
+                        Some(crate::parallel_parse::catch_unwind_quietly(|| {
+                            let mut out = Vec::new();
+                            for &unit in *run {
+                                match unit {
+                                    CoalesceWalkUnit::Subtree(node) => {
+                                        Self::collect_functions(ast, node, &mut out);
+                                    }
+                                    CoalesceWalkUnit::FunctionOnly(fn_node) => {
+                                        out.push(fn_node);
+                                    }
+                                }
+                            }
+                            out
+                        }))
+                    },
+                );
+                let mut ok = true;
+                for (idx, out) in batches.into_iter().flatten() {
+                    if let Some(v) = out {
+                        outputs[idx] = Some(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let mut all = Vec::new();
+                    for out in outputs {
+                        all.extend(out.unwrap());
+                    }
+                    return all;
+                }
+            }
+        }
+        let mut functions = Vec::new();
+        Self::collect_functions(ast, root, &mut functions);
+        functions
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CoalesceWalkUnit {
+    Subtree(NodeId),
+    FunctionOnly(NodeId),
 }
 
 impl CompilerPass for CoalesceVariableNames {
@@ -1070,70 +1774,215 @@ impl CompilerPass for CoalesceVariableNames {
         let mut scope_creator = self.scope_creator.clone();
         // Rust-only (performance divergence): precompute CFG, liveness, interference graphs, and
         // greedy colorings in parallel across functions (dropping CFGs and liveness immediately on
-        // workers), then apply rewrites sequentially in exact NodeTraversal order.
+        // workers), then apply scope-free `DirectPlan` / `DirectColoring` rewrites directly for
+        // normalized functions and fall back to `NodeTraversal` only for unusual functions.
         if !self.use_pseudo_names && compiler.get_coding_convention().export_tests_are_pure() {
-            let mut functions = Vec::new();
-            Self::collect_functions(&compiler.ast, root, &mut functions);
+            let functions = Self::collect_functions_parallel(&compiler.ast, root);
+            let mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
+            let direct_mode = *DIRECT_APPLY_MODE;
+            let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
+            let screen_threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                functions.len(),
+                64,
+                root_chars,
+                100_000,
+                8,
+            );
             // Rust-only (performance divergence): without worker threads this path runs too, on
-            // this thread, when the screen is on: the functions the screen settles need no scopes,
-            // and the traversal goes only where it renames.
-            if crate::parallel_parse::parallel_thread_count(functions.len(), 64, 8) > 1
-                || *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            {
+            // this thread, when the screen is on: the functions the screen settles need no scopes.
+            if screen_threads > 1 || mode != ParallelAnalysisMode::Off {
                 let is_es3 =
                     FeatureSet::ES3.contains(compiler.get_options().get_output_feature_set());
                 let can_continue_after_errors = compiler.get_options().can_continue_after_errors();
                 let mut scope_memo = IndexMap::default();
-                let mut precomputed: IndexMap<NodeId, Option<FunctionColoring>> =
-                    IndexMap::default();
-                let mut any_merges = false;
+                let mut precomputed: LookupMap<NodeId, FunctionColoring> = LookupMap::default();
+                let mut precomputed_fns: Vec<NodeId> = Vec::new();
+                let mut too_many_vars: LookupSet<NodeId> = LookupSet::default();
+                let mut direct_merges: Vec<(NodeId, Box<DirectApply>)> = Vec::new();
+                let mut verify_direct_merges: Vec<(NodeId, DirectApply)> = Vec::new();
                 // Rust-only (performance divergence): the functions `screen` settles need no
                 // scopes and no job (with `verify`, they get both, and the job must agree).
-                let mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
                 let verify = mode == ParallelAnalysisMode::Verify;
-                let screened: IndexMap<NodeId, Screened> = if mode == ParallelAnalysisMode::Off {
-                    IndexMap::default()
+                let mut screened: Vec<Option<Screened>> = if mode == ParallelAnalysisMode::Off {
+                    Vec::new()
                 } else {
+                    let mut slots: Vec<Option<Screened>> =
+                        (0..functions.len()).map(|_| None).collect();
                     let ast = &compiler.ast;
                     let convention = compiler.get_coding_convention();
-                    let threads =
-                        crate::parallel_parse::parallel_thread_count(functions.len(), 64, 8);
-                    crate::parallel_parse::run_scoped_indexed(
-                        "closure-coalesce",
-                        threads,
-                        &functions,
-                        |_, &fn_node| {
-                            crate::parallel_parse::catch_unwind_quietly(|| {
+                    if screen_threads < 2 {
+                        for (idx, &fn_node) in functions.iter().enumerate() {
+                            slots[idx] = crate::parallel_parse::catch_unwind_quietly(|| {
                                 Self::screen(
                                     ast,
                                     convention,
                                     is_es3,
                                     can_continue_after_errors,
                                     fn_node,
+                                    direct_mode,
+                                    verify,
                                 )
                             })
-                            .flatten()
-                            .map(|screened| (fn_node, screened))
-                        },
-                    )
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, screened)| screened)
-                    .collect()
+                            .flatten();
+                        }
+                    } else {
+                        // LPT order + char-budgeted batches: giant functions start at t=0 on
+                        // separate threads while tiny functions batch by 64 to avoid atomic
+                        // work-stealing contention across 50K+ functions.
+                        let order = lpt_indices(functions.len(), |i| {
+                            functions[i].get_length(ast).max(0) as usize
+                        });
+                        let mut batches_idx: Vec<(usize, usize)> = Vec::new();
+                        let mut start = 0usize;
+                        let mut acc_chars = 0usize;
+                        for pos in 0..order.len() {
+                            let c = functions[order[pos]].get_length(ast).max(0) as usize;
+                            if pos > start && (pos - start >= 64 || acc_chars + c > 64_000) {
+                                batches_idx.push((start, pos));
+                                start = pos;
+                                acc_chars = 0;
+                            }
+                            acc_chars += c;
+                        }
+                        if start < order.len() {
+                            batches_idx.push((start, order.len()));
+                        }
+                        for worker_out in crate::parallel_parse::run_scoped_indexed(
+                            "closure-coalesce",
+                            screen_threads,
+                            &batches_idx,
+                            |_, &(s, e)| {
+                                let mut out = Vec::with_capacity(e - s);
+                                for &fn_idx in &order[s..e] {
+                                    let fn_node = functions[fn_idx];
+                                    if let Some(res) =
+                                        crate::parallel_parse::catch_unwind_quietly(|| {
+                                            Self::screen(
+                                                ast,
+                                                convention,
+                                                is_es3,
+                                                can_continue_after_errors,
+                                                fn_node,
+                                                direct_mode,
+                                                verify,
+                                            )
+                                        })
+                                        .flatten()
+                                    {
+                                        out.push((fn_idx, res));
+                                    }
+                                }
+                                Some(out)
+                            },
+                        ) {
+                            for (_, chunk_out) in worker_out {
+                                for (fn_idx, s) in chunk_out {
+                                    slots[fn_idx] = Some(s);
+                                }
+                            }
+                        }
+                    }
+                    slots
                 };
                 const CHUNK_SIZE: usize = 4096;
-                for chunk in functions.chunks(CHUNK_SIZE) {
-                    let mut jobs = Vec::with_capacity(chunk.len());
-                    for &fn_node in chunk {
-                        let screen = screened.get(&fn_node);
+                for (chunk_idx, chunk) in functions.chunks(CHUNK_SIZE).enumerate() {
+                    let base = chunk_idx * CHUNK_SIZE;
+                    let mut jobs = Vec::new();
+                    for (offset, &fn_node) in chunk.iter().enumerate() {
+                        let fn_idx = base + offset;
+                        let screen_opt = screened.get_mut(fn_idx);
                         if !verify {
-                            match screen {
-                                Some(Screened::TooManyVariables) => continue,
-                                Some(Screened::NoMerge) => {
-                                    precomputed.insert(fn_node, None);
+                            match screen_opt.and_then(Option::take) {
+                                Some(Screened::TooManyVariables) => {
+                                    too_many_vars.insert(fn_node);
                                     continue;
                                 }
-                                Some(Screened::Merge(_)) | None => {}
+                                Some(Screened::NoMerge) => {
+                                    continue;
+                                }
+                                Some(Screened::DirectMerge(direct)) => {
+                                    direct_merges.push((fn_node, direct));
+                                    continue;
+                                }
+                                Some(Screened::VerifyDirectMerge(boxed)) => {
+                                    let (direct, names, out) = *boxed;
+                                    verify_direct_merges.push((fn_node, direct));
+                                    let scope = ensure_ancestor_scope(
+                                        compiler,
+                                        &mut scope_creator,
+                                        &mut scope_memo,
+                                        root,
+                                        fn_node,
+                                    );
+                                    let all_vars = NodeUtil::get_all_vars_declared_in_function(
+                                        compiler,
+                                        &mut scope_creator,
+                                        scope,
+                                    );
+                                    assert!(
+                                        all_vars.get_all_variables_in_order().len() == names.len()
+                                            && all_vars
+                                                .get_all_variables_in_order()
+                                                .iter()
+                                                .zip(&names)
+                                                .all(|(var, name)| var.get_name(compiler) == *name),
+                                        "CLOSURE_RS_COALESCE_DIRECT_APPLY=verify: FunctionVars mismatch for {}",
+                                        fn_node.to_string(&compiler.ast)
+                                    );
+                                    let (all_vars_in_fn, ordered) = all_vars.into_parts();
+                                    precomputed.insert(
+                                        fn_node,
+                                        materialize_vars(&ordered, all_vars_in_fn, &out),
+                                    );
+                                    precomputed_fns.push(fn_node);
+                                    continue;
+                                }
+                                Some(Screened::Merge(merge)) => {
+                                    let scope = ensure_ancestor_scope(
+                                        compiler,
+                                        &mut scope_creator,
+                                        &mut scope_memo,
+                                        root,
+                                        fn_node,
+                                    );
+                                    let all_vars = NodeUtil::get_all_vars_declared_in_function(
+                                        compiler,
+                                        &mut scope_creator,
+                                        scope,
+                                    );
+                                    if all_vars.get_all_variables_in_order().len() == merge.0.len()
+                                        && all_vars
+                                            .get_all_variables_in_order()
+                                            .iter()
+                                            .zip(&merge.0)
+                                            .all(|(var, name)| var.get_name(compiler) == *name)
+                                    {
+                                        let (all_vars_in_fn, ordered) = all_vars.into_parts();
+                                        precomputed.insert(
+                                            fn_node,
+                                            materialize_vars(&ordered, all_vars_in_fn, &merge.1),
+                                        );
+                                        precomputed_fns.push(fn_node);
+                                        continue;
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        let screen = screened.get(fn_idx).and_then(Option::as_ref);
+                        if verify && let Some(Screened::VerifyDirectMerge(boxed)) = screen {
+                            let names = &boxed.1;
+                            let out = &boxed.2;
+                            // Reconstruct DirectApply cleanly for dry-run verify.
+                            if let Some(fv) = FunctionVars::collect(&compiler.ast, fn_node) {
+                                let _ = names;
+                                let is_leaf = !fv.has_nested_function();
+                                let apply = DirectColoring::from_screen(fv, out).try_into_plan(
+                                    &compiler.ast,
+                                    fn_node,
+                                    is_leaf,
+                                );
+                                verify_direct_merges.push((fn_node, apply));
                             }
                         }
                         let scope = ensure_ancestor_scope(
@@ -1148,26 +1997,17 @@ impl CompilerPass for CoalesceVariableNames {
                             &mut scope_creator,
                             scope,
                         );
-                        if !verify
-                            && let Some(Screened::Merge(merge)) = screen
-                            && all_vars.get_all_variables_in_order().len() == merge.0.len()
-                            && all_vars
-                                .get_all_variables_in_order()
-                                .iter()
-                                .zip(&merge.0)
-                                .all(|(var, name)| var.get_name(compiler) == *name)
+                        let vars = all_vars.get_all_variables_in_order();
+                        let early_settled = MAX_VARIABLES_TO_ANALYZE <= vars.len() as i32
+                            || vars.len() < 2
+                            || vars.iter().all(|v| v.is_param(compiler));
+                        if screen.is_some()
+                            && (!early_settled
+                                || !matches!(
+                                    screen,
+                                    Some(Screened::TooManyVariables | Screened::NoMerge)
+                                ))
                         {
-                            // The job ran on the same variables (`screen`): only its output
-                            // needs the scopes' variables.
-                            let (all_vars_in_fn, ordered) = all_vars.into_parts();
-                            precomputed.insert(
-                                fn_node,
-                                Some(materialize_vars(&ordered, all_vars_in_fn, &merge.1)),
-                            );
-                            any_merges = true;
-                            continue;
-                        }
-                        if screen.is_some() {
                             let mut escaped = IndexSet::default();
                             crate::data_flow_analysis::compute_escaped(
                                 compiler,
@@ -1180,12 +2020,12 @@ impl CompilerPass for CoalesceVariableNames {
                                 .unwrap()
                                 .verify(compiler, &all_vars, None, &escaped);
                         }
-                        let vars = all_vars.get_all_variables_in_order();
                         if MAX_VARIABLES_TO_ANALYZE <= vars.len() as i32 {
                             check_state!(
                                 screen.is_none_or(|s| matches!(s, Screened::TooManyVariables)),
                                 "CLOSURE_RS_PARALLEL_ANALYSIS=verify: CoalesceVariableNames screen"
                             );
+                            too_many_vars.insert(fn_node);
                             continue;
                         }
                         check_state!(
@@ -1193,7 +2033,6 @@ impl CompilerPass for CoalesceVariableNames {
                             "CLOSURE_RS_PARALLEL_ANALYSIS=verify: CoalesceVariableNames screen"
                         );
                         if vars.len() < 2 || vars.iter().all(|v| v.is_param(compiler)) {
-                            precomputed.insert(fn_node, None);
                             continue;
                         }
                         let prepared = PreparedLiveness::new(
@@ -1206,17 +2045,19 @@ impl CompilerPass for CoalesceVariableNames {
                         let ordered = prepared.ordered_vars();
                         let mut base_eligible = 0u128;
                         let mut parameters = 0u128;
-                        let mut variables_by_name = IndexMap::<JsString, u128>::default();
+                        let mut variables_by_name =
+                            LookupMap::<JsString, u128>::with_capacity(ordered.len());
                         let mut var_indices = Vec::with_capacity(ordered.len());
                         let mut uninit_loop_lets = Vec::new();
-                        let mut name_to_index = IndexMap::<JsString, i32>::default();
+                        let mut name_to_index =
+                            LookupMap::<JsString, i32>::with_capacity(ordered.len());
                         for (idx, &v) in ordered.iter().enumerate() {
                             name_to_index.insert(v.get_name(compiler), idx as i32);
                         }
                         for (index, &v) in ordered.iter().enumerate() {
                             let bit = 1u128 << index;
                             let name = v.get_name(compiler);
-                            let var_index = name_to_index[&name];
+                            let var_index = *name_to_index.get(&name).unwrap();
                             var_indices.push(var_index);
                             *variables_by_name.entry(name).or_default() |= bit;
                             if let Some(name_node) = v.get_name_node(compiler)
@@ -1239,33 +2080,47 @@ impl CompilerPass for CoalesceVariableNames {
                         let es3_escape_2_params = is_es3
                             && NodeUtil::get_function_parameters(compiler, fn_node)
                                 .has_two_children(compiler);
-                        jobs.push(PreparedCoalesceJob {
-                            fn_node,
-                            prepared,
-                            es3_escape_2_params,
-                            variables_by_name,
-                            base_eligible,
-                            parameters,
-                            var_indices,
-                            uninit_loop_lets,
-                        });
+                        jobs.push((
+                            fn_idx,
+                            PreparedCoalesceJob {
+                                fn_node,
+                                prepared,
+                                es3_escape_2_params,
+                                variables_by_name,
+                                base_eligible,
+                                parameters,
+                                var_indices,
+                                uninit_loop_lets,
+                            },
+                        ));
                     }
-                    let threads = crate::parallel_parse::parallel_thread_count(jobs.len(), 64, 8);
+                    let jobs_chars: usize = jobs
+                        .iter()
+                        .map(|(_, j)| j.fn_node.get_length(&compiler.ast).max(0) as usize)
+                        .sum();
+                    let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                        jobs.len(),
+                        64,
+                        jobs_chars,
+                        100_000,
+                        8,
+                    );
                     if threads < 2 {
-                        for job in jobs {
+                        for (fn_idx, job) in jobs {
                             let fn_node = job.fn_node;
                             let out = job.run_borrowed(&compiler.ast, can_continue_after_errors);
                             if verify {
                                 Self::check_screen(
                                     compiler,
                                     fn_node,
-                                    screened.get(&fn_node),
+                                    screened.get(fn_idx).and_then(Option::as_ref),
                                     out.as_ref(),
                                 );
                             }
-                            let res = out.map(|o| job.materialize(o));
-                            any_merges |= res.is_some();
-                            precomputed.insert(fn_node, res);
+                            if let Some(o) = out {
+                                precomputed.insert(fn_node, job.materialize(o));
+                                precomputed_fns.push(fn_node);
+                            }
                         }
                     } else {
                         let ast = &compiler.ast;
@@ -1275,45 +2130,83 @@ impl CompilerPass for CoalesceVariableNames {
                             "closure-coalesce",
                             threads,
                             &jobs,
-                            |_idx, job| job.run_borrowed(ast, can_continue_after_errors),
+                            |_idx, (_, job)| job.run_borrowed(ast, can_continue_after_errors),
                         );
                         for batch in worker_batches {
                             for (idx, out) in batch {
                                 outputs[idx] = Some(out);
                             }
                         }
-                        for (job, out) in jobs.into_iter().zip(outputs) {
+                        for ((fn_idx, job), out) in jobs.into_iter().zip(outputs) {
                             let fn_node = job.fn_node;
                             if verify {
                                 Self::check_screen(
                                     compiler,
                                     fn_node,
-                                    screened.get(&fn_node),
+                                    screened.get(fn_idx).and_then(Option::as_ref),
                                     out.as_ref(),
                                 );
                             }
-                            let res = out.map(|o| job.materialize(o));
-                            any_merges |= res.is_some();
-                            precomputed.insert(fn_node, res);
+                            if let Some(o) = out {
+                                precomputed.insert(fn_node, job.materialize(o));
+                                precomputed_fns.push(fn_node);
+                            }
                         }
                     }
                 }
-                if !any_merges {
+                if direct_merges.is_empty() && precomputed.is_empty() {
                     compiler.set_life_cycle_stage(LifeCycleStage::RAW);
                     return;
                 }
+                // Apply scope-free `DirectApply` rewrites directly without `NodeTraversal` or
+                // `MemoizedScopeCreator` allocations.
+                for (fn_node, direct) in direct_merges {
+                    match *direct {
+                        DirectApply::Plan(plan) => {
+                            self.apply_direct_plan(compiler, fn_node, &plan);
+                        }
+                        DirectApply::Coloring(mut coloring) => {
+                            self.apply_direct_coloring(
+                                compiler,
+                                fn_node,
+                                &mut coloring,
+                                &too_many_vars,
+                            );
+                        }
+                    }
+                }
+                if precomputed.is_empty() {
+                    compiler.set_life_cycle_stage(LifeCycleStage::RAW);
+                    return;
+                }
+                let expected_verify_actions: Option<Vec<(NodeId, Vec<CoalesceVerifyAction>)>> =
+                    if !verify_direct_merges.is_empty() {
+                        let mut expected = Vec::with_capacity(verify_direct_merges.len());
+                        for (fn_node, mut direct) in verify_direct_merges {
+                            let mut log = Vec::new();
+                            Self::dry_run_direct_apply(
+                                &compiler.ast,
+                                fn_node,
+                                &mut direct,
+                                &too_many_vars,
+                                &mut log,
+                            );
+                            expected.push((fn_node, log));
+                        }
+                        self.verify_actions = Some(LookupMap::with_capacity(expected.len()));
+                        Some(expected)
+                    } else {
+                        None
+                    };
                 // Rust-only (performance divergence): the traversal renames only in the
                 // functions with a coloring (and in the functions without an entry below them,
                 // which share the enclosing coloring). Below any other node that is not on the
                 // path to such a function, every visit returns at once and every scope it enters
                 // it leaves again, so the traversal need not go there (`should_traverse`); the
                 // nodes it visits, it visits in the same order.
-                if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off {
+                if mode != ParallelAnalysisMode::Off {
                     let mut on_path = vec![0u64; compiler.ast.node_count().div_ceil(64) as usize];
-                    for (&function, coloring) in &precomputed {
-                        if coloring.is_none() {
-                            continue;
-                        }
+                    for &function in &precomputed_fns {
                         let mut n = Some(function);
                         while let Some(node) = n {
                             let (word, bit) = (node.arena_index() / 64, node.arena_index() % 64);
@@ -1327,6 +2220,30 @@ impl CompilerPass for CoalesceVariableNames {
                     self.on_path_to_coloring = Some(on_path);
                 }
                 self.precomputed = Some(precomputed);
+                self.too_many_vars = Some(too_many_vars);
+                NodeTraversal::builder()
+                    .set_compiler(compiler)
+                    .set_callback(self)
+                    .set_scope_creator(&mut scope_creator)
+                    .traverse(root);
+                self.precomputed = None;
+                self.too_many_vars = None;
+                self.on_path_to_coloring = None;
+                self.verify_fn_stack.clear();
+                if let Some(expected) = expected_verify_actions {
+                    let mut actual = self.verify_actions.take().unwrap_or_default();
+                    for (fn_node, exp_log) in expected {
+                        let act_log = actual.remove(&fn_node).unwrap_or_default();
+                        assert_eq!(
+                            exp_log,
+                            act_log,
+                            "CLOSURE_RS_COALESCE_DIRECT_APPLY=verify: DirectColoring rewrite diverged from NodeTraversal in {}",
+                            fn_node.to_string(&compiler.ast)
+                        );
+                    }
+                }
+                compiler.set_life_cycle_stage(LifeCycleStage::RAW);
+                return;
             }
         }
         NodeTraversal::builder()
@@ -1335,6 +2252,7 @@ impl CompilerPass for CoalesceVariableNames {
             .set_scope_creator(&mut scope_creator)
             .traverse(root);
         self.precomputed = None;
+        self.too_many_vars = None;
         self.on_path_to_coloring = None;
         compiler.set_life_cycle_stage(LifeCycleStage::RAW);
     }
@@ -1386,6 +2304,45 @@ impl Callback for CoalesceVariableNames {
 
             // Rename.
             let coalesced_name = coalesced_var.get_name(t.get_compiler());
+            if self.verify_actions.is_some()
+                && let Some(&active_fn) = self.verify_fn_stack.last()
+            {
+                let compiler = t.get_compiler();
+                let update_decl = NodeUtil::is_name_declaration(compiler, Some(parent))
+                    || (NodeUtil::get_enclosing_type(compiler, n, Token::DESTRUCTURING_LHS)
+                        .is_some()
+                        && NodeUtil::is_lhs_by_destructuring(compiler, n)
+                        && !self.is_name_inside_destructuring_assignment(compiler, n));
+                let make_decl_var_node = if update_decl
+                    && (coalesced_var.is_const(compiler) || coalesced_var.is_let(compiler))
+                {
+                    Some(coalesced_var.get_name_node(compiler).unwrap())
+                } else {
+                    None
+                };
+                let orig_live_uninit = update_decl
+                    && Self::is_uninitialized_let_name_in_loop_body(compiler, n)
+                    && self
+                        .colorings
+                        .last()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .live_uninit_loop_lets
+                        .contains(&var);
+                self.verify_actions
+                    .as_mut()
+                    .unwrap()
+                    .entry(active_fn)
+                    .or_default()
+                    .push(CoalesceVerifyAction {
+                        node: n,
+                        new_name: coalesced_name.clone(),
+                        update_decl,
+                        make_decl_var_node,
+                        orig_live_uninit,
+                    });
+            }
             n.set_string(t, coalesced_name);
             t.get_compiler().report_change_to_enclosing_scope(n);
             self.update_declarations_post_coalescing(
@@ -1493,7 +2450,7 @@ fn mark_conflicts(rows: &mut [u128], mut variables: u128, conflicts: u128) {
 /// Track writes and the reads that follow the first write in one CFG node.
 struct LiveRangeChecker<'a> {
     root: NodeId,
-    variables_by_name: &'a IndexMap<JsString, u128>,
+    variables_by_name: &'a LookupMap<JsString, u128>,
     writes: u128,
     reads: u128,
 }

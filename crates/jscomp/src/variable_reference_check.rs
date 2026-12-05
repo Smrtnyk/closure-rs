@@ -30,14 +30,15 @@ use crate::infer_consts::HandoffBuilder;
 use crate::js_error::JSError;
 use crate::node_traversal::{AbstractShallowCallback, NodeTraversal};
 use crate::node_util::NodeUtil;
+use crate::parallel_parse::ParallelAnalysisMode;
 use crate::reference::Reference;
-use crate::reference_collector::{Behavior, ReferenceCollector};
+use crate::reference_collector::{Behavior, ReferenceCollector, VRC_PARALLEL_LEAF_MODE};
 use crate::reference_map::ReferenceMap;
 use crate::scope::ScopeId;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
 use crate::var_check::{VAR_MULTIPLY_DECLARED_ERROR, VarCheck};
-use closure_rhino::fast_hash::IndexSet;
+use closure_rhino::fast_hash::{IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::qualified_name::QualifiedName;
@@ -503,6 +504,10 @@ struct ReferenceCheckingBehavior<'a> {
     /// declarations, of which there are none. Such a var is therefore checked with the
     /// references the collector saw, starting as declared.
     bundled_scripts: IndexSet<NodeId>,
+    /// Rust-only (performance divergence): memoizes whether a global `VarId` is a non-const/non-let
+    /// bundled-extern variable declared in `bundled_scripts` whose non-declaration references can
+    /// never trigger diagnostics or `InferConstsHandoff` entries.
+    bundled_extern_var_cache: LookupMap<VarId, bool>,
     /// Rust-only (performance divergence): what the InferConsts run after this pass reads from the
     /// references (`InferConstsHandoff`).
     handoff: Option<HandoffBuilder>,
@@ -515,8 +520,33 @@ impl<'a> ReferenceCheckingBehavior<'a> {
             outer,
             vars_in_function_body: IndexSet::<_>::default(),
             bundled_scripts: IndexSet::default(),
+            bundled_extern_var_cache: LookupMap::default(),
             handoff: None,
         }
+    }
+
+    /// Rust-only (performance divergence): whether `var` is a global extern declared in a skipped
+    /// bundled extern script that is neither `const` nor `let`. Because
+    /// `skippable_bundled_prefixes` verified no other script declares it at global scope, every
+    /// remaining reference is a non-declaration reference that can never fire early-ref, redecl,
+    /// TDZ, const-reassign, unused-local, or `InferConstsHandoff`.
+    #[inline]
+    fn is_skippable_bundled_extern(&mut self, compiler: &AbstractCompiler, var: VarId) -> bool {
+        if self.bundled_scripts.is_empty() || !var.get_scope(compiler).is_global(compiler) {
+            return false;
+        }
+        if let Some(&cached) = self.bundled_extern_var_cache.get(&var) {
+            return cached;
+        }
+        let skippable = var.input_ref(compiler).is_some_and(|i| i.is_extern())
+            && var
+                .get_name_node(compiler)
+                .and_then(|n| NodeUtil::get_enclosing_script(compiler, n))
+                .is_some_and(|script| self.bundled_scripts.contains(&script))
+            && !var.is_const(compiler)
+            && !var.is_let(compiler);
+        self.bundled_extern_var_cache.insert(var, skippable);
+        skippable
     }
 
     // port: VariableReferenceCheck.ReferenceCheckingBehavior#checkDefaultParam
@@ -759,6 +789,11 @@ impl<'a> ReferenceCheckingBehavior<'a> {
 }
 
 impl Behavior for ReferenceCheckingBehavior<'_> {
+    fn needs_variable(&mut self, compiler: &AbstractCompiler, var: VarId) -> bool {
+        !(*VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::On
+            && self.is_skippable_bundled_extern(compiler, var))
+    }
+
     // Rust-only (performance divergence): the scope exits report diagnostics and change no node.
     fn scope_exits_change_only_their_scopes(&self) -> bool {
         true
@@ -938,6 +973,25 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
                     && v.get_name_node(compiler)
                         .and_then(|n| NodeUtil::get_enclosing_script(compiler, n))
                         .is_some_and(|script| self.bundled_scripts.contains(&script));
+                let verify_bundled_skip = *VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::Verify
+                    && check_skipped
+                    && self.is_skippable_bundled_extern(compiler, v);
+                let (errs_before, warns_before, handoff_before) = if verify_bundled_skip {
+                    assert!(
+                        !reference_collection.references.iter().any(|r| {
+                            r.is_declaration(compiler) || r.is_hoisted_function(compiler)
+                        }),
+                        "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: skippable bundled-extern var {} had declaration/hoisted ref",
+                        v.to_string(compiler)
+                    );
+                    (
+                        compiler.get_errors().len(),
+                        compiler.get_warnings().len(),
+                        self.handoff.as_ref().map(|h| h.verify_state()),
+                    )
+                } else {
+                    (0, 0, None)
+                };
                 self.check_var(
                     compiler,
                     v,
@@ -946,6 +1000,18 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
                 );
                 if let Some(handoff) = &mut self.handoff {
                     handoff.note(compiler, is_global, v, reference_collection);
+                }
+                if verify_bundled_skip {
+                    assert_eq!(
+                        (
+                            compiler.get_errors().len(),
+                            compiler.get_warnings().len(),
+                            self.handoff.as_ref().map(|h| h.verify_state()),
+                        ),
+                        (errs_before, warns_before, handoff_before),
+                        "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: skippable bundled-extern var {} produced diagnostics or handoff changes",
+                        v.to_string(compiler)
+                    );
                 }
             }
         }

@@ -33,6 +33,27 @@ use crate::{
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::js_string::JsString;
 const UNMAPPED: i32 = -1;
+
+/// Rust-only (performance divergence): controls streaming input source-map parsing in
+/// `SourceMapConsumerV3::parse` (`CLOSURE_RS_FAST_INPUT_SOURCEMAP=off|verify`, default on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastInputSourcemapMode {
+    On,
+    Off,
+    Verify,
+}
+
+pub fn fast_input_sourcemap_mode() -> FastInputSourcemapMode {
+    static MODE: std::sync::LazyLock<FastInputSourcemapMode> = std::sync::LazyLock::new(|| {
+        match std::env::var("CLOSURE_RS_FAST_INPUT_SOURCEMAP").as_deref() {
+            Ok("off") => FastInputSourcemapMode::Off,
+            Ok("verify") => FastInputSourcemapMode::Verify,
+            _ => FastInputSourcemapMode::On,
+        }
+    });
+    *MODE
+}
+
 type ReverseSourceMapping = IndexMap<Option<JsString>, IndexMap<i32, Vec<OriginalMapping>>>;
 #[derive(Default)]
 pub struct SourceMapConsumerV3 {
@@ -72,8 +93,89 @@ impl SourceMapConsumerV3 {
     }
     // port: SourceMapConsumerV3#parse(String)
     pub fn parse(&mut self, contents: impl Into<JsString>) -> Result<(), Error> {
-        let source_map_object = SourceMapObjectParser::parse(contents)?;
+        let contents = contents.into();
+        let source_map_object = match fast_input_sourcemap_mode() {
+            FastInputSourcemapMode::Off => SourceMapObjectParser::parse(contents)?,
+            FastInputSourcemapMode::On => {
+                match SourceMapObjectParser::parse_fast_for_consumer(&contents) {
+                    Ok(obj) => obj,
+                    Err(_) => SourceMapObjectParser::parse(contents)?,
+                }
+            }
+            FastInputSourcemapMode::Verify => {
+                let fast_res = SourceMapObjectParser::parse_fast_for_consumer(&contents);
+                match fast_res {
+                    Err(_) => SourceMapObjectParser::parse(contents)?,
+                    Ok(fast_obj) => {
+                        let gson_obj = SourceMapObjectParser::parse(contents).unwrap_or_else(|e| {
+                            panic!(
+                                "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: fast parser succeeded where Gson failed: {}",
+                                e.get_message()
+                            )
+                        });
+                        let mut fast_consumer = Self::new();
+                        let mut gson_consumer = Self::new();
+                        let fast_parsed = fast_consumer.parse_object(fast_obj, None);
+                        let gson_parsed = gson_consumer.parse_object(gson_obj, None);
+                        return match (fast_parsed, gson_parsed) {
+                            (Ok(()), Ok(())) => {
+                                fast_consumer.assert_eq_for_verify(&gson_consumer);
+                                *self = fast_consumer;
+                                Ok(())
+                            }
+                            (Err(fe), Err(ge)) => {
+                                assert_eq!(
+                                    fe.get_message(),
+                                    ge.get_message(),
+                                    "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: error message mismatch"
+                                );
+                                Err(fe)
+                            }
+                            (f, g) => panic!(
+                                "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: divergent parse_object results: fast={:?}, gson={:?}",
+                                f.err().map(|e| e.get_message().to_string()),
+                                g.err().map(|e| e.get_message().to_string()),
+                            ),
+                        };
+                    }
+                }
+            }
+        };
         self.parse_object(source_map_object, None)
+    }
+    fn assert_eq_for_verify(&self, other: &Self) {
+        assert_eq!(
+            self.sources, other.sources,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: sources mismatch"
+        );
+        assert_eq!(
+            self.sources_content, other.sources_content,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: sources_content mismatch"
+        );
+        assert_eq!(
+            self.names, other.names,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: names mismatch"
+        );
+        assert_eq!(
+            self.file, other.file,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: file mismatch"
+        );
+        assert_eq!(
+            self.line_count, other.line_count,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: line_count mismatch"
+        );
+        assert_eq!(
+            self.source_root, other.source_root,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: source_root mismatch"
+        );
+        assert_eq!(
+            self.extensions, other.extensions,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: extensions mismatch"
+        );
+        assert_eq!(
+            self.mappings, other.mappings,
+            "CLOSURE_RS_FAST_INPUT_SOURCEMAP=verify: mappings mismatch"
+        );
     }
     // port: SourceMapConsumerV3#parse(SourceMapObject,SourceMapSupplier)
     pub fn parse_object(
@@ -552,6 +654,7 @@ impl CharIterator for StringCharIterator {
         self.current < self.length
     }
 }
+#[derive(Debug, PartialEq, Eq)]
 struct Mappings {
     flat_entries: Vec<i32>,
     line_start: Vec<i32>,

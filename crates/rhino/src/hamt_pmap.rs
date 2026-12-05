@@ -102,6 +102,79 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtPMap<K, V> {
             }),
         }
     }
+    /// Rust-only (performance divergence): persistent `plus` taking a borrowed key so an existing
+    /// entry update or no-op avoids cloning the key.
+    pub fn plus_ref(&self, key: &K, value: V) -> Self {
+        let hash = hash(key);
+        Self {
+            root: Some(match &self.root {
+                Some(n) => n.plus_key(key, hash, value),
+                None => HamtNode::new(Some(key.clone()), hash, Some(value), 0, empty_children()),
+            }),
+        }
+    }
+    /// Rust-only (performance divergence): copy-on-write owned `plus`. Mutates nodes and child
+    /// arrays in place via `Arc::get_mut` when uniquely owned (`strong_count == 1`), falling back
+    /// to persistent path-copying when shared.
+    pub fn into_plus(mut self, key: K, value: V) -> Self {
+        self.plus_in_place(key, value);
+        self
+    }
+    /// Copy-on-write in-place `plus`; returns whether the map changed.
+    pub fn plus_in_place(&mut self, key: K, value: V) -> bool {
+        let hash = hash(&key);
+        match &mut self.root {
+            Some(root) => HamtNode::plus_key_mut(root, key, hash, value),
+            None => {
+                self.root = Some(HamtNode::new(
+                    Some(key),
+                    hash,
+                    Some(value),
+                    0,
+                    empty_children(),
+                ));
+                true
+            }
+        }
+    }
+    /// Copy-on-write in-place `plus` taking a borrowed key (cloning `key` only when inserting a
+    /// new entry); returns whether the map changed.
+    pub fn plus_ref_in_place(&mut self, key: &K, value: V) -> bool {
+        let hash = hash(key);
+        match &mut self.root {
+            Some(root) => HamtNode::plus_key_mut(root, key, hash, value),
+            None => {
+                self.root = Some(HamtNode::new(
+                    Some(key.clone()),
+                    hash,
+                    Some(value),
+                    0,
+                    empty_children(),
+                ));
+                true
+            }
+        }
+    }
+    /// Copy-on-write in-place entry upsert: when the entry's node is uniquely owned, moves its
+    /// existing value into `update` without cloning so nested persistent maps stay uniquely owned;
+    /// falls back to persistent path-copying when shared. Returns whether the entry changed.
+    pub fn upsert_in_place(&mut self, key: K, update: impl FnOnce(Option<V>) -> (V, bool)) -> bool {
+        let hash = hash(&key);
+        match &mut self.root {
+            Some(root) => HamtNode::upsert_mut(root, key, hash, update),
+            None => {
+                let (value, _) = update(None);
+                self.root = Some(HamtNode::new(
+                    Some(key),
+                    hash,
+                    Some(value),
+                    0,
+                    empty_children(),
+                ));
+                true
+            }
+        }
+    }
     // port: HamtPMap#minus
     pub fn minus(&self, key: &K) -> Self {
         Self {
@@ -109,6 +182,40 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtPMap<K, V> {
                 .root
                 .as_ref()
                 .and_then(|n| n.minus(key, hash(key), &mut None)),
+        }
+    }
+    /// Rust-only (performance divergence): copy-on-write owned `minus`. Mutates nodes and child
+    /// arrays in place via `Arc::get_mut` when uniquely owned (`strong_count == 1`), falling back
+    /// to persistent path-copying when shared.
+    pub fn into_minus(mut self, key: &K) -> Self {
+        self.minus_in_place(key);
+        self
+    }
+    /// Copy-on-write in-place `minus`; returns whether `key` was present and removed.
+    pub fn minus_in_place(&mut self, key: &K) -> bool {
+        let Some(root) = &mut self.root else {
+            return false;
+        };
+        match HamtNode::minus_mut(root, key, hash(key)) {
+            MinusResult::Unchanged => false,
+            MinusResult::Updated => true,
+            MinusResult::Removed => {
+                self.root = None;
+                true
+            }
+        }
+    }
+    /// Deep-clones the trie structure without bumping `Arc` reference counts on `self`, using
+    /// `clone_value` to deep-clone values (for verification without perturbing `strong_count`).
+    pub fn deep_clone_with(&self, clone_value: &mut impl FnMut(&V) -> V) -> Self {
+        Self {
+            root: self.root.as_ref().map(|n| n.deep_clone_with(clone_value)),
+        }
+    }
+    /// Checks mask/children and min-heap hash invariants across the entire trie.
+    pub fn assert_invariants(&self) {
+        if let Some(n) = &self.root {
+            n.assert_invariants();
         }
     }
     // port: HamtPMap#reconcile
@@ -265,6 +372,36 @@ fn compare_unsigned(left: u32, right: u32) -> i32 {
         (left & 3) as i32 - (right & 3) as i32
     }
 }
+trait KeyArg<K: Clone> {
+    fn as_key(&self) -> &K;
+    fn into_key(self) -> K;
+}
+impl<K: Clone> KeyArg<K> for K {
+    #[inline]
+    fn as_key(&self) -> &K {
+        self
+    }
+    #[inline]
+    fn into_key(self) -> K {
+        self
+    }
+}
+impl<K: Clone> KeyArg<K> for &K {
+    #[inline]
+    fn as_key(&self) -> &K {
+        self
+    }
+    #[inline]
+    fn into_key(self) -> K {
+        (*self).clone()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MinusResult {
+    Unchanged,
+    Updated,
+    Removed,
+}
 impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
     // port: HamtPMap#HamtPMap
     fn new(
@@ -301,13 +438,16 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         }
     }
     // port: HamtPMap#plus(K, int, V)
-    fn plus(self: &Arc<Self>, key: K, mut hash: u32, value: V) -> Arc<Self> {
-        if hash == self.hash && self.key.as_ref() == Some(&key) {
+    fn plus(self: &Arc<Self>, key: K, hash: u32, value: V) -> Arc<Self> {
+        self.plus_key(key, hash, value)
+    }
+    fn plus_key(self: &Arc<Self>, key: impl KeyArg<K>, mut hash: u32, value: V) -> Arc<Self> {
+        if hash == self.hash && self.key.as_ref() == Some(key.as_key()) {
             return if self.value.as_ref() == Some(&value) {
                 self.clone()
             } else {
                 Self::new(
-                    Some(key),
+                    self.key.clone(),
                     hash,
                     Some(value),
                     self.mask,
@@ -316,25 +456,346 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
             };
         }
         if compare_unsigned(hash, self.hash) < 0 {
-            return self.replace_root(key, hash, value);
+            return self.replace_root(key.into_key(), hash, value);
         }
         let bucket_mask = 1 << bucket(hash);
         hash = shift(hash);
         let index = self.index(bucket_mask);
         if self.mask & bucket_mask != 0 {
             let child = &children_slice(&self.children)[index];
-            let new_child = child.plus(key, hash, value);
+            let new_child = child.plus_key(key, hash, value);
             if Arc::ptr_eq(child, &new_child) {
                 self.clone()
             } else {
                 self.with_children(self.mask, replace_child(&self.children, index, new_child))
             }
         } else {
-            let new_child = Self::new(Some(key), hash, Some(value), 0, empty_children());
+            let new_child = Self::new(Some(key.into_key()), hash, Some(value), 0, empty_children());
             self.with_children(
                 self.mask | bucket_mask,
                 insert_child(&self.children, index, new_child),
             )
+        }
+    }
+    /// Copy-on-write `plus`: mutates uniquely-owned nodes and child arrays in place via
+    /// `Arc::get_mut`, falling back to persistent path-copying when shared. Returns whether the
+    /// subtree changed.
+    fn plus_key_mut(slot: &mut Arc<Self>, key: impl KeyArg<K>, mut hash: u32, value: V) -> bool {
+        let Some(node) = Arc::get_mut(slot) else {
+            let new_node = slot.plus_key(key, hash, value);
+            if Arc::ptr_eq(slot, &new_node) {
+                return false;
+            }
+            *slot = new_node;
+            return true;
+        };
+        if hash == node.hash && node.key.as_ref() == Some(key.as_key()) {
+            if node.value.as_ref() == Some(&value) {
+                return false;
+            }
+            node.value = Some(value);
+            return true;
+        }
+        if compare_unsigned(hash, node.hash) < 0 {
+            node.replace_root_mut(key.into_key(), hash, value);
+            return true;
+        }
+        let bucket_mask = 1 << bucket(hash);
+        hash = shift(hash);
+        let index = node.index(bucket_mask);
+        if node.mask & bucket_mask != 0 {
+            if let Some(children) = node.children.as_mut().and_then(Arc::get_mut) {
+                Self::plus_key_mut(&mut children[index], key, hash, value)
+            } else {
+                let child = &children_slice(&node.children)[index];
+                let new_child = child.plus_key(key, hash, value);
+                if Arc::ptr_eq(child, &new_child) {
+                    false
+                } else {
+                    node.children = replace_child(&node.children, index, new_child);
+                    true
+                }
+            }
+        } else {
+            let new_child = Self::new(Some(key.into_key()), hash, Some(value), 0, empty_children());
+            node.children = insert_child(&node.children, index, new_child);
+            node.mask |= bucket_mask;
+            node.check_invariants();
+            true
+        }
+    }
+    fn replace_root_mut(&mut self, key: K, hash: u32, value: V) {
+        let old_key = self.key.take().unwrap();
+        let old_hash = self.hash;
+        let old_value = self.value.take().unwrap();
+        self.key = Some(key);
+        self.hash = hash;
+        self.value = Some(value);
+        let bucket_mask = 1 << bucket(old_hash);
+        let leaf_hash = shift(old_hash);
+        let index = self.index(bucket_mask);
+        if self.mask & bucket_mask != 0 {
+            if let Some(children) = self.children.as_mut().and_then(Arc::get_mut) {
+                Self::plus_key_mut(&mut children[index], old_key, leaf_hash, old_value);
+            } else {
+                let new_child =
+                    children_slice(&self.children)[index].plus(old_key, leaf_hash, old_value);
+                self.children = replace_child(&self.children, index, new_child);
+            }
+        } else {
+            let new_child = Self::new(
+                Some(old_key),
+                leaf_hash,
+                Some(old_value),
+                0,
+                empty_children(),
+            );
+            self.children = insert_child(&self.children, index, new_child);
+            self.mask |= bucket_mask;
+        }
+        self.check_invariants();
+    }
+    /// Persistent upsert: returns `(new_arc, changed)`.
+    fn upsert_persistent(
+        self: &Arc<Self>,
+        key: K,
+        mut hash: u32,
+        update: impl FnOnce(Option<V>) -> (V, bool),
+    ) -> (Arc<Self>, bool) {
+        if hash == self.hash && self.key.as_ref() == Some(&key) {
+            let (new_val, changed) = update(self.value.clone());
+            return if !changed {
+                (self.clone(), false)
+            } else {
+                (
+                    Self::new(
+                        self.key.clone(),
+                        hash,
+                        Some(new_val),
+                        self.mask,
+                        self.children.clone(),
+                    ),
+                    true,
+                )
+            };
+        }
+        if compare_unsigned(hash, self.hash) < 0 {
+            let (new_val, _) = update(None);
+            return (self.replace_root(key, hash, new_val), true);
+        }
+        let bucket_mask = 1 << bucket(hash);
+        hash = shift(hash);
+        let index = self.index(bucket_mask);
+        if self.mask & bucket_mask != 0 {
+            let child = &children_slice(&self.children)[index];
+            let (new_child, changed) = child.upsert_persistent(key, hash, update);
+            if !changed {
+                (self.clone(), false)
+            } else {
+                (
+                    self.with_children(self.mask, replace_child(&self.children, index, new_child)),
+                    true,
+                )
+            }
+        } else {
+            let (new_val, _) = update(None);
+            let new_child = Self::new(Some(key), hash, Some(new_val), 0, empty_children());
+            (
+                self.with_children(
+                    self.mask | bucket_mask,
+                    insert_child(&self.children, index, new_child),
+                ),
+                true,
+            )
+        }
+    }
+    /// Copy-on-write upsert: mutates in place via `Arc::get_mut` when uniquely owned.
+    fn upsert_mut(
+        slot: &mut Arc<Self>,
+        key: K,
+        mut hash: u32,
+        update: impl FnOnce(Option<V>) -> (V, bool),
+    ) -> bool {
+        let Some(node) = Arc::get_mut(slot) else {
+            let (new_node, changed) = slot.upsert_persistent(key, hash, update);
+            if changed {
+                *slot = new_node;
+            }
+            return changed;
+        };
+        if hash == node.hash && node.key.as_ref() == Some(&key) {
+            let old_val = node.value.take();
+            let (new_val, changed) = update(old_val);
+            node.value = Some(new_val);
+            return changed;
+        }
+        if compare_unsigned(hash, node.hash) < 0 {
+            let (new_val, _) = update(None);
+            node.replace_root_mut(key, hash, new_val);
+            return true;
+        }
+        let bucket_mask = 1 << bucket(hash);
+        hash = shift(hash);
+        let index = node.index(bucket_mask);
+        if node.mask & bucket_mask != 0 {
+            if let Some(children) = node.children.as_mut().and_then(Arc::get_mut) {
+                Self::upsert_mut(&mut children[index], key, hash, update)
+            } else {
+                let child = &children_slice(&node.children)[index];
+                let (new_child, changed) = child.upsert_persistent(key, hash, update);
+                if changed {
+                    node.children = replace_child(&node.children, index, new_child);
+                }
+                changed
+            }
+        } else {
+            let (new_val, _) = update(None);
+            let new_child = Self::new(Some(key), hash, Some(new_val), 0, empty_children());
+            node.children = insert_child(&node.children, index, new_child);
+            node.mask |= bucket_mask;
+            node.check_invariants();
+            true
+        }
+    }
+    /// Copy-on-write `minus`: mutates uniquely-owned nodes in place via `Arc::get_mut`, falling
+    /// back to persistent `minus` when shared.
+    fn minus_mut(slot: &mut Arc<Self>, key: &K, hash: u32) -> MinusResult {
+        let Some(node) = Arc::get_mut(slot) else {
+            return match slot.minus(key, hash, &mut None) {
+                Some(new_node) if Arc::ptr_eq(slot, &new_node) => MinusResult::Unchanged,
+                Some(new_node) => {
+                    *slot = new_node;
+                    MinusResult::Updated
+                }
+                None => MinusResult::Removed,
+            };
+        };
+        if hash == node.hash && node.key.as_ref() == Some(key) {
+            return if Self::delete_root_mut(slot) {
+                MinusResult::Updated
+            } else {
+                MinusResult::Removed
+            };
+        }
+        let bucket_mask = 1 << bucket(hash);
+        if node.mask & bucket_mask == 0 {
+            return MinusResult::Unchanged;
+        }
+        let index = node.index(bucket_mask);
+        if let Some(children) = node.children.as_mut().and_then(Arc::get_mut) {
+            match Self::minus_mut(&mut children[index], key, shift(hash)) {
+                MinusResult::Unchanged => MinusResult::Unchanged,
+                MinusResult::Updated => MinusResult::Updated,
+                MinusResult::Removed => {
+                    node.mask &= !bucket_mask;
+                    node.children = delete_child(&node.children, index);
+                    node.check_invariants();
+                    MinusResult::Updated
+                }
+            }
+        } else {
+            let child = &children_slice(&node.children)[index];
+            match child.minus(key, shift(hash), &mut None) {
+                Some(new_child) if Arc::ptr_eq(child, &new_child) => MinusResult::Unchanged,
+                None => {
+                    node.mask &= !bucket_mask;
+                    node.children = delete_child(&node.children, index);
+                    node.check_invariants();
+                    MinusResult::Updated
+                }
+                Some(new_child) => {
+                    node.children = replace_child(&node.children, index, new_child);
+                    node.check_invariants();
+                    MinusResult::Updated
+                }
+            }
+        }
+    }
+    /// Copy-on-write `delete_root`: returns `true` if `slot` still has entries, `false` if empty.
+    fn delete_root_mut(slot: &mut Arc<Self>) -> bool {
+        let Some(node) = Arc::get_mut(slot) else {
+            return match Self::delete_root(slot.mask, &slot.children) {
+                Some(new_node) => {
+                    *slot = new_node;
+                    true
+                }
+                None => false,
+            };
+        };
+        if node.mask == 0 {
+            return false;
+        }
+        let lowest_bit = node.mask.isolate_lowest_one();
+        let bucket_idx = node.mask.trailing_zeros();
+        if let Some(children) = node.children.as_mut().and_then(Arc::get_mut) {
+            let (promoted_key, promoted_hash, promoted_value, child_alive) = {
+                let child0 = &mut children[0];
+                let new_hash = unshift(child0.hash, bucket_idx);
+                if let Some(c0_mut) = Arc::get_mut(child0) {
+                    let k = c0_mut.key.take();
+                    let v = c0_mut.value.take();
+                    let alive = Self::delete_root_mut(child0);
+                    (k, new_hash, v, alive)
+                } else {
+                    let k = child0.key.clone();
+                    let v = child0.value.clone();
+                    let alive = match Self::delete_root(child0.mask, &child0.children) {
+                        Some(new_c0) => {
+                            *child0 = new_c0;
+                            true
+                        }
+                        None => false,
+                    };
+                    (k, new_hash, v, alive)
+                }
+            };
+            node.key = promoted_key;
+            node.hash = promoted_hash;
+            node.value = promoted_value;
+            if !child_alive {
+                node.mask &= !lowest_bit;
+                node.children = delete_child(&node.children, 0);
+            }
+            node.check_invariants();
+            true
+        } else {
+            let replacement = Self::delete_root(node.mask, &node.children);
+            match replacement {
+                Some(new_node) => {
+                    *slot = new_node;
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+    fn deep_clone_with(&self, clone_value: &mut impl FnMut(&V) -> V) -> Arc<Self> {
+        let children = self.children.as_ref().map(|slice| {
+            slice
+                .iter()
+                .map(|c| c.deep_clone_with(clone_value))
+                .collect::<Arc<[_]>>()
+        });
+        Self::new(
+            self.key.clone(),
+            self.hash,
+            self.value.as_ref().map(clone_value),
+            self.mask,
+            children,
+        )
+    }
+    fn assert_invariants(&self) {
+        self.check_invariants();
+        let key = self.key.as_ref().unwrap();
+        let h = hash(key);
+        for child in children_slice(&self.children) {
+            let child_key = child.key.as_ref().unwrap();
+            let child_h = hash(child_key);
+            assert!(
+                compare_unsigned(child_h, h) >= 0,
+                "Invalid HAMT: decreasing hash {child_h:#x} beneath {h:#x}"
+            );
+            child.assert_invariants();
         }
     }
     // port: HamtPMap#replaceRoot
@@ -881,5 +1342,137 @@ impl<K, V> PartialEq for HamtPMap<K, V> {
     // HamtPMap inherits identity equality; clones preserve the root identity.
     fn eq(&self, other: &Self) -> bool {
         same_tree(&self.root, &other.root)
+    }
+}
+
+#[cfg(test)]
+mod cow_tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CollidingKey {
+        id: i32,
+        hash: i32,
+    }
+    impl JavaHashCode for CollidingKey {
+        fn hash_code(&self) -> i32 {
+            self.hash
+        }
+    }
+
+    #[test]
+    fn cow_plus_minus_matches_persistent_and_preserves_shared_snapshots() {
+        let mut cow = HamtPMap::<i32, i32>::empty();
+        let mut persistent = HamtPMap::<i32, i32>::empty();
+        let mut snapshots = Vec::new();
+
+        for i in 0..200 {
+            let key = (i * 37) % 97;
+            let val = i * 3 + 1;
+            if i % 13 == 0 {
+                snapshots.push((cow.clone(), persistent.clone()));
+            }
+            cow = cow.into_plus(key, val);
+            persistent = persistent.plus(key, val);
+            cow.assert_invariants();
+            assert!(cow.equivalent(&persistent, |a, b| a == b));
+        }
+
+        // Verify updating existing key in uniquely-owned map reuses the root allocation.
+        let root_before = cow.root.as_ref().map(Arc::as_ptr);
+        let root_key = cow.root.as_ref().unwrap().key.unwrap();
+        cow = cow.into_plus(root_key, 999_999);
+        persistent = persistent.plus(root_key, 999_999);
+        assert_eq!(cow.root.as_ref().map(Arc::as_ptr), root_before);
+        assert!(cow.equivalent(&persistent, |a, b| a == b));
+
+        for i in 0..120 {
+            let key = (i * 29) % 97;
+            if i % 17 == 0 {
+                snapshots.push((cow.clone(), persistent.clone()));
+            }
+            cow = cow.into_minus(&key);
+            persistent = persistent.minus(&key);
+            cow.assert_invariants();
+            assert!(cow.equivalent(&persistent, |a, b| a == b));
+        }
+
+        // Shared snapshots must remain completely unmodified.
+        for (snap_cow, snap_pers) in &snapshots {
+            snap_cow.assert_invariants();
+            assert!(snap_cow.equivalent(snap_pers, |a, b| a == b));
+        }
+    }
+
+    #[test]
+    fn cow_handles_hash_collisions() {
+        let mut cow = HamtPMap::<CollidingKey, i32>::empty();
+        let mut persistent = HamtPMap::<CollidingKey, i32>::empty();
+        let hashes = [0, 1, -1, 0x1234_5678, 0x1234_5679];
+        for i in 0..60 {
+            let k = CollidingKey {
+                id: i % 15,
+                hash: hashes[(i as usize) % hashes.len()],
+            };
+            let v = i * 10;
+            let snap = if i % 7 == 0 {
+                Some((cow.clone(), persistent.clone()))
+            } else {
+                None
+            };
+            cow = cow.into_plus(k.clone(), v);
+            persistent = persistent.plus(k, v);
+            cow.assert_invariants();
+            assert!(cow.equivalent(&persistent, |a, b| a == b));
+            if let Some((sc, sp)) = snap {
+                assert!(sc.equivalent(&sp, |a, b| a == b));
+            }
+        }
+        for i in 0..30 {
+            let k = CollidingKey {
+                id: i % 15,
+                hash: hashes[(i as usize) % hashes.len()],
+            };
+            cow = cow.into_minus(&k);
+            persistent = persistent.minus(&k);
+            cow.assert_invariants();
+            assert!(cow.equivalent(&persistent, |a, b| a == b));
+        }
+    }
+
+    #[test]
+    fn cow_upsert_mutates_nested_map_in_place() {
+        let mut outer = HamtPMap::<i32, HamtPMap<i32, i32>>::empty();
+        outer.upsert_in_place(1, |slots| {
+            let mut inner = slots.unwrap_or_else(HamtPMap::empty);
+            let changed = inner.plus_in_place(10, 100);
+            (inner, changed)
+        });
+        let outer_root_ptr = outer.root.as_ref().map(Arc::as_ptr);
+        let inner_root_ptr = outer.get(&1).unwrap().root.as_ref().map(Arc::as_ptr);
+
+        // Updating existing inner key via upsert_in_place should reuse BOTH outer and inner roots!
+        let changed = outer.upsert_in_place(1, |slots| {
+            let mut inner = slots.unwrap_or_else(HamtPMap::empty);
+            let changed = inner.plus_ref_in_place(&10, 200);
+            (inner, changed)
+        });
+        assert!(changed);
+        assert_eq!(outer.root.as_ref().map(Arc::as_ptr), outer_root_ptr);
+        assert_eq!(
+            outer.get(&1).unwrap().root.as_ref().map(Arc::as_ptr),
+            inner_root_ptr
+        );
+        assert_eq!(outer.get(&1).unwrap().get(&10), Some(&200));
+
+        // Cloning outer forces COW path-copying without modifying the snapshot.
+        let snap = outer.clone();
+        outer.upsert_in_place(1, |slots| {
+            let mut inner = slots.unwrap_or_else(HamtPMap::empty);
+            let changed = inner.plus_ref_in_place(&10, 300);
+            (inner, changed)
+        });
+        assert_eq!(snap.get(&1).unwrap().get(&10), Some(&200));
+        assert_eq!(outer.get(&1).unwrap().get(&10), Some(&300));
     }
 }

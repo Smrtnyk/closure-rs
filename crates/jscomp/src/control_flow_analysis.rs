@@ -28,7 +28,7 @@ use crate::{
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::java_util::priority_queue::PriorityQueue;
 use closure_rhino::{
     check_argument, check_not_null, check_state,
@@ -36,37 +36,33 @@ use closure_rhino::{
     node::{Ast, NodeId},
     token::Token,
 };
-use std::collections::VecDeque;
+use std::{cell::RefCell, collections::VecDeque};
 
 pub(crate) type LinearScripts = IndexMap<NodeId, Vec<NodeId>>;
 
 /// Rust-only (performance divergence): per CFG root, the sizes of the graph computed last for
-/// it, on any thread: its nodes, edges and recorded AST positions. The next graph of that root
+/// it on this thread: its nodes, edges and recorded AST positions. The next graph of that root
 /// reserves them (the passes compute the graph of a function again in every round of the
 /// optimizer loop, and the tables of a large graph would otherwise be copied each time they
 /// double). Only capacity depends on it; a stale or foreign entry (another compilation in this
-/// process) only sizes the tables differently.
+/// process) only sizes the tables differently. Stored thread-locally to avoid locking a global
+/// mutex twice per CFG build.
 struct LastGraphSizes;
 
-type GraphSizes = IndexMap<NodeId, (u32, u32, u32)>;
+type GraphSizes = LookupMap<NodeId, (u32, u32, u32)>;
 
-static LAST_GRAPH_SIZES: std::sync::LazyLock<std::sync::Mutex<GraphSizes>> =
-    std::sync::LazyLock::new(Default::default);
+thread_local! {
+    static LAST_GRAPH_SIZES: RefCell<GraphSizes> = RefCell::new(GraphSizes::default());
+}
 
 impl LastGraphSizes {
     /// Entries kept before the table starts over (a long-lived process compiles many programs).
     const MAX_ROOTS: usize = 1 << 16;
 
-    fn table() -> std::sync::MutexGuard<'static, GraphSizes> {
-        LAST_GRAPH_SIZES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// The capacities for a graph of `root`: an eighth more than the last sizes (a graph that
     /// grew a little would otherwise copy its full tables once), or room for a small function.
     fn of(root: NodeId) -> (usize, usize, usize) {
-        let last = Self::table().get(&root).copied();
+        let last = LAST_GRAPH_SIZES.with(|sizes| sizes.borrow().get(&root).copied());
         let more = |n: u32| n as usize + n as usize / 8;
         last.map_or((16, 16, 0), |(nodes, edges, positions)| {
             (more(nodes), more(edges), more(positions))
@@ -75,11 +71,13 @@ impl LastGraphSizes {
 
     fn record(root: NodeId, nodes: usize, edges: usize, positions: usize) {
         let narrow = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let mut sizes = Self::table();
-        if sizes.len() >= Self::MAX_ROOTS && !sizes.contains_key(&root) {
-            sizes.clear();
-        }
-        sizes.insert(root, (narrow(nodes), narrow(edges), narrow(positions)));
+        LAST_GRAPH_SIZES.with(|sizes| {
+            let mut sizes = sizes.borrow_mut();
+            if sizes.len() >= Self::MAX_ROOTS && !sizes.contains_key(&root) {
+                sizes.clear();
+            }
+            sizes.insert(root, (narrow(nodes), narrow(edges), narrow(positions)));
+        });
     }
 }
 
@@ -266,18 +264,79 @@ impl ControlFlowAnalysis {
                     break 'prefix;
                 }
                 let mut statements = Vec::new();
-                for statement in script.children(compiler) {
-                    match statement.get_token(compiler) {
-                        // CFA skips function declarations when computing fall-through.
-                        Token::FUNCTION => continue,
-                        Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST
-                            if !statement
-                                .children(compiler)
-                                .any(|child| child.is_try(compiler)) => {}
-                        Token::EMPTY | Token::DEBUGGER if !statement.has_children(compiler) => {}
-                        _ => break 'prefix,
+                if let Some((facts, suffix)) = compiler
+                    .parsed_script_record::<crate::source_file::bundled_script::BundledScript>(
+                    script,
+                    closure_rhino::node::SnapshotUse::Syntax,
+                ) {
+                    // Rust-only (performance divergence): build-time `BundledScript::declarations`
+                    // and `normalize_clean` already prove top-level statement tokens and absence
+                    // of `TRY` children for unchanged bundled extern prefixes, skipping per-node
+                    // child scans across all ~16k extern statements.
+                    statements.reserve(facts.declarations.len());
+                    let mut stmt = script.get_first_child(compiler);
+                    for &record in facts.declarations {
+                        let statement = stmt.expect("recorded extern statement");
+                        stmt = statement.get_next(compiler);
+                        let k = crate::source_file::declarations::kind(record);
+                        if k == crate::source_file::declarations::FUNCTION {
+                            debug_assert!(statement.is_function(compiler));
+                            continue;
+                        }
+                        if k != crate::source_file::declarations::OTHER || facts.normalize_clean {
+                            debug_assert!(match statement.get_token(compiler) {
+                                Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST =>
+                                    !statement
+                                        .children(compiler)
+                                        .any(|child| child.is_try(compiler)),
+                                Token::EMPTY | Token::DEBUGGER => !statement.has_children(compiler),
+                                _ => false,
+                            });
+                            statements.push(statement);
+                            continue;
+                        }
+                        match statement.get_token(compiler) {
+                            Token::FUNCTION => continue,
+                            Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST
+                                if !statement
+                                    .children(compiler)
+                                    .any(|child| child.is_try(compiler)) => {}
+                            Token::EMPTY | Token::DEBUGGER if !statement.has_children(compiler) => {
+                            }
+                            _ => break 'prefix,
+                        }
+                        statements.push(statement);
                     }
-                    statements.push(statement);
+                    debug_assert_eq!(stmt, suffix);
+                    while let Some(statement) = stmt {
+                        stmt = statement.get_next(compiler);
+                        match statement.get_token(compiler) {
+                            Token::FUNCTION => continue,
+                            Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST
+                                if !statement
+                                    .children(compiler)
+                                    .any(|child| child.is_try(compiler)) => {}
+                            Token::EMPTY | Token::DEBUGGER if !statement.has_children(compiler) => {
+                            }
+                            _ => break 'prefix,
+                        }
+                        statements.push(statement);
+                    }
+                } else {
+                    for statement in script.children(compiler) {
+                        match statement.get_token(compiler) {
+                            // CFA skips function declarations when computing fall-through.
+                            Token::FUNCTION => continue,
+                            Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST
+                                if !statement
+                                    .children(compiler)
+                                    .any(|child| child.is_try(compiler)) => {}
+                            Token::EMPTY | Token::DEBUGGER if !statement.has_children(compiler) => {
+                            }
+                            _ => break 'prefix,
+                        }
+                        statements.push(statement);
+                    }
                 }
                 if !statements.is_empty() {
                     scripts.insert(script, statements);

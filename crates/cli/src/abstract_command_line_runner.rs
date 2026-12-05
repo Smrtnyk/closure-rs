@@ -518,6 +518,7 @@ pub struct AbstractCommandLineRunner<A, B> {
     pub parsed_chunk_output_files: Option<IndexMap<String, String>>,
     pub parsed_chunk_conformance_files: Option<IndexMap<String, String>>,
     pub files_to_stream_out: Vec<JsonFileSpec>,
+    prepared_single_source_map: Option<(String, closure_jscomp::compiler::PreparedChunkOutput)>,
     marker: std::marker::PhantomData<B>,
 }
 impl<A, B> AbstractCommandLineRunner<A, B> {
@@ -554,6 +555,7 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             parsed_chunk_output_files: None,
             parsed_chunk_conformance_files: None,
             files_to_stream_out: Vec::new(),
+            prepared_single_source_map: None,
             marker: std::marker::PhantomData,
         }
     }
@@ -2218,6 +2220,7 @@ impl
         options: &closure_jscomp::compiler_options::CompilerOptions,
         associated_name: &str,
     ) -> std::io::Result<()> {
+        let prepared_map = self.prepared_single_source_map.take();
         if !options.should_gather_source_map_info()
             || options.get_source_map_output_path() == Some("/dev/null")
         {
@@ -2230,15 +2233,21 @@ impl
         Self::maybe_create_dirs_for_path(&out_name);
         let mut out = self.file_name_to_output_writer2(Some(&out_name))?.unwrap();
         let mut writer = crate::java_io::StreamingFmtWriter::new(&mut *out);
-        let fmt_res = self
-            .compiler
-            .as_ref()
-            .unwrap()
-            .get_source_map()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .append_to(&mut writer, associated_name);
+        let fmt_res = if let Some((name, mut prepared)) = prepared_map
+            && name == associated_name
+            && prepared.has_source_map()
+        {
+            prepared.write_source_map(&mut writer)
+        } else {
+            self.compiler
+                .as_ref()
+                .unwrap()
+                .get_source_map()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .append_to(&mut writer, associated_name)
+        };
         writer.finish()?;
         fmt_res.map_err(std::io::Error::other)?;
         out.flush()
@@ -2543,6 +2552,23 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
         &mut self,
         options: &CompilerOptions,
     ) -> Result<(), RunnerException> {
+        self.output_single_binary_inner(options, false)
+    }
+    /// Rust-only (performance divergence): CLI path where `output_source_map` follows immediately,
+    /// enabling `ParallelV3` source maps (with intra-script slicing) in addition to
+    /// `HeldCode::Narrow` direct byte streaming.
+    pub fn output_single_binary_for_cli(
+        &mut self,
+        options: &CompilerOptions,
+    ) -> Result<(), RunnerException> {
+        self.output_single_binary_inner(options, !self.is_output_in_json())
+    }
+    fn output_single_binary_inner(
+        &mut self,
+        options: &CompilerOptions,
+        allow_prepared_source_map: bool,
+    ) -> Result<(), RunnerException> {
+        self.prepared_single_source_map = None;
         let mut marker = OUTPUT_MARKER;
         let mut escaper = None;
         if self.config.output_wrapper.contains("%output|jsstring%") {
@@ -2572,6 +2598,83 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                     })?
                     .unwrap()
             };
+            let use_prepared = escaper.is_none()
+                && self
+                    .compiler
+                    .as_ref()
+                    .unwrap()
+                    .get_options()
+                    .get_output_js()
+                    == closure_jscomp::compiler_options::OutputJs::NORMAL;
+            if use_prepared {
+                let wrapper = self.config.output_wrapper.clone();
+                let js_output_file = self.config.js_output_file.clone();
+                let wrapper_prefix = wrapper.find(marker).map(|pos| wrapper[..pos].into());
+                let build_parallel_map = allow_prepared_source_map
+                    && options.should_gather_source_map_info()
+                    && options.get_source_map_output_path() != Some("/dev/null");
+                let mut compiler = self.compiler.take().unwrap();
+                let prepared = compiler.prepare_single_binary_output(
+                    &js_output_file,
+                    wrapper_prefix,
+                    build_parallel_map,
+                );
+                if let Some(mut prepared) = prepared {
+                    let code = compiler.take_prepared_chunk_code_bytes_or_js(&mut prepared);
+                    let compiler_map = (!prepared.has_source_map()).then_some(&mut compiler);
+                    let result = match code {
+                        Ok(bytes) => {
+                            if let Some(pos) = wrapper.find(marker) {
+                                let prefix = &wrapper[..pos];
+                                (|| -> std::io::Result<()> {
+                                    if pos > 0 {
+                                        out.append(&prefix.into())?;
+                                    }
+                                    out.append_latin1(&bytes)?;
+                                    let suffix_start = pos + marker.len();
+                                    if suffix_start != wrapper.len() {
+                                        out.append(&wrapper[suffix_start..].into())?;
+                                    }
+                                    if self.config.include_trailing_newline {
+                                        out.append(&"\n".into())?;
+                                    }
+                                    if let Some(compiler) = compiler_map
+                                        && let Some(map) = compiler.get_source_map()
+                                    {
+                                        map.lock().unwrap().set_wrapper_prefix(&prefix.into());
+                                    }
+                                    Ok(())
+                                })()
+                            } else {
+                                (|| -> std::io::Result<()> {
+                                    out.append_latin1(&bytes)?;
+                                    if self.config.include_trailing_newline {
+                                        out.append(&"\n".into())?;
+                                    }
+                                    Ok(())
+                                })()
+                            }
+                        }
+                        Err(code) => self.write_output_code(
+                            &mut out,
+                            compiler_map,
+                            &code,
+                            &wrapper,
+                            marker,
+                            None,
+                            &js_output_file,
+                        ),
+                    };
+                    self.compiler = Some(compiler);
+                    result.map_err(RunnerException::from)?;
+                    if prepared.has_source_map() {
+                        self.prepared_single_source_map = Some((js_output_file, prepared));
+                    }
+                    Self::close_appendable(out).map_err(RunnerException::from)?;
+                    return Ok(());
+                }
+                self.compiler = Some(compiler);
+            }
             let mut tracker =
                 closure_jscomp::compiler_license_tracker::SingleBinaryLicenseTracker::new(
                     self.compiler.as_ref().unwrap(),

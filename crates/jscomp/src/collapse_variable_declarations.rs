@@ -53,13 +53,23 @@
 use crate::{
     AbstractCompiler,
     compiler_pass::CompilerPass,
+    convert_to_dotted_properties::{
+        QuickPassFastMode, collect_postorder_in_parallel, collect_split_postorder_units,
+        quick_pass_fast_mode,
+    },
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars},
 };
 use closure_rhino::fast_hash::IndexSet;
-use closure_rhino::{check_state, node::NodeId};
+use closure_rhino::{
+    check_state,
+    node::{Ast, NodeId},
+    token::Token,
+};
 
 /// Encapsulation of information about a variable declaration collapse
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Collapse {
     /// Variable declaration that any following var nodes should be collapsed into
     start_node: NodeId,
@@ -75,9 +85,8 @@ impl Collapse {
 pub struct CollapseVariableDeclarations {
     /// Collapses to do in this pass.
     collapses: Vec<Collapse>,
-    /// Nodes we've already looked at for collapsing, so that we don't look at them again (we look
-    /// ahead when examining what nodes can be collapsed, and the node traversal may give them to
-    /// us again)
+    /// Nodes we've already looked at for collapsing (used only when `CLOSURE_RS_QUICK_PASSES_FAST`
+    /// is `off` or `verify`).
     nodes_to_collapse: IndexSet<NodeId>,
 }
 
@@ -91,12 +100,104 @@ impl CollapseVariableDeclarations {
         }
     }
 
+    #[inline]
+    fn is_collapse_start(ast: &Ast, n: NodeId) -> bool {
+        let tok = n.get_token(ast);
+        if !matches!(tok, Token::VAR | Token::LET | Token::CONST) {
+            return false;
+        }
+        // Only start a run when the next sibling has the same declaration token and the previous
+        // sibling does not (eliminates the per-node `nodes_to_collapse` hash table probe).
+        let Some(next) = n.get_next(ast) else {
+            return false;
+        };
+        if next.get_token(ast) != tok {
+            return false;
+        }
+        if n.get_parent(ast).is_some_and(|p| p.is_if(ast)) {
+            return false;
+        }
+        n.get_previous(ast)
+            .is_none_or(|prev| prev.get_token(ast) != tok)
+    }
+
+    fn walk_subtree(ast: &Ast, n: NodeId, out: &mut Vec<Collapse>) {
+        if n.is_class_members(ast) {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                    Self::walk_subtree(ast, c.get_first_child(ast).unwrap(), out);
+                }
+                child = next;
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                match c.get_token(ast) {
+                    Token::COMPUTED_PROP => {
+                        Self::walk_subtree(ast, c.get_last_child(ast).unwrap(), out);
+                    }
+                    Token::COMPUTED_FIELD_DEF => {
+                        if c.has_two_children(ast) {
+                            Self::walk_subtree(ast, c.get_last_child(ast).unwrap(), out);
+                        }
+                    }
+                    _ => Self::walk_subtree(ast, c, out),
+                }
+                child = next;
+            }
+            return;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            Self::walk_subtree(ast, c, out);
+            child = next;
+        }
+        if Self::is_collapse_start(ast, n) {
+            out.push(Collapse::new(n));
+        }
+    }
+
+    fn gather_fast(ast: &Ast, root: NodeId) -> Vec<Collapse> {
+        let work_chars = root_source_chars(ast, root);
+        if work_chars < 500_000 {
+            let mut out = Vec::new();
+            Self::walk_subtree(ast, root, &mut out);
+            return out;
+        }
+        let units = collect_split_postorder_units(ast, root, true);
+        let threads = parallel_thread_count_for_chars(units.len(), 4, work_chars, 250_000, 8);
+        collect_postorder_in_parallel("closure-collapse-vars", threads, &units, |item, out| {
+            if item.descend {
+                Self::walk_subtree(ast, item.node, out);
+            } else if Self::is_collapse_start(ast, item.node) {
+                out.push(Collapse::new(item.node));
+            }
+        })
+    }
+
     // port: CollapseVariableDeclarations#process
     pub fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         self.collapses.clear();
         self.nodes_to_collapse.clear();
 
-        NodeTraversal::traverse(compiler, root, &mut GatherCollapses { this: self });
+        let mode = quick_pass_fast_mode();
+        if mode == QuickPassFastMode::Off {
+            NodeTraversal::traverse(compiler, root, &mut GatherCollapses { this: self });
+        } else {
+            let fast_collapses = Self::gather_fast(&compiler.ast, root);
+            if mode == QuickPassFastMode::Verify {
+                NodeTraversal::traverse(compiler, root, &mut GatherCollapses { this: self });
+                assert_eq!(
+                    fast_collapses, self.collapses,
+                    "CLOSURE_RS_QUICK_PASSES_FAST=verify: CollapseVariableDeclarations mismatch"
+                );
+            } else {
+                self.collapses = fast_collapses;
+            }
+        }
 
         if !self.collapses.is_empty() {
             self.apply_collapses(compiler);

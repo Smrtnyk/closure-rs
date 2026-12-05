@@ -29,9 +29,20 @@ use closure_rhino::ir::IR;
 use closure_rhino::js_string::JsString;
 use closure_rhino::jsdoc_info::{Builder, JSDocInfo};
 use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::rhino_string_pool::RhinoStringPool;
+use std::sync::LazyLock;
 
 // port: DeclaredGlobalExternsOnWindow#WINDOW_NAME
 const WINDOW_NAME: &str = "window";
+
+static WINDOW_JS_STRING: LazyLock<JsString> =
+    LazyLock::new(|| RhinoStringPool::add_or_get(WINDOW_NAME));
+
+static WINDOW_EXTERNS_SUPPRESSIONS: LazyLock<IndexSet<JsString>> = LazyLock::new(|| {
+    [JsString::from("const"), JsString::from("duplicate")]
+        .into_iter()
+        .collect()
+});
 
 /// A compiler pass to normalize externs by declaring global names on the "window" object, if it
 /// is declared in externs. The new declarations are added to the window instance, not to
@@ -68,7 +79,7 @@ impl DeclaredGlobalExternsOnWindow {
         let old_jsdoc_info = NodeUtil::get_best_jsdoc_info(ast, node);
 
         let global_ref = if define_on_window {
-            IR::name(ast, WINDOW_NAME)
+            IR::name(ast, WINDOW_JS_STRING.clone())
         } else {
             IR::this_node(ast)
         };
@@ -117,11 +128,7 @@ impl DeclaredGlobalExternsOnWindow {
 
             // TODO(blickly): Remove these suppressions when all externs declarations on window are
             // gone.
-            let suppressions: IndexSet<JsString> =
-                [JsString::from("const"), JsString::from("duplicate")]
-                    .into_iter()
-                    .collect();
-            builder.record_suppressions(&suppressions);
+            builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
             let jsdoc_info = builder.build();
             new_node.set_jsdoc_info(ast, jsdoc_info);
         }
@@ -134,12 +141,48 @@ impl DeclaredGlobalExternsOnWindow {
             .unwrap()
             .add_child_to_back(ast, expr_result);
     }
+
+    /// Rust-only (performance divergence): direct shallow-statement walk mirroring
+    /// `NodeTraversal::traverse` with `AbstractShallowStatementCallback`, avoiding `NodeTraversal`
+    /// dispatch and skipping children of non-container top-level statements (`FUNCTION`, `VAR`,
+    /// `EXPR_RESULT`).
+    fn collect_shallow(&mut self, ast: &Ast, n: NodeId, parent: Option<NodeId>) {
+        if !NodeUtil::is_shallow_statement_tree(ast, parent) {
+            return;
+        }
+        if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                self.collect_shallow(ast, c, Some(n));
+                child = c.get_next(ast);
+            }
+        }
+        if n.is_function(ast) {
+            self.nodes.insert(n.get_first_child(ast).unwrap());
+        } else if n.is_var(ast) {
+            let mut c = n.get_first_child(ast);
+            while let Some(cur) = c {
+                let s = cur.get_string_ref(ast);
+                if s == WINDOW_NAME {
+                    self.window_in_externs = true;
+                    c = cur.get_next(ast);
+                    continue;
+                }
+                // Skip 'location' since there is an existing definition
+                // for window.location which conflicts with the "var location" one.
+                if s != "location" {
+                    self.nodes.insert(cur);
+                }
+                c = cur.get_next(ast);
+            }
+        }
+    }
 }
 
 impl CompilerPass for DeclaredGlobalExternsOnWindow {
     // port: DeclaredGlobalExternsOnWindow#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, _root: NodeId) {
-        NodeTraversal::traverse(compiler, externs, self);
+        self.collect_shallow(compiler, externs, None);
         self.add_window_properties(compiler);
     }
 }

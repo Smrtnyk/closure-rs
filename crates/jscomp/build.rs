@@ -218,6 +218,8 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     runtime_libraries::generate(&out);
     let mut lookup = String::from("match name {\n");
+    let mut fast_indices = String::from("match name {\n");
+    let mut fast_bundle = closure_parsing::extern_snapshot::FastExternBundleBuilder::new();
     let mut dependencies = String::from("match name {\n");
     let mut declarations = String::from("match name {\n");
     println!("cargo:rerun-if-changed=src/source_file/bundled_script.rs");
@@ -260,10 +262,11 @@ fn main() {
             writeln!(dependencies, "{:?} => Some({flags:?}),", file.path).unwrap();
         }
         let declaration_file = format!("extern-{i}-declarations.bin");
-        if let Some((bytes, (records, candidate_stub_params, summary, node_count))) =
-            closure_parsing::extern_snapshot::generate_bundled_with_ast(
+        if let Some((bytes, fast_index, (records, candidate_stub_params, summary, node_count))) =
+            closure_parsing::extern_snapshot::generate_bundled_with_ast_and_fast(
                 source,
                 code,
+                &mut fast_bundle,
                 |ast, root| {
                     let (records, candidate_stub_params) =
                         declaration_records(ast, root, &mut all_template_names);
@@ -273,6 +276,9 @@ fn main() {
                 },
             )
         {
+            if let Some(fast_idx) = fast_index {
+                writeln!(fast_indices, "{:?} => Some({fast_idx}u16),", file.path).unwrap();
+            }
             writeln!(node_counts, "{:?} => Some({node_count}),", file.path).unwrap();
             if let Some(summary) = summary {
                 writeln!(summaries, "{:?} => Some(&{summary}),", file.path).unwrap();
@@ -319,6 +325,9 @@ fn main() {
     fs::write(out.join("bundled_script_summaries.rs"), summaries).unwrap();
     lookup.push_str("_ => None,\n}\n");
     fs::write(out.join("bundled_externs.rs"), lookup).unwrap();
+    fast_indices.push_str("_ => None,\n}\n");
+    fs::write(out.join("bundled_extern_fast_indices.rs"), fast_indices).unwrap();
+    fs::write(out.join("bundled_externs_fast.bin"), fast_bundle.finish()).unwrap();
     dependencies.push_str("_ => None,\n}\n");
     fs::write(out.join("bundled_extern_dependencies.rs"), dependencies).unwrap();
     declarations.push_str("_ => None,\n}\n");

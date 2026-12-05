@@ -53,21 +53,39 @@ use crate::{
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
     js_string::JsString,
     jsdoc_info::JSDocInfo,
-    node::{NodeId, Prop},
+    node::{Ast, NodeId, Prop, WatchedName},
     token::Token,
     token_stream::TokenStream,
 };
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
+
+/// Rust-only (performance divergence): controls root-filtered `GlobalNamespace` in `InlineAliases`
+/// and `MODULE_EXPORT` collapse (`CLOSURE_RS_INLINE_ALIASES_FILTERED=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineAliasesFilteredMode {
+    On,
+    Off,
+    Verify,
+}
+
+static INLINE_ALIASES_FILTERED: LazyLock<InlineAliasesFilteredMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_INLINE_ALIASES_FILTERED").as_deref() {
+            Ok("off") => InlineAliasesFilteredMode::Off,
+            Ok("verify") => InlineAliasesFilteredMode::Verify,
+            _ => InlineAliasesFilteredMode::On,
+        },
+    );
 
 // Warnings
 // port: InlineAndCollapseProperties#PARTIAL_NAMESPACE_WARNING
@@ -171,12 +189,226 @@ impl InlineAndCollapseProperties {
         // CollapseProperties needs this namespace.
         // TODO(bradfordcsmith): Have `InlineAliases` update the namespace it already created
         // and reuse that one instead.
-        self.namespace = Some(GlobalNamespace::new_with_decisions_log(
-            self.decisions_log.clone(),
-            compiler,
-            root,
-        ));
+        let mode = *INLINE_ALIASES_FILTERED;
+        let is_logging = self
+            .decisions_log
+            .as_ref()
+            .is_some_and(|l| l.lock().unwrap().is_logging());
+        if mode != InlineAliasesFilteredMode::Off
+            && !is_logging
+            && let Some(roots) = Self::collect_module_export_collapse_roots(compiler, root)
+        {
+            if roots.is_empty() && mode != InlineAliasesFilteredMode::Verify {
+                return;
+            }
+            let mut filtered = GlobalNamespace::new_filtered_roots_with_decisions_log(
+                self.decisions_log.clone(),
+                compiler,
+                None,
+                root,
+                roots.clone(),
+            );
+            if mode == InlineAliasesFilteredMode::Verify {
+                let mut unfiltered = GlobalNamespace::new_without_externs(compiler, root);
+                let _ = filtered.get_name_index(compiler);
+                let unfiltered_index = unfiltered.get_name_index(compiler).clone();
+                let filtered_index = filtered.get_name_index(compiler).clone();
+                for (full_name, &u_name) in &unfiltered_index {
+                    if u_name.is_module_export(&unfiltered)
+                        || u_name.is_namespace_object_lit(&unfiltered)
+                    {
+                        assert!(
+                            filtered_index.contains_key(full_name),
+                            "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: MODULE_EXPORT filter missed {full_name}"
+                        );
+                    }
+                }
+                for (full_name, &f_name) in &filtered_index {
+                    let u_name = unfiltered_index.get(full_name).copied().unwrap_or_else(|| {
+                        panic!(
+                            "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: extra filtered name {full_name}"
+                        )
+                    });
+                    assert_eq!(
+                        f_name.is_module_export(&filtered),
+                        u_name.is_module_export(&unfiltered),
+                        "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: is_module_export mismatch for {full_name}"
+                    );
+                    assert_eq!(
+                        f_name.is_namespace_object_lit(&filtered),
+                        u_name.is_namespace_object_lit(&unfiltered),
+                        "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: is_namespace_object_lit mismatch for {full_name}"
+                    );
+                    assert_eq!(
+                        f_name.can_collapse_or_inline(&filtered, compiler),
+                        u_name.can_collapse_or_inline(&unfiltered, compiler),
+                        "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: can_collapse_or_inline mismatch for {full_name}"
+                    );
+                }
+            }
+            self.namespace = Some(filtered);
+        } else {
+            self.namespace = Some(GlobalNamespace::new_with_decisions_log(
+                self.decisions_log.clone(),
+                compiler,
+                root,
+            ));
+        }
         CollapseProperties::new().process(self, compiler, externs, root);
+    }
+
+    /// Rust-only (performance divergence): extracts the exact set of global root names that
+    /// `CollapseProperties` in `MODULE_EXPORT` mode can either collapse (`Prop::MODULE_EXPORT`),
+    /// warn on in `check_namespaces` (`is_namespace_object_lit` via `@constructor`/`@interface`/
+    /// `@enum`/`CLASS`), or collide with in `append_prop_for_alias` (`<root>$...`). Returns `None`
+    /// to fall back to an unfiltered `GlobalNamespace` when module scopes or complex l-values are
+    /// present.
+    fn collect_module_export_collapse_roots(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+    ) -> Option<IndexSet<JsString>> {
+        let ast: &Ast = compiler;
+        let check_goog = ast.has_seen_name(WatchedName::Goog);
+        let mut roots: IndexSet<JsString> = IndexSet::<_>::default();
+        let mut module_export_roots: IndexSet<JsString> = IndexSet::<_>::default();
+
+        fn extract_root_name(ast: &Ast, n: NodeId) -> Option<JsString> {
+            let mut cur = match n.get_token(ast) {
+                Token::VAR | Token::LET | Token::CONST | Token::ASSIGN => n.get_first_child(ast)?,
+                Token::FUNCTION | Token::CLASS | Token::OBJECTLIT => {
+                    NodeUtil::get_best_l_value(ast, n)?
+                }
+                Token::STRING_KEY
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_FIELD_DEF => {
+                    let qname = NodeUtil::get_best_l_value_name(ast, Some(n))?;
+                    let dot = qname.index_of_char(u16::from(b'.'));
+                    return Some(if dot < 0 {
+                        qname
+                    } else {
+                        qname.substring(0, dot as usize)
+                    });
+                }
+                _ => n,
+            };
+            while cur.is_get_prop(ast) {
+                cur = cur.get_first_child(ast)?;
+            }
+            if cur.is_name(ast) && !cur.get_string_ref(ast).is_empty() {
+                Some(cur.get_string(ast))
+            } else {
+                None
+            }
+        }
+
+        /// Returns `Some(None)` when `n`'s l-value is a simple top-level `NAME` (which has no
+        /// parent namespace and therefore cannot mark any ancestor `NameProp::IS_DECLARED` /
+        /// `is_namespace_object_lit`), `Some(Some(root))` when it has a dotted/object-lit parent
+        /// namespace rooted at `root`, or `None` when the target shape is unrecognized.
+        fn extract_parent_namespace_root(ast: &Ast, n: NodeId) -> Option<Option<JsString>> {
+            let lval = match n.get_token(ast) {
+                Token::EXPR_RESULT => {
+                    return extract_parent_namespace_root(ast, n.get_first_child(ast)?);
+                }
+                Token::VAR | Token::LET | Token::CONST => {
+                    // `var x = ...` declares a simple root name `x` with no parent namespace.
+                    return Some(None);
+                }
+                Token::ASSIGN => n.get_first_child(ast)?,
+                Token::FUNCTION | Token::CLASS | Token::OBJECTLIT => {
+                    let Some(lv) = NodeUtil::get_best_l_value(ast, n) else {
+                        return Some(None);
+                    };
+                    lv
+                }
+                _ => n,
+            };
+            match lval.get_token(ast) {
+                Token::NAME => Some(None),
+                Token::GETPROP => {
+                    let mut cur = lval;
+                    while cur.is_get_prop(ast) {
+                        cur = cur.get_first_child(ast)?;
+                    }
+                    if cur.is_name(ast) && !cur.get_string_ref(ast).is_empty() {
+                        Some(Some(cur.get_string(ast)))
+                    } else {
+                        Some(None)
+                    }
+                }
+                Token::STRING_KEY
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_FIELD_DEF => {
+                    let Some(qname) = NodeUtil::get_best_l_value_name(ast, Some(lval)) else {
+                        return Some(None);
+                    };
+                    let dot = qname.index_of_char(u16::from(b'.'));
+                    if dot < 0 {
+                        Some(None)
+                    } else {
+                        Some(Some(qname.substring(0, dot as usize)))
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let tok = n.get_token(ast);
+            if tok == Token::MODULE_BODY
+                || (check_goog
+                    && tok == Token::BLOCK
+                    && NodeUtil::is_bundled_goog_module_scope_root(ast, n))
+            {
+                return None;
+            }
+            if n.get_boolean_prop(ast, Prop::MODULE_EXPORT) {
+                let r = extract_root_name(ast, n)?;
+                module_export_roots.insert(r.clone());
+                roots.insert(r);
+            }
+            if tok == Token::CLASS {
+                if let Some(r) = extract_parent_namespace_root(ast, n)? {
+                    roots.insert(r);
+                }
+            } else if let Some(info) = n.get_jsdoc_info_ref(ast)
+                && (info.is_constructor() || info.is_interface() || info.has_enum_parameter_type())
+                && let Some(r) = extract_parent_namespace_root(ast, n)?
+            {
+                roots.insert(r);
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                stack.push(c);
+                child = c.get_next(ast);
+            }
+        }
+
+        if !module_export_roots.is_empty() {
+            // Preserve `append_prop_for_alias` collision checks (`name_map.contains_key("a$b")`)
+            // by including any global variable whose name starts with `<module_export_root>$`.
+            let prefixes: Vec<JsString> = module_export_roots
+                .iter()
+                .map(|r| r.concat(&JsString::from("$")))
+                .collect();
+            let mut scope_creator = SyntacticScopeCreator::new();
+            let global_scope = scope_creator.create_scope(compiler, root, None);
+            for var in global_scope.get_all_symbols(compiler) {
+                let name = var.get_name(compiler);
+                if name.index_of_char(u16::from(b'$')) >= 0
+                    && prefixes.iter().any(|p| name.starts_with(p.clone()))
+                {
+                    roots.insert(name);
+                }
+            }
+        }
+
+        Some(roots)
     }
 
     // port: InlineAndCollapseProperties#performAggressiveInliningAndCollapsing
@@ -1953,6 +2185,10 @@ impl InlineAndCollapseProperties {
 /// TODO(b/124915436): Delete this pass.
 struct InlineAliases {
     aliases: IndexMap<JsString, JsString>,
+    /// Rust-only (performance divergence): leftmost root identifiers of keys in `aliases` so
+    /// `AliasesInliner::visit` rejects non-matching `NAME`/`GETPROP` nodes without allocating
+    /// `get_qualified_name()`.
+    alias_roots: LookupSet<JsString>,
     namespace: Option<GlobalNamespace>,
     ast_factory: AstFactory,
 }
@@ -1962,6 +2198,7 @@ impl InlineAliases {
     fn new(compiler: &mut AbstractCompiler) -> Self {
         Self {
             aliases: IndexMap::<_, _>::default(),
+            alias_roots: LookupSet::default(),
             namespace: None,
             ast_factory: compiler.create_ast_factory(),
         }
@@ -1971,20 +2208,147 @@ impl InlineAliases {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         // Rust-only (performance divergence): `AliasesCollector` only collects explicitly
         // declared const aliases (`const a = b` or `/** @const */ a = b`) in global scope.
-        // Pre-scan global-scope statements of `root` before building `GlobalNamespace` over both
-        // externs and sources, and skip `AliasesInliner` when no alias was collected.
-        if !Self::has_candidate_global_alias(compiler, root) {
+        // Pre-scan global-scope statements of `root` to extract candidate aliases and their exact
+        // root names, then build a root-filtered `GlobalNamespace` (skipping browser externs
+        // unless a candidate root matches an extern) and skip `AliasesInliner` when no alias was
+        // collected.
+        let mut raw_candidates: Vec<(NodeId, NodeId, bool)> = Vec::new();
+        Self::collect_candidate_global_aliases(compiler, root, &mut raw_candidates);
+        if raw_candidates.is_empty() {
             return;
         }
-        self.namespace = Some(GlobalNamespace::new(compiler, externs, root));
-        NodeTraversal::traverse_roots(
-            compiler,
-            &mut ExternsSkippingCallback::new(AliasesCollector { outer: self }),
-            externs,
-            root,
-        );
+
+        let mode = *INLINE_ALIASES_FILTERED;
+        if mode == InlineAliasesFilteredMode::Off {
+            self.namespace = Some(GlobalNamespace::new(compiler, externs, root));
+            NodeTraversal::traverse_roots(
+                compiler,
+                &mut ExternsSkippingCallback::new(AliasesCollector { outer: self }),
+                externs,
+                root,
+            );
+        } else {
+            // Drop candidates whose LHS or RHS is guaranteed `DO_NOT_INLINE` because it is
+            // declared in non-type-summary externs or has zero global-hoist-scope sets in `root`
+            // (e.g. `const __defProp = Object.defineProperty;` or `const sin = Math.sin;`), so we
+            // never pull ubiquitous extern roots (`Object`, `Math`, ...) into `WatchedRootsFilter`.
+            let can_prune_externs = !compiler.has_seen_name(WatchedName::Goog)
+                && externs.is_root(compiler)
+                && externs.children(compiler).all(|s| {
+                    s.is_script(compiler)
+                        && s.is_from_externs(compiler)
+                        && !NodeUtil::is_from_type_summary(compiler, s)
+                });
+            let (externs_scope, global_assigned_roots) = if can_prune_externs {
+                if let Some(assigned) = Self::collect_global_assigned_roots(compiler, root) {
+                    let mut scope_creator = SyntacticScopeCreator::new();
+                    let ext_scope = scope_creator.create_scope(compiler, externs, None);
+                    (Some(ext_scope), Some(assigned))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+            let mut candidates: Vec<(NodeId, bool)> = Vec::with_capacity(raw_candidates.len());
+            let mut candidate_roots = IndexSet::<JsString>::default();
+            for (lhs, rhs, is_assign) in raw_candidates {
+                let lhs_root = NodeUtil::get_root_of_qualified_name(compiler, lhs);
+                let rhs_root = NodeUtil::get_root_of_qualified_name(compiler, rhs);
+                let lhs_root_str = lhs_root.get_string(compiler);
+                let rhs_root_str = rhs_root.get_string(compiler);
+                if let (Some(ext_scope), Some(assigned)) = (externs_scope, &global_assigned_roots) {
+                    if !assigned.contains(&rhs_root_str) {
+                        continue;
+                    }
+                    if lhs.is_name(compiler) && ext_scope.get_var(compiler, &lhs_root_str).is_some()
+                    {
+                        continue;
+                    }
+                    if rhs.is_name(compiler) && ext_scope.get_var(compiler, &rhs_root_str).is_some()
+                    {
+                        continue;
+                    }
+                }
+                candidate_roots.insert(lhs_root_str);
+                candidate_roots.insert(rhs_root_str);
+                candidates.push((lhs, is_assign));
+            }
+
+            if !candidates.is_empty() {
+                self.namespace = Some(GlobalNamespace::new_filtered_roots(
+                    compiler,
+                    externs,
+                    root,
+                    candidate_roots,
+                ));
+                for (lhs, is_assign) in candidates {
+                    let info = if is_assign {
+                        lhs.get_parent(compiler).unwrap().get_jsdoc_info(compiler)
+                    } else {
+                        NodeUtil::get_best_jsdoc_info(compiler, lhs)
+                    };
+                    self.record_alias_definition(compiler, lhs, info.as_deref());
+                }
+            }
+            if mode == InlineAliasesFilteredMode::Verify {
+                let mut ref_pass = InlineAliases::new(compiler);
+                ref_pass.namespace = Some(GlobalNamespace::new(compiler, externs, root));
+                NodeTraversal::traverse_roots(
+                    compiler,
+                    &mut ExternsSkippingCallback::new(AliasesCollector {
+                        outer: &mut ref_pass,
+                    }),
+                    externs,
+                    root,
+                );
+                assert_eq!(
+                    self.aliases, ref_pass.aliases,
+                    "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: aliases map mismatch"
+                );
+                // Verify `NamespaceStaticScope` declaration-node lookups match on every RHS prefix.
+                if let Some(filtered_ns) = self.namespace.as_mut() {
+                    let unfiltered_ns = ref_pass.namespace.as_mut().unwrap();
+                    for rhs_qname in self.aliases.values() {
+                        let mut end = rhs_qname.length();
+                        loop {
+                            let prefix = rhs_qname.substring(0, end);
+                            let f_decl = filtered_ns.get_slot(compiler, &prefix).map(|s| {
+                                s.get_declaration(filtered_ns)
+                                    .and_then(|d| d.get_node(filtered_ns))
+                            });
+                            let u_decl = unfiltered_ns.get_slot(compiler, &prefix).map(|s| {
+                                s.get_declaration(unfiltered_ns)
+                                    .and_then(|d| d.get_node(unfiltered_ns))
+                            });
+                            assert_eq!(
+                                f_decl, u_decl,
+                                "CLOSURE_RS_INLINE_ALIASES_FILTERED=verify: slot declaration mismatch for {prefix}"
+                            );
+                            let dot = prefix.last_index_of_char(u16::from(b'.'));
+                            if dot < 0 {
+                                break;
+                            }
+                            end = dot as usize;
+                        }
+                    }
+                }
+            }
+        }
+
         if self.aliases.is_empty() {
             return;
+        }
+        self.alias_roots.clear();
+        self.alias_roots.reserve(self.aliases.len());
+        for key in self.aliases.keys() {
+            let dot = key.index_of_char(u16::from(b'.'));
+            if dot < 0 {
+                self.alias_roots.insert(key.clone());
+            } else {
+                self.alias_roots.insert(key.substring(0, dot as usize));
+            }
         }
         NodeTraversal::traverse_roots(
             compiler,
@@ -1994,7 +2358,43 @@ impl InlineAliases {
         );
     }
 
-    fn has_candidate_global_alias(ast: &closure_rhino::node::Ast, n: NodeId) -> bool {
+    fn record_alias_definition(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        lhs: NodeId,
+        info: Option<&JSDocInfo>,
+    ) {
+        if AliasesCollector::is_declared_const(compiler, lhs, info)
+            && info.is_none_or(|info| !info.has_type_information())
+            && lhs.is_qualified_name(compiler)
+        {
+            let rhs = NodeUtil::get_r_value_of_l_value(compiler, lhs);
+            if let Some(rhs) = rhs
+                && rhs.is_qualified_name(compiler)
+            {
+                let lhs_qname = lhs.get_qualified_name(compiler).unwrap();
+                let rhs_qname = rhs.get_qualified_name(compiler).unwrap();
+                let namespace = self.namespace.as_mut().unwrap();
+                let lhs_name = namespace.get_own_slot(compiler, &lhs_qname);
+                let rhs_name = namespace.get_own_slot(compiler, &rhs_qname);
+                if lhs_name.is_some_and(|l| {
+                    l.calculate_inlinability(namespace, compiler)
+                        .should_inline_usages()
+                }) && rhs_name.is_some_and(|r| {
+                    r.calculate_inlinability(namespace, compiler)
+                        .should_inline_usages()
+                }) {
+                    self.aliases.insert(lhs_qname, rhs_qname);
+                }
+            }
+        }
+    }
+
+    fn collect_candidate_global_aliases(
+        ast: &Ast,
+        n: NodeId,
+        candidates: &mut Vec<(NodeId, NodeId, bool)>,
+    ) {
         match n.get_token(ast) {
             Token::FUNCTION
             | Token::CLASS
@@ -2004,8 +2404,8 @@ impl InlineAliases {
             | Token::FOR_OF
             | Token::FOR_AWAIT_OF
             | Token::SWITCH
-            | Token::CATCH => return false,
-            Token::BLOCK if NodeUtil::creates_block_scope(ast, n) => return false,
+            | Token::CATCH => return,
+            Token::BLOCK if NodeUtil::creates_block_scope(ast, n) => return,
             Token::VAR | Token::CONST | Token::LET if n.has_one_child(ast) => {
                 let first = n.get_first_child(ast).unwrap();
                 let info = NodeUtil::get_best_jsdoc_info(ast, first);
@@ -2014,11 +2414,16 @@ impl InlineAliases {
                 if declared_const
                     && info.as_deref().is_none_or(|i| !i.has_type_information())
                     && first.is_qualified_name(ast)
-                    && NodeUtil::get_r_value_of_l_value(ast, first)
-                        .is_some_and(|rhs| rhs.is_qualified_name(ast))
+                    && let Some(rhs) = NodeUtil::get_r_value_of_l_value(ast, first)
+                    && rhs.is_qualified_name(ast)
                 {
-                    return true;
+                    let lhs_root = NodeUtil::get_root_of_qualified_name(ast, first);
+                    let rhs_root = NodeUtil::get_root_of_qualified_name(ast, rhs);
+                    if lhs_root.is_name(ast) && rhs_root.is_name(ast) {
+                        candidates.push((first, rhs, false));
+                    }
                 }
+                return;
             }
             Token::EXPR_RESULT => {
                 if let Some(assign) = n.get_first_child(ast)
@@ -2028,24 +2433,116 @@ impl InlineAliases {
                     if info.is_some_and(|i| i.has_const_annotation() && !i.has_type_information()) {
                         let lhs = assign.get_first_child(ast).unwrap();
                         if lhs.is_qualified_name(ast)
-                            && NodeUtil::get_r_value_of_l_value(ast, lhs)
-                                .is_some_and(|rhs| rhs.is_qualified_name(ast))
+                            && let Some(rhs) = NodeUtil::get_r_value_of_l_value(ast, lhs)
+                            && rhs.is_qualified_name(ast)
                         {
-                            return true;
+                            let lhs_root = NodeUtil::get_root_of_qualified_name(ast, lhs);
+                            let rhs_root = NodeUtil::get_root_of_qualified_name(ast, rhs);
+                            if lhs_root.is_name(ast) && rhs_root.is_name(ast) {
+                                candidates.push((lhs, rhs, true));
+                            }
                         }
                     }
                 }
+                return;
             }
             _ => {}
         }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
-            if Self::has_candidate_global_alias(ast, c) {
-                return true;
-            }
+            Self::collect_candidate_global_aliases(ast, c, candidates);
             child = c.get_next(ast);
         }
-        false
+    }
+
+    /// Rust-only (performance divergence): walks `root` outside all `Token::FUNCTION` bodies and
+    /// collects every global root identifier that can receive a `SET_FROM_GLOBAL` in
+    /// `GlobalNamespace`. Returns `None` if `MODULE_BODY` is encountered.
+    fn collect_global_assigned_roots(ast: &Ast, root: NodeId) -> Option<LookupSet<JsString>> {
+        let mut assigned: LookupSet<JsString> = LookupSet::default();
+        let record_qname_root = |ast: &Ast, mut n: NodeId, out: &mut LookupSet<JsString>| {
+            while n.is_get_prop(ast) {
+                let Some(next) = n.get_first_child(ast) else {
+                    return;
+                };
+                n = next;
+            }
+            if n.is_name(ast) && !n.get_string_ref(ast).is_empty() {
+                out.insert(n.get_string(ast));
+            }
+        };
+
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            let tok = n.get_token(ast);
+            match tok {
+                Token::MODULE_BODY => return None,
+                Token::FUNCTION => {
+                    // Only a top-level/hoist-scope function declaration's name is a global set;
+                    // its parameter list and body are in a local hoist scope.
+                    if NodeUtil::is_function_declaration(ast, n)
+                        && let Some(name) = n.get_first_child(ast)
+                    {
+                        record_qname_root(ast, name, &mut assigned);
+                    }
+                    continue;
+                }
+                Token::CLASS => {
+                    if NodeUtil::is_class_declaration(ast, n)
+                        && let Some(name) = n.get_first_child(ast)
+                    {
+                        record_qname_root(ast, name, &mut assigned);
+                    }
+                    // Continue into extends clause & class members (method bodies are `FUNCTION`
+                    // nodes and will be skipped automatically).
+                }
+                Token::VAR | Token::LET | Token::CONST => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if c.is_name(ast) {
+                            record_qname_root(ast, c, &mut assigned);
+                        }
+                        stack.push(c);
+                        child = c.get_next(ast);
+                    }
+                    continue;
+                }
+                Token::INC | Token::DEC => {
+                    if let Some(target) = n.get_first_child(ast) {
+                        record_qname_root(ast, target, &mut assigned);
+                    }
+                }
+                Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                    if let Some(lhs) = n.get_first_child(ast) {
+                        record_qname_root(ast, lhs, &mut assigned);
+                    }
+                }
+                Token::CALL => {
+                    if NodeUtil::is_object_define_properties_definition(ast, n)
+                        && let Some(target) = n.get_second_child(ast)
+                    {
+                        record_qname_root(ast, target, &mut assigned);
+                    }
+                }
+                Token::NAME => {
+                    if NodeUtil::is_lhs_by_destructuring(ast, n) {
+                        record_qname_root(ast, n, &mut assigned);
+                    }
+                }
+                _ if NodeUtil::is_assignment_op(ast, n) => {
+                    if let Some(lhs) = n.get_first_child(ast) {
+                        record_qname_root(ast, lhs, &mut assigned);
+                    }
+                }
+                _ => {}
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                stack.push(c);
+                child = c.get_next(ast);
+            }
+        }
+        Some(assigned)
     }
 }
 
@@ -2088,39 +2585,16 @@ impl AliasesCollector<'_> {
         lhs: NodeId,
         info: Option<&JSDocInfo>,
     ) {
-        if Self::is_declared_const(t, lhs, info)
-            && info.is_none_or(|info| !info.has_type_information())
-            && lhs.is_qualified_name(t)
-        {
-            let rhs = NodeUtil::get_r_value_of_l_value(t, lhs);
-            if let Some(rhs) = rhs
-                && rhs.is_qualified_name(t)
-            {
-                let lhs_qname = lhs.get_qualified_name(t).unwrap();
-                let rhs_qname = rhs.get_qualified_name(t).unwrap();
-                let namespace = self.outer.namespace.as_mut().unwrap();
-                let compiler = t.get_compiler();
-                let lhs_name = namespace.get_own_slot(compiler, &lhs_qname);
-                let rhs_name = namespace.get_own_slot(compiler, &rhs_qname);
-                if lhs_name.is_some_and(|l| {
-                    l.calculate_inlinability(namespace, compiler)
-                        .should_inline_usages()
-                }) && rhs_name.is_some_and(|r| {
-                    r.calculate_inlinability(namespace, compiler)
-                        .should_inline_usages()
-                }) {
-                    self.outer.aliases.insert(lhs_qname, rhs_qname);
-                }
-            }
-        }
+        self.outer
+            .record_alias_definition(t.get_compiler(), lhs, info);
     }
 
     // port: InlineAndCollapseProperties.InlineAliases.AliasesCollector#isDeclaredConst
-    fn is_declared_const(t: &NodeTraversal<'_>, lhs: NodeId, info: Option<&JSDocInfo>) -> bool {
+    fn is_declared_const(ast: &Ast, lhs: NodeId, info: Option<&JSDocInfo>) -> bool {
         if info.is_some_and(|info| info.has_const_annotation()) {
             return true;
         }
-        lhs.get_parent(t).unwrap().is_const(t)
+        lhs.get_parent(ast).unwrap().is_const(ast)
     }
 }
 
@@ -2152,6 +2626,14 @@ impl AbstractPostOrderCallbackInterface for AliasesInliner<'_> {
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         match n.get_token(t) {
             Token::NAME | Token::GETPROP => {
+                // Zero-alloc early reject on root identifier before allocating `get_qualified_name`.
+                let mut base = n;
+                while base.is_get_prop(t) {
+                    base = base.get_first_child(t).unwrap();
+                }
+                if !base.is_name(t) || !self.outer.alias_roots.contains(base.get_string_ref(t)) {
+                    return;
+                }
                 if n.is_qualified_name(t)
                     && self
                         .outer

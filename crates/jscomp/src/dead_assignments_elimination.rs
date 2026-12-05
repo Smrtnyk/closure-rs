@@ -24,7 +24,10 @@
 //! `LiveVariablesAnalysis`. If there is an assignment to variable `x` and `x` is dead after this
 //! assignment, we know that the current content of `x` will not be read and this assignment is
 //! useless.
-use crate::function_vars::FunctionVars;
+use crate::function_vars::{
+    CollectedVars, FunctionVars, IIFE_SPLIT_MAX_DEPTH, IIFE_SPLIT_MIN_CHARS, callee_iife_function,
+    lpt_char_runs, lpt_indices, should_split_cached_iife, splittable_iife_body, unwrap_iife_call,
+};
 use crate::{
     AbstractCompiler,
     compiler_pass::CompilerPass,
@@ -43,11 +46,59 @@ use crate::{
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{
-    check_argument, check_not_null, check_state, ir::IR, js_string::JsString, node::NodeId,
+    check_argument, check_not_null, check_state,
+    ir::IR,
+    js_string::JsString,
+    node::{Ast, NodeId},
     token::Token,
 };
 use std::collections::VecDeque;
 use std::sync::LazyLock;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DaeParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_DAE_PARALLEL=off` disables single-pass `&Ast` dead-assignment target computation
+/// and direct edit application; `=verify` compares the worker plan against serial scope-based
+/// `LiveVariablesAnalysis` on every candidate function.
+static DAE_PARALLEL_MODE: LazyLock<DaeParallelMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_DAE_PARALLEL").as_deref() {
+            Ok("off") => DaeParallelMode::Off,
+            Ok("verify") => DaeParallelMode::Verify,
+            _ => DaeParallelMode::On,
+        },
+    );
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadRemovalKind {
+    IdentityAssign,
+    SimpleAssign,
+    CompoundAssign,
+    IncDecExprResult,
+    IncDecComma,
+    IncDecVanillaFor,
+    DeclInit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeadRemoval {
+    node: NodeId,
+    kind: DeadRemovalKind,
+}
+
+/// Rust-only (performance divergence): exact single-pass worker plan computed from `&Ast`
+/// without allocating compiler scopes.
+enum DaePlan {
+    TooManyVars,
+    Clean,
+    Apply(Vec<DeadRemoval>),
+    NeedsSerial,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnitCacheMode {
@@ -188,7 +239,7 @@ impl DeadAssignmentsElimination {
         );
         liveness.analyze_indexed(compiler);
         self.liveness = Some(liveness);
-        self.try_remove_dead_assignments(t.get_compiler());
+        self.try_remove_dead_assignments(t.get_compiler(), None);
     }
 
     // Matches all assignment operators and increment/decrement operators.
@@ -280,19 +331,130 @@ impl DeadAssignmentsElimination {
         (has_fn, has_assign)
     }
 
+    /// Rust-only (performance divergence): returns whether `block` contains any nested `FUNCTION`
+    /// node (so the enclosing IIFE is guaranteed not to be a leaf function in DAE).
+    fn block_has_nested_function(ast: &Ast, block: NodeId) -> bool {
+        let mut stack = Vec::new();
+        let mut child = block.get_first_child(ast);
+        while let Some(c) = child {
+            if c.is_function(ast) {
+                return true;
+            }
+            stack.push(c);
+            child = c.get_next(ast);
+        }
+        while let Some(n) = stack.pop() {
+            let mut c = n.get_first_child(ast);
+            while let Some(cur) = c {
+                if cur.is_function(ast) {
+                    return true;
+                }
+                stack.push(cur);
+                c = cur.get_next(ast);
+            }
+        }
+        false
+    }
+
+    /// Rust-only (performance divergence): splits giant top-level IIFE statements (whose body
+    /// contains nested functions, so the IIFE itself is not a DAE leaf) into per-statement
+    /// `UnitCache` units in exact `NodeTraversal` order.
+    fn push_split_units(ast: &Ast, stmt: NodeId, depth: u8, out: &mut Vec<NodeId>) {
+        if depth < IIFE_SPLIT_MAX_DEPTH
+            && (stmt.get_length(ast).max(0) as usize) >= IIFE_SPLIT_MIN_CHARS
+            && let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt)
+            && let Some(callee) = call.get_first_child(ast)
+        {
+            let callee_fn = callee_iife_function(ast, callee).and_then(|f| {
+                let body = splittable_iife_body(ast, f)?;
+                Self::block_has_nested_function(ast, body).then_some((f, body))
+            });
+            let mut any_splittable_arg = false;
+            if callee_fn.is_none() {
+                let mut arg = callee.get_next(ast);
+                while let Some(a) = arg {
+                    if a.is_function(ast)
+                        && let Some(body) = splittable_iife_body(ast, a)
+                        && Self::block_has_nested_function(ast, body)
+                    {
+                        any_splittable_arg = true;
+                        break;
+                    }
+                    arg = a.get_next(ast);
+                }
+            }
+            if callee_fn.is_some() || any_splittable_arg {
+                if let Some(lhs) = assign_lhs
+                    && !(lhs.is_name(ast) && !lhs.has_children(ast))
+                {
+                    out.push(lhs);
+                }
+                if let Some((f, body)) = callee_fn {
+                    if let Some(params) = f.get_second_child(ast)
+                        && params.has_children(ast)
+                    {
+                        out.push(params);
+                    }
+                    let mut s = body.get_first_child(ast);
+                    while let Some(cur) = s {
+                        Self::push_split_units(ast, cur, depth + 1, out);
+                        s = cur.get_next(ast);
+                    }
+                } else {
+                    out.push(callee);
+                }
+                let mut arg = callee.get_next(ast);
+                while let Some(a) = arg {
+                    if a.is_function(ast)
+                        && let Some(body) = splittable_iife_body(ast, a)
+                        && Self::block_has_nested_function(ast, body)
+                    {
+                        if let Some(params) = a.get_second_child(ast)
+                            && params.has_children(ast)
+                        {
+                            out.push(params);
+                        }
+                        let mut s = body.get_first_child(ast);
+                        while let Some(cur) = s {
+                            Self::push_split_units(ast, cur, depth + 1, out);
+                            s = cur.get_next(ast);
+                        }
+                    } else {
+                        out.push(a);
+                    }
+                    arg = a.get_next(ast);
+                }
+                return;
+            }
+        }
+        out.push(stmt);
+    }
+
     /// Rust-only (performance divergence): `collect_candidates` with the leaf functions of the
     /// units unchanged since the last run taken from their records (`DaeUnitRecord`); the others
-    /// are walked (on worker threads when there are many). A walk of `root` walks the units in
-    /// order (`statement_units`), and the ROOT, SCRIPT and MODULE_BODY nodes around them are no
-    /// functions and hold no candidate, so the units' leaf functions in unit order, filtered by
-    /// the change cutoff, are the candidates of the walk.
+    /// are walked (on worker threads when user-code volume justifies it). Giant top-level IIFEs
+    /// are split into per-statement units so edits in one statement do not invalidate the whole IIFE.
     fn collect_candidates_with_unit_cache(
         compiler: &mut AbstractCompiler,
         root: NodeId,
     ) -> Vec<(NodeId, NodeId)> {
         use crate::unit_cache::UnitStamps;
         let change_cutoff = compiler.scope_change_cutoff();
-        let units = crate::parallel_parse::statement_units(&compiler.ast, root);
+        let raw_units = crate::parallel_parse::statement_units(&compiler.ast, root);
+        let raw_units_len = raw_units.len();
+        let total_chars: usize = raw_units
+            .iter()
+            .map(|&stmt| stmt.get_length(&compiler.ast).max(0) as usize)
+            .sum();
+        let mut units = Vec::with_capacity(raw_units_len);
+        for stmt in raw_units {
+            let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
+            if should_split_cached_iife(stmt_chars, raw_units_len, total_chars) {
+                Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
+            } else {
+                units.push(stmt);
+            }
+        }
         UnitStamps::refresh(compiler, root);
         let mut cache = std::mem::take(&mut compiler.dae_unit_cache);
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
@@ -309,32 +471,60 @@ impl DeadAssignmentsElimination {
             .filter(|(_, kept)| verify || kept.is_none())
             .map(|(&unit, _)| unit)
             .collect();
-        let walk = |ast: &closure_rhino::node::Ast, unit: NodeId| {
+        let walk = |ast: &Ast, unit: NodeId| {
             let mut leaves = Vec::new();
             let mut functions = Vec::new();
             Self::collect_unit_leaves(ast, unit, &mut leaves, &mut functions);
             (leaves.into_boxed_slice(), functions)
         };
-        let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            && compiler.ast.node_count() >= 50_000
-        {
-            crate::parallel_parse::parallel_thread_count(stale.len(), 2, 8)
+        let stale_chars: usize = stale
+            .iter()
+            .map(|&u| u.get_length(&compiler.ast).max(0) as usize)
+            .sum();
+        let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                stale.len(),
+                2,
+                stale_chars,
+                500_000,
+                8,
+            )
         } else {
             1
         };
-        let mut walked: Vec<Option<(DaeUnitRecord, Vec<NodeId>)>> =
-            (0..stale.len()).map(|_| None).collect();
-        {
+        let mut walked: Vec<(DaeUnitRecord, Vec<NodeId>)> = Vec::with_capacity(stale.len());
+        if threads < 2 {
             let ast = &compiler.ast;
+            for &unit in &stale {
+                walked.push(walk(ast, unit));
+            }
+        } else {
+            let ast = &compiler.ast;
+            let max_items = stale.len().div_ceil((threads * 8).max(1)).clamp(1, 256);
+            let max_chars = (stale_chars / (threads * 8).max(1)).clamp(64_000, 250_000);
+            let runs = lpt_char_runs(stale.len(), max_items, max_chars, |i| {
+                stale[i].get_length(ast).max(0) as usize
+            });
+            type WalkedRun = Vec<(DaeUnitRecord, Vec<NodeId>)>;
+            let mut run_outs: Vec<Option<WalkedRun>> = (0..runs.len()).map(|_| None).collect();
             for batch in crate::parallel_parse::run_scoped_indexed(
                 "closure-dae",
                 threads,
-                &stale,
-                |_, &unit| Some(walk(ast, unit)),
+                &runs,
+                |_, &(run_idx, start, end)| {
+                    let mut out = Vec::with_capacity(end - start);
+                    for &unit in &stale[start..end] {
+                        out.push(walk(ast, unit));
+                    }
+                    Some((run_idx, out))
+                },
             ) {
-                for (idx, out) in batch {
-                    walked[idx] = Some(out);
+                for (_, (run_idx, out)) in batch {
+                    run_outs[run_idx] = Some(out);
                 }
+            }
+            for out in run_outs {
+                walked.extend(out.unwrap());
             }
         }
         let mut walked = walked.into_iter();
@@ -343,7 +533,7 @@ impl DeadAssignmentsElimination {
             let entry = match kept {
                 Some(kept) if !verify => kept,
                 kept => {
-                    let (leaves, functions) = walked.next().unwrap().unwrap();
+                    let (leaves, functions) = walked.next().unwrap();
                     if let Some((_, kept)) = &kept {
                         assert!(
                             *kept == leaves,
@@ -360,31 +550,51 @@ impl DeadAssignmentsElimination {
             records.push((unit, entry.0, entry.1));
         }
         let ast = &compiler.ast;
-        let candidates = records
+        let candidates: Vec<(NodeId, NodeId)> = records
             .iter()
             .flat_map(|(_, _, leaves)| leaves.iter().copied())
             .filter(|&(n, _)| change_cutoff.is_none_or(|cutoff| n.get_change_time(ast) > cutoff))
             .collect();
+        if verify {
+            let mut fresh = Vec::new();
+            Self::collect_leaf_candidates(ast, change_cutoff, root, &mut fresh);
+            assert!(
+                candidates == fresh,
+                "CLOSURE_RS_DAE_UNIT_CACHE=verify: split unit candidates differ from unsplit walk"
+            );
+        }
         cache.replace(records);
         compiler.dae_unit_cache = cache;
         candidates
     }
 
     /// Rust-only (performance divergence): `collect_leaf_candidates` of `root`, on worker threads
-    /// for a large tree. The statements below the scripts are walked in runs (each a subtree that
-    /// is no function's descendant but `root`'s, so that what a walk of `root` finds in it is what
-    /// a walk of the subtree alone finds) and the candidates are concatenated in statement order:
-    /// the order of a walk of `root`.
+    /// for a large tree (gated by user-code size, with giant IIFEs split).
     fn collect_candidates(compiler: &AbstractCompiler, root: NodeId) -> Vec<(NodeId, NodeId)> {
         let ast = &compiler.ast;
         let change_cutoff = compiler.scope_change_cutoff();
+        let root_chars = crate::parallel_parse::root_source_chars(ast, root);
         if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            // Smaller trees are walked faster than worker threads start.
-            && ast.node_count() >= 50_000
-            && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
+            && crate::parallel_parse::parallel_thread_count_for_chars(
+                usize::MAX,
+                2,
+                root_chars,
+                500_000,
+                8,
+            ) > 1
         {
-            let units = crate::parallel_parse::statement_units(ast, root);
-            let threads = crate::parallel_parse::parallel_thread_count(units.len(), 2, 8);
+            let raw_units = crate::parallel_parse::statement_units(ast, root);
+            let mut units = Vec::with_capacity(raw_units.len());
+            for stmt in raw_units {
+                Self::push_split_units(ast, stmt, 0, &mut units);
+            }
+            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                units.len(),
+                2,
+                root_chars,
+                500_000,
+                8,
+            );
             if threads > 1
                 && let Some(candidates) = crate::parallel_parse::collect_in_unit_order(
                     "closure-dae",
@@ -403,33 +613,27 @@ impl DeadAssignmentsElimination {
         candidates
     }
 
-    /// Rust-only (performance divergence): whether `try_remove_dead_assignments` may remove
-    /// something in the candidate `fn_node`, found from the `Ast` alone (on a worker thread):
-    /// `Some(false)` when `eliminate_dead_assignments` would skip the function or find nothing for
-    /// `has_potential_dead_assignment`, `None` when the function needs its scopes to tell.
-    ///
-    /// For a function `FunctionVars::collect` handles, it runs what `process` runs for the
-    /// function, with the variables `FunctionVars` lists instead of those of its scopes: the
-    /// same names, scopes and declarations in the same order (`CLOSURE_RS_PARALLEL_ANALYSIS=verify`
-    /// compares them), so the same liveness. A candidate is a function without a function in it,
-    /// so its analysis reads nothing that the work on another candidate (a disjoint subtree)
-    /// changes: the analysis may run before any candidate is done.
-    fn screen(
-        ast: &closure_rhino::node::Ast,
+    /// Rust-only (performance divergence): computes exact dead-assignment edits for leaf function
+    /// `fn_node` from `&Ast` alone (safe on worker threads, dropping CFG and liveness locally).
+    /// Falls back to `DaePlan::NeedsSerial` when `FunctionVars::collect` declines or when a single
+    /// CFG node has nested or multiple dead assignments whose removals could interact.
+    fn analyze_function_readonly(
+        ast: &Ast,
         convention: &dyn crate::coding_convention::CodingConvention,
         can_continue_after_errors: bool,
         fn_node: NodeId,
-    ) -> Option<bool> {
-        let vars = FunctionVars::collect(ast, fn_node)?;
-        let count = vars.function_and_block_var_count() as i32;
-        if count > MAX_VARIABLES_TO_ANALYZE + 1 {
-            return Some(false);
-        }
-        if !vars.well_below_max() {
-            return None;
-        }
+    ) -> DaePlan {
+        let vars = match FunctionVars::collect_for_dae(ast, fn_node) {
+            Some(CollectedVars::Vars(vars)) => vars,
+            Some(CollectedVars::TooManyVars) => return DaePlan::TooManyVars,
+            Some(CollectedVars::NoMerge) | None => return DaePlan::NeedsSerial,
+        };
         let escaped = vars.escaped(convention);
-        let prepared = PreparedLiveness::from_function_vars(ast, fn_node, &vars, &escaped, true)?;
+        let Some(prepared) =
+            PreparedLiveness::from_function_vars(ast, fn_node, &vars, &escaped, true)
+        else {
+            return DaePlan::NeedsSerial;
+        };
         let cfg = ControlFlowAnalysis::compute_cfg_readonly(
             ast,
             can_continue_after_errors,
@@ -438,44 +642,73 @@ impl DeadAssignmentsElimination {
             true,
         );
         let borrowed = prepared.run_borrowed(ast, cfg, false);
-        Some(Self::has_potential_dead_assignment(
-            ast, &prepared, &borrowed,
-        ))
+        Self::collect_exact_dead_removals(ast, &prepared, &borrowed)
     }
 
-    /// Rust-only (performance divergence): `screen` of every candidate on worker threads; the
-    /// candidates it finds nothing in.
-    fn screen_candidates(
-        compiler: &AbstractCompiler,
-        candidates: &[(NodeId, NodeId)],
-        threads: usize,
-    ) -> IndexSet<NodeId> {
-        let ast = &compiler.ast;
-        let convention = compiler.get_coding_convention();
-        let can_continue_after_errors = compiler.get_options().can_continue_after_errors();
-        crate::parallel_parse::run_scoped_indexed(
-            "closure-dae",
-            threads,
-            candidates,
-            |_, &(fn_node, _)| {
-                crate::parallel_parse::catch_unwind_quietly(|| {
-                    Self::screen(ast, convention, can_continue_after_errors, fn_node)
-                })
-                .flatten()
-                .filter(|&may_remove| !may_remove)
-                .map(|_| fn_node)
-            },
-        )
-        .into_iter()
-        .flatten()
-        .map(|(_, fn_node)| fn_node)
-        .collect()
+    fn apply_dead_removal(compiler: &mut AbstractCompiler, removal: DeadRemoval) {
+        let n = removal.node;
+        match removal.kind {
+            DeadRemovalKind::IdentityAssign => {
+                let r = n.get_last_child(compiler).unwrap();
+                r.detach(compiler);
+                n.replace_with(compiler, r);
+                compiler.report_change_to_enclosing_scope(r);
+            }
+            DeadRemovalKind::SimpleAssign => {
+                let parent = n.get_parent(compiler).unwrap();
+                let rhs = n.get_last_child(compiler).unwrap();
+                rhs.detach(compiler);
+                n.replace_with(compiler, rhs);
+                compiler.report_change_to_enclosing_scope(parent);
+            }
+            DeadRemovalKind::CompoundAssign => {
+                let parent = n.get_parent(compiler).unwrap();
+                let lhs = n.get_first_child(compiler).unwrap();
+                let rhs = n.get_last_child(compiler).unwrap();
+                rhs.detach(compiler);
+                lhs.detach(compiler);
+                let op_token = NodeUtil::get_op_from_assignment_op(compiler, n);
+                let op = compiler.new_node_with_children2(op_token, lhs, rhs);
+                n.replace_with(compiler, op);
+                compiler.report_change_to_enclosing_scope(parent);
+            }
+            DeadRemovalKind::IncDecExprResult => {
+                let parent = n.get_parent(compiler).unwrap();
+                let number = IR::number(compiler, 0.0).srcref(compiler, n);
+                let void_node = IR::void_node(compiler, number);
+                n.replace_with(compiler, void_node);
+                compiler.report_change_to_enclosing_scope(parent);
+            }
+            DeadRemovalKind::IncDecComma => {
+                let parent = n.get_parent(compiler).unwrap();
+                n.detach(compiler);
+                compiler.report_change_to_enclosing_scope(parent);
+            }
+            DeadRemovalKind::IncDecVanillaFor => {
+                let parent = n.get_parent(compiler).unwrap();
+                let empty = IR::empty(compiler);
+                n.replace_with(compiler, empty);
+                compiler.report_change_to_enclosing_scope(parent);
+            }
+            DeadRemovalKind::DeclInit => {
+                let parent = n.get_parent(compiler).unwrap();
+                let rhs = n.get_first_child(compiler).unwrap();
+                rhs.detach(compiler);
+                IR::expr_result(compiler, rhs).insert_after(compiler, parent);
+                rhs.get_parent(compiler).unwrap().srcref(compiler, rhs);
+                compiler.report_change_to_enclosing_scope(parent);
+            }
+        }
     }
 
     /// Try to remove useless assignments from a control flow graph that has been annotated with
     /// liveness information.
     // port: DeadAssignmentsElimination#tryRemoveDeadAssignments
-    fn try_remove_dead_assignments(&self, compiler: &mut AbstractCompiler) {
+    fn try_remove_dead_assignments(
+        &self,
+        compiler: &mut AbstractCompiler,
+        mut recorded: Option<&mut Vec<DeadRemoval>>,
+    ) {
         let liveness = self.liveness.as_ref().unwrap();
         let cfg = liveness.get_cfg();
         let all_vars_in_fn = liveness.get_all_variables();
@@ -487,20 +720,38 @@ impl DeadAssignmentsElimination {
             match n.get_token(compiler) {
                 Token::IF | Token::WHILE | Token::DO => {
                     let cond = NodeUtil::get_condition_expression(compiler, n).unwrap();
-                    self.try_remove_assignment(compiler, cond, state, all_vars_in_fn);
+                    self.try_remove_assignment(
+                        compiler,
+                        cond,
+                        state,
+                        all_vars_in_fn,
+                        recorded.as_deref_mut(),
+                    );
                     continue;
                 }
                 Token::FOR | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
                     if n.is_vanilla_for(compiler) {
                         let cond = NodeUtil::get_condition_expression(compiler, n).unwrap();
-                        self.try_remove_assignment(compiler, cond, state, all_vars_in_fn);
+                        self.try_remove_assignment(
+                            compiler,
+                            cond,
+                            state,
+                            all_vars_in_fn,
+                            recorded.as_deref_mut(),
+                        );
                     }
                     continue;
                 }
                 Token::SWITCH | Token::CASE | Token::RETURN => {
                     if n.has_children(compiler) {
                         let first = n.get_first_child(compiler).unwrap();
-                        self.try_remove_assignment(compiler, first, state, all_vars_in_fn);
+                        self.try_remove_assignment(
+                            compiler,
+                            first,
+                            state,
+                            all_vars_in_fn,
+                            recorded.as_deref_mut(),
+                        );
                     }
                     continue;
                     // TODO(user): case VAR: Remove var a=1;a=2;.....
@@ -508,7 +759,7 @@ impl DeadAssignmentsElimination {
                 _ => {}
             }
 
-            self.try_remove_assignment(compiler, n, state, all_vars_in_fn);
+            self.try_remove_assignment(compiler, n, state, all_vars_in_fn, recorded.as_deref_mut());
         }
     }
 
@@ -519,13 +770,15 @@ impl DeadAssignmentsElimination {
         n: NodeId,
         state: &LinearFlowState<LiveVariableLattice>,
         all_vars_in_fn: &IndexMap<JsString, VarId>,
+        recorded: Option<&mut Vec<DeadRemoval>>,
     ) {
-        self.try_remove_assignment_with_expr_root(compiler, n, n, state, all_vars_in_fn);
+        self.try_remove_assignment_with_expr_root(compiler, n, n, state, all_vars_in_fn, recorded);
     }
 
     /// Determines if any local variables are dead after the instruction `n` and are assigned
     /// within the subtree of `n`. Removes those assignments if there are any.
     // port: DeadAssignmentsElimination#tryRemoveAssignment(NodeTraversal, Node, Node, LinearFlowState, Map)
+    #[allow(clippy::too_many_arguments)]
     fn try_remove_assignment_with_expr_root(
         &self,
         compiler: &mut AbstractCompiler,
@@ -533,6 +786,7 @@ impl DeadAssignmentsElimination {
         expr_root: NodeId,
         state: &LinearFlowState<LiveVariableLattice>,
         all_vars_in_fn: &IndexMap<JsString, VarId>,
+        mut recorded: Option<&mut Vec<DeadRemoval>>,
     ) {
         let parent = n.get_parent(compiler).unwrap();
         let is_declaration_node = NodeUtil::is_name_declaration(compiler, Some(parent));
@@ -563,6 +817,7 @@ impl DeadAssignmentsElimination {
                     expr_root,
                     state,
                     all_vars_in_fn,
+                    recorded.as_deref_mut(),
                 );
                 rhs = NodeUtil::get_r_value_of_l_value(compiler, lhs);
             }
@@ -577,6 +832,7 @@ impl DeadAssignmentsElimination {
                     expr_root,
                     state,
                     all_vars_in_fn,
+                    recorded.as_deref_mut(),
                 );
             }
 
@@ -612,6 +868,12 @@ impl DeadAssignmentsElimination {
                 && r.get_string_ref(compiler) == &var.get_name(compiler)
                 && n.is_assign(compiler)
             {
+                if let Some(log) = recorded.as_deref_mut() {
+                    log.push(DeadRemoval {
+                        node: n,
+                        kind: DeadRemovalKind::IdentityAssign,
+                    });
+                }
                 r.detach(compiler);
                 n.replace_with(compiler, r);
                 compiler.report_change_to_enclosing_scope(r);
@@ -624,7 +886,12 @@ impl DeadAssignmentsElimination {
 
             let var_name = var.get_name(compiler);
             if state.get_in().is_live(index)
-                && self.is_variable_still_live_within_expression(compiler, n, expr_root, &var_name)
+                && Self::is_variable_still_live_within_expression_ast(
+                    &compiler.ast,
+                    n,
+                    expr_root,
+                    &var_name,
+                )
             {
                 // The variable is killed here but it is also live before it.
                 // This is possible if we have say:
@@ -639,10 +906,11 @@ impl DeadAssignmentsElimination {
                 return;
             }
 
-            if n.is_assign(compiler) {
+            let kind = if n.is_assign(compiler) {
                 let rhs = rhs.unwrap();
                 rhs.detach(compiler);
                 n.replace_with(compiler, rhs);
+                DeadRemovalKind::SimpleAssign
             } else if NodeUtil::is_assignment_op(compiler, n) {
                 let rhs = rhs.unwrap();
                 rhs.detach(compiler);
@@ -650,18 +918,22 @@ impl DeadAssignmentsElimination {
                 let op_token = NodeUtil::get_op_from_assignment_op(compiler, n);
                 let op = compiler.new_node_with_children2(op_token, lhs, rhs);
                 n.replace_with(compiler, op);
+                DeadRemovalKind::CompoundAssign
             } else if n.is_inc(compiler) || n.is_dec(compiler) {
                 if parent.is_expr_result(compiler) {
                     let number = IR::number(compiler, 0.0).srcref(compiler, n);
                     let void_node = IR::void_node(compiler, number);
                     n.replace_with(compiler, void_node);
+                    DeadRemovalKind::IncDecExprResult
                 } else if n.is_comma(compiler) && Some(n) != parent.get_last_child(compiler) {
                     n.detach(compiler);
+                    DeadRemovalKind::IncDecComma
                 } else if parent.is_vanilla_for(compiler)
                     && NodeUtil::get_condition_expression(compiler, parent) != Some(n)
                 {
                     let empty = IR::empty(compiler);
                     n.replace_with(compiler, empty);
+                    DeadRemovalKind::IncDecVanillaFor
                 } else {
                     // Cannot replace x = a++ with x = a because that's not valid
                     // when a is not a number.
@@ -672,11 +944,15 @@ impl DeadAssignmentsElimination {
                 rhs.detach(compiler);
                 IR::expr_result(compiler, rhs).insert_after(compiler, parent);
                 rhs.get_parent(compiler).unwrap().srcref(compiler, rhs);
+                DeadRemovalKind::DeclInit
             } else {
                 // Not reachable.
                 panic!("Unknown statement");
-            }
+            };
 
+            if let Some(log) = recorded.as_deref_mut() {
+                log.push(DeadRemoval { node: n, kind });
+            }
             compiler.report_change_to_enclosing_scope(parent);
         } else {
             let mut c = n.get_first_child(compiler);
@@ -689,6 +965,7 @@ impl DeadAssignmentsElimination {
                         expr_root,
                         state,
                         all_vars_in_fn,
+                        recorded.as_deref_mut(),
                     );
                 }
                 c = next;
@@ -707,17 +984,16 @@ impl DeadAssignmentsElimination {
     /// y = 1, x = 1, x = 2, print(x) // false, there is a read right of n but
     ///                               // it is after a write.
     // port: DeadAssignmentsElimination#isVariableStillLiveWithinExpression
-    fn is_variable_still_live_within_expression(
-        &self,
-        compiler: &AbstractCompiler,
+    fn is_variable_still_live_within_expression_ast(
+        ast: &Ast,
         mut n: NodeId,
         expr_root: NodeId,
         variable: &JsString,
     ) -> bool {
         while n != expr_root {
             let mut state = VariableLiveness::MAYBE_LIVE;
-            let parent = n.get_parent(compiler).unwrap();
-            match parent.get_token(compiler) {
+            let parent = n.get_parent(ast).unwrap();
+            match parent.get_token(ast) {
                 Token::OR
                 | Token::AND
                 | Token::COALESCE
@@ -729,17 +1005,15 @@ impl DeadAssignmentsElimination {
                     // conditionally evaluated. Therefore, be conservative: a READ in subsequent
                     // siblings means the variable might be read, but a KILL cannot be guaranteed
                     // to occur.
-                    let mut sibling = n.get_next(compiler);
+                    let mut sibling = n.get_next(ast);
                     while let Some(s) = sibling {
-                        state = self.is_variable_read_before_kill(compiler, s, variable);
+                        state = Self::is_variable_read_before_kill_ast(ast, s, variable);
                         if state != VariableLiveness::MAYBE_LIVE {
                             break;
                         }
-                        sibling = s.get_next(compiler);
+                        sibling = s.get_next(ast);
                     }
-                    if Some(n) == parent.get_first_child(compiler)
-                        && state == VariableLiveness::KILL
-                    {
+                    if Some(n) == parent.get_first_child(ast) && state == VariableLiveness::KILL {
                         state = VariableLiveness::MAYBE_LIVE;
                     }
                 }
@@ -747,22 +1021,22 @@ impl DeadAssignmentsElimination {
                     // If current node is the condition, check each following
                     // branch, otherwise it is a conditional branch and the
                     // other branch can be ignored.
-                    if let Some(next) = n.get_next(compiler)
-                        && let Some(next_next) = next.get_next(compiler)
+                    if let Some(next) = n.get_next(ast)
+                        && let Some(next_next) = next.get_next(ast)
                     {
-                        state = self.check_hook_branch_read_before_kill(
-                            compiler, next, next_next, variable,
+                        state = Self::check_hook_branch_read_before_kill_ast(
+                            ast, next, next_next, variable,
                         );
                     }
                 }
                 _ => {
-                    let mut sibling = n.get_next(compiler);
+                    let mut sibling = n.get_next(ast);
                     while let Some(s) = sibling {
-                        state = self.is_variable_read_before_kill(compiler, s, variable);
+                        state = Self::is_variable_read_before_kill_ast(ast, s, variable);
                         if state != VariableLiveness::MAYBE_LIVE {
                             break;
                         }
-                        sibling = s.get_next(compiler);
+                        sibling = s.get_next(ast);
                     }
                 }
             }
@@ -782,26 +1056,25 @@ impl DeadAssignmentsElimination {
     /// variable is a read. It returns KILL, if the first reference of that variable is an
     /// assignment. It returns MAY_LIVE otherwise.
     // port: DeadAssignmentsElimination#isVariableReadBeforeKill
-    fn is_variable_read_before_kill(
-        &self,
-        compiler: &AbstractCompiler,
+    fn is_variable_read_before_kill_ast(
+        ast: &Ast,
         n: NodeId,
         variable: &JsString,
     ) -> VariableLiveness {
-        if ControlFlowGraph::is_entering_new_cfg_node(compiler, n) {
+        if ControlFlowGraph::is_entering_new_cfg_node(ast, n) {
             // Not a FUNCTION
             return VariableLiveness::MAYBE_LIVE;
         }
 
-        if n.is_name(compiler) && *variable == n.get_string(compiler) {
-            let parent = n.get_parent(compiler).unwrap();
-            if NodeUtil::is_name_decl_or_simple_assign_lhs(compiler, n, parent) {
-                check_state!(parent.is_assign(compiler), "%s", parent.to_string(compiler));
+        if n.is_name(ast) && variable == n.get_string_ref(ast) {
+            let parent = n.get_parent(ast).unwrap();
+            if NodeUtil::is_name_decl_or_simple_assign_lhs(ast, n, parent) {
+                check_state!(parent.is_assign(ast), "%s", parent.to_string(ast));
                 // The expression to which the assignment is made is evaluated before
                 // the RHS is evaluated (normal left to right evaluation) but the KILL
                 // occurs after the RHS is evaluated.
-                let rhs = n.get_next(compiler).unwrap();
-                let state = self.is_variable_read_before_kill(compiler, rhs, variable);
+                let rhs = n.get_next(ast).unwrap();
+                let state = Self::is_variable_read_before_kill_ast(ast, rhs, variable);
                 if state == VariableLiveness::READ {
                     return state;
                 }
@@ -811,21 +1084,21 @@ impl DeadAssignmentsElimination {
             }
         }
 
-        match n.get_token(compiler) {
+        match n.get_token(ast) {
             Token::OR
             | Token::AND
             | Token::COALESCE
             | Token::OPTCHAIN_GETPROP
             | Token::OPTCHAIN_GETELEM => {
                 // Conditionals
-                let v1 = self.is_variable_read_before_kill(
-                    compiler,
-                    n.get_first_child(compiler).unwrap(),
+                let v1 = Self::is_variable_read_before_kill_ast(
+                    ast,
+                    n.get_first_child(ast).unwrap(),
                     variable,
                 );
-                let v2 = self.is_variable_read_before_kill(
-                    compiler,
-                    n.get_last_child(compiler).unwrap(),
+                let v2 = Self::is_variable_read_before_kill_ast(
+                    ast,
+                    n.get_last_child(ast).unwrap(),
                     variable,
                 );
                 // With a AND/OR/COALESCE the first branch always runs, but the second is
@@ -839,17 +1112,17 @@ impl DeadAssignmentsElimination {
                 }
             }
             Token::OPTCHAIN_CALL => {
-                let v1 = self.is_variable_read_before_kill(
-                    compiler,
-                    n.get_first_child(compiler).unwrap(),
+                let v1 = Self::is_variable_read_before_kill_ast(
+                    ast,
+                    n.get_first_child(ast).unwrap(),
                     variable,
                 );
                 if v1 != VariableLiveness::MAYBE_LIVE {
                     return v1;
                 }
-                let mut c = n.get_second_child(compiler);
+                let mut c = n.get_second_child(ast);
                 while let Some(cur) = c {
-                    let state = self.is_variable_read_before_kill(compiler, cur, variable);
+                    let state = Self::is_variable_read_before_kill_ast(ast, cur, variable);
                     if state != VariableLiveness::MAYBE_LIVE {
                         return if state == VariableLiveness::READ {
                             VariableLiveness::READ
@@ -857,35 +1130,35 @@ impl DeadAssignmentsElimination {
                             VariableLiveness::MAYBE_LIVE
                         };
                     }
-                    c = cur.get_next(compiler);
+                    c = cur.get_next(ast);
                 }
                 return VariableLiveness::MAYBE_LIVE;
             }
             Token::HOOK => {
-                let first = self.is_variable_read_before_kill(
-                    compiler,
-                    n.get_first_child(compiler).unwrap(),
+                let first = Self::is_variable_read_before_kill_ast(
+                    ast,
+                    n.get_first_child(ast).unwrap(),
                     variable,
                 );
                 if first != VariableLiveness::MAYBE_LIVE {
                     return first;
                 }
-                return self.check_hook_branch_read_before_kill(
-                    compiler,
-                    n.get_second_child(compiler).unwrap(),
-                    n.get_last_child(compiler).unwrap(),
+                return Self::check_hook_branch_read_before_kill_ast(
+                    ast,
+                    n.get_second_child(ast).unwrap(),
+                    n.get_last_child(ast).unwrap(),
                     variable,
                 );
             }
             _ => {
                 // Expressions are evaluated left-right, depth first.
-                let mut child = n.get_first_child(compiler);
+                let mut child = n.get_first_child(ast);
                 while let Some(cur) = child {
-                    let state = self.is_variable_read_before_kill(compiler, cur, variable);
+                    let state = Self::is_variable_read_before_kill_ast(ast, cur, variable);
                     if state != VariableLiveness::MAYBE_LIVE {
                         return state;
                     }
-                    child = cur.get_next(compiler);
+                    child = cur.get_next(ast);
                 }
             }
         }
@@ -894,15 +1167,14 @@ impl DeadAssignmentsElimination {
     }
 
     // port: DeadAssignmentsElimination#checkHookBranchReadBeforeKill
-    fn check_hook_branch_read_before_kill(
-        &self,
-        compiler: &AbstractCompiler,
+    fn check_hook_branch_read_before_kill_ast(
+        ast: &Ast,
         true_case: NodeId,
         false_case: NodeId,
         variable: &JsString,
     ) -> VariableLiveness {
-        let v1 = self.is_variable_read_before_kill(compiler, true_case, variable);
-        let v2 = self.is_variable_read_before_kill(compiler, false_case, variable);
+        let v1 = Self::is_variable_read_before_kill_ast(ast, true_case, variable);
+        let v2 = Self::is_variable_read_before_kill_ast(ast, false_case, variable);
         // With a hook it is unknown which branch will run, so
         // we must be conservative.  A read by either is a READ, and
         // a KILL is only considered if both KILL.
@@ -914,27 +1186,31 @@ impl DeadAssignmentsElimination {
             VariableLiveness::MAYBE_LIVE
         }
     }
-    /// Rust-only (performance divergence): read-only necessary-condition check run on worker
-    /// threads before dropping `BorrowedLiveness` on the same worker thread (zero cross-thread
-    /// frees). Returns `true` if any local non-escaped assignment in `liveness` could possibly be
-    /// removed by `try_remove_dead_assignments`.
-    fn has_potential_dead_assignment(
-        ast: &closure_rhino::node::Ast,
+
+    /// Rust-only (performance divergence): exact read-only dead-assignment target collector run on
+    /// worker threads before dropping `BorrowedLiveness` on the same worker thread.
+    fn collect_exact_dead_removals(
+        ast: &Ast,
         prepared: &PreparedLiveness,
         liveness: &crate::live_variables_analysis::BorrowedLiveness,
-    ) -> bool {
-        fn expr_has_dead(
-            ast: &closure_rhino::node::Ast,
+    ) -> DaePlan {
+        #[allow(clippy::too_many_arguments)]
+        fn collect_in_expr(
+            ast: &Ast,
             n: NodeId,
+            expr_root: NodeId,
             state: &LinearFlowState<LiveVariableLattice>,
             prepared: &PreparedLiveness,
             liveness: &crate::live_variables_analysis::BorrowedLiveness,
-        ) -> bool {
+            inside_assign_or_decl: bool,
+            cfg_node_targets: &mut usize,
+            out: &mut Vec<DeadRemoval>,
+        ) -> Result<(), ()> {
             let parent = n.get_parent(ast).unwrap();
             let is_decl = NodeUtil::is_name_declaration(ast, Some(parent));
             if NodeUtil::is_assignment_op(ast, n) || n.is_inc(ast) || n.is_dec(ast) || is_decl {
                 if parent.is_const(ast) {
-                    return false;
+                    return Ok(());
                 }
                 let lhs = if is_decl {
                     n
@@ -942,55 +1218,113 @@ impl DeadAssignmentsElimination {
                     n.get_first_child(ast).unwrap()
                 };
                 let rhs = NodeUtil::get_r_value_of_l_value(ast, lhs);
-                if let Some(r) = rhs
-                    && expr_has_dead(ast, r, state, prepared, liveness)
-                {
-                    return true;
+                if let Some(r) = rhs {
+                    collect_in_expr(
+                        ast,
+                        r,
+                        expr_root,
+                        state,
+                        prepared,
+                        liveness,
+                        true,
+                        cfg_node_targets,
+                        out,
+                    )?;
                 }
-                if is_decl
-                    && let Some(next) = lhs.get_next(ast)
-                    && expr_has_dead(ast, next, state, prepared, liveness)
-                {
-                    return true;
+                if is_decl && let Some(next) = lhs.get_next(ast) {
+                    collect_in_expr(
+                        ast,
+                        next,
+                        expr_root,
+                        state,
+                        prepared,
+                        liveness,
+                        true,
+                        cfg_node_targets,
+                        out,
+                    )?;
                 }
                 if is_decl
                     && (rhs.is_none() || NodeUtil::is_any_for(ast, parent.get_parent(ast).unwrap()))
                 {
-                    return false;
+                    return Ok(());
                 }
                 if !lhs.is_name(ast) {
-                    return false;
+                    return Ok(());
                 }
                 let name = lhs.get_string_ref(ast);
                 if !prepared.all_vars().contains_key(name) {
-                    return false;
+                    return Ok(());
                 }
                 let index = prepared.var_index(name);
                 if liveness.ordered_escaped_bits().get(index) {
-                    return false;
+                    return Ok(());
                 }
-                if let Some(r) = rhs
+                let kind = if let Some(r) = rhs
                     && r.is_name(ast)
                     && r.get_string_ref(ast) == name
                     && n.is_assign(ast)
                 {
-                    return true;
+                    Some(DeadRemovalKind::IdentityAssign)
+                } else if state.get_out().is_live(index)
+                    || (state.get_in().is_live(index)
+                        && DeadAssignmentsElimination::is_variable_still_live_within_expression_ast(
+                            ast, n, expr_root, name,
+                        ))
+                {
+                    None
+                } else if n.is_assign(ast) {
+                    Some(DeadRemovalKind::SimpleAssign)
+                } else if NodeUtil::is_assignment_op(ast, n) {
+                    Some(DeadRemovalKind::CompoundAssign)
+                } else if n.is_inc(ast) || n.is_dec(ast) {
+                    if parent.is_expr_result(ast) {
+                        Some(DeadRemovalKind::IncDecExprResult)
+                    } else if n.is_comma(ast) && Some(n) != parent.get_last_child(ast) {
+                        Some(DeadRemovalKind::IncDecComma)
+                    } else if parent.is_vanilla_for(ast)
+                        && NodeUtil::get_condition_expression(ast, parent) != Some(n)
+                    {
+                        Some(DeadRemovalKind::IncDecVanillaFor)
+                    } else {
+                        None
+                    }
+                } else if is_decl {
+                    Some(DeadRemovalKind::DeclInit)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    if inside_assign_or_decl || *cfg_node_targets > 0 {
+                        return Err(());
+                    }
+                    *cfg_node_targets += 1;
+                    out.push(DeadRemoval { node: n, kind });
                 }
-                return !state.get_out().is_live(index);
+                return Ok(());
             }
             let mut c = n.get_first_child(ast);
             while let Some(cur) = c {
-                if !ControlFlowGraph::is_entering_new_cfg_node(ast, cur)
-                    && expr_has_dead(ast, cur, state, prepared, liveness)
-                {
-                    return true;
+                if !ControlFlowGraph::is_entering_new_cfg_node(ast, cur) {
+                    collect_in_expr(
+                        ast,
+                        cur,
+                        expr_root,
+                        state,
+                        prepared,
+                        liveness,
+                        inside_assign_or_decl,
+                        cfg_node_targets,
+                        out,
+                    )?;
                 }
                 c = cur.get_next(ast);
             }
-            false
+            Ok(())
         }
 
         let cfg = liveness.cfg();
+        let mut removals = Vec::new();
         for cfg_node in cfg.get_nodes() {
             let Some(n) = *cfg_node.get_value(cfg) else {
                 continue;
@@ -1016,11 +1350,28 @@ impl DeadAssignmentsElimination {
                 }
                 _ => n,
             };
-            if expr_has_dead(ast, target, state, prepared, liveness) {
-                return true;
+            let mut cfg_node_targets = 0usize;
+            if collect_in_expr(
+                ast,
+                target,
+                target,
+                state,
+                prepared,
+                liveness,
+                false,
+                &mut cfg_node_targets,
+                &mut removals,
+            )
+            .is_err()
+            {
+                return DaePlan::NeedsSerial;
             }
         }
-        false
+        if removals.is_empty() {
+            DaePlan::Clean
+        } else {
+            DaePlan::Apply(removals)
+        }
     }
 }
 
@@ -1030,9 +1381,8 @@ impl CompilerPass for DeadAssignmentsElimination {
         // checkNotNull(externs) and checkNotNull(root): a NodeId is never null.
         check_state!(compiler.get_life_cycle_stage().is_normalized());
         // Rust-only (performance divergence): collect eligible leaf functions directly without
-        // creating scopes for unchanged or non-leaf functions. On large trees, run read-only CFG
-        // and liveness screening in parallel (dropping CFGs/lattices on the same worker thread to
-        // avoid cross-thread heap retention), then apply removals only for surviving functions in
+        // creating scopes for unchanged or non-leaf functions. Compute exact dead-assignment
+        // removal plans on `&Ast` workers (gated by user-code size), then apply edits serially in
         // exact post-order.
         let candidates = if *UNIT_CACHE_MODE == UnitCacheMode::Off {
             Self::collect_candidates(compiler, root)
@@ -1045,13 +1395,9 @@ impl CompilerPass for DeadAssignmentsElimination {
         let can_continue_after_errors = compiler.get_options().can_continue_after_errors();
         let mut scope_creator = SyntacticScopeCreator::new();
         let mut scope_memo = IndexMap::default();
-        let use_parallel =
-            crate::parallel_parse::parallel_thread_count(candidates.len(), 64, 8) > 1;
-        // Rust-only (performance divergence): without worker threads the candidates are screened
-        // on this thread (the path below, with one thread): the screen needs no scopes, which the
-        // candidates it rules out then never get.
-        let mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
-        if !use_parallel && mode == ParallelAnalysisMode::Off {
+        let global_mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
+        let dae_mode = *DAE_PARALLEL_MODE;
+        if global_mode == ParallelAnalysisMode::Off || dae_mode == DaeParallelMode::Off {
             for (fn_node, body) in candidates {
                 let fn_scope = ensure_ancestor_scope(
                     compiler,
@@ -1088,32 +1434,75 @@ impl CompilerPass for DeadAssignmentsElimination {
                 let mut liveness = prepared.into_analysis(cfg);
                 liveness.analyze_readonly(&compiler.ast);
                 self.liveness = Some(liveness);
-                self.try_remove_dead_assignments(compiler);
+                self.try_remove_dead_assignments(compiler, None);
                 self.liveness = None;
             }
             return;
         }
-        // Rust-only (performance divergence): the candidates `screen` finds nothing in need no
-        // scopes and no work (with `verify`, they get both, and the work must find nothing).
-        let screened = if mode == ParallelAnalysisMode::Off {
-            IndexSet::default()
-        } else {
-            let threads = crate::parallel_parse::parallel_thread_count(candidates.len(), 64, 8);
-            Self::screen_candidates(compiler, &candidates, threads)
-        };
-        let verify = mode == ParallelAnalysisMode::Verify;
-        let candidates: Vec<_> = if verify {
-            candidates
-        } else {
-            candidates
-                .into_iter()
-                .filter(|(fn_node, _)| !screened.contains(fn_node))
-                .collect()
-        };
-        const CHUNK_SIZE: usize = 4096;
-        for chunk in candidates.chunks(CHUNK_SIZE) {
-            let mut jobs = Vec::with_capacity(chunk.len());
-            for &(fn_node, body) in chunk {
+        let verify_dae = dae_mode == DaeParallelMode::Verify;
+        let verify_global = global_mode == ParallelAnalysisMode::Verify;
+        let verify = verify_dae || verify_global;
+
+        let work_chars: usize = candidates
+            .iter()
+            .map(|&(fn_node, _)| fn_node.get_length(&compiler.ast).max(0) as usize)
+            .sum();
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            candidates.len(),
+            64,
+            work_chars,
+            100_000,
+            8,
+        );
+        let mut plans: Vec<DaePlan> = (0..candidates.len())
+            .map(|_| DaePlan::NeedsSerial)
+            .collect();
+        {
+            let ast = &compiler.ast;
+            let convention = compiler.get_coding_convention();
+            if threads < 2 {
+                for (idx, &(fn_node, _)) in candidates.iter().enumerate() {
+                    plans[idx] = crate::parallel_parse::catch_unwind_quietly(|| {
+                        Self::analyze_function_readonly(
+                            ast,
+                            convention,
+                            can_continue_after_errors,
+                            fn_node,
+                        )
+                    })
+                    .unwrap_or(DaePlan::NeedsSerial);
+                }
+            } else {
+                let order = lpt_indices(candidates.len(), |i| {
+                    candidates[i].0.get_length(ast).max(0) as usize
+                });
+                for batch in crate::parallel_parse::run_scoped_indexed(
+                    "closure-dae",
+                    threads,
+                    &order,
+                    |_, &cand_idx| {
+                        let (fn_node, _) = candidates[cand_idx];
+                        let plan = crate::parallel_parse::catch_unwind_quietly(|| {
+                            Self::analyze_function_readonly(
+                                ast,
+                                convention,
+                                can_continue_after_errors,
+                                fn_node,
+                            )
+                        })
+                        .unwrap_or(DaePlan::NeedsSerial);
+                        Some((cand_idx, plan))
+                    },
+                ) {
+                    for (_, (cand_idx, plan)) in batch {
+                        plans[cand_idx] = plan;
+                    }
+                }
+            }
+        }
+
+        if verify {
+            for ((fn_node, body), plan) in candidates.into_iter().zip(plans) {
                 let fn_scope = ensure_ancestor_scope(
                     compiler,
                     &mut scope_creator,
@@ -1122,7 +1511,7 @@ impl CompilerPass for DeadAssignmentsElimination {
                     fn_node,
                 );
                 let block_scope = scope_creator.create_scope(compiler, body, Some(fn_scope));
-                if verify && screened.contains(&fn_node) {
+                if verify_global && !matches!(plan, DaePlan::NeedsSerial | DaePlan::TooManyVars) {
                     let all_vars = NodeUtil::get_all_vars_declared_in_function(
                         compiler,
                         &mut scope_creator,
@@ -1148,11 +1537,21 @@ impl CompilerPass for DeadAssignmentsElimination {
                             &escaped,
                         );
                 }
-                if MAX_VARIABLES_TO_ANALYZE
-                    < block_scope.get_var_count(compiler) + fn_scope.get_var_count(compiler)
-                {
+                let too_many = MAX_VARIABLES_TO_ANALYZE
+                    < block_scope.get_var_count(compiler) + fn_scope.get_var_count(compiler);
+                if too_many {
+                    check_state!(
+                        matches!(plan, DaePlan::TooManyVars | DaePlan::NeedsSerial),
+                        "CLOSURE_RS_DAE_PARALLEL=verify: expected TooManyVars for %s",
+                        fn_node.to_string(&compiler.ast)
+                    );
                     continue;
                 }
+                check_state!(
+                    !matches!(plan, DaePlan::TooManyVars),
+                    "CLOSURE_RS_DAE_PARALLEL=verify: unexpected TooManyVars for %s",
+                    fn_node.to_string(&compiler.ast)
+                );
                 let all_vars = NodeUtil::get_all_vars_declared_in_function(
                     compiler,
                     &mut scope_creator,
@@ -1165,78 +1564,6 @@ impl CompilerPass for DeadAssignmentsElimination {
                     &mut scope_creator,
                     all_vars,
                 );
-                jobs.push((fn_node, prepared));
-            }
-            let threads = crate::parallel_parse::parallel_thread_count(jobs.len(), 64, 8);
-            if threads < 2 {
-                for (fn_node, prepared) in jobs {
-                    let cfg = ControlFlowAnalysis::compute_cfg_readonly(
-                        &compiler.ast,
-                        can_continue_after_errors,
-                        fn_node,
-                        false,
-                        true,
-                    );
-                    if verify && screened.contains(&fn_node) {
-                        let cfg = ControlFlowAnalysis::compute_cfg_readonly(
-                            &compiler.ast,
-                            can_continue_after_errors,
-                            fn_node,
-                            false,
-                            true,
-                        );
-                        let borrowed = prepared.run_borrowed(&compiler.ast, cfg, false);
-                        check_state!(
-                            !Self::has_potential_dead_assignment(
-                                &compiler.ast,
-                                &prepared,
-                                &borrowed
-                            ),
-                            "CLOSURE_RS_PARALLEL_ANALYSIS=verify: DeadAssignmentsElimination screened out %s",
-                            fn_node.to_string(&compiler.ast)
-                        );
-                    }
-                    let mut liveness = prepared.into_analysis(cfg);
-                    liveness.analyze_readonly(&compiler.ast);
-                    self.liveness = Some(liveness);
-                    self.try_remove_dead_assignments(compiler);
-                    self.liveness = None;
-                }
-                continue;
-            }
-            let ast = &compiler.ast;
-            let has_dead: Vec<std::sync::atomic::AtomicBool> = (0..jobs.len())
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect();
-            crate::parallel_parse::run_scoped_for_each(
-                "closure-dae",
-                threads,
-                &jobs,
-                |idx, (fn_node, prepared)| {
-                    let cfg = ControlFlowAnalysis::compute_cfg_readonly(
-                        ast,
-                        can_continue_after_errors,
-                        *fn_node,
-                        false,
-                        true,
-                    );
-                    let borrowed = prepared.run_borrowed(ast, cfg, false);
-                    if Self::has_potential_dead_assignment(ast, prepared, &borrowed) {
-                        has_dead[idx].store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    // `borrowed` (CFG + liveness) drops here on the worker thread.
-                },
-            );
-            for ((fn_node, prepared), flag) in jobs.into_iter().zip(has_dead) {
-                let flag = flag.into_inner();
-                check_state!(
-                    !(verify && flag && screened.contains(&fn_node)),
-                    "CLOSURE_RS_PARALLEL_ANALYSIS=verify: DeadAssignmentsElimination screened out %s",
-                    fn_node.to_string(compiler)
-                );
-                if !flag {
-                    continue;
-                }
                 let cfg = ControlFlowAnalysis::compute_cfg_readonly(
                     &compiler.ast,
                     can_continue_after_errors,
@@ -1247,8 +1574,78 @@ impl CompilerPass for DeadAssignmentsElimination {
                 let mut liveness = prepared.into_analysis(cfg);
                 liveness.analyze_readonly(&compiler.ast);
                 self.liveness = Some(liveness);
-                self.try_remove_dead_assignments(compiler);
+                let mut recorded = Vec::new();
+                self.try_remove_dead_assignments(compiler, Some(&mut recorded));
                 self.liveness = None;
+                match plan {
+                    DaePlan::Clean => {
+                        check_state!(
+                            recorded.is_empty(),
+                            "CLOSURE_RS_DAE_PARALLEL=verify: worker marked %s Clean but serial removed %s assignments",
+                            fn_node.to_string(&compiler.ast),
+                            recorded.len()
+                        );
+                    }
+                    DaePlan::Apply(planned) => {
+                        check_state!(
+                            recorded == planned,
+                            "CLOSURE_RS_DAE_PARALLEL=verify: worker plan differed from serial removals for %s",
+                            fn_node.to_string(&compiler.ast)
+                        );
+                    }
+                    DaePlan::TooManyVars | DaePlan::NeedsSerial => {}
+                }
+            }
+            return;
+        }
+
+        for ((fn_node, body), plan) in candidates.into_iter().zip(plans) {
+            match plan {
+                DaePlan::TooManyVars | DaePlan::Clean => {}
+                DaePlan::Apply(removals) => {
+                    for removal in removals {
+                        Self::apply_dead_removal(compiler, removal);
+                    }
+                }
+                DaePlan::NeedsSerial => {
+                    let fn_scope = ensure_ancestor_scope(
+                        compiler,
+                        &mut scope_creator,
+                        &mut scope_memo,
+                        root,
+                        fn_node,
+                    );
+                    let block_scope = scope_creator.create_scope(compiler, body, Some(fn_scope));
+                    if MAX_VARIABLES_TO_ANALYZE
+                        < block_scope.get_var_count(compiler) + fn_scope.get_var_count(compiler)
+                    {
+                        continue;
+                    }
+                    let all_vars = NodeUtil::get_all_vars_declared_in_function(
+                        compiler,
+                        &mut scope_creator,
+                        fn_scope,
+                    );
+                    let prepared = PreparedLiveness::new(
+                        compiler,
+                        fn_scope,
+                        Some(block_scope),
+                        &mut scope_creator,
+                        all_vars,
+                    );
+                    let cfg = ControlFlowAnalysis::compute_cfg_readonly(
+                        &compiler.ast,
+                        can_continue_after_errors,
+                        fn_node,
+                        false,
+                        true,
+                    );
+                    let mut liveness = prepared.into_analysis(cfg);
+                    liveness.analyze_readonly(&compiler.ast);
+                    self.liveness = Some(liveness);
+                    self.try_remove_dead_assignments(compiler, None);
+                    self.liveness = None;
+                }
             }
         }
     }

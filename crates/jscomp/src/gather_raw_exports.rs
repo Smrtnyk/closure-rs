@@ -31,11 +31,20 @@
 use crate::{
     AbstractCompiler,
     compiler_pass::CompilerPass,
+    convert_to_dotted_properties::{
+        QuickPassFastMode, collect_postorder_in_parallel, collect_split_postorder_units,
+        quick_pass_fast_mode,
+    },
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars},
 };
 use closure_rhino::fast_hash::IndexSet;
-use closure_rhino::{check_state, js_string::JsString, node::NodeId};
+use closure_rhino::{
+    check_state,
+    js_string::JsString,
+    node::{Ast, NodeId},
+};
 
 pub struct GatherRawExports {
     exported_variables: IndexSet<JsString>,
@@ -71,11 +80,86 @@ impl GatherRawExports {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
         // Rust-only (performance divergence): walk `root` directly in post-order while tracking
         // whether the current node is in the global hoist scope, instead of running `NodeTraversal`
-        // and calling `matches_qualified_name` eight times on every property access.
-        self.walk_direct(compiler, root, true);
+        // and calling `matches_qualified_name` eight times on every property access. Parallelize
+        // read-only discovery across scripts and split giant IIFEs when user-code volume is large.
+        let mode = quick_pass_fast_mode();
+        let ast = &compiler.ast;
+        if mode == QuickPassFastMode::Off {
+            self.walk_direct(ast, root, true);
+            return;
+        }
+        let work_chars = root_source_chars(ast, root);
+        if work_chars < 500_000 {
+            self.walk_direct(ast, root, true);
+            return;
+        }
+        let units = collect_split_postorder_units(ast, root, true);
+        let threads = parallel_thread_count_for_chars(units.len(), 4, work_chars, 250_000, 8);
+        let found =
+            collect_postorder_in_parallel("closure-raw-exports", threads, &units, |item, out| {
+                if item.descend {
+                    Self::walk_direct_into(ast, item.node, item.in_global_hoist, out);
+                } else {
+                    Self::check_node_direct(ast, item.node, item.in_global_hoist, out);
+                }
+            });
+        if mode == QuickPassFastMode::Verify {
+            let mut expected = self.exported_variables.clone();
+            let mut serial = Vec::new();
+            Self::walk_direct_into(ast, root, true, &mut serial);
+            expected.extend(serial);
+            self.exported_variables.extend(found);
+            assert!(
+                self.exported_variables.iter().eq(expected.iter()),
+                "CLOSURE_RS_QUICK_PASSES_FAST=verify: GatherRawExports parallel mismatch"
+            );
+        } else {
+            self.exported_variables.extend(found);
+        }
     }
 
-    fn walk_direct(&mut self, ast: &closure_rhino::node::Ast, n: NodeId, in_global_hoist: bool) {
+    #[inline]
+    fn check_node_direct(ast: &Ast, n: NodeId, in_global_hoist: bool, out: &mut Vec<JsString>) {
+        use closure_rhino::token::Token;
+        match n.get_token(ast) {
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(target) = n.get_first_child(ast)
+                    && Self::is_global_this_object_direct(ast, target, in_global_hoist)
+                {
+                    out.push(n.get_string(ast));
+                }
+            }
+            Token::GETELEM | Token::OPTCHAIN_GETELEM => {
+                if let Some(target) = n.get_first_child(ast)
+                    && let Some(key) = target.get_next(ast)
+                    && key.is_string_lit(ast)
+                    && Self::is_global_this_object_direct(ast, target, in_global_hoist)
+                {
+                    out.push(key.get_string(ast));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_direct_into(ast: &Ast, n: NodeId, in_global_hoist: bool, out: &mut Vec<JsString>) {
+        use closure_rhino::token::Token;
+        let tok = n.get_token(ast);
+        let child_hoist = match tok {
+            Token::FUNCTION | Token::MODULE_BODY => false,
+            Token::BLOCK if NodeUtil::is_class_static_block(ast, n) => false,
+            _ => in_global_hoist,
+        };
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            Self::walk_direct_into(ast, c, child_hoist, out);
+            child = next;
+        }
+        Self::check_node_direct(ast, n, in_global_hoist, out);
+    }
+
+    fn walk_direct(&mut self, ast: &Ast, n: NodeId, in_global_hoist: bool) {
         use closure_rhino::token::Token;
         let tok = n.get_token(ast);
         let child_hoist = match tok {

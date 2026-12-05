@@ -2252,3 +2252,96 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   and VLQ-encode line-separated slices in parallel (`CLOSURE_RS_PARALLEL_SOURCEMAP=off|verify`),
   escape on-disk UTF-8 `sourcesContent` directly without UTF-16 decoding or retaining source code,
   and write `HeldCode::Narrow` bytes directly (`JavaAppendable::append_latin1`).
+- `rhino/node.rs`, `rhino/node/{snapshot,typed_snapshot}.rs`, `rhino/rhino_string_pool.rs`,
+  `parsing/extern_snapshot.rs`, `jscomp/build.rs`, `jscomp/source_file/bundled_externs.rs`,
+  `jscomp/compiler_input.rs`, `jscomp/declared_global_externs_on_window.rs`: `Ast` uses
+  `SUBTREE_SIZE_MASK` (`8191`) as a sentinel into sparse `large_subtree_sizes: LookupMap<NodeId, u32>`
+  with parallel cold script sizing (`CLOSURE_RS_LARGE_SUBTREE_CACHE=off|verify`), stores
+  `Prop::SOURCE_FILE` inline as `Vec<u16>` + `source_file_table` and moves `Ast::jsdocs` to a
+  mask-gated sparse `LookupMap`; `build.rs` packs the 128 bundled browser externs into a single
+  zero-serde `bundled_externs_fast.bin` with a deduplicated string table batch-interned via
+  `THREAD_CACHE` and skips `LoadedProps` when type checking/inference is disabled
+  (`CLOSURE_RS_FAST_EXTERN_LOAD=off|verify`); `DeclaredGlobalExternsOnWindow` hoists its suppression
+  set to a `LazyLock` and uses a shallow direct walker.
+- `rhino/hamt_pmap.rs`, `jscomp/{linked_flow_scope,type_inference,control_flow_analysis}.rs`,
+  `jscomp/typed_scope_creator/typed_externs.rs`, `jstype/js_type_registry.rs`,
+  `jstype/js_type_registry/snapshot.rs`: `HamtPMap` supports copy-on-write in-place mutation when
+  `Arc::strong_count == 1`; `TypeInference` uses concrete `Arc<LinkedFlowScope>`, 64-bit
+  `qualified_overlay_roots` Bloom masks, and linear extern prototype fast paths
+  (`CLOSURE_RS_COW_FLOW_SCOPE=off|verify`); `LastGraphSizes` uses thread-local `LookupMap`;
+  `typed_externs::check`/`restore` performs direct structural pre-state verification, guards
+  `shared`/`queried`/`forward_declared` decoding, uses a 1-byte varint fast path, and skips
+  unchanged linear `BundledScript` externs in `global_inference_cfg`.
+- `jscomp/disambiguate/*`, `jscomp/{type_check,infer_js_doc_info}.rs`,
+  `jscomp/serialization/{runtime_libraries,convert_types_to_colors,color_pool,js_type_color_id_hasher}.rs`:
+  `DisambiguateProperties` performs compact-mode JS pre-graph candidate invalidation, builds a
+  targeted `ColorGraph` over surviving candidates and their transitive hierarchy, skips provably
+  unchanged `GatherGetterAndSetterProperties::update`, and uses `LookupMap` for `raw_cache`
+  (`CLOSURE_RS_FAST_DISAMBIGUATE=off|verify`); `TypeCheck` and `InferJSDocInfo` fast-path unchanged
+  bundled extern declarations (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off|verify`); `RuntimeLibraries`
+  defers untyped `StringPoolProto`/`ExternsSummary` decoding behind `OnceLock` and caches decoded
+  shards, `JSTypeColorIdHasher` fast-paths standard/extern IDs, and untyped `RemoveTypes` scans
+  large roots in parallel (`CLOSURE_RS_FAST_TYPES_TO_COLORS=off|verify`).
+- `jscomp/reference_collector.rs`, `jscomp/reference_collector/{clean_subtree,function_body}.rs`,
+  `jscomp/{inline_variables,variable_reference_check,infer_consts}.rs`: `clean_subtree` releases
+  dirty `FunctionFrame` maps and tracks `visible_clean_frames` (`CLOSURE_RS_RC_DIRTY_FRAME_SKIP=off|verify`),
+  with per-script `ExternsReferenceSummary` skipping; `InlineVariables` rejects non-inlinable extern
+  and pure-exported vars in `needs_variable` and skips read-saturated outer reads
+  (`CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=off|verify`); `InferConsts` uses a 4096-bit Bloom and
+  reverse-BFS hoisted reachability; `VariableReferenceCheck` skips bundled extern non-decl refs,
+  deduplicates read-only `free_refs`, and extends bottom-up parallel leaf analysis to height 2
+  (`CLOSURE_RS_VRC_PARALLEL_LEAF=off|verify`).
+- `jscomp/{function_vars,flow_sensitive_inline_variables,coalesce_variable_names,dead_assignments_elimination}.rs`:
+  `FlowSensitiveInlineVariables` computes exact `FsivPlan` candidates in one parallel `&Ast` +
+  immutable `AstAnalyzer` pass with giant-IIFE splitting (`CLOSURE_RS_FSIV_PARALLEL=off|verify`);
+  `CoalesceVariableNames` applies normalized merges via scope-free `DirectPlan`/`DirectColoring`
+  without `SyntacticScope`/`MemoizedScopeCreator` (`CLOSURE_RS_COALESCE_DIRECT_APPLY=off|verify`);
+  `DeadAssignmentsElimination` computes exact `DaePlan` targets on `&Ast` workers
+  (`CLOSURE_RS_DAE_PARALLEL=off|verify`).
+- `jscomp/remove_unused_code.rs`, `jscomp/remove_unused_code/parallel_leaf.rs`,
+  `jscomp/peephole_optimizations_pass.rs`: `RemoveUnusedCode` replaces `replay_scope_cache`
+  swapping with an MRU/flat scope table + cross-run `ResolvedOuter`, passes `&prop_universe` to
+  workers for zero-clone `u32` prop IDs, widens `summarize_leaf` (`INSTANCEOF`, hoisted `FUNCTION`,
+  simple outer/this assigns), narrows `flag_round` invalidation via `flag_checks`, and preserves
+  `prefill_mark` across accessor changes; `PeepholeOptimizationsPass` generalizes IIFE splitting,
+  tightens sound `node_may_change`, donates `MARK_LATE_CLEAN` marks into `latePeepholeOptimizations`,
+  and enables Round 2 parallel prescreening (`CLOSURE_RS_PEEPHOLE_PRESCREEN=off|verify`).
+- `jscomp/{parallel_parse,compiler_input,source_information_annotator,compiler,variable_map}.rs`,
+  `sourcemap/{source_map_consumer_v3,source_map_object_parser,source_map_json_lexer,source_map_object,source_map_generator_v3,java_string}.rs`,
+  `cli/{abstract_command_line_runner,command_line_runner}.rs`: `start_early` shares decoded source
+  and prebuilt `SimpleDependencyInfo` via `take_unified` (`CLOSURE_RS_UNIFIED_PREPARSE=off|verify`),
+  runs iterative `SourceInformationAnnotator::annotate_ast` inside preparse workers for `DevMode::OFF`
+  (`CLOSURE_RS_PARALLEL_SRCINFO=off|verify`), and overlaps `PRUNE` builds `>= 200 KiB`; input
+  source maps use streaming `parse_fast_for_consumer` with `Gson` error fallback
+  (`CLOSURE_RS_FAST_INPUT_SOURCEMAP=off|verify`); `ParallelV3` adds intra-script slicing, single-binary
+  `HeldCode::Narrow` streaming, and chunk parallel streaming; `VariableMap::to_bytes` streams escaped
+  UTF-8 directly; `CommandLineRunner::walk_files` hoists `current_dir()`.
+- `jscomp/{code_generator,code_printer,code_consumer}.rs`,
+  `jscomp/{convert_to_dotted_properties,collapse_variable_declarations,rename_labels,collapse_anonymous_functions,gather_raw_exports,inject_transpilation_runtime_libraries,process_closure_primitives,gather_getter_and_setter_properties,inline_properties}.rs`:
+  `CodeGenerator<'a, C: CodeConsumer + ?Sized>` monomorphizes `CompactCodePrinter`,
+  `PrettyCodePrinter`, and size estimators without double dynamic dispatch; 9 quick AST passes use
+  user-code-gated parallel direct `&Ast` walks, `Feature::CLASSES` gating, direct extern-property
+  probing, and pre-reduced unit logs (`CLOSURE_RS_QUICK_PASSES_FAST=off|verify`).
+- `jscomp/{global_namespace,inline_and_collapse_properties,process_defines,cross_chunk_code_motion,cross_chunk_reference_collector,cross_chunk_method_motion}.rs`:
+  `WatchedRootsFilter` skips disjoint bundled externs, uses sparse `LookupSet` for `< 4096` hits,
+  and tracks `PARAM_LIST` shadowing (`CLOSURE_RS_GLOBAL_NAMESPACE_FAST=off|verify`); `InlineAliases`
+  and `MODULE_EXPORT` collapsing extract candidate roots to build filtered `GlobalNamespace`s
+  (`CLOSURE_RS_INLINE_ALIASES_FILTERED=off|verify`); `CrossChunkCodeMotion` skips non-movable graphs
+  and runs a parallel direct collector (`CLOSURE_RS_CCCM_FAST=off|verify`); `CrossChunkMethodMotion`
+  pre-scans non-leaf chunks in parallel (`CLOSURE_RS_CCMM_PRESCAN=off|verify`).
+- `jscomp/{optimize_calls,optimize_parameters,optimize_returns,pure_function_identifier}.rs`,
+  `jscomp/{normalize,make_declared_names_unique,var_check,denormalize}.rs`,
+  `jscomp/{inline_functions,inline_object_literals,inline_simple_methods,dead_property_assignment_elimination}.rs`:
+  `OptimizeCalls` interns persistent `u32` symbol IDs with parallel radix merge and incremental
+  reuse, while `OptimizeParameters`/`OptimizeReturns` pre-screen candidates in parallel
+  (`CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=off|verify`); `PureFunctionIdentifier` generalizes IIFE
+  splitting and parallelizes call-flag marking; `Normalize` Pass 1 uses a scope-free walker and
+  parallel pre-scanner (`CLOSURE_RS_NORMALIZE_PASS1_FAST=off|verify`), `ContextualRenameInverter`
+  tracks `renamable_declared_variable_infos` and splits giant IIFEs (`CLOSURE_RS_INVERT_RENAME_FAST=off|verify`),
+  `VarCheck` extends parallel `&Ast` checking to normal `checkVars` (`CLOSURE_RS_VARCHECK_PARALLEL=off|verify`),
+  and `Denormalize` parallelizes Pass 1 and scope-free per-function Pass 2 (`CLOSURE_RS_DENORMALIZE_PARALLEL=off|verify`);
+  `InlineFunctions` broadens IIFE splitting, prefills full `FunctionFacts` in parallel, caches
+  `ast_sizes`, and pre-screens call sites in parallel (`CLOSURE_RS_INLINE_CALLSITE_PRESCREEN=off|verify`);
+  `InlineObjectLiterals` adds bottom-up clean screening and dry-run skipping, `InlineSimpleMethods`
+  pre-reduces unit logs with callee Bloom masks (`CLOSURE_RS_INLINE_SIMPLE_METHODS_CACHE=off|verify`),
+  and `DeadPropertyAssignmentElimination` tracks changed scopes incrementally (`CLOSURE_RS_DPAE_FAST=off|verify`).

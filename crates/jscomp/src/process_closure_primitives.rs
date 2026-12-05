@@ -26,13 +26,19 @@ use crate::{
     closure_primitive_errors::{
         INVALID_CLOSURE_CALL_SCOPE_ERROR, NULL_ARGUMENT_ERROR, TOO_MANY_ARGUMENTS_ERROR,
     },
+    coding_convention::CodingConvention,
     compiler_pass::CompilerPass,
+    convert_to_dotted_properties::{
+        QuickPassFastMode, collect_postorder_in_parallel, collect_split_postorder_units,
+        quick_pass_fast_mode,
+    },
     css_renaming_map::{CssRenamingMap, Style},
     diagnostic_type::DiagnosticType,
     js_error::JSError,
     modules::module_metadata_map::ModuleMetadata,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars},
     renaming_map::RenamingMap,
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
@@ -41,7 +47,7 @@ use closure_rhino::{
     ir::IR,
     js_string::JsString,
     jsdoc_info::JSDocInfo,
-    node::{NodeId, SnapshotUse, WatchedName},
+    node::{Ast, NodeId, SnapshotUse, WatchedName},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -1007,7 +1013,56 @@ impl CompilerPass for ProcessClosurePrimitives {
         // that contain no calls.
         if self.closure_modules.is_empty() && !compiler.has_seen_name(WatchedName::Goog) {
             self.walk_calls_only(compiler, externs, true);
-            self.walk_calls_only(compiler, root, false);
+            let mode = quick_pass_fast_mode();
+            if mode == QuickPassFastMode::Off {
+                self.walk_calls_only(compiler, root, false);
+                return;
+            }
+            let work_chars = root_source_chars(&compiler.ast, root);
+            if work_chars < 500_000 {
+                self.walk_calls_only(compiler, root, false);
+                return;
+            }
+            let matches = {
+                let ast = &compiler.ast;
+                let conv = compiler.get_coding_convention();
+                let units = collect_split_postorder_units(ast, root, true);
+                let threads =
+                    parallel_thread_count_for_chars(units.len(), 4, work_chars, 250_000, 8);
+                collect_postorder_in_parallel(
+                    "closure-primitives-calls",
+                    threads,
+                    &units,
+                    |item, out| {
+                        if item.descend {
+                            Self::collect_calls_only_subtree(ast, conv, item.node, out);
+                        } else {
+                            Self::check_call_only_node(ast, conv, item.node, out);
+                        }
+                    },
+                )
+            };
+            if mode == QuickPassFastMode::Verify {
+                let mut serial = Vec::new();
+                Self::collect_calls_only_subtree(
+                    &compiler.ast,
+                    compiler.get_coding_convention(),
+                    root,
+                    &mut serial,
+                );
+                assert_eq!(
+                    matches, serial,
+                    "CLOSURE_RS_QUICK_PASSES_FAST=verify: ProcessClosurePrimitives walk_calls_only mismatch"
+                );
+            }
+            for (call, is_base, is_rename) in matches {
+                if is_base {
+                    self.maybe_process_class_base_call(compiler, call);
+                }
+                if is_rename {
+                    self.check_property_rename_call(compiler, call);
+                }
+            }
             return;
         }
         // Replace and validate other Closure primitives
@@ -1016,6 +1071,38 @@ impl CompilerPass for ProcessClosurePrimitives {
 }
 
 impl ProcessClosurePrimitives {
+    #[inline]
+    fn check_call_only_node(
+        ast: &Ast,
+        convention: &dyn CodingConvention,
+        n: NodeId,
+        out: &mut Vec<(NodeId, bool, bool)>,
+    ) {
+        if n.is_call(ast) {
+            let callee = n.get_first_child(ast).unwrap();
+            let is_base = callee.is_get_prop(ast) && callee.get_string_ref(ast) == "base";
+            let is_rename = convention.is_property_rename_function(ast, callee);
+            if is_base || is_rename {
+                out.push((n, is_base, is_rename));
+            }
+        }
+    }
+
+    fn collect_calls_only_subtree(
+        ast: &Ast,
+        convention: &dyn CodingConvention,
+        n: NodeId,
+        out: &mut Vec<(NodeId, bool, bool)>,
+    ) {
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            Self::collect_calls_only_subtree(ast, convention, c, out);
+            child = next;
+        }
+        Self::check_call_only_node(ast, convention, n, out);
+    }
+
     fn walk_calls_only(&mut self, compiler: &mut AbstractCompiler, n: NodeId, is_externs: bool) {
         if is_externs
             && n.is_script(compiler)

@@ -25,14 +25,21 @@ use crate::{
     AbstractCompiler,
     accessor_summary::{AccessorSummary, PropertyAccessKind},
     compiler_pass::CompilerPass,
+    convert_to_dotted_properties::{
+        PostOrderWalkItem, QuickPassFastMode, collect_postorder_in_parallel,
+        push_split_stmt_postorder, quick_pass_fast_mode,
+    },
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse::parallel_thread_count_for_chars,
+    platform::Platform,
+    source_file::bundled_script::BundledScript,
 };
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     check_state,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SnapshotUse},
     token::Token,
 };
 use std::sync::Arc;
@@ -63,33 +70,364 @@ impl GatherGetterAndSetterProperties {
         compiler.set_accessor_summary(Arc::new(accessor_summary));
     }
 
+    /// Rust-only (performance divergence): updates the `AccessorSummary` using JS-root accessors
+    /// already collected by `ConvertToDottedProperties` during its own walk of `root` (when zero
+    /// `COMPUTED_PROP` or `Object.{defineProperty,defineProperties,create}` `GETELEM` nodes
+    /// changed), scanning only `externs` (skipping unchanged bundled extern prefixes in O(1)).
+    pub(crate) fn update_with_precomputed_js(
+        compiler: &mut AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+        js_accessors: Vec<(JsString, PropertyAccessKind)>,
+    ) {
+        check_state!(externs.get_parent(compiler) == root.get_parent(compiler));
+        let mut properties = Self::gather_direct(&compiler.ast, externs);
+        for (name, kind) in js_accessors {
+            Self::merge_entry(&mut properties, name, kind);
+        }
+        compiler.set_accessor_summary(Arc::new(AccessorSummary::create(properties)));
+    }
+
     // port: GatherGetterAndSetterProperties#gather
     pub fn gather(
         compiler: &mut AbstractCompiler,
         root: NodeId,
     ) -> IndexMap<JsString, PropertyAccessKind> {
-        const TOKENS: &[Token] = &[
-            Token::SCRIPT,
-            Token::FUNCTION,
-            Token::CLASS,
-            Token::CLASS_MEMBERS,
-            Token::GETTER_DEF,
-            Token::SETTER_DEF,
-            Token::GETPROP,
-        ];
-        let mut gather_callback = if root.is_root(compiler)
+        let mode = quick_pass_fast_mode();
+        let can_fast = mode != QuickPassFastMode::Off
             && compiler
                 .get_options_opt()
-                .is_some_and(|options| options.get_synthetic_block_start_marker().is_none())
+                .is_none_or(|options| options.get_synthetic_block_start_marker().is_none());
+        if !can_fast {
+            let mut gather_callback = GatherCallback::default();
+            NodeTraversal::traverse(compiler, root, &mut gather_callback);
+            return gather_callback.properties;
+        }
+        let properties = Self::gather_direct(&compiler.ast, root);
+        if mode == QuickPassFastMode::Verify {
+            let mut legacy = GatherCallback::default();
+            NodeTraversal::traverse(compiler, root, &mut legacy);
+            assert!(
+                properties.iter().eq(legacy.properties.iter()),
+                "CLOSURE_RS_QUICK_PASSES_FAST=verify: GatherGetterAndSetterProperties mismatch"
+            );
+        }
+        properties
+    }
+
+    #[inline]
+    fn merge_entry(
+        properties: &mut IndexMap<JsString, PropertyAccessKind>,
+        property: JsString,
+        kind: PropertyAccessKind,
+    ) {
+        match properties.get_mut(&property) {
+            Some(existing) => *existing = existing.union_with(kind),
+            None => {
+                properties.insert(property, kind);
+            }
+        }
+    }
+
+    /// Rust-only: inspects a `Token::CALL` node for
+    /// `Object.{defineProperty,defineProperties,create}` descriptors.
+    #[inline]
+    pub(crate) fn collect_accessors_from_call(
+        ast: &Ast,
+        n: NodeId,
+        emit: &mut impl FnMut(JsString, PropertyAccessKind),
+    ) {
+        if let Some(getprop) = n.get_first_child(ast)
+            && getprop.is_get_prop(ast)
         {
-            compiler.with_token_candidates(TOKENS, GatherCallback::from_candidates)
-        } else {
-            // A subtree request is already small. A traversal with synthetic blocks enabled also
-            // reads each BLOCK's SYNTHETIC property, which can throw on a malformed public AST.
-            GatherCallback::default()
-        };
-        NodeTraversal::traverse(compiler, root, &mut gather_callback);
-        gather_callback.properties
+            let units = getprop.get_string_ref(ast).as_units();
+            if matches!(units.first().copied(), Some(0x64 /* d */ | 0x63 /* c */)) {
+                if NodeUtil::is_object_define_property_definition(ast, n) {
+                    Self::emit_define_property(ast, n, emit);
+                } else if NodeUtil::is_object_define_properties_definition(ast, n)
+                    || NodeUtil::is_object_create_with_properties_definition(ast, n)
+                {
+                    Self::emit_define_properties(ast, n, emit);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn collect_accessors_from_node(
+        ast: &Ast,
+        n: NodeId,
+        emit: &mut impl FnMut(JsString, PropertyAccessKind),
+    ) {
+        match n.get_token(ast) {
+            Token::GETTER_DEF => {
+                emit(n.get_string(ast), PropertyAccessKind::GETTER_ONLY);
+            }
+            Token::SETTER_DEF => {
+                emit(n.get_string(ast), PropertyAccessKind::SETTER_ONLY);
+            }
+            Token::CALL => Self::collect_accessors_from_call(ast, n, emit),
+            _ => {}
+        }
+    }
+
+    fn emit_descriptor(
+        ast: &Ast,
+        property_name: &JsString,
+        descriptor: NodeId,
+        emit: &mut impl FnMut(JsString, PropertyAccessKind),
+    ) {
+        let mut key = descriptor.get_first_child(ast);
+        while let Some(k) = key {
+            if k.is_string_key(ast) || k.is_member_function_def(ast) {
+                let s = k.get_string_ref(ast);
+                if s == "get" {
+                    emit(property_name.clone(), PropertyAccessKind::GETTER_ONLY);
+                } else if s == "set" {
+                    emit(property_name.clone(), PropertyAccessKind::SETTER_ONLY);
+                }
+            }
+            key = k.get_next(ast);
+        }
+    }
+
+    fn emit_define_property(
+        ast: &Ast,
+        define_property_call: NodeId,
+        emit: &mut impl FnMut(JsString, PropertyAccessKind),
+    ) {
+        let property_name_node = define_property_call.get_child_at_index(ast, 2).unwrap();
+        let descriptor = define_property_call.get_child_at_index(ast, 3).unwrap();
+        if !property_name_node.is_string_lit(ast) || !descriptor.is_object_lit(ast) {
+            return;
+        }
+        let property_name = property_name_node.get_string(ast);
+        Self::emit_descriptor(ast, &property_name, descriptor, emit);
+    }
+
+    fn emit_define_properties(
+        ast: &Ast,
+        define_properties_call: NodeId,
+        emit: &mut impl FnMut(JsString, PropertyAccessKind),
+    ) {
+        let props = define_properties_call.get_child_at_index(ast, 2).unwrap();
+        if !props.is_object_lit(ast) {
+            return;
+        }
+        let mut prop = props.get_first_child(ast);
+        while let Some(p) = prop {
+            if p.is_string_key(ast)
+                && p.has_one_child(ast)
+                && p.get_first_child(ast).unwrap().is_object_lit(ast)
+            {
+                let property_name = p.get_string(ast);
+                let descriptor = p.get_first_child(ast).unwrap();
+                Self::emit_descriptor(ast, &property_name, descriptor, emit);
+            }
+            prop = p.get_next(ast);
+        }
+    }
+
+    fn walk_subtree(ast: &Ast, n: NodeId, out: &mut Vec<(JsString, PropertyAccessKind)>) {
+        let tok = n.get_token(ast);
+        if tok == Token::SCRIPT {
+            if Platform::is_thread_interrupted() {
+                panic!("java.lang.InterruptedException");
+            }
+            // All embedded bundled browser externs are statically verified (and tested in
+            // `bundled_externs_have_no_getters_or_setters`) to contain zero `GETTER_DEF`,
+            // `SETTER_DEF`, or `Object.{defineProperty,defineProperties,create}` calls, so an
+            // unchanged bundled extern prefix contributes zero entries.
+            if let Some((_facts, suffix)) =
+                ast.parsed_script_record::<BundledScript>(n, SnapshotUse::SyntaxAndNames)
+            {
+                let mut child = suffix;
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    Self::walk_subtree(ast, c, out);
+                    child = next;
+                }
+                return;
+            }
+        }
+        if tok == Token::CLASS_MEMBERS {
+            // Exact `NodeTraversal::handle_class_members` order: computed keys first, then
+            // member values and other members.
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                    Self::walk_subtree(ast, c.get_first_child(ast).unwrap(), out);
+                }
+                child = next;
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                match c.get_token(ast) {
+                    Token::COMPUTED_PROP => {
+                        Self::walk_subtree(ast, c.get_last_child(ast).unwrap(), out);
+                    }
+                    Token::COMPUTED_FIELD_DEF => {
+                        if c.has_two_children(ast) {
+                            Self::walk_subtree(ast, c.get_last_child(ast).unwrap(), out);
+                        }
+                    }
+                    _ => Self::walk_subtree(ast, c, out),
+                }
+                child = next;
+            }
+            return;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            Self::walk_subtree(ast, c, out);
+            child = next;
+        }
+        match tok {
+            Token::GETTER_DEF => out.push((n.get_string(ast), PropertyAccessKind::GETTER_ONLY)),
+            Token::SETTER_DEF => out.push((n.get_string(ast), PropertyAccessKind::SETTER_ONLY)),
+            Token::CALL => Self::collect_accessors_from_call(ast, n, &mut |k, v| out.push((k, v))),
+            _ => {}
+        }
+    }
+
+    fn collect_live_scripts(
+        ast: &Ast,
+        node: NodeId,
+        scripts: &mut Vec<(NodeId, Option<NodeId>, usize)>,
+        total_chars: &mut usize,
+    ) {
+        if node.is_root(ast) {
+            let mut child = node.get_first_child(ast);
+            while let Some(c) = child {
+                Self::collect_live_scripts(ast, c, scripts, total_chars);
+                child = c.get_next(ast);
+            }
+            return;
+        }
+        if node.is_script(ast) {
+            if Platform::is_thread_interrupted() {
+                panic!("java.lang.InterruptedException");
+            }
+            if let Some((_facts, suffix)) =
+                ast.parsed_script_record::<BundledScript>(node, SnapshotUse::SyntaxAndNames)
+            {
+                if suffix.is_some() {
+                    let mut c = suffix;
+                    let mut ch = 0usize;
+                    while let Some(s) = c {
+                        ch = ch.saturating_add(s.get_length(ast).max(0) as usize);
+                        c = s.get_next(ast);
+                    }
+                    *total_chars = total_chars.saturating_add(ch);
+                    scripts.push((node, suffix, ch));
+                }
+                return;
+            }
+            if node.get_first_child(ast).is_some() {
+                let ch = node.get_length(ast).max(0) as usize;
+                *total_chars = total_chars.saturating_add(ch);
+                scripts.push((node, None, ch));
+            }
+            return;
+        }
+        let ch = node.get_length(ast).max(0) as usize;
+        *total_chars = total_chars.saturating_add(ch);
+        scripts.push((node, None, ch));
+    }
+
+    fn gather_direct(ast: &Ast, root: NodeId) -> IndexMap<JsString, PropertyAccessKind> {
+        let mut live_scripts = Vec::new();
+        let mut walk_chars = 0usize;
+        Self::collect_live_scripts(ast, root, &mut live_scripts, &mut walk_chars);
+        let mut properties = IndexMap::<JsString, PropertyAccessKind>::default();
+        if live_scripts.is_empty() {
+            return properties;
+        }
+        if walk_chars < 500_000 {
+            let mut entries = Vec::new();
+            for (node, suffix, _) in live_scripts {
+                if let Some(first_new) = suffix {
+                    let mut c = Some(first_new);
+                    while let Some(s) = c {
+                        Self::walk_subtree(ast, s, &mut entries);
+                        c = s.get_next(ast);
+                    }
+                } else {
+                    Self::walk_subtree(ast, node, &mut entries);
+                }
+            }
+            for (name, kind) in entries {
+                Self::merge_entry(&mut properties, name, kind);
+            }
+            return properties;
+        }
+
+        let script_count = live_scripts.len();
+        let mut walk_items = Vec::with_capacity(script_count);
+        for (node, suffix, ch) in live_scripts {
+            if let Some(first_new) = suffix {
+                let mut c = Some(first_new);
+                while let Some(s) = c {
+                    push_split_stmt_postorder(ast, s, true, Some(node), 0, &mut walk_items);
+                    c = s.get_next(ast);
+                }
+            } else if node.is_script(ast)
+                && (script_count < 32 || (ch >= 64_000 && ch.saturating_mul(8) >= walk_chars))
+            {
+                match node.get_first_child(ast) {
+                    Some(body) if body.is_module_body(ast) => {
+                        let mut c = body.get_first_child(ast);
+                        while let Some(s) = c {
+                            push_split_stmt_postorder(
+                                ast,
+                                s,
+                                false,
+                                Some(node),
+                                0,
+                                &mut walk_items,
+                            );
+                            c = s.get_next(ast);
+                        }
+                    }
+                    _ => {
+                        let mut c = node.get_first_child(ast);
+                        while let Some(s) = c {
+                            push_split_stmt_postorder(ast, s, true, Some(node), 0, &mut walk_items);
+                            c = s.get_next(ast);
+                        }
+                    }
+                }
+            } else {
+                walk_items.push(PostOrderWalkItem {
+                    node,
+                    descend: true,
+                    in_global_hoist: true,
+                    script: node.is_script(ast).then_some(node),
+                    chars: ch,
+                });
+            }
+        }
+
+        let threads = parallel_thread_count_for_chars(walk_items.len(), 4, walk_chars, 250_000, 8);
+        let entries = collect_postorder_in_parallel(
+            "closure-accessors",
+            threads,
+            &walk_items,
+            |item, out| {
+                if item.descend {
+                    Self::walk_subtree(ast, item.node, out);
+                } else {
+                    Self::collect_accessors_from_node(ast, item.node, &mut |k, v| out.push((k, v)));
+                }
+            },
+        );
+        for (name, kind) in entries {
+            Self::merge_entry(&mut properties, name, kind);
+        }
+        properties
     }
 }
 
@@ -109,86 +447,13 @@ impl CompilerPass for GatherGetterAndSetterProperties {
 // port: GatherGetterAndSetterProperties.GatherCallback
 #[derive(Default)]
 struct GatherCallback {
-    // An empty mask requests the ordinary traversal.
-    paths: Vec<u64>,
     properties: IndexMap<JsString, PropertyAccessKind>,
 }
 
 impl GatherCallback {
-    /// Mark the paths to observable visits. NodeTraversal supplies Java's order even within
-    /// classes with computed keys. Paths are rebuilt from live links and values on each request.
-    fn from_candidates(ast: &Ast, candidates: &[NodeId]) -> Self {
-        let mut paths = vec![0u64; (ast.node_count() as usize).div_ceil(64)];
-        for &n in candidates {
-            match n.get_token(ast) {
-                // The SCRIPT handler checks for an interrupt before asking whether to descend.
-                Token::SCRIPT => {
-                    if let Some(parent) = n.get_parent(ast) {
-                        Self::mark_path(ast, &mut paths, parent);
-                    }
-                    continue;
-                }
-                // The function handler visits its first three children and inspects a declaration's
-                // name. A well-formed function without a marked descendant needs no visit.
-                Token::FUNCTION => {
-                    if n.get_first_child(ast).is_some_and(|name| {
-                        (!name.is_name(ast) || name.string_payload(ast).is_some())
-                            && name
-                                .get_next(ast)
-                                .and_then(|params| params.get_next(ast))
-                                .is_some()
-                    }) {
-                        continue;
-                    }
-                }
-                Token::CLASS | Token::CLASS_MEMBERS | Token::GETTER_DEF | Token::SETTER_DEF => {}
-                Token::GETPROP => {
-                    let Some(call) = n.get_parent(ast) else {
-                        continue;
-                    };
-                    if !call.is_call(ast) || call.get_first_child(ast) != Some(n) {
-                        continue;
-                    }
-                    if n.string_payload(ast).is_some_and(|name| {
-                        name != "create" && name != "defineProperty" && name != "defineProperties"
-                    }) {
-                        continue;
-                    }
-                    Self::mark_path(ast, &mut paths, call);
-                    continue;
-                }
-                _ => continue,
-            }
-            Self::mark_path(ast, &mut paths, n);
-        }
-        Self {
-            paths,
-            properties: IndexMap::<_, _>::default(),
-        }
-    }
-
-    fn mark_path(ast: &Ast, paths: &mut [u64], n: NodeId) {
-        let mut current = Some(n);
-        while let Some(node) = current {
-            let slot = node.arena_index();
-            let mask = 1u64 << (slot % 64);
-            if paths[slot / 64] & mask != 0 {
-                break;
-            }
-            paths[slot / 64] |= mask;
-            current = node.get_parent(ast);
-        }
-    }
-
     // port: GatherGetterAndSetterProperties.GatherCallback#record
     fn record(&mut self, property: JsString, kind: PropertyAccessKind) {
-        // Java: properties.merge(property, kind, PropertyAccessKind::unionWith)
-        match self.properties.get_mut(&property) {
-            Some(existing) => *existing = existing.union_with(kind),
-            None => {
-                self.properties.insert(property, kind);
-            }
-        }
+        GatherGetterAndSetterProperties::merge_entry(&mut self.properties, property, kind);
     }
 
     // port: GatherGetterAndSetterProperties.GatherCallback#recordGetterDef
@@ -257,11 +522,10 @@ impl Callback for GatherCallback {
     fn should_traverse(
         &mut self,
         _t: &mut NodeTraversal<'_>,
-        n: NodeId,
+        _n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
-        let slot = n.arena_index();
-        self.paths.is_empty() || self.paths[slot / 64] & (1u64 << (slot % 64)) != 0
+        true
     }
 
     // port: GatherGetterAndSetterProperties.GatherCallback#visit
@@ -286,7 +550,8 @@ impl Callback for GatherCallback {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Compiler;
+    use crate::{Compiler, compiler_options::CompilerOptions, source_file::SourceFile};
+    use closure_resources::compiler_options::Environment;
     use closure_rhino::ir::IR;
 
     fn gather_both(compiler: &mut Compiler, root: NodeId) -> Vec<(String, PropertyAccessKind)> {
@@ -298,6 +563,25 @@ mod tests {
             .into_iter()
             .map(|(name, kind)| (name.to_string(), kind))
             .collect()
+    }
+
+    #[test]
+    fn bundled_externs_have_no_getters_or_setters() {
+        let mut compiler = Compiler::new();
+        let externs: Vec<Arc<SourceFile>> = SourceFile::bundled_externs(Environment::BROWSER)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        compiler.init(&externs, &[], CompilerOptions::new());
+        compiler.parse();
+        let externs_root = compiler.get_externs_root().unwrap();
+        let mut full = GatherCallback::default();
+        NodeTraversal::traverse(&mut compiler, externs_root, &mut full);
+        assert!(
+            full.properties.is_empty(),
+            "Bundled browser externs unexpectedly contain getter/setter properties: {:?}",
+            full.properties
+        );
     }
 
     #[test]

@@ -72,7 +72,7 @@ use crate::{
 use closure_rhino::{
     closure_primitive::ClosurePrimitive,
     fast_hash::{IndexMap, IndexSet},
-    js_string::JsString,
+    js_string::{JsString, UnitsKey},
     jsdoc_info::JSDocInfo,
     node::{Ast, NodeId},
     rhino_string_pool::RhinoStringPool,
@@ -440,7 +440,7 @@ pub struct Reader<'a> {
     validators: Vec<TypeValidator>,
     last_type: u32,
     last_prop: u32,
-    type_hashes: IndexMap<TypeId, i32>,
+    type_hashes: Vec<i32>,
     /// Restoring with synthetic externs: property ids from here on are moved up by this much.
     prop_shift: Option<(u32, u32)>,
 }
@@ -455,23 +455,24 @@ impl<'a> Reader<'a> {
 
     /// `new`, resolving strings written by reference (`Writer::bytes_with`) with `node_string`.
     pub fn new_with(bytes: &'a [u8], node_string: &mut dyn FnMut(u64, u64) -> JsString) -> Self {
+        let large = bytes.len() > 64 * 1024;
         let mut r = Self {
             bytes,
             pos: 0,
             strings: Vec::new(),
             rust_strings: Vec::new(),
-            template_maps: Vec::new(),
-            alternates: Vec::new(),
-            property_tables: Vec::new(),
-            known_symbols: Vec::new(),
-            key_caches: Vec::new(),
-            key_sets: Vec::new(),
-            symbol_keys: Vec::new(),
-            scopes: Vec::new(),
-            validators: Vec::new(),
+            template_maps: Vec::with_capacity(if large { 512 } else { 0 }),
+            alternates: Vec::with_capacity(if large { 4096 } else { 0 }),
+            property_tables: Vec::with_capacity(if large { 4096 } else { 0 }),
+            known_symbols: Vec::with_capacity(if large { 64 } else { 0 }),
+            key_caches: Vec::with_capacity(if large { 4096 } else { 0 }),
+            key_sets: Vec::with_capacity(if large { 256 } else { 0 }),
+            symbol_keys: Vec::with_capacity(if large { 64 } else { 0 }),
+            scopes: Vec::with_capacity(if large { 256 } else { 0 }),
+            validators: Vec::with_capacity(if large { 256 } else { 0 }),
             last_type: 0,
             last_prop: 0,
-            type_hashes: IndexMap::default(),
+            type_hashes: Vec::new(),
             prop_shift: None,
         };
         let count = r.u() as usize;
@@ -486,6 +487,14 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let (len, pooled, ascii) = ((len - 1) >> 2, (len - 1) & 2 != 0, (len - 1) & 1 != 0);
+            if ascii && !pooled {
+                // Rust-only (performance divergence): plain ASCII strings construct directly into
+                // their final `Arc<[u16]>` without copying through an intermediate `Vec<u16>`.
+                let slice = &r.bytes[r.pos..r.pos + len];
+                r.pos += len;
+                r.strings.push(JsString::from_latin1(slice));
+                continue;
+            }
             units.clear();
             if ascii {
                 units.extend(r.bytes[r.pos..r.pos + len].iter().map(|&b| u16::from(b)));
@@ -504,6 +513,7 @@ impl<'a> Reader<'a> {
             });
         }
         let count = r.u() as usize;
+        r.rust_strings.reserve(count);
         for _ in 0..count {
             let len = r.u() as usize;
             let s = std::str::from_utf8(&r.bytes[r.pos..r.pos + len]).expect("snapshot string");
@@ -519,8 +529,19 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn u(&mut self) -> u64 {
-        let mut v = 0u64;
-        let mut shift = 0;
+        let byte = self.bytes[self.pos];
+        self.pos += 1;
+        if byte < 0x80 {
+            return u64::from(byte);
+        }
+        self.u_slow(byte)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn u_slow(&mut self, first: u8) -> u64 {
+        let mut v = u64::from(first & 0x7f);
+        let mut shift = 7;
         loop {
             let byte = self.bytes[self.pos];
             self.pos += 1;
@@ -609,12 +630,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline]
     fn type_hash(&mut self, t: TypeId) -> i32 {
+        let idx = t.0 as usize;
         if self.u() == 0 {
-            self.type_hashes[&t]
+            self.type_hashes[idx]
         } else {
             let hash = self.i() as i32;
-            self.type_hashes.insert(t, hash);
+            if idx >= self.type_hashes.len() {
+                self.type_hashes.resize(idx + 1, 0);
+            }
+            self.type_hashes[idx] = hash;
             hash
         }
     }
@@ -1949,9 +1975,12 @@ fn write_indexed_by_property(w: &mut Writer, map: &IndexMap<JsString, Vec<(i32, 
     }
 }
 
-fn read_indexed_by_property(r: &mut Reader<'_>) -> IndexMap<JsString, Vec<(i32, TypeId)>> {
+fn read_indexed_by_property(
+    r: &mut Reader<'_>,
+    headroom: usize,
+) -> IndexMap<JsString, Vec<(i32, TypeId)>> {
     let len = r.u() as usize;
-    let mut map = IndexMap::with_capacity_and_hasher(len, Default::default());
+    let mut map = IndexMap::with_capacity_and_hasher(len + headroom, Default::default());
     for _ in 0..len {
         let name = r.js();
         let count = r.u() as usize;
@@ -1973,9 +2002,9 @@ fn write_string_set(w: &mut Writer, set: &IndexSet<JsString>) {
     }
 }
 
-fn read_string_set(r: &mut Reader<'_>) -> IndexSet<JsString> {
+fn read_string_set(r: &mut Reader<'_>, headroom: usize) -> IndexSet<JsString> {
     let len = r.u() as usize;
-    let mut set = IndexSet::with_capacity_and_hasher(len, Default::default());
+    let mut set = IndexSet::with_capacity_and_hasher(len + headroom, Default::default());
     for _ in 0..len {
         set.insert(r.js());
     }
@@ -2466,6 +2495,7 @@ impl JSTypeRegistry {
             types.push(read_type(r, env, ast));
         }
         self.types = types;
+        r.type_hashes.resize(self.types.len(), 0);
         let len = r.u() as usize;
         let mut properties = Vec::with_capacity((len + headroom.1).max(self.properties.capacity()));
         for _ in 0..len {
@@ -2494,20 +2524,21 @@ impl JSTypeRegistry {
         let len = r.u() as usize;
         self.native_types = (0..len).map(|_| r.oty()).collect();
         let len = r.u() as usize;
-        let mut table = IndexMap::with_capacity_and_hasher(len, Default::default());
+        let mut table =
+            IndexMap::with_capacity_and_hasher(len + headroom.0 / 4, Default::default());
         for _ in 0..len {
             let root = env.read_node(r);
             let name = r.js();
             table.insert((root, name), r.ty());
         }
         self.scoped_name_table = table;
-        self.qualified_type_roots = read_string_set(r);
+        self.qualified_type_roots = read_string_set(r, headroom.0 / 8);
         self.has_this_qualified_type_root = r.b();
-        self.non_ref_types_indexed_by_property = read_indexed_by_property(r);
+        self.non_ref_types_indexed_by_property = read_indexed_by_property(r, headroom.1 / 2);
         self.sentinel_object_literal = r.oty();
-        self.properties_of_supertypes_in_unions = read_string_set(r);
-        self.dropped_properties_of_unions = read_string_set(r);
-        self.each_ref_type_indexed_by_property = read_indexed_by_property(r);
+        self.properties_of_supertypes_in_unions = read_string_set(r, 0);
+        self.dropped_properties_of_unions = read_string_set(r, 0);
+        self.each_ref_type_indexed_by_property = read_indexed_by_property(r, headroom.1 / 4);
         self.property_registration_epoch = r.u();
         for key in [
             &mut self.i_object_index_template_key,
@@ -2575,6 +2606,11 @@ impl JSTypeRegistry {
         self.name_table_global_root
     }
 
+    /// Whether the registry's forward-declared type set may contain any entry.
+    pub fn snapshot_has_forward_declared_types(&self) -> bool {
+        !self.forward_declared_types.is_empty()
+    }
+
     /// A digest of the registry fields `snapshot_encode` leaves out, to check that typing did not
     /// change them.
     pub fn snapshot_input_digest(&self) -> Vec<String> {
@@ -2602,5 +2638,1466 @@ impl JSTypeRegistry {
         if let Some(log) = &self.snapshot_lookups {
             record(&mut log.lock().unwrap());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-allocation structural verification against an encoded snapshot (`typed_externs::check`).
+
+enum RawString<'a> {
+    Ascii(&'a [u8]),
+    Units(Vec<u16>),
+}
+
+impl RawString<'_> {
+    #[inline]
+    fn eq_js(&self, s: &JsString) -> bool {
+        let units = s.as_units();
+        match self {
+            RawString::Ascii(bytes) => {
+                units.len() == bytes.len()
+                    && units.iter().zip(*bytes).all(|(&u, &b)| u == u16::from(b))
+            }
+            RawString::Units(expected) => units == expected.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn fill_units(&self, buf: &mut Vec<u16>) {
+        buf.clear();
+        match self {
+            RawString::Ascii(bytes) => buf.extend(bytes.iter().map(|&b| u16::from(b))),
+            RawString::Units(units) => buf.extend_from_slice(units),
+        }
+    }
+
+    fn to_js_unpooled(&self) -> JsString {
+        match self {
+            RawString::Ascii(bytes) => JsString::from_latin1(bytes),
+            RawString::Units(units) => JsString::from_slice(units),
+        }
+    }
+}
+
+#[inline]
+pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let byte = *bytes.get(*pos)?;
+    *pos += 1;
+    if byte < 0x80 {
+        return Some(u64::from(byte));
+    }
+    read_varint_slow(bytes, pos, byte)
+}
+
+#[cold]
+#[inline(never)]
+fn read_varint_slow(bytes: &[u8], pos: &mut usize, first: u8) -> Option<u64> {
+    let mut v = u64::from(first & 0x7f);
+    let mut shift = 7u32;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift >= 64 {
+            return None;
+        }
+        v |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+}
+
+/// Skips past the `strings` and `rust_strings` header tables of a snapshot without allocating or
+/// interning any strings, returning the byte offset of the body.
+pub fn skip_string_tables(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    let count = read_varint(bytes, &mut pos)? as usize;
+    for _ in 0..count {
+        let len = read_varint(bytes, &mut pos)? as usize;
+        if len == 0 {
+            read_varint(bytes, &mut pos)?;
+            read_varint(bytes, &mut pos)?;
+            continue;
+        }
+        let (slen, ascii) = ((len - 1) >> 2, (len - 1) & 1 != 0);
+        if ascii {
+            pos = pos.checked_add(slen)?;
+            if pos > bytes.len() {
+                return None;
+            }
+        } else {
+            for _ in 0..slen {
+                read_varint(bytes, &mut pos)?;
+            }
+        }
+    }
+    let count = read_varint(bytes, &mut pos)? as usize;
+    for _ in 0..count {
+        let len = read_varint(bytes, &mut pos)? as usize;
+        pos = pos.checked_add(len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+/// Lightweight reader for string-set sections (`non_nullable`, `queried`) that borrows ASCII
+/// slices directly out of the snapshot bytes without interning or allocating `JsString`s.
+pub struct RawStringTable<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    strings: Vec<RawString<'a>>,
+}
+
+impl<'a> RawStringTable<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let count = read_varint(bytes, &mut pos)? as usize;
+        let mut strings = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = read_varint(bytes, &mut pos)? as usize;
+            if len == 0 {
+                return None;
+            }
+            let (slen, ascii) = ((len - 1) >> 2, (len - 1) & 1 != 0);
+            if ascii {
+                let end = pos.checked_add(slen)?;
+                let slice = bytes.get(pos..end)?;
+                pos = end;
+                strings.push(RawString::Ascii(slice));
+            } else {
+                let mut units = Vec::with_capacity(slen);
+                for _ in 0..slen {
+                    units.push(read_varint(bytes, &mut pos)? as u16);
+                }
+                strings.push(RawString::Units(units));
+            }
+        }
+        let rcount = read_varint(bytes, &mut pos)? as usize;
+        for _ in 0..rcount {
+            let len = read_varint(bytes, &mut pos)? as usize;
+            pos = pos.checked_add(len)?;
+            if pos > bytes.len() {
+                return None;
+            }
+        }
+        Some(Self {
+            bytes,
+            pos,
+            strings,
+        })
+    }
+
+    #[inline]
+    pub fn u(&mut self) -> Option<u64> {
+        read_varint(self.bytes, &mut self.pos)
+    }
+
+    #[inline]
+    pub fn next_units<'b>(&mut self, buf: &'b mut Vec<u16>) -> Option<UnitsKey<'b>> {
+        let idx = self.u()? as usize;
+        self.strings.get(idx)?.fill_units(buf);
+        Some(UnitsKey::new(buf.as_slice()))
+    }
+
+    #[inline]
+    pub fn next_js_unpooled(&mut self) -> Option<JsString> {
+        let idx = self.u()? as usize;
+        Some(self.strings.get(idx)?.to_js_unpooled())
+    }
+}
+
+/// Compiler-side verifier companion to `SnapshotEnv`.
+pub trait VerifyEnv {
+    fn check_node(&mut self, v: &mut Verifier<'_>, n: NodeId) -> bool;
+    fn check_jsdoc(&mut self, v: &mut Verifier<'_>, doc: &Arc<JSDocInfo>) -> bool;
+    fn check_scope(&mut self, v: &mut Verifier<'_>, scope: &Arc<dyn StaticTypedScope>) -> bool;
+    fn check_validator(&mut self, v: &mut Verifier<'_>, validator: &TypeValidator) -> bool;
+}
+
+/// Streams through a snapshot produced by `Writer::bytes` and verifies that a live state would
+/// encode to the exact same bytes (including string pool flags and `Arc` pointer-sharing graph)
+/// without allocating a `Writer`, label strings, or temporary `JsString`s.
+pub struct Verifier<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    strings: Vec<RawString<'a>>,
+    expected_pooled: Vec<bool>,
+    actual_pooled: Vec<bool>,
+    rust_strings: Vec<&'a str>,
+    shared: [Vec<usize>; SHARED_KINDS],
+    last_type: u32,
+    last_prop: u32,
+    type_hashes: Vec<Option<i32>>,
+    synthetic: Option<SyntheticNorm>,
+    units_buf: Vec<u16>,
+}
+
+impl<'a> Verifier<'a> {
+    pub fn new(bytes: &'a [u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let count = read_varint(bytes, &mut pos)? as usize;
+        let mut strings = Vec::with_capacity(count);
+        let mut expected_pooled = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = read_varint(bytes, &mut pos)? as usize;
+            if len == 0 {
+                // Node-referenced strings are only used in post-state, never pre-state.
+                return None;
+            }
+            let (slen, pooled, ascii) = ((len - 1) >> 2, (len - 1) & 2 != 0, (len - 1) & 1 != 0);
+            expected_pooled.push(pooled);
+            if ascii {
+                let end = pos.checked_add(slen)?;
+                let slice = bytes.get(pos..end)?;
+                pos = end;
+                strings.push(RawString::Ascii(slice));
+            } else {
+                let mut units = Vec::with_capacity(slen);
+                for _ in 0..slen {
+                    units.push(read_varint(bytes, &mut pos)? as u16);
+                }
+                strings.push(RawString::Units(units));
+            }
+        }
+        let rcount = read_varint(bytes, &mut pos)? as usize;
+        let mut rust_strings = Vec::with_capacity(rcount);
+        for _ in 0..rcount {
+            let len = read_varint(bytes, &mut pos)? as usize;
+            let end = pos.checked_add(len)?;
+            let s = std::str::from_utf8(bytes.get(pos..end)?).ok()?;
+            pos = end;
+            rust_strings.push(s);
+        }
+        let actual_pooled = vec![false; count];
+        Some(Self {
+            bytes,
+            pos,
+            strings,
+            expected_pooled,
+            actual_pooled,
+            rust_strings,
+            shared: std::array::from_fn(|_| Vec::new()),
+            last_type: 0,
+            last_prop: 0,
+            type_hashes: Vec::new(),
+            synthetic: None,
+            units_buf: Vec::new(),
+        })
+    }
+
+    pub fn finish(&self) -> bool {
+        self.pos == self.bytes.len() && self.actual_pooled == self.expected_pooled
+    }
+
+    #[inline]
+    pub fn u(&mut self) -> Option<u64> {
+        read_varint(self.bytes, &mut self.pos)
+    }
+
+    #[inline]
+    pub fn i(&mut self) -> Option<i64> {
+        let v = self.u()?;
+        Some(((v >> 1) as i64) ^ -((v & 1) as i64))
+    }
+
+    #[inline]
+    pub fn b(&mut self) -> Option<bool> {
+        let v = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(v != 0)
+    }
+
+    #[inline]
+    pub fn check_u(&mut self, expected: u64) -> bool {
+        self.u() == Some(expected)
+    }
+
+    #[inline]
+    pub fn check_i(&mut self, expected: i64) -> bool {
+        self.i() == Some(expected)
+    }
+
+    #[inline]
+    pub fn check_b(&mut self, expected: bool) -> bool {
+        self.b() == Some(expected)
+    }
+
+    #[inline]
+    pub fn check_flags(&mut self, flags: &[bool]) -> bool {
+        let mut v = 0u64;
+        for (i, &flag) in flags.iter().enumerate() {
+            v |= u64::from(flag) << i;
+        }
+        self.check_u(v)
+    }
+
+    #[inline]
+    pub fn type_base(&mut self, t: u32) {
+        self.last_type = t;
+    }
+
+    #[inline]
+    pub fn check_ty(&mut self, t: TypeId) -> bool {
+        let Some(delta) = self.i() else {
+            return false;
+        };
+        let actual = (i64::from(self.last_type) + delta) as u32;
+        self.last_type = actual;
+        actual == t.0
+    }
+
+    #[inline]
+    pub fn check_oty(&mut self, t: Option<TypeId>) -> bool {
+        match t {
+            None => self.check_u(0),
+            Some(t) => {
+                let Some(v) = self.u() else {
+                    return false;
+                };
+                if v == 0 {
+                    return false;
+                }
+                let v = v - 1;
+                let delta = ((v >> 1) as i64) ^ -((v & 1) as i64);
+                let actual = (i64::from(self.last_type) + delta) as u32;
+                self.last_type = actual;
+                actual == t.0
+            }
+        }
+    }
+
+    pub fn check_tys(&mut self, types: &[TypeId]) -> bool {
+        if !self.check_u(types.len() as u64) {
+            return false;
+        }
+        types.iter().all(|&t| self.check_ty(t))
+    }
+
+    #[inline]
+    pub fn check_js(&mut self, s: &JsString) -> bool {
+        let Some(idx) = self.u().map(|v| v as usize) else {
+            return false;
+        };
+        let Some(raw) = self.strings.get(idx) else {
+            return false;
+        };
+        if !raw.eq_js(s) {
+            return false;
+        }
+        self.actual_pooled[idx] |= RhinoStringPool::is_pool_entry(s);
+        true
+    }
+
+    #[inline]
+    pub fn check_opt_js(&mut self, s: Option<&JsString>) -> bool {
+        match s {
+            None => self.check_u(0),
+            Some(s) => {
+                let Some(code) = self.u().map(|v| v as usize) else {
+                    return false;
+                };
+                if code == 0 {
+                    return false;
+                }
+                let idx = code - 1;
+                let Some(raw) = self.strings.get(idx) else {
+                    return false;
+                };
+                if !raw.eq_js(s) {
+                    return false;
+                }
+                self.actual_pooled[idx] |= RhinoStringPool::is_pool_entry(s);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub fn check_rs(&mut self, s: &str) -> bool {
+        let Some(idx) = self.u().map(|v| v as usize) else {
+            return false;
+        };
+        self.rust_strings.get(idx) == Some(&s)
+    }
+
+    #[inline]
+    fn check_prop(&mut self, p: PropertyId) -> bool {
+        let mut id = p.0;
+        if let Some(norm) = &self.synthetic
+            && id >= norm.props_start
+        {
+            if id < norm.props_start + norm.props_count {
+                return false;
+            }
+            id -= norm.props_count;
+        }
+        let Some(delta) = self.i() else {
+            return false;
+        };
+        let actual = (i64::from(self.last_prop) + delta) as u32;
+        self.last_prop = actual;
+        actual == id
+    }
+
+    #[inline]
+    fn is_synthetic_prop(&self, p: PropertyId) -> bool {
+        self.synthetic
+            .as_ref()
+            .is_some_and(|norm| norm.is_synthetic_prop(p))
+    }
+
+    fn check_shared_begin(&mut self, kind: Shared, ptr: usize) -> Option<bool> {
+        let code = self.u()? as usize;
+        let table = &self.shared[kind as usize];
+        if code == 0 {
+            if table.contains(&ptr) {
+                return None;
+            }
+            Some(true)
+        } else if table.get(code - 1) == Some(&ptr) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn shared_end(&mut self, kind: Shared, ptr: usize) {
+        self.shared[kind as usize].push(ptr);
+    }
+
+    fn bump_unshared_key_cache(&mut self) {
+        self.shared[Shared::KeyCache as usize].push(0);
+    }
+
+    fn check_type_hash(&mut self, t: TypeId, hash: i32) -> bool {
+        let idx = t.0 as usize;
+        if idx >= self.type_hashes.len() {
+            self.type_hashes.resize(idx + 1, None);
+        }
+        match self.u() {
+            Some(0) => self.type_hashes[idx] == Some(hash),
+            Some(1) => {
+                if self.type_hashes[idx] == Some(hash) {
+                    return false;
+                }
+                let Some(expected) = self.i() else {
+                    return false;
+                };
+                if expected as i32 != hash {
+                    return false;
+                }
+                self.type_hashes[idx] = Some(hash);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn verify_opt_node(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, n: Option<NodeId>) -> bool {
+    match n {
+        None => v.check_b(false),
+        Some(n) => v.check_b(true) && env.check_node(v, n),
+    }
+}
+
+fn verify_template_map(v: &mut Verifier<'_>, map: &Arc<TemplateTypeMap>) -> bool {
+    let Some(is_new) = v.check_shared_begin(Shared::TemplateMap, ptr(map)) else {
+        return false;
+    };
+    if is_new {
+        let TemplateTypeMap {
+            template_keys,
+            template_values,
+            resolved_template_values,
+            sub_map_starts,
+        } = &**map;
+        if !v.check_tys(template_keys)
+            || !v.check_tys(template_values)
+            || !v.check_tys(resolved_template_values)
+            || !v.check_u(sub_map_starts.len() as u64)
+            || !sub_map_starts.iter().all(|&start| v.check_b(start))
+        {
+            return false;
+        }
+        v.shared_end(Shared::TemplateMap, ptr(map));
+    }
+    true
+}
+
+fn verify_scope_arc(
+    v: &mut Verifier<'_>,
+    env: &mut dyn VerifyEnv,
+    scope: &Arc<dyn StaticTypedScope>,
+) -> bool {
+    let Some(is_new) = v.check_shared_begin(Shared::Scope, ptr(scope)) else {
+        return false;
+    };
+    if is_new {
+        if let Some((delegate, types)) = scope.snapshot_template_scope() {
+            if !v.check_b(true)
+                || !verify_scope_arc(v, env, delegate)
+                || !v.check_u(types.len() as u64)
+            {
+                return false;
+            }
+            for (name, &t) in types {
+                if !v.check_js(name) || !v.check_ty(t) {
+                    return false;
+                }
+            }
+        } else if !v.check_b(false) || !env.check_scope(v, scope) {
+            return false;
+        }
+        v.shared_end(Shared::Scope, ptr(scope));
+    }
+    true
+}
+
+fn verify_validator_arc(
+    v: &mut Verifier<'_>,
+    env: &mut dyn VerifyEnv,
+    validator: &TypeValidator,
+) -> bool {
+    let Some(is_new) = v.check_shared_begin(Shared::Validator, ptr(validator)) else {
+        return false;
+    };
+    if is_new {
+        if !env.check_validator(v, validator) {
+            return false;
+        }
+        v.shared_end(Shared::Validator, ptr(validator));
+    }
+    true
+}
+
+fn verify_object(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, o: &ObjectTypeData) -> bool {
+    let ObjectTypeData {
+        visited,
+        doc_info,
+        unknown,
+    } = o;
+    if !v.check_flags(&[*visited, doc_info.is_some(), *unknown]) {
+        return false;
+    }
+    if let Some(doc) = doc_info
+        && !env.check_jsdoc(v, doc)
+    {
+        return false;
+    }
+    true
+}
+
+fn verify_property_map(v: &mut Verifier<'_>, m: &PropertyMap) -> bool {
+    let PropertyMap {
+        parent_source,
+        properties,
+        known_symbols,
+        key_counter,
+        cache,
+        immutable_empty,
+    } = m;
+    if !v.check_oty(*parent_source) {
+        return false;
+    }
+    let has_table = properties.is_allocated();
+    let static_cache = *immutable_empty;
+    if !v.check_flags(&[
+        has_table,
+        known_symbols.is_some(),
+        static_cache,
+        *immutable_empty,
+    ]) {
+        return false;
+    }
+    let mut synthetic = 0usize;
+    if has_table && let Some(norm) = v.synthetic.as_ref() {
+        properties.for_each_entry(|_, p| {
+            if norm.is_synthetic_prop(p) {
+                synthetic += 1;
+            }
+        });
+    }
+    if let Some(table_ptr) = properties.shared_ptr() {
+        let Some(is_new) = v.check_shared_begin(Shared::PropertyTable, table_ptr) else {
+            return false;
+        };
+        if is_new {
+            if !v.check_u((properties.len() - synthetic) as u64) {
+                return false;
+            }
+            let mut ok = true;
+            properties.for_each_entry(|name, p| {
+                if ok && !v.is_synthetic_prop(p) {
+                    ok = v.check_js(name) && v.check_prop(p);
+                }
+            });
+            if !ok {
+                return false;
+            }
+            v.shared_end(Shared::PropertyTable, table_ptr);
+        }
+    }
+    if let Some(symbols) = known_symbols {
+        let Some(is_new) = v.check_shared_begin(Shared::KnownSymbols, ptr(symbols)) else {
+            return false;
+        };
+        if is_new {
+            if !v.check_u(symbols.len() as u64) {
+                return false;
+            }
+            for &(t, p) in symbols.iter() {
+                if !v.check_ty(t) || !v.check_prop(p) {
+                    return false;
+                }
+            }
+            v.shared_end(Shared::KnownSymbols, ptr(symbols));
+        }
+    }
+    if !static_cache {
+        if let Some(cache) = cache.get() {
+            let Some(is_new) = v.check_shared_begin(Shared::KeyCache, ptr(cache)) else {
+                return false;
+            };
+            if is_new {
+                let guard = cache.lock().unwrap();
+                let KeyCache {
+                    counter,
+                    string_keys,
+                    symbol_keys,
+                } = &*guard;
+                if !v.check_i(i64::from(*counter) - synthetic as i64)
+                    || !v.check_flags(&[string_keys.is_some(), symbol_keys.is_some()])
+                {
+                    return false;
+                }
+                if let Some(keys) = string_keys {
+                    let Some(knew) = v.check_shared_begin(Shared::KeySet, ptr(keys)) else {
+                        return false;
+                    };
+                    if knew {
+                        if !v.check_u(keys.len() as u64) || !keys.iter().all(|k| v.check_js(k)) {
+                            return false;
+                        }
+                        v.shared_end(Shared::KeySet, ptr(keys));
+                    }
+                }
+                if let Some(keys) = symbol_keys {
+                    let Some(knew) = v.check_shared_begin(Shared::SymbolKeys, ptr(keys)) else {
+                        return false;
+                    };
+                    if knew {
+                        if !v.check_tys(keys) {
+                            return false;
+                        }
+                        v.shared_end(Shared::SymbolKeys, ptr(keys));
+                    }
+                }
+                drop(guard);
+                v.shared_end(Shared::KeyCache, ptr(cache));
+            }
+        } else {
+            if !v.check_u(0)
+                || !v.check_i(i64::from(*key_counter) - synthetic as i64)
+                || !v.check_flags(&[false, false])
+            {
+                return false;
+            }
+            v.bump_unshared_key_cache();
+        }
+    }
+    true
+}
+
+fn verify_prototype(
+    v: &mut Verifier<'_>,
+    env: &mut dyn VerifyEnv,
+    p: &PrototypeObjectTypeData,
+) -> bool {
+    let PrototypeObjectTypeData {
+        object,
+        class_name,
+        template_param_count,
+        properties,
+        native_type,
+        anonymous_type,
+        implicit_prototype_fallback,
+        owner_function,
+        pretty_print,
+    } = p;
+    verify_object(v, env, object)
+        && v.check_opt_js(class_name.as_ref())
+        && v.check_u(*template_param_count as u64)
+        && verify_property_map(v, properties)
+        && v.check_flags(&[*native_type, *anonymous_type, *pretty_print])
+        && v.check_oty(*implicit_prototype_fallback)
+        && v.check_oty(*owner_function)
+}
+
+fn verify_proxy(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, p: &ProxyObjectTypeData) -> bool {
+    let ProxyObjectTypeData {
+        object,
+        referenced_type,
+        referenced_obj_type,
+    } = p;
+    verify_object(v, env, object)
+        && v.check_ty(*referenced_type)
+        && v.check_oty(*referenced_obj_type)
+}
+
+fn verify_function(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, f: &FunctionTypeData) -> bool {
+    let FunctionTypeData {
+        prototype,
+        constructor_ambiguity,
+        call,
+        prototype_slot,
+        kind,
+        prop_access,
+        type_of_this,
+        source,
+        goog_module_id,
+        is_structural_interface,
+        is_abstract,
+        implemented_interfaces,
+        extended_interfaces,
+        closure_primitive,
+        canonical_representation,
+    } = f;
+    if !verify_prototype(v, env, prototype) {
+        return false;
+    }
+    let ambiguity: u64 = match constructor_ambiguity {
+        ConstructorAmbiguity::UNKNOWN => 0,
+        ConstructorAmbiguity::IS_AMBIGUOUS_CONSTRUCTOR => 1,
+        ConstructorAmbiguity::IS_UNAMBIGUOUS_CONSTRUCTOR => 2,
+    };
+    let kind: u64 = match kind {
+        Kind::ORDINARY => 0,
+        Kind::CONSTRUCTOR => 1,
+        Kind::INTERFACE => 2,
+        Kind::NONE => 3,
+    };
+    let access: u64 = match prop_access {
+        None => 0,
+        Some(PropAccess::ANY) => 1,
+        Some(PropAccess::ANY_EXPLICIT) => 2,
+        Some(PropAccess::STRUCT) => 3,
+        Some(PropAccess::DICT) => 4,
+    };
+    let primitive: u64 = match closure_primitive {
+        None => 0,
+        Some(ClosurePrimitive::ASSERTS_FAIL) => 1,
+        Some(ClosurePrimitive::ASSERTS_MATCHES_RETURN) => 2,
+        Some(ClosurePrimitive::ASSERTS_TRUTHY) => 3,
+    };
+    let packed = ambiguity
+        | kind << 2
+        | access << 4
+        | primitive << 7
+        | u64::from(*is_structural_interface) << 9
+        | u64::from(*is_abstract) << 10
+        | u64::from(prototype_slot.is_some()) << 11
+        | u64::from(source.is_some()) << 12
+        | u64::from(!implemented_interfaces.is_empty()) << 13
+        | u64::from(!extended_interfaces.is_empty()) << 14;
+    if !v.check_u(packed) || !v.check_oty(*call) {
+        return false;
+    }
+    if let Some(slot) = prototype_slot
+        && !v.check_prop(*slot)
+    {
+        return false;
+    }
+    if !v.check_oty(*type_of_this) {
+        return false;
+    }
+    if let Some(source) = source
+        && !env.check_node(v, *source)
+    {
+        return false;
+    }
+    if !v.check_opt_js(goog_module_id.as_ref()) {
+        return false;
+    }
+    if !implemented_interfaces.is_empty() && !v.check_tys(implemented_interfaces) {
+        return false;
+    }
+    if !extended_interfaces.is_empty() && !v.check_tys(extended_interfaces) {
+        return false;
+    }
+    v.check_oty(*canonical_representation)
+}
+
+fn verify_property_key(v: &mut Verifier<'_>, key: &PropertyKey) -> bool {
+    match key {
+        PropertyKey::String(s) => v.check_u(0) && v.check_js(s),
+        PropertyKey::Symbol(t) => v.check_u(1) && v.check_ty(*t),
+    }
+}
+
+fn verify_named(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, n: &NamedTypeData) -> bool {
+    let NamedTypeData {
+        proxy,
+        reference,
+        source_name,
+        lineno,
+        charno,
+        resolution_kind,
+        resolution_scope,
+        validator,
+        property_continuations,
+        template_types,
+        restrict_by_null,
+    } = n;
+    let res_kind = match resolution_kind {
+        ResolutionKind::NONE => 0,
+        ResolutionKind::TYPE_NAME => 1,
+        ResolutionKind::TYPEOF => 2,
+    };
+    if !verify_proxy(v, env, proxy)
+        || !v.check_js(reference)
+        || !v.check_rs(source_name)
+        || !v.check_i(i64::from(*lineno))
+        || !v.check_i(i64::from(*charno))
+        || !v.check_u(res_kind)
+    {
+        return false;
+    }
+    match resolution_scope {
+        None => {
+            if !v.check_b(false) {
+                return false;
+            }
+        }
+        Some(scope) => {
+            if !v.check_b(true) || !verify_scope_arc(v, env, scope) {
+                return false;
+            }
+        }
+    }
+    match validator {
+        None => {
+            if !v.check_b(false) {
+                return false;
+            }
+        }
+        Some(validator) => {
+            if !v.check_b(true) || !verify_validator_arc(v, env, validator) {
+                return false;
+            }
+        }
+    }
+    match property_continuations {
+        None => {
+            if !v.check_b(false) {
+                return false;
+            }
+        }
+        Some(continuations) => {
+            if !v.check_b(true) || !v.check_u(continuations.len() as u64) {
+                return false;
+            }
+            for c in continuations {
+                let PropertyContinuation {
+                    property_name,
+                    type_,
+                    inferred,
+                    property_node,
+                } = c;
+                if !verify_property_key(v, property_name)
+                    || !v.check_ty(*type_)
+                    || !v.check_b(*inferred)
+                    || !verify_opt_node(v, env, *property_node)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    v.check_tys(template_types) && v.check_b(*restrict_by_null)
+}
+
+fn verify_replacer(v: &mut Verifier<'_>, t: &TemplateTypeReplacer) -> bool {
+    let TemplateTypeReplacer {
+        bindings,
+        visit_properties,
+        use_unknown_for_missing_keys,
+        use_unknown_for_missing_values,
+        has_made_replacement,
+        key_type,
+        own_sub_map_boundary,
+        seen_types,
+        visited_object_types,
+    } = t;
+    if !verify_template_map(v, bindings)
+        || !v.check_b(*visit_properties)
+        || !v.check_b(*use_unknown_for_missing_keys)
+        || !v.check_b(*use_unknown_for_missing_values)
+        || !v.check_b(*has_made_replacement)
+        || !v.check_oty(*key_type)
+        || !v.check_i(i64::from(*own_sub_map_boundary))
+    {
+        return false;
+    }
+    if !seen_types.is_initialized() {
+        if !v.check_b(false) {
+            return false;
+        }
+    } else if !v.check_b(true)
+        || !v.check_u(seen_types.len() as u64)
+        || !seen_types.iter().all(|t| v.check_ty(t))
+    {
+        return false;
+    }
+    match visited_object_types {
+        None => v.check_b(false),
+        Some(visited) => {
+            v.check_b(true)
+                && v.check_u(visited.len() as u64)
+                && visited
+                    .iter()
+                    .all(|(&k, &val)| v.check_ty(k) && v.check_ty(val))
+        }
+    }
+}
+
+fn verify_value_type(val: &ValueTypeData) -> bool {
+    let ValueTypeData = val;
+    true
+}
+
+fn verify_kind(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, kind: &JSTypeKind) -> bool {
+    match kind {
+        JSTypeKind::All(d) => {
+            let AllTypeData = d;
+            true
+        }
+        JSTypeKind::Arrow(d) => {
+            let ArrowTypeData {
+                parameter_list,
+                return_type,
+                return_type_inferred,
+            } = d;
+            if !v.check_u(parameter_list.len() as u64) {
+                return false;
+            }
+            for p in parameter_list {
+                if !v.check_ty(p.get_jstype())
+                    || !v.check_b(p.is_optional())
+                    || !v.check_b(p.is_variadic())
+                {
+                    return false;
+                }
+            }
+            v.check_ty(*return_type) && v.check_b(*return_type_inferred)
+        }
+        JSTypeKind::Boolean(d) => {
+            let BooleanTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::BigInt(d) => {
+            let BigIntTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::Enum(d) => {
+            let EnumTypeData {
+                prototype,
+                element_type,
+                elements,
+                source,
+                goog_module_id,
+            } = &**d;
+            verify_prototype(v, env, prototype)
+                && v.check_oty(*element_type)
+                && v.check_u(elements.len() as u64)
+                && elements.iter().all(|e| v.check_js(e))
+                && verify_opt_node(v, env, *source)
+                && v.check_opt_js(goog_module_id.as_ref())
+        }
+        JSTypeKind::EnumElement(d) => {
+            let EnumElementTypeData {
+                object,
+                primitive_type,
+                primitive_object_type,
+                name,
+                enum_type,
+            } = d;
+            verify_object(v, env, object)
+                && v.check_ty(*primitive_type)
+                && v.check_oty(*primitive_object_type)
+                && v.check_opt_js(name.as_ref())
+                && v.check_ty(*enum_type)
+        }
+        JSTypeKind::Function(d) => verify_function(v, env, d),
+        JSTypeKind::InstanceObject(d) => {
+            let InstanceObjectTypeData {
+                prototype,
+                constructor,
+            } = d;
+            verify_prototype(v, env, prototype) && v.check_ty(*constructor)
+        }
+        JSTypeKind::Named(d) => verify_named(v, env, d),
+        JSTypeKind::No(d) => {
+            let NoTypeData { no_object } = &**d;
+            let NoObjectTypeData { function } = no_object;
+            verify_function(v, env, function)
+        }
+        JSTypeKind::NoObject(d) => {
+            let NoObjectTypeData { function } = &**d;
+            verify_function(v, env, function)
+        }
+        JSTypeKind::NoResolved(d) => {
+            let NoResolvedTypeData {
+                object,
+                reference_name,
+                template_types,
+            } = d;
+            verify_object(v, env, object)
+                && v.check_js(reference_name)
+                && match template_types {
+                    None => v.check_b(false),
+                    Some(types) => v.check_b(true) && v.check_tys(types),
+                }
+        }
+        JSTypeKind::Null(d) => {
+            let NullTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::Number(d) => {
+            let NumberTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::PrototypeObject(d) => verify_prototype(v, env, d),
+        JSTypeKind::ProxyObject(d) => verify_proxy(v, env, d),
+        JSTypeKind::Record(d) => {
+            let RecordTypeData {
+                prototype,
+                declared,
+                is_frozen,
+            } = d;
+            verify_prototype(v, env, prototype) && v.check_b(*declared) && v.check_b(*is_frozen)
+        }
+        JSTypeKind::String(d) => {
+            let StringTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::Symbol(d) => {
+            let SymbolTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::KnownSymbol(d) => {
+            let KnownSymbolTypeData { symbol, name } = d;
+            let SymbolTypeData { value } = symbol;
+            verify_value_type(value) && v.check_js(name)
+        }
+        JSTypeKind::Template(d) => {
+            let TemplateTypeData {
+                proxy,
+                name,
+                bound,
+                type_transformation,
+            } = d;
+            verify_proxy(v, env, proxy)
+                && v.check_js(name)
+                && v.check_ty(*bound)
+                && verify_opt_node(v, env, *type_transformation)
+        }
+        JSTypeKind::Templatized(d) => {
+            let TemplatizedTypeData {
+                proxy,
+                template_types,
+                is_specialized_only_with_unknown,
+                replacer,
+            } = &**d;
+            verify_proxy(v, env, proxy)
+                && v.check_tys(template_types)
+                && v.check_b(*is_specialized_only_with_unknown)
+                && verify_replacer(v, replacer)
+        }
+        JSTypeKind::Union(d) => {
+            let UnionTypeData {
+                alternates,
+                alternates_resolved_before_build,
+                resolved_alternates_at_last_build,
+            } = d;
+            let Some(is_new) = v.check_shared_begin(Shared::Alternates, ptr(alternates)) else {
+                return false;
+            };
+            if is_new {
+                if !v.check_tys(alternates) {
+                    return false;
+                }
+                v.shared_end(Shared::Alternates, ptr(alternates));
+            }
+            v.check_b(*alternates_resolved_before_build)
+                && v.check_i(i64::from(*resolved_alternates_at_last_build))
+        }
+        JSTypeKind::Unknown(d) => {
+            let UnknownTypeData { object, is_checked } = d;
+            verify_object(v, env, object) && v.check_b(*is_checked)
+        }
+        JSTypeKind::Void(d) => {
+            let VoidTypeData { value } = d;
+            verify_value_type(value)
+        }
+        JSTypeKind::UnitTesting(_) => false,
+    }
+}
+
+fn verify_type(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, d: &JSTypeData) -> bool {
+    let JSTypeData {
+        resolve_result,
+        template_type_map,
+        loosen_typechecking_due_to_forward_referenced_supertype,
+        hash_code_in_progress,
+        in_templated_check_visit,
+        template_check_result,
+        kind,
+    } = d;
+    let check: u64 = match template_check_result.get() {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    let packed = kind_code(kind)
+        | u64::from(*loosen_typechecking_due_to_forward_referenced_supertype) << 5
+        | u64::from(hash_code_in_progress.get()) << 6
+        | u64::from(in_templated_check_visit.get()) << 7
+        | check << 8;
+    v.check_u(packed)
+        && v.check_oty(*resolve_result)
+        && verify_template_map(v, template_type_map)
+        && verify_kind(v, env, kind)
+}
+
+fn verify_property(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, p: &PropertyData) -> bool {
+    let PropertyData {
+        name,
+        type_,
+        inferred,
+        property_node,
+        doc_info,
+    } = p;
+    if !v.check_flags(&[
+        matches!(name, PropertyKey::Symbol(_)),
+        *inferred,
+        property_node.is_some(),
+        doc_info.is_some(),
+    ]) {
+        return false;
+    }
+    let key_ok = match name {
+        PropertyKey::String(s) => v.check_js(s),
+        PropertyKey::Symbol(t) => v.check_ty(*t),
+    };
+    if !key_ok || !v.check_ty(*type_) {
+        return false;
+    }
+    if let Some(n) = property_node
+        && !env.check_node(v, *n)
+    {
+        return false;
+    }
+    if let Some(doc) = doc_info
+        && !env.check_jsdoc(v, doc)
+    {
+        return false;
+    }
+    true
+}
+
+fn verify_string_set(v: &mut Verifier<'_>, set: &IndexSet<JsString>) -> bool {
+    v.check_u(set.len() as u64) && set.iter().all(|s| v.check_js(s))
+}
+
+fn verify_indexed_by_property(
+    v: &mut Verifier<'_>,
+    map: &IndexMap<JsString, Vec<(i32, TypeId)>>,
+) -> Option<u64> {
+    let expected_len = v.u()? as usize;
+    let mut total_non_synth_keys = 0usize;
+    let mut total_left_out = 0u64;
+    for (k, entries) in map {
+        let synth_in_k = match &v.synthetic {
+            Some(norm) => entries
+                .iter()
+                .filter(|&&(_, t)| norm.is_synthetic_entry(k, t))
+                .count(),
+            None => 0,
+        };
+        total_left_out += synth_in_k as u64;
+        if entries.len() > synth_in_k {
+            total_non_synth_keys += 1;
+        }
+    }
+    if total_non_synth_keys != expected_len {
+        return None;
+    }
+    for _ in 0..expected_len {
+        let str_idx = v.u()? as usize;
+        v.strings.get(str_idx)?.fill_units(&mut v.units_buf);
+        let (actual_key, actual_entries) = map.get_key_value(&UnitsKey::new(&v.units_buf))?;
+        v.actual_pooled[str_idx] |= RhinoStringPool::is_pool_entry(actual_key);
+        let expected_count = v.u()? as usize;
+        let mut matched = 0usize;
+        for &(hash, t) in actual_entries {
+            if v.synthetic
+                .as_ref()
+                .is_some_and(|norm| norm.is_synthetic_entry(actual_key, t))
+            {
+                continue;
+            }
+            matched += 1;
+            if matched > expected_count || !v.check_ty(t) || !v.check_type_hash(t, hash) {
+                return None;
+            }
+        }
+        if matched != expected_count {
+            return None;
+        }
+    }
+    Some(total_left_out)
+}
+
+fn verify_resolver(v: &mut Verifier<'_>, resolver: &JSTypeResolver) -> bool {
+    let JSTypeResolver {
+        capture_stack,
+        resolution_queue,
+        state,
+        definition_epoch,
+    } = resolver;
+    let state_code = match state {
+        State::CLOSED => 0,
+        State::OPEN => 1,
+        State::CLOSING => 2,
+    };
+    v.check_u(capture_stack.len() as u64)
+        && capture_stack.iter().all(|&t| v.check_ty(t))
+        && v.check_u(resolution_queue.len() as u64)
+        && resolution_queue.iter().all(|&t| v.check_ty(t))
+        && v.check_u(state_code)
+        && v.check_i(i64::from(*definition_epoch))
+}
+
+fn verify_builtin_interner(v: &mut Verifier<'_>, interner: &Option<BuiltinTypeInterner>) -> bool {
+    let Some(interner) = interner else {
+        return v.check_b(false);
+    };
+    if !v.check_b(true) {
+        return false;
+    }
+    let BuiltinTypeInterner {
+        cache_epoch,
+        interned_types,
+        interned_templatized,
+        interned_unions,
+    } = interner;
+    if !v.check_i(i64::from(*cache_epoch))
+        || !v.check_u(interned_types.len() as u64)
+        || !interned_types.iter().all(|&t| v.check_ty(t))
+    {
+        return false;
+    }
+    for map in [interned_templatized, interned_unions] {
+        if !v.check_u(map.len() as u64) {
+            return false;
+        }
+        for (IdentityKey { base_type, types }, &t) in map {
+            if !v.check_oty(*base_type) || !v.check_tys(types) || !v.check_ty(t) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl JSTypeRegistry {
+    /// Verifies that `self` would encode via `snapshot_encode` to the exact byte stream in `v`.
+    pub fn snapshot_verify(
+        &self,
+        v: &mut Verifier<'_>,
+        env: &mut dyn VerifyEnv,
+        synthetic: Option<&SyntheticEntries>,
+    ) -> bool {
+        v.synthetic = synthetic.map(SyntheticEntries::norm);
+        let ok = self.snapshot_verify_fields(v, env);
+        v.synthetic = None;
+        ok
+    }
+
+    fn snapshot_verify_fields(&self, v: &mut Verifier<'_>, env: &mut dyn VerifyEnv) -> bool {
+        let JSTypeRegistry {
+            scope_storage: _,
+            types,
+            properties,
+            property_access_annotations,
+            resolver,
+            builtin_interner,
+            empty_template_type_map,
+            reporter: _,
+            native_types,
+            scoped_name_table,
+            qualified_type_roots,
+            has_this_qualified_type_root,
+            closure_namespaces: _,
+            name_table_global_root: _,
+            non_nullable_type_names: _,
+            forward_declared_types: _,
+            non_ref_types_indexed_by_property,
+            sentinel_object_literal,
+            properties_of_supertypes_in_unions,
+            dropped_properties_of_unions,
+            each_ref_type_indexed_by_property,
+            property_registration_epoch,
+            snapshot_lookups: _,
+            i_object_index_template_key,
+            i_object_element_template_key,
+            iterable_value_template,
+            iterable_return_template,
+            iterator_iterable_value_template,
+            iterator_iterable_return_template,
+            iterator_like_value_template,
+            iterator_like_return_template,
+            iterator_value_template,
+            iterator_return_template,
+            iiterable_result_value_template,
+            async_iterable_value_template,
+            async_iterable_return_template,
+            async_iterator_value_template,
+            async_iterator_return_template,
+            generator_value_template,
+            generator_return_template,
+            i_thenable_template_key,
+            promise_template_key,
+            array_element_template_key,
+            readonly_array_element_template_key,
+            readonly_map_key_template_key,
+            readonly_map_value_template_key,
+            map_key_template_key,
+            map_value_template_key,
+        } = self;
+        match empty_template_type_map {
+            None => {
+                if !v.check_b(false) {
+                    return false;
+                }
+            }
+            Some(map) => {
+                if !v.check_b(true) || !verify_template_map(v, map) {
+                    return false;
+                }
+            }
+        }
+        if !v.check_u(types.len() as u64) {
+            return false;
+        }
+        for (i, t) in types.iter().enumerate() {
+            v.type_base(i as u32);
+            if !verify_type(v, env, t) {
+                return false;
+            }
+        }
+        let synthetic_props = v.synthetic.as_ref().map_or(0..0, |norm| {
+            norm.props_start as usize..(norm.props_start + norm.props_count) as usize
+        });
+        if !v.check_u((properties.len() - synthetic_props.len()) as u64) {
+            return false;
+        }
+        for (i, p) in properties.iter().enumerate() {
+            if synthetic_props.contains(&i) {
+                continue;
+            }
+            if !verify_property(v, env, p) {
+                return false;
+            }
+        }
+        if !v.check_u(property_access_annotations.len() as u64) {
+            return false;
+        }
+        for (name, annotations) in property_access_annotations {
+            let PropertyAccessAnnotations {
+                visibility,
+                constant,
+                deprecated,
+            } = annotations;
+            if !v.check_js(name)
+                || !v.check_b(*visibility)
+                || !v.check_b(*constant)
+                || !v.check_b(*deprecated)
+            {
+                return false;
+            }
+        }
+        if !verify_resolver(v, resolver)
+            || !verify_builtin_interner(v, builtin_interner)
+            || !v.check_u(native_types.len() as u64)
+            || !native_types.iter().all(|&t| v.check_oty(t))
+            || !v.check_u(scoped_name_table.len() as u64)
+        {
+            return false;
+        }
+        for ((root, name), &t) in scoped_name_table {
+            if !env.check_node(v, *root) || !v.check_js(name) || !v.check_ty(t) {
+                return false;
+            }
+        }
+        if !verify_string_set(v, qualified_type_roots) || !v.check_b(*has_this_qualified_type_root)
+        {
+            return false;
+        }
+        let Some(left_out_non_ref) =
+            verify_indexed_by_property(v, non_ref_types_indexed_by_property)
+        else {
+            return false;
+        };
+        if !v.check_oty(*sentinel_object_literal)
+            || !verify_string_set(v, properties_of_supertypes_in_unions)
+            || !verify_string_set(v, dropped_properties_of_unions)
+        {
+            return false;
+        }
+        let Some(left_out_ref) = verify_indexed_by_property(v, each_ref_type_indexed_by_property)
+        else {
+            return false;
+        };
+        let left_out = left_out_non_ref + left_out_ref;
+        if !v.check_u(*property_registration_epoch - left_out) {
+            return false;
+        }
+        for key in [
+            i_object_index_template_key,
+            i_object_element_template_key,
+            iterable_value_template,
+            iterable_return_template,
+            iterator_iterable_value_template,
+            iterator_iterable_return_template,
+            iterator_like_value_template,
+            iterator_like_return_template,
+            iterator_value_template,
+            iterator_return_template,
+            iiterable_result_value_template,
+            async_iterable_value_template,
+            async_iterable_return_template,
+            async_iterator_value_template,
+            async_iterator_return_template,
+            generator_value_template,
+            generator_return_template,
+            i_thenable_template_key,
+            promise_template_key,
+            array_element_template_key,
+            readonly_array_element_template_key,
+            readonly_map_key_template_key,
+            readonly_map_value_template_key,
+            map_key_template_key,
+            map_value_template_key,
+        ] {
+            if !v.check_oty(*key) {
+                return false;
+            }
+        }
+        true
     }
 }

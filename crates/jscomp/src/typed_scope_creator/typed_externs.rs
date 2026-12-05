@@ -63,7 +63,8 @@ use closure_jstype::{
     JSTypeRegistry, TypeId,
     js_type::TypeValidator,
     js_type_registry::snapshot::{
-        LookupLog, Reader, SnapshotEnv, SnapshotError, SnapshotResult, SyntheticEntries, Writer,
+        LookupLog, RawStringTable, Reader, SnapshotEnv, SnapshotError, SnapshotResult,
+        SyntheticEntries, Verifier, VerifyEnv, Writer, read_varint, skip_string_tables,
     },
     static_typed_scope::StaticTypedScope,
 };
@@ -157,6 +158,7 @@ struct Data {
     non_nullable: &'static [u8],
     queried: &'static [u8],
     shared: &'static [u8],
+    recorded_layout: OnceLock<RecordedLayout>,
 }
 
 /// What the layout section records.
@@ -203,31 +205,34 @@ impl Data {
             non_nullable: sections[3],
             queried: sections[4],
             shared: sections[5],
+            recorded_layout: OnceLock::new(),
         })
     }
 
-    fn recorded_layout(&self) -> RecordedLayout {
-        let mut r = Reader::new(self.layout);
-        let count = r.u() as usize;
-        let mut names = Vec::with_capacity(count);
-        let mut range_lens = Vec::with_capacity(count);
-        let mut root_offsets = Vec::with_capacity(count);
-        for _ in 0..count {
-            names.push(r.rs());
-            range_lens.push(r.u() as u32);
-            root_offsets.push(r.u() as u32);
-        }
-        let block_len = r.u() as u32;
-        let prop_digest = r.u();
-        let suffix_digest = r.u();
-        RecordedLayout {
-            names,
-            range_lens,
-            root_offsets,
-            block_len,
-            prop_digest,
-            suffix_digest,
-        }
+    fn recorded_layout(&self) -> &RecordedLayout {
+        self.recorded_layout.get_or_init(|| {
+            let mut r = Reader::new(self.layout);
+            let count = r.u() as usize;
+            let mut names = Vec::with_capacity(count);
+            let mut range_lens = Vec::with_capacity(count);
+            let mut root_offsets = Vec::with_capacity(count);
+            for _ in 0..count {
+                names.push(r.rs());
+                range_lens.push(r.u() as u32);
+                root_offsets.push(r.u() as u32);
+            }
+            let block_len = r.u() as u32;
+            let prop_digest = r.u();
+            let suffix_digest = r.u();
+            RecordedLayout {
+                names,
+                range_lens,
+                root_offsets,
+                block_len,
+                prop_digest,
+                suffix_digest,
+            }
+        })
     }
 
     fn assemble(
@@ -739,10 +744,16 @@ impl<'l> Env<'l> {
         layout: &'l Layout,
         synthetic: &'l Synthetic,
         global: TypedScope,
+        build_index: bool,
     ) -> Self {
-        let mut inputs = Vec::with_capacity(layout.scripts.len() + 1);
-        let mut input_ids = Vec::with_capacity(layout.scripts.len() + 1);
-        let mut input_index = IndexMap::default();
+        let count = layout.scripts.len() + 1;
+        let mut inputs = Vec::with_capacity(count);
+        let mut input_ids = Vec::with_capacity(count);
+        let mut input_index = if build_index {
+            IndexMap::with_capacity_and_hasher(count, Default::default())
+        } else {
+            IndexMap::default()
+        };
         let synthetic_script = layout.synthetic_script;
         for (i, &script) in layout
             .scripts
@@ -751,7 +762,7 @@ impl<'l> Env<'l> {
             .enumerate()
         {
             let id = script.get_input_id(compiler);
-            if let Some(id) = &id {
+            if build_index && let Some(id) = &id {
                 input_index.insert(id.get_id_name().to_owned(), i);
             }
             inputs.push(id.as_ref().and_then(|id| compiler.get_input(id).cloned()));
@@ -771,6 +782,16 @@ impl<'l> Env<'l> {
         }
     }
 
+    /// An environment for restoring the state of `compiler` (no reverse `input_index`).
+    fn decoding(
+        compiler: &AbstractCompiler,
+        layout: &'l Layout,
+        synthetic: &'l Synthetic,
+        global: TypedScope,
+    ) -> Self {
+        Self::new(compiler, layout, synthetic, global, false)
+    }
+
     /// An environment for encoding the state of `compiler`.
     fn encoding(
         compiler: &'l AbstractCompiler,
@@ -778,7 +799,7 @@ impl<'l> Env<'l> {
         synthetic: &'l Synthetic,
         global: TypedScope,
     ) -> Self {
-        let mut env = Self::new(compiler, layout, synthetic, global);
+        let mut env = Self::new(compiler, layout, synthetic, global, true);
         env.ast = Some(compiler);
         env
     }
@@ -1144,25 +1165,35 @@ fn read_arena(r: &mut Reader<'_>, env: &mut Env<'_>, arena: &mut TypedScopeArena
     );
     for (s, scope) in arena.scopes.iter_mut().enumerate() {
         let len = r.u() as usize;
-        let mut declared = Vec::with_capacity(len + synthetic.vars.len());
-        for _ in 0..len {
-            let name = r.js();
-            declared.push((name, synthetic.var(r.u())));
-        }
-        if s == synthetic.global.index() {
-            let position = synthetic.declaration_position;
-            declared.splice(
-                position..position,
-                synthetic
-                    .names
-                    .iter()
-                    .cloned()
-                    .zip(synthetic.vars.iter().copied()),
-            );
-        }
-        let mut vars = crate::var_map::VarMap::default();
-        for (name, var) in declared {
-            vars.insert(name, var);
+        let is_global = s == synthetic.global.index();
+        let total = len + if is_global { synthetic.vars.len() } else { 0 };
+        let mut vars = if total > 2 {
+            let extra = if is_global { headroom / 8 } else { 0 };
+            crate::var_map::VarMap::Map(IndexMap::with_capacity_and_hasher(
+                total + extra,
+                Default::default(),
+            ))
+        } else {
+            crate::var_map::VarMap::default()
+        };
+        if is_global {
+            let position = synthetic.declaration_position.min(len);
+            for _ in 0..position {
+                let name = r.js();
+                vars.insert(name, synthetic.var(r.u()));
+            }
+            for (name, &var) in synthetic.names.iter().zip(synthetic.vars.iter()) {
+                vars.insert(name.clone(), var);
+            }
+            for _ in position..len {
+                let name = r.js();
+                vars.insert(name, synthetic.var(r.u()));
+            }
+        } else {
+            for _ in 0..len {
+                let name = r.js();
+                vars.insert(name, synthetic.var(r.u()));
+            }
         }
         let len = r.u() as usize;
         let mut implicit_vars = BTreeMap::new();
@@ -1435,13 +1466,20 @@ fn write_node_types(w: &mut Writer, layout: &Layout, ast: &Ast) {
 }
 
 fn read_node_types(r: &mut Reader<'_>, layout: &Layout, ast: &mut Ast) {
-    let mut types = Vec::new();
+    let est: usize = layout
+        .ranges()
+        .iter()
+        .map(|&(_, len)| len as usize)
+        .sum::<usize>()
+        / 2;
+    let mut types = Vec::with_capacity(est);
     for &(start, _) in layout
         .ranges()
         .iter()
         .chain(std::iter::once(&layout.block()))
     {
         let count = r.u() as usize;
+        types.reserve(count);
         let mut offset = 0u32;
         for _ in 0..count {
             offset += r.u() as u32;
@@ -1822,7 +1860,14 @@ fn start(
         return false;
     };
     let forced = mode == Mode::Verify && compiler.typed_externs.force_verify;
-    if let Err(reason) = check(builder, compiler, data, &mut layout, &synthetic) {
+    if let Err(reason) = check(
+        builder,
+        compiler,
+        data,
+        &mut layout,
+        &synthetic,
+        mode == Mode::Verify,
+    ) {
         note_outcome(compiler, format!("not applicable: {reason}"));
         if !forced {
             return false;
@@ -1872,6 +1917,564 @@ fn start(
     }
 }
 
+/// Lightweight verifier environment for `verify_pre_state`: avoids building `Env`'s 129-entry
+/// `inputs`/`input_ids`/`input_index` tables on the happy path.
+struct PreVerifyEnv<'l> {
+    compiler: &'l AbstractCompiler,
+    layout: &'l Layout,
+    synthetic: &'l Synthetic,
+    global_scope: TypedScope,
+    global_view: Option<Arc<dyn StaticTypedScope>>,
+    jsdoc_nodes: Option<IndexMap<usize, NodeId>>,
+    last_offsets: Vec<u32>,
+}
+
+impl<'l> PreVerifyEnv<'l> {
+    fn new(
+        compiler: &'l AbstractCompiler,
+        layout: &'l Layout,
+        synthetic: &'l Synthetic,
+        global_scope: TypedScope,
+    ) -> Self {
+        Self {
+            compiler,
+            layout,
+            synthetic,
+            global_scope,
+            global_view: None,
+            jsdoc_nodes: None,
+            last_offsets: vec![0; layout.segments.len()],
+        }
+    }
+
+    fn script_input_id_name(&self, index: usize) -> Option<Arc<InputId>> {
+        let script = if index < self.layout.scripts.len() {
+            self.layout.scripts[index]
+        } else if index == self.layout.scripts.len() {
+            self.layout.synthetic_script
+        } else {
+            return None;
+        };
+        script.get_input_id(self.compiler)
+    }
+
+    /// Mirrors `Env::input_index`: returns whether `index` is the last script in
+    /// `[layout.scripts..., synthetic_script]` whose input id has name `target`.
+    fn matches_input_index(&self, index: usize, target: &str) -> bool {
+        let Some(id) = self.script_input_id_name(index) else {
+            return false;
+        };
+        if id.get_id_name() != target {
+            return false;
+        }
+        let total = self.layout.scripts.len() + 1;
+        for later in (index + 1)..total {
+            if self
+                .script_input_id_name(later)
+                .is_some_and(|other| other.get_id_name() == target)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_input_id(&self, v: &mut Verifier<'_>, id: Option<&Arc<InputId>>) -> bool {
+        match id {
+            None => v.check_u(0),
+            Some(id) => {
+                let Some(code) = v.u() else {
+                    return false;
+                };
+                match code {
+                    0 => false,
+                    1 => {
+                        let name = id.get_id_name();
+                        let total = self.layout.scripts.len() + 1;
+                        if (0..total).any(|i| {
+                            self.script_input_id_name(i)
+                                .is_some_and(|other| other.get_id_name() == name)
+                        }) {
+                            return false;
+                        }
+                        v.check_rs(name)
+                    }
+                    k => self.matches_input_index((k - 2) as usize, id.get_id_name()),
+                }
+            }
+        }
+    }
+
+    fn check_input(&self, v: &mut Verifier<'_>, input: Option<&CompilerInput>) -> bool {
+        match input {
+            None => v.check_u(0),
+            Some(input) => {
+                let Some(code) = v.u() else {
+                    return false;
+                };
+                if code == 0 {
+                    return false;
+                }
+                self.matches_input_index((code - 1) as usize, input.get_input_id().get_id_name())
+            }
+        }
+    }
+
+    fn jsdoc_node(&mut self, doc: &Arc<JSDocInfo>) -> Option<NodeId> {
+        if self.jsdoc_nodes.is_none() {
+            let ast: &Ast = self.compiler;
+            let mut map = IndexMap::default();
+            for n in self.layout.segment_nodes() {
+                if let Some(doc) = n.get_jsdoc_info_ref(ast) {
+                    map.entry(Arc::as_ptr(doc) as usize).or_insert(n);
+                }
+            }
+            self.jsdoc_nodes = Some(map);
+        }
+        self.jsdoc_nodes
+            .as_ref()
+            .unwrap()
+            .get(&(Arc::as_ptr(doc) as usize))
+            .copied()
+    }
+}
+
+impl VerifyEnv for PreVerifyEnv<'_> {
+    fn check_node(&mut self, v: &mut Verifier<'_>, n: NodeId) -> bool {
+        let Some((segment, offset)) = self.layout.node_ref(n) else {
+            return false;
+        };
+        if !v.check_u(segment as u64) {
+            return false;
+        }
+        let last = &mut self.last_offsets[segment];
+        let ok = v.check_i(i64::from(offset) - i64::from(*last));
+        *last = offset;
+        ok
+    }
+
+    fn check_jsdoc(&mut self, v: &mut Verifier<'_>, doc: &Arc<JSDocInfo>) -> bool {
+        self.jsdoc_node(doc).is_some_and(|n| self.check_node(v, n))
+    }
+
+    fn check_scope(&mut self, v: &mut Verifier<'_>, scope: &Arc<dyn StaticTypedScope>) -> bool {
+        let global = self
+            .global_view
+            .get_or_insert_with(|| self.global_scope.as_static_typed_scope_arc(self.compiler));
+        Arc::ptr_eq(global, scope) && v.check_u(0)
+    }
+
+    fn check_validator(&mut self, v: &mut Verifier<'_>, validator: &TypeValidator) -> bool {
+        let (kind, error_root, name) = match ValidatorDescriptor::of(validator) {
+            Some(ValidatorDescriptor::Extended {
+                error_root,
+                formatted_fn_name,
+            }) => (0, error_root, formatted_fn_name),
+            Some(ValidatorDescriptor::Implemented {
+                error_root,
+                formatted_fn_name,
+            }) => (1, error_root, formatted_fn_name),
+            None => return false,
+        };
+        v.check_u(kind) && self.check_node(v, error_root) && v.check_rs(&name)
+    }
+}
+
+fn verify_arena(v: &mut Verifier<'_>, env: &mut PreVerifyEnv<'_>, arena: &TypedScopeArena) -> bool {
+    let synthetic = env.synthetic;
+    let TypedScopeArena {
+        scopes,
+        vars,
+        watch: _,
+    } = arena;
+    if !v.check_u(scopes.len() as u64) {
+        return false;
+    }
+    for scope in scopes {
+        let TypedScopeData {
+            abstract_scope:
+                AbstractScopeData {
+                    vars,
+                    implicit_vars,
+                    root_node,
+                },
+            parent,
+            module,
+            is_bottom,
+            reserved_names,
+            qualified_roots,
+            has_this_qualified,
+            view: _,
+        } = scope;
+        let non_synth_count = vars
+            .iter()
+            .filter(|(_, var)| synthetic.norm_var(**var).is_some())
+            .count();
+        if !v.check_u(non_synth_count as u64) {
+            return false;
+        }
+        for (name, &var) in vars.iter() {
+            if let Some(number) = synthetic.norm_var(var)
+                && (!v.check_js(name) || !v.check_u(number))
+            {
+                return false;
+            }
+        }
+        if !v.check_u(implicit_vars.len() as u64) {
+            return false;
+        }
+        for (&k, &var) in implicit_vars {
+            let Some(number) = synthetic.norm_var(var) else {
+                return false;
+            };
+            if !v.check_u(implicit_var_code(k)) || !v.check_u(number) {
+                return false;
+            }
+        }
+        if !env.check_node(v, *root_node)
+            || !v.check_u(parent.map_or(0, |p| p.0.get() as u64))
+            || module.is_some()
+            || !v.check_b(*is_bottom)
+            || !v.check_u(reserved_names.len() as u64)
+            || !reserved_names.iter().all(|name| v.check_js(name))
+            || !v.check_u(qualified_roots.len() as u64)
+            || !qualified_roots.iter().all(|name| v.check_js(name))
+            || !v.check_b(*has_this_qualified)
+        {
+            return false;
+        }
+    }
+    let start = synthetic.var_start as usize;
+    let k = synthetic.count() as usize;
+    if !v.check_u((vars.len() - k) as u64) {
+        return false;
+    }
+    for (i, var) in vars.iter().enumerate() {
+        if (start..start + k).contains(&i) {
+            continue;
+        }
+        let TypedVarData {
+            abstract_var:
+                AbstractVarData {
+                    name,
+                    name_node,
+                    implicit_goog_namespace_strength,
+                    input,
+                    index,
+                    scope,
+                },
+            type_,
+            marked_escaped,
+            marked_assigned_exactly_once,
+            type_inferred,
+            view: _,
+        } = var;
+        let after = i >= start + k && *scope == Some(synthetic.global);
+        let index = if after { *index - k as i32 } else { *index };
+        let number = if i < start { i } else { i - k };
+        if !v.check_flags(&[
+            name_node.is_some(),
+            *marked_escaped,
+            *marked_assigned_exactly_once,
+            *type_inferred,
+        ]) || !v.check_js(name)
+        {
+            return false;
+        }
+        if let Some(n) = name_node
+            && !env.check_node(v, *n)
+        {
+            return false;
+        }
+        let strength = match implicit_goog_namespace_strength {
+            None => 0,
+            Some(SourceKind::STRONG) => 1,
+            Some(SourceKind::WEAK) => 2,
+            Some(SourceKind::EXTERN) => 3,
+            Some(SourceKind::NON_CODE) => 4,
+        };
+        if !v.check_u(strength)
+            || !env.check_input(v, input.as_ref())
+            || !v.check_i(i64::from(index) - number as i64)
+            || !v.check_u(scope.map_or(0, |s| s.0.get() as u64))
+            || !v.check_oty(*type_)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_creator(
+    v: &mut Verifier<'_>,
+    env: &mut PreVerifyEnv<'_>,
+    creator: &TypedScopeCreator,
+) -> bool {
+    let TypedScopeCreator {
+        validator: _,
+        coding_convention: _,
+        module_map: _,
+        metadata_map: _,
+        module_import_resolver: _,
+        process_closure_primitives: _,
+        memoized,
+        reserved_names_for_scope: _,
+        functions_with_non_empty_returns: _,
+        escaped_var_names: _,
+        assigned_var_names: _,
+        unknown_type,
+        weak_imports,
+        unresolved_nodes,
+        undeclared_names_for_closure: _,
+        provided_names_from_call: _,
+        stage,
+        omit_empty_extern_stub_scopes: _,
+    } = creator;
+    if !v.check_u(memoized.len() as u64) {
+        return false;
+    }
+    for (&root, scope) in memoized {
+        if !env.check_node(v, root) || !v.check_u(scope.0.get() as u64) {
+            return false;
+        }
+    }
+    if !v.check_ty(*unknown_type)
+        || !weak_imports.is_empty()
+        || !v.check_u(unresolved_nodes.len() as u64)
+        || !unresolved_nodes.iter().all(|&n| env.check_node(v, n))
+    {
+        return false;
+    }
+    let stage_code = match stage {
+        Stage::BUILDING => 0,
+        Stage::FROZEN => 1,
+    };
+    v.check_u(stage_code)
+}
+
+fn verify_builder(
+    v: &mut Verifier<'_>,
+    env: &mut PreVerifyEnv<'_>,
+    builder: &AbstractScopeBuilder<'_>,
+) -> bool {
+    let AbstractScopeBuilder {
+        creator: _,
+        kind,
+        current_scope,
+        current_hoist_scope,
+        has_source_name,
+        input_id,
+        deferred_actions,
+        deferred_statements,
+        bundled_declarations: _,
+        typed_externs: _,
+    } = builder;
+    let kind_code = match kind {
+        ScopeBuilderKind::NormalScopeBuilder => 0,
+        ScopeBuilderKind::FunctionScopeBuilder => 1,
+        ScopeBuilderKind::ClassScopeBuilder => 2,
+    };
+    if !v.check_u(kind_code)
+        || !v.check_u(current_scope.0.get() as u64)
+        || !v.check_u(current_hoist_scope.0.get() as u64)
+        || !v.check_b(*has_source_name)
+        || !env.check_input_id(v, input_id.as_ref())
+        || !v.check_u(deferred_actions.len() as u64)
+    {
+        return false;
+    }
+    for (key, action) in deferred_actions {
+        if !env.check_node(v, *key) {
+            return false;
+        }
+        let ok = match action {
+            DeferredAction::DefineObjectLiteral(n) => v.check_u(0) && env.check_node(v, *n),
+            DeferredAction::ResolveStubDeclaration {
+                n,
+                is_extern,
+                owner_name,
+            } => {
+                v.check_u(1)
+                    && env.check_node(v, *n)
+                    && v.check_b(*is_extern)
+                    && v.check_js(owner_name)
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    v.check_u(deferred_statements.len() as u64)
+        && deferred_statements.iter().all(|&n| env.check_node(v, n))
+}
+
+fn verify_pre_state(
+    builder: &AbstractScopeBuilder<'_>,
+    compiler: &AbstractCompiler,
+    layout: &Layout,
+    synthetic: &Synthetic,
+    expected_pre: &[u8],
+) -> bool {
+    let Some(registry) = compiler.type_registry_if_present() else {
+        return false;
+    };
+    let Some(mut v) = Verifier::new(expected_pre) else {
+        return false;
+    };
+    let mut env = PreVerifyEnv::new(compiler, layout, synthetic, builder.current_scope);
+    registry.snapshot_verify(&mut v, &mut env, Some(&synthetic.entries))
+        && verify_arena(&mut v, &mut env, compiler.typed_scope_arena())
+        && verify_creator(&mut v, &mut env, builder.creator)
+        && verify_builder(&mut v, &mut env, builder)
+        && v.finish()
+}
+
+fn check_shared_names(shared_bytes: &[u8], synthetic_names: &[JsString]) -> Result<(), String> {
+    if synthetic_names.is_empty() {
+        return Ok(());
+    }
+    let Some(mut pos) = skip_string_tables(shared_bytes) else {
+        return Err("invalid shared table".into());
+    };
+    let len = read_varint(shared_bytes, &mut pos).unwrap_or(0) as usize;
+    let mut targets: Vec<u32> = synthetic_names.iter().map(name_hash).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let max_target = *targets.last().unwrap();
+    let mut hash = 0u32;
+    let mut t_idx = 0usize;
+    let mut hit = false;
+    for _ in 0..len {
+        hash += read_varint(shared_bytes, &mut pos).unwrap_or(0) as u32;
+        while t_idx < targets.len() && targets[t_idx] < hash {
+            t_idx += 1;
+        }
+        if t_idx < targets.len() && targets[t_idx] == hash {
+            hit = true;
+            break;
+        }
+        if hash >= max_target {
+            break;
+        }
+    }
+    if hit {
+        // Fallback pass to report the exact first colliding synthetic name in declaration order.
+        let mut r = Reader::new(shared_bytes);
+        let len = r.u() as usize;
+        let mut hash = 0u32;
+        let hashes: Vec<u32> = (0..len)
+            .map(|_| {
+                hash += r.u() as u32;
+                hash
+            })
+            .collect();
+        if let Some(name) = synthetic_names
+            .iter()
+            .find(|name| hashes.binary_search(&name_hash(name)).is_ok())
+        {
+            return Err(format!(
+                "a synthetic extern shares a name with the bundled externs ({name})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_non_nullable_and_queried(
+    registry: &JSTypeRegistry,
+    non_nullable_bytes: &[u8],
+    queried_bytes: &[u8],
+) -> Result<(), String> {
+    let current = registry.snapshot_non_nullable_names(registry.snapshot_name_table_global_root());
+    let mut nn = RawStringTable::parse(non_nullable_bytes).expect("non_nullable table");
+    let recorded_len = nn.u().expect("non_nullable len") as usize;
+    let mut units = Vec::new();
+    let extra_non_nullable: Option<IndexSet<JsString>> = match current {
+        None => {
+            if recorded_len > 0 {
+                return Err("a bundled non-nullable name is missing".into());
+            }
+            None
+        }
+        Some(current) => {
+            if current.len() < recorded_len {
+                return Err("a bundled non-nullable name is missing".into());
+            }
+            if current.len() == recorded_len {
+                for _ in 0..recorded_len {
+                    let key = nn.next_units(&mut units).expect("non_nullable entry");
+                    if !current.contains(&key) {
+                        return Err("a bundled non-nullable name is missing".into());
+                    }
+                }
+                None
+            } else {
+                let mut seen = vec![false; current.len()];
+                for _ in 0..recorded_len {
+                    let key = nn.next_units(&mut units).expect("non_nullable entry");
+                    let Some(idx) = current.get_index_of(&key) else {
+                        return Err("a bundled non-nullable name is missing".into());
+                    };
+                    seen[idx] = true;
+                }
+                let mut extra = IndexSet::with_capacity_and_hasher(
+                    current.len() - recorded_len,
+                    Default::default(),
+                );
+                for (idx, name) in current.iter().enumerate() {
+                    if !seen[idx] {
+                        extra.insert(name.clone());
+                    }
+                }
+                (!extra.is_empty()).then_some(extra)
+            }
+        }
+    };
+
+    if let Some(extra) = extra_non_nullable {
+        let mut qr = RawStringTable::parse(queried_bytes).expect("queried table");
+        let q_len = qr.u().expect("queried len") as usize;
+        for _ in 0..q_len {
+            let key = qr.next_units(&mut units).expect("queried entry");
+            if extra.contains(&key) {
+                return Err("a name the bundled externs use is marked non-nullable".into());
+            }
+        }
+        let fd_len = qr.u().expect("forward_declared len") as usize;
+        if fd_len > 0 && registry.snapshot_has_forward_declared_types() {
+            for _ in 0..fd_len {
+                let name = qr.next_js_unpooled().expect("forward_declared entry");
+                if registry.is_forward_declared_type(name) {
+                    return Err("a name the bundled externs use is forward declared".into());
+                }
+            }
+        }
+    } else if registry.snapshot_has_forward_declared_types() {
+        // Skip string-table decoding completely when `forward_declared` is empty (the common case).
+        let mut pos = skip_string_tables(queried_bytes).expect("queried header");
+        let q_len = read_varint(queried_bytes, &mut pos).expect("queried len") as usize;
+        for _ in 0..q_len {
+            read_varint(queried_bytes, &mut pos).expect("queried index");
+        }
+        let fd_len = read_varint(queried_bytes, &mut pos).expect("forward_declared len") as usize;
+        if fd_len > 0 {
+            let mut qr = RawStringTable::parse(queried_bytes).expect("queried table");
+            let q_len = qr.u().expect("queried len") as usize;
+            for _ in 0..q_len {
+                qr.u().expect("queried index");
+            }
+            let fd_len = qr.u().expect("forward_declared len") as usize;
+            for _ in 0..fd_len {
+                let name = qr.next_js_unpooled().expect("forward_declared entry");
+                if registry.is_forward_declared_type(name) {
+                    return Err("a name the bundled externs use is forward declared".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the data applies to this compile (see the module comment), cheapest checks first.
 fn check(
     builder: &AbstractScopeBuilder<'_>,
@@ -1879,9 +2482,10 @@ fn check(
     data: &Data,
     layout: &mut Layout,
     synthetic: &Synthetic,
+    verify_pre: bool,
 ) -> Result<(), String> {
     let recorded = data.recorded_layout();
-    layout.matches(&recorded)?;
+    layout.matches(recorded)?;
     if !is_default_convention(compiler.get_coding_convention())
         || !is_default_convention(&*builder.creator.coding_convention)
     {
@@ -1896,79 +2500,47 @@ fn check(
     // The synthetic externs declare names the bundled externs do not (VarCheck declares only
     // names nothing declares): their places among the global declarations and global this
     // properties do not depend on which came first.
+    check_shared_names(data.shared, &synthetic.names)?;
+    // The state before the segment: verify structurally directly against `data.pre` on the happy
+    // path, falling back to `encode_state(..., Writer::with_labels())` only on mismatch (or in
+    // `CLOSURE_RS_TYPED_EXTERNS=verify` to cross-check exact agreement).
     {
-        let mut r = Reader::new(data.shared);
-        let len = r.u() as usize;
-        let mut hash = 0u32;
-        let hashes: Vec<u32> = (0..len)
-            .map(|_| {
-                hash += r.u() as u32;
-                hash
-            })
-            .collect();
-        if let Some(name) = synthetic
-            .names
-            .iter()
-            .find(|name| hashes.binary_search(&name_hash(name)).is_ok())
-        {
-            return Err(format!(
-                "a synthetic extern shares a name with the bundled externs ({name})"
-            ));
+        let fast_ok = verify_pre_state(builder, compiler, layout, synthetic, data.pre);
+        if !fast_ok || verify_pre {
+            let mut env = Env::encoding(compiler, layout, synthetic, builder.current_scope);
+            let mut w = Writer::with_labels();
+            let encoded = encode_state(builder, compiler, &mut env, &mut w);
+            if verify_pre {
+                let exact_ok = encoded.as_ref().is_ok_and(|()| w.bytes() == data.pre);
+                assert_eq!(
+                    fast_ok, exact_ok,
+                    "CLOSURE_RS_TYPED_EXTERNS=verify: structural pre-state verifier disagreed with encode_state"
+                );
+            }
+            encoded.map_err(|e| format!("the state before the bundled externs: {}", e.0))?;
+            let pre = w.bytes();
+            if pre != data.pre {
+                let header = pre.len() - w.body_len();
+                let at = pre
+                    .iter()
+                    .zip(data.pre.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(pre.len().min(data.pre.len()));
+                let label = at
+                    .checked_sub(header)
+                    .and_then(|offset| w.label_at(offset))
+                    .unwrap_or("the string tables");
+                return Err(format!(
+                    "the state before the bundled externs differs ({label})"
+                ));
+            }
         }
     }
-    // The state before the segment.
-    {
-        let mut env = Env::encoding(compiler, layout, synthetic, builder.current_scope);
-        let mut w = Writer::with_labels();
-        encode_state(builder, compiler, &mut env, &mut w)
-            .map_err(|e| format!("the state before the bundled externs: {}", e.0))?;
-        let pre = w.bytes();
-        if pre != data.pre {
-            let header = pre.len() - w.body_len();
-            let at = pre
-                .iter()
-                .zip(data.pre.iter())
-                .position(|(a, b)| a != b)
-                .unwrap_or(pre.len().min(data.pre.len()));
-            let label = at
-                .checked_sub(header)
-                .and_then(|offset| w.label_at(offset))
-                .unwrap_or("the string tables");
-            return Err(format!(
-                "the state before the bundled externs differs ({label})"
-            ));
-        }
-    }
-    // The names marked non-nullable that the segment asks about.
-    let mut r = Reader::new(data.non_nullable);
-    let recorded_names = read_string_set(&mut r);
-    let current = registry.snapshot_non_nullable_names(registry.snapshot_name_table_global_root());
-    if recorded_names
-        .iter()
-        .any(|name| !current.is_some_and(|c| c.contains(name)))
-    {
-        return Err("a bundled non-nullable name is missing".into());
-    }
-    let mut r = Reader::new(data.queried);
-    let queried = read_string_set(&mut r);
-    let forward_declared = read_string_set(&mut r);
-    if let Some(current) = current
-        && current.len() > recorded_names.len()
-        && current
-            .iter()
-            .any(|name| !recorded_names.contains(name) && queried.contains(name))
-    {
-        return Err("a name the bundled externs use is marked non-nullable".into());
-    }
-    if forward_declared
-        .iter()
-        .any(|name| registry.is_forward_declared_type(name.clone()))
-    {
-        return Err("a name the bundled externs use is forward declared".into());
-    }
+    // The names marked non-nullable and forward-declared that the segment asks about.
+    check_non_nullable_and_queried(registry, data.non_nullable, data.queried)?;
     // Last, the digests of the node state the segment reads.
     layout.compute_digests(compiler);
-    layout.digests_match(&recorded)
+    layout.digests_match(recorded)
 }
 
 /// Replaces the state before the segment with the state after it.
@@ -2031,7 +2603,7 @@ fn restore(
     let count = read_new_nodes(&mut r, compiler);
     layout.set_new_nodes(count);
     let layout = &*layout;
-    let mut env = Env::new(compiler, layout, synthetic, builder.current_scope);
+    let mut env = Env::decoding(compiler, layout, synthetic, builder.current_scope);
     env.report = Some(crate::function_type_builder::get_compiler_report_fn(
         compiler,
     ));

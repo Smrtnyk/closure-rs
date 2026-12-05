@@ -94,21 +94,35 @@ pub mod snapshot;
 
 pub trait ForwardDeclaredTypeSet: Send + Sync {
     fn contains(&self, name: &JsString) -> bool;
+    /// Rust-only (performance divergence): whether the set is known to be empty. Conservatively
+    /// defaults to `false` for custom implementations (e.g. `all_types` sets).
+    fn is_empty(&self) -> bool {
+        false
+    }
 }
 impl ForwardDeclaredTypeSet for IndexSet<JsString> {
     fn contains(&self, name: &JsString) -> bool {
         IndexSet::contains(self, name)
+    }
+    fn is_empty(&self) -> bool {
+        IndexSet::is_empty(self)
     }
 }
 impl ForwardDeclaredTypeSet for LookupSet<JsString> {
     fn contains(&self, name: &JsString) -> bool {
         LookupSet::contains(self, name)
     }
+    fn is_empty(&self) -> bool {
+        LookupSet::is_empty(self)
+    }
 }
 /// A set its owner keeps changing (Java's `LinkedHashSet` shared with the registry).
 impl<T: ForwardDeclaredTypeSet + Send> ForwardDeclaredTypeSet for Mutex<T> {
     fn contains(&self, name: &JsString) -> bool {
         self.lock().unwrap().contains(name)
+    }
+    fn is_empty(&self) -> bool {
+        self.lock().unwrap().is_empty()
     }
 }
 pub struct JSTypeRegistry {

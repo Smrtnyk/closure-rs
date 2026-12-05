@@ -25,15 +25,20 @@ use crate::closure_coding_convention::matches_qualified_name_pattern;
 use crate::compiler_input::CompilerInput;
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;
+use crate::js_chunk::JSChunk;
+use crate::js_chunk_graph::JSChunkGraph;
 use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
+use crate::parallel_parse::{
+    parallel_thread_count, parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed,
+};
 use crate::scope::ScopeId;
 use crate::source_file::bundled_script::BundledScript;
 use crate::syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator};
 use crate::type_validator::TypeValidator;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexSet, LookupMap, LookupSet};
 use closure_rhino::ir::IR;
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::SnapshotUse;
@@ -42,8 +47,27 @@ use closure_rhino::static_source_file::SourceKind;
 use closure_rhino::token::Token;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarCheckParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// Rust-only (performance divergence): `CLOSURE_RS_VARCHECK_PARALLEL=off` uses serial
+/// `NodeTraversal` + `SyntacticScopeCreator`; `=verify` runs both the `&Ast` scope-free worker
+/// path and serial `NodeTraversal` and asserts identical diagnostics and synthesized externs.
+static VARCHECK_PARALLEL_MODE: LazyLock<VarCheckParallelMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_VARCHECK_PARALLEL").as_deref() {
+            Ok("off") => VarCheckParallelMode::Off,
+            Ok("verify") => VarCheckParallelMode::Verify,
+            _ => VarCheckParallelMode::On,
+        },
+    );
 
 // port: VarCheck#UNDEFINED_VAR_ERROR
 pub static UNDEFINED_VAR_ERROR: DiagnosticType =
@@ -162,6 +186,14 @@ pub struct VarCheck {
     strict_extern_check: bool,
 
     dup_handler: Option<RedeclarationCheckHandler>,
+
+    /// Rust-only (performance divergence): suppresses `REQUIRED_SYMBOLS` insertion when
+    /// traversing `externs` separately before parallel `root` checking.
+    skip_required_symbols_on_exit: bool,
+
+    /// Rust-only (`CLOSURE_RS_VARCHECK_PARALLEL=verify`): logs serial `check_name` events on
+    /// `root` to assert exact parity with the parallel `&Ast` worker path.
+    verify_events: Option<Vec<VarCheckEvent>>,
 }
 
 impl VarCheck {
@@ -184,6 +216,8 @@ impl VarCheck {
             validity_check,
             strict_extern_check,
             dup_handler: None,
+            skip_required_symbols_on_exit: false,
+            verify_events: None,
         }
     }
 
@@ -256,6 +290,13 @@ impl VarCheck {
                 return;
             }
 
+            if let Some(log) = &mut self.verify_events {
+                let script_is_extern = t.get_input().is_some_and(|i| i.is_extern());
+                log.push(VarCheckEvent::UndeclaredRef {
+                    node: n,
+                    script_is_extern,
+                });
+            }
             self.handle_undeclared_variable_ref(t, n);
             let compiler = t.get_compiler();
             let global_scope = scope.get_global_scope(compiler);
@@ -270,6 +311,13 @@ impl VarCheck {
             && var.get_implicit_goog_namespace_strength(compiler) == SourceKind::WEAK
             && Self::strength_of(compiler, n) == SourceKind::STRONG
         {
+            if let Some(log) = &mut self.verify_events {
+                let script_is_extern = t.get_input().is_some_and(|i| i.is_extern());
+                log.push(VarCheckEvent::WeakGoogRef {
+                    node: n,
+                    script_is_extern,
+                });
+            }
             // This use will be retained but its definition will be deleted.
             self.handle_undeclared_variable_ref(t, n);
             return;
@@ -298,12 +346,26 @@ impl VarCheck {
             && var_chunk != curr_chunk
             && let (Some(var_chunk), Some(curr_chunk)) = (var_chunk, curr_chunk)
         {
+            let chunk_graph = t.get_compiler().get_chunk_graph().unwrap();
+            let curr_depends_on_var = chunk_graph.depends_on(&curr_chunk, &var_chunk);
+            if let Some(log) = &mut self.verify_events
+                && (var_chunk.is_weak() || !curr_depends_on_var)
+            {
+                let in_global_scope = scope.is_global(t.get_compiler());
+                let script_is_extern = t.get_input().is_some_and(|i| i.is_extern());
+                log.push(VarCheckEvent::CrossChunkIssue {
+                    node: n,
+                    curr_chunk: curr_chunk.clone(),
+                    var_chunk: var_chunk.clone(),
+                    in_global_scope,
+                    script_is_extern,
+                });
+            }
             if var_chunk.is_weak() {
                 self.handle_undeclared_variable_ref(t, n);
             }
 
             let chunk_graph = t.get_compiler().get_chunk_graph().unwrap();
-            let curr_depends_on_var = chunk_graph.depends_on(&curr_chunk, &var_chunk);
             // Read here, where Java reads it, because the report below needs the traversal.
             let var_depends_on_curr = chunk_graph.depends_on(&var_chunk, &curr_chunk);
             if curr_depends_on_var {
@@ -481,9 +543,38 @@ impl VarCheck {
 impl CompilerPass for VarCheck {
     // port: VarCheck#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
-        if self.validity_check && try_parallel_validity_check(compiler, externs, root) {
+        let mode = *VARCHECK_PARALLEL_MODE;
+        if self.validity_check {
+            if mode != VarCheckParallelMode::Off
+                && try_parallel_validity_check(
+                    compiler,
+                    externs,
+                    root,
+                    mode == VarCheckParallelMode::Verify,
+                )
+                && mode != VarCheckParallelMode::Verify
+            {
+                return;
+            }
+            self.process_serial(compiler, externs, root);
             return;
         }
+        if mode != VarCheckParallelMode::Off
+            && self.try_process_normal_parallel(
+                compiler,
+                externs,
+                root,
+                mode == VarCheckParallelMode::Verify,
+            )
+        {
+            return;
+        }
+        self.process_serial(compiler, externs, root);
+    }
+}
+
+impl VarCheck {
+    fn process_serial(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         let mut scope_creator = self.create_scope_creator();
 
         // Don't run externs-checking in sanity check mode. Normalization will
@@ -516,26 +607,970 @@ impl CompilerPass for VarCheck {
             dup_handler.remove_duplicates(compiler);
         }
     }
+
+    fn emit_undeclared_variable_ref(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+        script_is_extern: bool,
+    ) {
+        check_state!(n.is_name(compiler));
+        let var_name = n.get_string(compiler);
+        if n.get_parent(compiler).unwrap().is_type_of(compiler) {
+            // `typeof` is used for existence checks.
+        } else if var_name == JSCOMP_CLOSURE_UNAWARE_CODE_SHADOW_HOST_NAME {
+            // Compiler internal, we just create an extern for it.
+        } else if self.strict_extern_check && script_is_extern {
+            // The extern checks are stricter, don't report a second error.
+        } else {
+            let error = JSError::make(compiler, n, &UNDEFINED_VAR_ERROR, &[&var_name.to_string()]);
+            compiler.report(error);
+        }
+
+        if !self.undefined_names_from_externs.contains(&var_name) {
+            Self::create_synthesized_extern_var(
+                compiler, var_name, /* is_from_undefined_code_ref= */ true,
+            );
+        }
+    }
+
+    /// Rust-only (performance divergence): runs normal `VarCheck` (`validity_check == false`) by
+    /// keeping `NameRefInExternsCheck`, global scope creation, and `externs` traversal serial
+    /// (preserving bundled-extern skips and global redeclaration checks), then checking `root` on
+    /// read-only `&Ast` workers without allocating arena `SyntacticScope`/`VarId` objects.
+    fn try_process_normal_parallel(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+        verify: bool,
+    ) -> bool {
+        let Some(global_root) = externs
+            .get_parent(compiler)
+            .filter(|&p| root.get_parent(compiler) == Some(p))
+        else {
+            return false;
+        };
+
+        let mut scope_creator = self.create_scope_creator();
+
+        // 1. Run `NameRefInExternsCheck` serially on `externs` (already skips bundled externs).
+        {
+            let mut name_ref_in_externs_check = NameRefInExternsCheck {
+                undefined_names_from_externs: &mut self.undefined_names_from_externs,
+            };
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut name_ref_in_externs_check)
+                .set_scope_creator(&mut scope_creator)
+                .traverse(externs);
+        }
+
+        // 2. Build `global_scope` serially over `global_root` (runs `RedeclarationCheckHandler`
+        // for all global declarations across `externs` and `root` in exact order).
+        let global_scope = scope_creator.create_scope(compiler, global_root, None);
+
+        // 3. Traverse `externs` serially under `global_scope` (suppressing `REQUIRED_SYMBOLS`
+        // until after `root` finishes).
+        self.skip_required_symbols_on_exit = true;
+        NodeTraversal::builder()
+            .set_compiler(compiler)
+            .set_callback(&mut *self)
+            .set_scope_creator(&mut scope_creator)
+            .traverse_with_scope(externs, global_scope);
+        self.skip_required_symbols_on_exit = false;
+
+        // 4. Snapshot read-only global variable table from `global_scope` (after `externs` may
+        // have synthesized undeclared globals).
+        let mut global_vars: LookupMap<JsString, GlobalVarMeta> = LookupMap::default();
+        for v in global_scope.get_var_iterable(compiler) {
+            let name = v.get_name(compiler);
+            let is_weak_implicit_goog = v.is_implicit_goog_namespace(compiler)
+                && v.get_implicit_goog_namespace_strength(compiler) == SourceKind::WEAK;
+            let input = v.input_ref(compiler).cloned();
+            let chunk = input.as_ref().and_then(CompilerInput::get_chunk);
+            global_vars.insert(
+                name,
+                GlobalVarMeta {
+                    is_weak_implicit_goog,
+                    input,
+                    chunk,
+                },
+            );
+        }
+
+        // 5. Partition `root` scripts and split giant IIFEs into work units.
+        let mut scripts: Vec<ScriptWorkMeta> = Vec::new();
+        let mut headers: Vec<Arc<IifeVarCheckHeader>> = Vec::new();
+        let mut units: Vec<NormalCheckUnit> = Vec::new();
+        let mut stmts: Vec<NodeId> = Vec::new();
+        let mut fallback_script: Vec<bool> = Vec::new();
+
+        let mut code_child = root.get_first_child(compiler);
+        while let Some(child) = code_child {
+            let script_idx = scripts.len();
+            let input_id = if child.is_script(compiler) {
+                child.get_input_id(compiler)
+            } else {
+                NodeUtil::get_input_id(compiler, child)
+            };
+            let input = input_id
+                .as_deref()
+                .and_then(|id| compiler.get_input(id))
+                .cloned();
+            let chunk = input.as_ref().and_then(CompilerInput::get_chunk);
+            let is_extern = input.as_ref().is_some_and(CompilerInput::is_extern);
+            scripts.push(ScriptWorkMeta {
+                node: child,
+                input,
+                chunk,
+                is_extern,
+            });
+            fallback_script.push(false);
+
+            let ast = &compiler.ast;
+            if child.is_script(ast)
+                && let Some(first) = child.get_first_child(ast)
+                && !first.is_module_body(ast)
+            {
+                if !push_normal_script_units(
+                    ast,
+                    script_idx,
+                    child,
+                    first,
+                    true,
+                    &mut headers,
+                    &mut stmts,
+                    &mut units,
+                ) {
+                    fallback_script[script_idx] = true;
+                }
+            } else {
+                units.push(NormalCheckUnit {
+                    script_idx,
+                    kind: NormalUnitKind::Subtree(child, Some(root)),
+                });
+            }
+            code_child = child.get_next(compiler);
+        }
+
+        let ast = &compiler.ast;
+        let chunk_graph = compiler.get_chunk_graph();
+        let strict_extern_check = self.strict_extern_check;
+        let threads = if verify {
+            parallel_thread_count(units.len(), 1, 8).max(1)
+        } else {
+            parallel_thread_count_for_chars(
+                units.len(),
+                2,
+                root_source_chars(ast, root),
+                500_000,
+                8,
+            )
+        };
+
+        let mut per_unit: Vec<Option<Vec<VarCheckEvent>>> =
+            (0..units.len()).map(|_| None).collect();
+        if !units.is_empty() {
+            if threads < 2 || units.len() < 2 {
+                let mut checker = NormalVarChecker::new(
+                    &global_vars,
+                    chunk_graph,
+                    strict_extern_check,
+                    &headers,
+                    &stmts,
+                );
+                for (idx, unit) in units.iter().enumerate() {
+                    if fallback_script[unit.script_idx] {
+                        continue;
+                    }
+                    let meta = &scripts[unit.script_idx];
+                    match checker.check_unit(ast, unit, meta) {
+                        Ok(events) => {
+                            if !events.is_empty() {
+                                per_unit[idx] = Some(events);
+                            }
+                        }
+                        Err(()) => fallback_script[unit.script_idx] = true,
+                    }
+                }
+            } else {
+                let global_vars_ref = &global_vars;
+                let headers_ref = &headers;
+                let stmts_ref = &stmts;
+                let scripts_ref = &scripts;
+                let fallback_ref = &fallback_script;
+                let batches = run_scoped_indexed("closure-varcheck", threads, &units, |_, unit| {
+                    if fallback_ref[unit.script_idx] {
+                        return None;
+                    }
+                    let mut checker = NormalVarChecker::new(
+                        global_vars_ref,
+                        chunk_graph,
+                        strict_extern_check,
+                        headers_ref,
+                        stmts_ref,
+                    );
+                    let meta = &scripts_ref[unit.script_idx];
+                    Some((unit.script_idx, checker.check_unit(ast, unit, meta)))
+                });
+                for batch in batches {
+                    for (idx, (script_idx, res)) in batch {
+                        match res {
+                            Ok(events) => {
+                                if !events.is_empty() {
+                                    per_unit[idx] = Some(events);
+                                }
+                            }
+                            Err(()) => fallback_script[script_idx] = true,
+                        }
+                    }
+                }
+            }
+        }
+
+        if verify {
+            let all_parallel = fallback_script.iter().all(|&f| !f);
+            let mut expected_events = Vec::new();
+            if all_parallel {
+                let mut newly_declared: LookupSet<JsString> = LookupSet::default();
+                for evs in per_unit.into_iter().flatten() {
+                    for ev in evs {
+                        if let VarCheckEvent::UndeclaredRef { node, .. } = &ev {
+                            let name = node.get_string_ref(&compiler.ast);
+                            if newly_declared.contains(name) {
+                                continue;
+                            }
+                            newly_declared.insert(name.clone());
+                        }
+                        expected_events.push(ev);
+                    }
+                }
+            }
+            self.verify_events = Some(Vec::new());
+            NodeTraversal::builder()
+                .set_compiler(compiler)
+                .set_callback(&mut *self)
+                .set_scope_creator(&mut scope_creator)
+                .traverse_with_scope(root, global_scope);
+            let actual_events = self.verify_events.take().unwrap_or_default();
+            if all_parallel {
+                assert_eq!(
+                    expected_events,
+                    actual_events,
+                    "CLOSURE_RS_VARCHECK_PARALLEL=verify: event mismatch (parallel={}, serial={})",
+                    expected_events.len(),
+                    actual_events.len()
+                );
+            }
+        } else {
+            // 6. Replay events and run any fallback scripts serially in exact script/unit order.
+            let mut cursor = 0usize;
+            for (script_idx, meta) in scripts.iter().enumerate() {
+                let start = cursor;
+                while cursor < units.len() && units[cursor].script_idx == script_idx {
+                    cursor += 1;
+                }
+                if fallback_script[script_idx] {
+                    self.skip_required_symbols_on_exit = true;
+                    NodeTraversal::builder()
+                        .set_compiler(compiler)
+                        .set_callback(&mut *self)
+                        .set_scope_creator(&mut scope_creator)
+                        .traverse_with_scope(meta.node, global_scope);
+                    self.skip_required_symbols_on_exit = false;
+                    continue;
+                }
+                for events in per_unit[start..cursor].iter().flatten() {
+                    for ev in events {
+                        match ev {
+                            VarCheckEvent::UndeclaredRef {
+                                node,
+                                script_is_extern,
+                            } => {
+                                let name = node.get_string(compiler);
+                                if global_scope.get_var(compiler, name.clone()).is_some() {
+                                    continue;
+                                }
+                                self.emit_undeclared_variable_ref(
+                                    compiler,
+                                    *node,
+                                    *script_is_extern,
+                                );
+                                let input = compiler.get_synthesized_externs_input().clone();
+                                global_scope.declare(compiler, name, *node, Some(input));
+                            }
+                            VarCheckEvent::WeakGoogRef {
+                                node,
+                                script_is_extern,
+                            } => {
+                                self.emit_undeclared_variable_ref(
+                                    compiler,
+                                    *node,
+                                    *script_is_extern,
+                                );
+                            }
+                            VarCheckEvent::CrossChunkIssue {
+                                node,
+                                curr_chunk,
+                                var_chunk,
+                                in_global_scope,
+                                script_is_extern,
+                            } => {
+                                if var_chunk.is_weak() {
+                                    self.emit_undeclared_variable_ref(
+                                        compiler,
+                                        *node,
+                                        *script_is_extern,
+                                    );
+                                }
+                                let cg = compiler.get_chunk_graph().unwrap();
+                                let curr_depends_on_var = cg.depends_on(curr_chunk, var_chunk);
+                                let var_depends_on_curr = cg.depends_on(var_chunk, curr_chunk);
+                                if !curr_depends_on_var {
+                                    let var_name = node.get_string_ref(compiler).to_string();
+                                    let args = [
+                                        curr_chunk.get_name(),
+                                        var_chunk.get_name(),
+                                        var_name.clone(),
+                                    ];
+                                    let arg_refs: Vec<&str> =
+                                        args.iter().map(String::as_str).collect();
+                                    let diag = if *in_global_scope {
+                                        if var_depends_on_curr {
+                                            &VIOLATED_CHUNK_DEP_ERROR
+                                        } else {
+                                            &MISSING_CHUNK_DEP_ERROR
+                                        }
+                                    } else {
+                                        &STRICT_CHUNK_DEP_ERROR
+                                    };
+                                    let error = JSError::make(compiler, *node, diag, &arg_refs);
+                                    compiler.report(error);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Match `VarCheck::exit_scope` on global scope: add missing `REQUIRED_SYMBOLS`.
+            for required_symbol in REQUIRED_SYMBOLS {
+                if global_scope.get_var(compiler, required_symbol).is_none() {
+                    self.undefined_names_from_externs
+                        .insert(JsString::from(required_symbol));
+                }
+            }
+        }
+
+        // 8. Synthesize externs for `undefined_names_from_externs` and remove duplicate extern
+        // namespaces, identical to `VarCheck::process`.
+        for var_name in self.undefined_names_from_externs.clone() {
+            Self::create_synthesized_extern_var(
+                compiler, var_name, /* is_from_undefined_code_ref= */ false,
+            );
+        }
+
+        if let Some(dup_handler) = &self.dup_handler {
+            dup_handler.remove_duplicates(compiler);
+        }
+        true
+    }
 }
 
 const IMPLICIT_ARGUMENTS: u8 = 1 << 0;
 const IMPLICIT_THIS_SUPER: u8 = 1 << 1;
 const IMPLICIT_EXPORTS: u8 = 1 << 2;
 
-enum ValidityUnit {
+const VARCHECK_STMT_CHUNK: usize = 64;
+const VARCHECK_IIFE_MIN_STMTS: usize = 64;
+const LOCAL_DECL_LINEAR_LIMIT: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VarCheckEvent {
+    UndeclaredRef {
+        node: NodeId,
+        script_is_extern: bool,
+    },
+    WeakGoogRef {
+        node: NodeId,
+        script_is_extern: bool,
+    },
+    CrossChunkIssue {
+        node: NodeId,
+        curr_chunk: JSChunk,
+        var_chunk: JSChunk,
+        in_global_scope: bool,
+        script_is_extern: bool,
+    },
+}
+
+struct GlobalVarMeta {
+    is_weak_implicit_goog: bool,
+    input: Option<CompilerInput>,
+    chunk: Option<JSChunk>,
+}
+
+struct ScriptWorkMeta {
+    node: NodeId,
+    input: Option<CompilerInput>,
+    chunk: Option<JSChunk>,
+    is_extern: bool,
+}
+
+struct IifeVarCheckHeader {
+    locals: LookupSet<JsString>,
+    implicit_mask: u8,
+}
+
+enum NormalUnitKind {
     Subtree(NodeId, Option<NodeId>),
     StmtSlice(NodeId, usize, usize),
+    IifeBodySlice {
+        header_idx: usize,
+        body: NodeId,
+        start: usize,
+        end: usize,
+    },
+    PostVisitName(NodeId, Option<NodeId>),
+}
+
+struct NormalCheckUnit {
+    script_idx: usize,
+    kind: NormalUnitKind,
+}
+
+fn varcheck_callee_iife_fn(ast: &Ast, callee: NodeId) -> Option<NodeId> {
+    if callee.is_function(ast) {
+        Some(callee)
+    } else if callee.is_get_prop(ast) {
+        let prop = callee.get_string_ref(ast);
+        if prop == "call" || prop == "apply" {
+            callee.get_first_child(ast).filter(|r| r.is_function(ast))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Checks if `fn_node` is a function expression with plain `NAME` parameters (none named
+/// `"arguments"`) and a `BLOCK` body with more than `VARCHECK_IIFE_MIN_STMTS` statements.
+fn is_splittable_varcheck_iife_fn(ast: &Ast, fn_node: NodeId) -> Option<NodeId> {
+    if !fn_node.is_function(ast) || !NodeUtil::is_function_expression(ast, fn_node) {
+        return None;
+    }
+    let fn_name = fn_node.get_first_child(ast)?;
+    let params = fn_name.get_next(ast)?;
+    let body = params.get_next(ast)?;
+    if !params.is_param_list(ast) || !body.is_block(ast) {
+        return None;
+    }
+    let mut p = params.get_first_child(ast);
+    while let Some(param) = p {
+        if !param.is_name(ast) || param.has_children(ast) {
+            return None;
+        }
+        let s = param.string_payload(ast)?;
+        if s.is_empty() || *s == ARGUMENTS {
+            return None;
+        }
+        p = param.get_next(ast);
+    }
+    let mut count = 0usize;
+    let mut c = body.get_first_child(ast);
+    while let Some(st) = c {
+        count += 1;
+        if count > VARCHECK_IIFE_MIN_STMTS {
+            return Some(body);
+        }
+        c = st.get_next(ast);
+    }
+    None
+}
+
+/// Unwraps a top-level IIFE call statement for `VarCheck` splitting.
+/// Returns `(call, assign_lhs, var_name_post)`.
+fn unwrap_varcheck_iife_stmt(
+    ast: &Ast,
+    stmt: NodeId,
+) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+    let (expr, var_name_post) = match stmt.get_token(ast) {
+        Token::EXPR_RESULT => (stmt.get_first_child(ast)?, None),
+        Token::VAR => {
+            if !stmt.has_one_child(ast) {
+                return None;
+            }
+            let name = stmt.get_first_child(ast)?;
+            if !name.is_name(ast) {
+                return None;
+            }
+            (name.get_first_child(ast)?, Some(name))
+        }
+        _ => return None,
+    };
+    let mut cur = expr;
+    let mut assign_lhs = None;
+    for _ in 0..3 {
+        match cur.get_token(ast) {
+            Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
+                cur = cur.get_first_child(ast)?;
+            }
+            Token::ASSIGN => {
+                if assign_lhs.is_some() {
+                    return None;
+                }
+                assign_lhs = cur.get_first_child(ast);
+                cur = cur.get_last_child(ast)?;
+            }
+            Token::CALL => {
+                let callee = cur.get_first_child(ast)?;
+                let has_large = varcheck_callee_iife_fn(ast, callee)
+                    .and_then(|f| is_splittable_varcheck_iife_fn(ast, f))
+                    .is_some()
+                    || {
+                        let mut arg = callee.get_next(ast);
+                        let mut found = false;
+                        while let Some(a) = arg {
+                            if is_splittable_varcheck_iife_fn(ast, a).is_some() {
+                                found = true;
+                                break;
+                            }
+                            arg = a.get_next(ast);
+                        }
+                        found
+                    };
+                return has_large.then_some((cur, assign_lhs, var_name_post));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn build_iife_varcheck_header(
+    ast: &Ast,
+    fn_node: NodeId,
+    body: NodeId,
+    check_redecls: bool,
+) -> Option<IifeVarCheckHeader> {
+    let fn_name = fn_node.get_first_child(ast)?;
+    let params = fn_name.get_next(ast)?;
+    let is_arrow = fn_node.is_arrow_function(ast);
+    let mut locals: LookupSet<JsString> = LookupSet::default();
+    let mut param_names: LookupSet<&JsString> = LookupSet::default();
+    let mut p = params.get_first_child(ast);
+    while let Some(param) = p {
+        let s = param.string_payload(ast)?;
+        param_names.insert(s);
+        locals.insert(s.clone());
+        p = param.get_next(ast);
+    }
+    if let Some(s) = fn_name.string_payload(ast)
+        && !s.is_empty()
+    {
+        if check_redecls && *s == ARGUMENTS {
+            return None;
+        }
+        locals.insert(s.clone());
+    }
+    let mut body_decls: LookupMap<&JsString, (Token, NodeId)> = LookupMap::default();
+    let ok = scan_iife_body_decls(
+        ast,
+        body,
+        body,
+        true,
+        true,
+        check_redecls,
+        is_arrow,
+        &param_names,
+        &mut body_decls,
+        &mut locals,
+    );
+    if !ok {
+        return None;
+    }
+    let implicit_mask = if is_arrow {
+        0
+    } else {
+        IMPLICIT_ARGUMENTS | IMPLICIT_THIS_SUPER
+    };
+    Some(IifeVarCheckHeader {
+        locals,
+        implicit_mask,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn declare_iife_body_var<'a>(
+    ast: &'a Ast,
+    name_node: NodeId,
+    check_redecls: bool,
+    is_arrow: bool,
+    param_names: &LookupSet<&'a JsString>,
+    body_decls: &mut LookupMap<&'a JsString, (Token, NodeId)>,
+    locals: &mut LookupSet<JsString>,
+) -> bool {
+    let Some(name) = name_node.string_payload(ast) else {
+        return false;
+    };
+    if !check_redecls {
+        locals.insert(name.clone());
+        return true;
+    }
+    let decl_tok = if name_node.is_import_star(ast) {
+        Token::IMPORT
+    } else {
+        NodeUtil::get_declaring_parent(ast, name_node).get_token(ast)
+    };
+    if let Some(&(existing_tok, existing_node)) = body_decls.get(name) {
+        if existing_node == name_node {
+            return true;
+        }
+        if matches!(decl_tok, Token::CLASS | Token::CONST | Token::LET)
+            || matches!(existing_tok, Token::CLASS | Token::CONST | Token::LET)
+            || (existing_tok == Token::FUNCTION && decl_tok == Token::FUNCTION)
+        {
+            return false;
+        }
+        return true;
+    }
+    if *name == ARGUMENTS {
+        if is_arrow
+            || matches!(decl_tok, Token::CLASS | Token::CONST | Token::LET)
+            || !(NodeUtil::is_name_declaration(ast, name_node.get_parent(ast))
+                && name_node.is_name(ast))
+        {
+            return false;
+        }
+        return true;
+    }
+    if param_names.contains(name) {
+        if matches!(decl_tok, Token::CLASS | Token::CONST | Token::LET) {
+            return false;
+        }
+        return true;
+    }
+    body_decls.insert(name, (decl_tok, name_node));
+    locals.insert(name.clone());
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_iife_body_decls<'a>(
+    ast: &'a Ast,
+    scope_root: NodeId,
+    n: NodeId,
+    hoist: bool,
+    block: bool,
+    check_redecls: bool,
+    is_arrow: bool,
+    param_names: &LookupSet<&'a JsString>,
+    body_decls: &mut LookupMap<&'a JsString, (Token, NodeId)>,
+    locals: &mut LookupSet<JsString>,
+) -> bool {
+    let mut declare_lhs = |target: NodeId| -> bool {
+        let mut valid = true;
+        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, target, &mut |lhs| {
+            if !valid {
+                return;
+            }
+            if !(lhs.is_name(ast) || lhs.is_import_star(ast)) {
+                valid = false;
+                return;
+            }
+            if !declare_iife_body_var(
+                ast,
+                lhs,
+                check_redecls,
+                is_arrow,
+                param_names,
+                body_decls,
+                locals,
+            ) {
+                valid = false;
+            }
+        });
+        valid
+    };
+    match n.get_token(ast) {
+        Token::VAR => {
+            if hoist && !declare_lhs(n) {
+                return false;
+            }
+            return true;
+        }
+        Token::LET | Token::CONST => {
+            if block && !declare_lhs(n) {
+                return false;
+            }
+            return true;
+        }
+        Token::IMPORT => {
+            if !hoist {
+                return false;
+            }
+            return declare_lhs(n);
+        }
+        Token::EXPORT => {
+            let Some(decl) = n.get_first_child(ast) else {
+                return false;
+            };
+            return scan_iife_body_decls(
+                ast,
+                scope_root,
+                decl,
+                hoist,
+                block,
+                check_redecls,
+                is_arrow,
+                param_names,
+                body_decls,
+                locals,
+            );
+        }
+        Token::FUNCTION => {
+            if NodeUtil::is_function_expression(ast, n) || !block {
+                return true;
+            }
+            let Some(fn_name) = n.get_first_child(ast) else {
+                return false;
+            };
+            let Some(s) = fn_name.string_payload(ast) else {
+                return false;
+            };
+            if !s.is_empty()
+                && !declare_iife_body_var(
+                    ast,
+                    fn_name,
+                    check_redecls,
+                    is_arrow,
+                    param_names,
+                    body_decls,
+                    locals,
+                )
+            {
+                return false;
+            }
+            return true;
+        }
+        Token::CLASS => {
+            if NodeUtil::is_class_expression(ast, n) || !block {
+                return true;
+            }
+            let Some(class_name) = n.get_first_child(ast) else {
+                return false;
+            };
+            let Some(s) = class_name.string_payload(ast) else {
+                return false;
+            };
+            if !s.is_empty()
+                && !declare_iife_body_var(
+                    ast,
+                    class_name,
+                    check_redecls,
+                    is_arrow,
+                    param_names,
+                    body_decls,
+                    locals,
+                )
+            {
+                return false;
+            }
+            return true;
+        }
+        Token::CATCH => {
+            if !n.has_two_children(ast) {
+                return false;
+            }
+            if block && !declare_lhs(n) {
+                return false;
+            }
+            let Some(catch_block) = n.get_second_child(ast) else {
+                return false;
+            };
+            return scan_iife_body_decls(
+                ast,
+                scope_root,
+                catch_block,
+                hoist,
+                block,
+                check_redecls,
+                is_arrow,
+                param_names,
+                body_decls,
+                locals,
+            );
+        }
+        Token::MODULE_BODY if n != scope_root => return false,
+        _ => {}
+    }
+    let is_block_start = block && n == scope_root;
+    let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+    if entering_new_block && !hoist {
+        return true;
+    }
+    if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+        let child_block = if entering_new_block { false } else { block };
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if !scan_iife_body_decls(
+                ast,
+                scope_root,
+                c,
+                hoist,
+                child_block,
+                check_redecls,
+                is_arrow,
+                param_names,
+                body_decls,
+                locals,
+            ) {
+                return false;
+            }
+            child = c.get_next(ast);
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_normal_script_units(
+    ast: &Ast,
+    script_idx: usize,
+    script: NodeId,
+    first_stmt: NodeId,
+    check_redecls: bool,
+    headers: &mut Vec<Arc<IifeVarCheckHeader>>,
+    stmts: &mut Vec<NodeId>,
+    units: &mut Vec<NormalCheckUnit>,
+) -> bool {
+    let mut run_start = stmts.len();
+    let flush_run = |run_start: &mut usize, stmts: &[NodeId], units: &mut Vec<NormalCheckUnit>| {
+        let mut offset = *run_start;
+        while offset < stmts.len() {
+            let end = (offset + VARCHECK_STMT_CHUNK).min(stmts.len());
+            units.push(NormalCheckUnit {
+                script_idx,
+                kind: NormalUnitKind::StmtSlice(script, offset, end),
+            });
+            offset = end;
+        }
+        *run_start = stmts.len();
+    };
+    let mut cur = Some(first_stmt);
+    while let Some(stmt) = cur {
+        if let Some((call, assign_lhs, var_name_post)) = unwrap_varcheck_iife_stmt(ast, stmt) {
+            // Try building headers for all large IIFE functions in this call first; if any header
+            // scan detects a local redeclaration error, fall back cleanly on this script.
+            let callee = call.get_first_child(ast).unwrap();
+            let mut callee_split: Option<(NodeId, IifeVarCheckHeader)> = None;
+            if let Some(fn_node) = varcheck_callee_iife_fn(ast, callee)
+                && let Some(body) = is_splittable_varcheck_iife_fn(ast, fn_node)
+            {
+                let Some(header) = build_iife_varcheck_header(ast, fn_node, body, check_redecls)
+                else {
+                    return false;
+                };
+                callee_split = Some((body, header));
+            }
+            let mut arg_splits: Vec<(NodeId, Option<(NodeId, IifeVarCheckHeader)>)> = Vec::new();
+            let mut arg = callee.get_next(ast);
+            while let Some(a) = arg {
+                if let Some(body) = is_splittable_varcheck_iife_fn(ast, a) {
+                    let Some(header) = build_iife_varcheck_header(ast, a, body, check_redecls)
+                    else {
+                        return false;
+                    };
+                    arg_splits.push((a, Some((body, header))));
+                } else {
+                    arg_splits.push((a, None));
+                }
+                arg = a.get_next(ast);
+            }
+
+            flush_run(&mut run_start, stmts, units);
+            if let Some(lhs) = assign_lhs {
+                units.push(NormalCheckUnit {
+                    script_idx,
+                    kind: NormalUnitKind::Subtree(lhs, lhs.get_parent(ast)),
+                });
+            }
+            let push_iife_body =
+                |body: NodeId,
+                 header: IifeVarCheckHeader,
+                 headers: &mut Vec<Arc<IifeVarCheckHeader>>,
+                 stmts: &mut Vec<NodeId>,
+                 units: &mut Vec<NormalCheckUnit>| {
+                    let header_idx = headers.len();
+                    headers.push(Arc::new(header));
+                    let b_start = stmts.len();
+                    let mut s = body.get_first_child(ast);
+                    while let Some(st) = s {
+                        stmts.push(st);
+                        s = st.get_next(ast);
+                    }
+                    let mut offset = b_start;
+                    while offset < stmts.len() {
+                        let end = (offset + VARCHECK_STMT_CHUNK).min(stmts.len());
+                        units.push(NormalCheckUnit {
+                            script_idx,
+                            kind: NormalUnitKind::IifeBodySlice {
+                                header_idx,
+                                body,
+                                start: offset,
+                                end,
+                            },
+                        });
+                        offset = end;
+                    }
+                };
+            if let Some((body, header)) = callee_split {
+                push_iife_body(body, header, headers, stmts, units);
+            } else {
+                units.push(NormalCheckUnit {
+                    script_idx,
+                    kind: NormalUnitKind::Subtree(callee, Some(call)),
+                });
+            }
+            for (arg_node, split) in arg_splits {
+                if let Some((body, header)) = split {
+                    push_iife_body(body, header, headers, stmts, units);
+                } else {
+                    units.push(NormalCheckUnit {
+                        script_idx,
+                        kind: NormalUnitKind::Subtree(arg_node, Some(call)),
+                    });
+                }
+            }
+            if let Some(var_name) = var_name_post {
+                units.push(NormalCheckUnit {
+                    script_idx,
+                    kind: NormalUnitKind::PostVisitName(var_name, Some(stmt)),
+                });
+            }
+            run_start = stmts.len();
+            cur = stmt.get_next(ast);
+            continue;
+        }
+        stmts.push(stmt);
+        cur = stmt.get_next(ast);
+    }
+    flush_run(&mut run_start, stmts, units);
+    true
 }
 
 /// Rust-only (performance divergence): verifies `VarCheck` validity-check invariants read-only
 /// on `&Ast` (skipping verified bundled extern prefixes via `BundledScript::extern_referenced_names`
-/// and running across scoped worker threads), returning `false` on any violation or edge case so
-/// the caller falls back to the exact sequential `NodeTraversal` for byte-identical diagnostics
-/// and panics.
+/// and running across scoped worker threads, splitting giant IIFEs), returning `false` on any
+/// violation or edge case so the caller falls back to the exact sequential `NodeTraversal` for
+/// byte-identical diagnostics and panics.
 fn try_parallel_validity_check(
     compiler: &mut AbstractCompiler,
     externs: NodeId,
     root: NodeId,
+    force_parallel_verify: bool,
 ) -> bool {
     let Some(global_root) = externs
         .get_parent(compiler)
@@ -545,9 +1580,12 @@ fn try_parallel_validity_check(
     };
     let mut scope_creator = SyntacticScopeCreator::new();
     let global_scope = scope_creator.create_scope(compiler, global_root, None);
-    let (global_vars, weak_implicit_goog) = global_scope.collect_global_var_names(compiler);
+    let (global_vars_idx, weak_implicit_goog_idx) = global_scope.collect_global_var_names(compiler);
+    let global_vars: LookupSet<JsString> = global_vars_idx.into_iter().collect();
+    let weak_implicit_goog: LookupSet<JsString> = weak_implicit_goog_idx.into_iter().collect();
 
-    let mut units: Vec<ValidityUnit> = Vec::new();
+    let mut headers: Vec<Arc<IifeVarCheckHeader>> = Vec::new();
+    let mut units: Vec<NormalCheckUnit> = Vec::new();
     let mut stmts: Vec<NodeId> = Vec::new();
 
     // Collect externs work units, skipping verified bundled extern prefixes.
@@ -565,62 +1603,69 @@ fn try_parallel_validity_check(
             if prefix_ok {
                 let mut st = suffix;
                 while let Some(s) = st {
-                    units.push(ValidityUnit::Subtree(s, Some(child)));
+                    units.push(NormalCheckUnit {
+                        script_idx: 0,
+                        kind: NormalUnitKind::Subtree(s, Some(child)),
+                    });
                     st = s.get_next(compiler);
                 }
                 extern_child = child.get_next(compiler);
                 continue;
             }
         }
-        units.push(ValidityUnit::Subtree(child, Some(externs)));
+        units.push(NormalCheckUnit {
+            script_idx: 0,
+            kind: NormalUnitKind::Subtree(child, Some(externs)),
+        });
         extern_child = child.get_next(compiler);
     }
 
-    // Collect code root work units, chunking large non-module scripts by top-level statement so
-    // single-bundle compilations also scale across cores.
-    let mut code_child = root.get_first_child(compiler);
+    // Collect code root work units, splitting giant IIFEs and chunking multi-statement scripts.
+    let ast = &compiler.ast;
+    let mut code_child = root.get_first_child(ast);
     while let Some(child) = code_child {
-        if child.is_script(compiler)
-            && let Some(first) = child.get_first_child(compiler)
-            && !first.is_module_body(compiler)
+        if child.is_script(ast)
+            && let Some(first) = child.get_first_child(ast)
+            && !first.is_module_body(ast)
         {
-            let start = stmts.len();
-            let mut st = Some(first);
-            while let Some(s) = st {
-                stmts.push(s);
-                st = s.get_next(compiler);
-            }
-            let count = stmts.len() - start;
-            const STMT_CHUNK: usize = 64;
-            if count > STMT_CHUNK {
-                let mut offset = start;
-                while offset < stmts.len() {
-                    let end = (offset + STMT_CHUNK).min(stmts.len());
-                    units.push(ValidityUnit::StmtSlice(child, offset, end));
-                    offset = end;
-                }
-            } else {
-                units.push(ValidityUnit::StmtSlice(child, start, stmts.len()));
+            if !push_normal_script_units(
+                ast,
+                0,
+                child,
+                first,
+                false,
+                &mut headers,
+                &mut stmts,
+                &mut units,
+            ) {
+                return false;
             }
         } else {
-            units.push(ValidityUnit::Subtree(child, Some(root)));
+            units.push(NormalCheckUnit {
+                script_idx: 0,
+                kind: NormalUnitKind::Subtree(child, Some(root)),
+            });
         }
-        code_child = child.get_next(compiler);
+        code_child = child.get_next(ast);
     }
 
     if units.is_empty() {
         return true;
     }
 
-    let ast = &compiler.ast;
-    let threads = crate::parallel_parse::parallel_thread_count(units.len(), 2, 8);
+    let threads = if force_parallel_verify {
+        parallel_thread_count(units.len(), 1, 8).max(1)
+    } else {
+        parallel_thread_count_for_chars(units.len(), 2, root_source_chars(ast, root), 500_000, 8)
+    };
     let ok = AtomicBool::new(true);
     let global_vars_ref = &global_vars;
     let weak_ref = &weak_implicit_goog;
+    let headers_ref = &headers;
     let stmts_ref = &stmts;
 
-    if threads < 2 {
-        let mut checker = ValidityChecker::new(global_vars_ref, weak_ref);
+    if threads < 2 || units.len() < 2 {
+        let mut checker = ValidityChecker::new(global_vars_ref, weak_ref, headers_ref);
         for unit in &units {
             if !checker.check_unit(ast, unit, stmts_ref) {
                 return false;
@@ -637,7 +1682,7 @@ fn try_parallel_validity_check(
             if !ok.load(Ordering::Relaxed) {
                 return;
             }
-            let mut checker = ValidityChecker::new(global_vars_ref, weak_ref);
+            let mut checker = ValidityChecker::new(global_vars_ref, weak_ref, headers_ref);
             if !checker.check_unit(ast, unit, stmts_ref) {
                 ok.store(false, Ordering::Relaxed);
             }
@@ -646,38 +1691,776 @@ fn try_parallel_validity_check(
     ok.load(Ordering::Relaxed)
 }
 
+struct ScopeDeclFrame<'a> {
+    mark: usize,
+    big_map: Option<LookupMap<&'a JsString, (Token, NodeId)>>,
+    is_fn_or_fn_block: bool,
+    is_arrow_fn_or_block: bool,
+    is_fn_block: bool,
+    param_names: Option<LookupSet<&'a JsString>>,
+}
+
+struct NormalVarChecker<'a> {
+    global_vars: &'a LookupMap<JsString, GlobalVarMeta>,
+    chunk_graph: Option<&'a JSChunkGraph>,
+    strict_extern_check: bool,
+    headers: &'a [Arc<IifeVarCheckHeader>],
+    stmts: &'a [NodeId],
+    local_counts: LookupMap<&'a JsString, u32>,
+    undo_log: Vec<&'a JsString>,
+    scope_decls: Vec<(&'a JsString, Token, NodeId)>,
+    decl_frames: Vec<ScopeDeclFrame<'a>>,
+    iife_header: Option<&'a IifeVarCheckHeader>,
+    implicit_mask: u8,
+    depth: u32,
+    seen_undeclared: LookupSet<&'a JsString>,
+    events: Vec<VarCheckEvent>,
+    curr_input: Option<&'a CompilerInput>,
+    curr_chunk: Option<&'a JSChunk>,
+    curr_is_extern: bool,
+}
+
+impl<'a> NormalVarChecker<'a> {
+    fn new(
+        global_vars: &'a LookupMap<JsString, GlobalVarMeta>,
+        chunk_graph: Option<&'a JSChunkGraph>,
+        strict_extern_check: bool,
+        headers: &'a [Arc<IifeVarCheckHeader>],
+        stmts: &'a [NodeId],
+    ) -> Self {
+        Self {
+            global_vars,
+            chunk_graph,
+            strict_extern_check,
+            headers,
+            stmts,
+            local_counts: LookupMap::default(),
+            undo_log: Vec::new(),
+            scope_decls: Vec::new(),
+            decl_frames: Vec::new(),
+            iife_header: None,
+            implicit_mask: 0,
+            depth: 0,
+            seen_undeclared: LookupSet::default(),
+            events: Vec::new(),
+            curr_input: None,
+            curr_chunk: None,
+            curr_is_extern: false,
+        }
+    }
+
+    fn check_unit(
+        &mut self,
+        ast: &'a Ast,
+        unit: &NormalCheckUnit,
+        meta: &'a ScriptWorkMeta,
+    ) -> Result<Vec<VarCheckEvent>, ()> {
+        self.events.clear();
+        self.seen_undeclared.clear();
+        self.curr_input = meta.input.as_ref();
+        self.curr_chunk = meta.chunk.as_ref();
+        self.curr_is_extern = meta.is_extern;
+        self.iife_header = None;
+        self.implicit_mask = 0;
+        self.depth = 0;
+        let ok = match unit.kind {
+            NormalUnitKind::Subtree(node, parent) => self.check_node(ast, node, parent),
+            NormalUnitKind::StmtSlice(script, start, end) => {
+                let mut all_ok = true;
+                for &stmt in &self.stmts[start..end] {
+                    if !self.check_node(ast, stmt, Some(script)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                all_ok
+            }
+            NormalUnitKind::IifeBodySlice {
+                header_idx,
+                body,
+                start,
+                end,
+            } => {
+                let h = &self.headers[header_idx];
+                self.iife_header = Some(h);
+                self.implicit_mask = h.implicit_mask;
+                self.depth = 2;
+                let mut all_ok = true;
+                for &stmt in &self.stmts[start..end] {
+                    if !self.check_node(ast, stmt, Some(body)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                self.iife_header = None;
+                self.implicit_mask = 0;
+                self.depth = 0;
+                all_ok
+            }
+            NormalUnitKind::PostVisitName(name, parent) => self.check_name_only(ast, name, parent),
+        };
+        if !ok {
+            // Reset stack state before returning Err so checker stays clean if reused serially.
+            self.pop_to(0);
+            self.scope_decls.clear();
+            self.decl_frames.clear();
+            return Err(());
+        }
+        Ok(std::mem::take(&mut self.events))
+    }
+
+    #[inline]
+    fn push_local(&mut self, name: &'a JsString) {
+        *self.local_counts.entry(name).or_default() += 1;
+        self.undo_log.push(name);
+    }
+
+    #[inline]
+    fn pop_to(&mut self, mark: usize) {
+        while self.undo_log.len() > mark {
+            let name = self.undo_log.pop().unwrap();
+            if let Some(count) = self.local_counts.get_mut(name) {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn push_decl_frame(
+        &mut self,
+        is_fn_or_fn_block: bool,
+        is_arrow_fn_or_block: bool,
+        is_fn_block: bool,
+        track_params: bool,
+    ) {
+        self.decl_frames.push(ScopeDeclFrame {
+            mark: self.scope_decls.len(),
+            big_map: None,
+            is_fn_or_fn_block,
+            is_arrow_fn_or_block,
+            is_fn_block,
+            param_names: track_params.then(LookupSet::default),
+        });
+    }
+
+    fn pop_decl_frame(&mut self) {
+        if let Some(frame) = self.decl_frames.pop() {
+            self.scope_decls.truncate(frame.mark);
+        }
+    }
+
+    fn declare_local_var(&mut self, ast: &'a Ast, name_node: NodeId, is_param: bool) -> bool {
+        let Some(name) = name_node.string_payload(ast) else {
+            return false;
+        };
+        let decl_tok = if name_node.is_import_star(ast) {
+            Token::IMPORT
+        } else {
+            NodeUtil::get_declaring_parent(ast, name_node).get_token(ast)
+        };
+        let frame_idx = self.decl_frames.len() - 1;
+        let is_fn_or_fn_block = self.decl_frames[frame_idx].is_fn_or_fn_block;
+        let is_arrow_fn_or_block = self.decl_frames[frame_idx].is_arrow_fn_or_block;
+        let is_fn_block = self.decl_frames[frame_idx].is_fn_block;
+
+        // Check if already declared in this scope.
+        let existing = if let Some(map) = &self.decl_frames[frame_idx].big_map {
+            map.get(name).copied()
+        } else {
+            let mark = self.decl_frames[frame_idx].mark;
+            self.scope_decls[mark..]
+                .iter()
+                .find(|(k, _, _)| *k == name)
+                .map(|&(_, tok, node)| (tok, node))
+        };
+        if let Some((existing_tok, existing_node)) = existing {
+            if existing_node == name_node {
+                return true;
+            }
+            if matches!(decl_tok, Token::CLASS | Token::CONST | Token::LET)
+                || matches!(existing_tok, Token::CLASS | Token::CONST | Token::LET)
+                || (existing_tok == Token::FUNCTION && decl_tok == Token::FUNCTION)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        if is_fn_or_fn_block && *name == ARGUMENTS {
+            if is_arrow_fn_or_block
+                || matches!(decl_tok, Token::CLASS | Token::CONST | Token::LET)
+                || !(NodeUtil::is_name_declaration(ast, name_node.get_parent(ast))
+                    && name_node.is_name(ast))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        if is_fn_block
+            && frame_idx > 0
+            && self.decl_frames[frame_idx - 1]
+                .param_names
+                .as_ref()
+                .is_some_and(|pp| pp.contains(name))
+        {
+            if matches!(decl_tok, Token::CLASS | Token::CONST | Token::LET) {
+                return false;
+            }
+            return true;
+        }
+
+        let frame = &mut self.decl_frames[frame_idx];
+        if let Some(map) = &mut frame.big_map {
+            map.insert(name, (decl_tok, name_node));
+        } else {
+            self.scope_decls.push((name, decl_tok, name_node));
+            if self.scope_decls.len() - frame.mark > LOCAL_DECL_LINEAR_LIMIT {
+                let mut map = LookupMap::with_capacity(LOCAL_DECL_LINEAR_LIMIT * 2);
+                for &(k, tok, node) in &self.scope_decls[frame.mark..] {
+                    map.insert(k, (tok, node));
+                }
+                self.scope_decls.truncate(frame.mark);
+                frame.big_map = Some(map);
+            }
+        }
+        if is_param && let Some(pp) = &mut frame.param_names {
+            pp.insert(name);
+        }
+        self.push_local(name);
+        true
+    }
+
+    fn declare_lhs(&mut self, ast: &'a Ast, n: NodeId, is_param: bool) -> bool {
+        if n.has_one_child(ast)
+            && let Some(first) = n.get_first_child(ast)
+            && first.is_name(ast)
+        {
+            return self.declare_local_var(ast, first, is_param);
+        }
+        let mut valid = true;
+        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+            if !valid {
+                return;
+            }
+            if !(lhs.is_name(ast) || lhs.is_import_star(ast)) {
+                valid = false;
+                return;
+            }
+            if !self.declare_local_var(ast, lhs, is_param) {
+                valid = false;
+            }
+        });
+        valid
+    }
+
+    fn scan_vars(
+        &mut self,
+        ast: &'a Ast,
+        scope_root: NodeId,
+        n: NodeId,
+        hoist: bool,
+        block: bool,
+    ) -> bool {
+        match n.get_token(ast) {
+            Token::VAR => {
+                if hoist && !self.declare_lhs(ast, n, false) {
+                    return false;
+                }
+                return true;
+            }
+            Token::LET | Token::CONST => {
+                if block && !self.declare_lhs(ast, n, false) {
+                    return false;
+                }
+                return true;
+            }
+            Token::IMPORT => {
+                if !hoist {
+                    return false;
+                }
+                return self.declare_lhs(ast, n, false);
+            }
+            Token::EXPORT => {
+                let Some(decl) = n.get_first_child(ast) else {
+                    return false;
+                };
+                return self.scan_vars(ast, scope_root, decl, hoist, block);
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(ast, n) || !block {
+                    return true;
+                }
+                let Some(fn_name) = n.get_first_child(ast) else {
+                    return false;
+                };
+                let Some(s) = fn_name.string_payload(ast) else {
+                    return false;
+                };
+                if !s.is_empty() && !self.declare_local_var(ast, fn_name, false) {
+                    return false;
+                }
+                return true;
+            }
+            Token::CLASS => {
+                if NodeUtil::is_class_expression(ast, n) || !block {
+                    return true;
+                }
+                let Some(class_name) = n.get_first_child(ast) else {
+                    return false;
+                };
+                let Some(s) = class_name.string_payload(ast) else {
+                    return false;
+                };
+                if !s.is_empty() && !self.declare_local_var(ast, class_name, false) {
+                    return false;
+                }
+                return true;
+            }
+            Token::CATCH => {
+                if !n.has_two_children(ast) {
+                    return false;
+                }
+                if block && !self.declare_lhs(ast, n, false) {
+                    return false;
+                }
+                let Some(catch_block) = n.get_second_child(ast) else {
+                    return false;
+                };
+                return self.scan_vars(ast, scope_root, catch_block, hoist, block);
+            }
+            Token::MODULE_BODY if n != scope_root => return false,
+            _ => {}
+        }
+
+        let is_block_start = block && n == scope_root;
+        let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+        if entering_new_block && !hoist {
+            return true;
+        }
+        if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+            let child_block = if entering_new_block { false } else { block };
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                if !self.scan_vars(ast, scope_root, c, hoist, child_block) {
+                    return false;
+                }
+                child = c.get_next(ast);
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn is_declared_locally(&self, name: &JsString) -> bool {
+        if self.local_counts.get(name).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        if let Some(h) = self.iife_header
+            && h.locals.contains(name)
+        {
+            return true;
+        }
+        match ImplicitVar::of(name) {
+            Some(ImplicitVar::ARGUMENTS) => self.implicit_mask & IMPLICIT_ARGUMENTS != 0,
+            Some(ImplicitVar::THIS | ImplicitVar::SUPER) => {
+                self.implicit_mask & IMPLICIT_THIS_SUPER != 0
+            }
+            Some(ImplicitVar::EXPORTS) => self.implicit_mask & IMPLICIT_EXPORTS != 0,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn check_name_only(&mut self, ast: &'a Ast, n: NodeId, parent: Option<NodeId>) -> bool {
+        let Some(s) = n.string_payload(ast) else {
+            return false;
+        };
+        if s.is_empty() {
+            return parent.is_some_and(|p| {
+                NodeUtil::is_function_expression(ast, p) || NodeUtil::is_method_declaration(ast, p)
+            });
+        }
+        if n.is_private_identifier(ast) {
+            return parent.is_some_and(|p| p.is_in(ast) && n.is_first_child_of(ast, Some(p)));
+        }
+        if self.is_declared_locally(s) {
+            return true;
+        }
+        if let Some(meta) = self.global_vars.get(s) {
+            if meta.is_weak_implicit_goog && VarCheck::strength_of(ast, n) == SourceKind::STRONG {
+                if self.strict_extern_check && self.curr_input.is_none() {
+                    return false;
+                }
+                self.events.push(VarCheckEvent::WeakGoogRef {
+                    node: n,
+                    script_is_extern: self.curr_is_extern,
+                });
+                return true;
+            }
+            let (Some(curr_input), Some(var_input)) = (self.curr_input, meta.input.as_ref()) else {
+                return true;
+            };
+            if curr_input == var_input {
+                return true;
+            }
+            let (Some(curr_chunk), Some(var_chunk)) = (self.curr_chunk, meta.chunk.as_ref()) else {
+                return true;
+            };
+            if curr_chunk == var_chunk {
+                return true;
+            }
+            let Some(cg) = self.chunk_graph else {
+                return false;
+            };
+            let curr_depends_on_var = cg.depends_on(curr_chunk, var_chunk);
+            if var_chunk.is_weak() || !curr_depends_on_var {
+                if var_chunk.is_weak() && self.strict_extern_check && self.curr_input.is_none() {
+                    return false;
+                }
+                self.events.push(VarCheckEvent::CrossChunkIssue {
+                    node: n,
+                    curr_chunk: curr_chunk.clone(),
+                    var_chunk: var_chunk.clone(),
+                    in_global_scope: self.depth == 0,
+                    script_is_extern: self.curr_is_extern,
+                });
+            }
+            return true;
+        }
+        if parent.is_some_and(|p| {
+            (NodeUtil::is_function_expression(ast, p) || NodeUtil::is_class_expression(ast, p))
+                && n.is_first_child_of(ast, Some(p))
+        }) {
+            return true;
+        }
+        if NodeUtil::is_nonlocal_module_export_name(ast, n) {
+            return true;
+        }
+        if self.strict_extern_check && self.curr_input.is_none() {
+            return false;
+        }
+        if self.seen_undeclared.insert(s) {
+            self.events.push(VarCheckEvent::UndeclaredRef {
+                node: n,
+                script_is_extern: self.curr_is_extern,
+            });
+        }
+        true
+    }
+
+    fn check_node(&mut self, ast: &'a Ast, n: NodeId, parent: Option<NodeId>) -> bool {
+        match n.get_token(ast) {
+            Token::NAME => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if !self.check_node(ast, c, Some(n)) {
+                        return false;
+                    }
+                    child = c.get_next(ast);
+                }
+                self.check_name_only(ast, n, parent)
+            }
+            Token::FUNCTION => {
+                let Some(fn_name) = n.get_first_child(ast) else {
+                    return false;
+                };
+                let Some(args) = fn_name.get_next(ast) else {
+                    return false;
+                };
+                let Some(body) = args.get_next(ast) else {
+                    return false;
+                };
+                if !args.is_param_list(ast) {
+                    return false;
+                }
+                let is_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+                if is_decl && !self.check_node(ast, fn_name, Some(n)) {
+                    return false;
+                }
+                let mark = self.undo_log.len();
+                let prev_implicit = self.implicit_mask;
+                let is_arrow = n.is_arrow_function(ast);
+                if !is_arrow {
+                    self.implicit_mask |= IMPLICIT_ARGUMENTS | IMPLICIT_THIS_SUPER;
+                }
+                self.depth += 1;
+                self.push_decl_frame(true, is_arrow, false, args.has_children(ast));
+                let mut valid = self.declare_lhs(ast, args, true);
+                if valid && NodeUtil::is_function_expression(ast, n) {
+                    if let Some(s) = fn_name.string_payload(ast) {
+                        if !s.is_empty() {
+                            valid = self.declare_local_var(ast, fn_name, false);
+                        }
+                    } else {
+                        valid = false;
+                    }
+                }
+                if valid && !is_decl {
+                    valid = self.check_node(ast, fn_name, Some(n));
+                }
+                if valid {
+                    valid = self.check_node(ast, args, Some(n));
+                }
+                if valid {
+                    valid = self.check_node(ast, body, Some(n));
+                }
+                self.pop_decl_frame();
+                self.depth -= 1;
+                self.implicit_mask = prev_implicit;
+                self.pop_to(mark);
+                valid
+            }
+            Token::CLASS => {
+                let Some(class_name) = n.get_first_child(ast) else {
+                    return false;
+                };
+                let Some(extends_clause) = class_name.get_next(ast) else {
+                    return false;
+                };
+                let Some(body) = extends_clause.get_next(ast) else {
+                    return false;
+                };
+                let is_expr = NodeUtil::is_class_expression(ast, n);
+                if !self.check_node(ast, extends_clause, Some(n)) {
+                    return false;
+                }
+                if !is_expr && !self.check_node(ast, class_name, Some(n)) {
+                    return false;
+                }
+                let mark = self.undo_log.len();
+                self.depth += 1;
+                self.push_decl_frame(false, false, false, false);
+                let mut valid = true;
+                if is_expr && !class_name.is_empty(ast) {
+                    valid = self.declare_local_var(ast, class_name, false);
+                }
+                if valid && is_expr {
+                    valid = self.check_node(ast, class_name, Some(n));
+                }
+                if valid {
+                    valid = self.check_node(ast, body, Some(n));
+                }
+                self.pop_decl_frame();
+                self.depth -= 1;
+                self.pop_to(mark);
+                valid
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                        let Some(key) = c.get_first_child(ast) else {
+                            return false;
+                        };
+                        if !self.check_node(ast, key, Some(c)) {
+                            return false;
+                        }
+                    }
+                    child = c.get_next(ast);
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    match c.get_token(ast) {
+                        Token::COMPUTED_PROP => {
+                            let Some(val) = c.get_last_child(ast) else {
+                                return false;
+                            };
+                            if !self.check_node(ast, val, Some(c)) {
+                                return false;
+                            }
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            if c.has_two_children(ast) {
+                                let prev = self.implicit_mask;
+                                self.implicit_mask |= IMPLICIT_THIS_SUPER;
+                                self.depth += 1;
+                                let ok =
+                                    self.check_node(ast, c.get_last_child(ast).unwrap(), Some(c));
+                                self.depth -= 1;
+                                self.implicit_mask = prev;
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            if let Some(init) = c.get_first_child(ast) {
+                                let prev = self.implicit_mask;
+                                self.implicit_mask |= IMPLICIT_THIS_SUPER;
+                                self.depth += 1;
+                                let ok = self.check_node(ast, init, Some(c));
+                                self.depth -= 1;
+                                self.implicit_mask = prev;
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                        }
+                        _ => {
+                            if !self.check_node(ast, c, Some(n)) {
+                                return false;
+                            }
+                        }
+                    }
+                    child = c.get_next(ast);
+                }
+                true
+            }
+            Token::MODULE_BODY => {
+                let mark = self.undo_log.len();
+                let prev_implicit = self.implicit_mask;
+                if parent.is_some_and(|p| p.get_boolean_prop(ast, NodeId::GOOG_MODULE)) {
+                    self.implicit_mask |= IMPLICIT_EXPORTS;
+                }
+                self.depth += 1;
+                self.push_decl_frame(false, false, false, false);
+                let mut valid = self.scan_vars(ast, n, n, true, true);
+                if valid {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if !self.check_node(ast, c, Some(n)) {
+                            valid = false;
+                            break;
+                        }
+                        child = c.get_next(ast);
+                    }
+                }
+                self.pop_decl_frame();
+                self.depth -= 1;
+                self.implicit_mask = prev_implicit;
+                self.pop_to(mark);
+                valid
+            }
+            Token::BLOCK
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY
+                if NodeUtil::creates_block_scope(ast, n) =>
+            {
+                let mark = self.undo_log.len();
+                let prev_implicit = self.implicit_mask;
+                let is_static_block = n.is_block(ast) && NodeUtil::is_class_static_block(ast, n);
+                let is_fn_block = n.is_block(ast) && NodeUtil::is_function_block(ast, n);
+                let hoist = is_static_block || is_fn_block;
+                let is_arrow_block = is_fn_block
+                    && parent.is_some_and(|p| p.is_function(ast) && p.is_arrow_function(ast));
+                if is_static_block {
+                    self.implicit_mask |= IMPLICIT_THIS_SUPER;
+                }
+                self.depth += 1;
+                self.push_decl_frame(is_fn_block, is_arrow_block, is_fn_block, false);
+                let mut valid = self.scan_vars(ast, n, n, hoist, true);
+                if valid {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if !self.check_node(ast, c, Some(n)) {
+                            valid = false;
+                            break;
+                        }
+                        child = c.get_next(ast);
+                    }
+                }
+                self.pop_decl_frame();
+                self.depth -= 1;
+                self.implicit_mask = prev_implicit;
+                self.pop_to(mark);
+                valid
+            }
+            _ => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if !self.check_node(ast, c, Some(n)) {
+                        return false;
+                    }
+                    child = c.get_next(ast);
+                }
+                true
+            }
+        }
+    }
+}
+
 struct ValidityChecker<'a> {
-    global_vars: &'a IndexSet<JsString>,
-    weak_implicit_goog: &'a IndexSet<JsString>,
-    local_counts: IndexMap<&'a JsString, u32>,
+    global_vars: &'a LookupSet<JsString>,
+    weak_implicit_goog: &'a LookupSet<JsString>,
+    headers: &'a [Arc<IifeVarCheckHeader>],
+    iife_header: Option<&'a IifeVarCheckHeader>,
+    local_counts: LookupMap<&'a JsString, u32>,
     undo_log: Vec<&'a JsString>,
     implicit_mask: u8,
 }
 
 impl<'a> ValidityChecker<'a> {
     fn new(
-        global_vars: &'a IndexSet<JsString>,
-        weak_implicit_goog: &'a IndexSet<JsString>,
+        global_vars: &'a LookupSet<JsString>,
+        weak_implicit_goog: &'a LookupSet<JsString>,
+        headers: &'a [Arc<IifeVarCheckHeader>],
     ) -> Self {
         Self {
             global_vars,
             weak_implicit_goog,
-            local_counts: IndexMap::default(),
+            headers,
+            iife_header: None,
+            local_counts: LookupMap::default(),
             undo_log: Vec::new(),
             implicit_mask: 0,
         }
     }
 
-    fn check_unit(&mut self, ast: &'a Ast, unit: &ValidityUnit, stmts: &[NodeId]) -> bool {
-        match *unit {
-            ValidityUnit::Subtree(node, parent) => self.check_node(ast, node, parent),
-            ValidityUnit::StmtSlice(script, start, end) => {
+    fn check_unit(&mut self, ast: &'a Ast, unit: &NormalCheckUnit, stmts: &[NodeId]) -> bool {
+        self.iife_header = None;
+        self.implicit_mask = 0;
+        match unit.kind {
+            NormalUnitKind::Subtree(node, parent) => self.check_node(ast, node, parent),
+            NormalUnitKind::StmtSlice(script, start, end) => {
                 for &stmt in &stmts[start..end] {
                     if !self.check_node(ast, stmt, Some(script)) {
                         return false;
                     }
                 }
                 true
+            }
+            NormalUnitKind::IifeBodySlice {
+                header_idx,
+                body,
+                start,
+                end,
+            } => {
+                let h = &self.headers[header_idx];
+                self.iife_header = Some(h);
+                self.implicit_mask = h.implicit_mask;
+                for &stmt in &stmts[start..end] {
+                    if !self.check_node(ast, stmt, Some(body)) {
+                        self.iife_header = None;
+                        self.implicit_mask = 0;
+                        return false;
+                    }
+                }
+                self.iife_header = None;
+                self.implicit_mask = 0;
+                true
+            }
+            NormalUnitKind::PostVisitName(name, parent) => {
+                let Some(s) = name.string_payload(ast) else {
+                    return false;
+                };
+                if s.is_empty() {
+                    return parent.is_some_and(|p| {
+                        NodeUtil::is_function_expression(ast, p)
+                            || NodeUtil::is_method_declaration(ast, p)
+                    });
+                }
+                if self.is_declared_locally(s) {
+                    return true;
+                }
+                if self.global_vars.contains(s) {
+                    return !(!self.weak_implicit_goog.is_empty()
+                        && self.weak_implicit_goog.contains(s)
+                        && VarCheck::strength_of(ast, name) == SourceKind::STRONG);
+                }
+                false
             }
         }
     }
@@ -830,6 +2613,11 @@ impl<'a> ValidityChecker<'a> {
     #[inline]
     fn is_declared_locally(&self, name: &JsString) -> bool {
         if self.local_counts.get(name).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        if let Some(h) = self.iife_header
+            && h.locals.contains(name)
+        {
             return true;
         }
         match ImplicitVar::of(name) {
@@ -1150,7 +2938,7 @@ impl ScopedCallback for VarCheck {
 
     // port: VarCheck#exitScope
     fn exit_scope(&mut self, t: &mut NodeTraversal<'_>) {
-        if !self.validity_check && t.in_global_scope() {
+        if !self.validity_check && !self.skip_required_symbols_on_exit && t.in_global_scope() {
             let scope = t.get_scope();
             // Add symbols that are known to be needed to the standard injected code (polyfills,
             // etc).

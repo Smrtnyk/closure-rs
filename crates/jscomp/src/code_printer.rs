@@ -17,9 +17,9 @@
 //   src/com/google/javascript/jscomp/CodePrinter.java.
 
 #![allow(clippy::collapsible_if, clippy::too_many_arguments)] // Retain Java control flow and signatures.
-use crate::code_consumer::ascii_token;
 use crate::{
     code_consumer::{CodeConsumer, CodeConsumerState},
+    code_generator::CodeGeneration as _,
     compiler_options::CompilerOptions,
     node_util::NodeUtil,
     source_file::SourceFile,
@@ -34,7 +34,7 @@ use closure_rhino::{
     node::{Ast, NodeId},
 };
 use closure_sourcemap::file_position::FilePosition;
-use std::{any::Any, collections::VecDeque, ops::Deref};
+use std::{any::Any, ops::Deref};
 
 /// CodePrinter prints out JS code in either pretty format or compact format.
 ///
@@ -55,7 +55,7 @@ impl CodePrinter {
 // version.
 pub struct MappedCodePrinter<'a> {
     state: CodeConsumerState,
-    mappings: Option<VecDeque<usize>>,
+    mappings: Option<Vec<usize>>,
     all_mappings: Option<Vec<Mapping>>,
     // The ordered list of finalized mappings since the last line break. See #reportLineCut.
     complete_mappings: Option<Vec<usize>>,
@@ -84,7 +84,7 @@ impl<'a> MappedCodePrinter<'a> {
     ) -> Self {
         Self {
             state: CodeConsumerState::default(),
-            mappings: create_src_map.then(VecDeque::new),
+            mappings: create_src_map.then(Vec::new),
             all_mappings: create_src_map.then(Vec::new),
             complete_mappings: create_src_map.then(Vec::new),
             first_candidate_mapping_for_cut: 0,
@@ -271,27 +271,39 @@ impl<'a> MappedCodePrinter<'a> {
     }
 }
 impl CodeConsumer for MappedCodePrinter<'_> {
+    #[inline]
     fn state(&self) -> &CodeConsumerState {
         &self.state
     }
+    #[inline]
     fn state_mut(&mut self) -> &mut CodeConsumerState {
         &mut self.state
     }
     /// Appends a string to the code, keeping track of the current line length.
     // port: CodePrinter.MappedCodePrinter#append
+    #[inline]
     fn append(&mut self, str: &JsString) {
         self.code.extend_from_slice(str.as_units());
         self.line_length += str.length() as i32;
     }
+    /// Rust-only (performance divergence): zero-alloc UTF-16 slice append directly into `self.code`.
+    #[inline]
+    fn append_units(&mut self, units: &[u16]) {
+        self.code.extend_from_slice(units);
+        self.line_length += units.len() as i32;
+    }
     /// Rust-only (performance divergence): zero-alloc ASCII append directly into `self.code`.
+    #[inline]
     fn append_ascii(&mut self, s: &str) {
         self.code.extend(s.bytes().map(u16::from));
         self.line_length += s.len() as i32;
     }
+    #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
         self.add_ascii(newcode);
     }
     // port: CodePrinter.MappedCodePrinter#trackLicenses
+    #[inline]
     fn track_licenses(&mut self, ast: &Ast, node: NodeId) {
         if let Some(tracker) = &mut self.license_tracker {
             tracker.track_licenses_for_node(ast, node);
@@ -300,6 +312,7 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     /// Starts the source mapping for the given
     /// node at the current position.
     // port: CodePrinter.MappedCodePrinter#startSourceMapping
+    #[inline]
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         if self.create_src_map
             // getSourceFileName() != null, without copying the name.
@@ -318,22 +331,20 @@ impl CodeConsumer for MappedCodePrinter<'_> {
             self.mappings
                 .as_mut()
                 .unwrap()
-                .push_front(self.all_mappings.as_ref().unwrap().len());
+                .push(self.all_mappings.as_ref().unwrap().len());
             self.all_mappings.as_mut().unwrap().push(mapping);
         }
     }
     /// Finishes the source mapping for the given
     /// node at the current position.
     // port: CodePrinter.MappedCodePrinter#endSourceMapping
+    #[inline]
     fn end_source_mapping(&mut self, _ast: &Ast, node: NodeId) {
         if self.create_src_map
-            && !self.mappings.as_ref().unwrap().is_empty()
-            && self.all_mappings.as_ref().unwrap()
-                [*self.mappings.as_ref().unwrap().front().unwrap()]
-            .node
-                == node
+            && let Some(&top) = self.mappings.as_ref().unwrap().last()
+            && self.all_mappings.as_ref().unwrap()[top].node == node
         {
-            let mapping = self.mappings.as_mut().unwrap().pop_front().unwrap();
+            let mapping = self.mappings.as_mut().unwrap().pop().unwrap();
             let line = self.get_current_line_index();
             let index = self.get_current_char_index();
             check_state!(line >= 0);
@@ -342,6 +353,7 @@ impl CodeConsumer for MappedCodePrinter<'_> {
         }
     }
     // port: CodePrinter.MappedCodePrinter#getLastChar
+    #[inline]
     fn get_last_char(&self) -> u16 {
         self.code.last().copied().unwrap_or(0)
     }
@@ -407,27 +419,34 @@ impl<'a> PrettyCodePrinter<'a> {
     }
 }
 impl CodeConsumer for PrettyCodePrinter<'_> {
+    #[inline]
     fn state(&self) -> &CodeConsumerState {
         self.mapped.state()
     }
+    #[inline]
     fn state_mut(&mut self) -> &mut CodeConsumerState {
         self.mapped.state_mut()
     }
+    #[inline]
     fn get_last_char(&self) -> u16 {
         self.mapped.get_last_char()
     }
+    #[inline]
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.start_source_mapping(ast, node);
     }
+    #[inline]
     fn end_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.end_source_mapping(ast, node);
     }
+    #[inline]
     fn track_licenses(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.track_licenses(ast, node);
     }
     /// Appends an appropriately indented string to the code, keeping track of the current line count
     /// and line length.
     // port: CodePrinter.PrettyCodePrinter#append
+    #[inline]
     fn append(&mut self, str: &JsString) {
         // For pretty printing: indent at the beginning of the line, except template literal lines.
         if self.mapped.line_length == 0 && !self.is_in_template_literal() {
@@ -440,6 +459,19 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         }
         self.mapped.append(str);
     }
+    #[inline]
+    fn append_units(&mut self, units: &[u16]) {
+        if self.mapped.line_length == 0 && !self.is_in_template_literal() {
+            for _ in 0..self.indent {
+                self.mapped
+                    .code
+                    .extend_from_slice(&[b' ' as u16, b' ' as u16]);
+                self.mapped.line_length += Self::INDENT.len() as i32;
+            }
+        }
+        self.mapped.append_units(units);
+    }
+    #[inline]
     fn append_ascii(&mut self, s: &str) {
         if self.mapped.line_length == 0 && !self.is_in_template_literal() {
             for _ in 0..self.indent {
@@ -451,6 +483,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         }
         self.mapped.append_ascii(s);
     }
+    #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
         self.add_ascii(newcode);
     }
@@ -518,26 +551,30 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         self.start_new_line();
     }
     // port: CodePrinter.PrettyCodePrinter#appendBlockStart
+    #[inline]
     fn append_block_start(&mut self) {
         self.maybe_insert_space();
-        self.add(ascii_token(b'{'));
+        self.add_ascii("{");
         self.indent += 1;
     }
     // port: CodePrinter.PrettyCodePrinter#appendBlockEnd
+    #[inline]
     fn append_block_end(&mut self) {
         self.maybe_end_statement();
         self.end_line();
         self.indent -= 1;
-        self.add(ascii_token(b'}'));
+        self.add_ascii("}");
     }
     // port: CodePrinter.PrettyCodePrinter#listSeparator
+    #[inline]
     fn list_separator(&mut self) {
         self.add_ascii(", ");
         self.maybe_line_break();
     }
     // port: CodePrinter.PrettyCodePrinter#optionalListSeparator
+    #[inline]
     fn optional_list_separator(&mut self) {
-        self.add(ascii_token(b','));
+        self.add_ascii(",");
         self.maybe_line_break();
     }
     // port: CodePrinter.PrettyCodePrinter#endFunction
@@ -551,8 +588,9 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         }
     }
     // port: CodePrinter.PrettyCodePrinter#beginCaseBody
+    #[inline]
     fn begin_case_body(&mut self) {
-        self.append(ascii_token(b':'));
+        self.append_ascii(":");
         self.indent += 1;
         self.end_line();
     }
@@ -609,9 +647,10 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         !(is_else && only_child_is_if)
     }
     // port: CodePrinter.PrettyCodePrinter#maybeInsertSpace
+    #[inline]
     fn maybe_insert_space(&mut self) {
         if self.get_last_char() != b' ' as u16 && self.get_last_char() != b'\n' as u16 {
-            self.add(ascii_token(b' '));
+            self.add_ascii(" ");
         }
     }
     /// @return Whether the a line break should be added after the specified
@@ -637,12 +676,13 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         }
     }
     // port: CodePrinter.PrettyCodePrinter#endStatement
+    #[inline]
     fn end_statement_with_semicolon(
         &mut self,
         _needs_semicolon: bool,
         has_trailing_comment_on_same_line: bool,
     ) {
-        self.add(ascii_token(b';'));
+        self.add_ascii(";");
         if !has_trailing_comment_on_same_line {
             self.end_line();
         }
@@ -697,30 +737,43 @@ impl<'a> CompactCodePrinter<'a> {
     }
 }
 impl CodeConsumer for CompactCodePrinter<'_> {
+    #[inline]
     fn state(&self) -> &CodeConsumerState {
         self.mapped.state()
     }
+    #[inline]
     fn state_mut(&mut self) -> &mut CodeConsumerState {
         self.mapped.state_mut()
     }
+    #[inline]
     fn get_last_char(&self) -> u16 {
         self.mapped.get_last_char()
     }
+    #[inline]
     fn append(&mut self, str: &JsString) {
         self.mapped.append(str);
     }
+    #[inline]
+    fn append_units(&mut self, units: &[u16]) {
+        self.mapped.append_units(units);
+    }
+    #[inline]
     fn append_ascii(&mut self, s: &str) {
         self.mapped.append_ascii(s);
     }
+    #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
         self.add_ascii(newcode);
     }
+    #[inline]
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.start_source_mapping(ast, node);
     }
+    #[inline]
     fn end_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.end_source_mapping(ast, node);
     }
+    #[inline]
     fn track_licenses(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.track_licenses(ast, node);
     }
@@ -739,6 +792,7 @@ impl CodeConsumer for CompactCodePrinter<'_> {
         self.line_start_position = self.mapped.code.len() as i32;
     }
     // port: CodePrinter.CompactCodePrinter#maybeLineBreak
+    #[inline]
     fn maybe_line_break(&mut self) {
         if self.line_break {
             if self.state().saw_function {
@@ -761,10 +815,22 @@ impl CodeConsumer for CompactCodePrinter<'_> {
     /// This may start a new line if the current line is longer than the line
     /// length threshold.
     // port: CodePrinter.CompactCodePrinter#maybeCutLine
+    #[inline]
     fn maybe_cut_line(&mut self) {
         if self.mapped.line_length <= self.mapped.line_length_threshold {
             return;
         }
+        self.cut_line_slow();
+    }
+    // port: CodePrinter.CompactCodePrinter#notePreferredLineBreak
+    #[inline]
+    fn note_preferred_line_break(&mut self) {
+        self.preferred_break_position = self.mapped.code.len() as i32;
+    }
+}
+impl CompactCodePrinter<'_> {
+    #[cold]
+    fn cut_line_slow(&mut self) {
         // Use the preferred position provided it will break the line.
         if self.preferred_break_position > self.line_start_position
             && self.preferred_break_position < self.line_start_position + self.mapped.line_length
@@ -785,10 +851,6 @@ impl CodeConsumer for CompactCodePrinter<'_> {
         } else {
             self.start_new_line();
         }
-    }
-    // port: CodePrinter.CompactCodePrinter#notePreferredLineBreak
-    fn note_preferred_line_break(&mut self) {
-        self.preferred_break_position = self.mapped.code.len() as i32;
     }
 }
 /// License Trackers are responsible for ensuring that any licensing information attached to nodes
@@ -896,7 +958,7 @@ pub struct Builder<'a> {
     license_tracker: Option<&'a mut dyn LicenseTracker>,
     registry: Option<&'a mut JSTypeRegistry>,
     // may be null unless using Format.TYPED
-    code_generator_factory: Box<dyn CodeGeneratorFactory + 'a>,
+    code_generator_factory: Option<Box<dyn CodeGeneratorFactory + 'a>>,
 }
 impl<'a> Builder<'a> {
     /// Sets the root node from which to generate the source code.
@@ -913,7 +975,7 @@ impl<'a> Builder<'a> {
             tag_as_strict: false,
             license_tracker: None,
             registry: None,
-            code_generator_factory: Box::new(DefaultCodeGeneratorFactory),
+            code_generator_factory: None,
         }
     }
     /// Rust-only (performance divergence): constructs a builder borrowing `options` directly,
@@ -929,7 +991,7 @@ impl<'a> Builder<'a> {
             tag_as_strict: false,
             license_tracker: None,
             registry: None,
-            code_generator_factory: Box::new(DefaultCodeGeneratorFactory),
+            code_generator_factory: None,
         }
     }
     /// Sets the output options from compiler options.
@@ -995,7 +1057,7 @@ impl<'a> Builder<'a> {
     /// Set a custom code generator factory to enable custom code generation.
     // port: CodePrinter.Builder#setCodeGeneratorFactory
     pub fn set_code_generator_factory(mut self, factory: impl CodeGeneratorFactory + 'a) -> Self {
-        self.code_generator_factory = Box::new(factory);
+        self.code_generator_factory = Some(Box::new(factory));
         self
     }
     /// Generates the source code and returns it.
@@ -1015,28 +1077,8 @@ impl<'a> Builder<'a> {
             self.tag_as_type_summary,
             self.tag_as_strict,
             self.line_break,
-            self.code_generator_factory.as_ref(),
+            self.code_generator_factory.as_deref(),
         )
-    }
-}
-trait MappedConsumer<'a>: CodeConsumer {
-    fn into_mapped(self: Box<Self>) -> MappedCodePrinter<'a>;
-    fn mapped_mut(&mut self) -> &mut MappedCodePrinter<'a>;
-}
-impl<'a> MappedConsumer<'a> for CompactCodePrinter<'a> {
-    fn into_mapped(self: Box<Self>) -> MappedCodePrinter<'a> {
-        self.mapped
-    }
-    fn mapped_mut(&mut self) -> &mut MappedCodePrinter<'a> {
-        &mut self.mapped
-    }
-}
-impl<'a> MappedConsumer<'a> for PrettyCodePrinter<'a> {
-    fn into_mapped(self: Box<Self>) -> MappedCodePrinter<'a> {
-        self.mapped
-    }
-    fn mapped_mut(&mut self) -> &mut MappedCodePrinter<'a> {
-        &mut self.mapped
     }
 }
 
@@ -1054,6 +1096,55 @@ fn count_nodes(ast: &Ast, root: NodeId) -> usize {
     }
     count
 }
+
+/// Rust-only (performance divergence): monomorphizes `CodeGenerator<C>` over the concrete
+/// `CodeConsumer` (`CompactCodePrinter` / `PrettyCodePrinter`) when no custom factory or
+/// `Format::TYPED` is active, eliminating double dynamic dispatch per AST node and token.
+fn generate_with_consumer<C: CodeConsumer>(
+    ast: &Ast,
+    root: NodeId,
+    output_format: Format,
+    options: &CompilerOptions,
+    registry: Option<&mut JSTypeRegistry>,
+    tag_as_type_summary: bool,
+    tag_as_strict: bool,
+    code_generator_factory: Option<&dyn CodeGeneratorFactory>,
+    consumer: &mut C,
+) {
+    if let Some(factory) = code_generator_factory {
+        let mut cg = factory.get_code_generator(output_format, consumer, options, registry);
+        if tag_as_type_summary {
+            cg.tag_as_type_summary();
+        }
+        if tag_as_strict {
+            cg.tag_as_strict();
+        }
+        cg.add_node(ast, root);
+    } else if output_format == Format::TYPED {
+        let mut cg = crate::typed_code_generator::TypedCodeGenerator::new(
+            consumer,
+            options,
+            registry.expect("NullPointerException: JSTypeRegistry"),
+        );
+        if tag_as_type_summary {
+            cg.tag_as_type_summary();
+        }
+        if tag_as_strict {
+            cg.tag_as_strict();
+        }
+        cg.add_node(ast, root);
+    } else {
+        let mut cg = crate::code_generator::CodeGenerator::new(consumer, options);
+        if tag_as_type_summary {
+            cg.tag_as_type_summary();
+        }
+        if tag_as_strict {
+            cg.tag_as_strict();
+        }
+        cg.add_node(ast, root);
+    }
+}
+
 /// Converts a tree to JS code
 // port: CodePrinter#toSource
 fn to_source(
@@ -1066,44 +1157,56 @@ fn to_source(
     tag_as_type_summary: bool,
     tag_as_strict: bool,
     line_break: bool,
-    code_generator_factory: &dyn CodeGeneratorFactory,
+    code_generator_factory: Option<&dyn CodeGeneratorFactory>,
 ) -> SourceAndMappings {
-    let mut mcp: Box<dyn MappedConsumer<'_> + '_> = if output_format == Format::COMPACT {
-        Box::new(CompactCodePrinter::new(
+    if output_format == Format::COMPACT {
+        let mut cp = CompactCodePrinter::new(
             line_break,
             options.get_line_length_threshold(),
             options.should_gather_source_map_info(),
             options.get_source_map_detail_level(),
             license_tracker,
-        ))
+        );
+        // Rust-only (performance divergence): a whole script is printed into buffers sized from its
+        // node count (see `MappedCodePrinter::reserve_for_nodes`).
+        if root.is_script(ast) {
+            cp.mapped.reserve_for_nodes(count_nodes(ast, root));
+        }
+        generate_with_consumer(
+            ast,
+            root,
+            output_format,
+            options,
+            registry,
+            tag_as_type_summary,
+            tag_as_strict,
+            code_generator_factory,
+            &mut cp,
+        );
+        cp.end_file();
+        cp.mapped.finish()
     } else {
-        Box::new(PrettyCodePrinter::new(
+        let mut pp = PrettyCodePrinter::new(
             options.get_line_length_threshold(),
             options.should_gather_source_map_info(),
             options.get_source_map_detail_level(),
             license_tracker,
-        ))
-    };
-    // Rust-only (performance divergence): a whole script is printed into buffers sized from its
-    // node count (see `MappedCodePrinter::reserve_for_nodes`).
-    if root.is_script(ast) {
-        mcp.mapped_mut().reserve_for_nodes(count_nodes(ast, root));
-    }
-    {
-        let mut cg = code_generator_factory.get_code_generator(
+        );
+        if root.is_script(ast) {
+            pp.mapped.reserve_for_nodes(count_nodes(ast, root));
+        }
+        generate_with_consumer(
+            ast,
+            root,
             output_format,
-            mcp.as_mut(),
             options,
             registry,
+            tag_as_type_summary,
+            tag_as_strict,
+            code_generator_factory,
+            &mut pp,
         );
-        if tag_as_type_summary {
-            cg.tag_as_type_summary();
-        }
-        if tag_as_strict {
-            cg.tag_as_strict();
-        }
-        cg.add_node(ast, root);
+        pp.end_file();
+        pp.mapped.finish()
     }
-    mcp.end_file();
-    mcp.into_mapped().finish()
 }
