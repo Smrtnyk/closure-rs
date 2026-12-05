@@ -43,7 +43,7 @@ use crate::{
     syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
     syntactic_scope_creator::{SyntacticScopeCreator, ensure_ancestor_scope},
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_state,
     ir::IR,
@@ -109,6 +109,43 @@ static UNIT_CACHE_MODE: LazyLock<UnitCacheMode> =
         },
     );
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallsitePrescreenMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_INLINE_CALLSITE_PRESCREEN=off` disables read-only call-site pre-screening and
+/// containing-function AST size caching; `=verify` verifies every pre-screened call site and
+/// cached AST size against a fresh serial computation.
+static CALLSITE_PRESCREEN_MODE: LazyLock<CallsitePrescreenMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_INLINE_CALLSITE_PRESCREEN").as_deref() {
+            Ok("off") => CallsitePrescreenMode::Off,
+            Ok("verify") => CallsitePrescreenMode::Verify,
+            _ => CallsitePrescreenMode::On,
+        },
+    );
+
+/// Rust-only (performance divergence): cached result of `inner_function_of_fast` for a caller
+/// function, persisted across runs under its `DeepFunctionStamp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedInnerFunction {
+    NoFunctions,
+    MultipleFunctions,
+    One(NodeId),
+}
+
+/// Rust-only (performance divergence): cached read-only caller-function properties used by
+/// `call_meets_block_inlining_requirements` (`inner_function_of_fast` and `references_eval`).
+#[derive(Clone, Copy)]
+struct CallerFnFacts {
+    stamp: DeepFunctionStamp,
+    inner_fn: CachedInnerFunction,
+    references_eval: Option<bool>,
+}
+
 /// Rust-only (performance divergence): what `updateFunctionStateForInlining` computes from a
 /// candidate function's subtree and name, kept between runs of the pass (each computed when the
 /// pass first asks for it). These are functions of the subtree (nested functions included:
@@ -125,10 +162,18 @@ type CachedReferenceUnitRecord = (
 
 #[derive(Default)]
 pub(crate) struct FunctionFactsCache {
-    functions: IndexMap<NodeId, FunctionFacts>,
+    functions: LookupMap<NodeId, FunctionFacts>,
     /// Rust-only (performance divergence): the answers of `maybeAddReferenceUsingMode` for call
     /// sites, by call node, candidate function and whether the mode is DIRECT (`KeptSite`).
-    kept_sites: IndexMap<(NodeId, NodeId, bool), KeptSite>,
+    kept_sites: LookupMap<(NodeId, NodeId, bool), KeptSite>,
+    /// Rust-only (performance divergence): cached `count_ast_size_up_to_limit(ast, node, limit)`
+    /// by `(node, stamp)` for `ast_size_limit`, avoiding repeated recounts of giant containing
+    /// functions on every call site.
+    ast_size_limit: i32,
+    ast_sizes: LookupMap<NodeId, (DeepFunctionStamp, i32)>,
+    /// Rust-only (performance divergence): cached `(inner_fn, references_eval)` per caller
+    /// function under `DeepFunctionStamp`, persisted across runs for call-site pre-screening.
+    caller_facts: LookupMap<NodeId, CallerFnFacts>,
     /// Rust-only (performance divergence): the `FindCandidateFunctions` events of each cached
     /// unit (`scan_candidate_functions_unit`, a function of the unit's subtree, its script,
     /// whether the reach includes globals, and `in_global_hoist_scope`) under `UnitStamps`.
@@ -185,14 +230,25 @@ struct KeptSite {
     /// Asked again in the call's scope, they read again every name declaration and known
     /// constant the computation read outside the stamps; everything else they read lies in the
     /// root's subtree.
-    decomposer_reads: Box<[(NodeId, bool)]>,
+    decomposer_reads: Option<Arc<[(NodeId, bool)]>>,
 }
 
 #[derive(Clone, PartialEq)]
 struct BodyFacts {
-    modified_parameters: IndexSet<JsString>,
+    modified_parameters: Option<Arc<IndexSet<JsString>>>,
     references_receiver: bool,
     has_inner_closures: bool,
+}
+
+impl BodyFacts {
+    fn from_inspected(facts: crate::function_argument_injector::FunctionBodyFacts) -> Self {
+        Self {
+            modified_parameters: (!facts.modified_parameters.is_empty())
+                .then(|| Arc::new(facts.modified_parameters)),
+            references_receiver: facts.references_receiver,
+            has_inner_closures: facts.has_inner_closures,
+        }
+    }
 }
 
 struct FunctionFacts {
@@ -205,6 +261,8 @@ struct FunctionFacts {
     meets_minimum_requirements: Option<bool>,
     body: Option<BodyFacts>,
     local_names: Option<bool>,
+    has_inner_closures_fast: Option<bool>,
+    body_has_declarations: Option<bool>,
 }
 
 impl FunctionFacts {
@@ -216,16 +274,14 @@ impl FunctionFacts {
         max_size_after_inlining: i32,
     ) -> Option<Self> {
         (*FUNCTION_FACTS_MODE)?;
-        let kept = compiler
-            .inline_functions_facts
-            .functions
-            .swap_remove(&fn_node);
+        let kept = compiler.inline_functions_facts.functions.remove(&fn_node);
+        let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
         if let Some(mut kept) = kept
             && kept.max_size_after_inlining == max_size_after_inlining
-            && SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, kept.stamp)
+            && kept.stamp == now_stamp
         {
             if kept.name != *name {
-                // Only `meets_minimum_requirements` depends on `name`; keep the 5 name-independent
+                // Only `meets_minimum_requirements` depends on `name`; keep the name-independent
                 // facts even when an anonymous IIFE's synthetic counter name shifts between runs.
                 kept.name = name.clone();
                 kept.meets_minimum_requirements = None;
@@ -233,7 +289,7 @@ impl FunctionFacts {
             return Some(kept);
         }
         Some(Self {
-            stamp: SyntacticScopeCache::deep_function_stamp(compiler, fn_node),
+            stamp: now_stamp,
             name: name.clone(),
             max_size_after_inlining,
             size_reaches_limit: None,
@@ -242,6 +298,8 @@ impl FunctionFacts {
             meets_minimum_requirements: None,
             body: None,
             local_names: None,
+            has_inner_closures_fast: None,
+            body_has_declarations: None,
         })
     }
 
@@ -273,10 +331,10 @@ impl FunctionFacts {
         }
     }
 
-    fn size_reaches_limit(&mut self, ast: &mut Ast, fn_node: NodeId) -> bool {
+    fn size_reaches_limit(&mut self, ast: &Ast, fn_node: NodeId) -> bool {
         let max = self.max_size_after_inlining;
         Self::fact(&mut self.size_reaches_limit, "size", || {
-            max <= NodeUtil::count_ast_size_up_to_limit(ast, fn_node, max)
+            max <= count_ast_size_up_to_limit_readonly(ast, fn_node, max)
         })
     }
 
@@ -316,12 +374,7 @@ impl FunctionFacts {
         fn_node: NodeId,
     ) -> BodyFacts {
         Self::fact(&mut self.body, "parameter uses", || {
-            let facts = injector.inspect_function::<true>(ast, fn_node);
-            BodyFacts {
-                modified_parameters: facts.modified_parameters,
-                references_receiver: facts.references_receiver,
-                has_inner_closures: facts.has_inner_closures,
-            }
+            BodyFacts::from_inspected(injector.inspect_function::<true>(ast, fn_node))
         })
     }
 
@@ -330,13 +383,63 @@ impl FunctionFacts {
             InlineFunctions::has_local_names(ast, fn_node)
         })
     }
+
+    fn has_inner_closures_fast(&mut self, ast: &Ast, fn_node: NodeId) -> bool {
+        Self::fact(&mut self.has_inner_closures_fast, "inner closures", || {
+            InlineFunctions::has_inner_closures_fast(ast, fn_node)
+        })
+    }
 }
+
+/// Rust-only (performance divergence): read-only equivalent of `NodeUtil::count_ast_size_up_to_limit`
+/// (exact pre-order visit matching `visit_pre_order_with_predicate`), callable from `&Ast` workers.
+fn count_ast_size_up_to_limit_readonly(ast: &Ast, n: NodeId, limit: i32) -> i32 {
+    fn walk(ast: &Ast, node: NodeId, limit: i32, size: &mut i32) {
+        *size = size.wrapping_add(1);
+        if *size < limit {
+            let mut c = node.get_first_child(ast);
+            while let Some(current) = c {
+                walk(ast, current, limit, size);
+                c = current.get_next(ast);
+            }
+        }
+    }
+    let mut size = 0i32;
+    walk(ast, n, limit, &mut size);
+    size
+}
+
+/// Rust-only: minimum user-code source characters required before spawning parallel helper threads.
+const PARALLEL_USER_CHARS_THRESHOLD: usize = 200_000;
 
 /// Rust-only: a top-level unit's stamps and `FindCandidateFunctions` events.
 type CandidateUnitEntry = (crate::unit_cache::UnitStamps, Box<[CandidateFnEvent]>);
 
-/// Rust-only: the minimum requirements and parameter uses `prefill_function_facts` computed.
-type PrefilledFacts = (Option<bool>, Option<BodyFacts>);
+/// Rust-only: facts of one candidate function computed by `prefill_function_facts`.
+#[derive(Default)]
+struct PrefilledFacts {
+    size_reaches_limit: Option<bool>,
+    direct_replacement: Option<bool>,
+    non_inlinable_param: Option<bool>,
+    local_names: Option<bool>,
+    has_inner_closures_fast: Option<bool>,
+    meets_minimum_requirements: Option<bool>,
+    body: Option<BodyFacts>,
+}
+
+/// Rust-only: work item for `prefill_function_facts`.
+struct PrefillTask {
+    fn_node: NodeId,
+    name: JsString,
+    is_named: bool,
+    need_size: bool,
+    need_direct: bool,
+    need_non_inlinable_param: bool,
+    need_local_names: bool,
+    need_inner_closures: bool,
+    need_minimum: bool,
+    need_body: bool,
+}
 
 /// Rust-only: the answers of `InlineFunctions::prefill_costs`, by function node.
 type PrefilledCosts = IndexMap<NodeId, (function_injector::CostQuery, bool)>;
@@ -359,6 +462,7 @@ pub struct InlineFunctions {
     function_argument_injector: Rc<FunctionArgumentInjector>,
 
     reach: Reach,
+    assume_strict_this: bool,
 
     enforce_max_size_after_inlining: bool,
     max_size_after_inlining: i32,
@@ -408,6 +512,7 @@ impl InlineFunctions {
             injector,
             function_argument_injector,
             reach,
+            assume_strict_this,
             enforce_max_size_after_inlining: max_size_after_inlining
                 != CompilerOptions::UNLIMITED_FUN_SIZE_AFTER_INLINING,
             max_size_after_inlining,
@@ -415,145 +520,175 @@ impl InlineFunctions {
         }
     }
 
-    /// Rust-only (performance divergence): the two costliest facts of `FunctionFacts` (the
-    /// minimum requirements and the parameter uses, `doesFunctionMeetMinimumRequirements` and
-    /// `inspectFunction`), computed on worker threads, in large batches, for the declared
-    /// candidate functions that the replay of `events` will consider and that have no current
-    /// kept facts, before the replay asks for them one by one on the compiler thread. Both read
-    /// only the function's subtree and its name, have no effect, and are kept under the same key
-    /// as when the pass computes them (`FunctionFacts::take`); a fact the pass would not have
-    /// asked for (the function fails an earlier test) is computed but changes nothing. Without
-    /// workers nothing is prefilled.
+    /// Rust-only (performance divergence): prefills all read-only `FunctionFacts`
+    /// (`size_reaches_limit`, `local_names`, `has_inner_closures_fast`, `direct_replacement`,
+    /// `non_inlinable_param`, `meets_minimum_requirements`, and `body`) on worker threads in
+    /// large batches for candidate functions (both subtree events and split top-level/nested
+    /// functions) whose cached facts are missing or stale, strictly gated on user-code size.
     fn prefill_function_facts(
         &self,
         compiler: &mut AbstractCompiler,
+        root: NodeId,
+        units: &[InlineFnUnit],
         entries: &[Option<CandidateUnitEntry>],
     ) {
         let Some(verify) = *FACTS_PREFILL_MODE else {
             return;
         };
-        // Written as `>=` so that the stress build finds the threshold.
-        let large = compiler.ast.node_count() >= 20_000;
-        if FUNCTION_FACTS_MODE.is_none() || !large {
+        if FUNCTION_FACTS_MODE.is_none() {
             return;
         }
-        // Without workers for the declared candidates there is nothing to do here.
-        let named = entries
-            .iter()
-            .flatten()
-            .flat_map(|(_, events)| events.iter())
-            .filter(|event| matches!(event, CandidateFnEvent::Named { .. }))
-            .count();
-        if crate::parallel_parse::parallel_thread_count(named, 32, 8) < 2 {
+        let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
+        if root_chars < PARALLEL_USER_CHARS_THRESHOLD {
             return;
         }
+        SyntacticScopeCache::drain_changes(compiler);
         let max = self.max_size_after_inlining;
+        let enforce_max_size = self.enforce_max_size_after_inlining;
+        let reach_includes_globals = self.reach.includes_globals();
         let fast_closure_reject =
             !compiler.is_debug_logging_enabled() && *FUNCTION_FACTS_MODE != Some(true);
-        // The candidates `find_named_functions` / `find_function_expressions` make from the events.
-        let mut todo: Vec<(NodeId, JsString, bool, bool)> = Vec::new();
-        for (_, events) in entries.iter().flatten() {
-            for event in events.iter() {
-                let ast = &compiler.ast;
-                let (fn_node, name) = match *event {
-                    CandidateFnEvent::Named { node, .. } => match node.get_token(ast) {
-                        Token::VAR | Token::LET | Token::CONST => {
-                            let Some(name_node) = node.get_first_child(ast) else {
-                                continue;
-                            };
-                            match name_node.get_first_child(ast) {
-                                Some(f) if name_node.is_name(ast) && f.is_function(ast) => {
-                                    (f, name_node.get_string(ast))
+        let ast = &compiler.ast;
+        let scope_cache = &compiler.syntactic_scope_cache;
+        let kept_fns = &compiler.inline_functions_facts.functions;
+
+        let mut todo: Vec<PrefillTask> = Vec::new();
+        let mut push_candidate = |fn_node: NodeId, name: JsString, is_named: bool| {
+            if Self::has_no_inline_annotation(ast, fn_node) {
+                return;
+            }
+            let now_stamp = scope_cache.recorded_deep_stamp(fn_node);
+            let kept = kept_fns
+                .get(&fn_node)
+                .filter(|k| k.max_size_after_inlining == max && k.stamp == now_stamp);
+            if enforce_max_size && kept.is_some_and(|k| k.size_reaches_limit == Some(true)) {
+                return;
+            }
+            if fast_closure_reject
+                && kept.is_some_and(|k| {
+                    k.local_names == Some(true) && k.has_inner_closures_fast == Some(true)
+                })
+            {
+                return;
+            }
+            let need_size = enforce_max_size && kept.is_none_or(|k| k.size_reaches_limit.is_none());
+            let need_direct = kept.is_none_or(|k| k.direct_replacement.is_none());
+            let need_non_inlinable_param = kept.is_none_or(|k| k.non_inlinable_param.is_none());
+            let need_local_names = kept.is_none_or(|k| k.local_names.is_none());
+            let need_inner_closures = fast_closure_reject
+                && kept.is_none_or(|k| k.body.is_none() && k.has_inner_closures_fast.is_none());
+            let need_minimum = is_named
+                && kept.is_none_or(|k| k.name != name || k.meets_minimum_requirements.is_none());
+            let failed_minimum = is_named
+                && kept
+                    .is_some_and(|k| k.name == name && k.meets_minimum_requirements == Some(false));
+            let need_body = !failed_minimum
+                && kept.is_none_or(|k| k.body.is_none() && k.non_inlinable_param != Some(true));
+            if need_size || need_direct || need_non_inlinable_param || need_minimum || need_body {
+                todo.push(PrefillTask {
+                    fn_node,
+                    name,
+                    is_named,
+                    need_size,
+                    need_direct,
+                    need_non_inlinable_param,
+                    need_local_names,
+                    need_inner_closures,
+                    need_minimum,
+                    need_body,
+                });
+            }
+        };
+
+        let resolve_named = |node: NodeId| -> Option<(NodeId, JsString)> {
+            match node.get_token(ast) {
+                Token::VAR | Token::LET | Token::CONST => {
+                    let name_node = node.get_first_child(ast)?;
+                    let f = name_node.get_first_child(ast)?;
+                    (name_node.is_name(ast) && f.is_function(ast))
+                        .then(|| (f, name_node.get_string(ast)))
+                }
+                Token::FUNCTION => Some((node, node.get_first_child(ast).unwrap().get_string(ast))),
+                _ => None,
+            }
+        };
+
+        let resolve_expr = |call_node: NodeId| -> Option<NodeId> {
+            let first = call_node.get_first_child(ast)?;
+            if first.is_function(ast) {
+                Some(first)
+            } else if NodeUtil::is_function_object_call(ast, call_node)
+                && let Some(recv) = first.get_first_child(ast)
+                && recv.is_function(ast)
+            {
+                Some(recv)
+            } else {
+                None
+            }
+        };
+
+        for (unit, entry) in units.iter().zip(entries.iter()) {
+            match unit.kind {
+                CacheUnitKind::SplitFnExit {
+                    fn_node,
+                    emit_named_decl,
+                    ..
+                } => {
+                    if emit_named_decl
+                        && (reach_includes_globals || !unit.in_global_hoist_scope)
+                        && let Some((f, name)) = resolve_named(fn_node)
+                    {
+                        push_candidate(f, name, true);
+                    }
+                }
+                CacheUnitKind::SplitNamedExit { node } => {
+                    if (reach_includes_globals || !unit.in_global_hoist_scope)
+                        && let Some((f, name)) = resolve_named(node)
+                    {
+                        push_candidate(f, name, true);
+                    }
+                }
+                CacheUnitKind::SplitCallExit { call_node } => {
+                    if (reach_includes_globals || !unit.in_global_hoist_scope)
+                        && let Some(f) = resolve_expr(call_node)
+                    {
+                        push_candidate(f, JsString::from(""), false);
+                    }
+                }
+                CacheUnitKind::Subtree => {
+                    if let Some((_, events)) = entry {
+                        for event in events.iter() {
+                            match *event {
+                                CandidateFnEvent::Named { node, .. } => {
+                                    if let Some((f, name)) = resolve_named(node) {
+                                        push_candidate(f, name, true);
+                                    }
                                 }
-                                _ => continue,
+                                CandidateFnEvent::Expr { call_node, .. } => {
+                                    if let Some(f) = resolve_expr(call_node) {
+                                        push_candidate(f, JsString::from(""), false);
+                                    }
+                                }
                             }
                         }
-                        Token::FUNCTION => {
-                            (node, node.get_first_child(ast).unwrap().get_string(ast))
-                        }
-                        _ => continue,
-                    },
-                    CandidateFnEvent::Expr { call_node, .. } => {
-                        let Some(first) = call_node.get_first_child(ast) else {
-                            continue;
-                        };
-                        let fn_node = if first.is_function(ast) {
-                            first
-                        } else if NodeUtil::is_function_object_call(ast, call_node)
-                            && let Some(recv) = first.get_first_child(ast)
-                            && recv.is_function(ast)
-                        {
-                            recv
-                        } else {
-                            continue;
-                        };
-                        // Anonymous IIFEs will hit `fast_closure_reject` if they have local names
-                        // and inner closures; skip prefilling those in O(1).
-                        if fast_closure_reject
-                            && !Self::has_require_inlining_annotation(ast, fn_node)
-                            && Self::has_local_names(ast, fn_node)
-                            && Self::has_inner_closures_fast(ast, fn_node)
-                        {
-                            continue;
-                        }
-                        // Only prefill name-independent `body` for anonymous expressions (their
-                        // synthetic `calls_seen` name is assigned during replay).
-                        let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
-                        let kept = compiler
-                            .inline_functions_facts
-                            .functions
-                            .get(&fn_node)
-                            .filter(|kept| {
-                                kept.max_size_after_inlining == max && kept.stamp == now_stamp
-                            });
-                        let need_body = kept.is_none_or(|k| k.body.is_none())
-                            && !Self::has_non_inlinable_param(
-                                &compiler.ast,
-                                NodeUtil::get_function_parameters(&compiler.ast, fn_node),
-                            );
-                        if need_body {
-                            todo.push((fn_node, JsString::from(""), false, true));
-                        }
-                        continue;
                     }
-                };
-                if fast_closure_reject
-                    && !Self::has_require_inlining_annotation(ast, fn_node)
-                    && Self::has_local_names(ast, fn_node)
-                    && Self::has_inner_closures_fast(ast, fn_node)
-                {
-                    continue;
-                }
-                let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
-                let kept = compiler
-                    .inline_functions_facts
-                    .functions
-                    .get(&fn_node)
-                    .filter(|kept| {
-                        kept.name == name
-                            && kept.max_size_after_inlining == max
-                            && kept.stamp == now_stamp
-                    });
-                let need_minimum = kept.is_none_or(|k| k.meets_minimum_requirements.is_none());
-                // The pass asks for the parameter uses only of a function without default values
-                // or destructuring among its parameters, which `inspectFunction` does not handle.
-                let need_body = kept.is_none_or(|k| k.body.is_none())
-                    && !Self::has_non_inlinable_param(
-                        &compiler.ast,
-                        NodeUtil::get_function_parameters(&compiler.ast, fn_node),
-                    );
-                if need_minimum || need_body {
-                    todo.push((fn_node, name, need_minimum, need_body));
                 }
             }
         }
-        let threads = crate::parallel_parse::parallel_thread_count(todo.len(), 64, 8);
+
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            todo.len(),
+            64,
+            root_chars,
+            100_000,
+            8,
+        );
         if threads < 2 {
             return;
         }
         // Large pieces: a few batches per thread, merged in order.
         let batch = todo.len().div_ceil(threads * 2);
-        let batches: Vec<&[(NodeId, JsString, bool, bool)]> = todo.chunks(batch).collect();
+        let batches: Vec<&[PrefillTask]> = todo.chunks(batch).collect();
         let mut computed: Vec<Option<Vec<PrefilledFacts>>> =
             (0..batches.len()).map(|_| None).collect();
         {
@@ -566,23 +701,68 @@ impl InlineFunctions {
                     catch_unwind(AssertUnwindSafe(|| {
                         items
                             .iter()
-                            .map(|(fn_node, name, need_minimum, need_body)| {
-                                let minimum = need_minimum.then(|| {
-                                    FunctionInjector::function_meets_minimum_requirements(
-                                        ast, name, *fn_node,
-                                    )
-                                });
-                                let body = need_body.then(|| {
+                            .map(|task| {
+                                let fn_node = task.fn_node;
+                                let mut out = PrefilledFacts::default();
+                                if task.need_size && !Self::is_always_inlinable(ast, fn_node) {
+                                    let reaches = max
+                                        <= count_ast_size_up_to_limit_readonly(ast, fn_node, max);
+                                    out.size_reaches_limit = Some(reaches);
+                                    if reaches {
+                                        return out;
+                                    }
+                                }
+                                if fast_closure_reject
+                                    && task.need_inner_closures
+                                    && !Self::has_require_inlining_annotation(ast, fn_node)
+                                {
+                                    let has_local = Self::has_local_names(ast, fn_node);
+                                    out.local_names = Some(has_local);
+                                    if has_local {
+                                        let has_inner = Self::has_inner_closures_fast(ast, fn_node);
+                                        out.has_inner_closures_fast = Some(has_inner);
+                                        if has_inner {
+                                            return out;
+                                        }
+                                    }
+                                }
+                                if task.need_direct {
+                                    out.direct_replacement = Some(
+                                        FunctionInjector::is_direct_call_node_replacement_possible(
+                                            ast, fn_node,
+                                        ),
+                                    );
+                                }
+                                if task.need_non_inlinable_param {
+                                    out.non_inlinable_param = Some(Self::has_non_inlinable_param(
+                                        ast,
+                                        NodeUtil::get_function_parameters(ast, fn_node),
+                                    ));
+                                }
+                                if task.need_minimum {
+                                    out.meets_minimum_requirements = Some(
+                                        FunctionInjector::function_meets_minimum_requirements(
+                                            ast, &task.name, fn_node,
+                                        ),
+                                    );
+                                }
+                                if task.need_body
+                                    && out.non_inlinable_param != Some(true)
+                                    && out.meets_minimum_requirements != Some(false)
+                                {
                                     let facts = FunctionArgumentInjector::inspect_function_body::<
                                         true,
-                                    >(ast, *fn_node);
-                                    BodyFacts {
-                                        modified_parameters: facts.modified_parameters,
-                                        references_receiver: facts.references_receiver,
-                                        has_inner_closures: facts.has_inner_closures,
+                                    >(ast, fn_node);
+                                    let has_inner = facts.has_inner_closures;
+                                    out.body = Some(BodyFacts::from_inspected(facts));
+                                    if has_inner
+                                        && out.local_names.is_none()
+                                        && task.need_local_names
+                                    {
+                                        out.local_names = Some(Self::has_local_names(ast, fn_node));
                                     }
-                                });
-                                (minimum, body)
+                                }
+                                out
                             })
                             .collect::<Vec<_>>()
                     }))
@@ -599,41 +779,141 @@ impl InlineFunctions {
             let Some(results) = results else {
                 continue;
             };
-            for ((fn_node, name, _, _), (minimum, body)) in items.iter().zip(results) {
-                let Some(mut facts) = FunctionFacts::take(compiler, *fn_node, name, max) else {
-                    continue;
-                };
+            for (task, pf) in items.iter().zip(results) {
+                let fn_node = task.fn_node;
                 if verify {
-                    if let Some(minimum) = minimum {
+                    if let Some(reaches) = pf.size_reaches_limit {
+                        assert!(
+                            reaches
+                                == (max
+                                    <= NodeUtil::count_ast_size_up_to_limit(
+                                        compiler, fn_node, max
+                                    )),
+                            "InlineFunctions: the prefilled size_reaches_limit of {} differs",
+                            task.name.to_string_lossy()
+                        );
+                    }
+                    if let Some(direct) = pf.direct_replacement {
+                        assert!(
+                            direct
+                                == FunctionInjector::is_direct_call_node_replacement_possible(
+                                    compiler, fn_node
+                                ),
+                            "InlineFunctions: the prefilled direct_replacement of {} differs",
+                            task.name.to_string_lossy()
+                        );
+                    }
+                    if let Some(non_inlinable) = pf.non_inlinable_param {
+                        assert!(
+                            non_inlinable
+                                == Self::has_non_inlinable_param(
+                                    compiler,
+                                    NodeUtil::get_function_parameters(compiler, fn_node),
+                                ),
+                            "InlineFunctions: the prefilled non_inlinable_param of {} differs",
+                            task.name.to_string_lossy()
+                        );
+                    }
+                    if let Some(local_names) = pf.local_names {
+                        assert!(
+                            local_names == Self::has_local_names(compiler, fn_node),
+                            "InlineFunctions: the prefilled local_names of {} differs",
+                            task.name.to_string_lossy()
+                        );
+                    }
+                    if let Some(has_inner) = pf.has_inner_closures_fast {
+                        assert!(
+                            has_inner == Self::has_inner_closures_fast(compiler, fn_node),
+                            "InlineFunctions: the prefilled has_inner_closures_fast of {} differs",
+                            task.name.to_string_lossy()
+                        );
+                    }
+                    if let Some(minimum) = pf.meets_minimum_requirements {
                         assert!(
                             minimum
                                 == self.injector.does_function_meet_minimum_requirements(
-                                    compiler, name, *fn_node
+                                    compiler, &task.name, fn_node
                                 ),
                             "InlineFunctions: the prefilled minimum requirements of {} differ",
-                            name.to_string_lossy()
+                            task.name.to_string_lossy()
                         );
                     }
-                    if let Some(body) = &body {
+                    if let Some(body) = &pf.body {
                         let facts = self
                             .function_argument_injector
-                            .inspect_function::<true>(compiler, *fn_node);
+                            .inspect_function::<true>(compiler, fn_node);
+                        let expected_mods = body.modified_parameters.as_deref();
+                        let mods_match = match expected_mods {
+                            None => facts.modified_parameters.is_empty(),
+                            Some(set) => *set == facts.modified_parameters,
+                        };
                         assert!(
-                            body.modified_parameters == facts.modified_parameters
+                            mods_match
                                 && body.references_receiver == facts.references_receiver
                                 && body.has_inner_closures == facts.has_inner_closures,
                             "InlineFunctions: the prefilled parameter uses of {} differ",
-                            name.to_string_lossy()
+                            task.name.to_string_lossy()
                         );
                     }
                 }
+                let now_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node);
+                let kept_entry = compiler.inline_functions_facts.functions.get_mut(&fn_node);
+                let facts = match kept_entry {
+                    Some(kept)
+                        if kept.max_size_after_inlining == max && kept.stamp == now_stamp =>
+                    {
+                        if task.is_named && kept.name != task.name {
+                            kept.name = task.name.clone();
+                            kept.meets_minimum_requirements = None;
+                        }
+                        kept
+                    }
+                    _ => {
+                        let fresh = FunctionFacts {
+                            stamp: now_stamp,
+                            name: task.name.clone(),
+                            max_size_after_inlining: max,
+                            size_reaches_limit: None,
+                            direct_replacement: None,
+                            non_inlinable_param: None,
+                            meets_minimum_requirements: None,
+                            body: None,
+                            local_names: None,
+                            has_inner_closures_fast: None,
+                            body_has_declarations: None,
+                        };
+                        compiler
+                            .inline_functions_facts
+                            .functions
+                            .insert(fn_node, fresh);
+                        compiler
+                            .inline_functions_facts
+                            .functions
+                            .get_mut(&fn_node)
+                            .unwrap()
+                    }
+                };
+                if facts.size_reaches_limit.is_none() {
+                    facts.size_reaches_limit = pf.size_reaches_limit;
+                }
+                if facts.direct_replacement.is_none() {
+                    facts.direct_replacement = pf.direct_replacement;
+                }
+                if facts.non_inlinable_param.is_none() {
+                    facts.non_inlinable_param = pf.non_inlinable_param;
+                }
+                if facts.local_names.is_none() {
+                    facts.local_names = pf.local_names;
+                }
+                if facts.has_inner_closures_fast.is_none() {
+                    facts.has_inner_closures_fast = pf.has_inner_closures_fast;
+                }
                 if facts.meets_minimum_requirements.is_none() {
-                    facts.meets_minimum_requirements = minimum;
+                    facts.meets_minimum_requirements = pf.meets_minimum_requirements;
                 }
                 if facts.body.is_none() {
-                    facts.body = body;
+                    facts.body = pf.body;
                 }
-                facts.keep(compiler, *fn_node);
             }
         }
     }
@@ -653,10 +933,50 @@ impl InlineFunctions {
             || (body.has_one_child(ast) && body.get_first_child(ast).unwrap().is_return(ast))
     }
 
+    /// Rust-only (performance divergence): cached `NodeUtil::count_ast_size_up_to_limit` by
+    /// `(node, DeepFunctionStamp)` so giant containing functions are counted once across call
+    /// sites and across passes while unchanged.
+    fn cached_ast_size_up_to_limit(
+        compiler: &mut AbstractCompiler,
+        node: NodeId,
+        limit: i32,
+    ) -> i32 {
+        let mode = *CALLSITE_PRESCREEN_MODE;
+        if mode == CallsitePrescreenMode::Off || FUNCTION_FACTS_MODE.is_none() {
+            return NodeUtil::count_ast_size_up_to_limit(compiler, node, limit);
+        }
+        let stamp = SyntacticScopeCache::deep_function_stamp(compiler, node);
+        let cache = &mut compiler.inline_functions_facts;
+        if cache.ast_size_limit != limit {
+            cache.ast_sizes.clear();
+            cache.ast_size_limit = limit;
+        }
+        if let Some(&(kept_stamp, kept_size)) = cache.ast_sizes.get(&node)
+            && kept_stamp == stamp
+        {
+            if mode == CallsitePrescreenMode::Verify || *FUNCTION_FACTS_MODE == Some(true) {
+                let fresh = NodeUtil::count_ast_size_up_to_limit(compiler, node, limit);
+                assert_eq!(
+                    kept_size,
+                    fresh,
+                    "InlineFunctions: cached ast_size_up_to_limit differs for {}",
+                    node.to_string(&compiler.ast)
+                );
+            }
+            return kept_size;
+        }
+        let size = count_ast_size_up_to_limit_readonly(&compiler.ast, node, limit);
+        compiler
+            .inline_functions_facts
+            .ast_sizes
+            .insert(node, (stamp, size));
+        size
+    }
+
     // port: InlineFunctions#targetSizeAfterInlineExceedsLimit
     fn target_size_after_inline_exceeds_limit(
         max_size_after_inlining: i32,
-        ast: &mut Ast,
+        compiler: &mut AbstractCompiler,
         containing_function: Option<NodeId>,
         function_state: &FunctionState,
     ) -> bool {
@@ -665,16 +985,19 @@ impl InlineFunctions {
         let Some(containing_function) = containing_function else {
             return false;
         };
-        let inlined_fun = function_state.get_fn().get_function_node(ast);
-        if Self::is_always_inlinable(ast, inlined_fun) {
+        let inlined_fun = function_state.get_fn().get_function_node(compiler);
+        if Self::is_always_inlinable(compiler, inlined_fun) {
             return false;
         }
 
-        let inlined_fun_body = NodeUtil::get_function_body(ast, inlined_fun);
+        let inlined_fun_body = NodeUtil::get_function_body(compiler, inlined_fun);
         let inlined_fun_size =
-            NodeUtil::count_ast_size_up_to_limit(ast, inlined_fun_body, max_size_after_inlining);
-        let target_fun_size =
-            NodeUtil::count_ast_size_up_to_limit(ast, containing_function, max_size_after_inlining);
+            Self::cached_ast_size_up_to_limit(compiler, inlined_fun_body, max_size_after_inlining);
+        let target_fun_size = Self::cached_ast_size_up_to_limit(
+            compiler,
+            containing_function,
+            max_size_after_inlining,
+        );
         inlined_fun_size + target_fun_size > max_size_after_inlining
     }
 
@@ -793,11 +1116,22 @@ impl InlineFunctions {
                 && *FUNCTION_FACTS_MODE != Some(true)
                 && !Self::has_require_inlining_annotation(compiler, fn_node)
                 && facts.as_ref().is_none_or(|f| f.body.is_none())
-                && Self::has_local_names(compiler, fn_node)
-                && Self::has_inner_closures_fast(compiler, fn_node)
             {
-                function_state.disallow_inlining(compiler, DisallowInliningReason::HAS_LOCAL_NAMES);
-                return;
+                let has_local = match facts {
+                    Some(facts) => facts.local_names(compiler, fn_node),
+                    None => Self::has_local_names(compiler, fn_node),
+                };
+                if has_local {
+                    let has_inner = match facts {
+                        Some(facts) => facts.has_inner_closures_fast(compiler, fn_node),
+                        None => Self::has_inner_closures_fast(compiler, fn_node),
+                    };
+                    if has_inner {
+                        function_state
+                            .disallow_inlining(compiler, DisallowInliningReason::HAS_LOCAL_NAMES);
+                        return;
+                    }
+                }
             }
 
             if match facts {
@@ -836,19 +1170,13 @@ impl InlineFunctions {
 
                 let body = match facts {
                     Some(facts) => facts.body(compiler, function_argument_injector, fn_node),
-                    None => {
-                        let body =
-                            function_argument_injector.inspect_function::<true>(compiler, fn_node);
-                        BodyFacts {
-                            modified_parameters: body.modified_parameters,
-                            references_receiver: body.references_receiver,
-                            has_inner_closures: body.has_inner_closures,
-                        }
-                    }
+                    None => BodyFacts::from_inspected(
+                        function_argument_injector.inspect_function::<true>(compiler, fn_node),
+                    ),
                 };
-                if !body.modified_parameters.is_empty() {
+                if let Some(modified_parameters) = body.modified_parameters {
                     function_state.inline_directly(false);
-                    function_state.set_names_to_alias(body.modified_parameters);
+                    function_state.set_names_to_alias(modified_parameters);
                 }
                 if body.references_receiver {
                     function_state.set_references_this(true);
@@ -934,18 +1262,22 @@ impl InlineFunctions {
         )
     }
 
+    fn body_has_declarations(ast: &Ast, fn_node: NodeId) -> bool {
+        let block = NodeUtil::get_function_body(ast, fn_node);
+        NodeUtil::has(
+            ast,
+            block,
+            &|ast, n| MatchDeclaration.apply(ast, n),
+            &|ast, n| MatchShallowStatement.apply(ast, n),
+        )
+    }
+
     /// `fn_node` is the function to inspect. Returns whether the function has parameters,
     /// var/const/let, class, or function declarations.
     // port: InlineFunctions#hasLocalNames
     fn has_local_names(ast: &Ast, fn_node: NodeId) -> bool {
-        let block = NodeUtil::get_function_body(ast, fn_node);
         NodeUtil::get_function_parameters(ast, fn_node).has_children(ast)
-            || NodeUtil::has(
-                ast,
-                block,
-                &|ast, n| MatchDeclaration.apply(ast, n),
-                &|ast, n| MatchShallowStatement.apply(ast, n),
-            )
+            || Self::body_has_declarations(ast, fn_node)
     }
 
     /// Checks if the given function matches the criteria for an inlinable function.
@@ -1035,8 +1367,8 @@ impl InlineFunctions {
 
     /// Remove entries from the list of candidates that can't be inlined.
     // port: InlineFunctions#trimCandidatesUsingOnCost
-    fn trim_candidates_using_on_cost(&mut self, compiler: &mut AbstractCompiler) {
-        let mut costs = self.prefill_costs(compiler);
+    fn trim_candidates_using_on_cost(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+        let mut costs = self.prefill_costs(compiler, root);
         let injector = &self.injector;
         self.fns.retain(|_, function_state| {
             if function_state.has_references() {
@@ -1162,14 +1494,17 @@ impl InlineFunctions {
     /// the same query (it changes nothing in another function's state before it asks).
     /// Thresholds: `node_count() >= 20_000` and `parallel_thread_count(functions, 32, 8)`;
     /// without workers nothing is prefilled.
-    fn prefill_costs(&mut self, compiler: &mut AbstractCompiler) -> PrefilledCosts {
+    fn prefill_costs(&mut self, compiler: &mut AbstractCompiler, root: NodeId) -> PrefilledCosts {
         let mut costs = PrefilledCosts::default();
-        let large = compiler.ast.node_count() >= 20_000;
-        if FACTS_PREFILL_MODE.is_none() || !large {
+        let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
+        if FACTS_PREFILL_MODE.is_none() || root_chars < PARALLEL_USER_CHARS_THRESHOLD {
             return costs;
         }
         let referenced = self.fns.values().filter(|f| f.has_references()).count();
-        if crate::parallel_parse::parallel_thread_count(referenced, 32, 8) < 2 {
+        if crate::parallel_parse::parallel_thread_count_for_chars(
+            referenced, 32, root_chars, 100_000, 8,
+        ) < 2
+        {
             return costs;
         }
         let mut queries = Vec::new();
@@ -1184,7 +1519,13 @@ impl InlineFunctions {
                 queries.push(query);
             }
         }
-        let threads = crate::parallel_parse::parallel_thread_count(queries.len(), 32, 8);
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            queries.len(),
+            32,
+            root_chars,
+            100_000,
+            8,
+        );
         if threads < 2 {
             return costs;
         }
@@ -1330,6 +1671,39 @@ impl InlineFunctions {
         while let Some(child) = c {
             Self::find_called_functions_into(ast, child, changed);
             c = child.get_next(ast);
+        }
+    }
+
+    /// Rust-only (performance divergence): materializes deferred scopes on surviving references
+    /// that require decomposition or block inlining right before `decompose_expressions` mutates
+    /// the AST, avoiding creating tens of thousands of scopes for call sites of candidates that
+    /// are later trimmed by cost or inlined directly.
+    fn materialize_reference_scopes(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        scope_creator: &mut SyntacticScopeCreator<'static>,
+        scope_memo: &mut IndexMap<NodeId, Scope>,
+    ) {
+        for function_state in self.fns.values_mut() {
+            if !function_state.can_inline() {
+                continue;
+            }
+            if let Some(references) = function_state.references.as_mut() {
+                for r#ref in references.values_mut() {
+                    if let Some(scope_root) = r#ref.scope_root.take()
+                        && (r#ref.requires_decomposition || r#ref.base.mode == InliningMode::BLOCK)
+                    {
+                        r#ref.base.scope = ensure_ancestor_scope(
+                            compiler,
+                            scope_creator,
+                            scope_memo,
+                            root,
+                            scope_root,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1576,14 +1950,43 @@ impl InlineFunctions {
             };
             entries.push(entry);
         }
-        self.prefill_function_facts(compiler, &entries);
+        self.prefill_function_facts(compiler, root, units, &entries);
         let mut finder = FindCandidateFunctions::new(self, compiler, root);
         let res = catch_unwind(AssertUnwindSafe(|| {
             for (unit, entry) in units.iter().zip(&entries) {
                 match unit.kind {
-                    CacheUnitKind::SplitFnExit { .. } => {}
+                    CacheUnitKind::SplitFnExit {
+                        fn_node,
+                        emit_named_decl,
+                        ..
+                    } => {
+                        if emit_named_decl
+                            && (reach_includes_globals || !unit.in_global_hoist_scope)
+                        {
+                            finder.replay_event(
+                                compiler,
+                                CandidateFnEvent::Named {
+                                    node: fn_node,
+                                    parent: unit.parent,
+                                    script: unit.script,
+                                },
+                            );
+                        }
+                    }
+                    CacheUnitKind::SplitNamedExit { node } => {
+                        if reach_includes_globals || !unit.in_global_hoist_scope {
+                            finder.replay_event(
+                                compiler,
+                                CandidateFnEvent::Named {
+                                    node,
+                                    parent: unit.parent,
+                                    script: unit.script,
+                                },
+                            );
+                        }
+                    }
                     CacheUnitKind::SplitCallExit { call_node } => {
-                        if reach_includes_globals {
+                        if reach_includes_globals || !unit.in_global_hoist_scope {
                             finder.replay_event(
                                 compiler,
                                 CandidateFnEvent::Expr {
@@ -1648,13 +2051,15 @@ impl InlineFunctions {
     /// `FunctionFactsCache::reference_units`; the others are scanned (`scan_reference_visits`, on
     /// worker threads when there are many). Before serial replay, cached units are filtered in
     /// parallel across `&Ast` workers using each unit's 4096-bit name Bloom mask and the exact
-    /// read-only candidate predicate so only matched events (~1–3%) are replayed serially in exact
-    /// post-order.
+    /// read-only candidate predicate, and uncached non-decomposer call sites are pre-screened in
+    /// parallel across workers, so serial replay runs in exact post-order with minimal work.
     fn find_candidate_references_with_unit_cache(
         &mut self,
         compiler: &mut AbstractCompiler,
         root: NodeId,
         units: &[InlineFnUnit],
+        scope_creator: &mut SyntacticScopeCreator<'static>,
+        scope_memo: &mut IndexMap<NodeId, Scope>,
     ) {
         use crate::unit_cache::UnitStamps;
         UnitStamps::refresh(compiler, root);
@@ -1813,13 +2218,19 @@ impl InlineFunctions {
             .any(|name| candidate_names.contains(name));
         enum FilteredRefItem {
             Event(CandidateRefEvent),
+            /// Rust-only (performance divergence): deduplicated non-lvalue `Name` event when
+            /// debug logging is off (only marks the candidate non-removable, independent of
+            /// call order and idempotent across repeated occurrences).
+            UnremovableName(JsString),
             FallbackUnit(usize),
         }
-        let filter_threads = if total_events >= 100_000 {
-            crate::parallel_parse::parallel_thread_count(total_events, 50_000, 8)
-        } else {
-            1
-        };
+        let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
+        let filter_threads =
+            if total_events >= 100_000 && root_chars >= PARALLEL_USER_CHARS_THRESHOLD {
+                crate::parallel_parse::parallel_thread_count(total_events, 50_000, 8)
+            } else {
+                1
+            };
         let filtered_batches: Vec<Vec<FilteredRefItem>> = {
             let ast = &compiler.ast;
             let anon_fns = &self.anon_fns;
@@ -1828,12 +2239,14 @@ impl InlineFunctions {
             let entries_ref = &entries;
             let filter_range = |start: usize, end: usize| -> Vec<FilteredRefItem> {
                 let mut out = Vec::new();
+                let mut seen_unremovable: LookupSet<JsString> = LookupSet::default();
                 for i in start..end {
                     let unit = &units_ref[i];
                     match unit.kind {
                         CacheUnitKind::SplitFnExit {
                             fn_node,
                             body_start_idx,
+                            ..
                         } => {
                             let has_tagged = entries_ref[body_start_idx..i]
                                 .iter()
@@ -1844,6 +2257,7 @@ impl InlineFunctions {
                                 ));
                             }
                         }
+                        CacheUnitKind::SplitNamedExit { .. } => {}
                         CacheUnitKind::SplitCallExit { call_node } => {
                             let ev = CandidateRefEvent::Call {
                                 call_node,
@@ -1895,6 +2309,16 @@ impl InlineFunctions {
                                         candidate_names,
                                         anon_fns,
                                     ) {
+                                        if !debug_logging
+                                            && let CandidateRefEvent::Name { node, .. } = *ev
+                                            && !NodeUtil::is_l_value(ast, node)
+                                        {
+                                            let name = node.get_string(ast);
+                                            if seen_unremovable.insert(name.clone()) {
+                                                out.push(FilteredRefItem::UnremovableName(name));
+                                            }
+                                            continue;
+                                        }
                                         out.push(FilteredRefItem::Event(ev.clone()));
                                     }
                                 }
@@ -1944,6 +2368,23 @@ impl InlineFunctions {
             }
         };
 
+        let prescreened = if *CALLSITE_PRESCREEN_MODE != CallsitePrescreenMode::Off {
+            let calls_iter = filtered_batches.iter().flat_map(|batch| {
+                batch.iter().filter_map(|item| match item {
+                    FilteredRefItem::Event(CandidateRefEvent::Call {
+                        call_node,
+                        enclosing_fn,
+                        scope_root,
+                        ..
+                    }) => Some((*call_node, *enclosing_fn, *scope_root)),
+                    _ => None,
+                })
+            });
+            self.prescreen_call_sites(compiler, root, root_chars, calls_iter)
+        } else {
+            LookupMap::default()
+        };
+
         let mut ref_finder = FindCandidatesReferences::new(
             compiler,
             root,
@@ -1953,6 +2394,9 @@ impl InlineFunctions {
             self.enforce_max_size_after_inlining,
             self.max_size_after_inlining,
             Arc::clone(&self.supplier_calls),
+            scope_creator,
+            scope_memo,
+            prescreened,
         );
         let res = catch_unwind(AssertUnwindSafe(|| {
             for batch in filtered_batches {
@@ -1960,6 +2404,11 @@ impl InlineFunctions {
                     match item {
                         FilteredRefItem::Event(ev) => {
                             ref_finder.replay_event(compiler, ev);
+                        }
+                        FilteredRefItem::UnremovableName(name) => {
+                            if let Some(fs) = ref_finder.function_map.get_mut(&name) {
+                                fs.remove = false;
+                            }
                         }
                         FilteredRefItem::FallbackUnit(i) => {
                             let unit = &units[i];
@@ -2005,6 +2454,272 @@ impl InlineFunctions {
             ))
         }));
         compiler.inline_functions_facts.reference_units = cache;
+    }
+
+    /// Rust-only (performance divergence): pre-screens uncached non-decomposer call sites in
+    /// parallel across `&Ast` worker threads (strictly user-code gated; runs single-threaded on
+    /// small jobs), evaluating `target_size_after_inline_exceeds_limit` and read-only
+    /// `can_inline_reference_to_function` checks (`DIRECT` and non-decomposer `BLOCK`) without
+    /// creating `Scope` objects or mutating the AST. Call sites needing `ExpressionDecomposer`
+    /// or `safe_name_id_supplier` are left for serial replay in exact post-order.
+    fn prescreen_call_sites(
+        &self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        root_chars: usize,
+        calls: impl Iterator<Item = (NodeId, Option<NodeId>, NodeId)>,
+    ) -> LookupMap<(NodeId, NodeId, bool), CanInlineResult> {
+        SyntacticScopeCache::drain_changes(compiler);
+        let ast = &compiler.ast;
+        let scope_cache = &compiler.syntactic_scope_cache;
+        let max_size = self.max_size_after_inlining;
+        let enforce_max_size = self.enforce_max_size_after_inlining;
+        let use_facts_cache = FUNCTION_FACTS_MODE.is_some();
+
+        // Snapshot per-candidate metadata for active candidates; workers read the persistent
+        // `ast_sizes` and `caller_facts` tables directly via `&SyntacticScopeCache` with zero copy.
+        let mut fn_infos: LookupMap<NodeId, PrescreenFnInfo> = LookupMap::default();
+        let shared_ast_sizes = if enforce_max_size
+            && use_facts_cache
+            && compiler.inline_functions_facts.ast_size_limit == max_size
+        {
+            Some(&compiler.inline_functions_facts.ast_sizes)
+        } else {
+            None
+        };
+        let shared_caller_facts =
+            use_facts_cache.then_some(&compiler.inline_functions_facts.caller_facts);
+
+        let kept_sites = &compiler.inline_functions_facts.kept_sites;
+        let kept_fns = &compiler.inline_functions_facts.functions;
+        let mut items: Vec<PrescreenCallItem> = Vec::new();
+        let mut seen_calls: LookupSet<(NodeId, NodeId)> = LookupSet::default();
+
+        for (call_node, enclosing_fn, scope_root) in calls {
+            let Some(child) = call_node.get_first_child(ast) else {
+                continue;
+            };
+            let fn_state = if child.is_name(ast) {
+                self.fns.get(child.get_string_ref(ast))
+            } else if child.is_function(ast) {
+                self.anon_fns.get(&child).and_then(|n| self.fns.get(n))
+            } else if NodeUtil::is_function_object_call(ast, call_node) {
+                let Some(fn_id) = child.get_first_child(ast) else {
+                    continue;
+                };
+                if fn_id.is_name(ast) {
+                    self.fns.get(fn_id.get_string_ref(ast))
+                } else if fn_id.is_function(ast) {
+                    self.anon_fns.get(&fn_id).and_then(|n| self.fns.get(n))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(fs) = fn_state.filter(|fs| fs.can_inline()) else {
+                continue;
+            };
+            let fn_node = fs.get_fn().get_function_node(ast);
+            if !seen_calls.insert((call_node, fn_node)) {
+                continue;
+            }
+            let site_root = FindCandidatesReferences::site_root(ast, call_node, enclosing_fn);
+            let is_cached_hit = |is_direct: bool| -> Option<CanInlineResult> {
+                if !use_facts_cache {
+                    return None;
+                }
+                let sroot = site_root?;
+                let kept = kept_sites.get(&(call_node, fn_node, is_direct))?;
+                if kept.root == sroot
+                    && scope_cache.recorded_deep_stamp(sroot) == kept.site
+                    && scope_cache.recorded_deep_stamp(fn_node) == kept.target
+                {
+                    Some(kept.result)
+                } else {
+                    None
+                }
+            };
+            let (try_direct, try_block) = if fs.can_inline_directly() {
+                match is_cached_hit(true) {
+                    Some(CanInlineResult::NO) => (false, is_cached_hit(false).is_none()),
+                    Some(_) => (false, false),
+                    None => (true, is_cached_hit(false).is_none()),
+                }
+            } else {
+                (false, is_cached_hit(false).is_none())
+            };
+            if !try_direct && !try_block {
+                continue;
+            }
+            fn_infos.entry(fn_node).or_insert_with(|| {
+                let fn_stamp = scope_cache.recorded_deep_stamp(fn_node);
+                let body_has_declarations = kept_fns
+                    .get(&fn_node)
+                    .filter(|k| k.stamp == fn_stamp)
+                    .and_then(|k| k.body_has_declarations);
+                let is_always_inlinable = Self::is_always_inlinable(ast, fn_node);
+                let body_size_up_to_limit = if enforce_max_size && !is_always_inlinable {
+                    let body = NodeUtil::get_function_body(ast, fn_node);
+                    shared_ast_sizes.and_then(|m| {
+                        m.get(&body)
+                            .filter(|&&(st, _)| st == scope_cache.recorded_deep_stamp(body))
+                            .map(|&(_, sz)| sz)
+                    })
+                } else {
+                    None
+                };
+                PrescreenFnInfo {
+                    references_this: fs.get_references_this(),
+                    has_inner_closures: fs.has_inner_closures(),
+                    has_names_to_alias: fs.names_to_alias.as_ref().is_some_and(|s| !s.is_empty()),
+                    is_always_inlinable,
+                    body_has_declarations,
+                    body_size_up_to_limit,
+                }
+            });
+            items.push(PrescreenCallItem {
+                call_node,
+                fn_node,
+                enclosing_fn,
+                scope_root,
+                try_direct,
+                try_block,
+            });
+        }
+
+        if items.is_empty() {
+            return LookupMap::default();
+        }
+
+        let threads = if root_chars >= PARALLEL_USER_CHARS_THRESHOLD {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                items.len(),
+                64,
+                root_chars,
+                100_000,
+                8,
+            )
+        } else {
+            1
+        };
+        let ast_analyzer = compiler.get_ast_analyzer();
+        let coding_convention = compiler.get_coding_convention();
+        let assume_strict_this = self.assume_strict_this;
+        let fai = FunctionArgumentInjector::new(ast_analyzer.clone());
+        let env = PrescreenEnv {
+            ast,
+            scope_cache,
+            root,
+            assume_strict_this,
+            enforce_max_size,
+            max_size,
+            ast_analyzer: &ast_analyzer,
+            fai: &fai,
+            coding_convention,
+            fn_infos: &fn_infos,
+            shared_caller_facts,
+            shared_ast_sizes,
+        };
+
+        let run_batch = |slice: &[PrescreenCallItem]| -> PrescreenWorkerOut {
+            let mut state = PrescreenWorkerState::default();
+            let mut answers = Vec::with_capacity(slice.len());
+            for item in slice {
+                let mut try_block = item.try_block;
+                if item.try_direct {
+                    if let Some(res) = prescreen_call_site(&env, &mut state, item, true) {
+                        answers.push(((item.call_node, item.fn_node, true), res));
+                        if res != CanInlineResult::NO {
+                            try_block = false;
+                        }
+                    } else {
+                        // Direct result unknown; wait for serial evaluation before trying block.
+                        try_block = false;
+                    }
+                }
+                if try_block && let Some(res) = prescreen_call_site(&env, &mut state, item, false) {
+                    answers.push(((item.call_node, item.fn_node, false), res));
+                }
+            }
+            PrescreenWorkerOut {
+                answers,
+                new_caller_facts: state.local_caller_facts,
+                new_ast_sizes: state.local_ast_sizes,
+                new_body_decls: state.local_body_decls,
+            }
+        };
+
+        let worker_outputs: Vec<PrescreenWorkerOut> = if threads < 2 {
+            vec![run_batch(&items)]
+        } else {
+            let batch_size = items.len().div_ceil(threads * 2).max(32);
+            let batches: Vec<&[PrescreenCallItem]> = items.chunks(batch_size).collect();
+            let mut outs = Vec::with_capacity(batches.len());
+            for worker_batch in crate::parallel_parse::run_scoped_indexed(
+                "closure-inlinecall",
+                threads,
+                &batches,
+                |_, slice| catch_unwind(AssertUnwindSafe(|| run_batch(slice))).ok(),
+            ) {
+                for (_, out) in worker_batch {
+                    outs.push(out);
+                }
+            }
+            outs
+        };
+
+        let mut prescreened: LookupMap<(NodeId, NodeId, bool), CanInlineResult> =
+            LookupMap::with_capacity(items.len());
+        let facts_cache = &mut compiler.inline_functions_facts;
+        if enforce_max_size && use_facts_cache && facts_cache.ast_size_limit != max_size {
+            facts_cache.ast_sizes.clear();
+            facts_cache.ast_size_limit = max_size;
+        }
+        let scope_cache = &compiler.syntactic_scope_cache;
+        for out in worker_outputs {
+            for (k, v) in out.answers {
+                prescreened.insert(k, v);
+            }
+            if use_facts_cache {
+                for (caller_fn, (inner_fn, references_eval)) in out.new_caller_facts {
+                    let stamp = scope_cache.recorded_deep_stamp(caller_fn);
+                    facts_cache
+                        .caller_facts
+                        .entry(caller_fn)
+                        .and_modify(|cf| {
+                            if cf.stamp != stamp {
+                                *cf = CallerFnFacts {
+                                    stamp,
+                                    inner_fn,
+                                    references_eval,
+                                };
+                            } else if cf.references_eval.is_none() && references_eval.is_some() {
+                                cf.references_eval = references_eval;
+                            }
+                        })
+                        .or_insert(CallerFnFacts {
+                            stamp,
+                            inner_fn,
+                            references_eval,
+                        });
+                }
+                if enforce_max_size {
+                    for (node, sz) in out.new_ast_sizes {
+                        let stamp = scope_cache.recorded_deep_stamp(node);
+                        facts_cache.ast_sizes.insert(node, (stamp, sz));
+                    }
+                }
+                for (fn_node, has_decls) in out.new_body_decls {
+                    if let Some(ff) = facts_cache.functions.get_mut(&fn_node)
+                        && ff.stamp == scope_cache.recorded_deep_stamp(fn_node)
+                    {
+                        ff.body_has_declarations = Some(has_decls);
+                    }
+                }
+            }
+        }
+        prescreened
     }
 }
 
@@ -2116,8 +2831,16 @@ impl CompilerPass for InlineFunctions {
         if self.fns.is_empty() {
             return; // Nothing left to do.
         }
+        let mut scope_creator = SyntacticScopeCreator::new();
+        let mut scope_memo: IndexMap<NodeId, Scope> = IndexMap::default();
         if use_unit_cache {
-            self.find_candidate_references_with_unit_cache(compiler, root, &cached_units);
+            self.find_candidate_references_with_unit_cache(
+                compiler,
+                root,
+                &cached_units,
+                &mut scope_creator,
+                &mut scope_memo,
+            );
         } else if threads >= 2 {
             let debug_logging = compiler.is_debug_logging_enabled();
             let mut name_bloom = [0u64; 64];
@@ -2175,6 +2898,9 @@ impl CompilerPass for InlineFunctions {
                 self.enforce_max_size_after_inlining,
                 self.max_size_after_inlining,
                 Arc::clone(&self.supplier_calls),
+                &mut scope_creator,
+                &mut scope_memo,
+                LookupMap::default(),
             );
             let res = catch_unwind(AssertUnwindSafe(|| {
                 for (idx, item) in ordered.into_iter().enumerate() {
@@ -2215,6 +2941,9 @@ impl CompilerPass for InlineFunctions {
                 self.enforce_max_size_after_inlining,
                 self.max_size_after_inlining,
                 Arc::clone(&self.supplier_calls),
+                &mut scope_creator,
+                &mut scope_memo,
+                LookupMap::default(),
             );
             let res = catch_unwind(AssertUnwindSafe(|| {
                 ref_finder.walk_node(compiler, root, None, None, root);
@@ -2244,15 +2973,16 @@ impl CompilerPass for InlineFunctions {
         let fn_names: IndexSet<JsString> = self.fns.keys().cloned().collect();
         self.injector.set_known_constant_functions(fn_names);
 
-        self.trim_candidates_using_on_cost(compiler);
+        self.trim_candidates_using_on_cost(compiler, root);
         if self.fns.is_empty() {
             return; // Nothing left to do.
         }
         self.resolve_inline_conflicts(compiler);
+        self.materialize_reference_scopes(compiler, root, &mut scope_creator, &mut scope_memo);
         self.decompose_expressions(compiler);
         // Rust-only (performance divergence): walk only the ancestor paths of surviving inlinable
         // call sites instead of the entire AST in Walk 3.
-        let mut allowed_nodes = IndexSet::<NodeId>::default();
+        let mut allowed_nodes = LookupSet::<NodeId>::default();
         for function_state in self.fns.values() {
             if function_state.can_inline() {
                 for r#ref in function_state.get_references() {
@@ -2289,6 +3019,7 @@ impl CompilerPass for InlineFunctions {
 const SUB_IIFE_SPLIT_CHARS: usize = 16_000;
 const SUB_IIFE_CHUNK_CHARS: usize = 24_000;
 const SUB_IIFE_CHUNK_STMTS: usize = 48;
+const MAX_SPLIT_DEPTH: u8 = 4;
 
 fn unit_stamps_of(
     compiler: &AbstractCompiler,
@@ -2316,17 +3047,44 @@ enum CacheUnitKind {
     SplitFnExit {
         fn_node: NodeId,
         body_start_idx: usize,
+        emit_named_decl: bool,
+    },
+    SplitNamedExit {
+        node: NodeId,
     },
     SplitCallExit {
         call_node: NodeId,
     },
 }
 
-fn unwrap_splittable_iife_call(ast: &Ast, stmt: NodeId) -> Option<(NodeId, Option<NodeId>)> {
-    if !stmt.is_expr_result(ast) {
-        return None;
+#[derive(Clone, Copy)]
+struct SplitCtx {
+    script: NodeId,
+    in_global_hoist_scope: bool,
+    enclosing_fn: Option<NodeId>,
+    scope_root: NodeId,
+    depth: u8,
+}
+
+#[inline]
+fn has_at_least_n_children(ast: &Ast, node: NodeId, n: usize) -> bool {
+    let mut count = 0usize;
+    let mut c = node.get_first_child(ast);
+    while let Some(cur) = c {
+        count += 1;
+        if count >= n {
+            return true;
+        }
+        c = cur.get_next(ast);
     }
-    let mut cur = stmt.get_first_child(ast)?;
+    false
+}
+
+/// Unwraps up to 3 unary wrappers (`!`, `void`, `+`, `-`, `~`) around a `CALL` / `OPTCHAIN_CALL`
+/// expression, returning `(call_node, callee_fn)` where `callee_fn` is the immediately-called
+/// `FUNCTION` (direct or via `.call(...)`).
+fn unwrap_splittable_iife_expr(ast: &Ast, expr: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+    let mut cur = expr;
     for _ in 0..3 {
         match cur.get_token(ast) {
             Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
@@ -2354,131 +3112,201 @@ fn unwrap_splittable_iife_call(ast: &Ast, stmt: NodeId) -> Option<(NodeId, Optio
 }
 
 fn is_splittable_iife_function(ast: &Ast, f: NodeId) -> bool {
-    if (f.get_length(ast).max(0) as usize) < SUB_IIFE_SPLIT_CHARS {
-        return false;
-    }
     let Some(body) = f.get_last_child(ast) else {
         return false;
     };
     if !body.is_block(ast) || body.is_synthetic_block(ast) {
         return false;
     }
-    body.get_first_child(ast)
-        .and_then(|c| c.get_next(ast))
-        .and_then(|c| c.get_next(ast))
-        .and_then(|c| c.get_next(ast))
-        .is_some()
+    let len = f.get_length(ast).max(0) as usize;
+    if len < SUB_IIFE_SPLIT_CHARS && !has_at_least_n_children(ast, body, 64) {
+        return false;
+    }
+    if has_at_least_n_children(ast, body, 4) {
+        return true;
+    }
+    // Also split outer wrapper IIFEs with 1-3 statements if a child statement itself is large
+    // (e.g., `"use strict"; (function() { ... })()`).
+    let mut c = body.get_first_child(ast);
+    while let Some(child) = c {
+        if (child.get_length(ast).max(0) as usize) >= SUB_IIFE_SPLIT_CHARS {
+            return true;
+        }
+        c = child.get_next(ast);
+    }
+    false
 }
 
-fn push_split_iife_function(ast: &Ast, script: NodeId, f: NodeId, units: &mut Vec<InlineFnUnit>) {
+fn is_splittable_block(ast: &Ast, block: NodeId) -> bool {
+    if !block.is_block(ast) || block.is_synthetic_block(ast) {
+        return false;
+    }
+    let len = block.get_length(ast).max(0) as usize;
+    (len >= SUB_IIFE_SPLIT_CHARS && has_at_least_n_children(ast, block, 4))
+        || has_at_least_n_children(ast, block, 32)
+}
+
+fn call_has_splittable_fn(ast: &Ast, call: NodeId, callee_fn: Option<NodeId>) -> bool {
+    if callee_fn.is_some_and(|f| is_splittable_iife_function(ast, f)) {
+        return true;
+    }
+    let Some(callee) = call.get_first_child(ast) else {
+        return false;
+    };
+    let mut arg = callee.get_next(ast);
+    while let Some(a) = arg {
+        if a.is_function(ast) && is_splittable_iife_function(ast, a) {
+            return true;
+        }
+        arg = a.get_next(ast);
+    }
+    false
+}
+
+fn push_chunked_statements(
+    ast: &Ast,
+    ctx: SplitCtx,
+    container: NodeId,
+    units: &mut Vec<InlineFnUnit>,
+) {
+    let mut chunk: Vec<NodeId> = Vec::new();
+    let mut chunk_chars = 0usize;
+    let flush_chunk =
+        |units: &mut Vec<InlineFnUnit>, chunk: &mut Vec<NodeId>, chunk_chars: &mut usize| {
+            if !chunk.is_empty() {
+                units.push(InlineFnUnit {
+                    script: Some(ctx.script),
+                    parent: Some(container),
+                    in_global_hoist_scope: ctx.in_global_hoist_scope,
+                    enclosing_fn: ctx.enclosing_fn,
+                    scope_root: ctx.scope_root,
+                    kind: CacheUnitKind::Subtree,
+                    nodes: std::mem::take(chunk),
+                });
+                *chunk_chars = 0;
+            }
+        };
+    let mut st = container.get_first_child(ast);
+    while let Some(s) = st {
+        let len = s.get_length(ast).max(0) as usize;
+        let before_len = units.len();
+        if try_push_split_stmt(ast, ctx, container, s, units) {
+            if !chunk.is_empty() {
+                // Emit the accumulated statements in exact source order before the split
+                // statement, shifting every nested `SplitFnExit::body_start_idx` by +1 to match.
+                let mut split_tail = units.split_off(before_len);
+                flush_chunk(units, &mut chunk, &mut chunk_chars);
+                for u in &mut split_tail {
+                    if let CacheUnitKind::SplitFnExit { body_start_idx, .. } = &mut u.kind {
+                        *body_start_idx += 1;
+                    }
+                }
+                units.extend(split_tail);
+            }
+        } else {
+            if !chunk.is_empty()
+                && (chunk.len() >= SUB_IIFE_CHUNK_STMTS
+                    || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
+            {
+                flush_chunk(units, &mut chunk, &mut chunk_chars);
+            }
+            chunk.push(s);
+            chunk_chars += len;
+            if chunk_chars >= SUB_IIFE_CHUNK_CHARS {
+                flush_chunk(units, &mut chunk, &mut chunk_chars);
+            }
+        }
+        st = s.get_next(ast);
+    }
+    flush_chunk(units, &mut chunk, &mut chunk_chars);
+}
+
+fn push_split_function(
+    ast: &Ast,
+    ctx: SplitCtx,
+    parent: Option<NodeId>,
+    f: NodeId,
+    emit_named_decl: bool,
+    units: &mut Vec<InlineFnUnit>,
+) {
     let fn_name = f.get_first_child(ast).unwrap();
     let args = fn_name.get_next(ast).unwrap();
     let body = args.get_next(ast).unwrap();
-    let body_start_idx = units.len();
-    units.push(InlineFnUnit {
-        script: Some(script),
-        parent: Some(f),
-        in_global_hoist_scope: false,
-        enclosing_fn: Some(f),
-        scope_root: f,
-        kind: CacheUnitKind::Subtree,
-        nodes: vec![fn_name, args],
-    });
-    let mut chunk: Vec<NodeId> = Vec::new();
-    let mut chunk_chars = 0usize;
-    let mut st = body.get_first_child(ast);
-    while let Some(stmt) = st {
-        let len = stmt.get_length(ast).max(0) as usize;
-        if !chunk.is_empty()
-            && (chunk.len() >= SUB_IIFE_CHUNK_STMTS || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
-        {
-            units.push(InlineFnUnit {
-                script: Some(script),
-                parent: Some(body),
-                in_global_hoist_scope: false,
-                enclosing_fn: Some(f),
-                scope_root: body,
-                kind: CacheUnitKind::Subtree,
-                nodes: std::mem::take(&mut chunk),
-            });
-            chunk_chars = 0;
-        }
-        chunk.push(stmt);
-        chunk_chars += len;
-        if chunk_chars >= SUB_IIFE_CHUNK_CHARS {
-            units.push(InlineFnUnit {
-                script: Some(script),
-                parent: Some(body),
-                in_global_hoist_scope: false,
-                enclosing_fn: Some(f),
-                scope_root: body,
-                kind: CacheUnitKind::Subtree,
-                nodes: std::mem::take(&mut chunk),
-            });
-            chunk_chars = 0;
-        }
-        st = stmt.get_next(ast);
-    }
-    if !chunk.is_empty() {
+    let is_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, f);
+    let body_start_idx;
+    if is_decl {
         units.push(InlineFnUnit {
-            script: Some(script),
-            parent: Some(body),
+            script: Some(ctx.script),
+            parent: Some(f),
+            in_global_hoist_scope: ctx.in_global_hoist_scope,
+            enclosing_fn: ctx.enclosing_fn,
+            scope_root: ctx.scope_root,
+            kind: CacheUnitKind::Subtree,
+            nodes: vec![fn_name],
+        });
+        body_start_idx = units.len();
+        units.push(InlineFnUnit {
+            script: Some(ctx.script),
+            parent: Some(f),
             in_global_hoist_scope: false,
             enclosing_fn: Some(f),
-            scope_root: body,
+            scope_root: f,
             kind: CacheUnitKind::Subtree,
-            nodes: chunk,
+            nodes: vec![args],
+        });
+    } else {
+        body_start_idx = units.len();
+        units.push(InlineFnUnit {
+            script: Some(ctx.script),
+            parent: Some(f),
+            in_global_hoist_scope: false,
+            enclosing_fn: Some(f),
+            scope_root: f,
+            kind: CacheUnitKind::Subtree,
+            nodes: vec![fn_name, args],
         });
     }
+    let body_ctx = SplitCtx {
+        script: ctx.script,
+        in_global_hoist_scope: false,
+        enclosing_fn: Some(f),
+        scope_root: body,
+        depth: ctx.depth + 1,
+    };
+    push_chunked_statements(ast, body_ctx, body, units);
     units.push(InlineFnUnit {
-        script: Some(script),
+        script: Some(ctx.script),
         parent: f.get_parent(ast),
-        in_global_hoist_scope: true,
-        enclosing_fn: None,
-        scope_root: f,
+        in_global_hoist_scope: ctx.in_global_hoist_scope,
+        enclosing_fn: ctx.enclosing_fn,
+        scope_root: ctx.scope_root,
         kind: CacheUnitKind::SplitFnExit {
             fn_node: f,
             body_start_idx,
+            emit_named_decl,
         },
         nodes: Vec::new(),
     });
 }
 
-fn try_push_split_top_level_iife(
+fn push_split_call(
     ast: &Ast,
-    root: NodeId,
-    script: NodeId,
-    stmt: NodeId,
+    ctx: SplitCtx,
+    call: NodeId,
+    callee_fn: Option<NodeId>,
     units: &mut Vec<InlineFnUnit>,
-) -> bool {
-    let Some((call, callee_fn)) = unwrap_splittable_iife_call(ast, stmt) else {
-        return false;
-    };
+) {
     let callee = call.get_first_child(ast).unwrap();
     let split_callee = callee_fn.is_some_and(|f| is_splittable_iife_function(ast, f));
-    let mut any_split_arg = false;
-    if !split_callee {
-        let mut arg = callee.get_next(ast);
-        while let Some(a) = arg {
-            if a.is_function(ast) && is_splittable_iife_function(ast, a) {
-                any_split_arg = true;
-                break;
-            }
-            arg = a.get_next(ast);
-        }
-    }
-    if !split_callee && !any_split_arg {
-        return false;
-    }
     if let Some(f) = callee_fn.filter(|_| split_callee) {
-        push_split_iife_function(ast, script, f, units);
+        push_split_function(ast, ctx, f.get_parent(ast), f, false, units);
     } else {
         units.push(InlineFnUnit {
-            script: Some(script),
+            script: Some(ctx.script),
             parent: Some(call),
-            in_global_hoist_scope: true,
-            enclosing_fn: None,
-            scope_root: root,
+            in_global_hoist_scope: ctx.in_global_hoist_scope,
+            enclosing_fn: ctx.enclosing_fn,
+            scope_root: ctx.scope_root,
             kind: CacheUnitKind::Subtree,
             nodes: vec![callee],
         });
@@ -2486,14 +3314,14 @@ fn try_push_split_top_level_iife(
     let mut arg = callee.get_next(ast);
     while let Some(a) = arg {
         if a.is_function(ast) && is_splittable_iife_function(ast, a) {
-            push_split_iife_function(ast, script, a, units);
+            push_split_function(ast, ctx, Some(call), a, false, units);
         } else {
             units.push(InlineFnUnit {
-                script: Some(script),
+                script: Some(ctx.script),
                 parent: Some(call),
-                in_global_hoist_scope: true,
-                enclosing_fn: None,
-                scope_root: root,
+                in_global_hoist_scope: ctx.in_global_hoist_scope,
+                enclosing_fn: ctx.enclosing_fn,
+                scope_root: ctx.scope_root,
                 kind: CacheUnitKind::Subtree,
                 nodes: vec![a],
             });
@@ -2501,21 +3329,181 @@ fn try_push_split_top_level_iife(
         arg = a.get_next(ast);
     }
     units.push(InlineFnUnit {
-        script: Some(script),
+        script: Some(ctx.script),
         parent: call.get_parent(ast),
-        in_global_hoist_scope: true,
-        enclosing_fn: None,
-        scope_root: root,
+        in_global_hoist_scope: ctx.in_global_hoist_scope,
+        enclosing_fn: ctx.enclosing_fn,
+        scope_root: ctx.scope_root,
         kind: CacheUnitKind::SplitCallExit { call_node: call },
         nodes: Vec::new(),
     });
-    true
+}
+
+/// Splits large IIFE calls (`(function(){})()`, `!function(){}()`, `(function(){}).call(...)`,
+/// `var x = (function(){})()`, `x = (function(){})()`), large function declarations/assignments
+/// (`var x = function(){}`, `x = function(){}`, `function f(){}`), large blocks (e.g. inlined
+/// top-level IIFEs), and nested large IIFEs into fine-grained cached units while preserving exact
+/// Walk 1 and Walk 2 post-order events.
+fn try_push_split_stmt(
+    ast: &Ast,
+    ctx: SplitCtx,
+    parent: NodeId,
+    stmt: NodeId,
+    units: &mut Vec<InlineFnUnit>,
+) -> bool {
+    if ctx.depth >= MAX_SPLIT_DEPTH {
+        return false;
+    }
+    match stmt.get_token(ast) {
+        Token::EXPR_RESULT => {
+            let Some(expr) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            if expr.is_assign(ast)
+                && let Some(lhs) = expr.get_first_child(ast)
+                && let Some(rhs) = lhs.get_next(ast)
+                && rhs.get_next(ast).is_none()
+            {
+                if let Some((call, callee_fn)) = unwrap_splittable_iife_expr(ast, rhs)
+                    && call_has_splittable_fn(ast, call, callee_fn)
+                {
+                    units.push(InlineFnUnit {
+                        script: Some(ctx.script),
+                        parent: Some(expr),
+                        in_global_hoist_scope: ctx.in_global_hoist_scope,
+                        enclosing_fn: ctx.enclosing_fn,
+                        scope_root: ctx.scope_root,
+                        kind: CacheUnitKind::Subtree,
+                        nodes: vec![lhs],
+                    });
+                    push_split_call(ast, ctx, call, callee_fn, units);
+                    return true;
+                }
+                if rhs.is_function(ast) && is_splittable_iife_function(ast, rhs) {
+                    units.push(InlineFnUnit {
+                        script: Some(ctx.script),
+                        parent: Some(expr),
+                        in_global_hoist_scope: ctx.in_global_hoist_scope,
+                        enclosing_fn: ctx.enclosing_fn,
+                        scope_root: ctx.scope_root,
+                        kind: CacheUnitKind::Subtree,
+                        nodes: vec![lhs],
+                    });
+                    push_split_function(ast, ctx, Some(expr), rhs, false, units);
+                    return true;
+                }
+                return false;
+            }
+            if let Some((call, callee_fn)) = unwrap_splittable_iife_expr(ast, expr)
+                && call_has_splittable_fn(ast, call, callee_fn)
+            {
+                push_split_call(ast, ctx, call, callee_fn, units);
+                return true;
+            }
+            false
+        }
+        Token::VAR | Token::LET | Token::CONST => {
+            if !NodeUtil::is_statement(ast, stmt) || !stmt.has_one_child(ast) {
+                return false;
+            }
+            let Some(name_node) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            if !name_node.is_name(ast) {
+                return false;
+            }
+            let Some(init) = name_node.get_first_child(ast) else {
+                return false;
+            };
+            if let Some((call, callee_fn)) = unwrap_splittable_iife_expr(ast, init)
+                && call_has_splittable_fn(ast, call, callee_fn)
+            {
+                push_split_call(ast, ctx, call, callee_fn, units);
+                return true;
+            }
+            if init.is_function(ast) && is_splittable_iife_function(ast, init) {
+                push_split_function(ast, ctx, Some(name_node), init, false, units);
+                units.push(InlineFnUnit {
+                    script: Some(ctx.script),
+                    parent: Some(parent),
+                    in_global_hoist_scope: ctx.in_global_hoist_scope,
+                    enclosing_fn: ctx.enclosing_fn,
+                    scope_root: ctx.scope_root,
+                    kind: CacheUnitKind::SplitNamedExit { node: stmt },
+                    nodes: Vec::new(),
+                });
+                return true;
+            }
+            false
+        }
+        Token::FUNCTION => {
+            if NodeUtil::is_statement(ast, stmt)
+                && NodeUtil::is_function_declaration(ast, stmt)
+                && is_splittable_iife_function(ast, stmt)
+            {
+                push_split_function(ast, ctx, Some(parent), stmt, true, units);
+                return true;
+            }
+            false
+        }
+        Token::BLOCK => {
+            if !is_splittable_block(ast, stmt) {
+                return false;
+            }
+            let child_global =
+                ctx.in_global_hoist_scope && !NodeUtil::is_class_static_block(ast, stmt);
+            let child_scope = if !NodeUtil::is_switch_case(ast, parent) && !parent.is_catch(ast) {
+                stmt
+            } else {
+                ctx.scope_root
+            };
+            let inner_ctx = SplitCtx {
+                script: ctx.script,
+                in_global_hoist_scope: child_global,
+                enclosing_fn: ctx.enclosing_fn,
+                scope_root: child_scope,
+                depth: ctx.depth + 1,
+            };
+            push_chunked_statements(ast, inner_ctx, stmt, units);
+            true
+        }
+        Token::LABEL => {
+            if !stmt.has_two_children(ast) {
+                return false;
+            }
+            let label_name = stmt.get_first_child(ast).unwrap();
+            let block = label_name.get_next(ast).unwrap();
+            if !label_name.is_label_name(ast) || !is_splittable_block(ast, block) {
+                return false;
+            }
+            units.push(InlineFnUnit {
+                script: Some(ctx.script),
+                parent: Some(stmt),
+                in_global_hoist_scope: ctx.in_global_hoist_scope,
+                enclosing_fn: ctx.enclosing_fn,
+                scope_root: ctx.scope_root,
+                kind: CacheUnitKind::Subtree,
+                nodes: vec![label_name],
+            });
+            let inner_ctx = SplitCtx {
+                script: ctx.script,
+                in_global_hoist_scope: ctx.in_global_hoist_scope,
+                enclosing_fn: ctx.enclosing_fn,
+                scope_root: block,
+                depth: ctx.depth + 1,
+            };
+            push_chunked_statements(ast, inner_ctx, block, units);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Rust-only (performance divergence): the top-level units of `root` (a ROOT) whose walks are kept
 /// (`FunctionFactsCache::candidate_units`, `reference_units`): each statement of a script (with
-/// giant top-level IIFEs / UMD factories split into body-statement units so one inline does not
-/// invalidate a whole file), or a script with a module body, as an `InlineFnUnit`.
+/// giant IIFEs / UMD factories / nested IIFEs / large blocks split into body-statement units so
+/// one inline does not invalidate a whole file), or a script with a module body, as an
+/// `InlineFnUnit`.
 fn cache_units(ast: &Ast, root: NodeId) -> Vec<InlineFnUnit> {
     let mut units = Vec::new();
     let mut c = root.get_first_child(ast);
@@ -2524,57 +3512,14 @@ fn cache_units(ast: &Ast, root: NodeId) -> Vec<InlineFnUnit> {
             && let Some(first) = script.get_first_child(ast)
             && !first.is_module_body(ast)
         {
-            let mut chunk: Vec<NodeId> = Vec::new();
-            let mut chunk_chars = 0usize;
-            let flush_chunk = |units: &mut Vec<InlineFnUnit>,
-                               chunk: &mut Vec<NodeId>,
-                               chunk_chars: &mut usize| {
-                if !chunk.is_empty() {
-                    units.push(InlineFnUnit {
-                        script: Some(script),
-                        parent: Some(script),
-                        in_global_hoist_scope: true,
-                        enclosing_fn: None,
-                        scope_root: root,
-                        kind: CacheUnitKind::Subtree,
-                        nodes: std::mem::take(chunk),
-                    });
-                    *chunk_chars = 0;
-                }
+            let ctx = SplitCtx {
+                script,
+                in_global_hoist_scope: true,
+                enclosing_fn: None,
+                scope_root: root,
+                depth: 0,
             };
-            let mut st = Some(first);
-            while let Some(s) = st {
-                let len = s.get_length(ast).max(0) as usize;
-                let before_len = units.len();
-                if try_push_split_top_level_iife(ast, root, script, s, &mut units) {
-                    if !chunk.is_empty() {
-                        // Emit the accumulated statements in exact source order before the split
-                        // IIFE, shifting `SplitFnExit::body_start_idx` by +1 to match.
-                        let mut split_tail = units.split_off(before_len);
-                        flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
-                        for u in &mut split_tail {
-                            if let CacheUnitKind::SplitFnExit { body_start_idx, .. } = &mut u.kind {
-                                *body_start_idx += 1;
-                            }
-                        }
-                        units.extend(split_tail);
-                    }
-                } else {
-                    if !chunk.is_empty()
-                        && (chunk.len() >= SUB_IIFE_CHUNK_STMTS
-                            || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
-                    {
-                        flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
-                    }
-                    chunk.push(s);
-                    chunk_chars += len;
-                    if chunk_chars >= SUB_IIFE_CHUNK_CHARS {
-                        flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
-                    }
-                }
-                st = s.get_next(ast);
-            }
-            flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+            push_chunked_statements(ast, ctx, script, &mut units);
         } else {
             units.push(InlineFnUnit {
                 script: script.is_script(ast).then_some(script),
@@ -3727,7 +4672,7 @@ struct CallVisitor<'a, C> {
     anon_function_map: &'a IndexMap<NodeId, JsString>,
     /// Rust-only (performance divergence): optional set of nodes along ancestor paths to surviving
     /// call sites (used in Walk 3) and a 4096-bit Bloom filter over `function_map` keys.
-    allowed_nodes: Option<IndexSet<NodeId>>,
+    allowed_nodes: Option<LookupSet<NodeId>>,
     name_bloom: [u64; 64],
 }
 
@@ -3753,7 +4698,7 @@ impl<'a, C: CallVisitorCallback> CallVisitor<'a, C> {
         fns: &'a mut IndexMap<JsString, FunctionState>,
         anon_fns: &'a IndexMap<NodeId, JsString>,
         callback: C,
-        allowed_nodes: IndexSet<NodeId>,
+        allowed_nodes: LookupSet<NodeId>,
     ) -> Self {
         let name_bloom = Self::build_name_bloom(fns);
         Self {
@@ -3832,6 +4777,676 @@ impl<C: CallVisitorCallback> Callback for CallVisitor<'_, C> {
     }
 }
 
+/// Rust-only (performance divergence): placeholder `Scope` stored in `Reference::base.scope`
+/// while `Reference::scope_root` is `Some(_)`; replaced via `ensure_ancestor_scope` in
+/// `InlineFunctions::materialize_reference_scopes` for surviving BLOCK / decomposition sites.
+const LAZY_SCOPE_PLACEHOLDER: Scope = crate::scope::ScopeId(std::num::NonZeroU32::MAX);
+
+struct ReadOnlyAst<'a>(&'a Ast);
+
+impl crate::ast_analyzer::AstAnalyzerContext for ReadOnlyAst<'_> {
+    fn get_ast(&self) -> &Ast {
+        self.0
+    }
+    fn get_type_registry_and_ast(&mut self) -> (Option<&mut closure_jstype::JSTypeRegistry>, &Ast) {
+        (None, self.0)
+    }
+}
+
+fn subtree_has_uncolored_jstype(ast: &Ast, n: NodeId) -> bool {
+    if n.get_color_ref(ast).is_none() && n.get_jstype(ast).is_some() {
+        return true;
+    }
+    let mut c = n.get_first_child(ast);
+    while let Some(child) = c {
+        if subtree_has_uncolored_jstype(ast, child) {
+            return true;
+        }
+        c = child.get_next(ast);
+    }
+    false
+}
+
+/// Rust-only (performance divergence): read-only equivalent of
+/// `scope.get_closest_hoist_scope()`, returning `Some(None)` for the global scope (`root`),
+/// `Some(Some(caller_fn))` for a function body block scope, or `None` for non-function hoist
+/// scopes (which fall back to serial evaluation).
+fn hoist_scope_caller_fn(ast: &Ast, root: NodeId, scope_root: NodeId) -> Option<Option<NodeId>> {
+    let mut cur = scope_root;
+    loop {
+        if cur == root {
+            return Some(None);
+        }
+        if NodeUtil::is_function_block(ast, cur) && !cur.is_synthetic_block(ast) {
+            return Some(Some(cur.get_parent(ast)?));
+        }
+        if cur.is_function(ast)
+            || cur.is_module_body(ast)
+            || NodeUtil::is_class_static_block(ast, cur)
+        {
+            return None;
+        }
+        cur = cur.get_parent(ast)?;
+    }
+}
+
+/// Rust-only (performance divergence): short-circuiting equivalent of
+/// `FunctionInjector::inner_function_of`, stopping as soon as 2 inner functions/initializers are
+/// found.
+fn inner_function_of_fast(ast: &Ast, container_fn: NodeId) -> CachedInnerFunction {
+    fn walk(ast: &Ast, n: NodeId, container_fn: NodeId, found: &mut CachedInnerFunction) {
+        if n != container_fn && NodeUtil::is_function_or_non_static_class_field_initializer(ast, n)
+        {
+            match *found {
+                CachedInnerFunction::NoFunctions => *found = CachedInnerFunction::One(n),
+                CachedInnerFunction::One(_) | CachedInnerFunction::MultipleFunctions => {
+                    *found = CachedInnerFunction::MultipleFunctions;
+                    return;
+                }
+            }
+        }
+        let mut c = n.get_first_child(ast);
+        while let Some(child) = c {
+            walk(ast, child, container_fn, found);
+            if *found == CachedInnerFunction::MultipleFunctions {
+                return;
+            }
+            c = child.get_next(ast);
+        }
+    }
+    let mut found = CachedInnerFunction::NoFunctions;
+    walk(ast, container_fn, container_fn, &mut found);
+    found
+}
+
+fn references_eval_readonly(ast: &Ast, container_fn: NodeId) -> bool {
+    NodeUtil::has(
+        ast,
+        container_fn,
+        &|ast, n| n.is_name(ast) && n.get_string_ref(ast) == "eval",
+        &|ast, n| !n.is_function(ast) || n == container_fn,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ArgValue {
+    Node(NodeId),
+    SyntheticThis,
+    SyntheticUndefined,
+}
+
+fn gather_local_names_readonly(ast: &Ast, n: NodeId, names: &mut IndexSet<JsString>) {
+    if n.is_function(ast) {
+        if NodeUtil::is_function_declaration(ast, n) {
+            names.insert(n.get_first_child(ast).unwrap().get_string(ast));
+        }
+        return;
+    } else if n.is_name(ast) {
+        match n.get_parent(ast).unwrap().get_token(ast) {
+            Token::VAR | Token::LET | Token::CONST | Token::CATCH => {
+                names.insert(n.get_string(ast));
+            }
+            _ => {}
+        }
+    }
+    let mut c = n.get_first_child(ast);
+    while let Some(child) = c {
+        gather_local_names_readonly(ast, child, names);
+        c = child.get_next(ast);
+    }
+}
+
+/// Rust-only (performance divergence): `&Ast`-only equivalent of
+/// `FunctionArgumentInjector::find_parameters_referenced_after_side_effect`.
+fn find_parameters_referenced_after_side_effect_readonly(
+    ast: &Ast,
+    ast_analyzer: &crate::ast_analyzer::AstAnalyzer,
+    parameters: &IndexSet<JsString>,
+    root: NodeId,
+) -> (IndexSet<JsString>, IndexSet<JsString>) {
+    struct Collector<'a> {
+        ast_analyzer: &'a crate::ast_analyzer::AstAnalyzer,
+        parameters: &'a IndexSet<JsString>,
+        locals: IndexSet<JsString>,
+        side_effect_seen: bool,
+        parameters_referenced: IndexSet<JsString>,
+        name_node_has_been_seen: bool,
+        params_with_names_before: IndexSet<JsString>,
+        loops_entered: i32,
+    }
+    impl Collector<'_> {
+        fn visit_post(&mut self, ast: &Ast, node: NodeId) {
+            if NodeUtil::is_loop_structure(ast, node) {
+                self.loops_entered += 1;
+            }
+            let traverse = !(self.side_effect_seen
+                && self.parameters.len() == self.parameters_referenced.len());
+            if traverse {
+                let mut c = node.get_first_child(ast);
+                while let Some(current) = c {
+                    let next = current.get_next(ast);
+                    self.visit_post(ast, current);
+                    c = next;
+                }
+            }
+            if node.is_name(ast) {
+                let name = node.get_string(ast);
+                if self.parameters.contains(&name) && self.name_node_has_been_seen {
+                    self.params_with_names_before.insert(name);
+                }
+                self.name_node_has_been_seen = true;
+            }
+            if NodeUtil::is_loop_structure(ast, node) {
+                self.loops_entered -= 1;
+                if self.loops_entered == 0 && !self.side_effect_seen {
+                    self.parameters_referenced.clear();
+                }
+            }
+            if !self.side_effect_seen {
+                let tok = node.get_token(ast);
+                let se = if NodeUtil::is_assignment_op(ast, node)
+                    || tok == Token::INC
+                    || tok == Token::DEC
+                {
+                    let lhs = node.get_first_child(ast).unwrap();
+                    !(lhs.is_name(ast) && self.locals.contains(lhs.get_string_ref(ast)))
+                } else if tok == Token::CALL {
+                    let mut cx = ReadOnlyAst(ast);
+                    self.ast_analyzer
+                        .function_call_has_side_effects(&mut cx, node)
+                } else if tok == Token::NEW {
+                    self.ast_analyzer
+                        .constructor_call_has_side_effects(ast, node)
+                } else {
+                    tok == Token::DELPROP
+                };
+                if se {
+                    self.side_effect_seen = true;
+                }
+            }
+            if self.loops_entered != 0 || self.side_effect_seen {
+                if node.is_name(ast) {
+                    let name = node.get_string(ast);
+                    if self.parameters.contains(&name) {
+                        self.parameters_referenced.insert(name);
+                    }
+                } else if node.is_this(ast) {
+                    self.parameters_referenced.insert(JsString::from(
+                        crate::function_argument_injector::THIS_MARKER,
+                    ));
+                }
+            }
+        }
+    }
+    let mut locals = parameters.clone();
+    gather_local_names_readonly(ast, root, &mut locals);
+    let mut collector = Collector {
+        ast_analyzer,
+        parameters,
+        locals,
+        side_effect_seen: false,
+        parameters_referenced: IndexSet::default(),
+        name_node_has_been_seen: false,
+        params_with_names_before: IndexSet::default(),
+        loops_entered: 0,
+    };
+    collector.visit_post(ast, root);
+    (
+        collector.parameters_referenced,
+        collector.params_with_names_before,
+    )
+}
+
+/// Rust-only (performance divergence): read-only equivalent of checking whether
+/// `get_function_call_parameter_map` + `gather_call_arguments_needing_temps` returns an empty set
+/// (with `names_to_alias` passed as `has_names_to_alias`). Returns `None` when serial evaluation
+/// is needed (rest params, duplicate params, extra args that may touch `safe_name_id_supplier` or
+/// anon param names, or uncolored `JSType` nodes under `use_types_for_local_optimization`).
+fn call_arguments_need_no_temps_readonly(
+    env: &PrescreenEnv<'_>,
+    fn_node: NodeId,
+    call_node: NodeId,
+    has_names_to_alias: bool,
+    is_block_mode: bool,
+) -> Option<bool> {
+    let ast = env.ast;
+    let block = fn_node.get_last_child(ast)?;
+    let mut args: Vec<(Option<JsString>, ArgValue)> = Vec::with_capacity(4);
+    let mut c_arg = call_node.get_second_child(ast);
+    let this_arg = if c_arg.is_some() && NodeUtil::is_function_object_call(ast, call_node) {
+        let first_arg = c_arg.unwrap();
+        c_arg = first_arg.get_next(ast);
+        if !fn_node.is_arrow_function(ast) {
+            ArgValue::Node(first_arg)
+        } else {
+            ArgValue::SyntheticThis
+        }
+    } else {
+        if NodeUtil::is_function_object_apply(ast, call_node) {
+            return None;
+        }
+        ArgValue::SyntheticUndefined
+    };
+    args.push((
+        Some(JsString::from(
+            crate::function_argument_injector::THIS_MARKER,
+        )),
+        this_arg,
+    ));
+
+    let mut fn_param = NodeUtil::get_function_parameters(ast, fn_node).get_first_child(ast);
+    while let Some(param) = fn_param {
+        if param.is_rest(ast) || !param.is_name(ast) {
+            return None;
+        }
+        let pname = param.get_string(ast);
+        if args.iter().any(|(k, _)| k.as_ref() == Some(&pname)) {
+            return None;
+        }
+        if let Some(arg) = c_arg {
+            args.push((Some(pname), ArgValue::Node(arg)));
+            c_arg = arg.get_next(ast);
+        } else {
+            args.push((Some(pname), ArgValue::SyntheticUndefined));
+        }
+        fn_param = param.get_next(ast);
+    }
+
+    if c_arg.is_some() {
+        // In BLOCK mode `get_function_call_parameter_map` invokes `safe_name_id_supplier` for
+        // extra arguments; in DIRECT mode an empty body cannot reference synthetic anon params.
+        if is_block_mode || block.has_children(ast) {
+            return None;
+        }
+        while let Some(arg) = c_arg {
+            args.push((None, ArgValue::Node(arg)));
+            c_arg = arg.get_next(ast);
+        }
+    }
+
+    if has_names_to_alias {
+        return Some(false);
+    }
+
+    let arg_count = args.len() as i32;
+    let this_is_implicit = match this_arg {
+        ArgValue::SyntheticUndefined => true,
+        ArgValue::SyntheticThis => fn_node.is_arrow_function(ast),
+        ArgValue::Node(n) => {
+            NodeUtil::is_undefined(ast, n) || (fn_node.is_arrow_function(ast) && n.is_this(ast))
+        }
+    };
+    let has_minimal_parameters = this_is_implicit && arg_count <= 2;
+    let is_trivial_body = has_minimal_parameters
+        && (!block.has_children(ast)
+            || (block.has_one_child(ast)
+                && !env
+                    .fai
+                    .body_may_have_conditional_code(ast, block.get_last_child(ast).unwrap())));
+
+    let use_types = env.ast_analyzer.uses_types_for_local_optimization();
+    let mut side_effect_sets: Option<(IndexSet<JsString>, IndexSet<JsString>)> = None;
+
+    for (param_name_opt, arg_val) in &args {
+        let ArgValue::Node(c_arg) = *arg_val else {
+            continue;
+        };
+        if use_types && subtree_has_uncolored_jstype(ast, c_arg) {
+            return None;
+        }
+        let references = match param_name_opt {
+            Some(p) => NodeUtil::get_name_reference_count(ast, block, p.clone()),
+            None => 0,
+        };
+        let mut cx = ReadOnlyAst(ast);
+        let arg_side_effects = env.ast_analyzer.may_have_side_effects(&mut cx, c_arg);
+
+        let requires_temporary = if !arg_side_effects && references == 0 {
+            false
+        } else {
+            let mut trivial_ok = false;
+            if is_trivial_body && has_minimal_parameters && references == 1 {
+                let c_arg_side_effected = NodeUtil::can_be_side_effected(ast, c_arg);
+                if !c_arg_side_effected && !arg_side_effects {
+                    trivial_ok = true;
+                } else {
+                    if side_effect_sets.is_none() {
+                        if use_types && subtree_has_uncolored_jstype(ast, block) {
+                            return None;
+                        }
+                        let params: IndexSet<JsString> =
+                            args.iter().filter_map(|(k, _)| k.clone()).collect();
+                        side_effect_sets =
+                            Some(find_parameters_referenced_after_side_effect_readonly(
+                                ast,
+                                env.ast_analyzer,
+                                &params,
+                                block,
+                            ));
+                    }
+                    let (after_se, names_before) = side_effect_sets.as_ref().unwrap();
+                    let blocked_by_se = c_arg_side_effected
+                        && param_name_opt
+                            .as_ref()
+                            .is_some_and(|p| after_se.contains(p));
+                    let blocked_by_before = arg_side_effects
+                        && param_name_opt
+                            .as_ref()
+                            .is_some_and(|p| names_before.contains(p));
+                    trivial_ok = !blocked_by_se && !blocked_by_before;
+                }
+            }
+            if trivial_ok {
+                false
+            } else if arg_side_effects
+                || (references > 0 && env.ast_analyzer.may_effect_mutable_state(&mut cx, c_arg))
+            {
+                true
+            } else {
+                let side_effected_after = if NodeUtil::can_be_side_effected(ast, c_arg) {
+                    if side_effect_sets.is_none() {
+                        if use_types && subtree_has_uncolored_jstype(ast, block) {
+                            return None;
+                        }
+                        let params: IndexSet<JsString> =
+                            args.iter().filter_map(|(k, _)| k.clone()).collect();
+                        side_effect_sets =
+                            Some(find_parameters_referenced_after_side_effect_readonly(
+                                ast,
+                                env.ast_analyzer,
+                                &params,
+                                block,
+                            ));
+                    }
+                    let (after_se, _) = side_effect_sets.as_ref().unwrap();
+                    param_name_opt
+                        .as_ref()
+                        .is_some_and(|p| after_se.contains(p))
+                } else {
+                    false
+                };
+                if side_effected_after {
+                    true
+                } else if references > 1 {
+                    match c_arg.get_token(ast) {
+                        Token::NAME => {
+                            let name = c_arg.get_string(ast);
+                            env.coding_convention.is_exported(&name, true)
+                                || env.coding_convention.is_exported(&name, false)
+                        }
+                        Token::THIS => false,
+                        Token::STRINGLIT => c_arg.get_string_ref(ast).length() >= 2,
+                        _ => !NodeUtil::is_immutable_value(ast, c_arg),
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+
+        if requires_temporary {
+            let is_skipped_only_this = this_is_implicit
+                && args.len() == 1
+                && param_name_opt
+                    .as_ref()
+                    .is_some_and(|p| *p == crate::function_argument_injector::THIS_MARKER);
+            if !is_skipped_only_this {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+struct PrescreenFnInfo {
+    references_this: bool,
+    has_inner_closures: bool,
+    has_names_to_alias: bool,
+    is_always_inlinable: bool,
+    body_has_declarations: Option<bool>,
+    body_size_up_to_limit: Option<i32>,
+}
+
+struct PrescreenCallItem {
+    call_node: NodeId,
+    fn_node: NodeId,
+    enclosing_fn: Option<NodeId>,
+    scope_root: NodeId,
+    try_direct: bool,
+    try_block: bool,
+}
+
+struct PrescreenEnv<'a> {
+    ast: &'a Ast,
+    scope_cache: &'a SyntacticScopeCache,
+    root: NodeId,
+    assume_strict_this: bool,
+    enforce_max_size: bool,
+    max_size: i32,
+    ast_analyzer: &'a crate::ast_analyzer::AstAnalyzer,
+    fai: &'a FunctionArgumentInjector,
+    coding_convention: &'a dyn crate::coding_convention::CodingConvention,
+    fn_infos: &'a LookupMap<NodeId, PrescreenFnInfo>,
+    shared_caller_facts: Option<&'a LookupMap<NodeId, CallerFnFacts>>,
+    shared_ast_sizes: Option<&'a LookupMap<NodeId, (DeepFunctionStamp, i32)>>,
+}
+
+#[derive(Default)]
+struct PrescreenWorkerState {
+    local_caller_facts: IndexMap<NodeId, (CachedInnerFunction, Option<bool>)>,
+    local_ast_sizes: IndexMap<NodeId, i32>,
+    local_body_decls: IndexMap<NodeId, bool>,
+}
+
+struct PrescreenWorkerOut {
+    answers: Vec<((NodeId, NodeId, bool), CanInlineResult)>,
+    new_caller_facts: IndexMap<NodeId, (CachedInnerFunction, Option<bool>)>,
+    new_ast_sizes: IndexMap<NodeId, i32>,
+    new_body_decls: IndexMap<NodeId, bool>,
+}
+
+fn prescreen_ast_size(
+    env: &PrescreenEnv<'_>,
+    state: &mut PrescreenWorkerState,
+    node: NodeId,
+) -> i32 {
+    if let Some(shared) = env.shared_ast_sizes
+        && let Some(&(stamp, sz)) = shared.get(&node)
+        && stamp == env.scope_cache.recorded_deep_stamp(node)
+    {
+        return sz;
+    }
+    if let Some(&sz) = state.local_ast_sizes.get(&node) {
+        return sz;
+    }
+    let sz = count_ast_size_up_to_limit_readonly(env.ast, node, env.max_size);
+    state.local_ast_sizes.insert(node, sz);
+    sz
+}
+
+/// Rust-only (performance divergence): read-only pre-screen of one `(call_node, fn_node, is_direct)`
+/// site matching `FindCandidatesReferences::add_reference_using_mode` for every site that does not
+/// need `ExpressionDecomposer` or `safe_name_id_supplier`. Returns `None` to defer to serial.
+fn prescreen_call_site(
+    env: &PrescreenEnv<'_>,
+    state: &mut PrescreenWorkerState,
+    item: &PrescreenCallItem,
+    is_direct: bool,
+) -> Option<CanInlineResult> {
+    let ast = env.ast;
+    let call_node = item.call_node;
+    let fn_node = item.fn_node;
+    let info = env.fn_infos.get(&fn_node)?;
+
+    // 1. target_size_after_inline_exceeds_limit
+    if env.enforce_max_size
+        && let Some(containing_fn) = item.enclosing_fn
+        && !info.is_always_inlinable
+    {
+        let inlined_fun_size = match info.body_size_up_to_limit {
+            Some(sz) => sz,
+            None => prescreen_ast_size(env, state, NodeUtil::get_function_body(ast, fn_node)),
+        };
+        let target_fun_size = prescreen_ast_size(env, state, containing_fn);
+        if inlined_fun_size + target_fun_size > env.max_size {
+            return Some(CanInlineResult::NO);
+        }
+    }
+
+    // 2. is_supported_call_type
+    let first = call_node.get_first_child(ast)?;
+    if !first.is_name(ast) {
+        if NodeUtil::is_function_object_call(ast, call_node) {
+            if !env.assume_strict_this && !fn_node.is_arrow_function(ast) {
+                let this_value = call_node.get_second_child(ast);
+                if this_value.is_none_or(|v| !v.is_this(ast)) {
+                    return Some(CanInlineResult::NO);
+                }
+            }
+        } else if NodeUtil::is_function_object_apply(ast, call_node) {
+            return Some(CanInlineResult::NO);
+        }
+    }
+
+    // 3. has_spread_call_argument
+    let mut arg = call_node.get_second_child(ast);
+    while let Some(cur) = arg {
+        if cur.is_spread(ast) {
+            return Some(CanInlineResult::NO);
+        }
+        arg = cur.get_next(ast);
+    }
+
+    // 4. contains_closures (scope.is_global() <=> scope_root == root)
+    if info.has_inner_closures
+        && (item.scope_root != env.root || NodeUtil::is_within_loop(ast, call_node))
+    {
+        return Some(CanInlineResult::NO);
+    }
+
+    // 5. references_this
+    if info.references_this && !NodeUtil::is_function_object_call(ast, call_node) {
+        return Some(CanInlineResult::NO);
+    }
+
+    if is_direct {
+        // can_inline_reference_directly
+        if !FunctionInjector::is_direct_call_node_replacement_possible(ast, fn_node) {
+            return Some(CanInlineResult::NO);
+        }
+        if !first.is_name(ast) {
+            if NodeUtil::is_function_object_call(ast, call_node) {
+                let c_arg = call_node.get_second_child(ast);
+                if !fn_node.is_arrow_function(ast) && c_arg.is_none_or(|a| !a.is_this(ast)) {
+                    return Some(CanInlineResult::NO);
+                }
+            } else if NodeUtil::is_function_object_apply(ast, call_node) {
+                return None;
+            }
+        }
+        let no_temps = call_arguments_need_no_temps_readonly(
+            env,
+            fn_node,
+            call_node,
+            info.has_names_to_alias,
+            false,
+        )?;
+        return Some(if no_temps {
+            CanInlineResult::YES
+        } else {
+            CanInlineResult::NO
+        });
+    }
+
+    // BLOCK mode: evaluate `call_meets_block_inlining_requirements` FIRST (pure `&Ast`, zero
+    // `Scope`, zero `ExpressionDecomposer`, zero `safe_name_id_supplier`). Whenever it proves
+    // `false`, `can_inline_reference_as_statement_block` is guaranteed to return `NO` regardless
+    // of whether `classify_call_site` would have invoked `ExpressionDecomposer`, avoiding both
+    // decomposer construction on Run 1 and `decomposer_reads_hold` on subsequent runs.
+    let parent = call_node.get_parent(ast)?;
+    let grand_parent = parent.get_parent(ast);
+    let is_expr_call = NodeUtil::is_expr_call(ast, parent);
+    if !is_expr_call && grand_parent.is_none() {
+        return None;
+    }
+
+    let callee_contains_vars = match info.body_has_declarations {
+        Some(v) => v,
+        None => *state
+            .local_body_decls
+            .entry(fn_node)
+            .or_insert_with(|| InlineFunctions::body_has_declarations(ast, fn_node)),
+    };
+
+    let caller_fn_opt = hoist_scope_caller_fn(ast, env.root, item.scope_root)?;
+    let forbid_temps = if let Some(caller_fn) = caller_fn_opt {
+        let (inner_fn, eval_opt) = if let Some(shared) = env.shared_caller_facts
+            && let Some(cf) = shared.get(&caller_fn)
+            && cf.stamp == env.scope_cache.recorded_deep_stamp(caller_fn)
+        {
+            (cf.inner_fn, cf.references_eval)
+        } else if let Some(&cached) = state.local_caller_facts.get(&caller_fn) {
+            cached
+        } else {
+            let inner = inner_function_of_fast(ast, caller_fn);
+            state.local_caller_facts.insert(caller_fn, (inner, None));
+            (inner, None)
+        };
+        let callee_is_only_inner_fn = inner_fn == CachedInnerFunction::NoFunctions
+            || inner_fn == CachedInnerFunction::One(fn_node);
+        if !callee_is_only_inner_fn {
+            true
+        } else {
+            match eval_opt {
+                Some(v) => v,
+                None => {
+                    let v = references_eval_readonly(ast, caller_fn);
+                    state
+                        .local_caller_facts
+                        .insert(caller_fn, (inner_fn, Some(v)));
+                    v
+                }
+            }
+        }
+    } else {
+        false
+    };
+
+    if callee_contains_vars && forbid_temps {
+        return Some(CanInlineResult::NO);
+    }
+
+    if forbid_temps {
+        let no_temps = call_arguments_need_no_temps_readonly(
+            env,
+            fn_node,
+            call_node,
+            info.has_names_to_alias,
+            true,
+        )?;
+        if !no_temps {
+            return Some(CanInlineResult::NO);
+        }
+    }
+
+    // `call_meets_block_inlining_requirements` passed; check the 3 non-decomposer classifications.
+    let is_simple_non_decomposer = is_expr_call
+        || (grand_parent.is_some_and(|gp| NodeUtil::is_expr_assign(ast, gp))
+            && !NodeUtil::is_name_decl_or_simple_assign_lhs(ast, call_node, parent)
+            && parent
+                .get_first_child(ast)
+                .is_some_and(|c| c.is_name(ast) && !NodeUtil::is_constant_name(ast, c)))
+        || (parent.is_name(ast)
+            && !NodeUtil::is_constant_name(ast, parent)
+            && grand_parent.is_some_and(|gp| gp.is_var(ast) && gp.has_one_child(ast)));
+    if !is_simple_non_decomposer {
+        // Needs ExpressionDecomposer -> defer to serial replay.
+        return None;
+    }
+
+    Some(CanInlineResult::YES)
+}
+
 /// Find references to functions that are inlinable.
 ///
 /// Rust-only (performance divergence): walks the AST directly instead of through `NodeTraversal`,
@@ -3846,8 +5461,9 @@ struct FindCandidatesReferences<'a> {
     enforce_max_size_after_inlining: bool,
     max_size_after_inlining: i32,
     functions_with_tagged_template_lit: IndexSet<NodeId>,
-    scope_creator: SyntacticScopeCreator<'static>,
-    scope_memo: IndexMap<NodeId, Scope>,
+    scope_creator: &'a mut SyntacticScopeCreator<'static>,
+    scope_memo: &'a mut IndexMap<NodeId, Scope>,
+    prescreened: LookupMap<(NodeId, NodeId, bool), CanInlineResult>,
     current_script: Option<NodeId>,
     current_chunk: Option<JSChunk>,
     current_node: Option<NodeId>,
@@ -3864,16 +5480,19 @@ impl<'a> FindCandidatesReferences<'a> {
     fn decomposer_reads_hold(
         &mut self,
         compiler: &mut AbstractCompiler,
-        reads: &[(NodeId, bool)],
+        reads: Option<&[(NodeId, bool)]>,
         scope_root: NodeId,
     ) -> bool {
+        let Some(reads) = reads else {
+            return true;
+        };
         if reads.is_empty() {
             return true;
         }
         let scope = ensure_ancestor_scope(
             compiler,
-            &mut self.scope_creator,
-            &mut self.scope_memo,
+            self.scope_creator,
+            self.scope_memo,
             self.root,
             scope_root,
         );
@@ -3906,27 +5525,28 @@ impl<'a> FindCandidatesReferences<'a> {
         }
     }
 
-    /// The stamp of `root` taken in this run.
+    /// The stamp of `root` taken in this run (changes drained in `FindCandidatesReferences::new`;
+    /// Walk 2 never mutates attached AST nodes).
     #[inline]
-    fn stamp_now(&mut self, compiler: &mut AbstractCompiler, root: NodeId) -> DeepFunctionStamp {
-        SyntacticScopeCache::deep_function_stamp(compiler, root)
+    fn stamp_now(&self, compiler: &AbstractCompiler, root: NodeId) -> DeepFunctionStamp {
+        compiler.syntactic_scope_cache.recorded_deep_stamp(root)
     }
 
     /// Whether the kept `stamp` of `root` is current.
     #[inline]
     fn is_current(
-        &mut self,
-        compiler: &mut AbstractCompiler,
+        &self,
+        compiler: &AbstractCompiler,
         root: NodeId,
         stamp: DeepFunctionStamp,
     ) -> bool {
-        SyntacticScopeCache::deep_function_stamp_is_current(compiler, root, stamp)
+        compiler.syntactic_scope_cache.recorded_deep_stamp(root) == stamp
     }
 
     // port: InlineFunctions.FindCandidatesReferences#FindCandidatesReferences
     #[allow(clippy::too_many_arguments)]
     fn new(
-        compiler: &AbstractCompiler,
+        compiler: &mut AbstractCompiler,
         root: NodeId,
         fns: &'a mut IndexMap<JsString, FunctionState>,
         anon_fns: &'a IndexMap<NodeId, JsString>,
@@ -3934,7 +5554,11 @@ impl<'a> FindCandidatesReferences<'a> {
         enforce_max_size_after_inlining: bool,
         max_size_after_inlining: i32,
         supplier_calls: Arc<std::sync::atomic::AtomicU64>,
+        scope_creator: &'a mut SyntacticScopeCreator<'static>,
+        scope_memo: &'a mut IndexMap<NodeId, Scope>,
+        prescreened: LookupMap<(NodeId, NodeId, bool), CanInlineResult>,
     ) -> Self {
+        SyntacticScopeCache::drain_changes(compiler);
         let debug_logging = compiler.is_debug_logging_enabled();
         let mut name_bloom = [0u64; 64];
         for (name, fs) in fns.iter() {
@@ -3954,8 +5578,9 @@ impl<'a> FindCandidatesReferences<'a> {
             enforce_max_size_after_inlining,
             max_size_after_inlining,
             functions_with_tagged_template_lit: IndexSet::<_>::default(),
-            scope_creator: SyntacticScopeCreator::new(),
-            scope_memo: IndexMap::default(),
+            scope_creator,
+            scope_memo,
+            prescreened,
             supplier_calls,
             read_checker: None,
             current_script,
@@ -4420,17 +6045,13 @@ impl<'a> FindCandidatesReferences<'a> {
         scope_root: NodeId,
     ) -> bool {
         // Rust-only (performance divergence): see `KeptSite`.
+        let fn_node = self.function_map[fn_key]
+            .get_fn()
+            .get_function_node(compiler);
+        let key = (call_node, fn_node, mode == InliningMode::DIRECT);
         let site = (*FUNCTION_FACTS_MODE).and_then(|verify| {
             let root = Self::site_root(compiler, call_node, enclosing_fn)?;
-            let fn_node = self.function_map[fn_key]
-                .get_fn()
-                .get_function_node(compiler);
-            Some((
-                root,
-                fn_node,
-                (call_node, fn_node, mode == InliningMode::DIRECT),
-                verify,
-            ))
+            Some((root, fn_node, key, verify))
         });
         if let Some((root, fn_node, key, verify)) = site
             && let Some(kept) = compiler
@@ -4448,9 +6069,9 @@ impl<'a> FindCandidatesReferences<'a> {
                 })
             && self.is_current(compiler, root, kept.0)
             && self.is_current(compiler, fn_node, kept.1)
-            && self.decomposer_reads_hold(compiler, &kept.3, scope_root)
+            && self.decomposer_reads_hold(compiler, kept.3.as_deref(), scope_root)
         {
-            if !kept.3.is_empty() && *DECOMPOSER_READS_MODE == Some(true) {
+            if kept.3.is_some() && *DECOMPOSER_READS_MODE == Some(true) {
                 let result = self.add_reference_using_mode(
                     compiler,
                     fn_key,
@@ -4493,7 +6114,30 @@ impl<'a> FindCandidatesReferences<'a> {
             if kept.2 == CanInlineResult::NO {
                 return false;
             }
-            self.add_kept_reference(compiler, fn_key, call_node, chunk, mode, scope_root, kept.2);
+            self.add_kept_reference(fn_key, call_node, chunk, mode, scope_root, kept.2);
+            return true;
+        }
+        // Rust-only (performance divergence): consume parallel read-only pre-screen answer for
+        // non-decomposer call sites without creating scopes or mutating the AST.
+        let prescreened_answer = self.prescreened.get(&key).copied();
+        if let Some(answer) = prescreened_answer
+            && *CALLSITE_PRESCREEN_MODE != CallsitePrescreenMode::Verify
+            && *FUNCTION_FACTS_MODE != Some(true)
+        {
+            if let Some((root, fn_node, key, _)) = site {
+                let kept = KeptSite {
+                    root,
+                    site: self.stamp_now(compiler, root),
+                    target: self.stamp_now(compiler, fn_node),
+                    result: answer,
+                    decomposer_reads: None,
+                };
+                compiler.inline_functions_facts.kept_sites.insert(key, kept);
+            }
+            if answer == CanInlineResult::NO {
+                return false;
+            }
+            self.add_kept_reference(fn_key, call_node, chunk, mode, scope_root, answer);
             return true;
         }
         let calls_before = self
@@ -4514,6 +6158,18 @@ impl<'a> FindCandidatesReferences<'a> {
             enclosing_fn,
             scope_root,
         );
+        if let Some(expected) = prescreened_answer {
+            assert!(
+                result == expected,
+                "CLOSURE_RS_INLINE_CALLSITE_PRESCREEN=verify: pre-screened answer {:?} for call \
+                 site {} (mode={:?}, fn={}) differs from serial computation {:?}",
+                expected,
+                call_node.to_string(&compiler.ast),
+                mode,
+                fn_key.to_string_lossy(),
+                result
+            );
+        }
         let asked_for_names = self
             .supplier_calls
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -4537,20 +6193,23 @@ impl<'a> FindCandidatesReferences<'a> {
                 site: self.stamp_now(compiler, root),
                 target: self.stamp_now(compiler, fn_node),
                 result,
-                decomposer_reads: decomposer_reads.into_boxed_slice(),
+                decomposer_reads: if decomposer_reads.is_empty() {
+                    None
+                } else {
+                    Some(Arc::from(decomposer_reads))
+                },
             };
             compiler.inline_functions_facts.kept_sites.insert(key, kept);
         }
         result != CanInlineResult::NO
     }
 
-    /// Rust-only (performance divergence): what `add_reference_using_mode` does when the kept
-    /// answer `result` says the reference can be inlined (`KeptSite`): the reference it adds, with
-    /// the scope it makes for it.
+    /// Rust-only (performance divergence): what `add_reference_using_mode` does when the kept or
+    /// pre-screened answer `result` says the reference can be inlined (`KeptSite`): defers scope
+    /// materialization until `InlineFunctions::materialize_reference_scopes`.
     #[allow(clippy::too_many_arguments)]
     fn add_kept_reference(
         &mut self,
-        compiler: &mut AbstractCompiler,
         fn_key: &JsString,
         call_node: NodeId,
         chunk: Option<JSChunk>,
@@ -4558,14 +6217,7 @@ impl<'a> FindCandidatesReferences<'a> {
         scope_root: NodeId,
         result: CanInlineResult,
     ) {
-        let scope = ensure_ancestor_scope(
-            compiler,
-            &mut self.scope_creator,
-            &mut self.scope_memo,
-            self.root,
-            scope_root,
-        );
-        let mut candidate = Reference::new(call_node, scope, chunk, mode);
+        let mut candidate = Reference::new_lazy(call_node, scope_root, chunk, mode);
         candidate.set_requires_decomposition(result == CanInlineResult::AFTER_PREPARATION);
         self.function_map
             .get_mut(fn_key)
@@ -4600,8 +6252,8 @@ impl<'a> FindCandidatesReferences<'a> {
 
         let scope = ensure_ancestor_scope(
             compiler,
-            &mut self.scope_creator,
-            &mut self.scope_memo,
+            self.scope_creator,
+            self.scope_memo,
             self.root,
             scope_root,
         );
@@ -4651,9 +6303,14 @@ impl<'a> Inline<'a> {
         let fn_name = r#fn.get_name(t);
         let fn_node = function_state.get_safe_fn_node(t);
 
-        let new_expr = self
-            .injector
-            .inline(t.get_compiler(), &r#ref.base, &fn_name, fn_node);
+        let new_expr = {
+            debug_assert!(
+                r#ref.scope_root.is_none() || r#ref.base.mode == InliningMode::DIRECT,
+                "InlineFunctions: deferred scope was not materialized before block inlining"
+            );
+            self.injector
+                .inline(t.get_compiler(), &r#ref.base, &fn_name, fn_node)
+        };
         if new_expr != r#ref.base.call_node {
             t.get_compiler().report_change_to_enclosing_scope(new_expr);
         }
@@ -4698,7 +6355,7 @@ struct FunctionState {
     has_tagged_template_lit: bool,
     references: Option<IndexMap<NodeId, Reference>>,
     chunk: Option<JSChunk>,
-    names_to_alias: Option<IndexSet<JsString>>,
+    names_to_alias: Option<Arc<IndexSet<JsString>>>,
 
     has_require_inlining_annotation: bool,
     has_require_inlining_annotation_initialized: bool,
@@ -4990,12 +6647,12 @@ impl FunctionState {
     fn get_names_to_alias(&self) -> IndexSet<JsString> {
         match &self.names_to_alias {
             None => IndexSet::<_>::default(),
-            Some(names_to_alias) => names_to_alias.clone(),
+            Some(names_to_alias) => (**names_to_alias).clone(),
         }
     }
 
     // port: InlineFunctions.FunctionState#setNamesToAlias
-    fn set_names_to_alias(&mut self, names: IndexSet<JsString>) {
+    fn set_names_to_alias(&mut self, names: Arc<IndexSet<JsString>>) {
         self.names_to_alias = Some(names);
     }
 
@@ -5200,6 +6857,9 @@ impl FunctionExpression {
 #[derive(Clone)]
 pub struct Reference {
     pub base: function_injector::Reference,
+    /// Rust-only (performance divergence): scope root for lazily materializing `base.scope` right
+    /// before `decompose_expressions` / Walk 3 for surviving references.
+    scope_root: Option<NodeId>,
     requires_decomposition: bool,
     inlined: bool,
 }
@@ -5209,6 +6869,21 @@ impl Reference {
     fn new(call_node: NodeId, scope: Scope, chunk: Option<JSChunk>, mode: InliningMode) -> Self {
         Self {
             base: function_injector::Reference::new(call_node, scope, chunk, mode),
+            scope_root: None,
+            requires_decomposition: false,
+            inlined: false,
+        }
+    }
+
+    fn new_lazy(
+        call_node: NodeId,
+        scope_root: NodeId,
+        chunk: Option<JSChunk>,
+        mode: InliningMode,
+    ) -> Self {
+        Self {
+            base: function_injector::Reference::new(call_node, LAZY_SCOPE_PLACEHOLDER, chunk, mode),
+            scope_root: Some(scope_root),
             requires_decomposition: false,
             inlined: false,
         }
@@ -5310,5 +6985,277 @@ impl ShouldRequireInlining {
     // port: InlineFunctions.ShouldRequireInlining#optMessage
     pub fn opt_message(&self) -> &str {
         &self.opt_message
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Compiler, compiler_options::CompilerOptions};
+
+    /// Builds a padded JS program > 16KB for each broadened splitting shape and asserts that
+    /// `cache_units` actually splits them and emits the exact same Walk 1 & Walk 2 event sequences
+    /// as an unsplit scan (for both `Reach::ALL` and `Reach::LOCAL_ONLY`).
+    #[test]
+    fn broadened_iife_splitting_matches_unsplit_events() {
+        let pad: String = (0..180)
+            .map(|i| format!("var p{i} = {i} + 1; /* padding_comment_{i:04}_abcdefghijklmnop */\n"))
+            .collect();
+        let inner_pad: String = (0..180)
+            .map(|i| {
+                format!("var q{i} = {i} + 2; /* inner_padding_comment_{i:04}_abcdefghijkl */\n")
+            })
+            .collect();
+        let src = format!(
+            concat!(
+                "function helper() {{ return 1; }}\n",
+                "var assignTarget = 0;\n",
+                // 1. var x = (function() { ... nested IIFE with tagged template ... })();
+                "var a = (function() {{\n",
+                "  function localA() {{ return helper(); }}\n",
+                "  localA();\n",
+                "  {pad}",
+                "  var nested = (function() {{\n",
+                "    function localN() {{ return tag`hello`; }}\n",
+                "    localN();\n",
+                "    {inner_pad}",
+                "    return 1;\n",
+                "  }})();\n",
+                "  return nested;\n",
+                "}})();\n",
+                // 2. x = (function() { ... })();
+                "assignTarget = (function() {{\n",
+                "  function localB() {{ return helper(); }}\n",
+                "  localB();\n",
+                "  {pad}",
+                "  return 2;\n",
+                "}})();\n",
+                // 3. !function() { ... }();
+                "!function() {{\n",
+                "  function localC() {{ return helper(); }}\n",
+                "  localC();\n",
+                "  {pad}",
+                "}}();\n",
+                // 4. (function() { ... }).call(this);
+                "(function() {{\n",
+                "  function localD() {{ return helper(); }}\n",
+                "  localD();\n",
+                "  {pad}",
+                "}}).call(this);\n",
+                // 5. var bigFn = function() { ... };
+                "var bigFn = function() {{\n",
+                "  function localE() {{ return helper(); }}\n",
+                "  localE();\n",
+                "  {pad}",
+                "}};\n",
+                // 6. function bigDecl() { ... }
+                "function bigDecl() {{\n",
+                "  function localF() {{ return helper(); }}\n",
+                "  localF();\n",
+                "  {pad}",
+                "}}\n",
+                // 7. Large top-level BLOCK and LABEL->BLOCK (like an inlined top-level IIFE)
+                "{{\n",
+                "  function localG() {{ return helper(); }}\n",
+                "  localG();\n",
+                "  {pad}",
+                "}}\n",
+                "lbl: {{\n",
+                "  function localH() {{ return helper(); }}\n",
+                "  localH();\n",
+                "  {pad}",
+                "}}\n",
+            ),
+            pad = pad,
+            inner_pad = inner_pad,
+        );
+
+        let mut compiler = Compiler::new();
+        compiler.init_options(CompilerOptions::new());
+        let script = compiler.parse_test_code(src.as_str());
+        let root = IR::root(&mut compiler, &[script]);
+        let ast = &compiler.ast;
+
+        let units = cache_units(ast, root);
+        let split_fn_exits = units
+            .iter()
+            .filter(|u| matches!(u.kind, CacheUnitKind::SplitFnExit { .. }))
+            .count();
+        let split_call_exits = units
+            .iter()
+            .filter(|u| matches!(u.kind, CacheUnitKind::SplitCallExit { .. }))
+            .count();
+        let split_named_exits = units
+            .iter()
+            .filter(|u| matches!(u.kind, CacheUnitKind::SplitNamedExit { .. }))
+            .count();
+        assert!(
+            split_fn_exits >= 7,
+            "expected >= 7 split functions (outer+nested IIFEs, var fn, fn decl), got {split_fn_exits}"
+        );
+        assert!(
+            split_call_exits >= 5,
+            "expected >= 5 split IIFE calls (var, assign, !, .call, nested), got {split_call_exits}"
+        );
+        assert!(
+            split_named_exits >= 1,
+            "expected >= 1 split var-function exit, got {split_named_exits}"
+        );
+
+        let unsplit_unit = InlineFnUnit {
+            script: Some(script),
+            parent: Some(root),
+            in_global_hoist_scope: true,
+            enclosing_fn: None,
+            scope_root: root,
+            kind: CacheUnitKind::Subtree,
+            nodes: vec![script],
+        };
+
+        // Compare Walk 1 events for both Reach::ALL and Reach::LOCAL_ONLY.
+        for reach_includes_globals in [true, false] {
+            let mut expected = Vec::new();
+            scan_candidate_functions_unit(
+                ast,
+                &unsplit_unit,
+                reach_includes_globals,
+                &mut expected,
+            );
+
+            let mut actual = Vec::new();
+            for unit in &units {
+                match unit.kind {
+                    CacheUnitKind::SplitFnExit {
+                        fn_node,
+                        emit_named_decl,
+                        ..
+                    } => {
+                        if emit_named_decl
+                            && (reach_includes_globals || !unit.in_global_hoist_scope)
+                        {
+                            actual.push(CandidateFnEvent::Named {
+                                node: fn_node,
+                                parent: unit.parent,
+                                script: unit.script,
+                            });
+                        }
+                    }
+                    CacheUnitKind::SplitNamedExit { node } => {
+                        if reach_includes_globals || !unit.in_global_hoist_scope {
+                            actual.push(CandidateFnEvent::Named {
+                                node,
+                                parent: unit.parent,
+                                script: unit.script,
+                            });
+                        }
+                    }
+                    CacheUnitKind::SplitCallExit { call_node } => {
+                        if reach_includes_globals || !unit.in_global_hoist_scope {
+                            actual.push(CandidateFnEvent::Expr {
+                                call_node,
+                                script: unit.script,
+                            });
+                        }
+                    }
+                    CacheUnitKind::Subtree => {
+                        scan_candidate_functions_unit(
+                            ast,
+                            unit,
+                            reach_includes_globals,
+                            &mut actual,
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                actual, expected,
+                "Walk 1 events differ for reach_includes_globals={reach_includes_globals}"
+            );
+        }
+
+        // Compare Walk 2 events (including TaggedTemplateFn propagation through nested split IIFEs
+        // and L-value Name events on `assignTarget = (function(){})()`).
+        let mut unsplit_fns = Vec::new();
+        let expected_ref = scan_reference_visits(ast, root, &unsplit_unit, 0, &mut unsplit_fns);
+
+        let scanned_units: Vec<Option<CachedReferenceUnit>> = units
+            .iter()
+            .map(|unit| {
+                if unit.kind != CacheUnitKind::Subtree {
+                    return None;
+                }
+                let mut fns = Vec::new();
+                Some(scan_reference_visits(ast, root, unit, 0, &mut fns))
+            })
+            .collect();
+        let mut actual_ref = Vec::new();
+        for (i, unit) in units.iter().enumerate() {
+            match unit.kind {
+                CacheUnitKind::SplitFnExit {
+                    fn_node,
+                    body_start_idx,
+                    ..
+                } => {
+                    let has_tagged = scanned_units[body_start_idx..i]
+                        .iter()
+                        .any(|c| c.as_ref().is_some_and(|u| u.tagged_enclosing_fn));
+                    if has_tagged {
+                        actual_ref.push(CandidateRefEvent::TaggedTemplateFn { fn_node });
+                    }
+                }
+                CacheUnitKind::SplitNamedExit { .. } => {}
+                CacheUnitKind::SplitCallExit { call_node } => {
+                    actual_ref.push(CandidateRefEvent::Call {
+                        call_node,
+                        enclosing_fn: unit.enclosing_fn,
+                        scope_root: unit.scope_root,
+                        script: unit.script,
+                    });
+                }
+                CacheUnitKind::Subtree => {
+                    actual_ref.extend(scanned_units[i].as_ref().unwrap().events.iter().cloned());
+                }
+            }
+        }
+        assert_eq!(actual_ref, expected_ref.events.as_ref());
+        // Verify both nested and outer split IIFEs emitted TaggedTemplateFn.
+        let tagged_count = actual_ref
+            .iter()
+            .filter(|e| matches!(e, CandidateRefEvent::TaggedTemplateFn { .. }))
+            .count();
+        assert!(
+            tagged_count >= 3,
+            "expected localN + nested IIFE + outer IIFE TaggedTemplateFn events, got {tagged_count}"
+        );
+    }
+
+    #[test]
+    fn count_ast_size_up_to_limit_readonly_and_cache_match_node_util() {
+        let mut compiler = Compiler::new();
+        compiler.init_options(CompilerOptions::new());
+        let script = compiler.parse_test_code(
+            "function container(a, b) { var x = a + b; if (x > 0) { return x * 2; } return x - 1; }",
+        );
+        let fn_node = script.get_first_child(&compiler).unwrap();
+        for limit in [0, 1, 2, 3, 5, 8, 12, 20, 100] {
+            let expected = NodeUtil::count_ast_size_up_to_limit(&mut compiler, fn_node, limit);
+            let readonly = count_ast_size_up_to_limit_readonly(&compiler.ast, fn_node, limit);
+            assert_eq!(readonly, expected, "readonly mismatch at limit={limit}");
+            let cached1 =
+                InlineFunctions::cached_ast_size_up_to_limit(&mut compiler, fn_node, limit);
+            let cached2 =
+                InlineFunctions::cached_ast_size_up_to_limit(&mut compiler, fn_node, limit);
+            assert_eq!(cached1, expected, "cached1 mismatch at limit={limit}");
+            assert_eq!(cached2, expected, "cached2 mismatch at limit={limit}");
+        }
+        // Mutating the subtree must invalidate the cached size.
+        let body = NodeUtil::get_function_body(&compiler, fn_node);
+        let num = IR::number(&mut compiler, 42.0);
+        let extra = IR::expr_result(&mut compiler, num);
+        body.add_child_to_back(&mut compiler, extra);
+        let after_expected = NodeUtil::count_ast_size_up_to_limit(&mut compiler, fn_node, 100);
+        let after_cached =
+            InlineFunctions::cached_ast_size_up_to_limit(&mut compiler, fn_node, 100);
+        assert_eq!(after_cached, after_expected);
     }
 }
