@@ -206,13 +206,12 @@ impl Callback for VerifyConstants {
 
             let is_const = n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME);
             if self.check_user_declarations {
-                let expected_const;
                 let compiler: &AbstractCompiler = t.get_compiler();
                 let convention = compiler.get_coding_convention();
-                if NodeUtil::is_constant_name(compiler, n)
+                let expected_const = if NodeUtil::is_constant_name(compiler, n)
                     || NodeUtil::is_constant_by_convention(compiler, convention, n)
                 {
-                    expected_const = true;
+                    true
                 } else {
                     let mut info = None;
                     let scope = t.get_scope();
@@ -222,8 +221,8 @@ impl Callback for VerifyConstants {
                         info = var.get_jsdoc_info(t.get_compiler());
                     }
 
-                    expected_const = info.is_some_and(|info| info.is_constant());
-                }
+                    info.is_some_and(|info| info.is_constant())
+                };
 
                 if expected_const {
                     check_state!(

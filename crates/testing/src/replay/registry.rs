@@ -585,7 +585,7 @@ fn immutable_list(_ctx: &mut Ctx, args: Vec<DslValue>) -> Result<DslValue, Throw
 // port: ImmutableMap#of
 fn immutable_map(_ctx: &mut Ctx, args: Vec<DslValue>) -> Result<DslValue, Throwable> {
     let mut items: Vec<(DslValue, DslValue)> = vec![];
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         if items.iter().any(|(k, _)| k.equals(&pair[0])) {
             return Err(Throwable::Exception {
                 class: "java.lang.IllegalArgumentException".into(),

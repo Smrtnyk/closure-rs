@@ -1169,21 +1169,22 @@ impl PeepholeMinimizeConditions {
                 let right_val = self.get_side_effect_free_boolean_value(compiler, right);
                 if self.get_side_effect_free_boolean_value(compiler, right) != Tri::UNKNOWN {
                     let r#type = n.get_token(compiler);
-                    let replacement: Option<NodeId>;
+
                     let rval = right_val.to_boolean(true);
 
                     // (x || FALSE) => x
                     // (x && TRUE) => x
-                    if (r#type == Token::OR && !rval) || (r#type == Token::AND && rval) {
-                        replacement = Some(left);
-                    } else if !self.may_have_side_effects(compiler, left) {
-                        replacement = Some(right);
-                    } else {
-                        // expr_with_sideeffects || true  =>  expr_with_sideeffects, true
-                        // expr_with_sideeffects && false  =>  expr_with_sideeffects, false
-                        n.detach_children(compiler);
-                        replacement = Some(IR::comma(compiler, left, right));
-                    }
+                    let replacement: Option<NodeId> =
+                        if (r#type == Token::OR && !rval) || (r#type == Token::AND && rval) {
+                            Some(left)
+                        } else if !self.may_have_side_effects(compiler, left) {
+                            Some(right)
+                        } else {
+                            // expr_with_sideeffects || true  =>  expr_with_sideeffects, true
+                            // expr_with_sideeffects && false  =>  expr_with_sideeffects, false
+                            n.detach_children(compiler);
+                            Some(IR::comma(compiler, left, right))
+                        };
 
                     if let Some(replacement) = replacement {
                         n.detach_children(compiler);

@@ -1869,11 +1869,7 @@ impl Candidate {
         // side-effect function down all paths to the use. Once we have all the
         // side-effect analysis tool.
         let ast_analyzer = compiler.get_ast_analyzer();
-        if ast_analyzer.may_have_side_effects(compiler, rhs) {
-            return false;
-        }
-
-        true
+        !ast_analyzer.may_have_side_effects(compiler, rhs)
     }
 
     // port: FlowSensitiveInlineVariables.Candidate#canInline

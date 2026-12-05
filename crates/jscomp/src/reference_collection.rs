@@ -69,8 +69,8 @@ impl ReferenceCollection {
 
         check_state!(self.references[0].is_declaration(ast));
         let init_block = init.get_basic_block().unwrap();
-        for i in 1..size {
-            if !init_block.provably_executes_before(self.references[i].get_basic_block().unwrap()) {
+        for r in &self.references[1..] {
+            if !init_block.provably_executes_before(r.get_basic_block().unwrap()) {
                 return false;
             }
         }
@@ -263,9 +263,7 @@ impl ReferenceCollection {
     // port: ReferenceCollection#getOneAndOnlyAssignment
     pub fn get_one_and_only_assignment(&self, ast: &Ast) -> Option<&Reference> {
         let mut assignment: Option<&Reference> = None;
-        let size = self.references.len();
-        for i in 0..size {
-            let r = &self.references[i];
+        for r in &self.references {
             if r.is_lvalue(ast) || r.is_initializing_declaration(ast) {
                 if assignment.is_none() {
                     assignment = Some(r);
@@ -280,9 +278,7 @@ impl ReferenceCollection {
     /// Returns whether the variable is never assigned a value.
     // port: ReferenceCollection#isNeverAssigned
     pub fn is_never_assigned(&self, ast: &Ast) -> bool {
-        let size = self.references.len();
-        for i in 0..size {
-            let r = &self.references[i];
+        for r in &self.references {
             if r.is_lvalue(ast) || r.is_initializing_declaration(ast) {
                 return false;
             }

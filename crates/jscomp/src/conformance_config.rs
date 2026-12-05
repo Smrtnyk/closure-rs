@@ -109,7 +109,13 @@ proto_enum!(
     /// Port of `Requirement.TypeMatchingStrategy`.
     TypeMatchingStrategy,
     "jscomp.Requirement.TypeMatchingStrategy",
-    [UNKNOWN = 0, LOOSE = 1, STRICT_NULLABILITY = 2, SUBTYPES = 3, EXACT = 4]
+    [
+        UNKNOWN = 0,
+        LOOSE = 1,
+        STRICT_NULLABILITY = 2,
+        SUBTYPES = 3,
+        EXACT = 4
+    ]
 );
 
 proto_enum!(
@@ -123,7 +129,12 @@ proto_enum!(
     /// Port of `RequirementScopeEntry.Reason`.
     Reason,
     "jscomp.RequirementScopeEntry.Reason",
-    [UNSPECIFIED = 0, LEGACY = 1, OUT_OF_SCOPE = 2, MANUALLY_REVIEWED = 3]
+    [
+        UNSPECIFIED = 0,
+        LEGACY = 1,
+        OUT_OF_SCOPE = 2,
+        MANUALLY_REVIEWED = 3
+    ]
 );
 
 /// Java's `Requirement.Type` etc. are nested in the message class; the Rust module keeps them at

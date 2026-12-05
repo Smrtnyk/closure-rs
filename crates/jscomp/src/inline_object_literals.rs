@@ -1408,35 +1408,32 @@ impl Behavior for InliningBehavior {
                 frame.did_split = true;
             }
         }
-        if self
-            .fn_stack
-            .last()
-            .is_some_and(|frame| frame.fn_node == scope_root)
+        if let Some(frame) = self.fn_stack.pop_if(|frame| frame.fn_node == scope_root)
+            && self.use_cache
+            && !frame.did_split
+            && !(self.dry_run && self.found_split)
         {
-            let frame = self.fn_stack.pop().unwrap();
-            if self.use_cache && !frame.did_split && !(self.dry_run && self.found_split) {
-                let is_candidate_fn = self
-                    .candidates
-                    .as_ref()
-                    .is_none_or(|c| c.candidate_fns.contains(&frame.fn_node));
-                let cache_local = *NESTED_CLEAN_MODE != NestedCleanMode::Off
-                    && !frame.has_outer_objlit
-                    && is_candidate_fn;
-                if frame.is_global_or_class_member || cache_local {
-                    let compiler = t.get_compiler();
-                    let stamp = SyntacticScopeCache::deep_function_stamp(compiler, frame.fn_node);
-                    if frame.is_global_or_class_member {
-                        compiler
-                            .inline_object_literals_clean_cache
-                            .clean_fns
-                            .insert(frame.fn_node, stamp);
-                    }
-                    if cache_local {
-                        compiler
-                            .inline_object_literals_clean_cache
-                            .clean_local_fns
-                            .insert(frame.fn_node, LocalFnCacheEntry::Clean(stamp));
-                    }
+            let is_candidate_fn = self
+                .candidates
+                .as_ref()
+                .is_none_or(|c| c.candidate_fns.contains(&frame.fn_node));
+            let cache_local = *NESTED_CLEAN_MODE != NestedCleanMode::Off
+                && !frame.has_outer_objlit
+                && is_candidate_fn;
+            if frame.is_global_or_class_member || cache_local {
+                let compiler = t.get_compiler();
+                let stamp = SyntacticScopeCache::deep_function_stamp(compiler, frame.fn_node);
+                if frame.is_global_or_class_member {
+                    compiler
+                        .inline_object_literals_clean_cache
+                        .clean_fns
+                        .insert(frame.fn_node, stamp);
+                }
+                if cache_local {
+                    compiler
+                        .inline_object_literals_clean_cache
+                        .clean_local_fns
+                        .insert(frame.fn_node, LocalFnCacheEntry::Clean(stamp));
                 }
             }
         }

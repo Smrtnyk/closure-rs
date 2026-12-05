@@ -61,9 +61,9 @@ impl InferJSDocInfo {
 
         // Only allow JSDoc on variable declarations, named functions, named classes, and assigns.
         let doc_node: NodeId;
-        let aliased_type: Option<TypeId>; // if the right-hand side is a qualified name, its type
+        // if the right-hand side is a qualified name, its type
         let inferred_type: Option<TypeId>;
-        match parent.get_token(compiler) {
+        let aliased_type: Option<TypeId> = match parent.get_token(compiler) {
             Token::VAR | Token::LET | Token::CONST => {
                 // Case: `/** ... */ (var|let|const) x = function() { ... }`.
                 // Case: `(var|let|const) /** ... */ x = function() { ... }`.
@@ -80,10 +80,10 @@ impl InferJSDocInfo {
                 }
                 // Example: for `const y = x.y;`, the type of `x.y`.
                 let value = n.get_first_child(compiler);
-                aliased_type = match value {
+                match value {
                     Some(value) if value.is_qualified_name(compiler) => value.get_jstype(compiler),
                     _ => None,
-                };
+                }
             }
             Token::FUNCTION | Token::CLASS
                 if NodeUtil::is_function_declaration(compiler, parent)
@@ -99,7 +99,7 @@ impl InferJSDocInfo {
                 if inferred_type.is_none() {
                     return;
                 }
-                aliased_type = None; // the value is definitely a class or function, not a qualified name.
+                None // the value is definitely a class or function, not a qualified name.
             }
             Token::ASSIGN if n.is_first_child_of(compiler, Some(parent)) => {
                 if parent.get_jsdoc_info_ref(compiler).is_none() {
@@ -112,14 +112,14 @@ impl InferJSDocInfo {
                 }
                 // Example: y = x.y;
                 let value = n.get_next(compiler).unwrap();
-                aliased_type = if value.is_qualified_name(compiler) {
+                if value.is_qualified_name(compiler) {
                     value.get_jstype(compiler)
                 } else {
                     None
-                };
+                }
             }
             _ => return,
-        }
+        };
 
         let (reg, ast) = compiler.get_type_registry_and_ast();
         let obj_type = Self::dereferenced(reg, ast, inferred_type);

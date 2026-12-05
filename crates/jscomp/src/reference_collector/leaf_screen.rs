@@ -338,10 +338,7 @@ fn is_refused_constants_only(
             || is_initializing_assignment_at(ast, refs, i)
     });
     let init_value = initialization.and_then(|i| NodeUtil::get_r_value_of_l_value(ast, node(i)));
-    if init_value.is_some_and(|v| NodeUtil::is_immutable_value(ast, v)) {
-        return Some(false);
-    }
-    Some(true)
+    Some(!init_value.is_some_and(|v| NodeUtil::is_immutable_value(ast, v)))
 }
 
 /// Whether `StandardVarExpert#analyze` refuses the variable declared at `declaration` whose

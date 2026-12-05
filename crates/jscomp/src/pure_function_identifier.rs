@@ -3453,8 +3453,8 @@ impl<'a> PfiWorker<'a> {
             map.insert(name, var_idx);
         } else if sc.var_end - sc.var_start > PFI_SCOPE_LINEAR_LIMIT {
             let mut map = LookupMap::with_capacity((sc.var_end - sc.var_start) * 2);
-            for i in sc.var_start..sc.var_end {
-                map.insert(self.vars[i].name.clone(), i);
+            for (i, var) in self.vars[sc.var_start..sc.var_end].iter().enumerate() {
+                map.insert(var.name.clone(), sc.var_start + i);
             }
             sc.map = Some(map);
         }
@@ -3554,9 +3554,9 @@ impl<'a> PfiWorker<'a> {
                     return Ok(Some(offset + idx));
                 }
             } else {
-                for i in sc.var_start..sc.var_end {
-                    if &self.vars[i].name == name {
-                        return Ok(Some(offset + i));
+                for (i, var) in self.vars[sc.var_start..sc.var_end].iter().enumerate() {
+                    if &var.name == name {
+                        return Ok(Some(offset + sc.var_start + i));
                     }
                 }
             }
@@ -3570,9 +3570,12 @@ impl<'a> PfiWorker<'a> {
                     return Ok(Some(idx));
                 }
             } else {
-                for i in header.scope0_end..header.scope1_end {
-                    if &header.vars[i].name == name {
-                        return Ok(Some(i));
+                for (i, var) in header.vars[header.scope0_end..header.scope1_end]
+                    .iter()
+                    .enumerate()
+                {
+                    if &var.name == name {
+                        return Ok(Some(header.scope0_end + i));
                     }
                 }
             }
@@ -3581,8 +3584,8 @@ impl<'a> PfiWorker<'a> {
                     return Ok(Some(idx));
                 }
             } else {
-                for i in 0..header.scope0_end {
-                    if &header.vars[i].name == name {
+                for (i, var) in header.vars[..header.scope0_end].iter().enumerate() {
+                    if &var.name == name {
                         return Ok(Some(i));
                     }
                 }

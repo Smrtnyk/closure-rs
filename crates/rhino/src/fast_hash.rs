@@ -245,11 +245,10 @@ impl FastHasher {
 impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.add_to_hash(u64::from_le_bytes(chunk.try_into().unwrap()));
+        let (chunks, mut rest) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.add_to_hash(u64::from_le_bytes(chunk));
         }
-        let mut rest = chunks.remainder();
         if rest.len() >= 4 {
             self.add_to_hash(u64::from(u32::from_le_bytes(rest[..4].try_into().unwrap())));
             rest = &rest[4..];

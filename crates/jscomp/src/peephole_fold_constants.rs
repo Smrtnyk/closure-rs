@@ -490,9 +490,9 @@ impl PeepholeFoldConstants {
         // not x = x + y + z + w.
 
         let right_first = right.get_first_child(compiler).unwrap();
-        let new_right;
-        if self.are_nodes_equal_for_inlining(compiler, left, right_first) {
-            new_right = right.get_last_child(compiler).unwrap();
+
+        let new_right = if self.are_nodes_equal_for_inlining(compiler, left, right_first) {
+            right.get_last_child(compiler).unwrap()
         } else if NodeUtil::is_commutative(operator)
             && !self.may_have_side_effects(compiler, right_first)
             && self.are_nodes_equal_for_inlining(
@@ -501,7 +501,7 @@ impl PeepholeFoldConstants {
                 right.get_last_child(compiler).unwrap(),
             )
         {
-            new_right = right_first;
+            right_first
         } else if NodeUtil::is_associative(operator)
             && right_first.get_token(compiler) == operator
             && self.are_nodes_equal_for_inlining(
@@ -516,10 +516,10 @@ impl PeepholeFoldConstants {
                 .detach(compiler);
             right.remove_first_child(compiler);
             right.add_child_to_front(compiler, new_left);
-            new_right = right;
+            right
         } else {
             return n;
-        }
+        };
 
         let detached_left = left.detach(compiler);
         let detached_right = new_right.detach(compiler);
@@ -2287,8 +2287,8 @@ impl PeepholeFoldConstants {
             if NodeUtil::is_l_value(compiler, n) {
                 return n;
             }
-            let known_length: i32;
-            match left.get_token(compiler) {
+
+            let known_length: i32 = match left.get_token(compiler) {
                 Token::ARRAYLIT => {
                     if self.may_have_side_effects(compiler, left) {
                         // Nope, can't fold this, without handling the side-effects.
@@ -2301,14 +2301,14 @@ impl PeepholeFoldConstants {
                         }
                         child = c.get_next(compiler);
                     }
-                    known_length = left.get_child_count(compiler);
+                    left.get_child_count(compiler)
                 }
-                Token::STRINGLIT => known_length = left.get_string_ref(compiler).length() as i32,
+                Token::STRINGLIT => left.get_string_ref(compiler).length() as i32,
                 _ => {
                     // Not a foldable case, forget it.
                     return n;
                 }
-            }
+            };
 
             check_state!(known_length != -1);
             let length_node = IR::number(compiler, f64::from(known_length));

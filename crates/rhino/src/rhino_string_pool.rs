@@ -71,15 +71,14 @@ fn refcounted_names() -> bool {
 fn hash_units(units: &[u16]) -> u64 {
     let mut hasher = FastHasher::default();
     hasher.write_usize(units.len());
-    let mut chunks = units.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, mut rest) = units.as_chunks::<4>();
+    for chunk in chunks {
         let word = u64::from(chunk[0])
             | (u64::from(chunk[1]) << 16)
             | (u64::from(chunk[2]) << 32)
             | (u64::from(chunk[3]) << 48);
         hasher.write_u64(word);
     }
-    let mut rest = chunks.remainder();
     if rest.len() >= 2 {
         hasher.write_u32(u32::from(rest[0]) | (u32::from(rest[1]) << 16));
         rest = &rest[2..];

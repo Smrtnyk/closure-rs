@@ -1423,7 +1423,7 @@ Identical to `LICENSE-MIT` of itoa 1.0.18 above.
 
 ## Rust standard library
 
-Toolchain: Rust 1.95.0 (`rust-toolchain.toml`).
+Toolchain: Rust 1.100.1 (`rust-toolchain.toml`).
 License: MIT OR Apache-2.0. Copyrights in the Rust project are retained by their contributors (the toolchain's share/doc/rust/COPYRIGHT-library.html).
 
 The Apache License 2.0 text is the one printed above (`LICENSE-APACHE` of base64 0.22.1) and in closure-rs' `LICENSE`. The MIT terms (rust-lang/rust `LICENSE-MIT`):
@@ -1456,7 +1456,7 @@ DEALINGS IN THE SOFTWARE.
 
 ## C runtime statically linked into the Linux binaries
 
-The linux-x64 and linux-arm64 binaries are built for the Rust targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` and are statically linked: besides the crates above each contains the C library and runtime objects that its target's `rust-std` component of Rust 1.95.0 ships (self-contained linking), each under its own license; both targets ship the same components and versions. The macOS and Windows binaries contain none of them. The license texts below are verbatim copies of the files named, kept in `LICENSES/`.
+The linux-x64 and linux-arm64 binaries are built for the Rust targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` and are statically linked: besides the crates above each contains the C library and runtime objects that its target's `rust-std` component of Rust 1.100.1 ships (self-contained linking), each under its own license; both targets ship the same components and versions. The macOS and Windows binaries contain none of them. The license texts below are verbatim copies of the files named, kept in `LICENSES/`.
 
 | Component | License | In the binary | License file |
 | --- | --- | --- | --- |
@@ -1466,7 +1466,7 @@ The linux-x64 and linux-arm64 binaries are built for the Rust targets `x86_64-un
 
 ### musl
 
-Version: musl 1.2.5, with the patches for CVE-2025-26519, CVE-2026-6042 and CVE-2026-40200.
+Version: musl 1.2.5, with the patches for CVE-2025-26519, CVE-2026-6042, CVE-2026-40200 and CVE-2026-107891.
 License: MIT.
 License text (`LICENSES/MIT-musl.txt`): `COPYRIGHT` of musl v1.2.5, <https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT?h=v1.2.5>.
 
@@ -1668,7 +1668,7 @@ obstacle to adoption, that text has been removed.
 
 ### LLVM libunwind
 
-Version: LLVM 22.1.2 (rust-lang/llvm-project commit 1cb4e3833c1919c2e6fb579a23ac0e2b22587b7e, the src/llvm-project submodule of Rust 1.95.0).
+Version: LLVM 23.1.5 (rust-lang/llvm-project commit 0a5579eb649d3634a9c30ac873300cc2944fa070, the src/llvm-project submodule of Rust 1.100.1).
 License: Apache-2.0 WITH LLVM-exception.
 License text (`LICENSES/Apache-2.0-WITH-LLVM-exception-libunwind.txt`): `libunwind/LICENSE.TXT` of that commit.
 
@@ -1988,7 +1988,7 @@ THE SOFTWARE.
 
 ### LLVM compiler-rt
 
-Version: LLVM 22.1.2 (rust-lang/llvm-project commit 1cb4e3833c1919c2e6fb579a23ac0e2b22587b7e, the src/llvm-project submodule of Rust 1.95.0).
+Version: LLVM 23.1.5 (rust-lang/llvm-project commit 0a5579eb649d3634a9c30ac873300cc2944fa070, the src/llvm-project submodule of Rust 1.100.1).
 License: Apache-2.0 WITH LLVM-exception.
 License text (`LICENSES/Apache-2.0-WITH-LLVM-exception-compiler-rt.txt`): `compiler-rt/LICENSE.TXT` of that commit.
 

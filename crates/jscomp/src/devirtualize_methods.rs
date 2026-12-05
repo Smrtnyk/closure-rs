@@ -208,11 +208,7 @@ impl DevirtualizeMethods {
                 }
 
                 let receiver = node.get_first_child(compiler).unwrap();
-                if self.is_definitely_ctor_or_interface(compiler, ref_map, receiver) {
-                    return true;
-                }
-
-                false
+                self.is_definitely_ctor_or_interface(compiler, ref_map, receiver)
             }
             Token::STRING_KEY => {
                 // Case: `Foo.prototype = {

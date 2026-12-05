@@ -2441,7 +2441,6 @@ impl CompilerTestCase {
             })
     }
     // port: CompilerTestCase#findDefinition
-    #[expect(clippy::collapsible_match, reason = "Java switch control flow")]
     pub fn find_definition(compiler: &Compiler, name: &JsString) -> Option<NodeId> {
         use closure_rhino::token::Token;
         let mut next = compiler

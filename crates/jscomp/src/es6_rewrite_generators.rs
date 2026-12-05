@@ -2167,24 +2167,23 @@ impl SingleGeneratorFunctionTranspiler<'_> {
         section: CaseId,
         break_suppressors: i32,
     ) {
-        let jump_method: &str;
-        if self.context.nested_finally_block_count > 0 {
+        let jump_method: &str = if self.context.nested_finally_block_count > 0 {
             // If we are in a finally block, we need to use jumpThroughFinallyBlocks to ensure
             // that the finally block is correctly exited.
-            jump_method = "jumpThroughFinallyBlocks";
+            "jumpThroughFinallyBlocks"
         } else if self.context.finally_cases.is_empty()
             || self.case_ref(self.context.finally_cases[0]).id < self.case_ref(section).id
         {
             // There are no finally blocks that should be exectuted pior to jumping
-            jump_method = "jumpTo";
+            "jumpTo"
         } else {
             // There are some finally blocks that should be exectuted before we can
             // break/continue.
             check_state!(
                 self.case_ref(self.context.finally_cases[0]).id != self.case_ref(section).id
             );
-            jump_method = "jumpThroughFinallyBlocks";
-        }
+            "jumpThroughFinallyBlocks"
+        };
         if break_suppressors == 0 {
             // continue;  =>  $context.jumpTo(x); break;
             let number = self.case_get_number(compiler, section, source_node);

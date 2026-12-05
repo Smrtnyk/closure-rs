@@ -573,10 +573,8 @@ impl PropertyMap {
                     return Some(e);
                 }
             }
-            match source.and_then(|t| t.get_implicit_prototype(reg, ast)) {
-                Some(next) => source = next.get_property_map(reg).parent_source,
-                None => return None,
-            }
+            let next = source.and_then(|t| t.get_implicit_prototype(reg, ast))?;
+            source = next.get_property_map(reg).parent_source;
         }
     }
     /// Rust-only: `getOwnProperty` on the property map of `t` and that map's parent source.

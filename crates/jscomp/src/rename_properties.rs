@@ -668,12 +668,9 @@ impl RenameProperties {
                     new_name
                 };
                 let changed = new_name != old_name;
-                for i in 0..self.private_scopes_in_pre_order[scope].declared_properties[prop]
+                for &n in &self.private_scopes_in_pre_order[scope].declared_properties[prop]
                     .nodes_to_rename
-                    .len()
                 {
-                    let n = self.private_scopes_in_pre_order[scope].declared_properties[prop]
-                        .nodes_to_rename[i];
                     n.set_string(compiler, new_name.clone());
                     if changed {
                         compiler.report_change_to_enclosing_scope(n);

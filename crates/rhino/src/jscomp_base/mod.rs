@@ -52,7 +52,11 @@ pub fn guava_format(template: &str, args: &[String]) -> String {
 macro_rules! check_state {
     ($condition:expr $(,)?) => { assert!($condition, "") };
     ($condition:expr, $message:expr $(, $arg:expr)* $(,)?) => {
-        if !$condition { panic!("{}", $crate::jscomp_base::guava_format($message, &[$($arg.to_string()),*])); }
+        if !$condition {
+            #[allow(clippy::cloned_ref_to_slice_refs)]
+            let args: &[::std::string::String] = &[$($arg.to_string()),*];
+            panic!("{}", $crate::jscomp_base::guava_format($message, args));
+        }
     };
 }
 // port: Preconditions#checkArgument
@@ -65,7 +69,11 @@ macro_rules! check_argument {
 macro_rules! check_not_null {
     ($value:expr $(,)?) => { $value.expect("") };
     ($value:expr, $message:expr $(, $arg:expr)* $(,)?) => {
-        $value.unwrap_or_else(|| panic!("{}", $crate::jscomp_base::guava_format($message, &[$($arg.to_string()),*])))
+        $value.unwrap_or_else(|| {
+            #[allow(clippy::cloned_ref_to_slice_refs)]
+            let args: &[::std::string::String] = &[$($arg.to_string()),*];
+            panic!("{}", $crate::jscomp_base::guava_format($message, args))
+        })
     };
 }
 pub use crate::{check_argument, check_not_null, check_state};

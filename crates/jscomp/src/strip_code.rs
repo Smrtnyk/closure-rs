@@ -269,7 +269,6 @@ fn is_assign_op(token: Token) -> bool {
 
 impl Callback for Strip<'_> {
     // port: StripCode.Strip#shouldTraverse
-    #[expect(clippy::collapsible_match, reason = "Java switch structure")]
     fn should_traverse(
         &mut self,
         t: &mut NodeTraversal<'_>,

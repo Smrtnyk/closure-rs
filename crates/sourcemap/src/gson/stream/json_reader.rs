@@ -635,13 +635,12 @@ impl JsonReader {
         if p == Self::PEEKED_NONE {
             p = self.do_peek()?;
         }
-        let result;
-        if p == Self::PEEKED_UNQUOTED_NAME {
-            result = self.next_unquoted_value()?;
+        let result = if p == Self::PEEKED_UNQUOTED_NAME {
+            self.next_unquoted_value()?
         } else if p == Self::PEEKED_SINGLE_QUOTED_NAME {
-            result = self.next_quoted_value(b'\'' as u16)?;
+            self.next_quoted_value(b'\'' as u16)?
         } else if p == Self::PEEKED_DOUBLE_QUOTED_NAME {
-            result = self.next_quoted_value(b'"' as u16)?;
+            self.next_quoted_value(b'"' as u16)?
         } else {
             let token = self.peek()?;
             return Err(JsonParseException::new(
@@ -649,7 +648,7 @@ impl JsonReader {
                 JsString::from(format!("Expected a name but was {token:?}"))
                     .concat(&self.location_string()),
             ));
-        }
+        };
         self.peeked = Self::PEEKED_NONE;
         self.path_names[self.stack_size - 1] = Some(result.clone());
         Ok(result)

@@ -2622,8 +2622,8 @@ impl<'a> ProtoUnitScanner<'a> {
             map.insert(name, var_idx);
         } else if sc.var_end - sc.var_start > PROTO_SCOPE_LINEAR_LIMIT {
             let mut map = LookupMap::with_capacity((sc.var_end - sc.var_start) * 2);
-            for i in sc.var_start..sc.var_end {
-                map.insert(self.vars[i].name.clone(), i);
+            for (i, var) in self.vars[sc.var_start..sc.var_end].iter().enumerate() {
+                map.insert(var.name.clone(), sc.var_start + i);
             }
             sc.map = Some(map);
         }
@@ -2718,9 +2718,9 @@ impl<'a> ProtoUnitScanner<'a> {
                         return Some((sc.id, Some(self.vars[idx].name_node)));
                     }
                 } else {
-                    for i in sc.var_start..sc.var_end {
-                        if &self.vars[i].name == name {
-                            return Some((sc.id, Some(self.vars[i].name_node)));
+                    for var in &self.vars[sc.var_start..sc.var_end] {
+                        if &var.name == name {
+                            return Some((sc.id, Some(var.name_node)));
                         }
                     }
                 }
@@ -2738,9 +2738,9 @@ impl<'a> ProtoUnitScanner<'a> {
                         return Some((2, Some(header.vars[idx].name_node)));
                     }
                 } else {
-                    for i in header.scope1_end..header.scope2_end {
-                        if &header.vars[i].name == name {
-                            return Some((2, Some(header.vars[i].name_node)));
+                    for var in &header.vars[header.scope1_end..header.scope2_end] {
+                        if &var.name == name {
+                            return Some((2, Some(var.name_node)));
                         }
                     }
                 }
@@ -2751,9 +2751,9 @@ impl<'a> ProtoUnitScanner<'a> {
                         return Some((1, Some(header.vars[idx].name_node)));
                     }
                 } else {
-                    for i in 0..header.scope1_end {
-                        if &header.vars[i].name == name {
-                            return Some((1, Some(header.vars[i].name_node)));
+                    for var in &header.vars[..header.scope1_end] {
+                        if &var.name == name {
+                            return Some((1, Some(var.name_node)));
                         }
                     }
                 }

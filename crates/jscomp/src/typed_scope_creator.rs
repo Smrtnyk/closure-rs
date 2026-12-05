@@ -4501,15 +4501,9 @@ impl AbstractScopeBuilder<'_> {
         // Check if this is assigned in an inner scope.
         // Functions assigned in inner scopes are inferred.
         let owner_root = owner_scope.get_root_node(compiler);
-        if self
-            .creator
+        self.creator
             .escaped_var_names
             .contains(&<dyn ScopedName>::of(q_name, Some(owner_root)))
-        {
-            return true;
-        }
-
-        false
     }
 
     // port: TypedScopeCreator.AbstractScopeBuilder#unwrapIfAssign

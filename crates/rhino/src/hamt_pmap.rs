@@ -505,7 +505,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         let mut new_children = Vec::with_capacity(new_mask.count_ones() as usize);
         let mut mask = new_mask;
         while mask != 0 {
-            let child_bit = mask & mask.wrapping_neg();
+            let child_bit = mask.isolate_lowest_one();
             mask &= !child_bit;
             let child1 = t1.get_child(child_bit);
             let child2 = t2.get_child(child_bit);
@@ -562,7 +562,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
         }
         let mut mask = t1.mask | t2.mask;
         while mask != 0 {
-            let child_bit = mask & mask.wrapping_neg();
+            let child_bit = mask.isolate_lowest_one();
             mask &= !child_bit;
             if !Self::equivalent(
                 t1.get_child(child_bit),
@@ -731,7 +731,7 @@ impl<K: Clone + PartialEq + JavaHashCode, V: Clone + PartialEq> HamtNode<K, V> {
                 child.key.clone(),
                 new_hash,
                 child.value.clone(),
-                mask & !(mask & mask.wrapping_neg()),
+                mask & !mask.isolate_lowest_one(),
                 delete_child(children, 0),
             )),
             Some(new_child) => Some(Self::new(

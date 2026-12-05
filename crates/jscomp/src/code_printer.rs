@@ -606,10 +606,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
             && parent.has_x_children(ast, 3)
             && Some(n) == parent.get_last_child(ast);
         let only_child_is_if = n.has_one_child(ast) && n.get_first_child(ast).unwrap().is_if(ast);
-        if is_else && only_child_is_if {
-            return false;
-        }
-        true
+        !(is_else && only_child_is_if)
     }
     // port: CodePrinter.PrettyCodePrinter#maybeInsertSpace
     fn maybe_insert_space(&mut self) {

@@ -85,17 +85,16 @@ impl Decoder {
         let mut i = 0;
         while i < encoded_byte_count {
             let b = encoded[i] as i8 as i32;
-            let codepoint;
 
-            if (b & 0x80) == 0 {
+            let codepoint = if (b & 0x80) == 0 {
                 // 0xxx xxxx: 1 byte
-                codepoint = b;
+                b
             } else if (b & 0xE0) == 0xC0 {
                 // 110x xxxx: 2 bytes
                 let first_byte = 0x1F & b;
                 i += 1;
                 let second_byte = (encoded[i] as i8 as i32) & CONTINUATION_MASK;
-                codepoint = (first_byte << 6) | second_byte;
+                (first_byte << 6) | second_byte
             } else if (b & 0xF0) == 0xE0 {
                 // 1110 xxxx: 3 bytes
                 let first_byte = 0xF & b;
@@ -103,7 +102,7 @@ impl Decoder {
                 let second_byte = (encoded[i] as i8 as i32) & CONTINUATION_MASK;
                 i += 1;
                 let third_byte = (encoded[i] as i8 as i32) & CONTINUATION_MASK;
-                codepoint = (first_byte << 12) | (second_byte << 6) | third_byte;
+                (first_byte << 12) | (second_byte << 6) | third_byte
             } else if (b & 0xF8) == 0xF0 {
                 // 1111 0xxx: 4 bytes
                 let first_byte = 0x7 & b;
@@ -113,11 +112,10 @@ impl Decoder {
                 let third_byte = (encoded[i] as i8 as i32) & CONTINUATION_MASK;
                 i += 1;
                 let fourth_byte = (encoded[i] as i8 as i32) & CONTINUATION_MASK;
-                codepoint =
-                    (first_byte << 18) | (second_byte << 12) | (third_byte << 6) | fourth_byte;
+                (first_byte << 18) | (second_byte << 12) | (third_byte << 6) | fourth_byte
             } else {
                 panic!("java.lang.AssertionError");
-            }
+            };
 
             self.codepoint_buffer[codepoint_count] = codepoint;
             codepoint_count += 1;

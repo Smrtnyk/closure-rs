@@ -164,17 +164,17 @@ impl CheckEnums {
         let mut prop = enum_node.get_first_child(t);
         while let Some(p) = prop {
             let value_node = p.get_last_child(t);
-            let value: JsString;
+
             let Some(value_node) = value_node else {
                 return;
             };
-            if value_node.is_string_lit(t) {
-                value = value_node.get_string(t);
+            let value: JsString = if value_node.is_string_lit(t) {
+                value_node.get_string(t)
             } else if value_node.is_number(t) {
-                value = JsString::from(double_to_string(value_node.get_double(t)));
+                JsString::from(double_to_string(value_node.get_double(t)))
             } else {
                 return;
-            }
+            };
 
             if !values.insert(value.clone()) {
                 t.report(value_node, &DUPLICATE_ENUM_VALUE, &[&value.to_string()]);

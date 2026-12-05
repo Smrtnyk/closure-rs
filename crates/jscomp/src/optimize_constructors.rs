@@ -523,8 +523,7 @@ impl CallGraphCompilerPass for OptimizeConstructors {
         // ReferenceMap. However, currently this pass runs by itself so that work is avoided.
         //
 
-        for i in 0..self.removable_constructors.len() {
-            let r = self.removable_constructors[i];
+        for &r in &self.removable_constructors {
             Self::remove_constructor_method(compiler, r);
         }
     }

@@ -1412,19 +1412,13 @@ impl NodeUtil {
                 // -0.0 + 0.0 is +0.0.
                 let left = n.get_first_child(ast).unwrap();
                 let right = n.get_last_child(ast).unwrap();
-                if Self::is_positive_zero(ast, left) || Self::is_positive_zero(ast, right) {
-                    return false;
-                }
-                true
+                !(Self::is_positive_zero(ast, left) || Self::is_positive_zero(ast, right))
             }
             Token::SUB => {
                 // 0 - x (with +0.0) never results in -0.0 under IEEE 754:
                 // 0.0 - 0.0 is +0.0, and 0.0 - (-0.0) is +0.0.
                 let left = n.get_first_child(ast).unwrap();
-                if Self::is_positive_zero(ast, left) {
-                    return false;
-                }
-                true
+                !Self::is_positive_zero(ast, left)
             }
             Token::CALL => {
                 if is_normalized {

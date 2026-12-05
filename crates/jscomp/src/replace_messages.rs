@@ -1080,24 +1080,23 @@ impl ReplacementCompletionPass {
         compiler: &mut AbstractCompiler,
         protected_msg_fallback: ProtectedMsgFallback,
     ) {
-        let value_node_to_use;
-        if self
+        let value_node_to_use = if self
             .translated_msg_keys
             .contains(&protected_msg_fallback.first_msg_key)
         {
             // Obviously use the first message, if it is translated.
-            value_node_to_use = protected_msg_fallback.first_msg_value;
+            protected_msg_fallback.first_msg_value
         } else if self
             .translated_msg_keys
             .contains(&protected_msg_fallback.second_msg_key)
         {
             // Fallback to the second message if it has a translation.
-            value_node_to_use = protected_msg_fallback.second_msg_value;
+            protected_msg_fallback.second_msg_value
         } else {
             // If neither is translated, then use the first message as it is defined in the
             // source code.
-            value_node_to_use = protected_msg_fallback.first_msg_value;
-        }
+            protected_msg_fallback.first_msg_value
+        };
         value_node_to_use.detach(compiler);
         protected_msg_fallback
             .call_node

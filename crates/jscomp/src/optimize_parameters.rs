@@ -749,22 +749,23 @@ impl OptimizeParameters {
     fn is_candidate_definition(&self, compiler: &mut AbstractCompiler, n: NodeId) -> bool {
         let parent = n.get_parent(compiler).unwrap();
 
-        let function_expr: NodeId;
-        if parent.is_function(compiler) && NodeUtil::is_function_declaration(compiler, parent) {
-            function_expr = parent;
+        let function_expr: NodeId = if parent.is_function(compiler)
+            && NodeUtil::is_function_declaration(compiler, parent)
+        {
+            parent
         } else if ReferenceMap::is_simple_assignment_target(compiler, n) {
-            function_expr = parent.get_last_child(compiler).unwrap();
+            parent.get_last_child(compiler).unwrap()
         } else if n.is_name(compiler) && n.has_children(compiler) {
-            function_expr = n.get_first_child(compiler).unwrap();
+            n.get_first_child(compiler).unwrap()
         } else if Self::is_class_member_definition(compiler, n) {
-            function_expr = n.get_first_child(compiler).unwrap();
+            n.get_first_child(compiler).unwrap()
         } else if parent.is_class(compiler) && n.is_first_child_of(compiler, Some(parent)) {
             // allDefinitionsAreCandidateFunctions() understands classes and will check for
             // candidacy correctly.
-            function_expr = parent;
+            parent
         } else {
             return false; // Couldn't find a function.
-        }
+        };
 
         self.all_definitions_are_candidate_functions(compiler, function_expr)
     }

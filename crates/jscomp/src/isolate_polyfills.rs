@@ -281,10 +281,9 @@ impl IsolatePolyfills {
             .get_ast_analyzer()
             .may_effect_mutable_state(compiler, receiver);
 
-        let polyfilled_method;
         let this_node;
 
-        if requires_temp {
+        let polyfilled_method = if requires_temp {
             // e.g. `sideEffects().includes(arg)`
             this_node = self.create_temp_name(compiler, callee);
             // (tmpNode = sideEffects(), lookupMethod(tmpNode, 'includes'))
@@ -297,17 +296,17 @@ impl IsolatePolyfills {
                 method_name,
                 is_callee_opt_chain,
             );
-            polyfilled_method = IR::comma(compiler, assign, lookup);
+            IR::comma(compiler, assign, lookup)
         } else {
             this_node = receiver;
             let receiver_clone = receiver.clone_tree(compiler);
-            polyfilled_method = self.create_polyfill_method_lookup(
+            self.create_polyfill_method_lookup(
                 compiler,
                 receiver_clone,
                 method_name,
                 is_callee_opt_chain,
-            );
-        }
+            )
+        };
 
         // Fix the `this` type by using .call:
         //   lookupMethod(receiver, 'includes', isOptChainNode).call(receiver, arg)

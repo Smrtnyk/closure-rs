@@ -766,18 +766,17 @@ impl Parser<'_> {
                 break;
             }
             let c = self.char_at(self.pos)?;
-            let digit: i32;
-            if ch(b'0') <= c && c <= ch(b'9') {
-                digit = (c - ch(b'0')) as i32;
+            let digit: i32 = if ch(b'0') <= c && c <= ch(b'9') {
+                (c - ch(b'0')) as i32
             } else if ch(b'a') <= c && c <= ch(b'f') {
-                digit = c as i32 + (10 - b'a' as i32);
+                c as i32 + (10 - b'a' as i32)
             } else if ch(b'A') <= c && c <= ch(b'F') {
-                digit = c as i32 + (10 - b'A' as i32);
+                c as i32 + (10 - b'A' as i32)
             } else {
                 return Err(RegExpException::IllegalArgumentException(Some(
                     self.substring_from(self.pos)?,
                 )));
-            }
+            };
             self.pos += 1;
             result = (result << 4) | digit;
         }

@@ -1,5 +1,5 @@
-# Pinned to the host's installed stable toolchain (rustc 1.95.0, 2026-04-14).
+# Pinned to the latest stable toolchain (rustc 1.100.1, 2026-11-25).
 [toolchain]
-channel = "1.95.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"

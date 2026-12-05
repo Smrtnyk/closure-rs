@@ -147,9 +147,6 @@ impl Es7RewriteExponentialOperator {
             .get_unique_id(&input);
         let temp_var_name = format!("{TEMP_VAR_NAME_PREFIX}{unique_id}");
 
-        let new_lhs;
-        let temp_prop_or_elem;
-
         let object_node = check_not_null!(left.remove_first_child(t));
 
         let r#let = self
@@ -171,7 +168,7 @@ impl Es7RewriteExponentialOperator {
             .create_assign(t.get_compiler(), temp_name, object_node)
             .srcref(t, object_node); // (tmp = someExpression)
 
-        if left.is_get_prop(t) {
+        let (temp_prop_or_elem, new_lhs) = if left.is_get_prop(t) {
             // handle getprop case
             // e.g. convert `(someExpression).property **= value` to
             // let tmp;
@@ -179,24 +176,24 @@ impl Es7RewriteExponentialOperator {
             let property_name = left.get_string(t);
 
             let temp_name_clone = temp_name.clone_node(t);
-            temp_prop_or_elem = self
-                .ast_factory
-                .create_get_prop(
-                    t.get_compiler(),
-                    temp_name_clone,
-                    property_name.clone(),
-                    AstFactory::type_node(left),
-                )
-                .srcref(t, left); // (tmp.property)
-            new_lhs = self
-                .ast_factory
-                .create_get_prop(
-                    t.get_compiler(),
-                    assign_temp,
-                    property_name,
-                    AstFactory::type_node(left),
-                )
-                .srcref(t, left); // ((tmp = someExpression).property)
+            (
+                self.ast_factory
+                    .create_get_prop(
+                        t.get_compiler(),
+                        temp_name_clone,
+                        property_name.clone(),
+                        AstFactory::type_node(left),
+                    )
+                    .srcref(t, left),
+                self.ast_factory
+                    .create_get_prop(
+                        t.get_compiler(),
+                        assign_temp,
+                        property_name,
+                        AstFactory::type_node(left),
+                    )
+                    .srcref(t, left),
+            ) // ((tmp = someExpression).property)
         } else {
             // handle getelem case
             // e.g. convert `someExpression[indexExpression] **= value` to
@@ -230,18 +227,17 @@ impl Es7RewriteExponentialOperator {
 
             let temp_name_clone = temp_name.clone_node(t);
             let temp_index_name_clone = temp_index_name.clone_node(t);
-            temp_prop_or_elem = self
-                .ast_factory
-                .create_get_elem(t.get_compiler(), temp_name_clone, temp_index_name_clone)
-                .copy_type_from(t, left)
-                .srcref(t, left); // (tmp[tmpIndex])
-
-            new_lhs = self
-                .ast_factory
-                .create_get_elem(t.get_compiler(), assign_temp, assign_temp_index)
-                .copy_type_from(t, left)
-                .srcref(t, left); // (tmp = someExpression)[tmpIndex = indexExpression]
-        }
+            (
+                self.ast_factory
+                    .create_get_elem(t.get_compiler(), temp_name_clone, temp_index_name_clone)
+                    .copy_type_from(t, left)
+                    .srcref(t, left),
+                self.ast_factory
+                    .create_get_elem(t.get_compiler(), assign_temp, assign_temp_index)
+                    .copy_type_from(t, left)
+                    .srcref(t, left),
+            ) // (tmp = someExpression)[tmpIndex = indexExpression]
+        };
         let call_clone = self.math_pow_call_get(t.get_compiler()).clone_tree(t);
         let base = temp_prop_or_elem.clone_tree(t);
         call_clone.add_child_to_back(t, base); // Base argument.

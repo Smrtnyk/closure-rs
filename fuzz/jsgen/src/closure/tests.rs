@@ -123,11 +123,11 @@ fn multi_file_programs_are_deterministic_and_legal() {
         // Every non-first module imports something: chunk boundaries get crossed (the weak
         // layout's extra file imports nothing).
         let first_module = usize::from(p.files[0].0 == "base.js");
-        for k in (first_module + 1)..n {
+        for (k, deps) in p.deps.iter().enumerate().take(n).skip(first_module + 1) {
             if k == wp || orig(k) <= first_module {
                 continue;
             }
-            assert!(!p.deps[k].is_empty(), "index {i}: file {k} imports nothing");
+            assert!(!deps.is_empty(), "index {i}: file {k} imports nothing");
         }
     }
     assert_eq!(kinds.len(), 4, "all four module systems appear: {kinds:?}");

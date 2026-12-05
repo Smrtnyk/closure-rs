@@ -56,13 +56,13 @@ VENDORED = {
 # are those of Rust STATIC_RUNTIME_TOOLCHAIN; --check fails when rust-toolchain.toml names another
 # toolchain, so that they are confirmed again on an update. The macOS and Windows binaries link the
 # operating system's C libraries dynamically and contain none of these.
-STATIC_RUNTIME_TOOLCHAIN = '1.95.0'
+STATIC_RUNTIME_TOOLCHAIN = '1.100.1'
 STATIC_RUNTIME_TARGETS = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl']
-LLVM_VERSION = ('LLVM 22.1.2 (rust-lang/llvm-project commit 1cb4e3833c1919c2e6fb579a23ac0e2b22587b7e, '
-                'the src/llvm-project submodule of Rust 1.95.0)')
+LLVM_VERSION = ('LLVM 23.1.5 (rust-lang/llvm-project commit 0a5579eb649d3634a9c30ac873300cc2944fa070, '
+                'the src/llvm-project submodule of Rust 1.100.1)')
 STATIC_RUNTIME = [
     # (component, version, SPDX, what the binary contains, license file in LICENSES/, its source)
-    ('musl', 'musl 1.2.5, with the patches for CVE-2025-26519, CVE-2026-6042 and CVE-2026-40200',
+    ('musl', 'musl 1.2.5, with the patches for CVE-2025-26519, CVE-2026-6042, CVE-2026-40200 and CVE-2026-107891',
      'MIT', 'the C library (`libc.a`) and the startup objects `rcrt1.o`, `crti.o`, `crtn.o`',
      'MIT-musl.txt',
      '`COPYRIGHT` of musl v1.2.5, <https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT?h=v1.2.5>'),
