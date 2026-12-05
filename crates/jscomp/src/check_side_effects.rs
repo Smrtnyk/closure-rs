@@ -702,7 +702,18 @@ impl CompilerPass for StripProtection {
             }
             ParallelAnalysisMode::On => {
                 let hits = Self::find_protector_calls(compiler, root);
-                Self::apply_protector_calls(compiler, hits);
+                if hits.iter().any(|&(n, is_j2cl)| {
+                    is_j2cl
+                        && !J2clSourceUtils::is_j2cl_source(
+                            n.get_source_file_name(compiler).as_deref(),
+                        )
+                }) {
+                    // Fall back to `NodeTraversal` so an illegal `$J2CL_PRESERVE$` panic carries
+                    // Java's `INTERNAL COMPILER ERROR` node/parent/source wrapper.
+                    NodeTraversal::traverse(compiler, root, self);
+                } else {
+                    Self::apply_protector_calls(compiler, hits);
+                }
             }
             ParallelAnalysisMode::Verify => {
                 let fast_hits = Self::find_protector_calls(compiler, root);
