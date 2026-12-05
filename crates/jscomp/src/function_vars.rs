@@ -47,7 +47,7 @@ use crate::{
     live_variables_analysis::MAX_VARIABLES_TO_ANALYZE, node_util::NodeUtil, var::VarId,
 };
 use closure_rhino::{
-    fast_hash::IndexMap,
+    fast_hash::{IndexMap, LookupMap, LookupSet},
     js_string::JsString,
     node::{Ast, NodeId},
     token::Token,
@@ -74,6 +74,19 @@ impl FunctionVar {
     pub(crate) fn is_catch(&self) -> bool {
         self.declaration_type == Token::CATCH
     }
+
+    pub(crate) fn is_let_or_const(&self) -> bool {
+        matches!(self.declaration_type, Token::LET | Token::CONST)
+    }
+}
+
+/// Outcome of `FunctionVars::collect_for_fsiv` / `collect_for_coalesce` / `collect_for_dae`:
+/// allows early exit on variable-count limits or trivial no-op functions BEFORE running
+/// `capture_walk` over nested functions or building `IndexMap` tables.
+pub(crate) enum CollectedVars {
+    Vars(FunctionVars),
+    TooManyVars,
+    NoMerge,
 }
 
 /// The variables of a function, as `get_all_vars_declared_in_function` lists them.
@@ -90,6 +103,13 @@ pub(crate) struct FunctionVars {
     /// The variables (indexes into `ordered`) that a name in a function below this one resolves
     /// to, in the order `computeEscaped` meets them (with repeats).
     captured: Vec<usize>,
+    /// Whether this function contains any nested `FUNCTION` node.
+    has_nested_function: bool,
+}
+
+#[inline]
+fn name_bit(name: &JsString) -> u64 {
+    1u64 << (name.hash_code() as u32 & 63)
 }
 
 impl FunctionVars {
@@ -100,6 +120,75 @@ impl FunctionVars {
             return None;
         }
         let collector = Collector::scan_function(ast, function)?;
+        Self::finish_collect(ast, function, collector)
+    }
+
+    /// Rust-only (performance divergence): `collect` for `FlowSensitiveInlineVariables`, returning
+    /// `TooManyVars` before `capture_walk` when the function block scope already exceeds
+    /// `MAX_VARIABLES_TO_ANALYZE` (exact match with `block_scope.get_var_count()`).
+    pub(crate) fn collect_for_fsiv(ast: &Ast, function: NodeId) -> Option<CollectedVars> {
+        if !function.is_function(ast) {
+            return None;
+        }
+        let collector = Collector::scan_function(ast, function)?;
+        let block_count = collector.scope_vars.get(1).map_or(0, IndexMap::len) as i32;
+        if block_count > MAX_VARIABLES_TO_ANALYZE {
+            return Some(CollectedVars::TooManyVars);
+        }
+        Self::finish_collect(ast, function, collector).map(CollectedVars::Vars)
+    }
+
+    /// Rust-only (performance divergence): `collect` for `CoalesceVariableNames`, returning
+    /// `TooManyVars` or `NoMerge` before `capture_walk` or table allocation when the shallow
+    /// function scan already settles the function.
+    pub(crate) fn collect_for_coalesce(ast: &Ast, function: NodeId) -> Option<CollectedVars> {
+        if !function.is_function(ast) {
+            return None;
+        }
+        let collector = Collector::scan_function(ast, function)?;
+        let total: usize = collector.scope_vars.iter().map(IndexMap::len).sum();
+        if total as i32 >= MAX_VARIABLES_TO_ANALYZE {
+            return Some(CollectedVars::TooManyVars);
+        }
+        if total < 2
+            || collector
+                .scope_vars
+                .iter()
+                .all(|sv| sv.values().all(FunctionVar::is_param))
+        {
+            return Some(CollectedVars::NoMerge);
+        }
+        Self::finish_collect(ast, function, collector).map(CollectedVars::Vars)
+    }
+
+    /// Rust-only (performance divergence): conservative fast check whether `function` could be
+    /// skipped by `CoalesceVariableNames` (`>= MAX_VARIABLES_TO_ANALYZE` declared variables).
+    /// Returns `true` if `Collector::scan_function` declines or counts `>= MAX_VARIABLES_TO_ANALYZE`.
+    pub(crate) fn might_be_too_many_for_coalesce(ast: &Ast, function: NodeId) -> bool {
+        let Some(collector) = Collector::scan_function(ast, function) else {
+            return true;
+        };
+        let total: usize = collector.scope_vars.iter().map(IndexMap::len).sum();
+        total as i32 >= MAX_VARIABLES_TO_ANALYZE
+    }
+
+    /// Rust-only (performance divergence): `collect` for `DeadAssignmentsElimination`, returning
+    /// `TooManyVars` before building tables when `function_scope + block_scope` exceeds
+    /// `MAX_VARIABLES_TO_ANALYZE`.
+    pub(crate) fn collect_for_dae(ast: &Ast, function: NodeId) -> Option<CollectedVars> {
+        if !function.is_function(ast) {
+            return None;
+        }
+        let collector = Collector::scan_function(ast, function)?;
+        let fn_and_block =
+            collector.scope_vars[0].len() + collector.scope_vars.get(1).map_or(0, IndexMap::len);
+        if fn_and_block as i32 > MAX_VARIABLES_TO_ANALYZE {
+            return Some(CollectedVars::TooManyVars);
+        }
+        Self::finish_collect(ast, function, collector).map(CollectedVars::Vars)
+    }
+
+    fn finish_collect(ast: &Ast, function: NodeId, collector: Collector<'_>) -> Option<Self> {
         let has_nested_function = collector.has_nested_function;
         // Rust-only (performance divergence): the tables are made at their final sizes, which
         // the scan knows (only capacity changes).
@@ -110,67 +199,117 @@ impl FunctionVars {
             ordered: Vec::with_capacity(total),
             all: IndexMap::with_capacity_and_hasher(total, Default::default()),
             captured: Vec::new(),
+            has_nested_function,
         };
-        // Per scope, the index into `ordered` of each of its variables.
-        let mut scope_indexes: Vec<IndexMap<JsString, usize>> =
-            Vec::with_capacity(collector.scope_vars.len());
-        for scope_vars in collector.scope_vars {
-            vars.scope_var_counts.push(scope_vars.len());
-            let mut indexes =
-                IndexMap::with_capacity_and_hasher(scope_vars.len(), Default::default());
-            for var in scope_vars.into_values() {
-                // `NodeUtil.getAllVarsDeclaredInFunction`: `nameVarMap.put(v.getName(), v)`.
-                vars.all.insert(var.name.clone(), vars.ordered.len());
-                indexes.insert(var.name.clone(), vars.ordered.len());
-                vars.ordered.push(var);
-            }
-            scope_indexes.push(indexes);
-        }
         if has_nested_function {
-            let mut frames: IndexMap<NodeId, Frame> = IndexMap::default();
-            for (scope, indexes) in scope_indexes.into_iter().enumerate() {
-                frames.insert(vars.scopes[scope], Frame::Own(indexes));
+            let mut own_frames: LookupMap<NodeId, LookupMap<JsString, usize>> =
+                LookupMap::with_capacity(collector.scope_vars.len());
+            let mut own_name_bits = 0u64;
+            for (scope, scope_vars) in collector.scope_vars.into_iter().enumerate() {
+                vars.scope_var_counts.push(scope_vars.len());
+                let mut indexes = LookupMap::with_capacity(scope_vars.len());
+                for var in scope_vars.into_values() {
+                    // `NodeUtil.getAllVarsDeclaredInFunction`: `nameVarMap.put(v.getName(), v)`.
+                    let idx = vars.ordered.len();
+                    own_name_bits |= name_bit(&var.name);
+                    vars.all.insert(var.name.clone(), idx);
+                    indexes.insert(var.name.clone(), idx);
+                    vars.ordered.push(var);
+                }
+                own_frames.insert(vars.scopes[scope], indexes);
             }
+            let mut inner_shadows: LookupMap<NodeId, LookupSet<JsString>> = LookupMap::default();
             let mut chain = Vec::new();
             let mut captured = Vec::new();
             Self::capture_walk(
                 ast,
                 function,
                 function,
-                &mut frames,
+                own_name_bits,
+                &vars.all,
+                &own_frames,
+                &mut inner_shadows,
                 &mut chain,
                 0,
+                false,
                 &mut captured,
             )?;
             vars.captured = captured;
+        } else {
+            for scope_vars in collector.scope_vars {
+                vars.scope_var_counts.push(scope_vars.len());
+                for var in scope_vars.into_values() {
+                    // `NodeUtil.getAllVarsDeclaredInFunction`: `nameVarMap.put(v.getName(), v)`.
+                    let idx = vars.ordered.len();
+                    vars.all.insert(var.name.clone(), idx);
+                    vars.ordered.push(var);
+                }
+            }
         }
         Some(vars)
     }
 
+    pub(crate) fn has_nested_function(&self) -> bool {
+        self.has_nested_function
+    }
+
     // port: DataFlowAnalysis#computeEscaped (the traversal)
     /// The traversal of `computeEscaped` below `function` (the function of these variables):
-    /// `chain` holds the roots of the scopes it is in, innermost last, `depth` the number of
-    /// functions below `function` it is in. A name below such a function (not the name of a
-    /// function) that resolves, through `chain`, to a variable of `function` is captured.
+    /// `chain` holds the roots of the scopes it is in, innermost last (`true` = own scope of
+    /// `function`, `false` = inner scope below a nested function), `depth` the number of
+    /// functions below `function` it is in, `in_non_arrow_inner` whether any enclosing nested
+    /// function strictly below `function` is a non-arrow function (which shadows `arguments`,
+    /// `this`, and `super`). A name below a nested function (not the name of a function) that
+    /// resolves, through `chain`, to a variable of `function` is captured.
     #[allow(clippy::too_many_arguments)]
     fn capture_walk(
         ast: &Ast,
         function: NodeId,
         n: NodeId,
-        frames: &mut IndexMap<NodeId, Frame>,
-        chain: &mut Vec<NodeId>,
+        own_name_bits: u64,
+        own_all: &IndexMap<JsString, usize>,
+        own_frames: &LookupMap<NodeId, LookupMap<JsString, usize>>,
+        inner_shadows: &mut LookupMap<NodeId, LookupSet<JsString>>,
+        chain: &mut Vec<(NodeId, bool)>,
         depth: usize,
+        in_non_arrow_inner: bool,
         captured: &mut Vec<usize>,
     ) -> Option<()> {
         let token = n.get_token(ast);
+        if token == Token::CLASS {
+            return None;
+        }
         let mut depth = depth;
+        let mut in_non_arrow_inner = in_non_arrow_inner;
+        let mut added_shadow_roots: Vec<NodeId> = Vec::new();
         let enters_scope = if token == Token::FUNCTION {
             if n != function {
                 depth += 1;
-                // The scopes of a function below: the same scan as that of `function`.
-                let inner = Collector::scan_function(ast, n)?;
-                for (root, scope_vars) in inner.scopes.into_iter().zip(inner.scope_vars) {
-                    frames.insert(root, Frame::Inner(scope_vars.into_keys().collect()));
+                if !n.is_arrow_function(ast) {
+                    in_non_arrow_inner = true;
+                }
+                if own_name_bits != 0 {
+                    // Scan only this inner function's shallow statement tree for declarations
+                    // whose names also appear in `own_all` (the only names that can shadow outer
+                    // captures).
+                    InnerShadowCollector::scan_function(
+                        ast,
+                        n,
+                        own_name_bits,
+                        own_all,
+                        in_non_arrow_inner,
+                        inner_shadows,
+                        &mut added_shadow_roots,
+                    )?;
+                } else {
+                    let fn_name = n.get_first_child(ast)?;
+                    if !in_non_arrow_inner {
+                        InnerShadowCollector::check_implicit_name(ast, fn_name)?;
+                    }
+                    let args = fn_name.get_next(ast)?;
+                    if !args.is_param_list(ast) {
+                        return None;
+                    }
                 }
             }
             true
@@ -178,28 +317,49 @@ impl FunctionVars {
             Collector::traversal_creates_block_scope(ast, n)?
         };
         if enters_scope {
-            if !frames.contains_key(&n) {
+            let is_own = depth == 0;
+            if is_own && !own_frames.contains_key(&n) {
                 return None;
             }
-            chain.push(n);
+            chain.push((n, is_own));
         }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
-            Self::capture_walk(ast, function, c, frames, chain, depth, captured)?;
+            Self::capture_walk(
+                ast,
+                function,
+                c,
+                own_name_bits,
+                own_all,
+                own_frames,
+                inner_shadows,
+                chain,
+                depth,
+                in_non_arrow_inner,
+                captured,
+            )?;
             child = c.get_next(ast);
         }
-        if token == Token::NAME && depth > 0 && !n.get_parent(ast)?.is_function(ast) {
-            // `scope.getVar(n)`: the innermost scope that declares the name.
-            let name = n.get_string_ref(ast);
-            for root in chain.iter().rev() {
-                match &frames[root] {
-                    Frame::Inner(names) => {
-                        if names.contains(name) {
-                            break;
-                        }
-                    }
-                    Frame::Own(indexes) => {
-                        if let Some(&index) = indexes.get(name) {
+        if token == Token::NAME && depth > 0 {
+            if !in_non_arrow_inner {
+                InnerShadowCollector::check_implicit_name(ast, n)?;
+            }
+            if !n.get_parent(ast)?.is_function(ast) {
+                let name = n.get_string_ref(ast);
+                let bit = name_bit(name);
+                if own_name_bits & bit != 0 && own_all.contains_key(name) {
+                    // `scope.getVar(n)`: the innermost scope that declares the name.
+                    let has_inner_shadows = !inner_shadows.is_empty();
+                    for &(root, is_own) in chain.iter().rev() {
+                        if !is_own {
+                            if has_inner_shadows
+                                && inner_shadows
+                                    .get(&root)
+                                    .is_some_and(|names| names.contains(name))
+                            {
+                                break;
+                            }
+                        } else if let Some(&index) = own_frames.get(&root).unwrap().get(name) {
                             captured.push(index);
                             break;
                         }
@@ -209,6 +369,9 @@ impl FunctionVars {
         }
         if enters_scope {
             chain.pop();
+        }
+        for root in added_shadow_roots {
+            inner_shadows.remove(&root);
         }
         Some(())
     }
@@ -241,29 +404,44 @@ impl FunctionVars {
         self.scopes[self.ordered[index].scope]
     }
 
-    /// The variable count of the function scope plus that of the function block scope, as
-    /// `DeadAssignmentsElimination` compares it with `MAX_VARIABLES_TO_ANALYZE`.
-    pub(crate) fn function_and_block_var_count(&self) -> usize {
-        self.scope_var_counts[0] + self.scope_var_counts.get(1).copied().unwrap_or(0)
-    }
-
     /// The variable count of the function block scope.
     pub(crate) fn block_var_count(&self) -> usize {
         self.scope_var_counts.get(1).copied().unwrap_or(0)
     }
 
+    /// Whether every variable declared in the function has a distinct name (always true for
+    /// normalized code).
+    pub(crate) fn has_unique_names(&self) -> bool {
+        self.all.len() == self.ordered.len()
+    }
+
     /// What `DataFlowAnalysis.computeEscaped` finds, in its order: the captured variables, then
     /// those of `getAllVariables` that are catch variables or have an exported name.
     pub(crate) fn escaped(&self, convention: &dyn CodingConvention) -> Vec<usize> {
-        let mut escaped: closure_rhino::fast_hash::IndexSet<usize> = Default::default();
-        escaped.extend(self.captured.iter().copied());
-        for &index in self.all.values() {
-            let var = &self.ordered[index];
-            if var.is_catch() || convention.is_exported_name(&var.name) {
-                escaped.insert(index);
+        if self.captured.is_empty() {
+            let mut escaped = Vec::new();
+            for &index in self.all.values() {
+                let var = &self.ordered[index];
+                if var.is_catch() || convention.is_exported_name(&var.name) {
+                    escaped.push(index);
+                }
+            }
+            return escaped;
+        }
+        let mut seen = LookupSet::with_capacity(self.captured.len());
+        let mut escaped = Vec::with_capacity(self.captured.len());
+        for &index in &self.captured {
+            if seen.insert(index) {
+                escaped.push(index);
             }
         }
-        escaped.into_iter().collect()
+        for &index in self.all.values() {
+            let var = &self.ordered[index];
+            if (var.is_catch() || convention.is_exported_name(&var.name)) && seen.insert(index) {
+                escaped.push(index);
+            }
+        }
+        escaped
     }
 
     /// For `CLOSURE_RS_PARALLEL_ANALYSIS=verify`: panics unless these are the variables that the
@@ -335,20 +513,211 @@ impl FunctionVars {
                 .collect::<Vec<_>>()
         );
     }
-
-    /// Whether the counts are far enough from `MAX_VARIABLES_TO_ANALYZE` that no comparison of
-    /// them with it can be off by one (callers compare in several ways).
-    pub(crate) fn well_below_max(&self) -> bool {
-        (self.ordered.len() as i32) < MAX_VARIABLES_TO_ANALYZE - 1
-            && (self.function_and_block_var_count() as i32) < MAX_VARIABLES_TO_ANALYZE - 1
-    }
 }
 
-/// The scopes of a function in `capture_walk`, by root: those of the function itself (with the
-/// index into `FunctionVars::ordered` of each variable) or of a function below it.
-enum Frame {
-    Own(IndexMap<JsString, usize>),
-    Inner(closure_rhino::fast_hash::IndexSet<JsString>),
+/// Rust-only (performance divergence): fast shallow scope scanner for nested functions inside
+/// `FunctionVars::capture_walk`. Records ONLY inner variable names that actually appear in the
+/// outer function's `own_all` (guarded by `own_name_bits`), avoiding per-inner-function
+/// `IndexMap` allocations and string clones. Also allows inner non-arrow functions to reference
+/// `arguments`/`exports`/`this`/`super` since those cannot capture variables of the outer
+/// function (which passed `Collector::scan_function` and thus has no such variables itself).
+struct InnerShadowCollector<'a> {
+    ast: &'a Ast,
+    own_name_bits: u64,
+    own_all: &'a IndexMap<JsString, usize>,
+    in_non_arrow: bool,
+    inner_shadows: &'a mut LookupMap<NodeId, LookupSet<JsString>>,
+    added_shadow_roots: &'a mut Vec<NodeId>,
+}
+
+impl<'a> InnerShadowCollector<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_function(
+        ast: &'a Ast,
+        function: NodeId,
+        own_name_bits: u64,
+        own_all: &'a IndexMap<JsString, usize>,
+        in_non_arrow: bool,
+        inner_shadows: &'a mut LookupMap<NodeId, LookupSet<JsString>>,
+        added_shadow_roots: &'a mut Vec<NodeId>,
+    ) -> Option<()> {
+        let mut collector = InnerShadowCollector {
+            ast,
+            own_name_bits,
+            own_all,
+            in_non_arrow,
+            inner_shadows,
+            added_shadow_roots,
+        };
+        let fn_name = function.get_first_child(ast)?;
+        if !in_non_arrow {
+            Self::check_implicit_name(ast, fn_name)?;
+        }
+        let args = fn_name.get_next(ast)?;
+        if !args.is_param_list(ast) {
+            return None;
+        }
+        collector.declare_lhs(function, args)?;
+        if !fn_name.get_string_ref(ast).is_empty()
+            && NodeUtil::is_function_expression(ast, function)
+        {
+            collector.declare_var(function, fn_name)?;
+        }
+        let body = args.get_next(ast)?;
+        collector.walk_statements(body)?;
+        Some(())
+    }
+
+    fn check_implicit_name(ast: &Ast, n: NodeId) -> Option<()> {
+        if n.is_name(ast)
+            && matches!(
+                crate::abstract_scope::ImplicitVar::of(n.get_string_ref(ast)),
+                Some(
+                    crate::abstract_scope::ImplicitVar::ARGUMENTS
+                        | crate::abstract_scope::ImplicitVar::SUPER
+                        | crate::abstract_scope::ImplicitVar::THIS
+                )
+            )
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Walks ONLY the shallow statement tree of an inner function body to discover block scopes
+    /// and declarations that could shadow `own_all`. Expression subtrees are skipped here because
+    /// `capture_walk` itself visits every expression node and checks `CLASS` / synthetic blocks /
+    /// arrow-function implicit variables in a single pass.
+    fn walk_statements(&mut self, n: NodeId) -> Option<()> {
+        let ast = self.ast;
+        match n.get_token(ast) {
+            Token::FUNCTION => return Some(()),
+            Token::CLASS => return None,
+            _ => {}
+        }
+        if Collector::traversal_creates_block_scope(ast, n)? {
+            if NodeUtil::is_function_block(ast, n) {
+                self.scan_vars(n, Some(n), Some(n), n)?;
+            } else {
+                self.scan_vars(n, None, Some(n), n)?;
+            }
+        }
+        if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                self.walk_statements(c)?;
+                child = c.get_next(ast);
+            }
+        }
+        Some(())
+    }
+
+    fn declare_lhs(&mut self, scope_root: NodeId, n: NodeId) -> Option<()> {
+        let ast = self.ast;
+        if n.has_one_child(ast) && n.get_first_child(ast)?.is_name(ast) {
+            return self.declare_var(scope_root, n.get_first_child(ast)?);
+        }
+        let mut lhs_nodes = Vec::new();
+        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| lhs_nodes.push(lhs));
+        for lhs in lhs_nodes {
+            self.declare_var(scope_root, lhs)?;
+        }
+        Some(())
+    }
+
+    fn scan_vars(
+        &mut self,
+        n: NodeId,
+        hoist_root: Option<NodeId>,
+        block_root: Option<NodeId>,
+        root: NodeId,
+    ) -> Option<()> {
+        let ast = self.ast;
+        match n.get_token(ast) {
+            Token::VAR => {
+                if let Some(hoist_root) = hoist_root {
+                    self.declare_lhs(hoist_root, n)?;
+                }
+                return Some(());
+            }
+            Token::LET | Token::CONST => {
+                if let Some(block_root) = block_root {
+                    self.declare_lhs(block_root, n)?;
+                }
+                return Some(());
+            }
+            Token::IMPORT | Token::EXPORT | Token::SCRIPT | Token::MODULE_BODY | Token::CLASS => {
+                return None;
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(ast, n) || block_root.is_none() {
+                    return Some(());
+                }
+                let fn_name_node = n.get_first_child(ast)?;
+                if fn_name_node.get_string_ref(ast).is_empty() {
+                    return Some(());
+                }
+                return self.declare_var(block_root?, fn_name_node);
+            }
+            Token::CATCH => {
+                if !n.has_two_children(ast) {
+                    return None;
+                }
+                if let Some(block_root) = block_root {
+                    self.declare_lhs(block_root, n)?;
+                }
+                let block = n.get_second_child(ast)?;
+                return self.scan_vars(block, hoist_root, block_root, root);
+            }
+            Token::EXPR_RESULT if n.get_parent(ast)?.is_script(ast) => return None,
+            _ => {}
+        }
+        let is_block_start = block_root.is_some() && n == root;
+        let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+        if entering_new_block && hoist_root.is_none() {
+            return Some(());
+        }
+        if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+            let mut child = n.get_first_child(ast);
+            while let Some(current) = child {
+                let next = current.get_next(ast);
+                if entering_new_block {
+                    self.scan_vars(current, hoist_root, None, root)?;
+                } else {
+                    self.scan_vars(current, hoist_root, block_root, root)?;
+                }
+                child = next;
+            }
+        }
+        Some(())
+    }
+
+    fn declare_var(&mut self, scope_root: NodeId, n: NodeId) -> Option<()> {
+        let ast = self.ast;
+        if !n.is_name(ast) {
+            return None;
+        }
+        let name_ref = n.get_string_ref(ast);
+        if name_ref == VarId::ARGUMENTS {
+            return if self.in_non_arrow { Some(()) } else { None };
+        }
+        if (self.own_name_bits & name_bit(name_ref)) != 0 && self.own_all.contains_key(name_ref) {
+            match self.inner_shadows.get_mut(&scope_root) {
+                Some(set) => {
+                    if !set.contains(name_ref) {
+                        set.insert(name_ref.clone());
+                    }
+                }
+                None => {
+                    let mut set = LookupSet::default();
+                    set.insert(name_ref.clone());
+                    self.inner_shadows.insert(scope_root, set);
+                    self.added_shadow_roots.push(scope_root);
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 /// The scopes `get_all_vars_declared_in_function` enters for one function, and their variables.
@@ -584,11 +953,11 @@ impl<'a> Collector<'a> {
         if !n.is_name(ast) {
             return None;
         }
-        let name = n.get_string(ast);
-        if name == VarId::ARGUMENTS {
+        let name_ref = n.get_string_ref(ast);
+        if name_ref == VarId::ARGUMENTS {
             return None;
         }
-        if let Some(existing) = self.scope_vars[s].get(&name) {
+        if let Some(existing) = self.scope_vars[s].get(name_ref) {
             if existing.name_node == n {
                 return Some(());
             }
@@ -598,12 +967,13 @@ impl<'a> Collector<'a> {
         // port: SyntacticScopeCreator.ScopeScanner#isShadowingAllowed
         if Some(s) == self.function_block
             && self.scope_vars[0]
-                .get(&name)
+                .get(name_ref)
                 .is_some_and(FunctionVar::is_param)
         {
             return Some(());
         }
         let declaration_type = Self::declaration_type(ast, n)?;
+        let name = name_ref.clone();
         self.scope_vars[s].insert(
             name.clone(),
             FunctionVar {
@@ -638,6 +1008,138 @@ impl<'a> Collector<'a> {
         }
         None
     }
+}
+
+/// Rust-only (performance divergence): minimum source character length before splitting a giant
+/// top-level IIFE into per-statement work units.
+pub(crate) const IIFE_SPLIT_MIN_CHARS: usize = 16_000;
+/// Rust-only (performance divergence): maximum nested IIFE recursion depth when splitting.
+pub(crate) const IIFE_SPLIT_MAX_DEPTH: u8 = 3;
+
+/// Rust-only (performance divergence): returns whether a top-level statement should be split
+/// inside `UnitCache`. Splitting helps when one or a few giant bundle wrappers dominate the
+/// program (e.g. single-IIFE bundles), while avoiding blowing up `UnitCache` into tens of
+/// thousands of tiny entries on multi-script inputs that already have thousands of statements.
+#[inline]
+pub(crate) fn should_split_cached_iife(
+    stmt_chars: usize,
+    raw_unit_count: usize,
+    total_chars: usize,
+) -> bool {
+    stmt_chars >= 64_000 && (raw_unit_count < 2048 || stmt_chars.saturating_mul(8) >= total_chars)
+}
+
+/// Rust-only (performance divergence): partitions `len` items into contiguous `(start, end)`
+/// runs bounded by both `max_items` and `max_chars`, then orders those runs largest-first (LPT)
+/// by total character volume so giant statements/IIFEs start on separate threads at `t = 0`
+/// instead of bunching into one straggler chunk. Returns `(run_index, start, end)` in LPT order.
+pub(crate) fn lpt_char_runs(
+    len: usize,
+    max_items: usize,
+    max_chars: usize,
+    item_chars: impl Fn(usize) -> usize,
+) -> Vec<(usize, usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let max_items = max_items.max(1);
+    let max_chars = max_chars.max(1);
+    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut acc_chars = 0usize;
+    for idx in 0..len {
+        let c = item_chars(idx);
+        if idx > start && (idx - start >= max_items || acc_chars + c > max_chars) {
+            let run_idx = runs.len();
+            runs.push((run_idx, start, idx, acc_chars));
+            start = idx;
+            acc_chars = 0;
+        }
+        acc_chars += c;
+    }
+    if start < len {
+        let run_idx = runs.len();
+        runs.push((run_idx, start, len, acc_chars));
+    }
+    runs.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
+    runs.into_iter().map(|(r, s, e, _)| (r, s, e)).collect()
+}
+
+/// Rust-only (performance divergence): returns item indices `0..len` ordered largest-first (LPT)
+/// by `item_chars` so worker threads start on the largest functions immediately instead of
+/// hitting a single giant IIFE straggler near the end of the array.
+pub(crate) fn lpt_indices(len: usize, item_chars: impl Fn(usize) -> usize) -> Vec<usize> {
+    let mut keyed: Vec<(usize, usize)> = (0..len).map(|i| (i, item_chars(i))).collect();
+    keyed.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+    keyed.into_iter().map(|(i, _)| i).collect()
+}
+
+/// Rust-only (performance divergence): unwraps common top-level IIFE statement patterns
+/// (`(function(){})()`, `!function(){}()`, `var x = (function(){})()`, `x = (function(){})()`,
+/// `(function(){}).call(...)`) into `(call_node, optional_assign_lhs)` without skipping any
+/// sibling expressions.
+pub(crate) fn unwrap_iife_call(ast: &Ast, stmt: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+    let expr = match stmt.get_token(ast) {
+        Token::EXPR_RESULT => stmt.get_first_child(ast)?,
+        Token::VAR | Token::LET | Token::CONST => {
+            let name = stmt.get_first_child(ast)?;
+            if name.get_next(ast).is_some() || !name.is_name(ast) {
+                return None;
+            }
+            name.get_first_child(ast)?
+        }
+        _ => return None,
+    };
+    let mut cur = expr;
+    let mut assign_lhs = None;
+    for _ in 0..3 {
+        match cur.get_token(ast) {
+            Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
+                cur = cur.get_first_child(ast)?;
+            }
+            Token::ASSIGN => {
+                if assign_lhs.is_some() {
+                    return None;
+                }
+                assign_lhs = cur.get_first_child(ast);
+                cur = cur.get_last_child(ast)?;
+            }
+            Token::CALL => return Some((cur, assign_lhs)),
+            _ => return None,
+        }
+    }
+    cur.is_call(ast).then_some((cur, assign_lhs))
+}
+
+/// Rust-only (performance divergence): extracts the `FUNCTION` node from an IIFE callee
+/// (`(function(){})()` or `(function(){}).call/apply(...)`).
+pub(crate) fn callee_iife_function(ast: &Ast, callee: NodeId) -> Option<NodeId> {
+    if callee.is_function(ast) {
+        Some(callee)
+    } else if callee.is_get_prop(ast) {
+        let prop = callee.get_string_ref(ast);
+        if prop == "call" || prop == "apply" {
+            callee.get_first_child(ast).filter(|r| r.is_function(ast))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Rust-only (performance divergence): returns `Some(body)` if `f` is a large `FUNCTION` whose
+/// `BLOCK` body has at least 4 top-level statements.
+pub(crate) fn splittable_iife_body(ast: &Ast, f: NodeId) -> Option<NodeId> {
+    if (f.get_length(ast).max(0) as usize) < IIFE_SPLIT_MIN_CHARS {
+        return None;
+    }
+    let body = f.get_last_child(ast).filter(|b| b.is_block(ast))?;
+    body.get_first_child(ast)
+        .and_then(|c| c.get_next(ast))
+        .and_then(|c| c.get_next(ast))
+        .and_then(|c| c.get_next(ast))?;
+    Some(body)
 }
 
 #[cfg(test)]
@@ -743,6 +1245,10 @@ mod tests {
             "const f = (a, b) => a + b;",
             "function f() { var _private = 1; var $super = 2; return _private + $super; }",
             "function f(x) { x = x + 1; var y = x, z = y; return function() { return z; }; }",
+            "function f(x) { var y = x; return function() { return arguments.length + y; }; }",
+            "function f(x) { var y = x; return function(exports) { return exports + y; }; }",
+            "function f(x) { var y = x; return function() { return () => arguments[0] + y; }; }",
+            "function f(x) { var y = x; return function(a = y) { var y = 2; return a + y + arguments.length; }; }",
         ];
         for src in cases {
             let (handled, total) = check(src);

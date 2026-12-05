@@ -39,11 +39,15 @@
 
 use crate::abstract_compiler::AbstractCompiler;
 use crate::accessor_summary::AccessorSummary;
+use crate::ast_analyzer::{AstAnalyzer, TypedAstAnalyzerContext};
 use crate::compiler_pass::CompilerPass;
 use crate::control_flow_analysis::ControlFlowAnalysis;
 use crate::control_flow_graph::ControlFlowGraph;
 use crate::data_flow_analysis::{DataFlowAnalysis, compute_escaped};
-use crate::function_vars::FunctionVars;
+use crate::function_vars::{
+    CollectedVars, FunctionVars, IIFE_SPLIT_MAX_DEPTH, IIFE_SPLIT_MIN_CHARS, callee_iife_function,
+    lpt_char_runs, lpt_indices, should_split_cached_iife, splittable_iife_body, unwrap_iife_call,
+};
 use crate::graph::adjacency_graph::AdjacencyGraph;
 use crate::graph::check_paths_between_nodes::CheckPathsBetweenNodes;
 use crate::live_variables_analysis;
@@ -59,14 +63,33 @@ use crate::scope_creator::ScopeCreator;
 use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
 use crate::syntactic_scope_creator::{SyntacticScopeCreator, ensure_ancestor_scope};
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FsivParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_FSIV_PARALLEL=off` disables parallel single-pass `&Ast` candidate analysis and
+/// direct apply; `=verify` runs both the worker plan and serial `inline_function_body` and
+/// asserts exact parity on every function.
+static FSIV_PARALLEL_MODE: LazyLock<FsivParallelMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_FSIV_PARALLEL").as_deref() {
+            Ok("off") => FsivParallelMode::Off,
+            Ok("verify") => FsivParallelMode::Verify,
+            _ => FsivParallelMode::On,
+        },
+    );
 
 static USE_CLEAN_CACHE: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_FSIV_CACHE").as_deref() != Ok("off"));
@@ -188,7 +211,7 @@ pub struct FlowSensitiveInlineVariables {
 struct SideEffectPredicate {
     // Check if there are side effects affecting the value of any of these names
     // (but not properties defined on that name)
-    names_to_check: Option<IndexSet<JsString>>,
+    names_to_check: Option<LookupSet<JsString>>,
 }
 
 impl SideEffectPredicate {
@@ -200,14 +223,19 @@ impl SideEffectPredicate {
     }
 
     // port: FlowSensitiveInlineVariables.SideEffectPredicate#SideEffectPredicate(Set)
-    fn new_with_names(names: IndexSet<JsString>) -> Self {
+    fn new_with_names(names: LookupSet<JsString>) -> Self {
         Self {
             names_to_check: Some(names),
         }
     }
 
     // port: FlowSensitiveInlineVariables.SideEffectPredicate#apply
-    fn apply(&self, compiler: &mut AbstractCompiler, n: Option<NodeId>) -> bool {
+    fn apply(
+        &self,
+        compiler: &mut AbstractCompiler,
+        ast_analyzer: &AstAnalyzer,
+        n: Option<NodeId>,
+    ) -> bool {
         // When the node is null it means, we reached the implicit return
         // where the function returns (possibly without an return statement)
         let Some(n) = n else {
@@ -216,7 +244,7 @@ impl SideEffectPredicate {
 
         if let Some(names_to_check) = &self.names_to_check
             && n.is_name(compiler)
-            && names_to_check.contains(&n.get_string(compiler))
+            && names_to_check.contains(n.get_string_ref(compiler))
             && NodeUtil::is_l_value(compiler, n)
         {
             // the name is being written to. this is a problem, unless it is part of a top-level
@@ -225,7 +253,6 @@ impl SideEffectPredicate {
             return !is_top_level_assign_target(compiler, n);
         }
 
-        let ast_analyzer = compiler.get_ast_analyzer();
         // TODO(user): We only care about calls to functions that
         // passes one of the dependent variable to a non-side-effect free
         // function.
@@ -253,7 +280,7 @@ impl SideEffectPredicate {
         let mut c = n.get_first_child(compiler);
         while let Some(cur) = c {
             if !ControlFlowGraph::<NodeId>::is_entering_new_cfg_node(compiler, cur)
-                && self.apply(compiler, Some(cur))
+                && self.apply(compiler, ast_analyzer, Some(cur))
             {
                 return true;
             }
@@ -261,6 +288,95 @@ impl SideEffectPredicate {
         }
         false
     }
+}
+
+/// Rust-only: returns whether `call_node`'s `GETPROP`/`OPTCHAIN_GETPROP` receiver carries an
+/// uncolored `JSType` (which would require `&mut JSTypeRegistry` in `AstAnalyzer::is_typed_as_string`).
+fn call_receiver_has_uncolored_jstype(ast: &Ast, call_node: NodeId) -> bool {
+    let Some(callee) = call_node.get_first_child(ast) else {
+        return false;
+    };
+    if callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast) {
+        callee
+            .get_first_child(ast)
+            .is_some_and(|r| r.get_color_ref(ast).is_none() && r.get_jstype(ast).is_some())
+    } else {
+        false
+    }
+}
+
+/// Rust-only: returns whether any node in `root`'s subtree has an uncolored `JSType`.
+fn subtree_has_uncolored_jstype(ast: &Ast, root: NodeId) -> bool {
+    if root.get_color_ref(ast).is_none() && root.get_jstype(ast).is_some() {
+        return true;
+    }
+    let mut child = root.get_first_child(ast);
+    while let Some(c) = child {
+        if subtree_has_uncolored_jstype(ast, c) {
+            return true;
+        }
+        child = c.get_next(ast);
+    }
+    false
+}
+
+/// Rust-only (performance divergence): read-only `&Ast` version of `SideEffectPredicate::apply`,
+/// returning `None` if a call requires `&mut JSTypeRegistry` to resolve an uncolored `JSType`.
+fn side_effect_predicate_readonly(
+    ast: &Ast,
+    ast_analyzer: &AstAnalyzer,
+    names_to_check: Option<&LookupSet<&JsString>>,
+    n: Option<NodeId>,
+) -> Option<bool> {
+    let Some(n) = n else {
+        return Some(false);
+    };
+
+    if let Some(names_to_check) = names_to_check
+        && n.is_name(ast)
+        && names_to_check.contains(n.get_string_ref(ast))
+        && NodeUtil::is_l_value(ast, n)
+    {
+        return Some(!is_top_level_assign_target(ast, n));
+    }
+
+    if n.is_call(ast) || n.is_opt_chain_call(ast) || n.is_tagged_template_lit(ast) {
+        if ast_analyzer.uses_types_for_local_optimization()
+            && call_receiver_has_uncolored_jstype(ast, n)
+        {
+            return None;
+        }
+        let mut cx = TypedAstAnalyzerContext {
+            ast,
+            type_registry: None,
+        };
+        if ast_analyzer.function_call_has_side_effects(&mut cx, n) {
+            return Some(true);
+        }
+    }
+
+    if n.is_new(ast) && ast_analyzer.constructor_call_has_side_effects(ast, n) {
+        return Some(true);
+    }
+
+    if n.is_del_prop(ast) {
+        return Some(true);
+    }
+
+    if (n.is_get_prop(ast) || n.is_get_elem(ast)) && NodeUtil::is_l_value(ast, n) {
+        return Some(names_to_check.is_none() || !is_top_level_assign_target(ast, n));
+    }
+
+    let mut c = n.get_first_child(ast);
+    while let Some(cur) = c {
+        if !ControlFlowGraph::<NodeId>::is_entering_new_cfg_node(ast, cur)
+            && side_effect_predicate_readonly(ast, ast_analyzer, names_to_check, Some(cur))?
+        {
+            return Some(true);
+        }
+        c = cur.get_next(ast);
+    }
+    Some(false)
 }
 
 /// Rust-only (performance divergence): `(fn_node, body, analysis, is_leaf)` of
@@ -594,41 +710,204 @@ impl FlowSensitiveInlineVariables {
         }
     }
 
+    /// Rust-only (performance divergence): returns whether `block` contains any nested `FUNCTION`
+    /// or `CLASS` node (used to guarantee `is_leaf = false` before splitting a giant IIFE).
+    fn block_has_fn_or_class(ast: &Ast, block: NodeId) -> bool {
+        let mut stack = Vec::new();
+        let mut child = block.get_first_child(ast);
+        while let Some(c) = child {
+            if matches!(c.get_token(ast), Token::FUNCTION | Token::CLASS) {
+                return true;
+            }
+            stack.push(c);
+            child = c.get_next(ast);
+        }
+        while let Some(n) = stack.pop() {
+            let mut c = n.get_first_child(ast);
+            while let Some(cur) = c {
+                if matches!(cur.get_token(ast), Token::FUNCTION | Token::CLASS) {
+                    return true;
+                }
+                stack.push(cur);
+                c = cur.get_next(ast);
+            }
+        }
+        false
+    }
+
+    /// Rust-only (performance divergence): splits giant top-level IIFE statements into cached
+    /// sub-units in exact `NodeTraversal` pre-order so worker threads and `UnitCache` operate at
+    /// per-statement granularity inside giant bundle wrappers.
+    fn push_split_units(ast: &Ast, stmt: NodeId, depth: u8, out: &mut Vec<FsivWalkUnit>) {
+        if depth < IIFE_SPLIT_MAX_DEPTH
+            && (stmt.get_length(ast).max(0) as usize) >= IIFE_SPLIT_MIN_CHARS
+            && let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt)
+            && let Some(callee) = call.get_first_child(ast)
+        {
+            let callee_fn = callee_iife_function(ast, callee).and_then(|f| {
+                let body = splittable_iife_body(ast, f)?;
+                Self::block_has_fn_or_class(ast, body).then_some((f, body))
+            });
+            let mut any_splittable_arg = false;
+            if callee_fn.is_none() {
+                let mut arg = callee.get_next(ast);
+                while let Some(a) = arg {
+                    if a.is_function(ast)
+                        && let Some(body) = splittable_iife_body(ast, a)
+                        && Self::block_has_fn_or_class(ast, body)
+                    {
+                        any_splittable_arg = true;
+                        break;
+                    }
+                    arg = a.get_next(ast);
+                }
+            }
+            if callee_fn.is_some() || any_splittable_arg {
+                if let Some(lhs) = assign_lhs
+                    && !(lhs.is_name(ast) && !lhs.has_children(ast))
+                {
+                    out.push(FsivWalkUnit::Cached(lhs));
+                }
+                if let Some((f, body)) = callee_fn {
+                    if let Some(params) = f.get_second_child(ast)
+                        && params.has_children(ast)
+                    {
+                        out.push(FsivWalkUnit::Cached(params));
+                    }
+                    out.push(FsivWalkUnit::IifeHeader(f, body));
+                    let mut s = body.get_first_child(ast);
+                    while let Some(cur) = s {
+                        Self::push_split_units(ast, cur, depth + 1, out);
+                        s = cur.get_next(ast);
+                    }
+                } else {
+                    out.push(FsivWalkUnit::Cached(callee));
+                }
+                let mut arg = callee.get_next(ast);
+                while let Some(a) = arg {
+                    if a.is_function(ast)
+                        && let Some(body) = splittable_iife_body(ast, a)
+                        && Self::block_has_fn_or_class(ast, body)
+                    {
+                        if let Some(params) = a.get_second_child(ast)
+                            && params.has_children(ast)
+                        {
+                            out.push(FsivWalkUnit::Cached(params));
+                        }
+                        out.push(FsivWalkUnit::IifeHeader(a, body));
+                        let mut s = body.get_first_child(ast);
+                        while let Some(cur) = s {
+                            Self::push_split_units(ast, cur, depth + 1, out);
+                            s = cur.get_next(ast);
+                        }
+                    } else {
+                        out.push(FsivWalkUnit::Cached(a));
+                    }
+                    arg = a.get_next(ast);
+                }
+                return;
+            }
+        }
+        out.push(FsivWalkUnit::Cached(stmt));
+    }
+
+    fn eval_iife_header(ast: &Ast, fn_node: NodeId, body: NodeId) -> Option<CollectedCandidate> {
+        if Self::is_candidate_function(ast, fn_node) {
+            let analysis = InlineAnalysis::for_body(ast, body, usize::MAX);
+            if !matches!(analysis, InlineAnalysis::NoCandidate) {
+                return Some((fn_node, body, analysis, false));
+            }
+        }
+        None
+    }
+
     /// Rust-only (performance divergence): `collect_candidate_functions` of `root`, on worker
-    /// threads for a large tree. The statements of the scripts that are no externs are walked in
-    /// runs (each statement is no function's descendant, so what a walk of `root` finds in it is
-    /// what a walk of the statement alone finds, and it holds no SCRIPT) and the candidates are
-    /// concatenated in statement order: the order of a walk of `root`.
+    /// threads for a large tree. The statements of the scripts that are no externs (with giant
+    /// IIFEs split) are walked in runs and concatenated in exact walk order.
     fn collect_candidates(compiler: &AbstractCompiler, root: NodeId) -> Vec<CollectedCandidate> {
         let ast = &compiler.ast;
+        let root_chars = crate::parallel_parse::root_source_chars(ast, root);
         if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
             && root.is_root(ast)
-            // Smaller trees are walked faster than worker threads start.
-            && ast.node_count() >= 50_000
-            && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
+            && crate::parallel_parse::parallel_thread_count_for_chars(
+                usize::MAX,
+                2,
+                root_chars,
+                500_000,
+                8,
+            ) > 1
         {
             let mut units = Vec::new();
             let mut script = root.get_first_child(ast);
             while let Some(s) = script {
                 if !s.is_script(ast) {
-                    units.push(s);
+                    Self::push_split_units(ast, s, 0, &mut units);
                 } else if !Self::is_extern_script(compiler, s) {
-                    units.extend(crate::parallel_parse::statement_units(ast, s));
+                    for stmt in crate::parallel_parse::statement_units(ast, s) {
+                        Self::push_split_units(ast, stmt, 0, &mut units);
+                    }
                 }
                 script = s.get_next(ast);
             }
-            let threads = crate::parallel_parse::parallel_thread_count(units.len(), 2, 8);
-            if threads > 1
-                && let Some(candidates) = crate::parallel_parse::collect_in_unit_order(
+            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                units.len(),
+                2,
+                root_chars,
+                500_000,
+                8,
+            );
+            if threads > 1 {
+                let runs: Vec<&[FsivWalkUnit]> = units
+                    .chunks(units.len().div_ceil((threads * 4).max(1)).max(1))
+                    .collect();
+                let mut outputs: Vec<Option<Vec<CollectedCandidate>>> =
+                    (0..runs.len()).map(|_| None).collect();
+                let batches = crate::parallel_parse::run_scoped_indexed(
                     "closure-fsiv",
                     threads,
-                    &units,
-                    |unit, out| {
-                        Self::collect_candidate_functions_in(ast, &|_| false, unit, out);
+                    &runs,
+                    |_, run| {
+                        Some(crate::parallel_parse::catch_unwind_quietly(|| {
+                            let mut out = Vec::new();
+                            for &unit in *run {
+                                match unit {
+                                    FsivWalkUnit::Cached(node) => {
+                                        Self::collect_candidate_functions_in(
+                                            ast,
+                                            &|_| false,
+                                            node,
+                                            &mut out,
+                                        );
+                                    }
+                                    FsivWalkUnit::IifeHeader(fn_node, body) => {
+                                        if let Some(cand) =
+                                            Self::eval_iife_header(ast, fn_node, body)
+                                        {
+                                            out.push(cand);
+                                        }
+                                    }
+                                }
+                            }
+                            out
+                        }))
                     },
-                )
-            {
-                return candidates;
+                );
+                let mut ok = true;
+                for (idx, out) in batches.into_iter().flatten() {
+                    if let Some(v) = out {
+                        outputs[idx] = Some(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let mut all = Vec::new();
+                    for out in outputs {
+                        all.extend(out.unwrap());
+                    }
+                    return all;
+                }
             }
         }
         let mut candidates = Vec::new();
@@ -660,8 +939,8 @@ impl FlowSensitiveInlineVariables {
 
     /// Rust-only (performance divergence): `collect_candidates` with the candidates of the units
     /// unchanged since the last run taken from their records (`FsivUnitRecord`); the others are
-    /// walked (on worker threads when there are many). The units are those of the parallel walk
-    /// of `collect_candidates`, whose concatenated candidates are those of a walk of `root`.
+    /// walked (on worker threads when user-code volume justifies it). Giant top-level IIFEs are
+    /// split into per-statement units so edits in one statement do not invalidate the whole IIFE.
     fn collect_candidates_with_unit_cache(
         compiler: &mut AbstractCompiler,
         root: NodeId,
@@ -670,92 +949,168 @@ impl FlowSensitiveInlineVariables {
         if !root.is_root(&compiler.ast) {
             return Self::collect_candidates(compiler, root);
         }
-        let mut units = Vec::new();
+        let mut raw_units = Vec::new();
         let mut script = root.get_first_child(&compiler.ast);
         while let Some(s) = script {
             if !s.is_script(&compiler.ast) {
-                units.push(s);
+                raw_units.push(s);
             } else if !Self::is_extern_script(compiler, s) {
-                units.extend(crate::parallel_parse::statement_units(&compiler.ast, s));
+                raw_units.extend(crate::parallel_parse::statement_units(&compiler.ast, s));
             }
             script = s.get_next(&compiler.ast);
+        }
+        let raw_len = raw_units.len();
+        let total_chars: usize = raw_units
+            .iter()
+            .map(|&stmt| stmt.get_length(&compiler.ast).max(0) as usize)
+            .sum();
+        let mut units = Vec::with_capacity(raw_len);
+        for stmt in raw_units {
+            let stmt_chars = stmt.get_length(&compiler.ast).max(0) as usize;
+            if should_split_cached_iife(stmt_chars, raw_len, total_chars) {
+                Self::push_split_units(&compiler.ast, stmt, 0, &mut units);
+            } else {
+                units.push(FsivWalkUnit::Cached(stmt));
+            }
         }
         UnitStamps::refresh(compiler, root);
         let mut cache = std::mem::take(&mut compiler.fsiv_unit_cache);
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
         let kept: Vec<Option<(UnitStamps, FsivUnitRecord)>> = units
             .iter()
-            .map(|&unit| {
-                let current = cache.get(compiler, unit).is_some();
-                cache.take(unit).filter(|_| current)
+            .map(|&unit| match unit {
+                FsivWalkUnit::Cached(node) => {
+                    let current = cache.get(compiler, node).is_some();
+                    cache.take(node).filter(|_| current)
+                }
+                FsivWalkUnit::IifeHeader(_, _) => None,
             })
             .collect();
-        let stale: Vec<NodeId> = units
+        let stale: Vec<FsivWalkUnit> = units
             .iter()
             .zip(&kept)
-            .filter(|(_, kept)| verify || kept.is_none())
+            .filter(|(unit, kept)| match unit {
+                FsivWalkUnit::IifeHeader(_, _) => true,
+                FsivWalkUnit::Cached(_) => verify || kept.is_none(),
+            })
             .map(|(&unit, _)| unit)
             .collect();
-        let walk = |ast: &Ast, unit: NodeId| {
-            let mut found = Vec::new();
-            let mut functions = Vec::new();
-            Self::collect_candidate_functions_listing(
-                ast,
-                &|_| false,
-                unit,
-                &mut found,
-                &mut Some(&mut functions),
-            );
-            (found.into_boxed_slice(), functions)
-        };
-        let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            && compiler.ast.node_count() >= 50_000
-        {
-            crate::parallel_parse::parallel_thread_count(stale.len(), 2, 8)
+        let stale_chars: usize = stale
+            .iter()
+            .map(|&unit| match unit {
+                FsivWalkUnit::Cached(node) | FsivWalkUnit::IifeHeader(node, _) => {
+                    node.get_length(&compiler.ast).max(0) as usize
+                }
+            })
+            .sum();
+        let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                stale.len(),
+                2,
+                stale_chars,
+                500_000,
+                8,
+            )
         } else {
             1
         };
-        let mut walked: Vec<Option<(FsivUnitRecord, Vec<NodeId>)>> =
-            (0..stale.len()).map(|_| None).collect();
-        {
+        let walk_one = |ast: &Ast, unit: FsivWalkUnit| match unit {
+            FsivWalkUnit::Cached(node) => {
+                let mut found = Vec::new();
+                let mut functions = Vec::new();
+                Self::collect_candidate_functions_listing(
+                    ast,
+                    &|_| false,
+                    node,
+                    &mut found,
+                    &mut Some(&mut functions),
+                );
+                (found.into_boxed_slice(), functions)
+            }
+            FsivWalkUnit::IifeHeader(fn_node, body) => {
+                let found: FsivUnitRecord = Self::eval_iife_header(ast, fn_node, body)
+                    .into_iter()
+                    .collect();
+                (found, Vec::new())
+            }
+        };
+        let mut walked: Vec<(FsivUnitRecord, Vec<NodeId>)> = Vec::with_capacity(stale.len());
+        if threads < 2 {
             let ast = &compiler.ast;
+            for &unit in &stale {
+                walked.push(walk_one(ast, unit));
+            }
+        } else {
+            let ast = &compiler.ast;
+            let max_items = stale.len().div_ceil((threads * 8).max(1)).clamp(1, 256);
+            let max_chars = (stale_chars / (threads * 8).max(1)).clamp(64_000, 250_000);
+            let runs = lpt_char_runs(stale.len(), max_items, max_chars, |i| match stale[i] {
+                FsivWalkUnit::Cached(node) | FsivWalkUnit::IifeHeader(node, _) => {
+                    node.get_length(ast).max(0) as usize
+                }
+            });
+            type WalkedRun = Vec<(FsivUnitRecord, Vec<NodeId>)>;
+            let mut run_outs: Vec<Option<WalkedRun>> = (0..runs.len()).map(|_| None).collect();
             for batch in crate::parallel_parse::run_scoped_indexed(
                 "closure-fsiv",
                 threads,
-                &stale,
-                |_, &unit| Some(walk(ast, unit)),
+                &runs,
+                |_, &(run_idx, start, end)| {
+                    let mut out = Vec::with_capacity(end - start);
+                    for &unit in &stale[start..end] {
+                        out.push(walk_one(ast, unit));
+                    }
+                    Some((run_idx, out))
+                },
             ) {
-                for (idx, out) in batch {
-                    walked[idx] = Some(out);
+                for (_, (run_idx, out)) in batch {
+                    run_outs[run_idx] = Some(out);
                 }
+            }
+            for out in run_outs {
+                walked.extend(out.unwrap());
             }
         }
         let mut walked = walked.into_iter();
         let mut records = Vec::with_capacity(units.len());
+        let mut candidates = Vec::new();
         for (&unit, kept) in units.iter().zip(kept) {
-            let entry = match kept {
-                Some(kept) if !verify => kept,
-                kept => {
-                    let (found, functions) = walked.next().unwrap().unwrap();
-                    if let Some((_, kept)) = &kept {
-                        assert!(
-                            *kept == found,
-                            "CLOSURE_RS_FSIV_UNIT_CACHE=verify: the kept candidates of {} differ from \
-                             a new walk\nkept {:?}\nnew  {:?}",
-                            unit.to_string(&compiler.ast),
-                            kept,
-                            found
-                        );
-                    }
-                    (UnitStamps::of(compiler, unit, &functions), found)
+            match unit {
+                FsivWalkUnit::IifeHeader(_, _) => {
+                    let (found, _) = walked.next().unwrap();
+                    candidates.extend(found.iter().copied());
                 }
-            };
-            records.push((unit, entry.0, entry.1));
+                FsivWalkUnit::Cached(node) => {
+                    let entry = match kept {
+                        Some(kept) if !verify => kept,
+                        kept => {
+                            let (found, functions) = walked.next().unwrap();
+                            if let Some((_, kept)) = &kept {
+                                assert!(
+                                    *kept == found,
+                                    "CLOSURE_RS_FSIV_UNIT_CACHE=verify: the kept candidates of {} differ from \
+                                     a new walk\nkept {:?}\nnew  {:?}",
+                                    node.to_string(&compiler.ast),
+                                    kept,
+                                    found
+                                );
+                            }
+                            (UnitStamps::of(compiler, node, &functions), found)
+                        }
+                    };
+                    candidates.extend(entry.1.iter().copied());
+                    records.push((node, entry.0, entry.1));
+                }
+            }
         }
-        let candidates = records
-            .iter()
-            .flat_map(|(_, _, found)| found.iter().copied())
-            .collect();
+        if verify {
+            let mut fresh = Vec::new();
+            Self::collect_candidate_functions(compiler, root, &mut fresh);
+            assert!(
+                candidates == fresh,
+                "CLOSURE_RS_FSIV_UNIT_CACHE=verify: split unit candidates differ from unsplit walk"
+            );
+        }
         cache.replace(records);
         compiler.fsiv_unit_cache = cache;
         candidates
@@ -764,14 +1119,17 @@ impl FlowSensitiveInlineVariables {
     /// Runs full flow-sensitive inlining on one function body. Returns `(did_inline,
     /// rejected_by_outer_scope)` so unchanged leaf functions with zero inlines and no outer-scope
     /// slot rejections can be cached across optimization rounds.
+    #[allow(clippy::too_many_arguments)]
     fn inline_function_body(
         &mut self,
         compiler: &mut AbstractCompiler,
+        ast_analyzer: &AstAnalyzer,
         scope_creator: &mut dyn ScopeCreator,
         function_scope_root: NodeId,
         scope_root: NodeId,
         scope: ScopeId,
         analysis: InlineAnalysis,
+        mut recorded_inlines: Option<&mut Vec<(NodeId, NodeId)>>,
     ) -> (bool, bool) {
         // Compute the forward reaching definition.
         let cfg = ControlFlowAnalysis::compute_cfg_readonly(
@@ -817,7 +1175,7 @@ impl FlowSensitiveInlineVariables {
         while let Some(mut c) = candidates.pop_front() {
             let candidate_var = check_not_null!(reaching_uses.variable(&c.var_name));
             let candidate_scope = candidate_var.get_scope(compiler);
-            if !c.find_definition_and_single_read(compiler) {
+            if !c.find_definition_and_single_read(compiler, ast_analyzer) {
                 continue;
             }
             if !uses_ready {
@@ -826,11 +1184,15 @@ impl FlowSensitiveInlineVariables {
             }
             if c.can_inline(
                 compiler,
+                ast_analyzer,
                 &mut reaching_uses,
                 &self.side_effect_predicate,
                 candidate_scope,
                 &mut rejected_by_outer_scope,
             ) {
+                if let Some(log) = recorded_inlines.as_deref_mut() {
+                    log.push((c.def.unwrap(), c.use_));
+                }
                 c.inline_variable(compiler);
                 did_inline = true;
                 if !c.def_metadata.depends.is_empty() {
@@ -851,121 +1213,351 @@ impl FlowSensitiveInlineVariables {
     }
 }
 
-struct PreparedFlowJob {
+#[derive(Clone, Copy)]
+enum FsivWalkUnit {
+    Cached(NodeId),
+    IifeHeader(NodeId, NodeId),
+}
+
+/// Rust-only (performance divergence): exact single-pass worker plan computed from `&Ast` and
+/// immutable `AstAnalyzer` without allocating compiler scopes.
+enum FsivPlan {
+    TooManyVars,
+    Clean,
+    Apply(Vec<(NodeId, NodeId)>),
+    NeedsSerial,
+}
+
+fn is_same_or_ancestor_within(ast: &Ast, anc: NodeId, desc: NodeId, stop_at: NodeId) -> bool {
+    let mut cur = desc;
+    loop {
+        if cur == anc {
+            return true;
+        }
+        if cur == stop_at {
+            return false;
+        }
+        let Some(parent) = cur.get_parent(ast) else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+/// Returns whether every non-empty `NAME` in `rhs` (including inside nested `FUNCTION`s) is
+/// declared in `usage_scope_root` or an ancestor scope of it inside `fn_node`.
+fn rhs_names_locally_visible(
+    ast: &Ast,
+    vars: &FunctionVars,
+    fn_node: NodeId,
+    usage_scope_root: NodeId,
+    rhs: NodeId,
+) -> bool {
+    !NodeUtil::has(
+        ast,
+        rhs,
+        &|ast: &Ast, input: NodeId| {
+            if input.is_name(ast) {
+                let name = input.get_string_ref(ast);
+                if !name.is_empty() {
+                    let visible = vars.ordered.iter().any(|v| {
+                        v.name == *name
+                            && is_same_or_ancestor_within(
+                                ast,
+                                vars.scopes[v.scope],
+                                usage_scope_root,
+                                fn_node,
+                            )
+                    });
+                    if !visible {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        &|_: &Ast, _: NodeId| true,
+    )
+}
+
+fn analyze_function_readonly(
+    ast: &Ast,
+    convention: &dyn crate::coding_convention::CodingConvention,
+    ast_analyzer: &AstAnalyzer,
+    can_continue_after_errors: bool,
     fn_node: NodeId,
     body: NodeId,
     analysis: InlineAnalysis,
-    is_leaf: bool,
-    start_stamp: CleanKey,
-    prepared: PreparedMustDef,
-    catch_vars: IndexSet<VarId>,
-    exported_local_names: IndexSet<JsString>,
-}
-
-impl PreparedFlowJob {
-    /// Worker-local screening: runs CFG, `MustBeReachingVariableDef`, shallow candidate
-    /// gathering, quick structural filtering, and (when needed) `MaybeReachingVariableUse`
-    /// single-use checking. Drops all graphs/lattices on the worker thread (zero cross-thread
-    /// frees) and returns whether the function has at least one candidate that could inline.
-    fn might_inline(&self, ast: &Ast, can_continue_after_errors: bool) -> bool {
-        let cfg = ControlFlowAnalysis::compute_cfg_readonly(
-            ast,
-            can_continue_after_errors,
-            self.fn_node,
-            false,
-            true,
-        );
-        let reaching_def = self.prepared.run_borrowed(ast, cfg);
-        let mut candidates: Vec<Candidate> = Vec::new();
-        gather_candidates_shallow_readonly(
-            ast,
-            &reaching_def,
-            &self.catch_vars,
-            &self.exported_local_names,
-            &mut candidates,
-            self.body,
-            None,
-        );
-        if candidates.is_empty() {
-            return false;
-        }
-        let mut quick_survivors: Vec<Candidate> = Vec::new();
-        for mut c in candidates {
-            if c.quick_check_ast(ast) {
-                quick_survivors.push(c);
-            }
-        }
-        if quick_survivors.is_empty() {
-            return false;
-        }
-        let cfg = reaching_def.into_cfg();
-        let reaching_uses = MaybeReachingVariableUse::run_borrowed(
-            ast,
-            cfg,
-            self.prepared.escaped_var_ids(),
-            self.prepared.all_vars(),
-        );
-        quick_survivors
-            .iter()
-            .any(|c| reaching_uses.has_single_use(&c.var_name, c.get_def_cfg_node()))
-    }
-
-    /// Rust-only (performance divergence): whether the candidate `fn_node` may inline, found from
-    /// the `Ast` alone (on a worker thread): `Some(false)` when `process` would skip the function
-    /// for its variable count or `might_inline` finds nothing, `None` when the function needs its
-    /// scopes to tell.
-    ///
-    /// For a function `FunctionVars::collect` handles, it builds the job `process` builds, with
-    /// the variables `FunctionVars` lists instead of those of its scopes: the same names, scopes,
-    /// declarations and escaped variables (`CLOSURE_RS_PARALLEL_ANALYSIS=verify` compares them),
-    /// so `might_inline` finds the same. As for the screen of a chunk in `process`, the work on
-    /// other functions before this one changes nothing that its analysis reads: its own subtree
-    /// (an inlining in an enclosing function may move the function, never change it; the
-    /// functions in it come after it).
-    fn screen(
-        ast: &Ast,
-        convention: &dyn crate::coding_convention::CodingConvention,
-        can_continue_after_errors: bool,
-        fn_node: NodeId,
-        body: NodeId,
-        analysis: InlineAnalysis,
-        is_leaf: bool,
-    ) -> Option<bool> {
-        let vars = FunctionVars::collect(ast, fn_node)?;
-        let count = vars.block_var_count() as i32;
-        if count > live_variables_analysis::MAX_VARIABLES_TO_ANALYZE + 1 {
-            return Some(false);
-        }
-        if !vars.well_below_max() {
-            return None;
-        }
-        let escaped = vars.escaped(convention);
-        let mut catch_vars = IndexSet::default();
-        let mut exported_local_names = IndexSet::default();
-        for (name, &index) in &vars.all {
-            let scope_root = vars.scope_root(index);
-            // port: AbstractScope#isCatchScope
-            if scope_root.is_block(ast)
-                && scope_root.has_one_child(ast)
-                && scope_root.get_first_child(ast)?.is_catch(ast)
-            {
+) -> FsivPlan {
+    let vars = match FunctionVars::collect_for_fsiv(ast, fn_node) {
+        Some(CollectedVars::Vars(vars)) => vars,
+        Some(CollectedVars::TooManyVars) => return FsivPlan::TooManyVars,
+        Some(CollectedVars::NoMerge) | None => return FsivPlan::NeedsSerial,
+    };
+    let escaped = vars.escaped(convention);
+    let mut catch_vars = LookupSet::default();
+    let mut exported_local_names = LookupSet::default();
+    for (name, &index) in &vars.all {
+        let scope_root = vars.scope_root(index);
+        // port: AbstractScope#isCatchScope
+        if scope_root.is_block(ast) && scope_root.has_one_child(ast) {
+            let Some(first) = scope_root.get_first_child(ast) else {
+                return FsivPlan::NeedsSerial;
+            };
+            if first.is_catch(ast) {
                 catch_vars.insert(FunctionVars::id(index));
             }
-            if convention.is_exported(name, /* local= */ true) {
-                exported_local_names.insert(name.clone());
+        }
+        if convention.is_exported(name, /* local= */ true) {
+            exported_local_names.insert(name);
+        }
+    }
+    let prepared = PreparedMustDef::from_function_vars(&vars, &escaped);
+    let cfg = ControlFlowAnalysis::compute_cfg_readonly(
+        ast,
+        can_continue_after_errors,
+        fn_node,
+        false,
+        true,
+    );
+    let reaching_def = prepared.run_borrowed(ast, cfg);
+    let mut candidates: Vec<Candidate> = Vec::new();
+    gather_candidates_shallow_readonly(
+        ast,
+        &reaching_def,
+        &catch_vars,
+        &exported_local_names,
+        &mut candidates,
+        body,
+        None,
+    );
+    if candidates.is_empty() {
+        return FsivPlan::Clean;
+    }
+
+    enum LazyUses<'a> {
+        Uncomputed(Option<ControlFlowGraph<NodeId>>),
+        Borrowed(crate::maybe_reaching_variable_use::BorrowedReachingUses<'a>),
+        Owned(MaybeReachingVariableUse),
+    }
+
+    impl<'a> LazyUses<'a> {
+        fn ensure(&mut self, ast: &Ast, prepared: &'a PreparedMustDef, needs_cfg_mut: bool) {
+            if let Self::Uncomputed(cfg_slot) = self {
+                let cfg = cfg_slot.take().unwrap();
+                if needs_cfg_mut {
+                    let mut ru = MaybeReachingVariableUse::new_with_escaped_ids(
+                        cfg,
+                        IndexSet::default(),
+                        prepared.escaped_var_ids().clone(),
+                        prepared.all_vars().clone(),
+                    );
+                    ru.analyze_readonly(ast, prepared.escaped_var_ids());
+                    *self = Self::Owned(ru);
+                } else {
+                    *self = Self::Borrowed(MaybeReachingVariableUse::run_borrowed(
+                        ast,
+                        cfg,
+                        prepared.escaped_var_ids(),
+                        prepared.all_vars(),
+                    ));
+                }
             }
         }
-        let job = PreparedFlowJob {
-            fn_node,
-            body,
-            analysis,
-            is_leaf,
-            start_stamp: CleanKey::None,
-            prepared: PreparedMustDef::from_function_vars(&vars, &escaped),
-            catch_vars,
-            exported_local_names,
+
+        fn has_single_use(&self, name: &JsString, def_node: NodeId) -> bool {
+            match self {
+                Self::Borrowed(ru) => ru.has_single_use(name, def_node),
+                Self::Owned(ru) => ru.has_single_use(name, def_node),
+                Self::Uncomputed(_) => unreachable!(),
+            }
+        }
+
+        fn cfg_mut(&mut self) -> &mut ControlFlowGraph<NodeId> {
+            match self {
+                Self::Owned(ru) => ru.get_cfg_mut(),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let needs_cfg_mut = candidates.iter().any(|c| {
+        c.get_def_cfg_node()
+            .get_parent(ast)
+            .is_some_and(|p| NodeUtil::is_statement_block(ast, p))
+            && c.get_def_cfg_node().get_next(ast) != Some(c.use_cfg_node)
+    });
+    let mut reaching_uses = LazyUses::Uncomputed(Some(reaching_def.into_cfg()));
+    if matches!(analysis, InlineAnalysis::Full) {
+        reaching_uses.ensure(ast, &prepared, needs_cfg_mut);
+    }
+
+    let mut applied: Vec<(NodeId, NodeId)> = Vec::new();
+    let mut applied_cfg_nodes: LookupSet<NodeId> = LookupSet::default();
+    let mut applied_has_const_or_fn_rhs = false;
+    let mut applied_vars_with_deps: Vec<VarId> = Vec::new();
+    let empty_names: LookupSet<&JsString> = LookupSet::default();
+
+    for mut c in candidates {
+        if !applied.is_empty() {
+            // Once an earlier candidate inlines, any later candidate that could also pass
+            // `has_single_use` must not interact with an earlier inline; otherwise fall back
+            // to the serial mutating loop.
+            if c.get_def_cfg_node().is_function(ast) {
+                continue;
+            }
+            if !reaching_uses.has_single_use(&c.var_name, c.get_def_cfg_node()) {
+                continue;
+            }
+            if applied_has_const_or_fn_rhs
+                || applied_cfg_nodes.contains(&c.get_def_cfg_node())
+                || applied_cfg_nodes.contains(&c.use_cfg_node)
+                || applied_vars_with_deps
+                    .iter()
+                    .any(|v| c.def_metadata.depends.contains(v))
+            {
+                return FsivPlan::NeedsSerial;
+            }
+        }
+
+        if c.get_def_cfg_node().is_function(ast) {
+            continue;
+        }
+        if NodeUtil::is_within_loop(ast, c.use_) {
+            continue;
+        }
+        c.get_definition(ast, c.get_def_cfg_node());
+        let Some(def) = c.def else {
+            continue;
         };
-        Some(job.might_inline(ast, can_continue_after_errors))
+        if def.is_assign(ast) && !NodeUtil::is_expr_assign(ast, def.get_parent(ast).unwrap()) {
+            continue;
+        }
+        let rhs = def.get_last_child(ast).unwrap();
+        if Candidate::forbidden_rhs_node(ast, rhs) {
+            continue;
+        }
+        c.get_num_use_in_use_cfg_node(ast, c.use_cfg_node);
+        if c.num_uses_within_cfg_node != 1 {
+            continue;
+        }
+
+        // Note: checking full-subtree `forbidden_rhs_node` early avoids `AstAnalyzer` and
+        // `MaybeReachingVariableUse` when a candidate is guaranteed rejected before the outer-scope
+        // slot check in `is_rhs_safe_to_inline`.
+        if NodeUtil::has(ast, rhs, &Candidate::forbidden_rhs_node, &|ast, n| {
+            !n.is_function(ast)
+        }) {
+            continue;
+        }
+
+        let owned_names;
+        let names_ref: &LookupSet<&JsString> = if c.def_metadata.depends.is_empty() {
+            &empty_names
+        } else {
+            let mut set = LookupSet::with_capacity(c.def_metadata.depends.len());
+            for &var in &c.def_metadata.depends {
+                set.insert(&vars.ordered[FunctionVars::index(var)].name);
+            }
+            owned_names = set;
+            &owned_names
+        };
+
+        match check_post_expressions_readonly(
+            ast,
+            ast_analyzer,
+            def,
+            c.get_def_cfg_node(),
+            names_ref,
+        ) {
+            None => return FsivPlan::NeedsSerial,
+            Some(true) => continue,
+            Some(false) => {}
+        }
+        match check_pre_expressions_readonly(ast, ast_analyzer, c.use_, c.use_cfg_node, names_ref) {
+            None => return FsivPlan::NeedsSerial,
+            Some(true) => continue,
+            Some(false) => {}
+        }
+
+        if ast_analyzer.uses_types_for_local_optimization()
+            && subtree_has_uncolored_jstype(ast, rhs)
+        {
+            return FsivPlan::NeedsSerial;
+        }
+        let mut cx = TypedAstAnalyzerContext {
+            ast,
+            type_registry: None,
+        };
+        if ast_analyzer.may_have_side_effects(&mut cx, rhs) {
+            continue;
+        }
+
+        reaching_uses.ensure(ast, &prepared, needs_cfg_mut);
+
+        if !reaching_uses.has_single_use(&c.var_name, c.get_def_cfg_node()) {
+            continue;
+        }
+
+        let Some(&var_idx) = vars.all.get(&c.var_name) else {
+            return FsivPlan::NeedsSerial;
+        };
+        let usage_scope_root = vars.scope_root(var_idx);
+        if !rhs_names_locally_visible(ast, &vars, fn_node, usage_scope_root, rhs) {
+            return FsivPlan::NeedsSerial;
+        }
+
+        if NodeUtil::is_statement_block(ast, c.get_def_cfg_node().get_parent(ast).unwrap())
+            && c.get_def_cfg_node().get_next(ast) != Some(c.use_cfg_node)
+        {
+            let cfg = reaching_uses.cfg_mut();
+            let def_graph_node = cfg.get_node(&Some(c.get_def_cfg_node())).unwrap();
+            let use_graph_node = cfg.get_node(&Some(c.use_cfg_node)).unwrap();
+            let bailed = Cell::new(false);
+            let path_check = CheckPathsBetweenNodes::with_inclusive(
+                def_graph_node,
+                use_graph_node,
+                |n: &Option<NodeId>| match side_effect_predicate_readonly(
+                    ast,
+                    ast_analyzer,
+                    None,
+                    *n,
+                ) {
+                    Some(has_se) => has_se,
+                    None => {
+                        bailed.set(true);
+                        true
+                    }
+                },
+                |_: &ControlFlowGraph<NodeId>, _| true,
+                false,
+            );
+            let has_se = path_check.some_paths_satisfy_predicate(cfg);
+            if bailed.get() {
+                return FsivPlan::NeedsSerial;
+            }
+            if has_se {
+                continue;
+            }
+        }
+
+        applied.push((def, c.use_));
+        applied_cfg_nodes.insert(c.get_def_cfg_node());
+        applied_cfg_nodes.insert(c.use_cfg_node);
+        if def.get_parent(ast).unwrap().is_const(ast)
+            || NodeUtil::has(ast, rhs, &|ast, n| n.is_function(ast), &|_, _| true)
+        {
+            applied_has_const_or_fn_rhs = true;
+        }
+        if !c.def_metadata.depends.is_empty() {
+            applied_vars_with_deps.push(FunctionVars::id(var_idx));
+        }
+    }
+
+    if applied.is_empty() {
+        FsivPlan::Clean
+    } else {
+        FsivPlan::Apply(applied)
     }
 }
 
@@ -977,10 +1569,9 @@ impl CompilerPass for FlowSensitiveInlineVariables {
             && compiler.get_coding_convention().export_tests_are_pure()
         {
             // Rust-only (performance divergence): walk candidate functions directly without
-            // creating scopes for externs or non-candidates, skip unchanged leaf functions known
-            // to have zero inlines from an earlier round, and screen large batches in parallel
-            // across worker threads (dropping CFGs/lattices on workers to avoid cross-thread
-            // heap retention).
+            // creating scopes for externs or non-candidates, skip unchanged functions known to
+            // have zero inlines from an earlier round, and compute exact surviving inline plans
+            // on `&Ast` workers (gated by user-code size), applying edits serially in exact order.
             let use_cache = *USE_CLEAN_CACHE;
             if use_cache {
                 let accessor = compiler.get_accessor_summary().cloned();
@@ -1021,6 +1612,7 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                 return;
             }
             let can_continue_after_errors = compiler.get_options().can_continue_after_errors();
+            let ast_analyzer = compiler.get_ast_analyzer();
             // Match `NodeTraversal::traverse_roots(externs, root)` by rooting the global scope at
             // `externs.get_parent()` so extern globals (e.g. `window`) are visible to
             // `Candidate::is_rhs_safe_to_inline` (`usage_scope.has_slot`).
@@ -1030,51 +1622,9 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                 .unwrap_or(root);
             let mut scope_creator = SyntacticScopeCreator::new();
             let mut scope_memo = IndexMap::default();
-            let use_parallel =
-                crate::parallel_parse::parallel_thread_count(candidates.len(), 64, 8) > 1;
-            let mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
-            let verify = mode == ParallelAnalysisMode::Verify;
-            if !use_parallel && !verify {
-                // Rust-only (performance divergence): without worker threads the candidates are
-                // screened on this thread, as on workers below (`verify` takes that path): the
-                // screen needs no scopes, which the candidates it rules out then never get; a
-                // leaf gets the clean-leaf record the work would give it.
-                if mode == ParallelAnalysisMode::On {
-                    let ast = &compiler.ast;
-                    let convention = compiler.get_coding_convention();
-                    let screened: Vec<bool> = candidates
-                        .iter()
-                        .map(|&(fn_node, body, analysis, is_leaf, _)| {
-                            crate::parallel_parse::catch_unwind_quietly(|| {
-                                PreparedFlowJob::screen(
-                                    ast,
-                                    convention,
-                                    can_continue_after_errors,
-                                    fn_node,
-                                    body,
-                                    analysis,
-                                    is_leaf,
-                                )
-                            })
-                            .flatten()
-                                == Some(false)
-                        })
-                        .collect();
-                    let mut rest = Vec::with_capacity(candidates.len());
-                    for (candidate, screened) in candidates.into_iter().zip(screened) {
-                        if !screened || verify_clean.contains(&candidate.0) {
-                            rest.push(candidate);
-                        } else {
-                            FlowInlineCleanCache::record(
-                                compiler,
-                                candidate.0,
-                                &candidate.4,
-                                false,
-                            );
-                        }
-                    }
-                    candidates = rest;
-                }
+            let global_mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
+            let fsiv_mode = *FSIV_PARALLEL_MODE;
+            if global_mode == ParallelAnalysisMode::Off || fsiv_mode == FsivParallelMode::Off {
                 for (fn_node, body, analysis, _, start_stamp) in candidates {
                     let fn_scope = ensure_ancestor_scope(
                         compiler,
@@ -1092,11 +1642,13 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                     }
                     let (did_inline, rejected_by_outer) = self.inline_function_body(
                         compiler,
+                        &ast_analyzer,
                         &mut scope_creator,
                         fn_node,
                         body,
                         block_scope,
                         analysis,
+                        None,
                     );
                     Self::after_work(
                         compiler,
@@ -1109,60 +1661,78 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                 }
                 return;
             }
-            // Rust-only (performance divergence): the candidates `PreparedFlowJob::screen` finds
-            // nothing in need no scopes and no work, only the clean-leaf record a leaf would get
-            // (with `verify`, they get both, and the work must find nothing).
-            let screened: IndexSet<NodeId> = if mode == ParallelAnalysisMode::Off {
-                IndexSet::default()
-            } else {
+            let verify_fsiv = fsiv_mode == FsivParallelMode::Verify;
+            let verify_global = global_mode == ParallelAnalysisMode::Verify;
+            let verify = verify_fsiv || verify_global;
+
+            let work_chars: usize = candidates
+                .iter()
+                .map(|(fn_node, _, _, _, _)| fn_node.get_length(&compiler.ast).max(0) as usize)
+                .sum();
+            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                candidates.len(),
+                64,
+                work_chars,
+                100_000,
+                8,
+            );
+            let mut plans: Vec<FsivPlan> = (0..candidates.len())
+                .map(|_| FsivPlan::NeedsSerial)
+                .collect();
+            {
                 let ast = &compiler.ast;
                 let convention = compiler.get_coding_convention();
-                let threads = crate::parallel_parse::parallel_thread_count(candidates.len(), 64, 8);
-                crate::parallel_parse::run_scoped_indexed(
-                    "closure-fsiv",
-                    threads,
-                    &candidates,
-                    |_, &(fn_node, body, analysis, is_leaf, _)| {
-                        crate::parallel_parse::catch_unwind_quietly(|| {
-                            PreparedFlowJob::screen(
+                if threads < 2 {
+                    for (idx, &(fn_node, body, analysis, _, _)) in candidates.iter().enumerate() {
+                        plans[idx] = crate::parallel_parse::catch_unwind_quietly(|| {
+                            analyze_function_readonly(
                                 ast,
                                 convention,
+                                &ast_analyzer,
                                 can_continue_after_errors,
                                 fn_node,
                                 body,
                                 analysis,
-                                is_leaf,
                             )
                         })
-                        .flatten()
-                        .filter(|&may_inline| !may_inline)
-                        .map(|_| fn_node)
-                    },
-                )
-                .into_iter()
-                .flatten()
-                .map(|(_, fn_node)| fn_node)
-                .collect()
-            };
-            let candidates: Vec<_> = if verify {
-                candidates
-            } else {
-                let mut rest = Vec::with_capacity(candidates.len() - screened.len());
-                for candidate in candidates {
-                    if !screened.contains(&candidate.0) || verify_clean.contains(&candidate.0) {
-                        rest.push(candidate);
-                    } else {
-                        FlowInlineCleanCache::record(compiler, candidate.0, &candidate.4, false);
+                        .unwrap_or(FsivPlan::NeedsSerial);
+                    }
+                } else {
+                    let order = lpt_indices(candidates.len(), |i| {
+                        candidates[i].0.get_length(ast).max(0) as usize
+                    });
+                    for batch in crate::parallel_parse::run_scoped_indexed(
+                        "closure-fsiv",
+                        threads,
+                        &order,
+                        |_, &cand_idx| {
+                            let (fn_node, body, analysis, _, _) = candidates[cand_idx];
+                            let plan = crate::parallel_parse::catch_unwind_quietly(|| {
+                                analyze_function_readonly(
+                                    ast,
+                                    convention,
+                                    &ast_analyzer,
+                                    can_continue_after_errors,
+                                    fn_node,
+                                    body,
+                                    analysis,
+                                )
+                            })
+                            .unwrap_or(FsivPlan::NeedsSerial);
+                            Some((cand_idx, plan))
+                        },
+                    ) {
+                        for (_, (cand_idx, plan)) in batch {
+                            plans[cand_idx] = plan;
+                        }
                     }
                 }
-                rest
-            };
-            const CHUNK_SIZE: usize = 4096;
-            for chunk in candidates.chunks(CHUNK_SIZE) {
-                let mut jobs = Vec::with_capacity(chunk.len());
-                for (fn_node, body, analysis, is_leaf, start_stamp) in chunk {
-                    let (fn_node, body, analysis, is_leaf) = (*fn_node, *body, *analysis, *is_leaf);
-                    let start_stamp = start_stamp.clone();
+            }
+
+            if verify {
+                for ((fn_node, body, analysis, _, start_stamp), plan) in
+                    candidates.into_iter().zip(plans)
+                {
                     let fn_scope = ensure_ancestor_scope(
                         compiler,
                         &mut scope_creator,
@@ -1171,7 +1741,9 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                         fn_node,
                     );
                     let block_scope = scope_creator.create_scope(compiler, body, Some(fn_scope));
-                    if verify && screened.contains(&fn_node) {
+                    if verify_global
+                        && !matches!(plan, FsivPlan::NeedsSerial | FsivPlan::TooManyVars)
+                    {
                         let all_vars = NodeUtil::get_all_vars_declared_in_function(
                             compiler,
                             &mut scope_creator,
@@ -1197,131 +1769,88 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                                 &escaped,
                             );
                     }
-                    if live_variables_analysis::MAX_VARIABLES_TO_ANALYZE
-                        < block_scope.get_var_count(compiler)
-                    {
+                    let too_many = live_variables_analysis::MAX_VARIABLES_TO_ANALYZE
+                        < block_scope.get_var_count(compiler);
+                    if too_many {
+                        check_state!(
+                            matches!(plan, FsivPlan::TooManyVars | FsivPlan::NeedsSerial),
+                            "CLOSURE_RS_FSIV_PARALLEL=verify: expected TooManyVars for %s",
+                            fn_node.to_string(&compiler.ast)
+                        );
                         FlowInlineCleanCache::record(compiler, fn_node, &start_stamp, false);
                         continue;
                     }
-                    let all_vars = NodeUtil::get_all_vars_declared_in_function(
-                        compiler,
-                        &mut scope_creator,
-                        fn_scope,
+                    check_state!(
+                        !matches!(plan, FsivPlan::TooManyVars),
+                        "CLOSURE_RS_FSIV_PARALLEL=verify: unexpected TooManyVars for %s",
+                        fn_node.to_string(&compiler.ast)
                     );
-                    let (all_vars_in_fn, _) = all_vars.into_parts();
-                    let mut escaped = IndexSet::default();
-                    compute_escaped(
+                    let mut recorded = Vec::new();
+                    let (did_inline, rejected_by_outer) = self.inline_function_body(
                         compiler,
-                        fn_scope,
-                        &mut escaped,
+                        &ast_analyzer,
                         &mut scope_creator,
-                        &all_vars_in_fn,
-                    );
-                    let mut catch_vars = IndexSet::default();
-                    let mut exported_local_names = IndexSet::default();
-                    for (name, &var) in &all_vars_in_fn {
-                        if var.get_scope(compiler).is_catch_scope(compiler) {
-                            catch_vars.insert(var);
-                        }
-                        if compiler
-                            .get_coding_convention()
-                            .is_exported(name, /* local= */ true)
-                        {
-                            exported_local_names.insert(name.clone());
-                        }
-                    }
-                    let prepared = PreparedMustDef::new(compiler, &escaped, all_vars_in_fn);
-                    jobs.push(PreparedFlowJob {
                         fn_node,
                         body,
+                        block_scope,
                         analysis,
-                        is_leaf,
-                        start_stamp,
-                        prepared,
-                        catch_vars,
-                        exported_local_names,
-                    });
+                        Some(&mut recorded),
+                    );
+                    match plan {
+                        FsivPlan::Clean => {
+                            check_state!(
+                                !did_inline && recorded.is_empty() && !rejected_by_outer,
+                                "CLOSURE_RS_FSIV_PARALLEL=verify: worker marked %s Clean but serial did_inline=%s rejected_by_outer=%s",
+                                fn_node.to_string(&compiler.ast),
+                                did_inline,
+                                rejected_by_outer
+                            );
+                        }
+                        FsivPlan::Apply(planned) => {
+                            check_state!(
+                                recorded == planned && !rejected_by_outer,
+                                "CLOSURE_RS_FSIV_PARALLEL=verify: worker plan differed from serial inlines for %s",
+                                fn_node.to_string(&compiler.ast)
+                            );
+                        }
+                        FsivPlan::TooManyVars | FsivPlan::NeedsSerial => {}
+                    }
+                    Self::after_work(
+                        compiler,
+                        fn_node,
+                        &start_stamp,
+                        did_inline,
+                        rejected_by_outer,
+                        &verify_clean,
+                    );
                 }
-                let threads = crate::parallel_parse::parallel_thread_count(jobs.len(), 64, 8);
-                if threads < 2 {
-                    for job in jobs {
-                        check_state!(
-                            !(verify
-                                && screened.contains(&job.fn_node)
-                                && job.might_inline(&compiler.ast, can_continue_after_errors)),
-                            "CLOSURE_RS_PARALLEL_ANALYSIS=verify: FlowSensitiveInlineVariables screened out %s",
-                            job.fn_node.to_string(&compiler.ast)
-                        );
-                        let fn_scope = ensure_ancestor_scope(
-                            compiler,
-                            &mut scope_creator,
-                            &mut scope_memo,
-                            global_scope_root,
-                            job.fn_node,
-                        );
-                        let block_scope =
-                            scope_creator.create_scope(compiler, job.body, Some(fn_scope));
-                        let (did_inline, rejected_by_outer) = self.inline_function_body(
-                            compiler,
-                            &mut scope_creator,
-                            job.fn_node,
-                            job.body,
-                            block_scope,
-                            job.analysis,
-                        );
+                return;
+            }
+
+            for ((fn_node, body, analysis, _, start_stamp), plan) in
+                candidates.into_iter().zip(plans)
+            {
+                match plan {
+                    FsivPlan::TooManyVars => {
+                        FlowInlineCleanCache::record(compiler, fn_node, &start_stamp, false);
+                    }
+                    FsivPlan::Clean => {
+                        FlowInlineCleanCache::record(compiler, fn_node, &start_stamp, true);
+                    }
+                    FsivPlan::Apply(edits) => {
+                        for (def, use_) in edits {
+                            Candidate::inline_variable_nodes(compiler, def, use_);
+                        }
                         Self::after_work(
                             compiler,
-                            job.fn_node,
-                            &job.start_stamp,
-                            did_inline,
-                            rejected_by_outer,
+                            fn_node,
+                            &start_stamp,
+                            true,
+                            false,
                             &verify_clean,
                         );
                     }
-                    continue;
-                }
-                let ast = &compiler.ast;
-                let might_inline: Vec<std::sync::atomic::AtomicBool> = (0..jobs.len())
-                    .map(|_| std::sync::atomic::AtomicBool::new(false))
-                    .collect();
-                crate::parallel_parse::run_scoped_for_each(
-                    "closure-fsiv",
-                    threads,
-                    &jobs,
-                    |idx, job| {
-                        if job.might_inline(ast, can_continue_after_errors) {
-                            might_inline[idx].store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    },
-                );
-                let mut survivors = Vec::new();
-                for (job, flag) in jobs.into_iter().zip(might_inline) {
-                    let flag = flag.into_inner();
-                    check_state!(
-                        !(verify && flag && screened.contains(&job.fn_node)),
-                        "CLOSURE_RS_PARALLEL_ANALYSIS=verify: FlowSensitiveInlineVariables screened out %s",
-                        job.fn_node.to_string(&compiler.ast)
-                    );
-                    if flag {
-                        survivors.push((
-                            job.fn_node,
-                            job.body,
-                            job.analysis,
-                            job.is_leaf,
-                            job.start_stamp,
-                        ));
-                    } else {
-                        FlowInlineCleanCache::record(
-                            compiler,
-                            job.fn_node,
-                            &job.start_stamp,
-                            false,
-                        );
-                    }
-                }
-                if !survivors.is_empty() {
-                    scope_memo.clear();
-                    for (fn_node, body, analysis, _, start_stamp) in survivors {
+                    FsivPlan::NeedsSerial => {
                         let fn_scope = ensure_ancestor_scope(
                             compiler,
                             &mut scope_creator,
@@ -1331,13 +1860,21 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                         );
                         let block_scope =
                             scope_creator.create_scope(compiler, body, Some(fn_scope));
+                        if live_variables_analysis::MAX_VARIABLES_TO_ANALYZE
+                            < block_scope.get_var_count(compiler)
+                        {
+                            FlowInlineCleanCache::record(compiler, fn_node, &start_stamp, false);
+                            continue;
+                        }
                         let (did_inline, rejected_by_outer) = self.inline_function_body(
                             compiler,
+                            &ast_analyzer,
                             &mut scope_creator,
                             fn_node,
                             body,
                             block_scope,
                             analysis,
+                            None,
                         );
                         Self::after_work(
                             compiler,
@@ -1460,6 +1997,7 @@ impl ScopedCallback for FlowSensitiveInlineVariables {
             return;
         }
 
+        let ast_analyzer = compiler.get_ast_analyzer();
         // Compute the backward reaching use. The CFG and per-function variable info can be
         // reused.
         let mut reaching_uses = reaching_def.into_use_analysis();
@@ -1470,7 +2008,7 @@ impl ScopedCallback for FlowSensitiveInlineVariables {
         while let Some(mut c) = candidates.pop_front() {
             let candidate_var = check_not_null!(reaching_uses.variable(&c.var_name));
             let candidate_scope = candidate_var.get_scope(compiler);
-            if !c.find_definition_and_single_read(compiler) {
+            if !c.find_definition_and_single_read(compiler, &ast_analyzer) {
                 continue;
             }
             // Every replacement asks for reaching uses first, so the analysis still sees the
@@ -1482,6 +2020,7 @@ impl ScopedCallback for FlowSensitiveInlineVariables {
             let mut _rejected = false;
             if c.can_inline(
                 compiler,
+                &ast_analyzer,
                 &mut reaching_uses,
                 &self.side_effect_predicate,
                 candidate_scope,
@@ -1632,8 +2171,8 @@ fn gather_candidates_shallow(
 fn gather_candidates_in_cfg_node_readonly(
     ast: &Ast,
     reaching_def: &BorrowedMustDef<'_>,
-    catch_vars: &IndexSet<VarId>,
-    exported_local_names: &IndexSet<JsString>,
+    catch_vars: &LookupSet<VarId>,
+    exported_local_names: &LookupSet<&JsString>,
     candidates: &mut Vec<Candidate>,
     cfg_node: NodeId,
     n: NodeId,
@@ -1683,8 +2222,8 @@ fn gather_candidates_in_cfg_node_readonly(
 fn gather_candidates_shallow_readonly(
     ast: &Ast,
     reaching_def: &BorrowedMustDef<'_>,
-    catch_vars: &IndexSet<VarId>,
-    exported_local_names: &IndexSet<JsString>,
+    catch_vars: &LookupSet<VarId>,
+    exported_local_names: &LookupSet<&JsString>,
     candidates: &mut Vec<Candidate>,
     n: NodeId,
     parent: Option<NodeId>,
@@ -1774,34 +2313,12 @@ impl Candidate {
         self.def_metadata.node
     }
 
-    /// Read-only AST screening matching the cheap structural checks of
-    /// `find_definition_and_single_read`, safe on worker threads.
-    fn quick_check_ast(&mut self, ast: &Ast) -> bool {
-        if self.get_def_cfg_node().is_function(ast) {
-            return false;
-        }
-        if NodeUtil::is_within_loop(ast, self.use_) {
-            return false;
-        }
-        self.get_definition(ast, self.get_def_cfg_node());
-        let Some(def) = self.def else {
-            return false;
-        };
-        if def.is_assign(ast) && !NodeUtil::is_expr_assign(ast, def.get_parent(ast).unwrap()) {
-            return false;
-        }
-        let rhs = def.get_last_child(ast).unwrap();
-        if NodeUtil::has(ast, rhs, &Self::forbidden_rhs_node, &|ast, n| {
-            !n.is_function(ast)
-        }) {
-            return false;
-        }
-        self.get_num_use_in_use_cfg_node(ast, self.use_cfg_node);
-        self.num_uses_within_cfg_node == 1
-    }
-
     /// The part of canInline that only needs the definition and the use's own CFG node.
-    fn find_definition_and_single_read(&mut self, compiler: &mut AbstractCompiler) -> bool {
+    fn find_definition_and_single_read(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        ast_analyzer: &AstAnalyzer,
+    ) -> bool {
         // Cannot inline a parameter.
         if self.get_def_cfg_node().is_function(compiler) {
             return false;
@@ -1834,7 +2351,8 @@ impl Candidate {
             return false;
         }
 
-        let mut names_to_check: IndexSet<JsString> = IndexSet::<_>::default();
+        let mut names_to_check: LookupSet<JsString> =
+            LookupSet::with_capacity(self.def_metadata.depends.len());
         for &var in &self.def_metadata.depends {
             names_to_check.insert(var.get_name(compiler));
         }
@@ -1846,6 +2364,7 @@ impl Candidate {
         // x = readProp(b), modifyProp(b); print(x);
         if check_post_expressions(
             compiler,
+            ast_analyzer,
             def,
             self.get_def_cfg_node(),
             &side_effect_predicate_with_names,
@@ -1858,6 +2377,7 @@ impl Candidate {
         // x = readProp(b); modifyProp(b), print(x);
         if check_pre_expressions(
             compiler,
+            ast_analyzer,
             self.use_,
             self.use_cfg_node,
             &side_effect_predicate_with_names,
@@ -1868,7 +2388,6 @@ impl Candidate {
         // TODO(user): Side-effect is OK sometimes. As long as there are no
         // side-effect function down all paths to the use. Once we have all the
         // side-effect analysis tool.
-        let ast_analyzer = compiler.get_ast_analyzer();
         !ast_analyzer.may_have_side_effects(compiler, rhs)
     }
 
@@ -1876,6 +2395,7 @@ impl Candidate {
     fn can_inline(
         &mut self,
         compiler: &mut AbstractCompiler,
+        ast_analyzer: &AstAnalyzer,
         reaching_uses: &mut MaybeReachingVariableUse,
         side_effect_predicate: &SideEffectPredicate,
         scope: ScopeId,
@@ -1907,7 +2427,7 @@ impl Candidate {
                 def_graph_node,
                 use_graph_node,
                 |n: &Option<NodeId>| {
-                    side_effect_predicate.apply(&mut compiler_cell.borrow_mut(), *n)
+                    side_effect_predicate.apply(&mut compiler_cell.borrow_mut(), ast_analyzer, *n)
                 },
                 |_: &ControlFlowGraph<NodeId>, _| true,
                 false,
@@ -1923,9 +2443,12 @@ impl Candidate {
     /// Actual transformation.
     // port: FlowSensitiveInlineVariables.Candidate#inlineVariable
     fn inline_variable(&mut self, compiler: &mut AbstractCompiler) {
-        let def = self.def.unwrap();
+        Self::inline_variable_nodes(compiler, self.def.unwrap(), self.use_);
+    }
+
+    fn inline_variable_nodes(compiler: &mut AbstractCompiler, def: NodeId, use_: NodeId) {
         let mut def_parent = def.get_parent(compiler).unwrap();
-        let use_parent = self.use_.get_parent(compiler).unwrap();
+        let use_parent = use_.get_parent(compiler).unwrap();
         if def.is_assign(compiler) {
             let rhs = def.get_last_child(compiler).unwrap();
             rhs.detach(compiler);
@@ -1936,17 +2459,17 @@ impl Candidate {
             }
             compiler.report_change_to_enclosing_scope(def_parent);
             def_parent.detach(compiler);
-            self.use_.replace_with(compiler, rhs);
+            use_.replace_with(compiler, rhs);
         } else if NodeUtil::is_name_declaration(compiler, Some(def_parent)) {
             let rhs = def.get_last_child(compiler).unwrap();
             if def_parent.is_const(compiler) {
                 // If it is a const var we don't want to remove the rhs of the variable
                 let undefined = compiler.new_string_with_token(Token::NAME, "undefined");
                 rhs.replace_with(compiler, undefined);
-                self.use_.replace_with(compiler, rhs);
+                use_.replace_with(compiler, rhs);
             } else {
                 rhs.detach(compiler);
-                self.use_.replace_with(compiler, rhs);
+                use_.replace_with(compiler, rhs);
             }
         } else {
             panic!("No other definitions can be inlined.");
@@ -2140,6 +2663,7 @@ impl Candidate {
 // port: FlowSensitiveInlineVariables#checkPostExpressions
 fn check_post_expressions(
     compiler: &mut AbstractCompiler,
+    ast_analyzer: &AstAnalyzer,
     n: NodeId,
     expression_root: NodeId,
     predicate: &SideEffectPredicate,
@@ -2148,7 +2672,7 @@ fn check_post_expressions(
     while p != expression_root {
         let mut cur = p.get_next(compiler);
         while let Some(c) = cur {
-            if predicate.apply(compiler, Some(c)) {
+            if predicate.apply(compiler, ast_analyzer, Some(c)) {
                 return true;
             }
             cur = c.get_next(compiler);
@@ -2156,6 +2680,27 @@ fn check_post_expressions(
         p = p.get_parent(compiler).unwrap();
     }
     false
+}
+
+fn check_post_expressions_readonly(
+    ast: &Ast,
+    ast_analyzer: &AstAnalyzer,
+    n: NodeId,
+    expression_root: NodeId,
+    names_to_check: &LookupSet<&JsString>,
+) -> Option<bool> {
+    let mut p = n;
+    while p != expression_root {
+        let mut cur = p.get_next(ast);
+        while let Some(c) = cur {
+            if side_effect_predicate_readonly(ast, ast_analyzer, Some(names_to_check), Some(c))? {
+                return Some(true);
+            }
+            cur = c.get_next(ast);
+        }
+        p = p.get_parent(ast).unwrap();
+    }
+    Some(false)
 }
 
 /// Given an expression by its root and sub-expression n, return true if the predicate is true
@@ -2170,6 +2715,7 @@ fn check_post_expressions(
 // port: FlowSensitiveInlineVariables#checkPreExpressions
 fn check_pre_expressions(
     compiler: &mut AbstractCompiler,
+    ast_analyzer: &AstAnalyzer,
     n: NodeId,
     expression_root: NodeId,
     predicate: &SideEffectPredicate,
@@ -2185,7 +2731,7 @@ fn check_pre_expressions(
         if oldest_sibling.is_destructuring_pattern(compiler) {
             if p.is_destructuring_pattern(compiler)
                 && let Some(next) = p.get_next(compiler)
-                && predicate.apply(compiler, Some(next))
+                && predicate.apply(compiler, ast_analyzer, Some(next))
             {
                 return true;
             }
@@ -2194,7 +2740,7 @@ fn check_pre_expressions(
         }
         let mut cur = oldest_sibling;
         while cur != p {
-            if predicate.apply(compiler, Some(cur)) {
+            if predicate.apply(compiler, ast_analyzer, Some(cur)) {
                 return true;
             }
             cur = cur.get_next(compiler).unwrap();
@@ -2202,6 +2748,43 @@ fn check_pre_expressions(
         p = p.get_parent(compiler).unwrap();
     }
     false
+}
+
+fn check_pre_expressions_readonly(
+    ast: &Ast,
+    ast_analyzer: &AstAnalyzer,
+    n: NodeId,
+    expression_root: NodeId,
+    names_to_check: &LookupSet<&JsString>,
+) -> Option<bool> {
+    let mut p = n;
+    while p != expression_root {
+        let oldest_sibling = p.get_parent(ast).unwrap().get_first_child(ast).unwrap();
+        if oldest_sibling.is_destructuring_pattern(ast) {
+            if p.is_destructuring_pattern(ast)
+                && let Some(next) = p.get_next(ast)
+                && side_effect_predicate_readonly(
+                    ast,
+                    ast_analyzer,
+                    Some(names_to_check),
+                    Some(next),
+                )?
+            {
+                return Some(true);
+            }
+            p = p.get_parent(ast).unwrap();
+            continue;
+        }
+        let mut cur = oldest_sibling;
+        while cur != p {
+            if side_effect_predicate_readonly(ast, ast_analyzer, Some(names_to_check), Some(cur))? {
+                return Some(true);
+            }
+            cur = cur.get_next(ast).unwrap();
+        }
+        p = p.get_parent(ast).unwrap();
+    }
+    Some(false)
 }
 
 #[cfg(test)]
