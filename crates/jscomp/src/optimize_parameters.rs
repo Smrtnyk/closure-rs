@@ -18,14 +18,22 @@
 
 use crate::{
     abstract_compiler::{AbstractCompiler, LifeCycleStage},
-    ast_analyzer::AstAnalyzer,
+    ast_analyzer::{AstAnalyzer, TypedAstAnalyzerContext},
+    coding_convention::CodingConvention,
     compiler_pass::CompilerPass,
     diagnostic::log_file::LogFile,
     node_util::NodeUtil,
-    optimize_calls::{CallGraphCompilerPass, OptimizeCalls, ReferenceMap},
+    optimize_calls::{
+        CallGraphCompilerPass, OptimizeCalls, ParallelScreenMode, ReferenceMap,
+        optcalls_parallel_screen_mode,
+    },
+    parallel_parse::{
+        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+        run_scoped_indexed,
+    },
     scope::ScopeId,
 };
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::{LookupMap, LookupSet};
 use closure_rhino::{
     check_not_null, check_state,
     ir::IR,
@@ -120,11 +128,16 @@ impl UnusedParameterOptimizer<'_> {
     /// `refs`: A list of references to the symbol (name or property) as vetted by
     /// #analyzeCandidate.
     // port: OptimizeParameters.UnusedParameterOptimizer#tryEliminateUnusedArgs
-    fn try_eliminate_unused_args(&mut self, compiler: &mut AbstractCompiler, refs: &[NodeId]) {
+    fn try_eliminate_unused_args(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        refs: &[NodeId],
+        fns_buf: &mut Vec<NodeId>,
+    ) {
         // An argument is unused if its position is greater than the number of declared parameters
         // or if it marked as unused.
-        let fns = ReferenceMap::get_function_nodes(compiler, refs);
-        check_state!(!fns.is_empty());
+        ReferenceMap::collect_function_nodes_ast(compiler, refs, fns_buf);
+        check_state!(!fns_buf.is_empty());
 
         // Examine all function definitions that are ever assigned to the symbol to determine:
         // 1. Which formal parameter positions are used by at least one of the definitions?
@@ -137,7 +150,7 @@ impl UnusedParameterOptimizer<'_> {
         let mut max_formals_count: i32 = 0;
         let mut lowest_used_rest: i32 = i32::MAX;
         let mut used = BitSet::new();
-        for &r#fn in fns.values().flatten() {
+        for &r#fn in fns_buf.iter() {
             let param_list = NodeUtil::get_function_parameters(compiler, r#fn);
             let mut index: i32 = -1;
             let mut c = param_list.get_first_child(compiler);
@@ -263,7 +276,7 @@ impl UnusedParameterOptimizer<'_> {
             }
         }
 
-        for &r#fn in fns.values().flatten() {
+        for &r#fn in fns_buf.iter() {
             let param_list = NodeUtil::get_function_parameters(compiler, r#fn);
             let param = param_list.get_first_child(compiler);
             Self::remove_unused_function_parameters(compiler, &unremovable, param, 0);
@@ -574,6 +587,16 @@ impl Parameter {
     }
 }
 
+/// Rust-only (performance divergence): result of read-only parallel candidate screening for one
+/// symbol in `OptimizeParameters`.
+#[derive(PartialEq, Eq, Debug)]
+enum ParamScreenOutcome {
+    Reject,
+    Safe,
+    ConvertAndSafe(Vec<NodeId>),
+    NeedsSerial,
+}
+
 impl OptimizeParameters {
     // port: OptimizeParameters#OptimizeParameters
     pub fn new(compiler: &AbstractCompiler) -> Self {
@@ -643,7 +666,7 @@ impl OptimizeParameters {
             self.log(|| format!("{ref_kind}\t{key}\tnot an optimizable name"));
             return analysis_builder.set_is_safe_to_optimize(false).build();
         }
-        let mut definitions: Vec<NodeId> = Vec::new();
+        let mut seen_definition = false;
         let mut seen_candidate_use = false;
         for &n in refs {
             // TODO(johnlenz): Determine what to do about ".constructor" references.
@@ -663,7 +686,7 @@ impl OptimizeParameters {
             {
                 analysis_builder.add_tagged_template_literal(n.get_parent(compiler).unwrap());
             } else if self.is_candidate_definition(compiler, n) {
-                definitions.push(n);
+                seen_definition = true;
             } else if !OptimizeCalls::is_allowed_reference(compiler, n) {
                 // avoid build location string when not logging
                 self.log(|| {
@@ -676,11 +699,23 @@ impl OptimizeParameters {
                 return analysis_builder.set_is_safe_to_optimize(false).build();
             }
         }
-        if definitions.is_empty() {
+        if !seen_definition {
             self.log(|| format!("{ref_kind}\t{key}\tno definition found"));
             return analysis_builder.set_is_safe_to_optimize(false).build();
         }
         if !analysis_builder.tagged_template_literals.is_empty() {
+            let mut definitions: Vec<NodeId> = Vec::new();
+            for &n in refs {
+                if !ReferenceMap::is_normal_or_opt_chain_call_or_new_target(compiler, n)
+                    && !n
+                        .get_parent(compiler)
+                        .unwrap()
+                        .is_tagged_template_lit(compiler)
+                    && self.is_candidate_definition(compiler, n)
+                {
+                    definitions.push(n);
+                }
+            }
             let function_nodes: Vec<NodeId> =
                 ReferenceMap::get_function_nodes(compiler, &definitions)
                     .values()
@@ -715,6 +750,215 @@ impl OptimizeParameters {
             return analysis_builder.set_is_safe_to_optimize(false).build();
         }
         analysis_builder.set_is_safe_to_optimize(true).build()
+    }
+
+    /// Rust-only (performance divergence): pure read-only `&Ast` equivalent of
+    /// [`Self::analyze_candidate`] (without logging) for parallel candidate screening.
+    fn analyze_candidate_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        coding_convention: &dyn CodingConvention,
+        use_types: bool,
+        key: &JsString,
+        refs: &[NodeId],
+    ) -> ParamScreenOutcome {
+        if !OptimizeCalls::may_be_optimizable_name_with_convention(coding_convention, key) {
+            return ParamScreenOutcome::Reject;
+        }
+        let mut tagged_template_literals: Vec<NodeId> = Vec::new();
+        let mut seen_definition = false;
+        let mut seen_candidate_use = false;
+        for &n in refs {
+            if ReferenceMap::is_normal_or_opt_chain_call_or_new_target_ast(ast, n) {
+                seen_candidate_use = true;
+            } else if n.get_parent(ast).unwrap().is_tagged_template_lit(ast) {
+                tagged_template_literals.push(n.get_parent(ast).unwrap());
+            } else {
+                match Self::is_candidate_definition_readonly(ast_analyzer, ast, use_types, n) {
+                    Ok(true) => seen_definition = true,
+                    Ok(false) => {
+                        if !OptimizeCalls::is_allowed_reference_ast(ast, n) {
+                            return ParamScreenOutcome::Reject;
+                        }
+                    }
+                    Err(()) => return ParamScreenOutcome::NeedsSerial,
+                }
+            }
+        }
+        if !seen_definition {
+            return ParamScreenOutcome::Reject;
+        }
+        if !tagged_template_literals.is_empty() {
+            let mut definitions: Vec<NodeId> = Vec::new();
+            for &n in refs {
+                if !ReferenceMap::is_normal_or_opt_chain_call_or_new_target_ast(ast, n)
+                    && !n.get_parent(ast).unwrap().is_tagged_template_lit(ast)
+                {
+                    match Self::is_candidate_definition_readonly(ast_analyzer, ast, use_types, n) {
+                        Ok(true) => definitions.push(n),
+                        Ok(false) => {}
+                        Err(()) => return ParamScreenOutcome::NeedsSerial,
+                    }
+                }
+            }
+            for fns in ReferenceMap::get_function_nodes_ast(ast, &definitions).values() {
+                for &function_node in fns {
+                    let first_param =
+                        NodeUtil::get_function_parameters(ast, function_node).get_first_child(ast);
+                    if first_param.is_some_and(|fp| !fp.is_unused_parameter(ast)) {
+                        return ParamScreenOutcome::Reject;
+                    }
+                }
+            }
+            return ParamScreenOutcome::ConvertAndSafe(tagged_template_literals);
+        }
+        if !seen_candidate_use {
+            return ParamScreenOutcome::Reject;
+        }
+        ParamScreenOutcome::Safe
+    }
+
+    fn is_candidate_definition_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        use_types: bool,
+        n: NodeId,
+    ) -> Result<bool, ()> {
+        let parent = n.get_parent(ast).unwrap();
+        let function_expr: NodeId =
+            if parent.is_function(ast) && NodeUtil::is_function_declaration(ast, parent) {
+                parent
+            } else if ReferenceMap::is_simple_assignment_target_ast(ast, n) {
+                parent.get_last_child(ast).unwrap()
+            } else if (n.is_name(ast) && n.has_children(ast))
+                || Self::is_class_member_definition(ast, n)
+            {
+                n.get_first_child(ast).unwrap()
+            } else if parent.is_class(ast) && n.is_first_child_of(ast, Some(parent)) {
+                parent
+            } else {
+                return Ok(false);
+            };
+        Self::all_definitions_are_candidate_functions_readonly(
+            ast_analyzer,
+            ast,
+            use_types,
+            function_expr,
+        )
+    }
+
+    fn class_contains_class_field_with_rhs_side_effects_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        use_types: bool,
+        class_node: NodeId,
+    ) -> Result<bool, ()> {
+        let class_members_node = NodeUtil::get_class_members(ast, class_node);
+        let mut member = class_members_node.get_first_child(ast);
+        while let Some(m) = member {
+            let initializer = m.get_last_child(ast);
+            if let Some(initializer) = initializer
+                && NodeUtil::is_non_static_class_field_initializer(ast, initializer)
+            {
+                if use_types {
+                    return Err(());
+                }
+                let mut cx = TypedAstAnalyzerContext {
+                    ast,
+                    type_registry: None,
+                };
+                if ast_analyzer.may_have_side_effects(&mut cx, initializer) {
+                    return Ok(true);
+                }
+            }
+            member = m.get_next(ast);
+        }
+        Ok(false)
+    }
+
+    fn all_definitions_are_candidate_functions_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        use_types: bool,
+        n: NodeId,
+    ) -> Result<bool, ()> {
+        Ok(match n.get_token(ast) {
+            Token::CLASS => {
+                if NodeUtil::is_named_class_expression(ast, n) {
+                    false
+                } else {
+                    let constructor_member_function_def =
+                        NodeUtil::get_es6_class_constructor_member_function_def(ast, n);
+                    match constructor_member_function_def {
+                        None => false,
+                        Some(_)
+                            if Self::class_contains_class_field_with_rhs_side_effects_readonly(
+                                ast_analyzer,
+                                ast,
+                                use_types,
+                                n,
+                            )? =>
+                        {
+                            false
+                        }
+                        Some(constructor_member_function_def) => {
+                            let function_node = constructor_member_function_def.get_only_child(ast);
+                            !NodeUtil::does_function_reference_own_arguments_object(
+                                ast,
+                                function_node,
+                            ) && !Self::may_reference_param_before_body_readonly(ast, function_node)
+                                && !Self::is_used_via_dot_constructor(ast, function_node)
+                        }
+                    }
+                }
+            }
+            Token::FUNCTION => {
+                !NodeUtil::is_named_function_expression(ast, n)
+                    && !NodeUtil::does_function_reference_own_arguments_object(ast, n)
+                    && !Self::may_reference_param_before_body_readonly(ast, n)
+                    && !Self::is_used_via_dot_constructor(ast, n)
+            }
+            Token::CAST | Token::COMMA => {
+                let last = n.get_last_child(ast).unwrap();
+                Self::all_definitions_are_candidate_functions_readonly(
+                    ast_analyzer,
+                    ast,
+                    use_types,
+                    last,
+                )?
+            }
+            Token::HOOK => {
+                let second = n.get_second_child(ast).unwrap();
+                let last = n.get_last_child(ast).unwrap();
+                Self::all_definitions_are_candidate_functions_readonly(
+                    ast_analyzer,
+                    ast,
+                    use_types,
+                    second,
+                )? && Self::all_definitions_are_candidate_functions_readonly(
+                    ast_analyzer,
+                    ast,
+                    use_types,
+                    last,
+                )?
+            }
+            Token::OR | Token::AND | Token::COALESCE => {
+                let first = n.get_first_child(ast).unwrap();
+                let last = n.get_last_child(ast).unwrap();
+                Self::all_definitions_are_candidate_functions_readonly(
+                    ast_analyzer,
+                    ast,
+                    use_types,
+                    first,
+                )? && Self::all_definitions_are_candidate_functions_readonly(
+                    ast_analyzer,
+                    ast,
+                    use_types,
+                    last,
+                )?
+            }
+            _ => false,
+        })
     }
 
     /// Converts "tagFunction`template ${1} literal ${2}`" to `tagFunction([], 1, 2)`.
@@ -909,38 +1153,88 @@ impl OptimizeParameters {
     /// params.
     // port: OptimizeParameters#mayReferenceParamBeforeBody
     fn may_reference_param_before_body(compiler: &mut AbstractCompiler, function: NodeId) -> bool {
-        let param_list = function.get_second_child(compiler).unwrap();
-        if !param_list.has_children(compiler) {
+        Self::may_reference_param_before_body_readonly(compiler, function)
+    }
+
+    /// Rust-only (performance divergence): read-only `&Ast` implementation of
+    /// [`Self::may_reference_param_before_body`] with a zero-allocation fast path when all
+    /// parameters are plain identifier `NAME`s without children.
+    fn may_reference_param_before_body_readonly(ast: &Ast, function: NodeId) -> bool {
+        let param_list = function.get_second_child(ast).unwrap();
+        if !param_list.has_children(ast) {
             return false; // Fast path; there can't possibly be back-refs.
         }
 
-        // Java: ArrayListMultimap<String, Node>; only "is any group's member an lvalue" is read,
-        // so the group order does not matter.
-        let mut names_by_names: IndexMap<JsString, Vec<NodeId>> = IndexMap::<_, _>::default();
-        NodeUtil::visit_post_order(compiler, param_list, &mut |ast: &mut Ast, n: NodeId| {
-            if n.is_name(ast) {
-                names_by_names.entry(n.get_string(ast)).or_default().push(n);
+        // Fast path: plain identifier parameters (`function f(a, b, c) {}`).
+        let mut all_plain = true;
+        let mut count = 0usize;
+        let mut c = param_list.get_first_child(ast);
+        while let Some(cur) = c {
+            if !cur.is_name(ast) || cur.has_children(ast) {
+                all_plain = false;
+                break;
             }
-        });
-
-        for names in names_by_names.values() {
-            if names.len() == 1 {
-                continue; // There can't be back-refs if there's only one ref.
+            count += 1;
+            c = cur.get_next(ast);
+        }
+        if all_plain {
+            if count <= 1 {
+                return false;
             }
-
-            for &name in names {
-                if NodeUtil::is_l_value(compiler, name) {
-                    return true; // One ref is a definition, so the rest of might be back-refs.
+            if count <= 16 {
+                let mut a = param_list.get_first_child(ast);
+                while let Some(na) = a {
+                    let sa = na.get_string_ref(ast);
+                    let mut b = na.get_next(ast);
+                    while let Some(nb) = b {
+                        if sa == nb.get_string_ref(ast) {
+                            return true; // Direct NAME child of PARAM_LIST is always an l-value.
+                        }
+                        b = nb.get_next(ast);
+                    }
+                    a = na.get_next(ast);
                 }
+                return false;
             }
         }
 
-        false
+        // General path: record `(count, has_lvalue)` per name in `param_list`.
+        fn collect_names(ast: &Ast, n: NodeId, map: &mut LookupMap<JsString, (u32, bool)>) -> bool {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                if collect_names(ast, c, map) {
+                    return true;
+                }
+                child = c.get_next(ast);
+            }
+            if n.is_name(ast) {
+                let is_lv = NodeUtil::is_l_value(ast, n);
+                let name_ref = n.get_string_ref(ast);
+                if let Some((cnt, any_lv)) = map.get_mut(name_ref) {
+                    *cnt += 1;
+                    *any_lv |= is_lv;
+                    if *any_lv {
+                        return true;
+                    }
+                } else {
+                    map.insert(name_ref.clone(), (1, is_lv));
+                }
+            }
+            false
+        }
+
+        let mut names_by_names: LookupMap<JsString, (u32, bool)> = LookupMap::default();
+        collect_names(ast, param_list, &mut names_by_names)
     }
 
     /// Removes any optional parameters if no callers specifies it as an argument.
     // port: OptimizeParameters#tryEliminateOptionalArgs
-    fn try_eliminate_optional_args(&mut self, compiler: &mut AbstractCompiler, refs: &[NodeId]) {
+    fn try_eliminate_optional_args(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        refs: &[NodeId],
+        fns_buf: &mut Vec<NodeId>,
+    ) {
         // Count the maximum number of arguments passed into this function all
         // all points of the program.
         let mut max_args: i32 = -1;
@@ -972,10 +1266,53 @@ impl OptimizeParameters {
             }
         }
 
-        let fns = ReferenceMap::get_function_nodes(compiler, refs);
-        for &r#fn in fns.values().flatten() {
+        ReferenceMap::collect_function_nodes_ast(compiler, refs, fns_buf);
+        for &r#fn in fns_buf.iter() {
             self.eliminate_params_after_index(compiler, r#fn, max_args);
         }
+    }
+
+    /// Rust-only (performance divergence): read-only check whether `try_eliminate_optional_args`
+    /// has at least one optional formal parameter to eliminate for `refs`.
+    fn has_optional_args_work_readonly(
+        ast: &Ast,
+        refs: &[NodeId],
+        fns_buf: &mut Vec<NodeId>,
+    ) -> bool {
+        let mut max_args: i32 = -1;
+        for &n in refs {
+            if ReferenceMap::is_normal_or_opt_chain_call_or_new_target_ast(ast, n) {
+                if Self::has_spread_in_first_call_param_ast(ast, n) {
+                    return false;
+                }
+                let mut num_args: i32 = 0;
+                let mut c =
+                    ReferenceMap::get_first_argument_for_call_or_new_or_dot_call_ast(ast, n);
+                while let Some(cur) = c {
+                    num_args += 1;
+                    if cur.is_spread(ast) {
+                        return false;
+                    }
+                    c = cur.get_next(ast);
+                }
+                if num_args > max_args {
+                    max_args = num_args;
+                }
+            }
+        }
+        ReferenceMap::collect_function_nodes_ast(ast, refs, fns_buf);
+        for &r#fn in fns_buf.iter() {
+            let mut arg_index = max_args;
+            let mut formal = NodeUtil::get_function_parameters(ast, r#fn).get_first_child(ast);
+            while arg_index != 0 && formal.is_some() {
+                formal = formal.unwrap().get_next(ast);
+                arg_index -= 1;
+            }
+            if formal.is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Eliminate parameters if they are always constant.
@@ -986,23 +1323,31 @@ impl OptimizeParameters {
     /// `refs`: A list of references to the symbol (name or property) as vetted by
     /// #analyzeCandidate.
     // port: OptimizeParameters#tryEliminateConstantArgs
-    fn try_eliminate_constant_args(&mut self, compiler: &mut AbstractCompiler, refs: &[NodeId]) {
-        let Some(mut parameters) = self.find_fixed_arguments(compiler, refs) else {
-            return;
-        };
-
-        let fns = ReferenceMap::get_function_nodes(compiler, refs);
-        // ImmutableListMultimap#size(): the number of key-value pairs.
-        if fns.values().map(Vec::len).sum::<usize>() > 1 {
+    fn try_eliminate_constant_args(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        refs: &[NodeId],
+        fns_buf: &mut Vec<NodeId>,
+    ) {
+        ReferenceMap::collect_function_nodes_ast(compiler, refs, fns_buf);
+        if fns_buf.len() > 1 {
             // TODO(johnlenz): support moving simple constants.
             // This requires cloning the tree and avoiding adding additional calls/definitions
             // that will invalidate the reference map
             return;
         }
-
         // Only one definition is currently supported.
-        // Iterables.getOnlyElement: at most one value remains after the size check above.
-        let r#fn = *fns.values().flatten().next().unwrap();
+        let Some(&r#fn) = fns_buf.first() else {
+            return;
+        };
+        let info = NodeUtil::get_best_jsdoc_info(compiler, r#fn);
+        if info.is_some_and(|info| info.is_no_inline()) {
+            return;
+        }
+
+        let Some(mut parameters) = self.find_fixed_arguments(compiler, refs) else {
+            return;
+        };
 
         let continue_looking = Self::adjust_for_constraints(compiler, r#fn, &mut parameters);
         if !continue_looking {
@@ -1019,6 +1364,423 @@ impl OptimizeParameters {
         }
 
         self.optimize_function_definition(compiler, &parameters, r#fn);
+    }
+
+    /// Rust-only (performance divergence): whether `may_have_side_effects` on `n`'s subtree might
+    /// need `&mut JSTypeRegistry` (only when `use_types` is on and a call receiver has a raw
+    /// `JSType` with no `Color`).
+    fn subtree_needs_type_registry(ast: &Ast, n: NodeId) -> bool {
+        if matches!(
+            n.get_token(ast),
+            Token::CALL | Token::OPTCHAIN_CALL | Token::TAGGED_TEMPLATELIT
+        ) && let Some(callee) = n.get_first_child(ast)
+            && (callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast))
+            && let Some(recv) = callee.get_first_child(ast)
+            && recv.get_color_ref(ast).is_none()
+            && recv.get_jstype(ast).is_some()
+        {
+            return true;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if Self::subtree_needs_type_registry(ast, c) {
+                return true;
+            }
+            child = c.get_next(ast);
+        }
+        false
+    }
+
+    fn may_have_side_effects_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        use_types: bool,
+        n: NodeId,
+    ) -> Result<bool, ()> {
+        if use_types && Self::subtree_needs_type_registry(ast, n) {
+            return Err(());
+        }
+        let mut cx = TypedAstAnalyzerContext {
+            ast,
+            type_registry: None,
+        };
+        Ok(ast_analyzer.may_have_side_effects(&mut cx, n))
+    }
+
+    fn is_movable_value_readonly(
+        ast: &Ast,
+        n: NodeId,
+        global_var_names: &LookupSet<JsString>,
+    ) -> bool {
+        if n.is_private_identifier(ast) {
+            return false;
+        }
+        match n.get_token(ast) {
+            Token::AWAIT
+            | Token::YIELD
+            | Token::THIS
+            | Token::SUPER
+            | Token::ITER_SPREAD
+            | Token::OBJECT_SPREAD
+            | Token::NEW_TARGET
+            | Token::IMPORT_META
+            | Token::FUNCTION => return false,
+            Token::NAME => {
+                let s = n.get_string_ref(ast);
+                if s == "arguments" || !global_var_names.contains(s) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.get_first_child(ast);
+        while let Some(cur) = c {
+            if !Self::is_movable_value_readonly(ast, cur, global_var_names) {
+                return false;
+            }
+            c = cur.get_next(ast);
+        }
+        true
+    }
+
+    /// Rust-only (performance divergence): read-only check whether `try_eliminate_constant_args`
+    /// has at least one constant argument to move for `refs`. Returns `Ok(true)` if work exists,
+    /// `Ok(false)` if guaranteed no-op, or `Err(())` if `type_registry` is needed.
+    fn has_constant_args_work_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        use_types: bool,
+        global_var_names: &LookupSet<JsString>,
+        refs: &[NodeId],
+        fns_buf: &mut Vec<NodeId>,
+    ) -> Result<bool, ()> {
+        ReferenceMap::collect_function_nodes_ast(ast, refs, fns_buf);
+        if fns_buf.len() != 1 {
+            return Ok(false);
+        }
+        let r#fn = fns_buf[0];
+        if NodeUtil::get_best_jsdoc_info(ast, r#fn).is_some_and(|info| info.is_no_inline()) {
+            return Ok(false);
+        }
+        let mut parameters: Vec<Parameter> = Vec::new();
+        let mut first_call = true;
+        let mut continue_looking = false;
+        for &n in refs {
+            if ReferenceMap::is_normal_or_opt_chain_call_or_new_target_ast(ast, n) {
+                if Self::has_spread_in_first_call_param_ast(ast, n) {
+                    continue_looking = false;
+                    break;
+                }
+                let mut cur =
+                    ReferenceMap::get_first_argument_for_call_or_new_or_dot_call_ast(ast, n);
+                if first_call {
+                    let mut any_movable = false;
+                    while let Some(c) = cur {
+                        let movable = Self::is_movable_value_readonly(ast, c, global_var_names);
+                        let mut p = Parameter::new(c, movable);
+                        p.set_has_side_effects(Self::may_have_side_effects_readonly(
+                            ast_analyzer,
+                            ast,
+                            use_types,
+                            c,
+                        )?);
+                        p.set_can_be_side_effected(NodeUtil::can_be_side_effected(ast, c));
+                        if !c.is_spread(ast) {
+                            p.set_may_be_undefined(NodeUtil::may_be_undefined(ast, c));
+                        }
+                        parameters.push(p);
+                        if movable {
+                            any_movable = true;
+                        }
+                        if c.is_spread(ast) {
+                            break;
+                        }
+                        cur = c.get_next(ast);
+                    }
+                    continue_looking = any_movable;
+                    first_call = false;
+                } else {
+                    let mut any_movable = false;
+                    let mut index = 0usize;
+                    while let Some(c) = cur {
+                        if index >= parameters.len() {
+                            let mut p = Parameter::new(c, false);
+                            p.set_has_side_effects(Self::may_have_side_effects_readonly(
+                                ast_analyzer,
+                                ast,
+                                use_types,
+                                c,
+                            )?);
+                            p.set_can_be_side_effected(NodeUtil::can_be_side_effected(ast, c));
+                            if !c.is_spread(ast) {
+                                p.set_may_be_undefined(NodeUtil::may_be_undefined(ast, c));
+                            }
+                            parameters.push(p);
+                        } else {
+                            let p = &mut parameters[index];
+                            if p.should_remove() {
+                                if !c.is_equivalent_to(ast, p.get_arg()) {
+                                    p.set_should_remove(false);
+                                } else {
+                                    any_movable = true;
+                                }
+                            }
+                            if !p.has_side_effects() {
+                                p.set_has_side_effects(Self::may_have_side_effects_readonly(
+                                    ast_analyzer,
+                                    ast,
+                                    use_types,
+                                    c,
+                                )?);
+                            }
+                            p.set_can_be_side_effected(
+                                p.can_be_side_effected() || NodeUtil::can_be_side_effected(ast, c),
+                            );
+                        }
+                        if c.is_spread(ast) {
+                            break;
+                        }
+                        cur = c.get_next(ast);
+                        index += 1;
+                    }
+                    while index < parameters.len() {
+                        parameters[index].set_should_remove(false);
+                        index += 1;
+                    }
+                    continue_looking = any_movable;
+                }
+                if !continue_looking {
+                    break;
+                }
+            }
+        }
+        if !continue_looking {
+            return Ok(false);
+        }
+        Ok(Self::adjust_for_constraints(ast, r#fn, &mut parameters))
+    }
+
+    /// Rust-only (performance divergence): read-only check whether
+    /// `UnusedParameterOptimizer::try_eliminate_unused_args` will mutate any formal parameter or
+    /// record any call argument for removal/replacement.
+    fn has_unused_args_work_readonly(
+        ast_analyzer: &AstAnalyzer,
+        ast: &Ast,
+        use_types: bool,
+        refs: &[NodeId],
+        fns_buf: &mut Vec<NodeId>,
+    ) -> Result<bool, ()> {
+        ReferenceMap::collect_function_nodes_ast(ast, refs, fns_buf);
+        if fns_buf.is_empty() {
+            return Ok(false);
+        }
+        let mut max_formals_count: i32 = 0;
+        let mut lowest_used_rest: i32 = i32::MAX;
+        let mut used = BitSet::new();
+        for &r#fn in fns_buf.iter() {
+            let param_list = NodeUtil::get_function_parameters(ast, r#fn);
+            let mut index: i32 = -1;
+            let mut c = param_list.get_first_child(ast);
+            while let Some(cur) = c {
+                index += 1;
+                if !cur.is_unused_parameter(ast) {
+                    used.set(index);
+                    if cur.is_rest(ast) {
+                        lowest_used_rest = lowest_used_rest.min(index);
+                        if lowest_used_rest == 0 {
+                            return Ok(false);
+                        }
+                    }
+                }
+                c = cur.get_next(ast);
+            }
+            max_formals_count = max_formals_count.max(index + 1);
+        }
+        if lowest_used_rest < max_formals_count {
+            used.set_range(lowest_used_rest, max_formals_count);
+        }
+        let mut unused = used.clone();
+        unused.flip(0, max_formals_count);
+        if lowest_used_rest < max_formals_count && unused.cardinality() == 0 {
+            return Ok(false);
+        }
+        let mut unremovable = used.clone();
+        let mut lowest_spread: i32 = i32::MAX;
+        for &n in refs {
+            if ReferenceMap::is_normal_or_opt_chain_call_or_new_target_ast(ast, n) {
+                if Self::has_spread_in_first_call_param_ast(ast, n) {
+                    return Ok(false);
+                }
+                let mut param =
+                    ReferenceMap::get_first_argument_for_call_or_new_or_dot_call_ast(ast, n);
+                let mut param_index: i32 = 0;
+                while let Some(p) = param {
+                    if param_index >= max_formals_count {
+                        break;
+                    }
+                    if p.is_spread(ast) {
+                        lowest_spread = lowest_spread.min(param_index);
+                        break;
+                    }
+                    if !unremovable.get(param_index)
+                        && Self::may_have_side_effects_readonly(ast_analyzer, ast, use_types, p)?
+                    {
+                        unremovable.set(param_index);
+                    }
+                    param = p.get_next(ast);
+                    param_index += 1;
+                }
+            }
+        }
+        if lowest_spread < max_formals_count {
+            unremovable.set_range(lowest_spread, max_formals_count);
+        }
+        // Check if any formal parameter will be removed.
+        for &r#fn in fns_buf.iter() {
+            let mut param = NodeUtil::get_function_parameters(ast, r#fn).get_first_child(ast);
+            let mut index: i32 = 0;
+            while let Some(p) = param {
+                if !unremovable.get(index) {
+                    return Ok(true);
+                }
+                param = p.get_next(ast);
+                index += 1;
+            }
+        }
+        // Check if any call site has an argument to remove or replace with 0.
+        let remove_all_after_index: i32 = if lowest_used_rest == i32::MAX {
+            max_formals_count - 1
+        } else {
+            i32::MAX
+        };
+        #[allow(clippy::too_many_arguments)]
+        fn call_args_have_work(
+            ast_analyzer: &AstAnalyzer,
+            ast: &Ast,
+            use_types: bool,
+            first_rest_index: i32,
+            remove_all_after_index: i32,
+            unused: &BitSet,
+            unremovable: &BitSet,
+            arg: Option<NodeId>,
+            index: i32,
+            has_work: &mut bool,
+        ) -> Result<bool, ()> {
+            let Some(arg) = arg else {
+                return Ok(true);
+            };
+            if index > remove_all_after_index {
+                let mut cur = Some(arg);
+                while let Some(a) = cur {
+                    if !OptimizeParameters::may_have_side_effects_readonly(
+                        ast_analyzer,
+                        ast,
+                        use_types,
+                        a,
+                    )? {
+                        *has_work = true;
+                        return Ok(false);
+                    }
+                    cur = a.get_next(ast);
+                }
+                return Ok(false);
+            }
+            if arg.is_spread(ast) {
+                return Ok(false);
+            }
+            let removed_all_trailing = call_args_have_work(
+                ast_analyzer,
+                ast,
+                use_types,
+                first_rest_index,
+                remove_all_after_index,
+                unused,
+                unremovable,
+                arg.get_next(ast),
+                index + 1,
+                has_work,
+            )?;
+            if *has_work {
+                return Ok(false);
+            }
+            if index < first_rest_index {
+                let is_removable_trailing_undefined =
+                    NodeUtil::is_undefined(ast, arg) && removed_all_trailing;
+                if is_removable_trailing_undefined
+                    && !OptimizeParameters::may_have_side_effects_readonly(
+                        ast_analyzer,
+                        ast,
+                        use_types,
+                        arg,
+                    )?
+                {
+                    *has_work = true;
+                    return Ok(true);
+                }
+                if unused.get(index) {
+                    let has_side_effects = is_removable_trailing_undefined
+                        || OptimizeParameters::may_have_side_effects_readonly(
+                            ast_analyzer,
+                            ast,
+                            use_types,
+                            arg,
+                        )?;
+                    if !has_side_effects {
+                        if unremovable.get(index) {
+                            if !arg.is_number(ast) || arg.get_double(ast) != 0.0 {
+                                *has_work = true;
+                            }
+                        } else {
+                            *has_work = true;
+                            return Ok(removed_all_trailing);
+                        }
+                    } else {
+                        let mut cur = arg;
+                        while cur.is_comma(ast) {
+                            let second = cur.get_second_child(ast).unwrap();
+                            if !OptimizeParameters::may_have_side_effects_readonly(
+                                ast_analyzer,
+                                ast,
+                                use_types,
+                                second,
+                            )? {
+                                if !second.is_number(ast) || second.get_double(ast) != 0.0 {
+                                    *has_work = true;
+                                }
+                                break;
+                            }
+                            cur = second;
+                        }
+                    }
+                }
+            }
+            Ok(false)
+        }
+
+        for &n in refs {
+            if ReferenceMap::is_normal_or_opt_chain_call_or_new_target_ast(ast, n)
+                && !Self::already_removed(ast, n)
+            {
+                let arg = ReferenceMap::get_first_argument_for_call_or_new_or_dot_call_ast(ast, n);
+                let mut has_work = false;
+                call_args_have_work(
+                    ast_analyzer,
+                    ast,
+                    use_types,
+                    lowest_used_rest,
+                    remove_all_after_index,
+                    &unused,
+                    &unremovable,
+                    arg,
+                    0,
+                    &mut has_work,
+                )?;
+                if has_work {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// `refs`: A list of references to the symbol (name or property) as vetted by
@@ -1082,10 +1844,15 @@ impl OptimizeParameters {
     /// optimize any parameters.
     // port: OptimizeParameters#hasSpreadInFirstCallParam
     fn has_spread_in_first_call_param(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let call = ReferenceMap::get_call_or_new_node_for_target(compiler, n);
-        if NodeUtil::is_function_object_call(compiler, call) {
-            let first_dot_call_param = call.get_second_child(compiler);
-            return first_dot_call_param.is_some_and(|p| p.is_spread(compiler));
+        Self::has_spread_in_first_call_param_ast(compiler, n)
+    }
+
+    #[inline]
+    fn has_spread_in_first_call_param_ast(ast: &Ast, n: NodeId) -> bool {
+        let call = ReferenceMap::get_call_or_new_node_for_target_ast(ast, n);
+        if NodeUtil::is_function_object_call(ast, call) {
+            let first_dot_call_param = call.get_second_child(ast);
+            return first_dot_call_param.is_some_and(|p| p.is_spread(ast));
         }
         false
     }
@@ -1670,12 +2437,13 @@ impl CallGraphCompilerPass for OptimizeParameters {
         &mut self,
         compiler: &mut AbstractCompiler,
         _externs: NodeId,
-        _root: NodeId,
+        root: NodeId,
         ref_map: &mut ReferenceMap,
     ) {
         // try-with-resources: the log is closed when dropped; finally: decisionsLog = null.
         let decisions_log =
             compiler.create_or_reopen_indexed_log("OptimizeParameters", "decisions.log", &[]);
+        let is_logging = decisions_log.is_logging();
         // Save the LogFile into a field to avoid bucket-brigade passing it through a bunch of
         // methods
         self.decisions_log = Some(decisions_log);
@@ -1685,23 +2453,228 @@ impl CallGraphCompilerPass for OptimizeParameters {
         // Find all function nodes that are possible candidates for parameter removal.
         let mut to_optimize: Vec<&Vec<NodeId>> = Vec::new();
 
-        for (key, refs) in ref_map.get_name_references() {
-            let mut candidate_analysis = self.analyze_candidate_name(compiler, key, refs);
-            if candidate_analysis.should_convert_tagged_template_literals() {
-                candidate_analysis.convert_tagged_template_literals(compiler);
-            }
-            if candidate_analysis.is_safe_to_optimize() {
-                to_optimize.push(refs);
-            }
-        }
+        let mode = optcalls_parallel_screen_mode();
+        let name_map = ref_map.get_name_references();
+        let prop_map = ref_map.get_prop_references();
+        let name_len = name_map.len();
+        let prop_len = prop_map.len();
+        let total_entries = name_len + prop_len;
+        let root_chars = root_source_chars(&compiler.ast, root);
+        let threads = if mode == ParallelScreenMode::Off || is_logging || total_entries < 2 {
+            1
+        } else if mode == ParallelScreenMode::Verify {
+            parallel_thread_count(total_entries, 1, 8).max(2)
+        } else {
+            parallel_thread_count_for_chars(total_entries, 2048, root_chars, 500_000, 8)
+        };
 
-        for (key, refs) in ref_map.get_prop_references() {
-            let mut candidate_analysis = self.analyze_candidate_property(compiler, key, refs);
-            if candidate_analysis.should_convert_tagged_template_literals() {
-                candidate_analysis.convert_tagged_template_literals(compiler);
+        if threads >= 2 {
+            let chunk_size = (total_entries / (threads * 8)).clamp(64, 512);
+            let mut ranges: Vec<(bool, usize, usize)> =
+                Vec::with_capacity(total_entries.div_ceil(chunk_size) + 2);
+            let mut s = 0;
+            while s < name_len {
+                let e = (s + chunk_size).min(name_len);
+                ranges.push((false, s, e));
+                s = e;
             }
-            if candidate_analysis.is_safe_to_optimize() {
-                to_optimize.push(refs);
+            let mut s = 0;
+            while s < prop_len {
+                let e = (s + chunk_size).min(prop_len);
+                ranges.push((true, s, e));
+                s = e;
+            }
+
+            let mut chunk_hits: Vec<Vec<(usize, ParamScreenOutcome)>> =
+                (0..ranges.len()).map(|_| Vec::new()).collect();
+            {
+                let ast: &Ast = &compiler.ast;
+                let coding_convention = compiler.get_coding_convention();
+                let use_types = compiler
+                    .get_options()
+                    .should_use_types_for_local_optimization();
+                let ast_analyzer = &self.ast_analyzer;
+                let batches = run_scoped_indexed(
+                    "closure-optparams",
+                    threads,
+                    &ranges,
+                    |_, &(is_prop, start, end)| {
+                        let map = if is_prop { prop_map } else { name_map };
+                        let mut hits = Vec::new();
+                        for idx in start..end {
+                            let (key, refs) = map.get_index(idx).unwrap();
+                            let outcome = Self::analyze_candidate_readonly(
+                                ast_analyzer,
+                                ast,
+                                coding_convention,
+                                use_types,
+                                key,
+                                refs,
+                            );
+                            if outcome != ParamScreenOutcome::Reject {
+                                hits.push((idx, outcome));
+                            }
+                        }
+                        (!hits.is_empty()).then_some(hits)
+                    },
+                );
+                for batch in batches {
+                    for (r_idx, hits) in batch {
+                        chunk_hits[r_idx] = hits;
+                    }
+                }
+            }
+
+            // Flatten non-reject entries in exact `(names 0..name_len, props 0..prop_len)` order
+            // using unified index `pos in 0..total_entries` (`< name_len` => name, else prop).
+            let mut ordered_hits: Vec<(usize, ParamScreenOutcome)> = Vec::new();
+            for ((is_prop, _, _), hits) in ranges.iter().zip(chunk_hits) {
+                let base = if *is_prop { name_len } else { 0 };
+                for (idx, outcome) in hits {
+                    ordered_hits.push((base + idx, outcome));
+                }
+            }
+
+            if mode == ParallelScreenMode::Verify {
+                // Verify every entry up to and including the first entry that mutates the AST
+                // (tagged-template conversion); entries after any mutation run serially below.
+                let first_mut_pos = ordered_hits
+                    .iter()
+                    .find(|(_, o)| {
+                        matches!(
+                            o,
+                            ParamScreenOutcome::ConvertAndSafe(_) | ParamScreenOutcome::NeedsSerial
+                        )
+                    })
+                    .map_or(total_entries, |&(p, _)| p);
+                let mut ser_hits: Vec<(usize, ParamScreenOutcome)> = Vec::new();
+                for pos in 0..first_mut_pos {
+                    let (key, refs, is_prop) = if pos < name_len {
+                        let (k, r) = name_map.get_index(pos).unwrap();
+                        (k, r, false)
+                    } else {
+                        let (k, r) = prop_map.get_index(pos - name_len).unwrap();
+                        (k, r, true)
+                    };
+                    let analysis = if is_prop {
+                        self.analyze_candidate_property(compiler, key, refs)
+                    } else {
+                        self.analyze_candidate_name(compiler, key, refs)
+                    };
+                    let ser_outcome = if analysis.should_convert_tagged_template_literals() {
+                        ParamScreenOutcome::ConvertAndSafe(analysis.tagged_template_literals)
+                    } else if analysis.is_safe_to_optimize() {
+                        ParamScreenOutcome::Safe
+                    } else {
+                        ParamScreenOutcome::Reject
+                    };
+                    if ser_outcome != ParamScreenOutcome::Reject {
+                        ser_hits.push((pos, ser_outcome));
+                    }
+                }
+                let par_prefix: Vec<&(usize, ParamScreenOutcome)> = ordered_hits
+                    .iter()
+                    .take_while(|&&(p, _)| p < first_mut_pos)
+                    .collect();
+                assert_eq!(
+                    par_prefix.len(),
+                    ser_hits.len(),
+                    "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: OptimizeParameters candidate count mismatch"
+                );
+                for (par_item, ser_item) in par_prefix.into_iter().zip(&ser_hits) {
+                    assert_eq!(
+                        par_item, ser_item,
+                        "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: OptimizeParameters candidate mismatch"
+                    );
+                }
+            }
+
+            // Apply outcomes in exact order. If any rare tagged-template conversion mutates the
+            // AST at `pos`, finish all remaining entries `(pos + 1)..total_entries` serially so
+            // any mutation side effects on later entries match serial execution 100%.
+            let mut serial_tail_from: Option<usize> = None;
+            for (pos, outcome) in ordered_hits {
+                let (key, refs, is_prop) = if pos < name_len {
+                    let (k, r) = name_map.get_index(pos).unwrap();
+                    (k, r, false)
+                } else {
+                    let (k, r) = prop_map.get_index(pos - name_len).unwrap();
+                    (k, r, true)
+                };
+                match outcome {
+                    ParamScreenOutcome::Reject => {}
+                    ParamScreenOutcome::Safe => {
+                        to_optimize.push(refs);
+                    }
+                    ParamScreenOutcome::ConvertAndSafe(ttls) => {
+                        for ttl in ttls {
+                            Self::convert_tagged_template_literal_to_normal_call(compiler, ttl);
+                        }
+                        to_optimize.push(refs);
+                        serial_tail_from = Some(pos + 1);
+                        break;
+                    }
+                    ParamScreenOutcome::NeedsSerial => {
+                        let mut candidate_analysis = if is_prop {
+                            self.analyze_candidate_property(compiler, key, refs)
+                        } else {
+                            self.analyze_candidate_name(compiler, key, refs)
+                        };
+                        let mutated = candidate_analysis.should_convert_tagged_template_literals();
+                        if mutated {
+                            candidate_analysis.convert_tagged_template_literals(compiler);
+                        }
+                        if candidate_analysis.is_safe_to_optimize() {
+                            to_optimize.push(refs);
+                        }
+                        if mutated {
+                            serial_tail_from = Some(pos + 1);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(start_pos) = serial_tail_from {
+                for pos in start_pos..total_entries {
+                    let (key, refs, is_prop) = if pos < name_len {
+                        let (k, r) = name_map.get_index(pos).unwrap();
+                        (k, r, false)
+                    } else {
+                        let (k, r) = prop_map.get_index(pos - name_len).unwrap();
+                        (k, r, true)
+                    };
+                    let mut candidate_analysis = if is_prop {
+                        self.analyze_candidate_property(compiler, key, refs)
+                    } else {
+                        self.analyze_candidate_name(compiler, key, refs)
+                    };
+                    if candidate_analysis.should_convert_tagged_template_literals() {
+                        candidate_analysis.convert_tagged_template_literals(compiler);
+                    }
+                    if candidate_analysis.is_safe_to_optimize() {
+                        to_optimize.push(refs);
+                    }
+                }
+            }
+        } else {
+            for (key, refs) in name_map {
+                let mut candidate_analysis = self.analyze_candidate_name(compiler, key, refs);
+                if candidate_analysis.should_convert_tagged_template_literals() {
+                    candidate_analysis.convert_tagged_template_literals(compiler);
+                }
+                if candidate_analysis.is_safe_to_optimize() {
+                    to_optimize.push(refs);
+                }
+            }
+
+            for (key, refs) in prop_map {
+                let mut candidate_analysis = self.analyze_candidate_property(compiler, key, refs);
+                if candidate_analysis.should_convert_tagged_template_literals() {
+                    candidate_analysis.convert_tagged_template_literals(compiler);
+                }
+                if candidate_analysis.is_safe_to_optimize() {
+                    to_optimize.push(refs);
+                }
             }
         }
 
@@ -1726,12 +2699,156 @@ impl CallGraphCompilerPass for OptimizeParameters {
         // - Removing parameters that are unreferenced from call-sites, may
         // remove references, as it is run last.
 
-        for refs in &to_optimize {
-            self.try_eliminate_optional_args(compiler, refs);
+        let mut fns_buf: Vec<NodeId> = Vec::with_capacity(8);
+        let stage_threads = if mode == ParallelScreenMode::Off || to_optimize.len() < 2 {
+            1
+        } else if mode == ParallelScreenMode::Verify {
+            parallel_thread_count(to_optimize.len(), 1, 8).max(2)
+        } else {
+            parallel_thread_count_for_chars(to_optimize.len(), 256, root_chars, 500_000, 8)
+        };
+
+        if stage_threads >= 2 {
+            let chunk_size = (to_optimize.len() / (stage_threads * 8)).clamp(32, 256);
+            let mut opt_ranges: Vec<(usize, usize)> =
+                Vec::with_capacity(to_optimize.len().div_ceil(chunk_size));
+            let mut s = 0;
+            while s < to_optimize.len() {
+                let e = (s + chunk_size).min(to_optimize.len());
+                opt_ranges.push((s, e));
+                s = e;
+            }
+            let mut opt_chunks: Vec<Vec<usize>> =
+                (0..opt_ranges.len()).map(|_| Vec::new()).collect();
+            {
+                let ast: &Ast = &compiler.ast;
+                let to_opt_slice = &to_optimize;
+                let batches = run_scoped_indexed(
+                    "closure-optparams-opt",
+                    stage_threads,
+                    &opt_ranges,
+                    |_, &(s, e)| {
+                        let mut local_fns = Vec::with_capacity(8);
+                        let mut hits = Vec::new();
+                        for (offset, &refs) in to_opt_slice[s..e].iter().enumerate() {
+                            if Self::has_optional_args_work_readonly(ast, refs, &mut local_fns) {
+                                hits.push(s + offset);
+                            }
+                        }
+                        (!hits.is_empty()).then_some(hits)
+                    },
+                );
+                for batch in batches {
+                    for (r_idx, hits) in batch {
+                        opt_chunks[r_idx] = hits;
+                    }
+                }
+            }
+            if mode == ParallelScreenMode::Verify {
+                let mut expected = Vec::new();
+                for (i, &refs) in to_optimize.iter().enumerate() {
+                    if Self::has_optional_args_work_readonly(&compiler.ast, refs, &mut fns_buf) {
+                        expected.push(i);
+                    }
+                }
+                let got: Vec<usize> = opt_chunks.iter().flatten().copied().collect();
+                assert_eq!(
+                    got, expected,
+                    "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: optional args prescreen mismatch"
+                );
+            }
+            for idx in opt_chunks.into_iter().flatten() {
+                self.try_eliminate_optional_args(compiler, to_optimize[idx], &mut fns_buf);
+            }
+        } else {
+            for &refs in &to_optimize {
+                self.try_eliminate_optional_args(compiler, refs, &mut fns_buf);
+            }
         }
 
-        for refs in &to_optimize {
-            self.try_eliminate_constant_args(compiler, refs);
+        if stage_threads >= 2 {
+            let mut global_var_names: LookupSet<JsString> = LookupSet::default();
+            for v in self.global_scope.unwrap().get_var_iterable(compiler) {
+                global_var_names.insert(v.get_name(compiler));
+            }
+            let chunk_size = (to_optimize.len() / (stage_threads * 8)).clamp(32, 256);
+            let mut const_ranges: Vec<(usize, usize)> =
+                Vec::with_capacity(to_optimize.len().div_ceil(chunk_size));
+            let mut s = 0;
+            while s < to_optimize.len() {
+                let e = (s + chunk_size).min(to_optimize.len());
+                const_ranges.push((s, e));
+                s = e;
+            }
+            let mut const_chunks: Vec<Vec<usize>> =
+                (0..const_ranges.len()).map(|_| Vec::new()).collect();
+            {
+                let ast: &Ast = &compiler.ast;
+                let ast_analyzer = &self.ast_analyzer;
+                let use_types = compiler
+                    .get_options()
+                    .should_use_types_for_local_optimization();
+                let to_opt_slice = &to_optimize;
+                let global_names_ref = &global_var_names;
+                let batches = run_scoped_indexed(
+                    "closure-optparams-const",
+                    stage_threads,
+                    &const_ranges,
+                    |_, &(s, e)| {
+                        let mut local_fns = Vec::with_capacity(8);
+                        let mut hits = Vec::new();
+                        for (offset, &refs) in to_opt_slice[s..e].iter().enumerate() {
+                            match Self::has_constant_args_work_readonly(
+                                ast_analyzer,
+                                ast,
+                                use_types,
+                                global_names_ref,
+                                refs,
+                                &mut local_fns,
+                            ) {
+                                Ok(true) | Err(()) => hits.push(s + offset),
+                                Ok(false) => {}
+                            }
+                        }
+                        (!hits.is_empty()).then_some(hits)
+                    },
+                );
+                for batch in batches {
+                    for (r_idx, hits) in batch {
+                        const_chunks[r_idx] = hits;
+                    }
+                }
+            }
+            if mode == ParallelScreenMode::Verify {
+                let use_types = compiler
+                    .get_options()
+                    .should_use_types_for_local_optimization();
+                let got_set: LookupSet<usize> = const_chunks.iter().flatten().copied().collect();
+                for (i, &refs) in to_optimize.iter().enumerate() {
+                    if !got_set.contains(&i) {
+                        let check = Self::has_constant_args_work_readonly(
+                            &self.ast_analyzer,
+                            &compiler.ast,
+                            use_types,
+                            &global_var_names,
+                            refs,
+                            &mut fns_buf,
+                        );
+                        assert_eq!(
+                            check,
+                            Ok(false),
+                            "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: constant args prescreen missed candidate #{i}"
+                        );
+                    }
+                }
+            }
+            for idx in const_chunks.into_iter().flatten() {
+                self.try_eliminate_constant_args(compiler, to_optimize[idx], &mut fns_buf);
+            }
+        } else {
+            for &refs in &to_optimize {
+                self.try_eliminate_constant_args(compiler, refs, &mut fns_buf);
+            }
         }
 
         // tryEliminateUnusedArgs may mutate
@@ -1740,8 +2857,82 @@ impl CallGraphCompilerPass for OptimizeParameters {
             to_remove: Vec::new(),
             to_replace_with_zero: Vec::new(),
         };
-        for refs in &to_optimize {
-            optimizer.try_eliminate_unused_args(compiler, refs);
+        if stage_threads >= 2 {
+            let chunk_size = (to_optimize.len() / (stage_threads * 8)).clamp(32, 256);
+            let mut unused_ranges: Vec<(usize, usize)> =
+                Vec::with_capacity(to_optimize.len().div_ceil(chunk_size));
+            let mut s = 0;
+            while s < to_optimize.len() {
+                let e = (s + chunk_size).min(to_optimize.len());
+                unused_ranges.push((s, e));
+                s = e;
+            }
+            let mut unused_chunks: Vec<Vec<usize>> =
+                (0..unused_ranges.len()).map(|_| Vec::new()).collect();
+            {
+                let ast: &Ast = &compiler.ast;
+                let ast_analyzer = &self.ast_analyzer;
+                let use_types = compiler
+                    .get_options()
+                    .should_use_types_for_local_optimization();
+                let to_opt_slice = &to_optimize;
+                let batches = run_scoped_indexed(
+                    "closure-optparams-unused",
+                    stage_threads,
+                    &unused_ranges,
+                    |_, &(s, e)| {
+                        let mut local_fns = Vec::with_capacity(8);
+                        let mut hits = Vec::new();
+                        for (offset, &refs) in to_opt_slice[s..e].iter().enumerate() {
+                            match Self::has_unused_args_work_readonly(
+                                ast_analyzer,
+                                ast,
+                                use_types,
+                                refs,
+                                &mut local_fns,
+                            ) {
+                                Ok(true) | Err(()) => hits.push(s + offset),
+                                Ok(false) => {}
+                            }
+                        }
+                        (!hits.is_empty()).then_some(hits)
+                    },
+                );
+                for batch in batches {
+                    for (r_idx, hits) in batch {
+                        unused_chunks[r_idx] = hits;
+                    }
+                }
+            }
+            if mode == ParallelScreenMode::Verify {
+                let got_set: LookupSet<usize> = unused_chunks.iter().flatten().copied().collect();
+                let use_types = compiler
+                    .get_options()
+                    .should_use_types_for_local_optimization();
+                for (i, &refs) in to_optimize.iter().enumerate() {
+                    if !got_set.contains(&i) {
+                        let check = Self::has_unused_args_work_readonly(
+                            &self.ast_analyzer,
+                            &compiler.ast,
+                            use_types,
+                            refs,
+                            &mut fns_buf,
+                        );
+                        assert_eq!(
+                            check,
+                            Ok(false),
+                            "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: unused args prescreen missed candidate #{i}"
+                        );
+                    }
+                }
+            }
+            for idx in unused_chunks.into_iter().flatten() {
+                optimizer.try_eliminate_unused_args(compiler, to_optimize[idx], &mut fns_buf);
+            }
+        } else {
+            for &refs in &to_optimize {
+                optimizer.try_eliminate_unused_args(compiler, refs, &mut fns_buf);
+            }
         }
         optimizer.apply_changes(compiler);
         self.decisions_log = None;

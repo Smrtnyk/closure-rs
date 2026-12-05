@@ -18,10 +18,18 @@
 
 use crate::{
     abstract_compiler::AbstractCompiler,
+    coding_convention::CodingConvention,
     compiler_pass::CompilerPass,
     diagnostic::log_file::LogFile,
     node_util::{MatchShallowStatement, NodeUtil},
-    optimize_calls::{CallGraphCompilerPass, OptimizeCalls, ReferenceMap},
+    optimize_calls::{
+        CallGraphCompilerPass, OptimizeCalls, ParallelScreenMode, ReferenceMap,
+        optcalls_parallel_screen_mode,
+    },
+    parallel_parse::{
+        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+        run_scoped_indexed,
+    },
 };
 use closure_rhino::{
     check_state,
@@ -129,13 +137,49 @@ impl OptimizeReturns {
         true
     }
 
+    /// Rust-only (performance divergence): pure read-only `&Ast` + `&dyn CodingConvention`
+    /// equivalent of [`Self::is_candidate`] (without logging) for parallel candidate screening.
+    fn is_candidate_readonly(
+        ast: &Ast,
+        coding_convention: &dyn CodingConvention,
+        name: &JsString,
+        refs: &[NodeId],
+    ) -> bool {
+        if !OptimizeCalls::may_be_optimizable_name_with_convention(coding_convention, name) {
+            return false;
+        }
+
+        let mut seen_candidate_definiton = false;
+        let mut seen_use = false;
+        for &n in refs {
+            if ReferenceMap::is_call_target_ast(ast, n)
+                || ReferenceMap::is_opt_chain_call_target_ast(ast, n)
+            {
+                let call_node = ReferenceMap::get_call_or_new_node_for_target_ast(ast, n);
+                if NodeUtil::is_expression_result_used(ast, call_node) {
+                    return false;
+                }
+                seen_use = true;
+            } else if Self::is_candidate_definition_ast(ast, n) {
+                seen_candidate_definiton = true;
+            } else if !OptimizeCalls::is_allowed_reference_ast(ast, n) {
+                return false;
+            }
+        }
+
+        seen_use && seen_candidate_definiton
+    }
+
     // port: OptimizeReturns#isCandidateDefinition
     fn is_candidate_definition(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let ast: &Ast = compiler;
+        Self::is_candidate_definition_ast(compiler, n)
+    }
+
+    fn is_candidate_definition_ast(ast: &Ast, n: NodeId) -> bool {
         let parent = n.get_parent(ast).unwrap();
         if parent.is_function(ast) && NodeUtil::is_function_declaration(ast, parent) {
             return true;
-        } else if ReferenceMap::is_simple_assignment_target(compiler, n) {
+        } else if ReferenceMap::is_simple_assignment_target_ast(ast, n) {
             if Self::is_candidate_function(ast, parent.get_last_child(ast).unwrap()) {
                 return true;
             }
@@ -280,28 +324,138 @@ impl CallGraphCompilerPass for OptimizeReturns {
         &mut self,
         compiler: &mut AbstractCompiler,
         _externs: NodeId,
-        _root: NodeId,
+        root: NodeId,
         definitions: &mut ReferenceMap,
     ) {
         // try-with-resources: the log is closed when dropped; finally: decisionsLog = null.
         let log_file =
             compiler.create_or_reopen_indexed_log("OptimizeReturns", "decisions.log", &[]);
+        let is_logging = log_file.is_logging();
         self.decisions_log = Some(log_file); // avoid passing the log file through a bunch of methods
         // Find all function nodes whose callers ignore the return values.
         let mut to_optimize: Vec<&Vec<NodeId>> = Vec::new();
 
-        // Find all the candidates before modifying the AST.
-        for (key, refs) in definitions.get_name_references() {
-            if self.is_candidate(compiler, key, refs) {
-                self.log(|| format!("name {key}\tremoving return value"));
-                to_optimize.push(refs);
-            }
-        }
+        let mode = optcalls_parallel_screen_mode();
+        let name_map = definitions.get_name_references();
+        let prop_map = definitions.get_prop_references();
+        let total_entries = name_map.len() + prop_map.len();
+        let root_chars = root_source_chars(&compiler.ast, root);
+        let threads = if mode == ParallelScreenMode::Off || is_logging || total_entries < 2 {
+            1
+        } else if mode == ParallelScreenMode::Verify {
+            parallel_thread_count(total_entries, 1, 8).max(2)
+        } else {
+            parallel_thread_count_for_chars(total_entries, 2048, root_chars, 500_000, 8)
+        };
 
-        for (key, refs) in definitions.get_prop_references() {
-            if self.is_candidate(compiler, key, refs) {
-                self.log(|| format!("property {key}\tremoving return value"));
-                to_optimize.push(refs);
+        // Find all the candidates before modifying the AST.
+        if threads >= 2 {
+            let chunk_size = (total_entries / (threads * 8)).clamp(64, 512);
+            let mut ranges: Vec<(bool, usize, usize)> =
+                Vec::with_capacity(total_entries.div_ceil(chunk_size) + 2);
+            let mut s = 0;
+            while s < name_map.len() {
+                let e = (s + chunk_size).min(name_map.len());
+                ranges.push((false, s, e));
+                s = e;
+            }
+            let mut s = 0;
+            while s < prop_map.len() {
+                let e = (s + chunk_size).min(prop_map.len());
+                ranges.push((true, s, e));
+                s = e;
+            }
+
+            let mut chunk_hits: Vec<Vec<usize>> = (0..ranges.len()).map(|_| Vec::new()).collect();
+            {
+                let ast: &Ast = &compiler.ast;
+                let coding_convention = compiler.get_coding_convention();
+                let batches = run_scoped_indexed(
+                    "closure-optreturns",
+                    threads,
+                    &ranges,
+                    |_, &(is_prop, start, end)| {
+                        let map = if is_prop { prop_map } else { name_map };
+                        let mut hits = Vec::new();
+                        for idx in start..end {
+                            let (key, refs) = map.get_index(idx).unwrap();
+                            if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                                hits.push(idx);
+                            }
+                        }
+                        (!hits.is_empty()).then_some(hits)
+                    },
+                );
+                for batch in batches {
+                    for (r_idx, hits) in batch {
+                        chunk_hits[r_idx] = hits;
+                    }
+                }
+            }
+
+            let mut par_name_indices: Vec<usize> = Vec::new();
+            let mut par_prop_indices: Vec<usize> = Vec::new();
+            for ((is_prop, _, _), hits) in ranges.iter().zip(chunk_hits) {
+                if *is_prop {
+                    par_prop_indices.extend(hits);
+                } else {
+                    par_name_indices.extend(hits);
+                }
+            }
+
+            if mode == ParallelScreenMode::Verify {
+                let ser_names: Vec<usize> = name_map
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (k, r))| self.is_candidate(compiler, k, r).then_some(i))
+                    .collect();
+                let ser_props: Vec<usize> = prop_map
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (k, r))| self.is_candidate(compiler, k, r).then_some(i))
+                    .collect();
+                assert_eq!(
+                    par_name_indices, ser_names,
+                    "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: OptimizeReturns names mismatch"
+                );
+                assert_eq!(
+                    par_prop_indices, ser_props,
+                    "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: OptimizeReturns props mismatch"
+                );
+            }
+
+            for idx in par_name_indices {
+                to_optimize.push(name_map.get_index(idx).unwrap().1);
+            }
+            for idx in par_prop_indices {
+                to_optimize.push(prop_map.get_index(idx).unwrap().1);
+            }
+        } else if !is_logging {
+            let ast: &Ast = &compiler.ast;
+            let coding_convention = compiler.get_coding_convention();
+            for (key, refs) in name_map {
+                if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                    to_optimize.push(refs);
+                }
+            }
+            for (key, refs) in prop_map {
+                if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                    to_optimize.push(refs);
+                }
+            }
+        } else {
+            for (key, refs) in name_map {
+                if self.is_candidate(compiler, key, refs) {
+                    self.log(|| format!("name {key}\tremoving return value"));
+                    to_optimize.push(refs);
+                }
+            }
+
+            for (key, refs) in prop_map {
+                if self.is_candidate(compiler, key, refs) {
+                    self.log(|| format!("property {key}\tremoving return value"));
+                    to_optimize.push(refs);
+                }
             }
         }
 

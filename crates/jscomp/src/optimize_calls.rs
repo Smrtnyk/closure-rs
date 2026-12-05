@@ -21,11 +21,14 @@
 //! `PureFunctionIdentifier`).
 
 use crate::abstract_compiler::AbstractCompiler;
+use crate::accessor_summary::AccessorSummary;
 use crate::coding_convention::CodingConvention;
 use crate::compiler_pass::CompilerPass;
 use crate::node_traversal::NodeTraversal;
 use crate::node_util::NodeUtil;
-use crate::parallel_parse::parallel_thread_count;
+use crate::parallel_parse::{
+    parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+};
 use crate::scope::ScopeId;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
@@ -35,6 +38,31 @@ use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+/// Rust-only (performance divergence): `CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=off|verify`
+/// (default `on`) controls parallel candidate screening in `OptimizeParameters` and
+/// `OptimizeReturns`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParallelScreenMode {
+    Off,
+    On,
+    Verify,
+}
+
+static OPTCALLS_PARALLEL_SCREEN_MODE: std::sync::LazyLock<ParallelScreenMode> =
+    std::sync::LazyLock::new(|| {
+        match std::env::var("CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN").as_deref() {
+            Ok("off") => ParallelScreenMode::Off,
+            Ok("verify") => ParallelScreenMode::Verify,
+            _ => ParallelScreenMode::On,
+        }
+    });
+
+#[inline]
+pub(crate) fn optcalls_parallel_screen_mode() -> ParallelScreenMode {
+    *OPTCALLS_PARALLEL_SCREEN_MODE
+}
 
 /// Java's `OptimizeCalls.CallGraphCompilerPass`. The compiler is passed explicitly
 /// (DESIGN.md section 6) instead of being a field of the pass.
@@ -147,7 +175,17 @@ impl OptimizeCalls {
     /// Returns whether the provided name may be a candidate for call optimizations.
     // port: OptimizeCalls#mayBeOptimizableName
     pub fn may_be_optimizable_name(compiler: &AbstractCompiler, name: &JsString) -> bool {
-        if compiler.get_coding_convention().is_exported_name(name) {
+        Self::may_be_optimizable_name_with_convention(compiler.get_coding_convention(), name)
+    }
+
+    /// Rust-only (performance divergence): `&dyn CodingConvention` variant of
+    /// [`Self::may_be_optimizable_name`] for read-only parallel candidate screening.
+    #[inline]
+    pub(crate) fn may_be_optimizable_name_with_convention(
+        coding_convention: &dyn CodingConvention,
+        name: &JsString,
+    ) -> bool {
+        if coding_convention.is_exported_name(name) {
             return false;
         }
 
@@ -166,11 +204,17 @@ impl OptimizeCalls {
     /// Returns whether the reference is a known non-aliasing reference.
     // port: OptimizeCalls#isAllowedReference
     pub fn is_allowed_reference(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let parent = n.get_parent(compiler).unwrap();
-        match parent.get_token(compiler) {
+        Self::is_allowed_reference_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of [`Self::is_allowed_reference`] for
+    /// read-only parallel candidate screening.
+    pub(crate) fn is_allowed_reference_ast(ast: &Ast, n: NodeId) -> bool {
+        let parent = n.get_parent(ast).unwrap();
+        match parent.get_token(ast) {
             Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
                 // inspecting the properties is allowed.
-                return parent.get_second_child(compiler) == Some(n);
+                return parent.get_second_child(ast) == Some(n);
             }
             Token::INSTANCEOF | Token::TYPEOF | Token::IN => {
                 return true;
@@ -178,12 +222,12 @@ impl OptimizeCalls {
             Token::GETELEM | Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::OPTCHAIN_GETELEM => {
                 // Calls escape the "this" value. a.foo() aliases "a" as "this" but general
                 // property references do not.
-                let grandparent = parent.get_parent(compiler);
-                if Some(n) == parent.get_first_child(compiler)
+                let grandparent = parent.get_parent(ast);
+                if Some(n) == parent.get_first_child(ast)
                     && grandparent.is_some_and(|grandparent| {
-                        grandparent.is_call(compiler)
-                            || grandparent.is_opt_chain_call(compiler)
-                            || grandparent.is_tagged_template_lit(compiler)
+                        grandparent.is_call(ast)
+                            || grandparent.is_opt_chain_call(ast)
+                            || grandparent.is_tagged_template_lit(ast)
                     })
                 {
                     return false; // `a.foo()` or `a?.foo()` or `a?.[foo]()` or `a.foo`bar``
@@ -191,19 +235,19 @@ impl OptimizeCalls {
                 return true;
             }
             Token::CLASS => {
-                if n.is_first_child_of(compiler, Some(parent)) {
+                if n.is_first_child_of(ast, Some(parent)) {
                     // class Name {
                     // this is a definition, not a read reference
                     return false;
                 } else {
                     // class SubClass extends Name {
                     check_state!(
-                        n.is_second_child_of(compiler, Some(parent)),
+                        n.is_second_child_of(ast, Some(parent)),
                         "%s",
-                        parent.to_string(compiler)
+                        parent.to_string(ast)
                     );
                     // find the constructor
-                    if NodeUtil::get_es6_class_constructor_member_function_def(compiler, parent)
+                    if NodeUtil::get_es6_class_constructor_member_function_def(ast, parent)
                         .is_none()
                     {
                         // The subclass has no explicit constructor, so `new SubClass()`
@@ -219,9 +263,7 @@ impl OptimizeCalls {
                 }
             }
             _ => {
-                if NodeUtil::is_name_declaration(compiler, Some(parent))
-                    && !n.has_children(compiler)
-                {
+                if NodeUtil::is_name_declaration(ast, Some(parent)) && !n.has_children(ast) {
                     // allow "let x;"
                     return true;
                 }
@@ -242,25 +284,45 @@ impl CompilerPass for OptimizeCalls {
             return;
         }
 
-        check_not_null!(compiler.get_accessor_summary());
+        let accessor_summary = check_not_null!(compiler.get_accessor_summary()).clone();
         check_not_null!(compiler.get_extern_properties());
 
         let mut references = ReferenceMap::new();
-        ReferenceMapBuilder::collect(
+        let collected_meta = ReferenceMapBuilder::collect(
             compiler,
             externs,
             root,
             self.consider_externs,
+            &accessor_summary,
             &mut references,
         );
-        Self::eliminate_accessors_from(compiler, &mut references);
+        if collected_meta.is_none() {
+            Self::eliminate_accessors_from(compiler, &mut references);
+        }
 
         for pass in &mut self.passes {
             pass.process(compiler, externs, root, &mut references);
         }
-        // Rust-only (performance divergence): kept to size the next run's lists (see
-        // `UnitReferenceCache::previous`).
-        compiler.optimize_calls_unit_cache.previous = Some(references);
+        // Rust-only (performance divergence): preserve the merged ReferenceMap + per-symbol
+        // metadata across runs when `!consider_externs` and no pass mutated the map directly, so
+        // subsequent runs reuse untouched symbols with zero re-merging or `Vec<NodeId>` copying.
+        if !self.consider_externs {
+            if let Some(meta) = collected_meta
+                && !references.mutated_by_pass
+            {
+                compiler.optimize_calls_unit_cache.prev_merged = Some(PrevMergedState {
+                    entries: meta.entries,
+                    accessor_summary: Some(accessor_summary),
+                    was_global_name: meta.is_global_name,
+                    was_not_accessor_prop: meta.is_not_accessor_prop,
+                    name_meta: meta.name_meta,
+                    prop_meta: meta.prop_meta,
+                    reference_map: references,
+                });
+            } else {
+                compiler.optimize_calls_unit_cache.prev_merged = None;
+            }
+        }
     }
 }
 
@@ -270,6 +332,9 @@ pub struct ReferenceMap {
     global_scope: Option<ScopeId>,
     names: IndexMap<JsString, Vec<NodeId>>,
     props: IndexMap<JsString, Vec<NodeId>>,
+    /// Rust-only (performance divergence): set when a `CallGraphCompilerPass` obtains mutable
+    /// access to `names`/`props` or inserts references directly, preventing incremental reuse.
+    mutated_by_pass: bool,
 }
 
 impl ReferenceMap {
@@ -285,11 +350,13 @@ impl ReferenceMap {
 
     // port: OptimizeCalls.ReferenceMap#addNameReference
     pub fn add_name_reference(&mut self, name: JsString, n: NodeId) {
+        self.mutated_by_pass = true;
         Self::add_reference(&mut self.names, name, n);
     }
 
     // port: OptimizeCalls.ReferenceMap#addPropReference
     pub fn add_prop_reference(&mut self, name: JsString, n: NodeId) {
+        self.mutated_by_pass = true;
         Self::add_reference(&mut self.props, name, n);
     }
 
@@ -311,12 +378,14 @@ impl ReferenceMap {
     /// Mutable access to the entries behind `getNameReferences()`: Java hands out the live
     /// `entrySet()` view, whose `ArrayList` values callers may modify.
     pub fn get_name_references_mut(&mut self) -> &mut IndexMap<JsString, Vec<NodeId>> {
+        self.mutated_by_pass = true;
         &mut self.names
     }
 
     /// Mutable access to the entries behind `getPropReferences()` (see
     /// [`ReferenceMap::get_name_references_mut`]).
     pub fn get_prop_references_mut(&mut self) -> &mut IndexMap<JsString, Vec<NodeId>> {
+        self.mutated_by_pass = true;
         &mut self.props
     }
 
@@ -330,9 +399,17 @@ impl ReferenceMap {
         compiler: &AbstractCompiler,
         definition_sites: &[NodeId],
     ) -> IndexMap<NodeId, Vec<NodeId>> {
+        Self::get_function_nodes_ast(compiler, definition_sites)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of [`Self::get_function_nodes`].
+    pub(crate) fn get_function_nodes_ast(
+        ast: &Ast,
+        definition_sites: &[NodeId],
+    ) -> IndexMap<NodeId, Vec<NodeId>> {
         let mut result: IndexMap<NodeId, Vec<NodeId>> = IndexMap::<_, _>::default();
         for &def in definition_sites {
-            let fns = Self::definition_function_nodes_for(compiler, def);
+            let fns = Self::definition_function_nodes_for_ast(ast, def);
             if !fns.is_empty() {
                 result.entry(def).or_default().extend(fns);
             }
@@ -340,112 +417,129 @@ impl ReferenceMap {
         result
     }
 
+    /// Rust-only (performance divergence): appends all function nodes defined by
+    /// `definition_sites` directly into `out` without allocating an intermediate `IndexMap`.
+    /// Every `NodeId` in a `ReferenceMap` entry is distinct, so the resulting order matches
+    /// `get_function_nodes(...).values().flatten()`.
+    pub(crate) fn collect_function_nodes_ast(
+        ast: &Ast,
+        definition_sites: &[NodeId],
+        out: &mut Vec<NodeId>,
+    ) {
+        out.clear();
+        for &def in definition_sites {
+            Self::push_definition_function_nodes_for_ast(ast, def, out);
+        }
+    }
+
     /// Collects potential definition FUNCTIONs associated with a method definition site.
     // port: OptimizeCalls.ReferenceMap#definitionFunctionNodesFor
     #[allow(clippy::collapsible_match)] // Retain Java control flow.
-    fn definition_function_nodes_for(
-        compiler: &AbstractCompiler,
+    fn definition_function_nodes_for_ast(ast: &Ast, definition_site: NodeId) -> Vec<NodeId> {
+        let mut fns = Vec::new();
+        Self::push_definition_function_nodes_for_ast(ast, definition_site, &mut fns);
+        fns
+    }
+
+    #[allow(clippy::collapsible_match)] // Retain Java control flow.
+    fn push_definition_function_nodes_for_ast(
+        ast: &Ast,
         definition_site: NodeId,
-    ) -> Vec<NodeId> {
-        if definition_site.is_getter_def(compiler) || definition_site.is_setter_def(compiler) {
+        fns: &mut Vec<NodeId>,
+    ) {
+        if definition_site.is_getter_def(ast) || definition_site.is_setter_def(ast) {
             // TODO(nickreid): Support getters and setters. Ignore them for now since they aren't
             // "called".
-            return Vec::new();
+            return;
         }
 
         // Ignore detached nodes.
-        let Some(parent) = definition_site.get_parent(compiler) else {
-            return Vec::new();
+        let Some(parent) = definition_site.get_parent(ast) else {
+            return;
         };
 
-        let mut fns = Vec::new();
-        match parent.get_token(compiler) {
+        match parent.get_token(ast) {
             Token::CLASS => {
-                if definition_site.is_first_child_of(compiler, Some(parent)) {
+                if definition_site.is_first_child_of(ast, Some(parent)) {
                     let constructor_fn_def =
-                        NodeUtil::get_es6_class_constructor_member_function_def(compiler, parent);
+                        NodeUtil::get_es6_class_constructor_member_function_def(ast, parent);
                     if let Some(constructor_fn_def) = constructor_fn_def {
-                        fns.push(constructor_fn_def.get_only_child(compiler));
+                        fns.push(constructor_fn_def.get_only_child(ast));
                     }
                 }
             }
             Token::FUNCTION => fns.push(parent),
             Token::CLASS_MEMBERS => {
-                if definition_site.is_member_function_def(compiler) {
-                    fns.push(definition_site.get_last_child(compiler).unwrap());
+                if definition_site.is_member_function_def(ast) {
+                    fns.push(definition_site.get_last_child(ast).unwrap());
                 } else {
                     check_argument!(
-                        definition_site.is_member_field_def(compiler),
+                        definition_site.is_member_field_def(ast),
                         "%s",
-                        definition_site.to_string(compiler)
+                        definition_site.to_string(ast)
                     );
-                    let value = definition_site.get_first_child(compiler);
+                    let value = definition_site.get_first_child(ast);
                     if let Some(value) = value {
-                        Self::add_value_function_nodes(compiler, &mut fns, value);
+                        Self::add_value_function_nodes_ast(ast, fns, value);
                     }
                 }
             }
             Token::OBJECTLIT => {
                 check_argument!(
-                    definition_site.is_string_key(compiler)
-                        || definition_site.is_member_function_def(compiler),
+                    definition_site.is_string_key(ast)
+                        || definition_site.is_member_function_def(ast),
                     "%s",
-                    definition_site.to_string(compiler)
+                    definition_site.to_string(ast)
                 );
-                Self::add_value_function_nodes(
-                    compiler,
-                    &mut fns,
-                    definition_site.get_last_child(compiler).unwrap(),
+                Self::add_value_function_nodes_ast(
+                    ast,
+                    fns,
+                    definition_site.get_last_child(ast).unwrap(),
                 );
             }
             Token::ASSIGN => {
                 // Only a candidate if the assign isn't consumed.
-                let target = parent.get_first_child(compiler).unwrap();
-                let value = parent.get_last_child(compiler).unwrap();
+                let target = parent.get_first_child(ast).unwrap();
+                let value = parent.get_last_child(ast).unwrap();
                 if definition_site == target {
-                    Self::add_value_function_nodes(compiler, &mut fns, value);
+                    Self::add_value_function_nodes_ast(ast, fns, value);
                 }
             }
             Token::CONST | Token::LET | Token::VAR => {
-                if definition_site.is_name(compiler) && definition_site.has_children(compiler) {
-                    Self::add_value_function_nodes(
-                        compiler,
-                        &mut fns,
-                        definition_site.get_first_child(compiler).unwrap(),
+                if definition_site.is_name(ast) && definition_site.has_children(ast) {
+                    Self::add_value_function_nodes_ast(
+                        ast,
+                        fns,
+                        definition_site.get_first_child(ast).unwrap(),
                     );
                 }
             }
             _ => {}
         }
-        fns
     }
 
     // port: OptimizeCalls.ReferenceMap#addValueFunctionNodes
-    fn add_value_function_nodes(compiler: &AbstractCompiler, fns: &mut Vec<NodeId>, n: NodeId) {
+    fn add_value_function_nodes_ast(ast: &Ast, fns: &mut Vec<NodeId>, n: NodeId) {
         // TODO(johnlenz): add member definitions
-        match n.get_token(compiler) {
+        match n.get_token(ast) {
             Token::CLASS => {
                 let constructor_fn_def =
-                    NodeUtil::get_es6_class_constructor_member_function_def(compiler, n);
+                    NodeUtil::get_es6_class_constructor_member_function_def(ast, n);
                 if let Some(constructor_fn_def) = constructor_fn_def {
-                    fns.push(constructor_fn_def.get_only_child(compiler));
+                    fns.push(constructor_fn_def.get_only_child(ast));
                 }
             }
             Token::FUNCTION => fns.push(n),
             Token::HOOK => {
-                Self::add_value_function_nodes(
-                    compiler,
-                    fns,
-                    n.get_second_child(compiler).unwrap(),
-                );
-                Self::add_value_function_nodes(compiler, fns, n.get_last_child(compiler).unwrap());
+                Self::add_value_function_nodes_ast(ast, fns, n.get_second_child(ast).unwrap());
+                Self::add_value_function_nodes_ast(ast, fns, n.get_last_child(ast).unwrap());
             }
             Token::OR | Token::AND | Token::COALESCE => {
-                Self::add_value_function_nodes(compiler, fns, n.get_first_child(compiler).unwrap());
-                Self::add_value_function_nodes(compiler, fns, n.get_last_child(compiler).unwrap());
+                Self::add_value_function_nodes_ast(ast, fns, n.get_first_child(ast).unwrap());
+                Self::add_value_function_nodes_ast(ast, fns, n.get_last_child(ast).unwrap());
             }
             Token::CAST | Token::COMMA => {
-                Self::add_value_function_nodes(compiler, fns, n.get_last_child(compiler).unwrap())
+                Self::add_value_function_nodes_ast(ast, fns, n.get_last_child(ast).unwrap())
             }
             _ => {
                 // do nothing.
@@ -461,88 +555,119 @@ impl ReferenceMap {
         compiler: &AbstractCompiler,
         n: NodeId,
     ) -> bool {
-        Self::is_call_target(compiler, n)
-            || Self::is_new_target(compiler, n)
-            || Self::is_opt_chain_call_target(compiler, n)
+        Self::is_normal_or_opt_chain_call_or_new_target_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of
+    /// [`Self::is_normal_or_opt_chain_call_or_new_target`].
+    #[inline]
+    pub(crate) fn is_normal_or_opt_chain_call_or_new_target_ast(ast: &Ast, n: NodeId) -> bool {
+        Self::is_call_target_ast(ast, n)
+            || Self::is_new_target_ast(ast, n)
+            || Self::is_opt_chain_call_target_ast(ast, n)
     }
 
     /// Whether the provided node acts as the target function in a call expression including
     /// .call expressions. For example, returns true for 'x' in 'x.call()'.
     // port: OptimizeCalls.ReferenceMap#isCallTarget
     pub fn is_call_target(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let parent = n.get_parent(compiler).unwrap();
-        if parent.is_call(compiler) && n.is_first_child_of(compiler, Some(parent)) {
+        Self::is_call_target_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of [`Self::is_call_target`].
+    #[inline]
+    pub(crate) fn is_call_target_ast(ast: &Ast, n: NodeId) -> bool {
+        let parent = n.get_parent(ast).unwrap();
+        if parent.is_call(ast) && n.is_first_child_of(ast, Some(parent)) {
             return true;
         }
 
         // Java dereferences grandParent only once parent.isGetProp() holds: a detached
         // parent (no grandparent) answers false.
-        let grand_parent = parent.get_parent(compiler);
-        parent.is_get_prop(compiler)
-            && grand_parent.unwrap().is_call(compiler)
-            && parent.is_first_child_of(compiler, grand_parent)
-            && parent.get_string_ref(compiler) == "call"
+        let grand_parent = parent.get_parent(ast);
+        parent.is_get_prop(ast)
+            && grand_parent.unwrap().is_call(ast)
+            && parent.is_first_child_of(ast, grand_parent)
+            && parent.get_string_ref(ast) == "call"
     }
 
     /// Whether the provided node acts as the target function in an optional chain call
     /// expression including .call expressions. For example, returns true for 'x' in 'x?.call()'.
     // port: OptimizeCalls.ReferenceMap#isOptChainCallTarget
     pub fn is_opt_chain_call_target(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let parent = n.get_parent(compiler).unwrap();
-        if parent.is_opt_chain_call(compiler) && n.is_first_child_of(compiler, Some(parent)) {
+        Self::is_opt_chain_call_target_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of [`Self::is_opt_chain_call_target`].
+    #[inline]
+    pub(crate) fn is_opt_chain_call_target_ast(ast: &Ast, n: NodeId) -> bool {
+        let parent = n.get_parent(ast).unwrap();
+        if parent.is_opt_chain_call(ast) && n.is_first_child_of(ast, Some(parent)) {
             return true;
         }
 
         // As isCallTarget: grandParent is dereferenced only after parent.isOptChainGetProp().
-        let grand_parent = parent.get_parent(compiler);
-        parent.is_opt_chain_get_prop(compiler)
-            && grand_parent.unwrap().is_opt_chain_call(compiler)
-            && parent.is_first_child_of(compiler, grand_parent)
-            && parent.get_string_ref(compiler) == "call"
+        let grand_parent = parent.get_parent(ast);
+        parent.is_opt_chain_get_prop(ast)
+            && grand_parent.unwrap().is_opt_chain_call(ast)
+            && parent.is_first_child_of(ast, grand_parent)
+            && parent.get_string_ref(ast) == "call"
     }
 
     /// Whether the provided node acts as the target function in a new expression.
     // port: OptimizeCalls.ReferenceMap#isNewTarget
     pub fn is_new_target(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let parent = n.get_parent(compiler).unwrap();
-        parent.is_new(compiler) && parent.get_first_child(compiler) == Some(n)
+        Self::is_new_target_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of [`Self::is_new_target`].
+    #[inline]
+    pub(crate) fn is_new_target_ast(ast: &Ast, n: NodeId) -> bool {
+        let parent = n.get_parent(ast).unwrap();
+        parent.is_new(ast) && parent.get_first_child(ast) == Some(n)
     }
 
     /// Finds the associated call node for a node for which isNormalOrOptChainCallOrNewTarget
     /// returns true.
     // port: OptimizeCalls.ReferenceMap#getCallOrNewNodeForTarget
     pub fn get_call_or_new_node_for_target(compiler: &AbstractCompiler, n: NodeId) -> NodeId {
-        let mut maybe_call = n.get_parent(compiler).unwrap();
+        Self::get_call_or_new_node_for_target_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of
+    /// [`Self::get_call_or_new_node_for_target`].
+    pub(crate) fn get_call_or_new_node_for_target_ast(ast: &Ast, n: NodeId) -> NodeId {
+        let mut maybe_call = n.get_parent(ast).unwrap();
         check_state!(
-            n.is_first_child_of(compiler, Some(maybe_call)),
+            n.is_first_child_of(ast, Some(maybe_call)),
             "%s\n\n%s",
-            maybe_call.to_string(compiler),
-            n.to_string(compiler)
+            maybe_call.to_string(ast),
+            n.to_string(ast)
         );
 
-        if NodeUtil::is_call_or_new(compiler, maybe_call) {
+        if NodeUtil::is_call_or_new(ast, maybe_call) {
             // e.g. `n` input param is the `a` in `a()` or `a?.()`
             maybe_call
         } else {
             // e.g. `n` input param is the `a` in `a.b()` or `a?.b()`.
             let child = maybe_call;
-            maybe_call = child.get_parent(compiler).unwrap();
+            maybe_call = child.get_parent(ast).unwrap();
 
             check_state!(
-                NodeUtil::is_normal_or_opt_chain_get_prop(compiler, child),
+                NodeUtil::is_normal_or_opt_chain_get_prop(ast, child),
                 "%s",
-                child.to_string(compiler)
+                child.to_string(ast)
             );
             check_state!(
-                NodeUtil::is_normal_or_opt_chain_call(compiler, maybe_call),
+                NodeUtil::is_normal_or_opt_chain_call(ast, maybe_call),
                 "%s",
-                maybe_call.to_string(compiler)
+                maybe_call.to_string(ast)
             );
             check_state!(
-                child.is_first_child_of(compiler, Some(maybe_call)),
+                child.is_first_child_of(ast, Some(maybe_call)),
                 "%s\n\n%s",
-                maybe_call.to_string(compiler),
-                child.to_string(compiler)
+                maybe_call.to_string(ast),
+                child.to_string(ast)
             );
 
             maybe_call
@@ -557,7 +682,17 @@ impl ReferenceMap {
         compiler: &AbstractCompiler,
         n: NodeId,
     ) -> Option<NodeId> {
-        Self::get_argument_for_call_or_new_or_dot_call(compiler, n, 0)
+        Self::get_argument_for_call_or_new_or_dot_call_ast(compiler, n, 0)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of
+    /// [`Self::get_first_argument_for_call_or_new_or_dot_call`].
+    #[inline]
+    pub(crate) fn get_first_argument_for_call_or_new_or_dot_call_ast(
+        ast: &Ast,
+        n: NodeId,
+    ) -> Option<NodeId> {
+        Self::get_argument_for_call_or_new_or_dot_call_ast(ast, n, 0)
     }
 
     /// Finds the call argument node matching the parameter at the specified index of the called
@@ -569,30 +704,41 @@ impl ReferenceMap {
         n: NodeId,
         index: i32,
     ) -> Option<NodeId> {
+        Self::get_argument_for_call_or_new_or_dot_call_ast(compiler, n, index)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of
+    /// [`Self::get_argument_for_call_or_new_or_dot_call`].
+    pub(crate) fn get_argument_for_call_or_new_or_dot_call_ast(
+        ast: &Ast,
+        n: NodeId,
+        index: i32,
+    ) -> Option<NodeId> {
         let mut adjusted_index = index;
-        let mut parent = n.get_parent(compiler).unwrap();
-        if !(parent.is_call(compiler)
-            || parent.is_opt_chain_call(compiler)
-            || parent.is_new(compiler))
-        {
-            parent = parent.get_parent(compiler).unwrap();
-            if NodeUtil::is_function_object_call(compiler, parent) {
+        let mut parent = n.get_parent(ast).unwrap();
+        if !(parent.is_call(ast) || parent.is_opt_chain_call(ast) || parent.is_new(ast)) {
+            parent = parent.get_parent(ast).unwrap();
+            if NodeUtil::is_function_object_call(ast, parent) {
                 adjusted_index += 1;
             }
         }
-        NodeUtil::get_argument_for_call_or_new(compiler, parent, adjusted_index)
+        NodeUtil::get_argument_for_call_or_new(ast, parent, adjusted_index)
     }
 
     // port: OptimizeCalls.ReferenceMap#isSimpleAssignmentTarget
     pub fn is_simple_assignment_target(compiler: &AbstractCompiler, n: NodeId) -> bool {
-        let parent = n.get_parent(compiler).unwrap();
+        Self::is_simple_assignment_target_ast(compiler, n)
+    }
+
+    /// Rust-only (performance divergence): `&Ast` variant of
+    /// [`Self::is_simple_assignment_target`].
+    #[inline]
+    pub(crate) fn is_simple_assignment_target_ast(ast: &Ast, n: NodeId) -> bool {
+        let parent = n.get_parent(ast).unwrap();
         // `ref = value;`
-        parent.is_assign(compiler)
-            && n.is_first_child_of(compiler, Some(parent))
-            && parent
-                .get_parent(compiler)
-                .unwrap()
-                .is_expr_result(compiler)
+        parent.is_assign(ast)
+            && n.is_first_child_of(ast, Some(parent))
+            && parent.get_parent(ast).unwrap().is_expr_result(ast)
     }
 }
 
@@ -619,11 +765,132 @@ impl SmallRefList {
     }
 }
 
+/// Rust-only (performance divergence): persistent string-to-`u32` symbol table stored inside
+/// `UnitReferenceCache` so cached units store compact `(u32, u32, u32)` entries and merging uses
+/// dense `u32` IDs with zero `JsString` cloning or hashing.
+#[derive(Default)]
+struct SymbolUniverse {
+    strings: Vec<JsString>,
+    to_id: LookupMap<JsString, u32>,
+}
+
+impl SymbolUniverse {
+    #[inline]
+    fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    #[inline]
+    fn get_id(&self, s: &JsString) -> Option<u32> {
+        self.to_id.get(s).copied()
+    }
+
+    #[inline]
+    fn intern_owned(&mut self, s: JsString) -> u32 {
+        if let Some(&id) = self.to_id.get(&s) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(s.clone());
+        self.to_id.insert(s, id);
+        id
+    }
+
+    #[inline]
+    fn get_str(&self, id: u32) -> &JsString {
+        &self.strings[id as usize]
+    }
+}
+
+/// High bit tagging a worker-local symbol ID not yet interned into the shared `SymbolUniverse`.
+const LOCAL_SYM_BIT: u32 = 1 << 31;
+
+/// Rust-only (performance divergence): per-worker scratch recorder grouping each unit's references
+/// in exact first-seen order via a compact L1-resident `LookupMap<&'a JsString, u32>` (borrowing
+/// directly from `&'a Ast` with zero cloning), then resolving each unique spelling ONCE per unit
+/// into persistent `u32` IDs (`SymbolUniverse` + one worker-local table).
+struct SymRecorder<'a, 'u> {
+    shared: &'u SymbolUniverse,
+    local_strings: Vec<JsString>,
+    local_to_id: LookupMap<JsString, u32>,
+    unit_pos: LookupMap<&'a JsString, u32>,
+    unit_keys: Vec<(&'a JsString, SmallRefList)>,
+}
+
+impl<'a, 'u> SymRecorder<'a, 'u> {
+    fn new(shared: &'u SymbolUniverse) -> Self {
+        Self {
+            shared,
+            local_strings: Vec::new(),
+            local_to_id: LookupMap::default(),
+            unit_pos: LookupMap::with_capacity(64),
+            unit_keys: Vec::with_capacity(64),
+        }
+    }
+
+    fn start_unit(&mut self, key_cap: usize) {
+        self.unit_keys.clear();
+        self.unit_pos.clear();
+        if self.unit_keys.capacity() < key_cap {
+            self.unit_keys.reserve(key_cap - self.unit_keys.len());
+        }
+        if self.unit_pos.capacity() < key_cap {
+            self.unit_pos.reserve(key_cap);
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, name: &'a JsString, node: NodeId) {
+        if let Some(&pos) = self.unit_pos.get(name) {
+            self.unit_keys[pos as usize].1.push(node);
+        } else {
+            let pos = self.unit_keys.len() as u32;
+            self.unit_pos.insert(name, pos);
+            self.unit_keys.push((name, SmallRefList::One(node)));
+        }
+    }
+
+    fn finish_unit(&mut self) -> GroupedSymRefs {
+        if self.unit_keys.is_empty() {
+            return GroupedSymRefs::default();
+        }
+        let total_nodes: usize = self.unit_keys.iter().map(|(_, v)| v.len()).sum();
+        let mut keys = Vec::with_capacity(self.unit_keys.len());
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let shared_nonempty = !self.shared.strings.is_empty();
+        for (name, v) in self.unit_keys.drain(..) {
+            let tagged_id = if shared_nonempty && let Some(id) = self.shared.get_id(name) {
+                id
+            } else if !self.local_strings.is_empty()
+                && let Some(&local_id) = self.local_to_id.get(name)
+            {
+                LOCAL_SYM_BIT | local_id
+            } else {
+                let local_id = self.local_strings.len() as u32;
+                self.local_strings.push(name.clone());
+                self.local_to_id.insert(name.clone(), local_id);
+                LOCAL_SYM_BIT | local_id
+            };
+            let start = nodes.len() as u32;
+            match v {
+                SmallRefList::One(n) => nodes.push(n),
+                SmallRefList::Many(v) => nodes.extend_from_slice(&v),
+            }
+            let end = nodes.len() as u32;
+            keys.push((tagged_id, start, end));
+        }
+        GroupedSymRefs {
+            keys: keys.into_boxed_slice(),
+            nodes: nodes.into_boxed_slice(),
+        }
+    }
+}
+
 /// Rust-only (performance divergence): direct read-only `&Ast` walker for
 /// `ReferenceMapBuildingCallback`. Only builds `global_scope` (reusing `SyntacticScopeCache`,
 /// avoiding creating local scopes across the whole AST) and fans out independent script chunks
 /// across worker threads on large multi-script inputs while merging in exact AST order.
-struct ReferenceMapBuilder<'a> {
+struct ReferenceMapBuilder<'a, 'b, 'u> {
     ast: &'a Ast,
     coding_convention: &'a dyn CodingConvention,
     extern_props: &'a IndexSet<JsString>,
@@ -635,10 +902,9 @@ struct ReferenceMapBuilder<'a> {
     names: IndexMap<JsString, Vec<NodeId>>,
     props: IndexMap<JsString, Vec<NodeId>>,
     /// Rust-only (performance divergence): when set, the references of the walked unit are
-    /// recorded here, names before the global-name filter (`UnitReferenceCache`).
-    recording: Option<UnitReferences>,
-    rec_names: IndexMap<JsString, SmallRefList>,
-    rec_props: IndexMap<JsString, SmallRefList>,
+    /// recorded here using persistent `u32` symbol IDs (`UnitReferenceCache`).
+    rec_names: Option<&'b mut SymRecorder<'a, 'u>>,
+    rec_props: Option<&'b mut SymRecorder<'a, 'u>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -658,40 +924,23 @@ static UNIT_CACHE_MODE: std::sync::LazyLock<UnitCacheMode> = std::sync::LazyLock
     }
 });
 
-/// Rust-only (performance divergence): what the walk of one top-level unit (a statement of a
-/// script, or a whole script) contributes to the reference map, with what it read beyond the
-/// tree's structure. Java walks the whole program in every `OptimizeCalls` run; the optimization
-/// loop runs it several times, and most statements are unchanged in between.
-/// Rust-only (performance divergence): references grouped by distinct spelling in exact first-seen
-/// order within a unit, stored as two flat boxed slices (`keys` + `nodes`). Merging a unit into
-/// the run's `ReferenceMap` probes each distinct name once per unit and appends its slice with
-/// `extend_from_slice`, preserving exact `IndexMap` key insertion order and `Vec<NodeId>` order.
+/// Rust-only (performance divergence): references grouped by persistent `u32` symbol ID in exact
+/// first-seen order within a unit, stored as two flat boxed slices (`keys` + `nodes`).
 #[derive(Default, PartialEq)]
-struct GroupedRefs {
-    keys: Box<[(JsString, u32, u32)]>,
+struct GroupedSymRefs {
+    keys: Box<[(u32, u32, u32)]>,
     nodes: Box<[NodeId]>,
 }
 
-impl GroupedRefs {
-    fn drain_small_map(map: &mut IndexMap<JsString, SmallRefList>) -> Self {
-        if map.is_empty() {
-            return Self::default();
+impl GroupedSymRefs {
+    fn remap_local(&mut self, remap: &[u32]) {
+        if remap.is_empty() {
+            return;
         }
-        let total_nodes: usize = map.values().map(SmallRefList::len).sum();
-        let mut keys = Vec::with_capacity(map.len());
-        let mut nodes = Vec::with_capacity(total_nodes);
-        for (k, v) in map.drain(..) {
-            let start = nodes.len() as u32;
-            match v {
-                SmallRefList::One(n) => nodes.push(n),
-                SmallRefList::Many(v) => nodes.extend_from_slice(&v),
+        for (id, _, _) in &mut self.keys {
+            if (*id & LOCAL_SYM_BIT) != 0 {
+                *id = remap[(*id & !LOCAL_SYM_BIT) as usize];
             }
-            let end = nodes.len() as u32;
-            keys.push((k, start, end));
-        }
-        Self {
-            keys: keys.into_boxed_slice(),
-            nodes: nodes.into_boxed_slice(),
         }
     }
 }
@@ -702,11 +951,14 @@ const SUB_IIFE_CHUNK_STMTS: usize = 48;
 
 /// Rust-only (performance divergence): a unit of AST nodes walked together in `OptimizeCalls`
 /// (a chunk of consecutive top-level script statements, a body-statement chunk of a split giant
-/// top-level IIFE / UMD factory, or a whole script/root).
+/// top-level IIFE / UMD factory, a `visit_only` wrapper node, or a whole script/root).
 struct OptCallUnit {
     script: Option<NodeId>,
     parent: Option<NodeId>,
     nodes: Vec<NodeId>,
+    /// When true, only `visit(n, token)` is called on each node without recursing into children
+    /// (used for `GETPROP(fn, "call"|"apply")` and `VAR/LET/CONST` `NAME` wrappers of split IIFEs).
+    visit_only: bool,
 }
 
 fn is_splittable_iife_function(ast: &Ast, f: NodeId) -> bool {
@@ -726,7 +978,14 @@ fn is_splittable_iife_function(ast: &Ast, f: NodeId) -> bool {
         .is_some()
 }
 
-fn push_split_iife_function(ast: &Ast, script: NodeId, f: NodeId, units: &mut Vec<OptCallUnit>) {
+fn push_split_iife_function(
+    ast: &Ast,
+    coding_convention: &dyn CodingConvention,
+    script: NodeId,
+    f: NodeId,
+    units: &mut Vec<OptCallUnit>,
+    depth: u8,
+) {
     let fn_name = f.get_first_child(ast).unwrap();
     let params = fn_name.get_next(ast).unwrap();
     let body = params.get_next(ast).unwrap();
@@ -734,41 +993,50 @@ fn push_split_iife_function(ast: &Ast, script: NodeId, f: NodeId, units: &mut Ve
         script: Some(script),
         parent: Some(f),
         nodes: vec![fn_name, params],
+        visit_only: false,
     });
     let mut chunk: Vec<NodeId> = Vec::new();
     let mut chunk_chars = 0usize;
-    let mut st = body.get_first_child(ast);
-    while let Some(stmt) = st {
-        let len = stmt.get_length(ast).max(0) as usize;
-        if !chunk.is_empty()
-            && (chunk.len() >= SUB_IIFE_CHUNK_STMTS || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
-        {
+    let flush_chunk = |units: &mut Vec<OptCallUnit>, chunk: &mut Vec<NodeId>, chars: &mut usize| {
+        if !chunk.is_empty() {
             units.push(OptCallUnit {
                 script: Some(script),
                 parent: Some(body),
-                nodes: std::mem::take(&mut chunk),
+                nodes: std::mem::take(chunk),
+                visit_only: false,
             });
-            chunk_chars = 0;
+            *chars = 0;
+        }
+    };
+    let mut st = body.get_first_child(ast);
+    while let Some(stmt) = st {
+        let len = stmt.get_length(ast).max(0) as usize;
+        if depth < 2 && len >= SUB_IIFE_SPLIT_CHARS {
+            let before_len = units.len();
+            if try_push_split_top_level_iife(ast, coding_convention, script, stmt, units, depth + 1)
+            {
+                if !chunk.is_empty() {
+                    let split_tail = units.split_off(before_len);
+                    flush_chunk(units, &mut chunk, &mut chunk_chars);
+                    units.extend(split_tail);
+                }
+                st = stmt.get_next(ast);
+                continue;
+            }
+        }
+        if !chunk.is_empty()
+            && (chunk.len() >= SUB_IIFE_CHUNK_STMTS || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
+        {
+            flush_chunk(units, &mut chunk, &mut chunk_chars);
         }
         chunk.push(stmt);
         chunk_chars += len;
         if chunk_chars >= SUB_IIFE_CHUNK_CHARS {
-            units.push(OptCallUnit {
-                script: Some(script),
-                parent: Some(body),
-                nodes: std::mem::take(&mut chunk),
-            });
-            chunk_chars = 0;
+            flush_chunk(units, &mut chunk, &mut chunk_chars);
         }
         st = stmt.get_next(ast);
     }
-    if !chunk.is_empty() {
-        units.push(OptCallUnit {
-            script: Some(script),
-            parent: Some(body),
-            nodes: chunk,
-        });
-    }
+    flush_chunk(units, &mut chunk, &mut chunk_chars);
 }
 
 fn try_push_split_top_level_iife(
@@ -777,13 +1045,30 @@ fn try_push_split_top_level_iife(
     script: NodeId,
     stmt: NodeId,
     units: &mut Vec<OptCallUnit>,
+    depth: u8,
 ) -> bool {
-    if !stmt.is_expr_result(ast) {
-        return false;
-    }
-    let Some(mut cur) = stmt.get_first_child(ast) else {
-        return false;
+    let (mut cur, decl_name) = match stmt.get_token(ast) {
+        Token::EXPR_RESULT => {
+            let Some(expr) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            (expr, None)
+        }
+        Token::VAR | Token::LET | Token::CONST => {
+            let Some(name) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            if name.get_next(ast).is_some() || !name.is_name(ast) {
+                return false;
+            }
+            let Some(init) = name.get_first_child(ast) else {
+                return false;
+            };
+            (init, Some(name))
+        }
+        _ => return false,
     };
+    let mut assign_lhs: Option<(NodeId, NodeId)> = None;
     for _ in 0..3 {
         match cur.get_token(ast) {
             Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
@@ -791,6 +1076,16 @@ fn try_push_split_top_level_iife(
                     return false;
                 };
                 cur = child;
+            }
+            Token::ASSIGN if assign_lhs.is_none() => {
+                let Some(lhs) = cur.get_first_child(ast) else {
+                    return false;
+                };
+                let Some(rhs) = cur.get_last_child(ast) else {
+                    return false;
+                };
+                assign_lhs = Some((cur, lhs));
+                cur = rhs;
             }
             Token::CALL | Token::OPTCHAIN_CALL => break,
             _ => return false,
@@ -806,11 +1101,26 @@ fn try_push_split_top_level_iife(
     if cur.is_call(ast) && coding_convention.is_property_rename_function(ast, callee) {
         return false;
     }
-    // Only split direct `FUNCTION` callees (not `GETPROP(fn, "call")`, whose `visit(GETPROP)`
-    // records `"call"`) or giant `FUNCTION` arguments (e.g. UMD factories).
-    let split_callee = callee.is_function(ast) && is_splittable_iife_function(ast, callee);
+    // Check direct `FUNCTION` callee, `GETPROP(fn, "call"|"apply")` callee, or giant `FUNCTION`
+    // arguments (e.g. UMD factories).
+    let (callee_split_fn, callee_visit_prop) =
+        if callee.is_function(ast) && is_splittable_iife_function(ast, callee) {
+            (Some(callee), None)
+        } else if (callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast))
+            && {
+                let prop = callee.get_string_ref(ast);
+                prop == "call" || prop == "apply"
+            }
+            && let Some(recv) = callee.get_first_child(ast)
+            && recv.is_function(ast)
+            && is_splittable_iife_function(ast, recv)
+        {
+            (Some(recv), Some(callee))
+        } else {
+            (None, None)
+        };
     let mut any_split_arg = false;
-    if !split_callee {
+    if callee_split_fn.is_none() {
         let mut arg = callee.get_next(ast);
         while let Some(a) = arg {
             if a.is_function(ast) && is_splittable_iife_function(ast, a) {
@@ -820,105 +1130,141 @@ fn try_push_split_top_level_iife(
             arg = a.get_next(ast);
         }
     }
-    if !split_callee && !any_split_arg {
+    if callee_split_fn.is_none() && !any_split_arg {
         return false;
     }
-    if split_callee {
-        push_split_iife_function(ast, script, callee, units);
+    if let Some((assign_node, lhs)) = assign_lhs {
+        units.push(OptCallUnit {
+            script: Some(script),
+            parent: Some(assign_node),
+            nodes: vec![lhs],
+            visit_only: false,
+        });
+    }
+    if let Some(fn_node) = callee_split_fn {
+        push_split_iife_function(ast, coding_convention, script, fn_node, units, depth);
+        if let Some(prop_node) = callee_visit_prop {
+            units.push(OptCallUnit {
+                script: Some(script),
+                parent: Some(cur),
+                nodes: vec![prop_node],
+                visit_only: true,
+            });
+        }
     } else {
         units.push(OptCallUnit {
             script: Some(script),
             parent: Some(cur),
             nodes: vec![callee],
+            visit_only: false,
         });
     }
     let mut arg = callee.get_next(ast);
     while let Some(a) = arg {
         if a.is_function(ast) && is_splittable_iife_function(ast, a) {
-            push_split_iife_function(ast, script, a, units);
+            push_split_iife_function(ast, coding_convention, script, a, units, depth);
         } else {
             units.push(OptCallUnit {
                 script: Some(script),
                 parent: Some(cur),
                 nodes: vec![a],
+                visit_only: false,
             });
         }
         arg = a.get_next(ast);
     }
+    if let Some(name_node) = decl_name {
+        units.push(OptCallUnit {
+            script: Some(script),
+            parent: Some(stmt),
+            nodes: vec![name_node],
+            visit_only: true,
+        });
+    }
     true
 }
 
-#[derive(Default, PartialEq)]
+#[derive(PartialEq)]
 struct UnitReferences {
     /// The unit's script argument of the walk.
     script: Option<NodeId>,
     /// The parent of the unit's root nodes when recorded.
     parent: Option<NodeId>,
+    /// Whether this unit recorded only `visit(n)` without descending into children.
+    visit_only: bool,
+    /// Generation of `UnitReferenceCache::tracked_global_names` used to filter `names`.
+    global_gen: u32,
     /// For multi-node chunks (`nodes.len() > 1`), `nodes[1..]` so insertions/removals/reorderings
     /// invalidate the chunk.
-    extra_nodes: Option<Box<[NodeId]>>,
-    /// The unit root nodes and every function in them, with the change stamp of each
-    /// (`SyntacticScopeCache::cached_subtree_stamp`): a change anywhere in the unit advances one
-    /// of them (a function is a change scope of its own; a function added later changes the
-    /// change scope it is added to).
-    stamps: Vec<(NodeId, u32)>,
-    /// `maybe_add_name_reference(name_node, n)` grouped by spelling, before the global-name filter.
-    names: GroupedRefs,
-    /// `maybe_add_prop_reference` calls that passed the extern-property filter, grouped by spelling.
-    props: GroupedRefs,
+    extra_nodes: Option<Arc<[NodeId]>>,
+    /// Deep structural change stamp per root node in `unit.nodes`
+    /// (`recorded_deep_stamp(n)` checked via `structural_eq`). A structural change anywhere inside
+    /// the unit (including any nested function) advances the deep stamp of its root node in O(1).
+    stamps: Arc<[(NodeId, crate::syntactic_scope_cache::DeepFunctionStamp)]>,
+    /// `maybe_add_name_reference(name_node, n)` filtered by `tracked_global_names` as of
+    /// `global_gen`, grouped by persistent `name_universe` ID.
+    names: GroupedSymRefs,
+    /// `maybe_add_prop_reference` calls that passed the extern-property filter, grouped by
+    /// persistent `prop_universe` ID. Shared via `Arc` so a names-only refresh reuses `props`
+    /// with zero copying and preserves `Arc::ptr_eq` for incremental prop merging.
+    props: Arc<GroupedSymRefs>,
     /// Every `is_quoted_string_key` read and its result (a property, not the structure).
-    quoted: Vec<(NodeId, bool)>,
+    quoted: Arc<[(NodeId, bool)]>,
 }
 
-/// Rust-only (performance divergence): the references of the top-level units of the last
-/// `OptimizeCalls` walk that ignored the externs, by unit node (see `UnitReferences`).
-#[derive(Default)]
+/// Rust-only (performance divergence): merged `ReferenceMap` plus per-symbol `(sym_id, first_unit,
+/// first_key)` metadata preserved from the previous `!consider_externs` run so Runs 2–4 reuse
+/// untouched symbols with zero re-merging or `Vec<NodeId>` copying.
+struct PrevMergedState {
+    entries: Vec<Arc<UnitReferences>>,
+    accessor_summary: Option<Arc<AccessorSummary>>,
+    was_global_name: Vec<bool>,
+    was_not_accessor_prop: Vec<bool>,
+    name_meta: Vec<(u32, u32, u32)>,
+    prop_meta: Vec<(u32, u32, u32)>,
+    reference_map: ReferenceMap,
+}
+
+/// Metadata returned by `collect_with_unit_cache` to `OptimizeCalls::process` so the resulting
+/// `ReferenceMap` can be stashed back into `UnitReferenceCache::prev_merged` if untouched by passes.
+struct CollectedMeta {
+    entries: Vec<Arc<UnitReferences>>,
+    is_global_name: Vec<bool>,
+    is_not_accessor_prop: Vec<bool>,
+    name_meta: Vec<(u32, u32, u32)>,
+    prop_meta: Vec<(u32, u32, u32)>,
+}
+
+/// Rust-only (performance divergence): persistent symbol interners, per-unit cached references,
+/// and previous merged `ReferenceMap` state across `OptimizeCalls` runs that ignore externs.
 pub(crate) struct UnitReferenceCache {
     /// The extern-property set the props were filtered with (None: none was set).
-    extern_props: Option<std::sync::Arc<IndexSet<JsString>>>,
-    units: LookupMap<NodeId, std::sync::Arc<UnitReferences>>,
-    /// Rust-only (performance divergence): the reference map of the last run, whose list of a
-    /// name sizes that name's list in the next run (a list that grows by doubling copies itself
-    /// each time; most lists change little between runs). Only capacity depends on it.
-    previous: Option<ReferenceMap>,
+    extern_props: Option<Arc<IndexSet<JsString>>>,
+    /// Monotonically growing superset of non-extern global names ever seen across runs so local
+    /// variable names are rejected in 2 cycles by `tracked_global_bloom` and never interned.
+    tracked_global_names: LookupSet<JsString>,
+    tracked_global_bloom: [u64; 64],
+    tracked_global_gen: u32,
+    /// Persistent name string -> `u32` ID interner (only tracked global names).
+    name_universe: SymbolUniverse,
+    /// Persistent prop string -> `u32` ID interner.
+    prop_universe: SymbolUniverse,
+    units: LookupMap<NodeId, Arc<UnitReferences>>,
+    /// Merged state from the last run, reused directly for symbols untouched by stale units.
+    prev_merged: Option<PrevMergedState>,
 }
 
-/// `ReferenceMap::add_reference` for a pre-grouped slice of `NodeId`s, sized from `previous` and
-/// borrowing `name` on occupied entries without cloning `JsString`.
-#[inline]
-fn add_references_sized(
-    data: &mut IndexMap<JsString, Vec<NodeId>>,
-    previous: Option<&IndexMap<JsString, Vec<NodeId>>>,
-    name: &JsString,
-    slice: &[NodeId],
-) {
-    if let Some(refs) = data.get_mut(name) {
-        refs.extend_from_slice(slice);
-    } else {
-        let size = previous.and_then(|p| p.get(name)).map_or(0, Vec::len);
-        let mut refs = Vec::with_capacity(size.max(slice.len()).max(4));
-        refs.extend_from_slice(slice);
-        data.insert(name.clone(), refs);
-    }
-}
-
-/// Appends a pre-built bucket's `(JsString, Vec<NodeId>)` entries into `dest` in exact order,
-/// sizing newly inserted vectors from `previous` to avoid repeated reallocations.
-fn merge_bucket_map(
-    dest: &mut IndexMap<JsString, Vec<NodeId>>,
-    previous: Option<&IndexMap<JsString, Vec<NodeId>>>,
-    bucket: IndexMap<JsString, Vec<NodeId>>,
-) {
-    for (k, mut v) in bucket {
-        if let Some(existing) = dest.get_mut(&k) {
-            existing.extend_from_slice(&v);
-        } else {
-            if let Some(prev_len) = previous.and_then(|p| p.get(&k)).map(Vec::len)
-                && v.capacity() < prev_len
-            {
-                v.reserve(prev_len - v.len());
-            }
-            dest.insert(k, v);
+impl Default for UnitReferenceCache {
+    fn default() -> Self {
+        Self {
+            extern_props: None,
+            tracked_global_names: LookupSet::default(),
+            tracked_global_bloom: [0u64; 64],
+            tracked_global_gen: 0,
+            name_universe: SymbolUniverse::default(),
+            prop_universe: SymbolUniverse::default(),
+            units: LookupMap::default(),
+            prev_merged: None,
         }
     }
 }
@@ -927,23 +1273,502 @@ impl UnitReferences {
     /// Whether nothing the walk of the unit read has changed since.
     fn is_current(
         &self,
-        compiler: &AbstractCompiler,
+        ast: &Ast,
+        scope_cache: &crate::syntactic_scope_cache::SyntacticScopeCache,
         script: Option<NodeId>,
         parent: Option<NodeId>,
+        visit_only: bool,
         extra_nodes: &[NodeId],
     ) -> bool {
-        self.script == script
-            && self.parent == parent
-            && self.extra_nodes.as_deref().unwrap_or(&[]) == extra_nodes
-            && self.stamps.iter().all(|&(n, stamp)| {
-                crate::syntactic_scope_cache::SyntacticScopeCache::cached_subtree_stamp(compiler, n)
-                    == stamp
-            })
+        if self.script != script
+            || self.parent != parent
+            || self.visit_only != visit_only
+            || self.extra_nodes.as_deref().unwrap_or(&[]) != extra_nodes
+        {
+            return false;
+        }
+        self.stamps
+            .iter()
+            .all(|&(n, stamp)| scope_cache.recorded_deep_stamp(n).structural_eq(stamp))
             && self
                 .quoted
                 .iter()
-                .all(|&(n, quoted)| n.is_quoted_string_key(compiler) == quoted)
+                .all(|&(n, quoted)| n.is_quoted_string_key(ast) == quoted)
     }
+}
+
+#[inline]
+fn unit_grouped(e: &UnitReferences, is_prop: bool) -> &GroupedSymRefs {
+    if is_prop { &e.props } else { &e.names }
+}
+
+type SymPos = (u32, u32, u32);
+type MergedSymbols = (IndexMap<JsString, Vec<NodeId>>, Vec<SymPos>);
+type RadixStream = (Vec<SymPos>, Vec<Vec<NodeId>>, usize);
+type DirtyBucketItem = (u32, u32, (u32, u32), Vec<NodeId>);
+type UnitWalkResult = Result<(UnitReferences, bool), WalkFailure>;
+
+/// Rust-only (performance divergence): single-thread or parallel radix merge of `entries` for one
+/// symbol kind (`names` or `props`), preserving exact first-appearance key order and `Vec<NodeId>`
+/// concatenation order.
+fn full_merge_symbols(
+    entries: &[Arc<UnitReferences>],
+    universe: &SymbolUniverse,
+    allowed: &[bool],
+    is_prop: bool,
+    merge_threads: usize,
+) -> MergedSymbols {
+    let sym_count = universe.len();
+    if sym_count == 0 || entries.is_empty() {
+        return (IndexMap::default(), Vec::new());
+    }
+
+    if merge_threads < 2 {
+        let mut counts = vec![0u32; sym_count];
+        let mut slot_of = vec![u32::MAX; sym_count];
+        let mut meta: Vec<(u32, u32, u32)> = Vec::new();
+        for (u_idx, entry) in entries.iter().enumerate() {
+            let g = unit_grouped(entry, is_prop);
+            for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
+                let s = sym_id as usize;
+                if !allowed[s] {
+                    continue;
+                }
+                if counts[s] == 0 {
+                    slot_of[s] = meta.len() as u32;
+                    meta.push((sym_id, u_idx as u32, k_idx as u32));
+                }
+                counts[s] += en - st;
+            }
+        }
+        let mut vecs: Vec<Vec<NodeId>> = meta
+            .iter()
+            .map(|&(sym_id, _, _)| Vec::with_capacity(counts[sym_id as usize] as usize))
+            .collect();
+        for entry in entries {
+            let g = unit_grouped(entry, is_prop);
+            let nodes = &g.nodes;
+            for &(sym_id, st, en) in &g.keys {
+                let slot = slot_of[sym_id as usize];
+                if slot != u32::MAX {
+                    vecs[slot as usize].extend_from_slice(&nodes[st as usize..en as usize]);
+                }
+            }
+        }
+        let mut map = IndexMap::with_capacity_and_hasher(meta.len(), Default::default());
+        for (&(sym_id, _, _), v) in meta.iter().zip(vecs) {
+            map.insert(universe.get_str(sym_id).clone(), v);
+        }
+        return (map, meta);
+    }
+
+    // Power-of-two radix partitioning: bucket `b` owns all `sym_id` with `(sym_id & mask) == b`.
+    let num_buckets = merge_threads.next_power_of_two();
+    let mask = (num_buckets - 1) as u32;
+    let shift = num_buckets.trailing_zeros();
+    let local_cap = (sym_count + num_buckets - 1) >> shift;
+    let bucket_ids: Vec<u32> = (0..num_buckets as u32).collect();
+
+    type RadixBucket = (Vec<(u32, u32, u32)>, Vec<Vec<NodeId>>);
+    let mut buckets: Vec<Option<RadixBucket>> = (0..num_buckets).map(|_| None).collect();
+    let batches = crate::parallel_parse::run_scoped_indexed(
+        "closure-optcalls-radix",
+        merge_threads,
+        &bucket_ids,
+        |_, &b| {
+            let mut counts = vec![0u32; local_cap];
+            let mut slot_of = vec![u32::MAX; local_cap];
+            // `(u_idx, k_idx, sym_id)` already sorted by `(u_idx, k_idx)`.
+            let mut first_order: Vec<(u32, u32, u32)> = Vec::new();
+            for (u_idx, entry) in entries.iter().enumerate() {
+                let g = unit_grouped(entry, is_prop);
+                for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
+                    if (sym_id & mask) != b {
+                        continue;
+                    }
+                    if !allowed[sym_id as usize] {
+                        continue;
+                    }
+                    let lid = (sym_id >> shift) as usize;
+                    if counts[lid] == 0 {
+                        slot_of[lid] = first_order.len() as u32;
+                        first_order.push((u_idx as u32, k_idx as u32, sym_id));
+                    }
+                    counts[lid] += en - st;
+                }
+            }
+            let mut vecs: Vec<Vec<NodeId>> = first_order
+                .iter()
+                .map(|&(_, _, sym_id)| {
+                    Vec::with_capacity(counts[(sym_id >> shift) as usize] as usize)
+                })
+                .collect();
+            for entry in entries {
+                let g = unit_grouped(entry, is_prop);
+                let nodes = &g.nodes;
+                for &(sym_id, st, en) in &g.keys {
+                    if (sym_id & mask) != b {
+                        continue;
+                    }
+                    let slot = slot_of[(sym_id >> shift) as usize];
+                    if slot != u32::MAX {
+                        vecs[slot as usize].extend_from_slice(&nodes[st as usize..en as usize]);
+                    }
+                }
+            }
+            Some((first_order, vecs))
+        },
+    );
+    for batch in batches {
+        for (idx, bucket) in batch {
+            buckets[idx] = Some(bucket);
+        }
+    }
+
+    // K-way merge (`K <= 8`) of the sorted bucket streams into exact global first-appearance order.
+    let mut streams: Vec<RadixStream> = buckets
+        .into_iter()
+        .map(|b| {
+            let (order, vecs) = b.expect("every radix bucket processed");
+            (order, vecs, 0usize)
+        })
+        .filter(|(order, _, _)| !order.is_empty())
+        .collect();
+    let total_active: usize = streams.iter().map(|(o, _, _)| o.len()).sum();
+    let mut map = IndexMap::with_capacity_and_hasher(total_active, Default::default());
+    let mut meta = Vec::with_capacity(total_active);
+    for _ in 0..total_active {
+        let mut best_stream = 0usize;
+        let mut best_pos = (u32::MAX, u32::MAX);
+        for (s_idx, (order, _, cur)) in streams.iter().enumerate() {
+            if *cur < order.len() {
+                let (u, k, _) = order[*cur];
+                if (u, k) < best_pos {
+                    best_pos = (u, k);
+                    best_stream = s_idx;
+                }
+            }
+        }
+        let (order, vecs, cur) = &mut streams[best_stream];
+        let (u, k, sym_id) = order[*cur];
+        let v = std::mem::take(&mut vecs[*cur]);
+        *cur += 1;
+        meta.push((sym_id, u, k));
+        map.insert(universe.get_str(sym_id).clone(), v);
+    }
+    (map, meta)
+}
+
+/// Rust-only (performance divergence): incremental update of a previously merged `(IndexMap, meta)`
+/// reusing all untouched symbols' `Vec<NodeId>` directly and re-merging only dirty symbols.
+#[allow(clippy::too_many_arguments)]
+fn incremental_update_symbols(
+    entries: &[Arc<UnitReferences>],
+    universe: &SymbolUniverse,
+    allowed: &[bool],
+    dirty: &[bool],
+    dirty_count: usize,
+    old_to_new: &[u32],
+    mut prev_map: IndexMap<JsString, Vec<NodeId>>,
+    mut prev_meta: Vec<SymPos>,
+    is_prop: bool,
+    merge_threads: usize,
+) -> MergedSymbols {
+    if dirty_count == 0 {
+        for &mut (_, ref mut u, _) in &mut prev_meta {
+            *u = old_to_new[*u as usize];
+        }
+        return (prev_map, prev_meta);
+    }
+
+    // If too many symbols are dirty (> 50%), a full radix merge is faster than incremental merge.
+    let sym_count = universe.len();
+    if dirty_count * 2 >= prev_map.len().max(64) {
+        drop(prev_map);
+        drop(prev_meta);
+        return full_merge_symbols(entries, universe, allowed, is_prop, merge_threads);
+    }
+
+    // Map active dirty symbols (`dirty && allowed`) to dense indices `0..active_dirty`.
+    let mut dirty_slot = vec![u32::MAX; sym_count];
+    let mut active_dirty_syms: Vec<u32> = Vec::with_capacity(dirty_count);
+    for (s, (&is_d, &is_a)) in dirty.iter().zip(allowed.iter()).enumerate() {
+        if is_d && is_a {
+            dirty_slot[s] = active_dirty_syms.len() as u32;
+            active_dirty_syms.push(s as u32);
+        }
+    }
+
+    let active_dirty = active_dirty_syms.len();
+    let mut counts = vec![0u32; active_dirty];
+    let mut first_pos = vec![(u32::MAX, u32::MAX); active_dirty];
+    let mut dirty_vecs: Vec<Vec<NodeId>> = if active_dirty == 0 {
+        Vec::new()
+    } else if merge_threads >= 2 && active_dirty >= 4096 {
+        let num_buckets = merge_threads.next_power_of_two();
+        let mask = (num_buckets - 1) as u32;
+        let shift = num_buckets.trailing_zeros();
+        let local_cap = (active_dirty + num_buckets - 1) >> shift;
+        let bucket_ids: Vec<u32> = (0..num_buckets as u32).collect();
+        let batches = crate::parallel_parse::run_scoped_indexed(
+            "closure-optcalls-inc",
+            merge_threads,
+            &bucket_ids,
+            |_, &b| {
+                let mut lcounts = vec![0u32; local_cap];
+                let mut lfirst = vec![(u32::MAX, u32::MAX); local_cap];
+                let mut lslot = vec![u32::MAX; local_cap];
+                let mut lids: Vec<u32> = Vec::new();
+                for (u_idx, entry) in entries.iter().enumerate() {
+                    let g = unit_grouped(entry, is_prop);
+                    for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
+                        let d_idx = dirty_slot[sym_id as usize];
+                        if d_idx == u32::MAX || (d_idx & mask) != b {
+                            continue;
+                        }
+                        let lid = (d_idx >> shift) as usize;
+                        if lcounts[lid] == 0 {
+                            lslot[lid] = lids.len() as u32;
+                            lids.push(d_idx);
+                            lfirst[lid] = (u_idx as u32, k_idx as u32);
+                        }
+                        lcounts[lid] += en - st;
+                    }
+                }
+                let mut lvecs: Vec<Vec<NodeId>> = lids
+                    .iter()
+                    .map(|&d_idx| Vec::with_capacity(lcounts[(d_idx >> shift) as usize] as usize))
+                    .collect();
+                for entry in entries {
+                    let g = unit_grouped(entry, is_prop);
+                    let nodes = &g.nodes;
+                    for &(sym_id, st, en) in &g.keys {
+                        let d_idx = dirty_slot[sym_id as usize];
+                        if d_idx == u32::MAX || (d_idx & mask) != b {
+                            continue;
+                        }
+                        let slot = lslot[(d_idx >> shift) as usize];
+                        if slot != u32::MAX {
+                            lvecs[slot as usize]
+                                .extend_from_slice(&nodes[st as usize..en as usize]);
+                        }
+                    }
+                }
+                let out: Vec<DirtyBucketItem> = lids
+                    .into_iter()
+                    .zip(lvecs)
+                    .map(|(d_idx, v)| {
+                        let lid = (d_idx >> shift) as usize;
+                        (d_idx, lcounts[lid], lfirst[lid], v)
+                    })
+                    .collect();
+                Some(out)
+            },
+        );
+        let mut out_vecs: Vec<Vec<NodeId>> = (0..active_dirty).map(|_| Vec::new()).collect();
+        for batch in batches {
+            for (_, items) in batch {
+                for (d_idx, c, fp, v) in items {
+                    let di = d_idx as usize;
+                    counts[di] = c;
+                    first_pos[di] = fp;
+                    out_vecs[di] = v;
+                }
+            }
+        }
+        out_vecs
+    } else {
+        for (u_idx, entry) in entries.iter().enumerate() {
+            let g = unit_grouped(entry, is_prop);
+            for (k_idx, &(sym_id, st, en)) in g.keys.iter().enumerate() {
+                let d_idx = dirty_slot[sym_id as usize];
+                if d_idx == u32::MAX {
+                    continue;
+                }
+                let di = d_idx as usize;
+                if counts[di] == 0 {
+                    first_pos[di] = (u_idx as u32, k_idx as u32);
+                }
+                counts[di] += en - st;
+            }
+        }
+        let mut out_vecs: Vec<Vec<NodeId>> = counts
+            .iter()
+            .map(|&c| {
+                if c > 0 {
+                    Vec::with_capacity(c as usize)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        for entry in entries {
+            let g = unit_grouped(entry, is_prop);
+            let nodes = &g.nodes;
+            for &(sym_id, st, en) in &g.keys {
+                let d_idx = dirty_slot[sym_id as usize];
+                if d_idx != u32::MAX {
+                    out_vecs[d_idx as usize].extend_from_slice(&nodes[st as usize..en as usize]);
+                }
+            }
+        }
+        out_vecs
+    };
+
+    // Fast path: check if we can overwrite dirty entries directly in-place in `prev_map` with zero
+    // `JsString` re-hashing (no new symbols added and exact key order preserved for all surviving
+    // symbols; removed dirty symbols are compacted in-place via `IndexMap::retain`).
+    let mut dirty_nonempty = 0usize;
+    for &c in &counts {
+        if c > 0 {
+            dirty_nonempty += 1;
+        }
+    }
+    let mut prev_dirty_seen = 0usize;
+    let mut removed_count = 0usize;
+    let mut can_in_place = true;
+    let mut last_pos: Option<(u32, u32)> = None;
+    for &(sym_id, old_u, old_k) in &prev_meta {
+        let s = sym_id as usize;
+        let new_pos = if dirty[s] {
+            let d_idx = dirty_slot[s];
+            if d_idx == u32::MAX || counts[d_idx as usize] == 0 {
+                removed_count += 1;
+                continue;
+            }
+            prev_dirty_seen += 1;
+            first_pos[d_idx as usize]
+        } else {
+            (old_to_new[old_u as usize], old_k)
+        };
+        if let Some(lp) = last_pos
+            && new_pos <= lp
+        {
+            can_in_place = false;
+            break;
+        }
+        last_pos = Some(new_pos);
+    }
+    if can_in_place && prev_dirty_seen == dirty_nonempty {
+        for (idx, &mut (sym_id, ref mut u, ref mut k)) in prev_meta.iter_mut().enumerate() {
+            let s = sym_id as usize;
+            if dirty[s] {
+                let d_idx = dirty_slot[s];
+                if d_idx == u32::MAX || counts[d_idx as usize] == 0 {
+                    *u = u32::MAX;
+                    prev_map.get_index_mut(idx).unwrap().1.clear();
+                } else {
+                    let di = d_idx as usize;
+                    let (nu, nk) = first_pos[di];
+                    *u = nu;
+                    *k = nk;
+                    *prev_map.get_index_mut(idx).unwrap().1 = std::mem::take(&mut dirty_vecs[di]);
+                }
+            } else {
+                *u = old_to_new[*u as usize];
+            }
+        }
+        if removed_count > 0 {
+            prev_meta.retain(|&(_, u, _)| u != u32::MAX);
+            prev_map.retain(|_, v| !v.is_empty());
+        }
+        return (prev_map, prev_meta);
+    }
+
+    // General incremental rebuild: move all untouched `(JsString, Vec<NodeId>)` entries directly
+    // (zero `Vec<NodeId>` copying) and 2-way merge with the sorted non-empty dirty entries.
+    let mut dirty_ordered: Vec<(u32, u32, u32, Vec<NodeId>)> = Vec::with_capacity(dirty_nonempty);
+    for (di, (&sym_id, &c)) in active_dirty_syms.iter().zip(counts.iter()).enumerate() {
+        if c > 0 {
+            let (u, k) = first_pos[di];
+            dirty_ordered.push((u, k, sym_id, std::mem::take(&mut dirty_vecs[di])));
+        }
+    }
+    dirty_ordered.sort_unstable_by_key(|&(u, k, _, _)| (u, k));
+
+    let est_len = prev_map.len().saturating_add(dirty_ordered.len());
+    let mut new_map = IndexMap::with_capacity_and_hasher(est_len, Default::default());
+    let mut new_meta = Vec::with_capacity(est_len);
+
+    let mut clean_iter = prev_map
+        .into_iter()
+        .zip(prev_meta)
+        .filter(|(_, (sym_id, _, _))| !dirty[*sym_id as usize])
+        .map(|((k_str, v), (sym_id, old_u, old_k))| {
+            (old_to_new[old_u as usize], old_k, sym_id, k_str, v)
+        })
+        .peekable();
+    let mut dirty_iter = dirty_ordered.into_iter().peekable();
+
+    loop {
+        match (clean_iter.peek(), dirty_iter.peek()) {
+            (Some(&(cu, ck, _, _, _)), Some(&(du, dk, _, _))) => {
+                if (cu, ck) <= (du, dk) {
+                    let (u, k, sym_id, k_str, v) = clean_iter.next().unwrap();
+                    new_meta.push((sym_id, u, k));
+                    new_map.insert(k_str, v);
+                } else {
+                    let (u, k, sym_id, v) = dirty_iter.next().unwrap();
+                    new_meta.push((sym_id, u, k));
+                    new_map.insert(universe.get_str(sym_id).clone(), v);
+                }
+            }
+            (Some(_), None) => {
+                for (u, k, sym_id, k_str, v) in clean_iter {
+                    new_meta.push((sym_id, u, k));
+                    new_map.insert(k_str, v);
+                }
+                break;
+            }
+            (None, Some(_)) => {
+                for (u, k, sym_id, v) in dirty_iter {
+                    new_meta.push((sym_id, u, k));
+                    new_map.insert(universe.get_str(sym_id).clone(), v);
+                }
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+
+    (new_map, new_meta)
+}
+
+/// Rust-only (performance divergence): fast exact-order merge of per-slice `IndexMap` buckets for
+/// the uncached (`consider_externs = true` or `UNIT_CACHE_MODE == Off`) parallel walk. Reuses the
+/// first bucket's `IndexMap` in place (zero re-hashing or cloning) and filters accessors inline.
+fn merge_uncached_buckets(
+    buckets: Vec<IndexMap<JsString, Vec<NodeId>>>,
+    skip_accessors: Option<&IndexMap<JsString, crate::accessor_summary::PropertyAccessKind>>,
+) -> IndexMap<JsString, Vec<NodeId>> {
+    let mut iter = buckets.into_iter();
+    let Some(mut out) = iter.next() else {
+        return IndexMap::default();
+    };
+    if let Some(accessors) = skip_accessors
+        && !accessors.is_empty()
+    {
+        out.retain(|k, _| !accessors.contains_key(k));
+    }
+    let check_accessors = skip_accessors.filter(|a| !a.is_empty());
+    for bucket in iter {
+        for (k, mut v) in bucket {
+            if let Some(accessors) = check_accessors
+                && accessors.contains_key(&k)
+            {
+                continue;
+            }
+            match out.entry(k) {
+                indexmap::map::Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                indexmap::map::Entry::Occupied(mut e) => {
+                    e.get_mut().append(&mut v);
+                }
+            }
+        }
+    }
+    out
 }
 
 struct WalkFailure {
@@ -952,7 +1777,7 @@ struct WalkFailure {
     payload: Box<dyn Any + Send>,
 }
 
-impl ReferenceMapBuilder<'_> {
+impl<'a> ReferenceMapBuilder<'a, '_, '_> {
     // port: OptimizeCalls.ReferenceMapBuildingCallback#ReferenceMapBuildingCallback
     // port: OptimizeCalls.ReferenceMapBuildingCallback#enterScope
     // port: OptimizeCalls.ReferenceMapBuildingCallback#exitScope
@@ -961,24 +1786,15 @@ impl ReferenceMapBuilder<'_> {
         externs: NodeId,
         root: NodeId,
         consider_externs: bool,
+        accessor_summary: &AccessorSummary,
         references: &mut ReferenceMap,
-    ) {
+    ) -> Option<CollectedMeta> {
         let scope_root = check_not_null!(externs.get_parent(compiler));
         check_state!(root.get_parent(compiler) == Some(scope_root));
 
         let global_scope = SyntacticScopeCreator::new().create_scope(compiler, scope_root, None);
         references.global_scope = Some(global_scope);
 
-        let mut global_names = LookupSet::<JsString>::default();
-        let mut global_name_bloom = [0u64; 64];
-        for var in global_scope.get_var_iterable(compiler) {
-            if consider_externs || !var.is_extern(compiler) {
-                let name = var.get_name(compiler);
-                let h = name.hash_code() as usize;
-                global_name_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
-                global_names.insert(name);
-            }
-        }
         let extern_props = check_not_null!(compiler.get_extern_property_set_js().cloned());
 
         // Collect ordered top-level units (scripts under `externs` and `root`, or chunked
@@ -1010,6 +1826,7 @@ impl ReferenceMapBuilder<'_> {
                                                 script: Some(c),
                                                 parent: Some(c),
                                                 nodes: std::mem::take(chunk),
+                                                visit_only: false,
                                             });
                                             *chunk_chars = 0;
                                         }
@@ -1024,6 +1841,7 @@ impl ReferenceMapBuilder<'_> {
                                         c,
                                         s,
                                         &mut units,
+                                        0,
                                     ) {
                                         if !chunk.is_empty() {
                                             let split_tail = units.split_off(before_len);
@@ -1051,6 +1869,7 @@ impl ReferenceMapBuilder<'_> {
                                     script: None,
                                     parent: Some(tree),
                                     nodes: vec![c],
+                                    visit_only: false,
                                 });
                             }
                         }
@@ -1061,30 +1880,39 @@ impl ReferenceMapBuilder<'_> {
                         script: None,
                         parent: tree.get_parent(ast),
                         nodes: vec![tree],
+                        visit_only: false,
                     });
                 }
             }
         }
 
+        let root_chars = root_source_chars(&compiler.ast, root);
+
         if !consider_externs && *UNIT_CACHE_MODE != UnitCacheMode::Off {
-            Self::collect_with_unit_cache(
+            let meta = Self::collect_with_unit_cache(
                 compiler,
                 &units,
-                &global_names,
-                global_name_bloom,
+                root_chars,
+                global_scope,
                 &extern_props,
+                accessor_summary,
                 references,
             );
-            return;
+            return Some(meta);
         }
 
-        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
-            units.len(),
-            2,
-            crate::parallel_parse::root_source_chars(&compiler.ast, root),
-            500_000,
-            8,
-        );
+        let mut global_names = LookupSet::<JsString>::default();
+        let mut global_name_bloom = [0u64; 64];
+        for var in global_scope.get_var_iterable(compiler) {
+            if consider_externs || !var.is_extern(compiler) {
+                let name = var.get_name(compiler);
+                let h = name.hash_code() as usize;
+                global_name_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
+                global_names.insert(name);
+            }
+        }
+
+        let threads = parallel_thread_count_for_chars(units.len(), 2, root_chars, 500_000, 8);
 
         if threads <= 1 {
             let err = {
@@ -1101,17 +1929,22 @@ impl ReferenceMapBuilder<'_> {
                     current_node: None,
                     names: std::mem::take(&mut references.names),
                     props: std::mem::take(&mut references.props),
-                    recording: None,
-                    rec_names: IndexMap::default(),
-                    rec_props: IndexMap::default(),
+                    rec_names: None,
+                    rec_props: None,
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     for unit in &units {
                         if unit.script.is_some() {
                             builder.current_script = unit.script;
                         }
-                        for &node in &unit.nodes {
-                            builder.walk_node(node, true);
+                        if unit.visit_only {
+                            for &node in &unit.nodes {
+                                builder.visit(node, node.get_token(ast));
+                            }
+                        } else {
+                            for &node in &unit.nodes {
+                                builder.walk_node(node, true);
+                            }
                         }
                     }
                 }));
@@ -1131,29 +1964,61 @@ impl ReferenceMapBuilder<'_> {
                     fail.payload,
                 );
             }
-            return;
+            return None;
         }
 
-        let num_buckets = (threads * 2).min(units.len());
-        let bucket_size = units.len().div_ceil(num_buckets);
-        let slices: Vec<&[OptCallUnit]> = units.chunks(bucket_size).collect();
+        // Partition `units` into char-balanced contiguous slices across `2 * threads` buckets so
+        // large scripts/externs do not bottleneck a single worker.
+        let weights: Vec<usize> = units
+            .iter()
+            .map(|u| {
+                u.nodes
+                    .iter()
+                    .map(|&n| n.get_length(&compiler.ast).max(1) as usize)
+                    .sum::<usize>()
+                    .max(1)
+            })
+            .collect();
+        let total_weight: usize = weights.iter().sum();
+        let num_buckets = if units.len() >= threads * 4 {
+            threads
+        } else {
+            (threads * 2).min(units.len())
+        };
+        let target_weight = (total_weight / num_buckets).max(1);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_buckets + 1);
+        let mut start = 0usize;
+        let mut acc = 0usize;
+        for (k, &w) in weights.iter().enumerate() {
+            acc += w;
+            if acc >= target_weight && k + 1 < units.len() && ranges.len() + 1 < num_buckets {
+                ranges.push((start, k + 1));
+                start = k + 1;
+                acc = 0;
+            }
+        }
+        if start < units.len() {
+            ranges.push((start, units.len()));
+        }
+
         type BucketMaps = (
             IndexMap<JsString, Vec<NodeId>>,
             IndexMap<JsString, Vec<NodeId>>,
         );
         let mut results: Vec<Option<Result<BucketMaps, WalkFailure>>> =
-            (0..slices.len()).map(|_| None).collect();
+            (0..ranges.len()).map(|_| None).collect();
 
         {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
             let extern_props_ref = &*extern_props;
             let global_names_ref = &global_names;
+            let units_ref = &units;
             let worker_batches = crate::parallel_parse::run_scoped_indexed(
                 "closure-optcalls",
                 threads,
-                &slices,
-                |_idx, slice| {
+                &ranges,
+                |_idx, &(s, e)| {
                     let mut builder = ReferenceMapBuilder {
                         ast,
                         coding_convention,
@@ -1165,17 +2030,22 @@ impl ReferenceMapBuilder<'_> {
                         current_node: None,
                         names: IndexMap::default(),
                         props: IndexMap::default(),
-                        recording: None,
-                        rec_names: IndexMap::default(),
-                        rec_props: IndexMap::default(),
+                        rec_names: None,
+                        rec_props: None,
                     };
                     let res = catch_unwind(AssertUnwindSafe(|| {
-                        for unit in *slice {
+                        for unit in &units_ref[s..e] {
                             if unit.script.is_some() {
                                 builder.current_script = unit.script;
                             }
-                            for &node in &unit.nodes {
-                                builder.walk_node(node, true);
+                            if unit.visit_only {
+                                for &node in &unit.nodes {
+                                    builder.visit(node, node.get_token(ast));
+                                }
+                            } else {
+                                for &node in &unit.nodes {
+                                    builder.walk_node(node, true);
+                                }
                             }
                         }
                     }));
@@ -1197,29 +2067,15 @@ impl ReferenceMapBuilder<'_> {
             }
         }
 
+        let mut name_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
+            Vec::with_capacity(results.len());
+        let mut prop_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
+            Vec::with_capacity(results.len());
         for slot in results {
             match slot.expect("every bucket processed") {
                 Ok((names, props)) => {
-                    for (k, mut v) in names {
-                        match references.names.entry(k) {
-                            indexmap::map::Entry::Vacant(e) => {
-                                e.insert(v);
-                            }
-                            indexmap::map::Entry::Occupied(mut e) => {
-                                e.get_mut().append(&mut v);
-                            }
-                        }
-                    }
-                    for (k, mut v) in props {
-                        match references.props.entry(k) {
-                            indexmap::map::Entry::Vacant(e) => {
-                                e.insert(v);
-                            }
-                            indexmap::map::Entry::Occupied(mut e) => {
-                                e.get_mut().append(&mut v);
-                            }
-                        }
-                    }
+                    name_buckets.push(names);
+                    prop_buckets.push(props);
                 }
                 Err(fail) => {
                     NodeTraversal::throw_unexpected_exception_at(
@@ -1231,23 +2087,34 @@ impl ReferenceMapBuilder<'_> {
                 }
             }
         }
+
+        let accessors = accessor_summary.get_accessors();
+        let (merged_names, merged_props) = std::thread::scope(|scope| {
+            let names_handle = scope.spawn(move || merge_uncached_buckets(name_buckets, None));
+            let props = merge_uncached_buckets(prop_buckets, Some(accessors));
+            let names = names_handle.join().expect("optcalls name merge panicked");
+            (names, props)
+        });
+        references.names = merged_names;
+        references.props = merged_props;
+        None
     }
 
-    /// Rust-only (performance divergence): `collect` with the references of unchanged units
-    /// taken from `UnitReferenceCache`; the others are walked (on workers when there are many),
-    /// and all are merged in exact unit order (in parallel across contiguous balanced slices when
-    /// large), as one walk in order would add them.
+    /// Rust-only (performance divergence): `collect` with persistent `u32` symbol IDs, per-unit
+    /// reference caching, parallel radix merging, and direct untouched-symbol reuse across runs.
+    #[allow(clippy::too_many_arguments)]
     fn collect_with_unit_cache(
         compiler: &mut AbstractCompiler,
         units: &[OptCallUnit],
-        global_names: &LookupSet<JsString>,
-        global_name_bloom: [u64; 64],
-        extern_props: &std::sync::Arc<IndexSet<JsString>>,
+        root_chars: usize,
+        global_scope: ScopeId,
+        extern_props: &Arc<IndexSet<JsString>>,
+        accessor_summary: &AccessorSummary,
         references: &mut ReferenceMap,
-    ) {
+    ) -> CollectedMeta {
         use crate::syntactic_scope_cache::SyntacticScopeCache;
-        use std::sync::Arc;
-        // Brings the change stamps up to date.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Brings the change stamps (including `nested_stamps`) up to date.
         if let Some(unit) = units.first() {
             SyntacticScopeCache::subtree_stamp(compiler, unit.nodes[0]);
         }
@@ -1260,32 +2127,130 @@ impl ReferenceMapBuilder<'_> {
         };
         if !same_props {
             cache.units.clear();
+            cache.prev_merged = None;
         }
+        // Update monotonically growing `tracked_global_names` + L1 bloom filter so non-global
+        // local variables are rejected in 2 cycles during walks and never interned.
+        let mut added_global_name = false;
+        for var in global_scope.get_var_iterable(compiler) {
+            if !var.is_extern(compiler) {
+                let name = var.get_name(compiler);
+                if cache.tracked_global_names.insert(name.clone()) {
+                    let h = name.hash_code() as usize;
+                    cache.tracked_global_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
+                    added_global_name = true;
+                }
+            }
+        }
+        if added_global_name || cache.tracked_global_gen == 0 {
+            cache.tracked_global_gen = cache.tracked_global_gen.wrapping_add(1).max(1);
+        }
+        let tracked_global_gen = cache.tracked_global_gen;
+
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
-        let mut entries: Vec<Option<Arc<UnitReferences>>> = units
-            .iter()
-            .map(|unit| {
-                cache
-                    .units
-                    .get(&unit.nodes[0])
-                    .filter(|entry| {
-                        entry.is_current(compiler, unit.script, unit.parent, &unit.nodes[1..])
-                    })
-                    .cloned()
+        let check_threads = if !cache.units.is_empty() && units.len() >= 256 {
+            parallel_thread_count_for_chars(units.len(), 128, root_chars, 500_000, 8)
+        } else {
+            1
+        };
+        let mut entries: Vec<Option<Arc<UnitReferences>>> =
+            (0..units.len()).map(|_| None).collect();
+        let mut names_only_base: Vec<Option<Arc<UnitReferences>>> =
+            (0..units.len()).map(|_| None).collect();
+        if check_threads >= 2 {
+            let chunk_size = (units.len() / (check_threads * 4)).clamp(32, 256);
+            let mut ranges: Vec<(usize, usize)> =
+                Vec::with_capacity(units.len().div_ceil(chunk_size));
+            let mut s = 0;
+            while s < units.len() {
+                let e = (s + chunk_size).min(units.len());
+                ranges.push((s, e));
+                s = e;
+            }
+            let ast: &Ast = &compiler.ast;
+            let scope_cache = &compiler.syntactic_scope_cache;
+            let cache_units = &cache.units;
+            let batches = crate::parallel_parse::run_scoped_indexed(
+                "closure-optcalls-chk",
+                check_threads,
+                &ranges,
+                |_, &(s, e)| {
+                    let mut hits = Vec::new();
+                    for (offset, unit) in units[s..e].iter().enumerate() {
+                        if let Some(entry) = cache_units.get(&unit.nodes[0])
+                            && entry.is_current(
+                                ast,
+                                scope_cache,
+                                unit.script,
+                                unit.parent,
+                                unit.visit_only,
+                                &unit.nodes[1..],
+                            )
+                        {
+                            hits.push((
+                                s + offset,
+                                entry.global_gen == tracked_global_gen,
+                                Arc::clone(entry),
+                            ));
+                        }
+                    }
+                    (!hits.is_empty()).then_some(hits)
+                },
+            );
+            for batch in batches {
+                for (_, hits) in batch {
+                    for (idx, full_hit, entry) in hits {
+                        if full_hit {
+                            entries[idx] = Some(entry);
+                        } else {
+                            names_only_base[idx] = Some(entry);
+                        }
+                    }
+                }
+            }
+        } else {
+            let ast: &Ast = &compiler.ast;
+            let scope_cache = &compiler.syntactic_scope_cache;
+            for (idx, unit) in units.iter().enumerate() {
+                if let Some(entry) = cache.units.get(&unit.nodes[0])
+                    && entry.is_current(
+                        ast,
+                        scope_cache,
+                        unit.script,
+                        unit.parent,
+                        unit.visit_only,
+                        &unit.nodes[1..],
+                    )
+                {
+                    if entry.global_gen == tracked_global_gen {
+                        entries[idx] = Some(Arc::clone(entry));
+                    } else {
+                        names_only_base[idx] = Some(Arc::clone(entry));
+                    }
+                }
+            }
+        }
+
+        // `(unit_idx, names_only)`: when `names_only` is true (only `tracked_global_gen` bumped),
+        // we skip `props`/`quoted` completely and reuse `Arc::clone(&old.props)`.
+        let stale: Vec<(usize, bool)> = (0..units.len())
+            .filter_map(|i| {
+                if verify {
+                    Some((i, false))
+                } else if entries[i].is_some() {
+                    None
+                } else if names_only_base[i].is_some() {
+                    Some((i, true))
+                } else {
+                    Some((i, false))
+                }
             })
             .collect();
-        let stale: Vec<usize> = (0..units.len())
-            .filter(|&i| verify || entries[i].is_none())
-            .collect();
-        // Rust-only (performance divergence): the sizes of the unit's last recording, which its
-        // new recording reserves (a unit is walked again when it changed, which seldom changes
-        // its size much); only capacity changes.
-        let previous_sizes: Vec<[usize; 4]> = units
+        let previous_sizes: Vec<[usize; 3]> = units
             .iter()
             .map(|unit| {
-                cache.units.get(&unit.nodes[0]).map_or([0; 4], |entry| {
+                cache.units.get(&unit.nodes[0]).map_or([0; 3], |entry| {
                     [
-                        entry.stamps.len(),
                         entry.names.keys.len(),
                         entry.props.keys.len(),
                         entry.quoted.len(),
@@ -1294,8 +2259,6 @@ impl ReferenceMapBuilder<'_> {
             })
             .collect();
 
-        // Walks the stale units; a failure is reported at the first failing unit in order, which
-        // is where one walk in order would fail (an unchanged unit did not fail before).
         // The script a walk in order has at the start of each unit (for a failure report).
         let mut script_before = Vec::with_capacity(units.len());
         let mut last_script = None;
@@ -1305,75 +2268,132 @@ impl ReferenceMapBuilder<'_> {
             }
             script_before.push(last_script);
         }
-        let walk_unit = |ast: &Ast,
-                         coding_convention: &dyn CodingConvention,
-                         i: usize,
-                         rec_names: &mut IndexMap<JsString, SmallRefList>,
-                         rec_props: &mut IndexMap<JsString, SmallRefList>|
-         -> Result<UnitReferences, WalkFailure> {
-            let unit = &units[i];
-            let [stamps_cap, names_cap, props_cap, quoted_cap] = previous_sizes[i];
-            let mut stamps = Vec::with_capacity(stamps_cap.max(unit.nodes.len()));
-            for &n in &unit.nodes {
-                stamps.push((n, 0));
-            }
-            rec_names.clear();
-            rec_props.clear();
-            if rec_names.capacity() < names_cap {
-                rec_names.reserve(names_cap - rec_names.len());
-            }
-            if rec_props.capacity() < props_cap {
-                rec_props.reserve(props_cap - rec_props.len());
-            }
-            let extra_nodes =
-                (unit.nodes.len() > 1).then(|| unit.nodes[1..].to_vec().into_boxed_slice());
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_unit<'a, 'u>(
+            ast: &'a Ast,
+            coding_convention: &'a dyn CodingConvention,
+            extern_props: &'a IndexSet<JsString>,
+            tracked_globals: &'a LookupSet<JsString>,
+            tracked_bloom: [u64; 64],
+            tracked_global_gen: u32,
+            unit: &OptCallUnit,
+            script_before: Option<NodeId>,
+            prev_sizes: [usize; 3],
+            rec_names: &mut SymRecorder<'a, 'u>,
+            rec_props: &mut SymRecorder<'a, 'u>,
+        ) -> Result<UnitReferences, WalkFailure> {
+            let [names_cap, props_cap, quoted_cap] = prev_sizes;
+            rec_names.start_unit(names_cap);
+            rec_props.start_unit(props_cap);
+            let extra_nodes: Option<Arc<[NodeId]>> =
+                (unit.nodes.len() > 1).then(|| Arc::from(&unit.nodes[1..]));
             let mut builder = ReferenceMapBuilder {
                 ast,
                 coding_convention,
                 extern_props,
-                global_names,
-                global_name_bloom,
+                global_names: tracked_globals,
+                global_name_bloom: tracked_bloom,
                 consider_externs: false,
-                current_script: script_before[i],
+                current_script: script_before,
                 current_node: None,
                 names: IndexMap::default(),
                 props: IndexMap::default(),
-                recording: Some(UnitReferences {
-                    script: unit.script,
-                    parent: unit.parent,
-                    extra_nodes,
-                    stamps,
-                    names: GroupedRefs::default(),
-                    props: GroupedRefs::default(),
-                    quoted: Vec::with_capacity(quoted_cap),
-                }),
-                rec_names: std::mem::take(rec_names),
-                rec_props: std::mem::take(rec_props),
+                rec_names: Some(rec_names),
+                rec_props: Some(rec_props),
             };
-            let result = match catch_unwind(AssertUnwindSafe(|| {
-                for &n in &unit.nodes {
-                    builder.walk_node(n, true);
+            let mut quoted_vec = Vec::with_capacity(quoted_cap);
+            match catch_unwind(AssertUnwindSafe(|| {
+                if unit.visit_only {
+                    for &n in &unit.nodes {
+                        builder.visit_recording_quoted(n, n.get_token(ast), &mut quoted_vec);
+                    }
+                } else {
+                    for &n in &unit.nodes {
+                        builder.walk_node_recording_quoted(n, true, &mut quoted_vec);
+                    }
                 }
             })) {
-                Ok(()) => {
-                    let mut rec = builder.recording.take().unwrap();
-                    rec.names = GroupedRefs::drain_small_map(&mut builder.rec_names);
-                    rec.props = GroupedRefs::drain_small_map(&mut builder.rec_props);
-                    Ok(rec)
-                }
+                Ok(()) => Ok(UnitReferences {
+                    script: unit.script,
+                    parent: unit.parent,
+                    visit_only: unit.visit_only,
+                    global_gen: tracked_global_gen,
+                    extra_nodes,
+                    stamps: Arc::from([]),
+                    names: builder.rec_names.as_mut().unwrap().finish_unit(),
+                    props: Arc::new(builder.rec_props.as_mut().unwrap().finish_unit()),
+                    quoted: Arc::from(quoted_vec),
+                }),
                 Err(payload) => Err(WalkFailure {
                     script: builder.current_script,
                     node: builder.current_node,
                     payload,
                 }),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_unit_names_only<'a, 'u>(
+            ast: &'a Ast,
+            coding_convention: &'a dyn CodingConvention,
+            extern_props: &'a IndexSet<JsString>,
+            tracked_globals: &'a LookupSet<JsString>,
+            tracked_bloom: [u64; 64],
+            tracked_global_gen: u32,
+            unit: &OptCallUnit,
+            script_before: Option<NodeId>,
+            old: &Arc<UnitReferences>,
+            rec_names: &mut SymRecorder<'a, 'u>,
+        ) -> Result<UnitReferences, WalkFailure> {
+            rec_names.start_unit(old.names.keys.len());
+            let mut builder = ReferenceMapBuilder {
+                ast,
+                coding_convention,
+                extern_props,
+                global_names: tracked_globals,
+                global_name_bloom: tracked_bloom,
+                consider_externs: false,
+                current_script: script_before,
+                current_node: None,
+                names: IndexMap::default(),
+                props: IndexMap::default(),
+                rec_names: Some(rec_names),
+                rec_props: None,
             };
-            *rec_names = builder.rec_names;
-            *rec_props = builder.rec_props;
-            result
-        };
+            match catch_unwind(AssertUnwindSafe(|| {
+                if unit.visit_only {
+                    for &n in &unit.nodes {
+                        builder.visit_names_only(n, n.get_token(ast));
+                    }
+                } else {
+                    for &n in &unit.nodes {
+                        builder.walk_node_names_only(n, true);
+                    }
+                }
+            })) {
+                Ok(()) => Ok(UnitReferences {
+                    script: old.script,
+                    parent: old.parent,
+                    visit_only: old.visit_only,
+                    global_gen: tracked_global_gen,
+                    extra_nodes: old.extra_nodes.clone(),
+                    stamps: Arc::clone(&old.stamps),
+                    names: builder.rec_names.as_mut().unwrap().finish_unit(),
+                    props: Arc::clone(&old.props),
+                    quoted: Arc::clone(&old.quoted),
+                }),
+                Err(payload) => Err(WalkFailure {
+                    script: builder.current_script,
+                    node: builder.current_node,
+                    payload,
+                }),
+            }
+        }
+
         let stale_chars: usize = stale
             .iter()
-            .map(|&i| {
+            .map(|&(i, _)| {
                 units[i]
                     .nodes
                     .iter()
@@ -1381,42 +2401,83 @@ impl ReferenceMapBuilder<'_> {
                     .sum::<usize>()
             })
             .sum();
-        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
-            stale.len(),
-            2,
-            stale_chars,
-            500_000,
-            8,
-        );
-        let mut fresh: Vec<Option<Result<UnitReferences, WalkFailure>>> =
-            (0..stale.len()).map(|_| None).collect();
+        let threads = parallel_thread_count_for_chars(stale.len(), 2, stale_chars, 500_000, 8);
+
+        /// One worker thread's walked chunks plus its single deduplicated local string tables
+        /// (at most `threads` tables total, not one per stolen slice!).
+        struct WorkerFreshResult {
+            chunks: Vec<(usize, Vec<UnitWalkResult>)>,
+            local_names: Vec<JsString>,
+            local_props: Vec<JsString>,
+        }
+        let mut worker_results: Vec<WorkerFreshResult> = Vec::new();
         {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
+            let name_universe = &cache.name_universe;
+            let prop_universe = &cache.prop_universe;
+            let tracked_globals = &cache.tracked_global_names;
+            let tracked_bloom = cache.tracked_global_bloom;
+            let names_only_ref = &names_only_base;
             if threads <= 1 {
-                let mut rec_names = IndexMap::default();
-                let mut rec_props = IndexMap::default();
-                for (slot, &i) in fresh.iter_mut().zip(&stale) {
-                    let result =
-                        walk_unit(ast, coding_convention, i, &mut rec_names, &mut rec_props);
+                let mut rec_names = SymRecorder::new(name_universe);
+                let mut rec_props = SymRecorder::new(prop_universe);
+                let mut out = Vec::with_capacity(stale.len());
+                for &(i, names_only) in &stale {
+                    let result = if names_only {
+                        walk_unit_names_only(
+                            ast,
+                            coding_convention,
+                            extern_props,
+                            tracked_globals,
+                            tracked_bloom,
+                            tracked_global_gen,
+                            &units[i],
+                            script_before[i],
+                            names_only_ref[i].as_ref().unwrap(),
+                            &mut rec_names,
+                        )
+                        .map(|u| (u, true))
+                    } else {
+                        walk_unit(
+                            ast,
+                            coding_convention,
+                            extern_props,
+                            tracked_globals,
+                            tracked_bloom,
+                            tracked_global_gen,
+                            &units[i],
+                            script_before[i],
+                            previous_sizes[i],
+                            &mut rec_names,
+                            &mut rec_props,
+                        )
+                        .map(|u| (u, false))
+                    };
                     let failed = result.is_err();
-                    *slot = Some(result);
+                    out.push(result);
                     if failed {
                         break;
                     }
                 }
+                worker_results.push(WorkerFreshResult {
+                    chunks: vec![(0, out)],
+                    local_names: rec_names.local_strings,
+                    local_props: rec_props.local_strings,
+                });
             } else {
-                // Partition `stale` into ~4x threads contiguous char-balanced slices so large
-                // units do not bottleneck a single worker.
+                // Partition `stale` into ~4x threads contiguous char-balanced slices and steal
+                // them across `threads` persistent workers, each owning ONE `SymRecorder` pair.
                 let weights: Vec<usize> = stale
                     .iter()
-                    .map(|&i| {
-                        units[i]
+                    .map(|&(i, names_only)| {
+                        let base = units[i]
                             .nodes
                             .iter()
                             .map(|&n| n.get_length(ast).max(1) as usize)
                             .sum::<usize>()
-                            .max(1)
+                            .max(1);
+                        if names_only { (base / 3).max(1) } else { base }
                     })
                     .collect();
                 let total_weight: usize = weights.iter().sum();
@@ -1436,56 +2497,145 @@ impl ReferenceMapBuilder<'_> {
                 if start < stale.len() {
                     ranges.push((start, stale.len()));
                 }
-                let batches = crate::parallel_parse::run_scoped_indexed(
-                    "closure-optcalls",
-                    threads,
-                    &ranges,
-                    |_idx, &(s, e)| {
-                        let mut rec_names = IndexMap::default();
-                        let mut rec_props = IndexMap::default();
+                let worker_count = threads.min(ranges.len());
+                let next = AtomicUsize::new(0);
+                let ranges_ref = &ranges;
+                let stale_ref = &stale;
+                let script_before_ref = &script_before;
+                let prev_sizes_ref = &previous_sizes;
+                let extern_props_ref: &IndexSet<JsString> = extern_props;
+                let run_worker = || -> WorkerFreshResult {
+                    let mut rec_names = SymRecorder::new(name_universe);
+                    let mut rec_props = SymRecorder::new(prop_universe);
+                    let mut chunks = Vec::new();
+                    loop {
+                        let r_idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(s, e)) = ranges_ref.get(r_idx) else {
+                            break;
+                        };
                         let mut out = Vec::with_capacity(e - s);
-                        for &i in &stale[s..e] {
-                            let result = walk_unit(
-                                ast,
-                                coding_convention,
-                                i,
-                                &mut rec_names,
-                                &mut rec_props,
-                            );
+                        for &(i, names_only) in &stale_ref[s..e] {
+                            let result = if names_only {
+                                walk_unit_names_only(
+                                    ast,
+                                    coding_convention,
+                                    extern_props_ref,
+                                    tracked_globals,
+                                    tracked_bloom,
+                                    tracked_global_gen,
+                                    &units[i],
+                                    script_before_ref[i],
+                                    names_only_ref[i].as_ref().unwrap(),
+                                    &mut rec_names,
+                                )
+                                .map(|u| (u, true))
+                            } else {
+                                walk_unit(
+                                    ast,
+                                    coding_convention,
+                                    extern_props_ref,
+                                    tracked_globals,
+                                    tracked_bloom,
+                                    tracked_global_gen,
+                                    &units[i],
+                                    script_before_ref[i],
+                                    prev_sizes_ref[i],
+                                    &mut rec_names,
+                                    &mut rec_props,
+                                )
+                                .map(|u| (u, false))
+                            };
                             let failed = result.is_err();
                             out.push(result);
                             if failed {
                                 break;
                             }
                         }
-                        Some((s, out))
-                    },
-                );
-                for batch in batches {
-                    for (_, (start, out)) in batch {
-                        for (k, result) in out.into_iter().enumerate() {
-                            fresh[start + k] = Some(result);
+                        chunks.push((s, out));
+                    }
+                    WorkerFreshResult {
+                        chunks,
+                        local_names: rec_names.local_strings,
+                        local_props: rec_props.local_strings,
+                    }
+                };
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count - 1);
+                    for _ in 1..worker_count {
+                        let h = std::thread::Builder::new()
+                            .name("closure-optcalls".into())
+                            .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
+                            .spawn_scoped(scope, run_worker)
+                            .expect("spawn optcalls worker");
+                        handles.push(h);
+                    }
+                    worker_results.push(run_worker());
+                    for h in handles {
+                        worker_results.push(h.join().expect("optcalls worker panicked"));
+                    }
+                });
+            }
+        }
+
+        // Intern each worker thread's newly discovered strings once (<= 8 tables) and remap.
+        let mut fresh: Vec<Option<Result<(UnitReferences, bool), WalkFailure>>> =
+            (0..stale.len()).map(|_| None).collect();
+        for wr in worker_results {
+            let name_remap: Vec<u32> = wr
+                .local_names
+                .into_iter()
+                .map(|s| cache.name_universe.intern_owned(s))
+                .collect();
+            let prop_remap: Vec<u32> = wr
+                .local_props
+                .into_iter()
+                .map(|s| cache.prop_universe.intern_owned(s))
+                .collect();
+            for (chunk_start, out_units) in wr.chunks {
+                for (k, mut res) in out_units.into_iter().enumerate() {
+                    if let Ok((walked, names_only)) = &mut res {
+                        walked.names.remap_local(&name_remap);
+                        if !*names_only {
+                            Arc::get_mut(&mut walked.props)
+                                .expect("fresh props Arc is unique")
+                                .remap_local(&prop_remap);
                         }
                     }
+                    fresh[chunk_start + k] = Some(res);
                 }
             }
         }
-        for (k, &i) in stale.iter().enumerate() {
+
+        for (k, &(i, _)) in stale.iter().enumerate() {
             match fresh[k].take() {
-                Some(Ok(mut walked)) => {
-                    for (n, stamp) in &mut walked.stamps {
-                        *stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, *n);
+                Some(Ok((mut walked, names_only))) => {
+                    if !names_only {
+                        let scope_cache = &compiler.syntactic_scope_cache;
+                        walked.stamps = units[i]
+                            .nodes
+                            .iter()
+                            .map(|&n| (n, scope_cache.recorded_deep_stamp(n)))
+                            .collect();
                     }
                     if verify && let Some(cached) = &entries[i] {
                         assert!(
                             cached.names == walked.names
-                                && cached.props == walked.props
+                                && *cached.props == *walked.props
                                 && cached.quoted == walked.quoted,
                             "OptimizeCalls unit cache: cached references of {} differ from a walk",
                             units[i].nodes[0].to_string(compiler)
                         );
+                    } else if verify && let Some(old) = &names_only_base[i] {
+                        assert!(
+                            *old.props == *walked.props && old.quoted == walked.quoted,
+                            "OptimizeCalls unit cache: cached props of {} differ after global_gen bump",
+                            units[i].nodes[0].to_string(compiler)
+                        );
+                        walked.props = Arc::clone(&old.props);
+                        entries[i] = Some(Arc::new(walked));
+                    } else {
+                        entries[i] = Some(Arc::new(walked));
                     }
-                    entries[i] = Some(Arc::new(walked));
                 }
                 Some(Err(fail)) => {
                     NodeTraversal::throw_unexpected_exception_at(
@@ -1500,185 +2650,349 @@ impl ReferenceMapBuilder<'_> {
             }
         }
 
-        let mut names = std::mem::take(&mut references.names);
-        let mut props = std::mem::take(&mut references.props);
-        let previous = cache.previous.take();
-        let total_keys: usize = entries
+        let final_entries: Vec<Arc<UnitReferences>> = entries
+            .into_iter()
+            .map(|e| e.expect("every unit has a current entry"))
+            .collect();
+
+        // Build O(1) dense filters indexed by persistent `sym_id`:
+        // - `is_global_name`: probe `name_universe` once per global var (instead of per ref!).
+        // - `is_not_accessor_prop`: probe `prop_universe` once per accessor.
+        let mut is_global_name = vec![false; cache.name_universe.len()];
+        for var in global_scope.get_var_iterable(compiler) {
+            if !var.is_extern(compiler) {
+                let name = var.get_name(compiler);
+                if let Some(id) = cache.name_universe.get_id(&name) {
+                    is_global_name[id as usize] = true;
+                }
+            }
+        }
+        let mut is_not_accessor_prop = vec![true; cache.prop_universe.len()];
+        for accessor_name in accessor_summary.get_accessors().keys() {
+            if let Some(id) = cache.prop_universe.get_id(accessor_name) {
+                is_not_accessor_prop[id as usize] = false;
+            }
+        }
+
+        let total_keys: usize = final_entries
             .iter()
-            .flatten()
             .map(|e| e.names.keys.len() + e.props.keys.len())
             .sum();
-        let merge_threads = if total_keys >= 65_536 {
-            parallel_thread_count(total_keys, 32_768, 8)
+        let merge_threads = if verify && total_keys >= 64 {
+            parallel_thread_count(total_keys, 32, 4).max(2)
         } else {
-            1
+            parallel_thread_count_for_chars(total_keys, 32_768, root_chars, 1_000_000, 4)
         };
-        if merge_threads < 2 {
-            for entry in entries.iter().flatten() {
-                let name_nodes = &entry.names.nodes;
-                for (name, start, end) in &entry.names.keys {
-                    let h = name.hash_code() as usize;
-                    if (global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
-                        && global_names.contains(name)
-                    {
-                        add_references_sized(
-                            &mut names,
-                            previous.as_ref().map(|p| &p.names),
-                            name,
-                            &name_nodes[*start as usize..*end as usize],
-                        );
+
+        fn align_by_ptr<F: Fn(&Arc<UnitReferences>) -> usize>(
+            prev: &[Arc<UnitReferences>],
+            cur: &[Arc<UnitReferences>],
+            ptr_of: F,
+        ) -> Option<(Vec<u32>, Vec<bool>)> {
+            let prev_len = prev.len();
+            let cur_len = cur.len();
+            let mut old_to_new = vec![u32::MAX; prev_len];
+            let mut new_matched = vec![false; cur_len];
+            if prev_len == cur_len {
+                let mut all_in_place = true;
+                for i in 0..cur_len {
+                    if ptr_of(&prev[i]) == ptr_of(&cur[i]) {
+                        old_to_new[i] = i as u32;
+                        new_matched[i] = true;
+                    } else {
+                        all_in_place = false;
                     }
                 }
-                let prop_nodes = &entry.props.nodes;
-                for (name, start, end) in &entry.props.keys {
-                    add_references_sized(
-                        &mut props,
-                        previous.as_ref().map(|p| &p.props),
-                        name,
-                        &prop_nodes[*start as usize..*end as usize],
-                    );
+                if all_in_place {
+                    return Some((old_to_new, new_matched));
                 }
+                let mut prev_ptrs: LookupMap<usize, u32> = LookupMap::with_capacity(prev_len);
+                for (old_i, e) in prev.iter().enumerate() {
+                    if old_to_new[old_i] == u32::MAX {
+                        prev_ptrs.insert(ptr_of(e), old_i as u32);
+                    }
+                }
+                let mut last_old: Option<u32> = None;
+                for (new_i, e) in cur.iter().enumerate() {
+                    if new_matched[new_i] {
+                        let old_i = new_i as u32;
+                        if last_old.is_some_and(|lo| old_i <= lo) {
+                            return None;
+                        }
+                        last_old = Some(old_i);
+                    } else if let Some(&old_i) = prev_ptrs.get(&ptr_of(e)) {
+                        if last_old.is_some_and(|lo| old_i <= lo) {
+                            return None;
+                        }
+                        old_to_new[old_i as usize] = new_i as u32;
+                        new_matched[new_i] = true;
+                        last_old = Some(old_i);
+                    }
+                }
+                return Some((old_to_new, new_matched));
+            }
+            let mut prev_ptrs: LookupMap<usize, u32> = LookupMap::with_capacity(prev_len);
+            for (old_i, e) in prev.iter().enumerate() {
+                prev_ptrs.insert(ptr_of(e), old_i as u32);
+            }
+            let mut last_old: Option<u32> = None;
+            for (new_i, e) in cur.iter().enumerate() {
+                if let Some(&old_i) = prev_ptrs.get(&ptr_of(e)) {
+                    if last_old.is_some_and(|lo| old_i <= lo) {
+                        return None;
+                    }
+                    old_to_new[old_i as usize] = new_i as u32;
+                    new_matched[new_i] = true;
+                    last_old = Some(old_i);
+                }
+            }
+            Some((old_to_new, new_matched))
+        }
+
+        let prev_merged = cache.prev_merged.take();
+        let (names, name_meta, props, prop_meta) = if let Some(prev) = prev_merged {
+            let names_align =
+                align_by_ptr(&prev.entries, &final_entries, |e| Arc::as_ptr(e) as usize);
+            let props_align = align_by_ptr(&prev.entries, &final_entries, |e| {
+                Arc::as_ptr(&e.props) as usize
+            });
+
+            let names_inc = names_align.map(|(old_to_new, new_matched)| {
+                let mut dirty = vec![false; cache.name_universe.len()];
+                let mut dirty_count = 0usize;
+                let mut mark = |e: &UnitReferences| {
+                    for &(sym_id, _, _) in &e.names.keys {
+                        let s = sym_id as usize;
+                        if !dirty[s]
+                            && (is_global_name[s]
+                                || prev.was_global_name.get(s).copied().unwrap_or(false))
+                        {
+                            dirty[s] = true;
+                            dirty_count += 1;
+                        }
+                    }
+                };
+                for (old_i, e) in prev.entries.iter().enumerate() {
+                    if old_to_new[old_i] == u32::MAX {
+                        mark(e);
+                    }
+                }
+                for (new_i, e) in final_entries.iter().enumerate() {
+                    if !new_matched[new_i] {
+                        mark(e);
+                    }
+                }
+                for (s, &now_global) in is_global_name.iter().enumerate() {
+                    let was_global = prev.was_global_name.get(s).copied().unwrap_or(false);
+                    if was_global != now_global && !dirty[s] {
+                        dirty[s] = true;
+                        dirty_count += 1;
+                    }
+                }
+                (old_to_new, dirty, dirty_count)
+            });
+
+            let props_inc = props_align.map(|(old_to_new, new_matched)| {
+                let mut dirty = vec![false; cache.prop_universe.len()];
+                let mut dirty_count = 0usize;
+                let mut mark = |e: &UnitReferences| {
+                    for &(sym_id, _, _) in &e.props.keys {
+                        let s = sym_id as usize;
+                        if !dirty[s]
+                            && (is_not_accessor_prop[s]
+                                || prev.was_not_accessor_prop.get(s).copied().unwrap_or(true))
+                        {
+                            dirty[s] = true;
+                            dirty_count += 1;
+                        }
+                    }
+                };
+                for (old_i, e) in prev.entries.iter().enumerate() {
+                    if old_to_new[old_i] == u32::MAX {
+                        mark(e);
+                    }
+                }
+                for (new_i, e) in final_entries.iter().enumerate() {
+                    if !new_matched[new_i] {
+                        mark(e);
+                    }
+                }
+                let same_accessors = prev
+                    .accessor_summary
+                    .as_ref()
+                    .zip(compiler.get_accessor_summary())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                if !same_accessors {
+                    for (s, &now_ok) in is_not_accessor_prop.iter().enumerate() {
+                        let was_ok = prev.was_not_accessor_prop.get(s).copied().unwrap_or(true);
+                        if was_ok != now_ok && !dirty[s] {
+                            dirty[s] = true;
+                            dirty_count += 1;
+                        }
+                    }
+                }
+                (old_to_new, dirty, dirty_count)
+            });
+
+            let prev_names = prev.reference_map.names;
+            let prev_props = prev.reference_map.props;
+            let prev_name_meta = prev.name_meta;
+            let prev_prop_meta = prev.prop_meta;
+            let entries_ref = &final_entries;
+            let name_uni_ref = &cache.name_universe;
+            let prop_uni_ref = &cache.prop_universe;
+            let is_global_ref = &is_global_name;
+            let is_not_acc_ref = &is_not_accessor_prop;
+
+            let run_names = |mt: usize| match names_inc {
+                Some((ref old_to_new, ref dirty, dirty_count)) => incremental_update_symbols(
+                    entries_ref,
+                    name_uni_ref,
+                    is_global_ref,
+                    dirty,
+                    dirty_count,
+                    old_to_new,
+                    prev_names,
+                    prev_name_meta,
+                    false,
+                    mt,
+                ),
+                None => {
+                    drop(prev_names);
+                    drop(prev_name_meta);
+                    full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, mt)
+                }
+            };
+            let run_props = |mt: usize| match props_inc {
+                Some((ref old_to_new, ref dirty, dirty_count)) => incremental_update_symbols(
+                    entries_ref,
+                    prop_uni_ref,
+                    is_not_acc_ref,
+                    dirty,
+                    dirty_count,
+                    old_to_new,
+                    prev_props,
+                    prev_prop_meta,
+                    true,
+                    mt,
+                ),
+                None => {
+                    drop(prev_props);
+                    drop(prev_prop_meta);
+                    full_merge_symbols(entries_ref, prop_uni_ref, is_not_acc_ref, true, mt)
+                }
+            };
+
+            if merge_threads >= 2 {
+                let ((n, nm), (p, pm)) = std::thread::scope(|scope| {
+                    let nh = scope.spawn(move || run_names(1));
+                    let p = run_props(merge_threads);
+                    let n = nh.join().expect("optcalls name merge panicked");
+                    (n, p)
+                });
+                (n, nm, p, pm)
+            } else {
+                let (n, nm) = run_names(1);
+                let (p, pm) = run_props(1);
+                (n, nm, p, pm)
             }
         } else {
-            // Rust-only (performance divergence): build per-slice `(names, props)` maps in
-            // parallel across contiguous key-count-balanced slices of `entries`, then concatenate
-            // bucket maps in exact order `0..K` (merging `names` and `props` concurrently across
-            // two threads) to preserve exact `IndexMap` key insertion order and `Vec<NodeId>`
-            // concatenation order.
-            let target_per_slice = (total_keys / merge_threads).max(1);
-            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(merge_threads + 1);
-            let mut start = 0usize;
-            let mut acc = 0usize;
-            for (i, entry) in entries.iter().enumerate() {
-                if let Some(e) = entry {
-                    acc += e.names.keys.len() + e.props.keys.len();
-                }
-                if acc >= target_per_slice
-                    && i + 1 < entries.len()
-                    && ranges.len() + 1 < merge_threads
-                {
-                    ranges.push((start, i + 1));
-                    start = i + 1;
-                    acc = 0;
-                }
-            }
-            if start < entries.len() {
-                ranges.push((start, entries.len()));
-            }
-            type MergeBucket = (
-                IndexMap<JsString, Vec<NodeId>>,
-                IndexMap<JsString, Vec<NodeId>>,
-            );
-            let mut buckets: Vec<Option<MergeBucket>> = (0..ranges.len()).map(|_| None).collect();
-            {
-                let entries_ref = &entries;
-                let previous_ref = previous.as_ref();
-                let batches = crate::parallel_parse::run_scoped_indexed(
-                    "closure-optcalls-merge",
-                    merge_threads,
-                    &ranges,
-                    |bucket_idx, &(s, e)| {
-                        let prev_names = (bucket_idx == 0)
-                            .then(|| previous_ref.map(|p| &p.names))
-                            .flatten();
-                        let prev_props = (bucket_idx == 0)
-                            .then(|| previous_ref.map(|p| &p.props))
-                            .flatten();
-                        let mut b_names = if let Some(p) = prev_names {
-                            IndexMap::with_capacity_and_hasher(p.len(), Default::default())
-                        } else {
-                            IndexMap::default()
-                        };
-                        let mut b_props = if let Some(p) = prev_props {
-                            IndexMap::with_capacity_and_hasher(p.len(), Default::default())
-                        } else {
-                            IndexMap::default()
-                        };
-                        for entry in entries_ref[s..e].iter().flatten() {
-                            let name_nodes = &entry.names.nodes;
-                            for (name, st, en) in &entry.names.keys {
-                                let h = name.hash_code() as usize;
-                                if (global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
-                                    && global_names.contains(name)
-                                {
-                                    add_references_sized(
-                                        &mut b_names,
-                                        prev_names,
-                                        name,
-                                        &name_nodes[*st as usize..*en as usize],
-                                    );
-                                }
-                            }
-                            let prop_nodes = &entry.props.nodes;
-                            for (name, st, en) in &entry.props.keys {
-                                add_references_sized(
-                                    &mut b_props,
-                                    prev_props,
-                                    name,
-                                    &prop_nodes[*st as usize..*en as usize],
-                                );
-                            }
-                        }
-                        Some((b_names, b_props))
-                    },
-                );
-                for batch in batches {
-                    for (idx, bucket) in batch {
-                        buckets[idx] = Some(bucket);
-                    }
-                }
-            }
-            let mut name_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
-                Vec::with_capacity(buckets.len());
-            let mut prop_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
-                Vec::with_capacity(buckets.len());
-            for (idx, bucket) in buckets.into_iter().enumerate() {
-                let (bn, bp) = bucket.expect("every merge bucket processed");
-                if idx == 0 && names.is_empty() && props.is_empty() {
-                    names = bn;
-                    props = bp;
-                } else {
-                    name_buckets.push(bn);
-                    prop_buckets.push(bp);
-                }
-            }
-            let prev_names = previous.as_ref().map(|p| &p.names);
-            let prev_props = previous.as_ref().map(|p| &p.props);
-            std::thread::scope(|scope| {
-                let names_ref = &mut names;
-                scope.spawn(move || {
-                    for b in name_buckets {
-                        merge_bucket_map(names_ref, prev_names, b);
-                    }
+            let entries_ref = &final_entries;
+            let name_uni_ref = &cache.name_universe;
+            let prop_uni_ref = &cache.prop_universe;
+            let is_global_ref = &is_global_name;
+            let is_not_acc_ref = &is_not_accessor_prop;
+            if merge_threads >= 2 {
+                let ((n, nm), (p, pm)) = std::thread::scope(|scope| {
+                    let nh = scope.spawn(move || {
+                        full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, 1)
+                    });
+                    let p = full_merge_symbols(
+                        entries_ref,
+                        prop_uni_ref,
+                        is_not_acc_ref,
+                        true,
+                        merge_threads,
+                    );
+                    let n = nh.join().expect("optcalls full name merge panicked");
+                    (n, p)
                 });
-                for b in prop_buckets {
-                    merge_bucket_map(&mut props, prev_props, b);
+                (n, nm, p, pm)
+            } else {
+                let (n, nm) =
+                    full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, 1);
+                let (p, pm) =
+                    full_merge_symbols(entries_ref, prop_uni_ref, is_not_acc_ref, true, 1);
+                (n, nm, p, pm)
+            }
+        };
+
+        if verify {
+            // Verify exact key order and exact `Vec<NodeId>` contents against a naive serial merge.
+            let mut ref_names: IndexMap<JsString, Vec<NodeId>> = IndexMap::default();
+            let mut ref_props: IndexMap<JsString, Vec<NodeId>> = IndexMap::default();
+            for entry in &final_entries {
+                for &(sym_id, st, en) in &entry.names.keys {
+                    if is_global_name[sym_id as usize] {
+                        let s = cache.name_universe.get_str(sym_id);
+                        ref_names
+                            .entry(s.clone())
+                            .or_default()
+                            .extend_from_slice(&entry.names.nodes[st as usize..en as usize]);
+                    }
                 }
-            });
+                for &(sym_id, st, en) in &entry.props.keys {
+                    if is_not_accessor_prop[sym_id as usize] {
+                        let s = cache.prop_universe.get_str(sym_id);
+                        ref_props
+                            .entry(s.clone())
+                            .or_default()
+                            .extend_from_slice(&entry.props.nodes[st as usize..en as usize]);
+                    }
+                }
+            }
+            assert!(
+                names.len() == ref_names.len()
+                    && names
+                        .iter()
+                        .zip(ref_names.iter())
+                        .all(|((ka, va), (kb, vb))| ka == kb && va == vb),
+                "OptimizeCalls merge verify: names map differs from naive serial merge"
+            );
+            assert!(
+                props.len() == ref_props.len()
+                    && props
+                        .iter()
+                        .zip(ref_props.iter())
+                        .all(|((ka, va), (kb, vb))| ka == kb && va == vb),
+                "OptimizeCalls merge verify: props map differs from naive serial merge"
+            );
         }
-        drop(previous);
+
         references.names = names;
         references.props = props;
-        compiler.optimize_calls_unit_cache = UnitReferenceCache {
-            extern_props: set_props,
-            units: units
-                .iter()
-                .zip(entries)
-                .filter_map(|(unit, entry)| Some((unit.nodes[0], entry?)))
-                .collect(),
-            previous: None,
-        };
+        cache.extern_props = set_props;
+        cache.units = units
+            .iter()
+            .zip(final_entries.iter())
+            .map(|(unit, entry)| (unit.nodes[0], Arc::clone(entry)))
+            .collect();
+        cache.prev_merged = None;
+        compiler.optimize_calls_unit_cache = cache;
+
+        CollectedMeta {
+            entries: final_entries,
+            is_global_name,
+            is_not_accessor_prop,
+            name_meta,
+            prop_meta,
+        }
     }
 
     // port: OptimizeCalls.ReferenceMapBuildingCallback#shouldTraverse
     fn walk_node(&mut self, n: NodeId, in_global_scope: bool) {
         let ast = self.ast;
         let token = n.get_token(ast);
-        if token == Token::FUNCTION
-            && let Some(recording) = &mut self.recording
-        {
-            recording.stamps.push((n, 0));
-        }
         match token {
             Token::SCRIPT => {
                 if !((self.consider_externs && in_global_scope) || !n.is_from_externs(ast)) {
@@ -1751,6 +3065,200 @@ impl ReferenceMapBuilder<'_> {
         self.visit(n, token);
     }
 
+    fn walk_node_recording_quoted(
+        &mut self,
+        n: NodeId,
+        in_global_scope: bool,
+        quoted: &mut Vec<(NodeId, bool)>,
+    ) {
+        let ast = self.ast;
+        let token = n.get_token(ast);
+        match token {
+            Token::SCRIPT => {
+                if !((self.consider_externs && in_global_scope) || !n.is_from_externs(ast)) {
+                    return;
+                }
+                let prev_script = self.current_script;
+                self.current_script = Some(n);
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node_recording_quoted(c, in_global_scope, quoted);
+                    child = c.get_next(ast);
+                }
+                self.current_script = prev_script;
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                self.walk_node_recording_quoted(extends_clause, in_global_scope, quoted);
+                self.walk_node_recording_quoted(class_name, false, quoted);
+                self.walk_node_recording_quoted(body, false, quoted);
+                return;
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                        self.walk_node_recording_quoted(
+                            c.get_first_child(ast).unwrap(),
+                            false,
+                            quoted,
+                        );
+                    }
+                    child = c.get_next(ast);
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    match c.get_token(ast) {
+                        Token::COMPUTED_PROP => {
+                            self.walk_node_recording_quoted(
+                                c.get_last_child(ast).unwrap(),
+                                false,
+                                quoted,
+                            );
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            if c.has_two_children(ast) {
+                                self.walk_node_recording_quoted(
+                                    c.get_last_child(ast).unwrap(),
+                                    false,
+                                    quoted,
+                                );
+                            }
+                        }
+                        _ => self.walk_node_recording_quoted(c, false, quoted),
+                    }
+                    child = c.get_next(ast);
+                }
+                return;
+            }
+            _ => {
+                let child_global = in_global_scope
+                    && !matches!(
+                        token,
+                        Token::FUNCTION
+                            | Token::MODULE_BODY
+                            | Token::BLOCK
+                            | Token::FOR
+                            | Token::FOR_IN
+                            | Token::FOR_OF
+                            | Token::FOR_AWAIT_OF
+                            | Token::SWITCH_BODY
+                    );
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node_recording_quoted(c, child_global, quoted);
+                    child = c.get_next(ast);
+                }
+            }
+        }
+        self.visit_recording_quoted(n, token, quoted);
+    }
+
+    fn walk_node_names_only(&mut self, n: NodeId, in_global_scope: bool) {
+        let ast = self.ast;
+        let token = n.get_token(ast);
+        match token {
+            Token::SCRIPT => {
+                if !((self.consider_externs && in_global_scope) || !n.is_from_externs(ast)) {
+                    return;
+                }
+                let prev_script = self.current_script;
+                self.current_script = Some(n);
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node_names_only(c, in_global_scope);
+                    child = c.get_next(ast);
+                }
+                self.current_script = prev_script;
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                self.walk_node_names_only(extends_clause, in_global_scope);
+                self.walk_node_names_only(class_name, false);
+                self.walk_node_names_only(body, false);
+                return;
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                        self.walk_node_names_only(c.get_first_child(ast).unwrap(), false);
+                    }
+                    child = c.get_next(ast);
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    match c.get_token(ast) {
+                        Token::COMPUTED_PROP => {
+                            self.walk_node_names_only(c.get_last_child(ast).unwrap(), false);
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            if c.has_two_children(ast) {
+                                self.walk_node_names_only(c.get_last_child(ast).unwrap(), false);
+                            }
+                        }
+                        _ => self.walk_node_names_only(c, false),
+                    }
+                    child = c.get_next(ast);
+                }
+                return;
+            }
+            _ => {
+                let child_global = in_global_scope
+                    && !matches!(
+                        token,
+                        Token::FUNCTION
+                            | Token::MODULE_BODY
+                            | Token::BLOCK
+                            | Token::FOR
+                            | Token::FOR_IN
+                            | Token::FOR_OF
+                            | Token::FOR_AWAIT_OF
+                            | Token::SWITCH_BODY
+                    );
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node_names_only(c, child_global);
+                    child = c.get_next(ast);
+                }
+            }
+        }
+        self.visit_names_only(n, token);
+    }
+
+    #[inline]
+    fn visit_names_only(&mut self, n: NodeId, token: Token) {
+        match token {
+            Token::NAME => {
+                self.maybe_add_name_reference(n, n);
+            }
+            Token::SUPER => {
+                self.current_node = Some(n);
+                let ast = self.ast;
+                let parent = n.get_parent(ast).unwrap();
+                if parent.is_call(ast) && n.is_first_child_of(ast, Some(parent)) {
+                    let enclosing_class =
+                        check_not_null!(NodeUtil::get_enclosing_class(ast, parent));
+                    let extends_node = enclosing_class.get_second_child(ast).unwrap();
+                    check_state!(
+                        !extends_node.is_empty(ast),
+                        "super call appears in class without extends clause"
+                    );
+                    if extends_node.is_name(ast) {
+                        self.maybe_add_name_reference(extends_node, n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // port: OptimizeCalls.ReferenceMapBuildingCallback#visitSuper
     fn visit_super(&mut self, super_node: NodeId) {
         let ast = self.ast;
@@ -1779,19 +3287,15 @@ impl ReferenceMapBuilder<'_> {
     #[inline]
     fn maybe_add_name_reference(&mut self, name_node: NodeId, n: NodeId) {
         let name = name_node.get_string_ref(self.ast);
-        if self.recording.is_some() {
-            if let Some(refs) = self.rec_names.get_mut(name) {
-                refs.push(n);
-            } else {
-                self.rec_names.insert(name.clone(), SmallRefList::One(n));
-            }
-            return;
-        }
         let h = name.hash_code() as usize;
         if (self.global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) == 0 {
             return;
         }
         if self.global_names.contains(name) {
+            if let Some(rec) = &mut self.rec_names {
+                rec.record(name, n);
+                return;
+            }
             if let Some(refs) = self.names.get_mut(name) {
                 refs.push(n);
             } else {
@@ -1802,14 +3306,10 @@ impl ReferenceMapBuilder<'_> {
 
     // port: OptimizeCalls.ReferenceMapBuildingCallback#maybeAddPropReference
     #[inline]
-    fn maybe_add_prop_reference(&mut self, name: &JsString, n: NodeId) {
+    fn maybe_add_prop_reference(&mut self, name: &'a JsString, n: NodeId) {
         if self.consider_externs || !self.extern_props.contains(name) {
-            if self.recording.is_some() {
-                if let Some(refs) = self.rec_props.get_mut(name) {
-                    refs.push(n);
-                } else {
-                    self.rec_props.insert(name.clone(), SmallRefList::One(n));
-                }
+            if let Some(rec) = &mut self.rec_props {
+                rec.record(name, n);
                 return;
             }
             if let Some(refs) = self.props.get_mut(name) {
@@ -1818,16 +3318,6 @@ impl ReferenceMapBuilder<'_> {
                 self.props.insert(name.clone(), vec![n]);
             }
         }
-    }
-
-    /// `n.is_quoted_string_key()`, recorded while recording.
-    #[inline]
-    fn is_quoted_string_key(&mut self, n: NodeId) -> bool {
-        let quoted = n.is_quoted_string_key(self.ast);
-        if let Some(recording) = &mut self.recording {
-            recording.quoted.push((n, quoted));
-        }
-        quoted
     }
 
     // port: OptimizeCalls.ReferenceMapBuildingCallback#visit
@@ -1862,7 +3352,7 @@ impl ReferenceMapBuilder<'_> {
             | Token::MEMBER_FUNCTION_DEF
             | Token::MEMBER_FIELD_DEF
                 // ignore quoted keys.
-                if !self.is_quoted_string_key(n) =>
+                if !n.is_quoted_string_key(ast) =>
             {
                 self.maybe_add_prop_reference(n.get_string_ref(ast), n);
             }
@@ -1879,6 +3369,60 @@ impl ReferenceMapBuilder<'_> {
             | Token::GETELEM
             // Don't worry about invisible accesses using object rest/spread. To be invoked there
             // would need to be downstream references that use the actual name. We'd see those.
+            | Token::OBJECT_REST
+            | Token::OBJECT_SPREAD => {}
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn visit_recording_quoted(
+        &mut self,
+        n: NodeId,
+        token: Token,
+        quoted: &mut Vec<(NodeId, bool)>,
+    ) {
+        let ast = self.ast;
+        match token {
+            Token::NAME => {
+                self.maybe_add_name_reference(n, n);
+            }
+            Token::OPTCHAIN_GETPROP | Token::GETPROP => {
+                self.maybe_add_prop_reference(n.get_string_ref(ast), n);
+            }
+            Token::CALL => {
+                let fn_name = n.get_first_child(ast).unwrap();
+                if self
+                    .coding_convention
+                    .is_property_rename_function(ast, fn_name)
+                {
+                    let prop_name = NodeUtil::get_argument_for_call_or_new(ast, n, 0);
+                    if let Some(prop_name) = prop_name {
+                        self.maybe_add_prop_reference(prop_name.get_string_ref(ast), n);
+                    }
+                }
+            }
+
+            Token::STRING_KEY
+            | Token::GETTER_DEF
+            | Token::SETTER_DEF
+            | Token::MEMBER_FUNCTION_DEF
+            | Token::MEMBER_FIELD_DEF => {
+                let is_quoted = n.is_quoted_string_key(ast);
+                quoted.push((n, is_quoted));
+                if !is_quoted {
+                    self.maybe_add_prop_reference(n.get_string_ref(ast), n);
+                }
+            }
+
+            Token::SUPER => {
+                self.current_node = Some(n);
+                self.visit_super(n);
+            }
+            Token::COMPUTED_PROP
+            | Token::COMPUTED_FIELD_DEF
+            | Token::OPTCHAIN_GETELEM
+            | Token::GETELEM
             | Token::OBJECT_REST
             | Token::OBJECT_SPREAD => {}
             _ => {}
