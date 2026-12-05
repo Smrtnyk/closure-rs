@@ -19,17 +19,13 @@
 //! Port of EmptyStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct EmptyStatementTree {}
 
 impl EmptyStatementTree {
     // port: EmptyStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::EMPTY_STATEMENT,
-            location,
-            ParseTreeData::EmptyStatementTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::EmptyStatementTree(Self {}))
     }
 }

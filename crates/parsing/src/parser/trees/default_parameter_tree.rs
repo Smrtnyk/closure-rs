@@ -19,7 +19,7 @@
 //! Port of DefaultParameterTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DefaultParameterTree {
     pub lhs: Tree,
     pub default_value: Tree,
@@ -28,9 +28,13 @@ pub struct DefaultParameterTree {
 impl DefaultParameterTree {
     // port: DefaultParameterTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, lhs: Tree, default_value: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::DEFAULT_PARAMETER,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        lhs: Tree,
+        default_value: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::DefaultParameterTree(Self { lhs, default_value }),
         )

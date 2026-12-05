@@ -22,17 +22,40 @@ use closure_rhino::java_lang::{is_digit, is_letter};
 
 /// JS identifier parsing utilities.
 pub struct Identifiers;
+
+// Rust-only (performance divergence): single-load ASCII lookup tables avoid repeated range tests
+// across the scanner's identifier scanning loop.
+const ASCII_ID_START: [bool; 128] = {
+    let mut t = [false; 128];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = (i >= b'A' as usize && i <= b'Z' as usize)
+            || (i >= b'a' as usize && i <= b'z' as usize)
+            || i == b'_' as usize
+            || i == b'$' as usize;
+        i += 1;
+    }
+    t
+};
+
+pub(super) const ASCII_ID_PART: [bool; 128] = {
+    let mut t = ASCII_ID_START;
+    let mut i = b'0' as usize;
+    while i <= b'9' as usize {
+        t[i] = true;
+        i += 1;
+    }
+    t
+};
+
 impl Identifiers {
     // Intentional to minimize branches in this code
     // port: Identifiers#isIdentifierStart
+    #[inline]
     pub fn is_identifier_start(ch: u16) -> bool {
         // Most code is written in pure ASCII, so create a fast path here.
         if ch <= 127 {
-            // Intentionally avoiding short circuiting behavior of "||" and "&&".
-            // This minimizes branches in this code which minimizes branch prediction misses.
-            return ((ch >= u16::from(b'A')) & (ch <= u16::from(b'Z')))
-                | ((ch >= u16::from(b'a')) & (ch <= u16::from(b'z')))
-                | ((ch == u16::from(b'_')) | (ch == u16::from(b'$')));
+            return ASCII_ID_START[ch as usize];
         }
         // Handle non-ASCII characters.
         // TODO(tjgq): This should include all characters with the ID_Start property.
@@ -40,13 +63,11 @@ impl Identifiers {
     }
     // Intentional to minimize branches in this code
     // port: Identifiers#isIdentifierPart
+    #[inline]
     pub fn is_identifier_part(ch: u16) -> bool {
         // Most code is written in pure ASCII, so create a fast path here.
         if ch <= 127 {
-            return ((ch >= u16::from(b'A')) & (ch <= u16::from(b'Z')))
-                | ((ch >= u16::from(b'a')) & (ch <= u16::from(b'z')))
-                | ((ch >= u16::from(b'0')) & (ch <= u16::from(b'9')))
-                | ((ch == u16::from(b'_')) | (ch == u16::from(b'$')));
+            return ASCII_ID_PART[ch as usize];
         }
         // Handle non-ASCII characters.
         // TODO(tjgq): This should include all characters with the ID_Continue property, plus

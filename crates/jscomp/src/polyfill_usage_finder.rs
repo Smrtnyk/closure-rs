@@ -20,15 +20,18 @@
 //! `PolyfillUsageFinder.java`.
 use crate::{
     abstract_compiler::{AbstractCompiler, LifeCycleStage},
+    coding_convention::CodingConvention,
     colors::{Color, ColorId, color_registry::ColorRegistry, standard_colors},
     compiler_options::LanguageMode,
     guarded_callback::{GuardedCallback, GuardedCallbackSubclass},
     node_traversal::NodeTraversal,
+    node_util::NodeUtil,
+    parallel_parse,
     syntactic_scope_cache::SyntacticScopeCache,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_resources::resources::resource_loader::ResourceLoader;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument,
     java_lang::pattern::Pattern,
@@ -41,6 +44,59 @@ use std::{
     collections::VecDeque,
     sync::{Arc, LazyLock},
 };
+
+/// Rust-only (performance divergence): controls the parallel `&Ast` scan in
+/// `PolyfillUsageFinder::traverse_excluding_guarded` (`CLOSURE_RS_POLYFILL_FAST=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolyfillFastMode {
+    On,
+    Off,
+    Verify,
+}
+
+static POLYFILL_FAST_MODE: LazyLock<PolyfillFastMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_POLYFILL_FAST").as_deref() {
+            Ok("off") => PolyfillFastMode::Off,
+            Ok("verify") => PolyfillFastMode::Verify,
+            _ => PolyfillFastMode::On,
+        },
+    );
+
+/// Rust-only (performance divergence): 256-bit 2-probe Bloom filter over `(len, first, mid, last)`
+/// UTF-16 code units, rejecting ~90%+ of non-polyfill `NAME`/`GETPROP` strings in O(1) without
+/// hashing the full string or probing a hash table.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bloom256([u64; 4]);
+
+impl Bloom256 {
+    #[inline]
+    fn probe(units: &[u16]) -> (usize, u64, usize, u64) {
+        let len = units.len();
+        let first = u64::from(units.first().copied().unwrap_or(0));
+        let last = u64::from(units.last().copied().unwrap_or(0));
+        let mid = u64::from(units.get(len >> 1).copied().unwrap_or(0));
+        let h =
+            ((len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ first ^ (last << 16) ^ (mid << 32))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let b1 = (h >> 56) as usize;
+        let b2 = ((h >> 48) & 0xff) as usize;
+        (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
+    }
+
+    #[inline]
+    fn insert(&mut self, s: &JsString) {
+        let (w1, m1, w2, m2) = Self::probe(s.as_units());
+        self.0[w1] |= m1;
+        self.0[w2] |= m2;
+    }
+
+    #[inline]
+    fn may_contain(&self, s: &JsString) -> bool {
+        let (w1, m1, w2, m2) = Self::probe(s.as_units());
+        (self.0[w1] & m1) != 0 && (self.0[w2] & m2) != 0
+    }
+}
 
 /// Represents a single polyfill: specifically, for a native symbol, a set of native and polyfill
 /// versions, and a library to ensure is injected if the output version is less than the native
@@ -66,6 +122,15 @@ pub struct Polyfill {
     pub library: String,
 
     pub kind: Kind,
+
+    /// Rust-only (performance divergence): precomputed `FeatureSet::value_of(&native_version)`.
+    pub(crate) native_feature_set: Option<FeatureSet>,
+
+    /// Rust-only (performance divergence): precomputed `FeatureSet::value_of(&polyfill_version)`.
+    pub(crate) polyfill_feature_set: Option<FeatureSet>,
+
+    /// Rust-only (performance divergence): precomputed `native_symbol.starts_with("Iterator.prototype.")`.
+    pub(crate) is_iterator_prototype: bool,
 }
 
 // port: PolyfillUsageFinder.Polyfill.Kind
@@ -84,12 +149,18 @@ impl Polyfill {
         library: String,
         kind: Kind,
     ) -> Self {
+        let native_feature_set = FeatureSet::value_of(&native_version).ok();
+        let polyfill_feature_set = FeatureSet::value_of(&polyfill_version).ok();
+        let is_iterator_prototype = native_symbol.starts_with("Iterator.prototype.");
         Self {
             native_symbol,
             native_version,
             polyfill_version,
             library,
             kind,
+            native_feature_set,
+            polyfill_feature_set,
+            is_iterator_prototype,
         }
     }
 }
@@ -97,7 +168,14 @@ impl Polyfill {
 #[derive(Debug)]
 struct MethodPolyfills {
     guard_name: JsString,
+    guard_id: u32,
     definitions: Vec<Arc<Polyfill>>,
+}
+
+#[derive(Debug)]
+struct StaticPolyfill {
+    polyfill: Arc<Polyfill>,
+    guard_id: u32,
 }
 
 /// Maps from polyfill names to the actual Polyfill object.
@@ -105,13 +183,19 @@ struct MethodPolyfills {
 #[derive(Debug)]
 pub struct Polyfills {
     // Map of method polyfills, keyed by native method name.
-    methods: IndexMap<JsString, MethodPolyfills>,
+    methods: LookupMap<JsString, MethodPolyfills>,
     // Map of static polyfills, keyed by fully-qualified native name.
-    statics: IndexMap<JsString, Arc<Polyfill>>,
+    statics: LookupMap<JsString, StaticPolyfill>,
     // Set of suffixes of qualified names.
-    suffixes: IndexSet<JsString>,
+    suffixes: LookupSet<JsString>,
     // Possible first components of static polyfills and explicit global prefixes.
-    roots: IndexSet<JsString>,
+    roots: LookupSet<JsString>,
+    // Rust-only (performance divergence): Bloom filters for O(1) miss rejection on hot AST walks.
+    statics_bloom: Bloom256,
+    getprop_bloom: Bloom256,
+    suffixes_bloom: Bloom256,
+    roots_bloom: Bloom256,
+    num_guard_ids: usize,
     // Map of all polyfills, keyed by their native version (the first ECMAScript spec version in
     // which they are defined)
     by_native_version: IndexMap<String, Vec<Arc<Polyfill>>>,
@@ -124,42 +208,70 @@ impl Polyfills {
         statics: IndexMap<JsString, Arc<Polyfill>>,
         by_native_version: IndexMap<String, Vec<Arc<Polyfill>>>,
     ) -> Self {
-        let suffixes = statics
-            .keys()
-            .map(|arg| arg.substring_from((arg.last_index_of_char(u16::from(b'.')) + 1) as usize))
-            .collect::<IndexSet<_>>();
-        let roots = statics
-            .keys()
-            .map(
-                |name| match name.as_units().iter().position(|&c| c == u16::from(b'.')) {
-                    None => name.clone(),
-                    Some(end) => name.substring(0, end),
+        let mut suffixes: LookupSet<JsString> = LookupSet::default();
+        let mut suffixes_bloom = Bloom256::default();
+        let mut getprop_bloom = Bloom256::default();
+        let mut roots: LookupSet<JsString> = LookupSet::default();
+        let mut roots_bloom = Bloom256::default();
+        let mut statics_bloom = Bloom256::default();
+
+        for name in statics.keys() {
+            statics_bloom.insert(name);
+            let suffix =
+                name.substring_from((name.last_index_of_char(u16::from(b'.')) + 1) as usize);
+            suffixes_bloom.insert(&suffix);
+            getprop_bloom.insert(&suffix);
+            suffixes.insert(suffix);
+
+            let root = match name.as_units().iter().position(|&c| c == u16::from(b'.')) {
+                None => name.clone(),
+                Some(end) => name.substring(0, end),
+            };
+            roots_bloom.insert(&root);
+            roots.insert(root);
+        }
+        for prefix in GLOBAL_NAMES {
+            let root = JsString::from(prefix.split_once('.').unwrap().0);
+            roots_bloom.insert(&root);
+            roots.insert(root);
+        }
+
+        let mut next_guard_id = 0u32;
+        let mut statics_map: LookupMap<JsString, StaticPolyfill> =
+            LookupMap::with_capacity(statics.len());
+        for (name, polyfill) in statics {
+            let guard_id = next_guard_id;
+            next_guard_id += 1;
+            statics_map.insert(name, StaticPolyfill { polyfill, guard_id });
+        }
+
+        let mut methods_map: LookupMap<JsString, MethodPolyfills> =
+            LookupMap::with_capacity(methods.len());
+        for (name, definitions) in methods {
+            getprop_bloom.insert(&name);
+            let guard_name = JsString::from(".").concat(&name);
+            let guard_id = next_guard_id;
+            next_guard_id += 1;
+            methods_map.insert(
+                name,
+                MethodPolyfills {
+                    guard_name,
+                    guard_id,
+                    definitions,
                 },
-            )
-            .chain(
-                GLOBAL_NAMES
-                    .into_iter()
-                    .map(|prefix| JsString::from(prefix.split_once('.').unwrap().0)),
-            )
-            .collect();
-        let methods = methods
-            .into_iter()
-            .map(|(name, definitions)| {
-                let guard_name = JsString::from(".").concat(&name);
-                (
-                    name,
-                    MethodPolyfills {
-                        guard_name,
-                        definitions,
-                    },
-                )
-            })
-            .collect();
+            );
+        }
+
         Self {
-            methods,
-            statics,
+            methods: methods_map,
+            statics: statics_map,
             suffixes,
             roots,
+            statics_bloom,
+            getprop_bloom,
+            suffixes_bloom,
+            roots_bloom,
+            num_guard_ids: next_guard_id as usize,
             by_native_version,
         }
     }
@@ -380,6 +492,9 @@ pub struct PolyfillUsageFinder {
     // in the finally block before returning, leaving the set empty between top-level calls
     // (avoiding per-call allocation). The calls nest, so the set is kept as a stack.
     has_in_supertypes_list_seen_set: RefCell<Vec<Color>>,
+    /// Rust-only (performance divergence): memoizes `is_disjoint_from_iterator_color` for
+    /// non-union `ColorId`s across the pass.
+    iterator_disjoint_cache: RefCell<LookupMap<ColorId, bool>>,
 }
 
 impl PolyfillUsageFinder {
@@ -398,6 +513,7 @@ impl PolyfillUsageFinder {
                 None
             },
             has_in_supertypes_list_seen_set: RefCell::new(Vec::new()),
+            iterator_disjoint_cache: RefCell::new(LookupMap::new()),
         }
     }
 
@@ -412,11 +528,152 @@ impl PolyfillUsageFinder {
         root: NodeId,
         polyfill_consumer: &mut PolyfillConsumer<'_>,
     ) {
+        let mode = *POLYFILL_FAST_MODE;
+        if mode != PolyfillFastMode::Off
+            && root.is_root(compiler)
+            && compiler.get_coding_convention().property_tests_are_pure()
+            && let Some(scripts) = collect_script_children(compiler, root)
+        {
+            if mode == PolyfillFastMode::Verify {
+                let mut fast_usages = Vec::new();
+                self.traverse_excluding_guarded_parallel(compiler, root, &scripts, &mut |_, u| {
+                    fast_usages.push(u);
+                });
+                let mut serial_usages = Vec::new();
+                NodeTraversal::traverse(
+                    compiler,
+                    root,
+                    &mut Traverser::new(
+                        self,
+                        &mut |_, u| serial_usages.push(u),
+                        Guard::ONLY_UNGUARDED,
+                    ),
+                );
+                let key = |u: &PolyfillUsage| {
+                    (
+                        u.node,
+                        u.polyfill.native_symbol.clone(),
+                        u.name.clone(),
+                        u.is_explicit_global,
+                    )
+                };
+                let fast_keys: Vec<_> = fast_usages.iter().map(key).collect();
+                let serial_keys: Vec<_> = serial_usages.iter().map(key).collect();
+                assert_eq!(
+                    fast_keys, serial_keys,
+                    "CLOSURE_RS_POLYFILL_FAST=verify: parallel scan diverged from serial traversal"
+                );
+                for usage in fast_usages {
+                    polyfill_consumer(compiler, usage);
+                }
+                return;
+            }
+            self.traverse_excluding_guarded_parallel(compiler, root, &scripts, polyfill_consumer);
+            return;
+        }
         NodeTraversal::traverse(
             compiler,
             root,
             &mut Traverser::new(self, polyfill_consumer, Guard::ONLY_UNGUARDED),
         );
+    }
+
+    /// Rust-only (performance divergence): parallel per-script `&Ast` scan for
+    /// `traverse_excluding_guarded`. Because `GuardedCallback` resets context at every `ROOT` ->
+    /// `SCRIPT` boundary and `ROOT` cannot carry guards, scripts are independent except for
+    /// unnormalized global variable shadowing (which is tracked via `global_declared_roots` and
+    /// falls back to exact serial `NodeTraversal` when any collision occurs).
+    fn traverse_excluding_guarded_parallel(
+        &self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        scripts: &[NodeId],
+        polyfill_consumer: &mut PolyfillConsumer<'_>,
+    ) {
+        let is_normalized = compiler.get_life_cycle_stage() == LifeCycleStage::NORMALIZED;
+        let script_chars: usize = scripts
+            .iter()
+            .map(|&s| s.get_length(compiler).max(0) as usize)
+            .sum();
+        let threads = parallel_parse::parallel_thread_count_for_chars(
+            scripts.len(),
+            2,
+            script_chars,
+            750_000,
+            8,
+        );
+        let ast: &Ast = compiler;
+        let cc: &dyn CodingConvention = compiler.get_coding_convention();
+        let polyfills = &self.polyfills;
+        let registry = &self.registry;
+        let disambiguate_properties = self.disambiguate_properties;
+
+        let buckets = parallel_parse::run_scoped_indexed(
+            "polyfill-scan",
+            threads,
+            scripts,
+            |_idx, &script| {
+                let mut scanner = FastGuardedScanner::new(
+                    polyfills,
+                    registry,
+                    disambiguate_properties,
+                    is_normalized,
+                );
+                scanner.scan_script(ast, cc, script);
+                Some(scanner.into_result())
+            },
+        );
+        let mut per_script: Vec<Option<ScriptScanResult>> =
+            (0..scripts.len()).map(|_| None).collect();
+        for bucket in buckets {
+            for (idx, res) in bucket {
+                per_script[idx] = Some(res);
+            }
+        }
+
+        if !is_normalized {
+            let mut global_declared: LookupSet<JsString> = LookupSet::default();
+            if polyfills.roots.contains(&JsString::from("arguments")) {
+                global_declared.insert(JsString::from("arguments"));
+            }
+            for res in per_script.iter().flatten() {
+                for name in &res.global_declared_roots {
+                    global_declared.insert(name.clone());
+                }
+            }
+            // If any script had a non-explicit static candidate shadowed by a global declaration,
+            // fall back to full serial `NodeTraversal` over `root` so cross-script global scopes
+            // are resolved identically.
+            let any_global_collision = !global_declared.is_empty()
+                && per_script.iter().flatten().any(|res| {
+                    res.non_explicit_static_roots
+                        .iter()
+                        .any(|r| global_declared.contains(r))
+                });
+            if any_global_collision {
+                NodeTraversal::traverse(
+                    compiler,
+                    root,
+                    &mut Traverser::new(self, polyfill_consumer, Guard::ONLY_UNGUARDED),
+                );
+                return;
+            }
+        }
+
+        for (idx, &script) in scripts.iter().enumerate() {
+            let res = per_script[idx].take().unwrap();
+            if !is_normalized && res.has_local_shadow_collision() {
+                NodeTraversal::traverse(
+                    compiler,
+                    script,
+                    &mut Traverser::new(self, polyfill_consumer, Guard::ONLY_UNGUARDED),
+                );
+            } else {
+                for usage in res.usages {
+                    polyfill_consumer(compiler, usage);
+                }
+            }
+        }
     }
 
     /// Passes all polyfill usages found, in postorder, to the given polyfillConsumer
@@ -504,10 +761,9 @@ impl PolyfillUsageFinder {
             get_prop_node.is_get_prop(traversal) || get_prop_node.is_opt_chain_get_prop(traversal),
             &get_prop_node.to_string(traversal)
         );
-        if !self
-            .polyfills
-            .suffixes
-            .contains(get_prop_node.get_string_ref(traversal))
+        let prop_name = get_prop_node.get_string_ref(traversal);
+        if !self.polyfills.suffixes_bloom.may_contain(prop_name)
+            || !self.polyfills.suffixes.contains(prop_name)
         {
             // Save execution time by bailing out early if the property name at the end of the chain
             // doesn't match any of the known polyfills.
@@ -529,7 +785,8 @@ impl PolyfillUsageFinder {
         let root_name = owner_node.get_string_ref(traversal);
         // A synthetic NAME can itself contain dots. The complete textual lookup below
         // handles that case, as well as optional chains.
-        if !self.polyfills.roots.contains(root_name)
+        if (!self.polyfills.roots_bloom.may_contain(root_name)
+            || !self.polyfills.roots.contains(root_name))
             && !root_name.as_units().contains(&u16::from(b'.'))
         {
             return None;
@@ -550,29 +807,29 @@ impl PolyfillUsageFinder {
             // (Note that the connecting '.' is included and will also be stripped.)
             // Also, the presence of the explicit global value name means we don't have to check the
             // scope for a shadowing variable as we do below.
-            let polyfill = self
+            let entry = self
                 .polyfills
                 .statics
                 .get(&full_name.substring_from(global_prefix.len()));
-            if let Some(polyfill) = polyfill {
+            if let Some(entry) = entry {
                 return Some(PolyfillUsage::create_explicit(
-                    polyfill.clone(),
+                    entry.polyfill.clone(),
                     get_prop_node,
-                    polyfill.native_symbol.clone(),
+                    entry.polyfill.native_symbol.clone(),
                 ));
             }
         } else {
-            let polyfill = self.polyfills.statics.get(&full_name);
-            if let Some(polyfill) = polyfill {
+            let entry = self.polyfills.statics.get(&full_name);
+            if let Some(entry) = entry {
                 // If we see a declaration of the name, then it is defined by the source code,
                 // and we won't count it as a reference to our polyfill.
                 // Checking the scope is relatively expensive, so we don't want to do it until
                 // we've confirmed that this node looks like it could be a polyfill reference.
                 if self.is_polyfill_visible_in_scope(traversal, &root_name) {
                     return Some(PolyfillUsage::create_non_explicit(
-                        polyfill.clone(),
+                        entry.polyfill.clone(),
                         get_prop_node,
-                        polyfill.native_symbol.clone(),
+                        entry.polyfill.native_symbol.clone(),
                     ));
                 }
             }
@@ -700,14 +957,14 @@ impl<'a, 'c> Traverser<'a, 'c> {
 
     // port: PolyfillUsageFinder.Traverser#visitName
     fn visit_name(&mut self, traversal: &mut NodeTraversal<'_>, name_node: NodeId) {
-        // Rust-only: the name is looked up in place and copied only for a polyfill
+        // Rust-only: the name is bloom-screened and looked up in place, copied only for a polyfill
         // (performance divergence).
         let outer = self.outer;
-        let Some(polyfill) = outer
-            .polyfills
-            .statics
-            .get(name_node.get_string_ref(traversal))
-        else {
+        let name_ref = name_node.get_string_ref(traversal);
+        if !outer.polyfills.statics_bloom.may_contain(name_ref) {
+            return;
+        }
+        let Some(entry) = outer.polyfills.statics.get(name_ref) else {
             // no polyfill exists for this name
             return;
         };
@@ -720,13 +977,21 @@ impl<'a, 'c> Traverser<'a, 'c> {
         {
             self.accept(
                 traversal.get_compiler(),
-                PolyfillUsage::create_non_explicit(polyfill.clone(), name_node, name),
+                PolyfillUsage::create_non_explicit(entry.polyfill.clone(), name_node, name),
             );
         }
     }
 
     // port: PolyfillUsageFinder.Traverser#visitGetPropChain
     fn visit_get_prop_chain(&mut self, traversal: &mut NodeTraversal<'_>, get_prop_node: NodeId) {
+        if !self
+            .outer
+            .polyfills
+            .getprop_bloom
+            .may_contain(get_prop_node.get_string_ref(traversal))
+        {
+            return;
+        }
         // First see if we have a usage that matches a full static polyfill name.
         // e.g. `Array.from` or `globalThis.Promise.allSettled`
         let static_polyfill_usage = self
@@ -759,9 +1024,7 @@ impl<'a, 'c> Traverser<'a, 'c> {
                 let property_name = get_prop_node.get_string(traversal);
                 for polyfill in &methods.definitions {
                     // The iterator test only applies to the exact owner "Iterator".
-                    if outer.disambiguate_properties
-                        && polyfill.native_symbol.starts_with("Iterator.prototype.")
-                    {
+                    if outer.disambiguate_properties && polyfill.is_iterator_prototype {
                         self.color_dependent = self.recording.len();
                         if outer.is_disjoint_from_iterator(
                             traversal,
@@ -948,92 +1211,646 @@ impl PolyfillUsageFinder {
 
     // port: PolyfillUsageFinder#isDisjointFromIterator(Color)
     pub fn is_disjoint_from_iterator_color(&self, receiver: &Color) -> bool {
-        let iterator_color = self
-            .registry
-            .as_ref()
-            .unwrap()
-            .get(standard_colors::ITERATOR_ID);
-        if *receiver == iterator_color {
-            return false;
-        }
-
-        if receiver.is_union() {
-            for alt in receiver.get_union_elements() {
-                if !self.is_disjoint_from_iterator_color(alt) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        if receiver.is_primitive() {
-            return true;
-        }
-        // Back off on invalidating colors that cannot be proven disjoint from Iterator via nominal
-        // supertype edges in ColorRegistry:
-        // - UNKNOWN (?/*) and TOP_OBJECT (Object), which can hold any runtime object (including an
-        //   Iterator) without explicit supertype edges in ColorRegistry.
-        // - Structural interfaces (@record) and record types ({...}) (per b/571244650): because
-        //   Iterator.prototype helper methods are declared on Iterator in the externs, a real
-        //   runtime Iterator (e.g. from `arr.values()` or `Iterator.from(x)`, which inherits from
-        //   Iterator.prototype) structurally satisfies a @record such as
-        //   `{forEach: function(...)}`. When passed to a function parameter typed as that @record,
-        //   the `.forEach()` call site only sees the @record receiver color (which has no nominal
-        //   edge from Iterator in ColorRegistry), and `Iterator.from` itself does not inject the
-        //   separate per-method helper polyfills.
-        // - Nominal types invalidated by type mismatches elsewhere in the program.
-        //
-        // However, in large Google3 builds, native collection types (Array, Map, Set) and their
-        // prototypes are frequently marked isInvalidating due to dynamic property access or type
-        // mismatches elsewhere in the codebase. Because their nominal inheritance hierarchy is
-        // sound and provably disjoint from Iterator, we exempt them from isInvalidating backoff so
-        // that calls on Array/Map/Set do not inject polyfills.
-        if receiver.is_invalidating() && !STANDARD_COLLECTION_IDS.contains(&receiver.get_id()) {
-            return false;
-        }
-
-        // Two types are non-disjoint if either is a supertype of the other:
-        // 1. hasInSupertypesList(receiver, iteratorColor): receiver is a subtype of Iterator
-        //    (e.g. `class MyIter extends Iterator`), which inherits Iterator.prototype methods.
-        // 2. hasInSupertypesList(iteratorColor, receiver): receiver is a supertype of Iterator
-        //    (e.g. `IteratorIterable` from `arr.values()`, or `Iterable`), which can hold an
-        //    Iterator instance at runtime.
-        !self.has_in_supertypes_list(receiver, &iterator_color)
-            && !self.has_in_supertypes_list(&iterator_color, receiver)
+        let mut cache = self.iterator_disjoint_cache.borrow_mut();
+        let mut seen = self.has_in_supertypes_list_seen_set.borrow_mut();
+        is_disjoint_from_iterator_color_cached(
+            self.registry.as_ref().unwrap(),
+            receiver,
+            &mut cache,
+            &mut seen,
+        )
     }
+}
 
-    // port: PolyfillUsageFinder#hasInSupertypesList
-    fn has_in_supertypes_list(&self, sub_ctor: &Color, super_ctor: &Color) -> bool {
-        if self
-            .has_in_supertypes_list_seen_set
-            .borrow()
-            .contains(sub_ctor)
-        {
-            return false;
+/// Rust-only (performance divergence): shared `ColorId`-memoized implementation of
+/// `is_disjoint_from_iterator_color` usable both from `PolyfillUsageFinder` and from parallel
+/// worker threads.
+fn is_disjoint_from_iterator_color_cached(
+    registry: &ColorRegistry,
+    receiver: &Color,
+    cache: &mut LookupMap<ColorId, bool>,
+    seen: &mut Vec<Color>,
+) -> bool {
+    if receiver.is_union() {
+        for alt in receiver.get_union_elements() {
+            if !is_disjoint_from_iterator_color_cached(registry, alt, cache, seen) {
+                return false;
+            }
         }
-        self.has_in_supertypes_list_seen_set
-            .borrow_mut()
-            .push(sub_ctor.clone());
-        let result = (|| {
-            if sub_ctor == super_ctor {
+        return true;
+    }
+    let id = receiver.get_id();
+    if let Some(&cached) = cache.get(&id) {
+        return cached;
+    }
+    let iterator_color = registry.get(standard_colors::ITERATOR_ID);
+    let result = if *receiver == iterator_color {
+        false
+    } else if receiver.is_primitive() {
+        true
+    } else if receiver.is_invalidating() && !STANDARD_COLLECTION_IDS.contains(&id) {
+        false
+    } else {
+        !has_in_supertypes_list(registry, receiver, &iterator_color, seen)
+            && !has_in_supertypes_list(registry, &iterator_color, receiver, seen)
+    };
+    cache.insert(id, result);
+    result
+}
+
+// port: PolyfillUsageFinder#hasInSupertypesList
+fn has_in_supertypes_list(
+    registry: &ColorRegistry,
+    sub_ctor: &Color,
+    super_ctor: &Color,
+    seen: &mut Vec<Color>,
+) -> bool {
+    if seen.contains(sub_ctor) {
+        return false;
+    }
+    seen.push(sub_ctor.clone());
+    let result = (|| {
+        if sub_ctor == super_ctor {
+            return true;
+        }
+        for immediate_supertype in registry.get_disambiguation_supertypes(sub_ctor) {
+            if immediate_supertype.is_union() {
+                for alt in immediate_supertype.get_union_elements() {
+                    if has_in_supertypes_list(registry, alt, super_ctor, seen) {
+                        return true;
+                    }
+                }
+            } else if has_in_supertypes_list(registry, immediate_supertype, super_ctor, seen) {
                 return true;
             }
-            let registry = self.registry.as_ref().unwrap();
-            for immediate_supertype in registry.get_disambiguation_supertypes(sub_ctor) {
-                if immediate_supertype.is_union() {
-                    for alt in immediate_supertype.get_union_elements() {
-                        if self.has_in_supertypes_list(alt, super_ctor) {
-                            return true;
-                        }
-                    }
-                } else if self.has_in_supertypes_list(immediate_supertype, super_ctor) {
-                    return true;
+        }
+        false
+    })();
+    seen.pop();
+    result
+}
+
+/// Rust-only: returns all `SCRIPT` children of `root`, or `None` if `root` has any non-script child.
+fn collect_script_children(ast: &Ast, root: NodeId) -> Option<Vec<NodeId>> {
+    let mut scripts = Vec::new();
+    let mut child = root.get_first_child(ast);
+    while let Some(c) = child {
+        if !c.is_script(ast) {
+            return None;
+        }
+        scripts.push(c);
+        child = c.get_next(ast);
+    }
+    Some(scripts)
+}
+
+/// Rust-only (performance divergence): mirror of `GuardedCallback::Context` for direct `&Ast`
+/// scanning on worker threads.
+#[derive(Clone, Copy)]
+struct FastGuardContext {
+    conditional: Option<NodeId>,
+    safe: bool,
+    linked: usize,
+}
+
+impl FastGuardContext {
+    const EMPTY: Self = Self {
+        conditional: None,
+        safe: false,
+        linked: 0,
+    };
+
+    #[inline]
+    fn link(self, depth: usize, new_conditional: NodeId, new_safe: bool) -> Self {
+        Self {
+            conditional: Some(new_conditional),
+            safe: new_safe,
+            linked: if self.conditional.is_some() { depth } else { 0 },
+        }
+    }
+
+    #[inline]
+    fn propagate(self, safe: bool) -> Self {
+        Self { safe, ..self }
+    }
+
+    #[inline]
+    fn descend(
+        self,
+        depth: usize,
+        ast: &Ast,
+        cc: &dyn CodingConvention,
+        parent: NodeId,
+        child: NodeId,
+    ) -> Self {
+        let first = Some(child) == parent.get_first_child(ast);
+        match parent.get_token(ast) {
+            Token::CAST => self,
+            Token::COMMA => {
+                if Some(child) == parent.get_last_child(ast) {
+                    self
+                } else {
+                    self.propagate(true)
                 }
             }
-            false
-        })();
-        // finally
-        self.has_in_supertypes_list_seen_set.borrow_mut().pop();
-        result
+            Token::AND => {
+                if first {
+                    self.link(depth, parent, true)
+                } else {
+                    self
+                }
+            }
+            Token::OR | Token::COALESCE => {
+                if first {
+                    self.link(depth, parent, false)
+                } else {
+                    self
+                }
+            }
+            Token::HOOK => {
+                if first {
+                    self.link(depth, parent, true)
+                } else {
+                    self
+                }
+            }
+            Token::IF => {
+                if first {
+                    self.link(depth, parent, true)
+                } else {
+                    Self::EMPTY
+                }
+            }
+            Token::INSTANCEOF | Token::ASSIGN => self.propagate(first),
+            Token::TYPEOF | Token::NOT | Token::EQ | Token::NE | Token::SHEQ | Token::SHNE => {
+                self.propagate(true)
+            }
+            Token::CALL => self.propagate(!first && is_property_test_function_ast(ast, cc, parent)),
+            Token::ROOT => Self::EMPTY,
+            Token::OPTCHAIN_CALL | Token::OPTCHAIN_GETELEM | Token::OPTCHAIN_GETPROP => {
+                if first {
+                    self.link(depth, parent, parent.is_optional_chain_start(ast))
+                } else {
+                    self.propagate(false)
+                }
+            }
+            _ => {
+                if NodeUtil::is_statement(ast, parent) {
+                    Self::EMPTY
+                } else {
+                    self.propagate(false)
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_property_test_function_ast(ast: &Ast, cc: &dyn CodingConvention, n: NodeId) -> bool {
+    if cc.is_property_test_function(ast, n) {
+        return true;
+    }
+    let target = n.get_first_child(ast).expect("call target");
+    if target.is_name(ast) {
+        let name = target.get_string_ref(ast);
+        return name == "String" || name == "Boolean";
+    }
+    false
+}
+
+#[inline]
+fn can_have_guards(tok: Token) -> bool {
+    matches!(
+        tok,
+        Token::AND
+            | Token::OR
+            | Token::COALESCE
+            | Token::HOOK
+            | Token::IF
+            | Token::BLOCK
+            | Token::SCRIPT
+            | Token::OPTCHAIN_CALL
+            | Token::OPTCHAIN_GETELEM
+            | Token::OPTCHAIN_GETPROP
+    )
+}
+
+struct ScriptScanResult {
+    usages: Vec<PolyfillUsage>,
+    global_declared_roots: Vec<JsString>,
+    local_declared_roots: LookupSet<JsString>,
+    non_explicit_static_roots: Vec<JsString>,
+}
+
+impl ScriptScanResult {
+    fn has_local_shadow_collision(&self) -> bool {
+        !self.local_declared_roots.is_empty()
+            && self
+                .non_explicit_static_roots
+                .iter()
+                .any(|r| self.local_declared_roots.contains(r))
+    }
+}
+
+/// Rust-only (performance divergence): direct read-only `&Ast` scanner for a single `SCRIPT`
+/// equivalent to `NodeTraversal` + `GuardedCallback` + `Traverser(Guard::ONLY_UNGUARDED)`, using
+/// dense `u32` guard IDs, `LookupMap`, and `Bloom256` filters.
+struct FastGuardedScanner<'a> {
+    polyfills: &'a Polyfills,
+    registry: &'a Option<Arc<ColorRegistry>>,
+    disambiguate_properties: bool,
+    is_normalized: bool,
+    registered_guards: LookupMap<NodeId, Vec<u32>>,
+    guarded_counts: Vec<u32>,
+    installed_guards: LookupMap<NodeId, Vec<u32>>,
+    context_stack: Vec<FastGuardContext>,
+    usages: Vec<PolyfillUsage>,
+    global_declared_roots: Vec<JsString>,
+    local_declared_roots: LookupSet<JsString>,
+    non_explicit_static_roots: Vec<JsString>,
+    fn_or_module_depth: usize,
+    iterator_disjoint_cache: LookupMap<ColorId, bool>,
+    seen_colors: Vec<Color>,
+}
+
+impl<'a> FastGuardedScanner<'a> {
+    fn new(
+        polyfills: &'a Polyfills,
+        registry: &'a Option<Arc<ColorRegistry>>,
+        disambiguate_properties: bool,
+        is_normalized: bool,
+    ) -> Self {
+        Self {
+            polyfills,
+            registry,
+            disambiguate_properties,
+            is_normalized,
+            registered_guards: LookupMap::new(),
+            guarded_counts: vec![0; polyfills.num_guard_ids],
+            installed_guards: LookupMap::new(),
+            context_stack: Vec::with_capacity(64),
+            usages: Vec::new(),
+            global_declared_roots: Vec::new(),
+            local_declared_roots: LookupSet::default(),
+            non_explicit_static_roots: Vec::new(),
+            fn_or_module_depth: 0,
+            iterator_disjoint_cache: LookupMap::new(),
+            seen_colors: Vec::new(),
+        }
+    }
+
+    fn into_result(self) -> ScriptScanResult {
+        ScriptScanResult {
+            usages: self.usages,
+            global_declared_roots: self.global_declared_roots,
+            local_declared_roots: self.local_declared_roots,
+            non_explicit_static_roots: self.non_explicit_static_roots,
+        }
+    }
+
+    fn scan_script(&mut self, ast: &Ast, cc: &dyn CodingConvention, script: NodeId) {
+        // Mirror `NodeTraversal` starting at `ROOT` and descending into `script`:
+        // `ROOT` pushes `EMPTY`, then `script` (whose parent is `ROOT`) pushes `EMPTY`.
+        self.context_stack.push(FastGuardContext::EMPTY);
+        let root_parent = script.get_parent(ast);
+        self.walk_node(ast, cc, script, root_parent);
+        self.context_stack.pop();
+    }
+
+    fn record_declared_name(&mut self, name: &JsString) {
+        if self.polyfills.roots_bloom.may_contain(name) && self.polyfills.roots.contains(name) {
+            if self.fn_or_module_depth == 0 {
+                self.global_declared_roots.push(name.clone());
+            } else {
+                self.local_declared_roots.insert(name.clone());
+            }
+        }
+    }
+
+    fn record_declarations_at(&mut self, ast: &Ast, n: NodeId, tok: Token) {
+        match tok {
+            Token::VAR
+            | Token::LET
+            | Token::CONST
+            | Token::IMPORT
+            | Token::CATCH
+            | Token::PARAM_LIST => {
+                NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                    if lhs.is_name(ast) || lhs.is_import_star(ast) {
+                        self.record_declared_name(lhs.get_string_ref(ast));
+                    }
+                });
+            }
+            Token::FUNCTION | Token::CLASS => {
+                if let Some(first) = n.get_first_child(ast)
+                    && first.is_name(ast)
+                {
+                    let name = first.get_string_ref(ast);
+                    if !name.is_empty() {
+                        self.record_declared_name(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn is_guarded(&mut self, guard_id: u32) -> bool {
+        if self.guarded_counts[guard_id as usize] > 0 {
+            return true;
+        }
+        let mut context = *self.context_stack.last().expect("context stack");
+        if !context.safe {
+            return false;
+        }
+        while let Some(conditional) = context.conditional {
+            let entry = self.registered_guards.entry(conditional).or_default();
+            if !entry.contains(&guard_id) {
+                entry.push(guard_id);
+            }
+            if context.linked == 0 {
+                break;
+            }
+            context = self.context_stack[context.linked - 1];
+        }
+        true
+    }
+
+    fn promote_abrupt_returns(&mut self, ast: &Ast, mut parent: NodeId) {
+        if parent.is_block(ast) {
+            parent = parent.get_parent(ast).expect("block parent");
+        }
+        if parent.is_if(ast)
+            && let Some(installed) = self.installed_guards.get(&parent).cloned()
+        {
+            let grandparent = parent.get_parent(ast).expect("if parent");
+            if grandparent.is_block(ast) || grandparent.is_script(ast) {
+                let registered = self.registered_guards.entry(grandparent).or_default();
+                for res in installed {
+                    if !registered.contains(&res) {
+                        registered.push(res);
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_node(
+        &mut self,
+        ast: &Ast,
+        cc: &dyn CodingConvention,
+        n: NodeId,
+        parent: Option<NodeId>,
+    ) {
+        let tok = n.get_token(ast);
+        // Enter node (mirrors `GuardedCallback::should_traverse`).
+        match parent {
+            None => self.context_stack.push(FastGuardContext::EMPTY),
+            Some(parent) => {
+                let top = *self.context_stack.last().expect("context stack");
+                self.context_stack
+                    .push(top.descend(self.context_stack.len(), ast, cc, parent, n));
+                if !self.registered_guards.is_empty()
+                    && can_have_guards(parent.get_token(ast))
+                    && let Some(resources) = self.registered_guards.remove(&parent)
+                {
+                    let installed = self.installed_guards.entry(parent).or_default();
+                    for res in resources {
+                        self.guarded_counts[res as usize] += 1;
+                        installed.push(res);
+                    }
+                }
+            }
+        }
+
+        let enters_local_container =
+            matches!(tok, Token::FUNCTION | Token::CLASS | Token::MODULE_BODY);
+        if !self.is_normalized {
+            self.record_declarations_at(ast, n, tok);
+        }
+
+        // Recurse on children in exact `NodeTraversal` order (`handle_class` /
+        // `handle_class_members` visit `extends` before `class_name`, and computed class
+        // member keys before all member bodies).
+        match tok {
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                let is_class_expr = NodeUtil::is_class_expression(ast, n);
+                self.walk_node(ast, cc, extends_clause, Some(n));
+                if !is_class_expr {
+                    self.walk_node(ast, cc, class_name, Some(n));
+                }
+                if !self.is_normalized {
+                    self.fn_or_module_depth += 1;
+                }
+                if is_class_expr {
+                    self.walk_node(ast, cc, class_name, Some(n));
+                }
+                self.walk_node(ast, cc, body, Some(n));
+                if !self.is_normalized {
+                    self.fn_or_module_depth -= 1;
+                }
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let c_tok = c.get_token(ast);
+                    if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
+                        let key = c.get_first_child(ast).unwrap();
+                        self.walk_node(ast, cc, key, Some(c));
+                    }
+                    child = c.get_next(ast);
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    let c_tok = c.get_token(ast);
+                    if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
+                        let top = *self.context_stack.last().expect("context stack");
+                        self.context_stack.push(top.descend(
+                            self.context_stack.len(),
+                            ast,
+                            cc,
+                            n,
+                            c,
+                        ));
+                        if c_tok == Token::COMPUTED_PROP || c.has_two_children(ast) {
+                            let val = c.get_last_child(ast).unwrap();
+                            self.walk_node(ast, cc, val, Some(c));
+                        }
+                        self.context_stack.pop();
+                    } else {
+                        self.walk_node(ast, cc, c, Some(n));
+                    }
+                    child = c.get_next(ast);
+                }
+            }
+            _ => {
+                if !self.is_normalized && enters_local_container {
+                    self.fn_or_module_depth += 1;
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node(ast, cc, c, Some(n));
+                    child = c.get_next(ast);
+                }
+                if !self.is_normalized && enters_local_container {
+                    self.fn_or_module_depth -= 1;
+                }
+            }
+        }
+
+        // Exit node (mirrors `GuardedCallback::visit_before_guarded`).
+        if !self.installed_guards.is_empty()
+            && parent.is_some()
+            && can_have_guards(tok)
+            && let Some(installed) = self.installed_guards.remove(&n)
+        {
+            for res in installed {
+                // Exact mirror of Java `Multiset#removeAll`: clears all counts for `res`.
+                self.guarded_counts[res as usize] = 0;
+            }
+        }
+        if matches!(tok, Token::RETURN | Token::THROW) {
+            self.promote_abrupt_returns(ast, parent.expect("abrupt node has a parent"));
+        }
+
+        // Visit guarded (mirrors `Traverser::visit_guarded` for `Guard::ONLY_UNGUARDED`).
+        match tok {
+            Token::NAME => self.visit_name(ast, n),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => self.visit_get_prop_chain(ast, n),
+            _ => {}
+        }
+
+        self.context_stack.pop();
+    }
+
+    fn visit_name(&mut self, ast: &Ast, name_node: NodeId) {
+        let name_ref = name_node.get_string_ref(ast);
+        if !self.polyfills.statics_bloom.may_contain(name_ref) {
+            return;
+        }
+        let Some(entry) = self.polyfills.statics.get(name_ref) else {
+            return;
+        };
+        if !self.is_normalized {
+            self.non_explicit_static_roots.push(name_ref.clone());
+        }
+        if !self.is_guarded(entry.guard_id) {
+            self.usages.push(PolyfillUsage::create_non_explicit(
+                entry.polyfill.clone(),
+                name_node,
+                name_node.get_string(ast),
+            ));
+        }
+    }
+
+    fn visit_get_prop_chain(&mut self, ast: &Ast, get_prop_node: NodeId) {
+        let prop_name = get_prop_node.get_string_ref(ast);
+        if !self.polyfills.getprop_bloom.may_contain(prop_name) {
+            return;
+        }
+        // Static polyfill chain check.
+        if self.polyfills.suffixes_bloom.may_contain(prop_name)
+            && self.polyfills.suffixes.contains(prop_name)
+            && let Some((usage, guard_id, non_explicit_root)) =
+                self.maybe_static_get_prop_chain(ast, get_prop_node)
+        {
+            if !self.is_normalized
+                && let Some(root_name) = non_explicit_root
+            {
+                self.non_explicit_static_roots.push(root_name);
+            }
+            if !self.is_guarded(guard_id) {
+                self.usages.push(usage);
+            }
+            return;
+        }
+        // Method polyfill check.
+        let Some(methods) = self.polyfills.methods.get(prop_name) else {
+            return;
+        };
+        if !self.is_guarded(methods.guard_id) {
+            let property_name = get_prop_node.get_string(ast);
+            for polyfill in &methods.definitions {
+                if self.disambiguate_properties
+                    && polyfill.is_iterator_prototype
+                    && let Some(registry) = self.registry
+                    && let Some(receiver_color) =
+                        get_prop_node.get_first_child(ast).unwrap().get_color(ast)
+                    && is_disjoint_from_iterator_color_cached(
+                        registry,
+                        &receiver_color,
+                        &mut self.iterator_disjoint_cache,
+                        &mut self.seen_colors,
+                    )
+                {
+                    continue;
+                }
+                self.usages.push(PolyfillUsage::create_non_explicit(
+                    polyfill.clone(),
+                    get_prop_node,
+                    property_name.clone(),
+                ));
+            }
+        }
+    }
+
+    fn maybe_static_get_prop_chain(
+        &self,
+        ast: &Ast,
+        get_prop_node: NodeId,
+    ) -> Option<(PolyfillUsage, u32, Option<JsString>)> {
+        let mut owner_node = get_prop_node.get_first_child(ast).expect("getprop owner");
+        while owner_node.is_get_prop(ast) || owner_node.is_opt_chain_get_prop(ast) {
+            owner_node = owner_node.get_first_child(ast).expect("getprop owner");
+        }
+        if !owner_node.is_name(ast) {
+            return None;
+        }
+        let root_name = owner_node.get_string_ref(ast);
+        if (!self.polyfills.roots_bloom.may_contain(root_name)
+            || !self.polyfills.roots.contains(root_name))
+            && !root_name.as_units().contains(&u16::from(b'.'))
+        {
+            return None;
+        }
+        let root_name = root_name.clone();
+        let mut components = VecDeque::new();
+        let mut part = get_prop_node;
+        while part != owner_node {
+            components.push_front(part.get_string(ast));
+            part = part.get_first_child(ast).expect("getprop owner");
+        }
+        components.push_front(root_name.clone());
+        let full_name = join_dot(&components);
+        if let Some(global_prefix) = find_global_prefix(&full_name) {
+            let entry = self
+                .polyfills
+                .statics
+                .get(&full_name.substring_from(global_prefix.len()))?;
+            Some((
+                PolyfillUsage::create_explicit(
+                    entry.polyfill.clone(),
+                    get_prop_node,
+                    entry.polyfill.native_symbol.clone(),
+                ),
+                entry.guard_id,
+                None,
+            ))
+        } else {
+            let entry = self.polyfills.statics.get(&full_name)?;
+            Some((
+                PolyfillUsage::create_non_explicit(
+                    entry.polyfill.clone(),
+                    get_prop_node,
+                    entry.polyfill.native_symbol.clone(),
+                ),
+                entry.guard_id,
+                Some(root_name),
+            ))
+        }
     }
 }

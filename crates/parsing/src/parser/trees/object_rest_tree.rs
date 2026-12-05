@@ -19,7 +19,7 @@
 //! Port of ObjectRestTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ObjectRestTree {
     pub assignment_target: Tree,
 }
@@ -27,9 +27,8 @@ pub struct ObjectRestTree {
 impl ObjectRestTree {
     // port: ObjectRestTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, assignment_target: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::OBJECT_REST,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, assignment_target: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::ObjectRestTree(Self { assignment_target }),
         )

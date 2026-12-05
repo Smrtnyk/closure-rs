@@ -181,13 +181,9 @@ impl JsFileLineParser {
                 }) else {
                     return Ok(false);
                 };
-                if !revised_line.is_empty()
+                Ok(!(!revised_line.is_empty()
                     && !parser.parse_line(&revised_line)?
-                    && parser.base().shortcut_mode
-                {
-                    return Ok(false);
-                }
-                Ok(true)
+                    && parser.base().shortcut_mode))
             })();
             match result {
                 Ok(false) => break,

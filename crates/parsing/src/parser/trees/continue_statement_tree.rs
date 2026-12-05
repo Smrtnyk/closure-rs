@@ -19,19 +19,23 @@
 //! Port of ContinueStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ContinueStatementTree {
-    pub name: Option<Token>,
+    pub name: Option<TokenId>,
 }
 
 impl ContinueStatementTree {
     // port: ContinueStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, name: impl Into<Option<Token>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::CONTINUE_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        name: impl Into<Option<Token>>,
+    ) -> Tree {
+        let name = arena.alloc_opt_token(name.into());
+        arena.alloc(
             location,
-            ParseTreeData::ContinueStatementTree(Box::new(Self { name: name.into() })),
+            ParseTreeData::ContinueStatementTree(Self { name }),
         )
     }
     // port: ContinueStatementTree#hasLabel

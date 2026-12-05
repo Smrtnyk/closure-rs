@@ -23,10 +23,72 @@ use crate::{
     compiler_pass::CompilerPass,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse,
     transpilation_passes::TranspilationPasses,
 };
-use closure_parsing::parser::feature_set::FeatureSet;
-use closure_rhino::{check_state, node::NodeId, token::Token};
+use closure_parsing::parser::feature_set::{Feature, FeatureSet};
+use closure_rhino::{
+    check_state,
+    node::{Ast, NodeId},
+    token::Token,
+};
+use std::sync::LazyLock;
+
+/// Rust-only (performance divergence): controls the token/feature-filtered parallel `&Ast` scan
+/// in `PeepholeTranspilationsPass` (`CLOSURE_RS_PEEPHOLE_TRANSPILATIONS_FAST=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastMode {
+    On,
+    Off,
+    Verify,
+}
+
+static FAST_MODE: LazyLock<FastMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_PEEPHOLE_TRANSPILATIONS_FAST").as_deref() {
+            Ok("off") => FastMode::Off,
+            Ok("verify") => FastMode::Verify,
+            _ => FastMode::On,
+        },
+    );
+
+/// Bitmask of the AST tokens that the four built-in `AbstractPeepholeTranspilation`s can act on.
+#[derive(Clone, Copy, Default)]
+struct TokenMask(u16);
+
+impl TokenMask {
+    const REGEXP: u16 = 1 << 0;
+    const BIGINT: u16 = 1 << 1;
+    const GETTER_DEF: u16 = 1 << 2;
+    const SETTER_DEF: u16 = 1 << 3;
+    const AWAIT: u16 = 1 << 4;
+    const FOR_AWAIT_OF: u16 = 1 << 5;
+    const CATCH: u16 = 1 << 6;
+    const STRING_KEY: u16 = 1 << 7;
+    const NEW_TARGET: u16 = 1 << 8;
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn matches(self, tok: Token) -> bool {
+        let bit = match tok {
+            Token::REGEXP => Self::REGEXP,
+            Token::BIGINT => Self::BIGINT,
+            Token::GETTER_DEF => Self::GETTER_DEF,
+            Token::SETTER_DEF => Self::SETTER_DEF,
+            Token::AWAIT => Self::AWAIT,
+            Token::FOR_AWAIT_OF => Self::FOR_AWAIT_OF,
+            Token::CATCH => Self::CATCH,
+            Token::STRING_KEY => Self::STRING_KEY,
+            Token::NEW_TARGET => Self::NEW_TARGET,
+            _ => return false,
+        };
+        (self.0 & bit) != 0
+    }
+}
 
 /// A compiler pass to run various peephole transpilations (e.g. rewriteCatchBindings,
 /// rewriteNewDotTarget, reportUntranspilableFeatures, es6NormalizeShorthandProperties, etc).
@@ -91,10 +153,218 @@ impl PeepholeTranspilationsPass {
     }
 }
 
+impl PeepholeTranspilationsPass {
+    /// Rust-only: computes the bitmask of AST tokens that any active built-in peephole
+    /// transpilation can touch for a script with `script_features`, or `None` if a custom
+    /// `AbstractPeepholeTranspilation` is present.
+    fn active_token_mask(
+        &self,
+        compiler: &AbstractCompiler,
+        script_features: FeatureSet,
+    ) -> Option<TokenMask> {
+        let mut mask = 0u16;
+        for t in &self.peephole_transpilations {
+            match t.get_simple_name() {
+                "ReportUntranspilableFeatures" => {
+                    let removed = t.get_transpiled_away_features();
+                    if script_features.contains(Feature::REGEXP_SYNTAX)
+                        && compiler.has_seen_token(Token::REGEXP)
+                    {
+                        mask |= TokenMask::REGEXP;
+                    }
+                    if removed.contains(Feature::BIGINT) && compiler.has_seen_token(Token::BIGINT) {
+                        mask |= TokenMask::BIGINT;
+                    }
+                    if removed.contains(Feature::GETTER)
+                        && compiler.has_seen_token(Token::GETTER_DEF)
+                    {
+                        mask |= TokenMask::GETTER_DEF;
+                    }
+                    if removed.contains(Feature::SETTER)
+                        && compiler.has_seen_token(Token::SETTER_DEF)
+                    {
+                        mask |= TokenMask::SETTER_DEF;
+                    }
+                    if removed.contains(Feature::TOP_LEVEL_AWAIT) {
+                        if compiler.has_seen_token(Token::AWAIT) {
+                            mask |= TokenMask::AWAIT;
+                        }
+                        if compiler.has_seen_token(Token::FOR_AWAIT_OF) {
+                            mask |= TokenMask::FOR_AWAIT_OF;
+                        }
+                    }
+                }
+                "RewriteCatchWithNoBinding" => {
+                    if script_features.contains(Feature::OPTIONAL_CATCH_BINDING)
+                        && compiler.has_seen_token(Token::CATCH)
+                    {
+                        mask |= TokenMask::CATCH;
+                    }
+                }
+                "Es6NormalizeShorthandProperties" => {
+                    if script_features.contains(Feature::SHORTHAND_OBJECT_PROPERTIES)
+                        && compiler.has_seen_token(Token::STRING_KEY)
+                    {
+                        mask |= TokenMask::STRING_KEY;
+                    }
+                }
+                "RewriteNewDotTarget" => {
+                    if script_features.contains(Feature::NEW_TARGET)
+                        && compiler.has_seen_token(Token::NEW_TARGET)
+                    {
+                        mask |= TokenMask::NEW_TARGET;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(TokenMask(mask))
+    }
+
+    fn run_on_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
+        let mut current_node = n;
+        for transpilation in self.peephole_transpilations.iter_mut() {
+            match transpilation.transpile_subtree(compiler, current_node) {
+                Some(next) => current_node = next,
+                None => return,
+            }
+        }
+    }
+}
+
+fn collect_matching_tokens(ast: &Ast, root: NodeId, mask: TokenMask, out: &mut Vec<NodeId>) {
+    let mut stack = vec![(root, false)];
+    while let Some((n, visited)) = stack.pop() {
+        if visited {
+            out.push(n);
+            continue;
+        }
+        let tok = n.get_token(ast);
+        let matches = mask.matches(tok);
+        let mut child = n.get_first_child(ast);
+        if child.is_none() {
+            if matches {
+                out.push(n);
+            }
+            continue;
+        }
+        if matches {
+            stack.push((n, true));
+        }
+        let start = stack.len();
+        while let Some(c) = child {
+            stack.push((c, false));
+            child = c.get_next(ast);
+        }
+        stack[start..].reverse();
+    }
+}
+
 impl CompilerPass for PeepholeTranspilationsPass {
     // port: PeepholeTranspilationsPass#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        let mode = *FAST_MODE;
+        if mode != FastMode::Off && root.is_root(compiler) {
+            // Rust-only (performance divergence): collect per-script active token masks for the
+            // known built-in transpilations (all four act on disjoint fixed tokens without
+            // producing each other's tokens), scan matching scripts in parallel on `&Ast`, and
+            // run `transpile_subtree` serially only on matching nodes in exact post-order.
+            let mut scripts: Vec<(NodeId, TokenMask)> = Vec::new();
+            let mut all_known = true;
+            let mut child = root.get_first_child(compiler);
+            while let Some(c) = child {
+                if !c.is_script(compiler) {
+                    all_known = false;
+                    break;
+                }
+                let script_features = NodeUtil::get_feature_set_of_script(compiler, c)
+                    .expect("java.lang.NullPointerException");
+                if script_features.contains_at_least_one_of(self.feature_set_to_run_on) {
+                    match self.active_token_mask(compiler, script_features) {
+                        Some(mask) if !mask.is_empty() => scripts.push((c, mask)),
+                        Some(_) => {}
+                        None => {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                }
+                child = c.get_next(compiler);
+            }
+            if all_known {
+                if !scripts.is_empty() {
+                    let ast: &Ast = &compiler.ast;
+                    let script_chars: usize = scripts
+                        .iter()
+                        .map(|&(s, _)| s.get_length(ast).max(0) as usize)
+                        .sum();
+                    let threads = parallel_parse::parallel_thread_count_for_chars(
+                        scripts.len(),
+                        2,
+                        script_chars,
+                        750_000,
+                        8,
+                    );
+                    let buckets = parallel_parse::run_scoped_indexed(
+                        "peephole-transpile",
+                        threads,
+                        &scripts,
+                        |_idx, &(script, mask)| {
+                            let mut local = Vec::new();
+                            collect_matching_tokens(ast, script, mask, &mut local);
+                            if local.is_empty() { None } else { Some(local) }
+                        },
+                    );
+                    let mut indexed = Vec::new();
+                    for bucket in buckets {
+                        indexed.extend(bucket);
+                    }
+                    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+                    for (_, nodes) in indexed {
+                        for n in nodes {
+                            self.run_on_node(compiler, n);
+                        }
+                    }
+                }
+                if mode == FastMode::Verify {
+                    // Verify no remaining node in any script triggers a change or diagnostic when
+                    // the full traversal runs afterwards.
+                    let before_stamp = compiler.get_change_tracker_ref().get_change_stamp();
+                    let before_errs = compiler.get_error_count();
+                    let before_warns = compiler.get_warning_count();
+                    NodeTraversal::traverse(
+                        compiler,
+                        root,
+                        &mut PeepCallback {
+                            peephole_transpilations: &mut self.peephole_transpilations,
+                            feature_set_to_run_on: self.feature_set_to_run_on,
+                        },
+                    );
+                    assert_eq!(
+                        compiler.get_change_tracker_ref().get_change_stamp(),
+                        before_stamp,
+                        "CLOSURE_RS_PEEPHOLE_TRANSPILATIONS_FAST=verify: missed AST mutation"
+                    );
+                    // Note: ReportUntranspilableFeatures is read-only and would re-report the same
+                    // errors if any existed; only assert when no errors existed before.
+                    if before_errs == 0 && before_warns == 0 {
+                        assert_eq!(
+                            (compiler.get_error_count(), compiler.get_warning_count()),
+                            (0, 0),
+                            "CLOSURE_RS_PEEPHOLE_TRANSPILATIONS_FAST=verify: missed diagnostic"
+                        );
+                    }
+                }
+                // Update the featureSets with all features that got transpiled.
+                TranspilationPasses::maybe_mark_features_as_transpiled_away(
+                    compiler,
+                    root,
+                    self.feature_set_to_mark_as_transpiled_away,
+                );
+                return;
+            }
+        }
         NodeTraversal::traverse(
             compiler,
             root,

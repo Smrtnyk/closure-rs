@@ -45,7 +45,7 @@ use crate::{
     function_type::FunctionType,
     js_type::{JSType, JSTypeKind, MatchStatus, SubtypingMode},
     object_type::ObjectType,
-    property::PropertyKey,
+    property::{Property, PropertyKey},
     proxy_object_type::ProxyObjectType,
     template_type::TemplateType,
     templatized_type::TemplatizedType,
@@ -287,8 +287,6 @@ impl SubtypeChecker {
         subtype: TypeId,
         supertype: TypeId,
     ) -> bool {
-        let subtype_params = subtype.get_template_type_map(reg);
-        let supertype_params = supertype.get_template_type_map(reg);
         let mut sub_and_super_are_same_base_type = false;
         if let (Some(sub), Some(sup)) = (
             subtype.to_maybe_templatized_type(reg),
@@ -303,6 +301,10 @@ impl SubtypeChecker {
         let mut bivariant_match = false;
         if is_bivariant_type(supertype, reg) {
             let key = reg.get_object_element_key();
+            // Rust-only (performance divergence): fetch template maps lazily only when a
+            // variance check actually runs, avoiding two `Arc` clones on every object subtype check.
+            let subtype_params = subtype.get_template_type_map(reg);
+            let supertype_params = supertype.get_template_type_map(reg);
             let this_element = subtype_params.get_resolved_template_type(reg, ast, key);
             let that_element = supertype_params.get_resolved_template_type(reg, ast, key);
             if !self.meet_variance_constraint(
@@ -331,6 +333,8 @@ impl SubtypeChecker {
                 && self.is_native_array_type(reg, ast, subtype)
             {
                 let key = covariant_key.unwrap();
+                let subtype_params = subtype.get_template_type_map(reg);
+                let supertype_params = supertype.get_template_type_map(reg);
                 let this_element = subtype_params.get_resolved_template_type(reg, ast, key);
                 let that_element = supertype_params.get_resolved_template_type(reg, ast, key);
                 return self.meet_variance_constraint(
@@ -351,6 +355,8 @@ impl SubtypeChecker {
         }
         if !bivariant_match {
             if let Some(key) = covariant_key {
+                let subtype_params = subtype.get_template_type_map(reg);
+                let supertype_params = supertype.get_template_type_map(reg);
                 let this_element = subtype_params.get_resolved_template_type(reg, ast, key);
                 let that_element = supertype_params.get_resolved_template_type(reg, ast, key);
                 if !self.meet_variance_constraint(
@@ -392,43 +398,63 @@ impl SubtypeChecker {
         supertype: TypeId,
         optionality: PropertyOptionality,
     ) -> bool {
-        let (props, symbols) = if supertype.is_record_type(reg) {
-            (
-                supertype
-                    .get_own_property_names(reg)
-                    .into_iter()
-                    .collect::<Vec<_>>(),
-                supertype.get_own_property_known_symbols(reg),
-            )
+        // Rust-only (performance divergence): avoid allocating an intermediate `IndexSet` for
+        // record types and avoid copying `AllKeys`'s `Arc<BTreeSet>`/`Arc<Vec>` into fresh `Vec`s.
+        if supertype.is_record_type(reg) {
+            let mut props = Vec::new();
+            crate::object_type::for_each_own_property_name(supertype, reg, |name| {
+                props.push(name.clone());
+            });
+            let symbols = supertype.get_own_property_known_symbols(reg);
+            for property in props {
+                if !self.check_property_presence(
+                    reg,
+                    ast,
+                    &PropertyKey::String(property),
+                    subtype,
+                    supertype,
+                    optionality,
+                ) {
+                    return false;
+                }
+            }
+            for symbol in symbols {
+                if !self.check_property_presence(
+                    reg,
+                    ast,
+                    &PropertyKey::Symbol(symbol),
+                    subtype,
+                    supertype,
+                    optionality,
+                ) {
+                    return false;
+                }
+            }
         } else {
             let keys = supertype.get_all_keys(reg, ast);
-            (
-                keys.string_keys.iter().cloned().collect(),
-                keys.known_symbol_keys.as_ref().clone(),
-            )
-        };
-        for property in props {
-            if !self.check_property_presence(
-                reg,
-                ast,
-                PropertyKey::String(property),
-                subtype,
-                supertype,
-                optionality,
-            ) {
-                return false;
+            for property in keys.string_keys.iter() {
+                if !self.check_property_presence(
+                    reg,
+                    ast,
+                    &PropertyKey::String(property.clone()),
+                    subtype,
+                    supertype,
+                    optionality,
+                ) {
+                    return false;
+                }
             }
-        }
-        for symbol in symbols {
-            if !self.check_property_presence(
-                reg,
-                ast,
-                PropertyKey::Symbol(symbol),
-                subtype,
-                supertype,
-                optionality,
-            ) {
-                return false;
+            for &symbol in keys.known_symbol_keys.iter() {
+                if !self.check_property_presence(
+                    reg,
+                    ast,
+                    &PropertyKey::Symbol(symbol),
+                    subtype,
+                    supertype,
+                    optionality,
+                ) {
+                    return false;
+                }
             }
         }
         true
@@ -438,14 +464,35 @@ impl SubtypeChecker {
         &mut self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
-        property_key: PropertyKey,
+        property_key: &PropertyKey,
         subtype: TypeId,
         supertype: TypeId,
         optionality: PropertyOptionality,
     ) -> bool {
         let supertype_prop = supertype.get_property_type(reg, ast, property_key.clone());
+        // Rust-only (performance divergence): for plain object/prototype/record/enum subtypes,
+        // `has_property` and `get_property_type` both walk the prototype chain via `get_slot`;
+        // fuse them into a single `get_slot` walk when the subtype is not unknown.
+        if matches!(
+            reg.data(subtype).kind,
+            JSTypeKind::PrototypeObject(_)
+                | JSTypeKind::InstanceObject(_)
+                | JSTypeKind::Record(_)
+                | JSTypeKind::Enum(_)
+        ) && !subtype.is_unknown_type(reg, ast)
+        {
+            if let Some(slot) = subtype.get_slot(reg, ast, property_key.clone()) {
+                let subtype_prop = slot.get_type(reg);
+                if !self.is_subtype_caching(reg, ast, subtype_prop, supertype_prop) {
+                    return false;
+                }
+            } else if !optionality.is_optional(reg, ast, supertype_prop) {
+                return false;
+            }
+            return true;
+        }
         if subtype.has_property(reg, ast, property_key.clone()) {
-            let subtype_prop = subtype.get_property_type(reg, ast, property_key);
+            let subtype_prop = subtype.get_property_type(reg, ast, property_key.clone());
             if !self.is_subtype_caching(reg, ast, subtype_prop, supertype_prop) {
                 return false;
             }
@@ -638,6 +685,11 @@ impl SubtypeChecker {
         if subtype.is_function_prototype_type(reg) {
             return true;
         }
+        // Rust-only (performance divergence): skip cloning both `Arc<TemplateTypeMap>`s when
+        // the supertype has no template keys (the common non-generic case).
+        if crate::js_type::template_type_map_ref(supertype, reg).is_empty() {
+            return true;
+        }
         let submap = subtype.get_template_type_map(reg);
         let supermap = supertype.get_template_type_map(reg);
         for &key in supermap.get_template_keys() {
@@ -739,7 +791,7 @@ fn is_bivariant_type(type_: TypeId, reg: &JSTypeRegistry) -> bool {
 pub fn get_template_key_if_covariant_type(type_: TypeId, reg: &JSTypeRegistry) -> Option<TypeId> {
     if let Some(t) = type_.to_maybe_templatized_type(reg) {
         let key = reg.get_i_thenable_template();
-        if t.get_template_type_map(reg).has_template_key(key) {
+        if crate::js_type::template_type_map_ref(t, reg).has_template_key(key) {
             return Some(key);
         }
     }

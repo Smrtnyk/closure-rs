@@ -21,7 +21,7 @@ use super::*;
 
 // Creates a OptChainCallExpressionTree that represents a call expression within an optional chain.
 // Has an isOptionalChainStart field to indicate whether it is the start of an optional chain.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct OptChainCallExpressionTree {
     pub operand: Tree,
     pub arguments: Tree,
@@ -33,14 +33,14 @@ impl OptChainCallExpressionTree {
     // port: OptChainCallExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         operand: Tree,
         arguments: Tree,
         is_start_of_optional_chain: bool,
         has_trailing_comma: bool,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::OPT_CHAIN_CALL_EXPRESSION,
+        arena.alloc(
             location,
             ParseTreeData::OptChainCallExpressionTree(Self {
                 operand,

@@ -19,7 +19,7 @@
 //! Port of ComputedPropertySetterTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ComputedPropertySetterTree {
     pub property: Tree,
     pub parameter: Tree,
@@ -31,21 +31,21 @@ impl ComputedPropertySetterTree {
     // port: ComputedPropertySetterTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         property: Tree,
         is_static: bool,
         parameter: Tree,
         body: Tree,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::COMPUTED_PROPERTY_SETTER,
+        arena.alloc(
             location,
-            ParseTreeData::ComputedPropertySetterTree(Box::new(Self {
+            ParseTreeData::ComputedPropertySetterTree(Self {
                 property,
                 parameter,
                 is_static,
                 body,
-            })),
+            }),
         )
     }
 }

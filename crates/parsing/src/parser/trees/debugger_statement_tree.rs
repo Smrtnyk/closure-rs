@@ -19,17 +19,13 @@
 //! Port of DebuggerStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DebuggerStatementTree {}
 
 impl DebuggerStatementTree {
     // port: DebuggerStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange) -> Tree {
-        ParseTree::new(
-            ParseTreeType::DEBUGGER_STATEMENT,
-            location,
-            ParseTreeData::DebuggerStatementTree(Box::new(Self {})),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange) -> Tree {
+        arena.alloc(location, ParseTreeData::DebuggerStatementTree(Self {}))
     }
 }

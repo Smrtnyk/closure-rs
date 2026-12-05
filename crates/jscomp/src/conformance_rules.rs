@@ -1784,9 +1784,7 @@ impl AbstractRuleImpl for RestrictedNameCall {
     fn check_conformance(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) -> ConformanceResult {
         if ConformanceUtil::is_call_target(t, n) && n.is_qualified_name(t) {
             // TODO(johnlenz): restrict to global names
-            for i in 0..self.restrictions.len() {
-                let r = &self.restrictions[i];
-
+            for r in &self.restrictions {
                 if n.matches_qualified_name_node(t, r.name) {
                     let parent = n.get_parent(t).unwrap();
                     if !ConformanceUtil::validate_call(
@@ -3032,10 +3030,7 @@ impl BanCreateDom {
             return false;
         };
         let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
-        if type_.equals(registry, ast, self.dom_helper_type) {
-            return true;
-        }
-        false
+        type_.equals(registry, ast, self.dom_helper_type)
     }
 }
 
@@ -3563,14 +3558,9 @@ impl BanElementSetAttribute {
         // If the type of the object is not known to be a subtype of Element, the code is not
         // equivalent to setAttribute. Without this check, we will get overwhelmed by false
         // positives.
-        if obj_type.is_unknown_type(registry, ast)
+        !(obj_type.is_unknown_type(registry, ast)
             || obj_type.is_empty_type(registry)
-            || !obj_type.is_subtype_of(registry, ast, element_type)
-        {
-            return false;
-        }
-
-        true
+            || !obj_type.is_subtype_of(registry, ast, element_type))
     }
 }
 
@@ -3762,13 +3752,9 @@ impl BanExecCommand {
         let Some(document_type) = document_type else {
             return false;
         };
-        if !type_
+        type_
             .restrict_by_not_null_or_undefined(registry, ast)
             .is_subtype_of(registry, ast, document_type)
-        {
-            return false;
-        }
-        true
     }
 }
 

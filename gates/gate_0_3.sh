@@ -91,7 +91,7 @@ json.dump({"fuzz_src_sha256": sha, "build_exit": b, "test_exit": t, "clippy_exit
     f"`cargo build --workspace`: exit {b}. `cargo test --workspace`: exit {t} ({tests}; log "
     "build/fuzz/gate/cargo-test.log). `cargo clippy --workspace --all-targets -- -D warnings`: exit "
     f"{c} (log build/fuzz/gate/cargo-clippy.log). `cargo build --release --workspace`: exit {r}. "
-    "Toolchain: host cargo 1.95, -j 8. Run by gates/gate_0_3.sh step 0 on the fuzz/ sources "
+    "Toolchain: host cargo 1.100, -j 8. Run by gates/gate_0_3.sh step 0 on the fuzz/ sources "
     f"{sha[:12]} that every measurement below uses.",
     "Components: the core-ECMAScript generator (fuzz/jsgen/src/lang/, dialects "
     "default/sloppy/unsupported), the Closure generator (fuzz/jsgen/src/closure/, single-file "

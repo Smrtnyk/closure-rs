@@ -75,7 +75,7 @@ use crate::{
     syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -133,7 +133,7 @@ static CLEAN_SKIP: LazyLock<CleanSkip> =
 
 /// The most functions changed since a run that changed nothing that the next run verifies
 /// instead of traversing the program (`RemoveUnusedCode::try_skip_clean_run`).
-const MAX_CLEAN_SKIP_FUNCTIONS: usize = 64;
+const MAX_CLEAN_SKIP_FUNCTIONS: usize = 1_024;
 
 /// Rust-only (performance divergence): the key of the point in the compiler's change timeline
 /// where the last run that changed nothing ended (no pass of Java's uses it).
@@ -260,10 +260,10 @@ struct CleanRun {
     accessor_summary: Option<Arc<AccessorSummary>>,
     extern_properties: Arc<IndexSet<JsString>>,
     /// The property names pinned when the run ended.
-    pinned: IndexSet<JsString>,
+    pinned: LookupSet<JsString>,
     /// The functions whose summary the run replayed or made, with that summary: what each of
     /// them contributed to the run.
-    covered: IndexMap<NodeId, Arc<LeafFunctionSummary>>,
+    covered: LookupMap<NodeId, Arc<LeafFunctionSummary>>,
 }
 
 impl RemoveUnusedCodeCache {
@@ -377,8 +377,10 @@ struct LeafRecorder {
     last_outer_var: Option<VarId>,
     outer_vars: Vec<(VarId, NodeId, bool)>,
     outer_vars_set: IndexSet<VarId>,
-    pinned_props: Vec<JsString>,
-    required_pinned_props: Vec<JsString>,
+    /// Rust-only (performance divergence): interned `RemoveUnusedCodeCache::prop_universe` IDs so
+    /// summary replay and recording never clone `JsString` property names.
+    pinned_props: Vec<u32>,
+    required_pinned_props: Vec<u32>,
     local_var_infos: Vec<VarInfoId>,
     /// Rust-only (performance divergence): how many polyfills were registered (`polyfill_infos`)
     /// when the recording started, for `CleanRun::covered`.
@@ -418,7 +420,7 @@ impl LeafRecorder {
         if !self
             .required_pinned_props
             .iter()
-            .all(|prop| pass.pinned_property_names.contains(prop))
+            .all(|&prop_id| pass.pinned_prop_ids[prop_id as usize])
         {
             return Some("a required property is not pinned");
         }
@@ -474,15 +476,17 @@ impl LeafRecorder {
         }
     }
 
-    fn record_pinned(&mut self, prop: &JsString) {
-        if self.pinned_props.last() != Some(prop) {
-            self.pinned_props.push(prop.clone());
+    #[inline]
+    fn record_pinned(&mut self, prop_id: u32) {
+        if self.pinned_props.last() != Some(&prop_id) {
+            self.pinned_props.push(prop_id);
         }
     }
 
-    fn record_required_pinned(&mut self, prop: JsString) {
-        if self.required_pinned_props.last() != Some(&prop) {
-            self.required_pinned_props.push(prop);
+    #[inline]
+    fn record_required_pinned(&mut self, prop_id: u32) {
+        if self.required_pinned_props.last() != Some(&prop_id) {
+            self.required_pinned_props.push(prop_id);
         }
     }
 }
@@ -559,7 +563,7 @@ pub struct RemoveUnusedCode {
     var_info_map: VarInfoMap,
     reuse_var_classification: bool,
 
-    pinned_property_names: IndexSet<JsString>,
+    pinned_property_names: LookupSet<JsString>,
     extern_properties: Arc<IndexSet<JsString>>,
 
     /// Stores Removable objects for each property name that is currently considered removable.
@@ -582,7 +586,7 @@ pub struct RemoveUnusedCode {
     /// GETPROP node during traversal.
     polyfill_hash_mask: u64,
 
-    guarded_usages: IndexSet<NodeId>,
+    guarded_usages: LookupSet<NodeId>,
     /// Scripts whose guards have yet to be consulted during a single optimizer run.
     pending_guard_scripts: Option<IndexSet<NodeId>>,
     /// Rust-only (performance divergence): the isolated functions of the scripts consulted so
@@ -637,6 +641,18 @@ pub struct RemoveUnusedCode {
     /// with how many polyfills were registered (`polyfill_infos`) where the function was reached,
     /// for `CleanRun::covered`.
     covered: Vec<(NodeId, Arc<LeafFunctionSummary>, usize)>,
+    /// Rust-only (performance divergence): per-`ScopeId` cache of `(VarId, VarInfoId)` resolved
+    /// during `LeafFunctionSummary` hit replay, avoiding repeated parent scope-chain walks and
+    /// `VarInfo` lookups for hot IIFE/global outer names.
+    replay_scope_active: Option<ScopeId>,
+    replay_scope_vars: LookupMap<JsString, (VarId, VarInfoId)>,
+    replay_scope_cache: LookupMap<ScopeId, LookupMap<JsString, (VarId, VarInfoId)>>,
+    /// Rust-only (performance divergence): functions whose cached `LeafFunctionSummary` matches
+    /// everything except some `required_pinned_props` not yet pinned when first reached; retried
+    /// once `worklist` drains so constructors/methods defined before property reads still hit the
+    /// summary cache.
+    deferred_req_pin: VecDeque<(NodeId, ScopeId)>,
+    force_no_defer: bool,
 }
 
 impl RemoveUnusedCode {
@@ -669,7 +685,7 @@ impl RemoveUnusedCode {
             all_function_param_scopes: Vec::new(),
             polyfills: JavaHashMultimap::create(),
             polyfill_hash_mask: 0,
-            guarded_usages: IndexSet::<_>::default(),
+            guarded_usages: LookupSet::default(),
             pending_guard_scripts: None,
             deferred_guard_functions: IndexSet::default(),
             verify_guarded_usages: IndexMap::default(),
@@ -697,6 +713,11 @@ impl RemoveUnusedCode {
             pinned_prop_ids: Vec::new(),
             clean_skip_context: false,
             covered: Vec::new(),
+            replay_scope_active: None,
+            replay_scope_vars: LookupMap::default(),
+            replay_scope_cache: LookupMap::default(),
+            deferred_req_pin: VecDeque::new(),
+            force_no_defer: false,
         };
         // All Vars that are completely unremovable will share this VarInfo instance.
         this.canonical_unremovable_var_info = this.new_var_info(VarInfo::CanonicalUnremovable);
@@ -993,8 +1014,9 @@ impl CompilerPass for RemoveUnusedCode {
             .expect("compiler.getExternProperties() is null");
         // Keep the previous set pinned when a caller reuses this pass with different externs.
         if !Arc::ptr_eq(&self.extern_properties, extern_properties) {
-            self.pinned_property_names
-                .extend(self.extern_properties.iter().cloned());
+            for prop in self.extern_properties.iter() {
+                self.pinned_property_names.insert(prop.clone());
+            }
             self.extern_properties = Arc::clone(extern_properties);
         }
 
@@ -1056,14 +1078,27 @@ impl RemoveUnusedCode {
             );
             let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
             self.pinned_prop_ids.resize(prop_universe.len(), false);
-            for prop in &self.pinned_property_names {
-                if let Some(idx) = prop_universe.get_index_of(prop) {
-                    self.pinned_prop_ids[idx] = true;
+            if self.pinned_property_names.len() == IMPLICITLY_USED_PROPERTIES.len() {
+                for prop in IMPLICITLY_USED_PROPERTIES {
+                    if let Some(idx) = prop_universe.get_index_of(&JsString::from(prop)) {
+                        self.pinned_prop_ids[idx] = true;
+                    }
+                }
+            } else {
+                for (idx, prop) in prop_universe.iter().enumerate() {
+                    if self.pinned_property_names.contains(prop) {
+                        self.pinned_prop_ids[idx] = true;
+                    }
                 }
             }
         }
         self.active_leaf = NO_LEAF;
         self.leaf_recorders.clear();
+        self.replay_scope_active = None;
+        self.replay_scope_vars.clear();
+        self.replay_scope_cache.clear();
+        self.deferred_req_pin.clear();
+        self.force_no_defer = false;
         let sizes = match compiler.remove_unused_code_cache.run_sizes {
             Some(sizes) => sizes,
             None => RunSizes::first_run(compiler),
@@ -1074,6 +1109,11 @@ impl RemoveUnusedCode {
         self.polyfill_mask_overflow = false;
 
         self.prefill_leaf_summaries_parallel(compiler, root);
+        if self.can_use_leaf_cache {
+            // Sync deep stamps once before read-only worklist traversal so summary hits read
+            // `recorded_deep_stamp` without invoking `record_changes` on every function.
+            SyntacticScopeCache::deep_function_stamp(compiler, root);
+        }
 
         self.worklist.push_back(Continuation::new(root, scope));
         self.drain_worklist(compiler);
@@ -1094,6 +1134,7 @@ impl RemoveUnusedCode {
         }
         compiler.remove_unused_code_cache.run_sizes = Some(RunSizes::of(self));
         if self.can_use_leaf_cache && !self.polyfill_mask_overflow {
+            SyntacticScopeCache::deep_function_stamp(compiler, root);
             self.commit_leaf_summaries(compiler);
         }
         if let Some(before) = before_removals
@@ -1109,6 +1150,45 @@ impl RemoveUnusedCode {
 
     /// Applies the continuations of the worklist until it is empty.
     fn drain_worklist(&mut self, compiler: &mut AbstractCompiler) {
+        loop {
+            self.drain_worklist_only(compiler);
+            if self.deferred_req_pin.is_empty() {
+                break;
+            }
+            let mut made_progress = false;
+            let pending = std::mem::take(&mut self.deferred_req_pin);
+            let mut still_waiting = VecDeque::new();
+            for (function, parent_scope) in pending {
+                let ready = compiler
+                    .remove_unused_code_cache
+                    .summaries
+                    .get(&function)
+                    .is_some_and(|s| {
+                        s.required_pinned_props
+                            .iter()
+                            .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
+                    });
+                if ready {
+                    made_progress = true;
+                    self.traverse_function(compiler, function, parent_scope);
+                } else {
+                    still_waiting.push_back((function, parent_scope));
+                }
+            }
+            self.deferred_req_pin = still_waiting;
+            if !made_progress
+                && self.worklist.is_empty()
+                && let Some((function, parent_scope)) = self.deferred_req_pin.pop_front()
+            {
+                self.force_no_defer = true;
+                self.traverse_function(compiler, function, parent_scope);
+                self.force_no_defer = false;
+            }
+        }
+        self.active_leaf = NO_LEAF;
+    }
+
+    fn drain_worklist_only(&mut self, compiler: &mut AbstractCompiler) {
         while let Some(continuation) = self.worklist.pop_front() {
             let prev_leaf = self.active_leaf;
             // The continuation lies in the subtree of its owner and of the functions around it.
@@ -1232,21 +1312,74 @@ impl RemoveUnusedCode {
             verified.insert(covering?);
         }
         if !verified.is_empty() {
-            let mut verifier = self.verifier(compiler, std::mem::take(&mut clean.pinned));
+            let flags = self.flags_bits();
             for &function in &verified {
-                let old = Arc::clone(&clean.covered[&function]);
-                if !verifier.verify_contribution(compiler, root, function, &old) {
+                let old = clean.covered.get(&function).unwrap();
+                if old.flags != flags
+                    || old.parent != function.get_parent(compiler)
+                    || old.name_value_used != Self::function_name_value_used(compiler, function)
+                {
                     return None;
                 }
             }
-            clean.pinned = std::mem::take(&mut verifier.pinned_property_names);
+            SyntacticScopeCache::deep_function_stamp(compiler, root);
+            let mut parallel_candidates: Vec<NodeId> = Vec::new();
+            let mut serial_fallback: Vec<NodeId> = Vec::new();
+            for &function in &verified {
+                let old = clean.covered.get(&function).unwrap();
+                let now_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(function);
+                let stamp_unchanged = if old.reads_flags {
+                    old.stamp == now_stamp
+                } else {
+                    old.stamp.structural_eq(now_stamp)
+                };
+                if stamp_unchanged {
+                    continue;
+                }
+                let mut cur = function.get_parent(compiler);
+                let mut has_verified_ancestor = false;
+                while let Some(p) = cur {
+                    if p == root {
+                        break;
+                    }
+                    if verified.contains(&p) {
+                        has_verified_ancestor = true;
+                        break;
+                    }
+                    cur = p.get_parent(compiler);
+                }
+                if has_verified_ancestor {
+                    serial_fallback.push(function);
+                } else {
+                    parallel_candidates.push(function);
+                }
+            }
+            if !parallel_candidates.is_empty() {
+                let more_fallback = self.verify_clean_contributions_parallel(
+                    compiler,
+                    root,
+                    &mut clean,
+                    &parallel_candidates,
+                )?;
+                serial_fallback.extend(more_fallback);
+            }
+            if !serial_fallback.is_empty() {
+                let mut verifier = self.verifier(compiler, std::mem::take(&mut clean.pinned));
+                for &function in &serial_fallback {
+                    let old = Arc::clone(clean.covered.get(&function).unwrap());
+                    if !verifier.verify_contribution(compiler, root, function, &old) {
+                        return None;
+                    }
+                }
+                clean.pinned = std::mem::take(&mut verifier.pinned_property_names);
+            }
             // The contribution of each verified function is the same as a whole, not that of
             // each function in it: those are verified with the function around them from now on.
             for &function in &verified {
                 let mut pending: Vec<NodeId> = function.children(compiler).collect();
                 while let Some(n) = pending.pop() {
                     if n.is_function(compiler) {
-                        clean.covered.swap_remove(&n);
+                        clean.covered.remove(&n);
                     }
                     pending.extend(n.children(compiler));
                 }
@@ -1306,7 +1439,7 @@ impl RemoveUnusedCode {
 
     /// Rust-only (performance divergence): a fresh pass with this one's options that records the
     /// summaries of single functions for `verify_contribution`, with `pinned` pinned.
-    fn verifier(&self, compiler: &AbstractCompiler, pinned: IndexSet<JsString>) -> Self {
+    fn verifier(&self, compiler: &AbstractCompiler, pinned: LookupSet<JsString>) -> Self {
         let mut verifier = Builder::new(compiler)
             .remove_local_vars(self.remove_local_vars)
             .remove_globals(self.remove_globals)
@@ -1331,8 +1464,8 @@ impl RemoveUnusedCode {
         verifier.can_use_leaf_cache = true;
         let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
         verifier.pinned_prop_ids = vec![false; prop_universe.len()];
-        for prop in &pinned {
-            if let Some(idx) = prop_universe.get_index_of(prop) {
+        for (idx, prop) in prop_universe.iter().enumerate() {
+            if pinned.contains(prop) {
                 verifier.pinned_prop_ids[idx] = true;
             }
         }
@@ -1371,6 +1504,7 @@ impl RemoveUnusedCode {
         let Some(parent_scope) = self.scope_for_function(compiler, root, function) else {
             return false;
         };
+        SyntacticScopeCache::deep_function_stamp(compiler, function);
         let first = self.leaf_recorders.len();
         self.traverse_function(compiler, function, parent_scope);
         self.drain_worklist(compiler);
@@ -1393,23 +1527,10 @@ impl RemoveUnusedCode {
         for &(var, _, mark) in &rec.outer_vars {
             outer.insert((var, mark));
         }
-        let pinned: IndexSet<&JsString> = rec
-            .pinned_props
-            .iter()
-            .filter(|prop| !self.extern_properties.contains(*prop))
-            .collect();
-        let required: IndexSet<&JsString> = rec.required_pinned_props.iter().collect();
-        let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
-        let old_pinned: IndexSet<&JsString> = old
-            .pinned_props
-            .iter()
-            .map(|&id| &prop_universe[id as usize])
-            .collect();
-        let old_required: IndexSet<&JsString> = old
-            .required_pinned_props
-            .iter()
-            .map(|&id| &prop_universe[id as usize])
-            .collect();
+        let pinned: IndexSet<u32> = rec.pinned_props.iter().copied().collect();
+        let required: IndexSet<u32> = rec.required_pinned_props.iter().copied().collect();
+        let old_pinned: IndexSet<u32> = old.pinned_props.iter().copied().collect();
+        let old_required: IndexSet<u32> = old.required_pinned_props.iter().copied().collect();
         if rec.name_non_local != old.name_non_local
             || pinned != old_pinned
             || required != old_required
@@ -1780,7 +1901,7 @@ impl RemoveUnusedCode {
     fn commit_leaf_summaries(&mut self, compiler: &mut AbstractCompiler) {
         let flags = self.flags_bits();
         let recorders = std::mem::take(&mut self.leaf_recorders);
-        let mut dedup: IndexSet<JsString> = IndexSet::default();
+        let mut dedup: IndexSet<u32> = IndexSet::default();
         let mut expected = std::mem::take(&mut self.verify_expected);
         for rec in recorders {
             let function = rec.function;
@@ -1795,9 +1916,40 @@ impl RemoveUnusedCode {
                 );
             }
             if rec.aborted {
+                // Rust-only (performance divergence): a function whose recording aborted mid-run
+                // only because a `this.prop = ...` property wasn't pinned yet may still have a
+                // valid precomputed/cached summary whose `required_pinned_props` are all pinned
+                // by the end of the run, covering it for `CleanRun`.
+                if self.clean_skip_context
+                    && let Some(existing) =
+                        compiler.remove_unused_code_cache.summaries.get(&function)
+                    && existing.flags == flags
+                    && (self.current_polyfill_mask & !existing.polyfill_mask) == 0
+                    && (self.removable_polyfill_mask & existing.required_used_polyfills) == 0
+                    && existing.parent == rec.parent
+                    && existing.name_value_used == rec.name_value_used
+                    && {
+                        let now_stamp =
+                            compiler.syntactic_scope_cache.recorded_deep_stamp(function);
+                        if existing.reads_flags {
+                            existing.stamp == now_stamp
+                        } else {
+                            existing.stamp.structural_eq(now_stamp)
+                        }
+                    }
+                    && existing
+                        .required_pinned_props
+                        .iter()
+                        .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
+                {
+                    self.covered
+                        .push((function, Arc::clone(existing), rec.polyfills_at_start));
+                }
                 continue;
             }
-            let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, rec.function);
+            let now_stamp = compiler
+                .syntactic_scope_cache
+                .recorded_deep_stamp(rec.function);
             if if rec.reads_flags {
                 now_stamp != rec.start_stamp
             } else {
@@ -1815,27 +1967,19 @@ impl RemoveUnusedCode {
             if !rec
                 .required_pinned_props
                 .iter()
-                .all(|prop| self.pinned_property_names.contains(prop))
+                .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
             {
                 continue;
             }
             dedup.clear();
-            for prop in rec.pinned_props {
-                if !self.extern_properties.contains(&prop) {
-                    dedup.insert(prop);
-                }
+            for prop_id in rec.pinned_props {
+                dedup.insert(prop_id);
             }
-            let pinned_props: Box<[u32]> = dedup
-                .drain(..)
-                .map(|prop| compiler.remove_unused_code_cache.intern_prop(prop))
-                .collect();
-            for prop in rec.required_pinned_props {
-                dedup.insert(prop);
+            let pinned_props: Box<[u32]> = dedup.drain(..).collect();
+            for prop_id in rec.required_pinned_props {
+                dedup.insert(prop_id);
             }
-            let required_pinned_props: Box<[u32]> = dedup
-                .drain(..)
-                .map(|prop| compiler.remove_unused_code_cache.intern_prop(prop))
-                .collect();
+            let required_pinned_props: Box<[u32]> = dedup.drain(..).collect();
             let polyfill_mask = if verify
                 .as_ref()
                 .is_some_and(|e| e.polyfill_mask == u128::MAX)
@@ -1995,7 +2139,9 @@ impl RemoveUnusedCode {
             );
         }
         // port: RemoveUnusedCode#storePolyfill
-        self.guarded_usages.extend(found);
+        for node in found {
+            self.guarded_usages.insert(node);
+        }
     }
 
     fn is_guarded_polyfill_use(&mut self, compiler: &mut AbstractCompiler, n: NodeId) -> bool {
@@ -2173,7 +2319,7 @@ impl RemoveUnusedCode {
                         // In `#x in o`, `#x` is a NAME node representing a private property (not
                         // a variable in `scope`); pin the property name so the declaration of
                         // `#x` is kept, and skip variable lookup.
-                        self.mark_property_name_as_pinned(compiler, n.get_string_ref(compiler));
+                        self.mark_property_name_as_pinned_node(compiler, n);
                         return;
                     }
                     let var_info = self.traverse_name_node(compiler, n, scope);
@@ -2260,7 +2406,7 @@ impl RemoveUnusedCode {
             )
         {
             // must record as reference to the property and continue traversal.
-            self.mark_property_name_as_pinned(compiler, get_prop.get_string_ref(compiler));
+            self.mark_property_name_as_pinned_node(compiler, get_prop);
             self.traverse_node(compiler, object_node, scope);
         } else if object_node.is_this(compiler) {
             // This is probably the declaration of a class field in a constructor.
@@ -2293,7 +2439,7 @@ impl RemoveUnusedCode {
             }
         } else {
             // TODO(bradfordcsmith): add removal of `varName.propName;`
-            self.mark_property_name_as_pinned(compiler, get_prop.get_string_ref(compiler));
+            self.mark_property_name_as_pinned_node(compiler, get_prop);
             self.traverse_node(compiler, object_node, scope);
         }
     }
@@ -2474,10 +2620,7 @@ impl RemoveUnusedCode {
             if let Some(property_name_node) = property_name_node
                 && property_name_node.is_string_lit(compiler)
             {
-                self.mark_property_name_as_pinned(
-                    compiler,
-                    property_name_node.get_string_ref(compiler),
-                );
+                self.mark_property_name_as_pinned_node(compiler, property_name_node);
             }
             self.traverse_children(compiler, call_node, scope);
         } else if NodeUtil::is_object_define_properties_definition(compiler, call_node) {
@@ -2674,7 +2817,7 @@ impl RemoveUnusedCode {
             if p.is_quoted_string_key(compiler) {
                 // Quoted property name counts as a reference to the property and protects it from
                 // removal.
-                self.mark_property_name_as_pinned(compiler, p.get_string_ref(compiler));
+                self.mark_property_name_as_pinned_node(compiler, p);
                 self.traverse_node(compiler, p.get_only_child(compiler), scope);
             } else if p.is_string_key(compiler) {
                 let definition = p.get_only_child(compiler);
@@ -2717,7 +2860,7 @@ fn is_jscomp_polyfill(ast: &Ast, n: NodeId) -> bool {
     match n.get_token(ast) {
         Token::NAME => {
             // Need to work correctly after CollapseProperties.
-            let name = n.get_string(ast);
+            let name = n.get_string_ref(ast);
             (name == "$jscomp$polyfill"
                 || name == "$jscomp$patch"
                 || name == "$jscomp$polyfillTypedArrayMethod")
@@ -2725,7 +2868,7 @@ fn is_jscomp_polyfill(ast: &Ast, n: NodeId) -> bool {
         }
         Token::GETPROP => {
             // Need to work correctly without CollapseProperties.
-            let property_name = n.get_string(ast);
+            let property_name = n.get_string_ref(ast);
             (property_name == "polyfill"
                 || property_name == "patch"
                 || property_name == "polyfillTypedArrayMethod")
@@ -2940,7 +3083,7 @@ impl RemoveUnusedCode {
                 // because of some reflection patterns.
                 // Note that we are intentionally treating both quoted and unquoted keys as
                 // references.
-                self.mark_property_name_as_pinned(compiler, p.get_string_ref(compiler));
+                self.mark_property_name_as_pinned_node(compiler, p);
                 self.traverse_node(compiler, p.get_first_child(compiler).unwrap(), scope);
             } else {
                 self.traverse_node(compiler, p, scope);
@@ -3363,7 +3506,7 @@ impl RemoveUnusedCode {
                 }
                 Token::STRING_KEY => {
                     if !e.is_quoted_string_key(compiler) {
-                        self.mark_property_name_as_pinned(compiler, e.get_string_ref(compiler));
+                        self.mark_property_name_as_pinned_node(compiler, e);
                     }
                     let target = e.get_only_child(compiler);
                     self.traverse_indirect_assignment(compiler, e, target, scope);
@@ -3700,30 +3843,53 @@ impl RemoveUnusedCode {
         // recorder, absorb this summary bottom-up so enclosing functions with nested callbacks
         // can also cache on the next round; on a miss, abort any outer recorder so this function
         // can record cleanly on its own.
+        let can_defer = !std::mem::replace(&mut self.force_no_defer, false);
+        let mut defer_for_req_pin = false;
         if self.can_use_leaf_cache
             && !self.polyfill_mask_overflow
-            && let Some(summary) = compiler
-                .remove_unused_code_cache
-                .summaries
-                .get(&function)
-                .cloned()
-            && summary.flags == self.flags_bits()
-            && (self.current_polyfill_mask & !summary.polyfill_mask) == 0
-            && (self.removable_polyfill_mask & summary.required_used_polyfills) == 0
-            && summary.parent == function.get_parent(compiler)
-            && summary.name_value_used == Self::function_name_value_used(compiler, function)
-            && {
-                let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, function);
-                if summary.reads_flags {
-                    summary.stamp == now_stamp
-                } else {
-                    summary.stamp.structural_eq(now_stamp)
-                }
+            && let Some(summary) = {
+                let flags = self.flags_bits();
+                let parent = function.get_parent(compiler);
+                let now_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(function);
+                compiler
+                    .remove_unused_code_cache
+                    .summaries
+                    .get(&function)
+                    .filter(|summary| {
+                        let base_ok = summary.flags == flags
+                            && (self.current_polyfill_mask & !summary.polyfill_mask) == 0
+                            && (self.removable_polyfill_mask & summary.required_used_polyfills)
+                                == 0
+                            && summary.parent == parent
+                            && if summary.reads_flags {
+                                summary.stamp == now_stamp
+                            } else {
+                                summary.stamp.structural_eq(now_stamp)
+                            }
+                            && summary.name_value_used
+                                == Self::function_name_value_used_ast(&compiler.ast, function);
+                        if !base_ok {
+                            return false;
+                        }
+                        if summary
+                            .required_pinned_props
+                            .iter()
+                            .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
+                        {
+                            true
+                        } else {
+                            if can_defer
+                                && self.active_leaf == NO_LEAF
+                                && summary.polyfill_mask == u128::MAX
+                                && summary.required_used_polyfills == 0
+                            {
+                                defer_for_req_pin = true;
+                            }
+                            false
+                        }
+                    })
+                    .cloned()
             }
-            && summary
-                .required_pinned_props
-                .iter()
-                .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
             && !((*VERIFY_GUARD_CACHE
                 || *parallel_leaf::PARALLEL_PREFILL_MODE
                     == parallel_leaf::ParallelPrefillMode::Verify)
@@ -3739,41 +3905,82 @@ impl RemoveUnusedCode {
                 if !rec.aborted {
                     rec.reads_flags |= summary.reads_flags;
                     rec.required_used_polyfills |= summary.required_used_polyfills;
-                    let prop_universe = &compiler.remove_unused_code_cache.prop_universe;
                     for &prop_id in &summary.required_pinned_props {
-                        rec.record_required_pinned(prop_universe[prop_id as usize].clone());
+                        rec.record_required_pinned(prop_id);
                     }
                     for &prop_id in &summary.pinned_props {
-                        rec.record_pinned(&prop_universe[prop_id as usize]);
+                        rec.record_pinned(prop_id);
                     }
                 }
                 r = rec.outer;
             }
             self.active_leaf = self.live_leaf(self.active_leaf);
-            for (index, &(name_node, mark_not_removable)) in summary.outer_vars.iter().enumerate() {
-                let var = self.get_var_for_name_node(compiler, name_node, parent_scope);
-                let var_info = self.traverse_var(compiler, var);
-                self.record_outer_var_in_leaves(compiler, var, name_node);
-                if mark_not_removable {
-                    self.var_info_set_is_explicitly_not_removable(compiler, var_info, |_| {
-                        String::new()
-                    });
+            if !summary.outer_vars.is_empty() {
+                if self.replay_scope_active != Some(parent_scope) {
+                    if let Some(prev) = self.replay_scope_active.replace(parent_scope) {
+                        let prev_map = std::mem::take(&mut self.replay_scope_vars);
+                        if !prev_map.is_empty() {
+                            self.replay_scope_cache.insert(prev, prev_map);
+                        }
+                    }
+                    if let Some(cached) = self.replay_scope_cache.remove(&parent_scope) {
+                        self.replay_scope_vars = cached;
+                    }
                 }
-                if index == 0 && summary.name_non_local {
-                    // The flag is only ever set and is read when a removable is added to the var,
-                    // which no event inside the function does (that would end the recording), so
-                    // setting it after the var was marked not removable gives the same state.
-                    self.var_info_set_has_non_local_or_non_literal_value(var_info);
+                for (index, &(name_node, mark_not_removable)) in
+                    summary.outer_vars.iter().enumerate()
+                {
+                    let (var, var_info) = if let Some(&entry) = self
+                        .replay_scope_vars
+                        .get(name_node.get_string_ref(&compiler.ast))
+                    {
+                        entry
+                    } else {
+                        let var = self.get_var_for_name_node(compiler, name_node, parent_scope);
+                        let var_info = self.traverse_var(compiler, var);
+                        if !var.is_arguments(compiler) {
+                            let name_owned = name_node.get_string(&compiler.ast);
+                            self.replay_scope_vars.insert(name_owned, (var, var_info));
+                        }
+                        (var, var_info)
+                    };
+                    if self.active_leaf != NO_LEAF {
+                        self.record_outer_var_in_leaves(compiler, var, name_node);
+                    }
+                    if mark_not_removable
+                        && (self.active_leaf != NO_LEAF || self.var_info_is_removable(var_info))
+                    {
+                        self.var_info_set_is_explicitly_not_removable(compiler, var_info, |_| {
+                            String::new()
+                        });
+                    }
+                    if index == 0 && summary.name_non_local {
+                        // The flag is only ever set and is read when a removable is added to the
+                        // var, which no event inside the function does (that would end the
+                        // recording), so setting it after the var was marked not removable gives
+                        // the same state.
+                        self.var_info_set_has_non_local_or_non_literal_value(var_info);
+                    }
                 }
             }
-            self.clear_last_outer_vars();
-            for &prop_id in &summary.pinned_props {
-                self.mark_property_name_as_pinned_by_id(compiler, prop_id);
+            if self.active_leaf != NO_LEAF {
+                self.clear_last_outer_vars();
+            }
+            if self.tracks_removable_properties() {
+                for &prop_id in &summary.pinned_props {
+                    if !self.pinned_prop_ids[prop_id as usize] {
+                        self.mark_property_name_as_pinned_by_id(compiler, prop_id);
+                    }
+                }
             }
             if self.clean_skip_context {
                 self.covered
                     .push((function, summary, self.polyfill_infos.len()));
             }
+            return;
+        }
+        if defer_for_req_pin {
+            self.deferred_req_pin.push_back((function, parent_scope));
             return;
         }
         // Rust-only (performance divergence): the recorders of the functions around this one go
@@ -3811,7 +4018,7 @@ impl RemoveUnusedCode {
             .create_scope(compiler, body, Some(fparam_scope));
 
         if self.can_use_leaf_cache && !self.polyfill_mask_overflow {
-            let start_stamp = SyntacticScopeCache::deep_function_stamp(compiler, function);
+            let start_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(function);
             let outer = self.live_leaf(self.active_leaf);
             let rec_idx = self.leaf_recorders.len() as u32;
             self.leaf_recorders.push(LeafRecorder {
@@ -3903,10 +4110,37 @@ impl RemoveUnusedCode {
         self.mark_unused_parameters(compiler, arg_list, fparam_scope);
     }
 
+    #[inline]
+    fn intern_prop_and_sync(
+        cache: &mut RemoveUnusedCodeCache,
+        pinned_property_names: &LookupSet<JsString>,
+        pinned_prop_ids: &mut Vec<bool>,
+        prop: &JsString,
+    ) -> u32 {
+        if let Some(i) = cache.prop_universe.get_index_of(prop) {
+            i as u32
+        } else {
+            let (i, _) = cache.prop_universe.insert_full(prop.clone());
+            pinned_prop_ids.push(pinned_property_names.contains(prop));
+            debug_assert_eq!(pinned_prop_ids.len(), cache.prop_universe.len());
+            i as u32
+        }
+    }
+
+    #[inline]
+    fn mark_property_name_as_pinned_node(&mut self, compiler: &mut AbstractCompiler, node: NodeId) {
+        if !self.tracks_removable_properties() {
+            return;
+        }
+        let property_name = node.get_string_ref(&compiler.ast);
+        let cache = &mut compiler.remove_unused_code_cache;
+        self.mark_property_name_as_pinned_inner(cache, property_name);
+    }
+
     // port: RemoveUnusedCode#markPropertyNameAsPinned
     fn mark_property_name_as_pinned(
         &mut self,
-        compiler: &AbstractCompiler,
+        compiler: &mut AbstractCompiler,
         property_name: &JsString,
     ) {
         // Rust-only (performance divergence): when no property removal option is enabled,
@@ -3915,27 +4149,54 @@ impl RemoveUnusedCode {
         if !self.tracks_removable_properties() {
             return;
         }
-        let mut r = self.active_leaf;
-        while r != NO_LEAF {
-            let rec = &mut self.leaf_recorders[r as usize];
-            if !rec.aborted {
-                rec.record_pinned(property_name);
+        self.mark_property_name_as_pinned_inner(
+            &mut compiler.remove_unused_code_cache,
+            property_name,
+        );
+    }
+
+    fn mark_property_name_as_pinned_inner(
+        &mut self,
+        cache: &mut RemoveUnusedCodeCache,
+        property_name: &JsString,
+    ) {
+        let mut is_extern_checked = None;
+        let mut prop_id_known = None;
+        if self.active_leaf != NO_LEAF {
+            let is_extern = self.extern_properties.contains(property_name);
+            is_extern_checked = Some(is_extern);
+            if !is_extern {
+                let prop_id = Self::intern_prop_and_sync(
+                    cache,
+                    &self.pinned_property_names,
+                    &mut self.pinned_prop_ids,
+                    property_name,
+                );
+                prop_id_known = Some(prop_id);
+                let mut r = self.active_leaf;
+                while r != NO_LEAF {
+                    let rec = &mut self.leaf_recorders[r as usize];
+                    if !rec.aborted {
+                        rec.record_pinned(prop_id);
+                    }
+                    r = rec.outer;
+                }
             }
-            r = rec.outer;
         }
         if self.pinned_property_names.contains(property_name) {
             return;
         }
         self.pinned_property_names.insert(property_name.clone());
-        if !self.pinned_prop_ids.is_empty()
-            && let Some(idx) = compiler
-                .remove_unused_code_cache
-                .prop_universe
-                .get_index_of(property_name)
-        {
-            self.pinned_prop_ids[idx] = true;
+        if !self.pinned_prop_ids.is_empty() {
+            if let Some(id) = prop_id_known {
+                self.pinned_prop_ids[id as usize] = true;
+            } else if let Some(idx) = cache.prop_universe.get_index_of(property_name) {
+                self.pinned_prop_ids[idx] = true;
+            }
         }
-        if !self.extern_properties.contains(property_name) {
+        let is_extern =
+            is_extern_checked.unwrap_or_else(|| self.extern_properties.contains(property_name));
+        if !is_extern {
             // Continue traversal of all values for this property and keep them.
             let saved_leaf = std::mem::replace(&mut self.active_leaf, NO_LEAF);
             for removable in self.removables_for_property_names.remove_all(property_name) {
@@ -3990,14 +4251,20 @@ impl RemoveUnusedCode {
                 // Referenced or exported, so not removable.
                 if self.active_leaf != NO_LEAF && !is_extern && !is_exported {
                     let is_indep = self.is_independently_removable(compiler, removable);
+                    let prop_id = Self::intern_prop_and_sync(
+                        &mut compiler.remove_unused_code_cache,
+                        &self.pinned_property_names,
+                        &mut self.pinned_prop_ids,
+                        &property_name,
+                    );
                     let mut r = self.active_leaf;
                     while r != NO_LEAF {
                         let rec = &mut self.leaf_recorders[r as usize];
                         if !rec.aborted {
                             if is_indep {
-                                rec.record_required_pinned(property_name.clone());
+                                rec.record_required_pinned(prop_id);
                             } else {
-                                rec.record_pinned(&property_name);
+                                rec.record_pinned(prop_id);
                             }
                         }
                         r = rec.outer;
@@ -4042,7 +4309,7 @@ impl RemoveUnusedCode {
         if (recorded.has_getter() && usage.has_getter() && !self.assume_getters_are_pure)
             || (recorded.has_setter() && usage.has_setter())
         {
-            self.mark_property_name_as_pinned(compiler, prop_name);
+            self.mark_property_name_as_pinned_node(compiler, getprop);
             return true;
         }
 

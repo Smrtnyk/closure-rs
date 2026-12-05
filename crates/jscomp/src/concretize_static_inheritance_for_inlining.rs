@@ -99,8 +99,9 @@ use crate::{
         AbstractPostOrderCallback, AbstractPostOrderCallbackInterface, NodeTraversal,
     },
     node_util::NodeUtil,
+    parallel_parse,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -109,7 +110,10 @@ use closure_rhino::{
     node::{Ast, NodeId},
     token::Token,
 };
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// `CLOSURE_RS_STATIC_INHERITANCE_PRECHECK=off` traverses even without a `$jscomp.inherits` call.
 static SKIP_WITHOUT_INHERITS: LazyLock<bool> = LazyLock::new(|| {
@@ -131,9 +135,9 @@ struct JavascriptClass {
     // All static members to the class including get set properties.
     static_members: IndexSet<NodeId>,
     // Keep updated the set of static member names to avoid O(n^2) searches.
-    static_member_names: IndexSet<JsString>,
+    static_member_names: LookupSet<JsString>,
     // Collect all get set properties as defined by Object.defineProperties(...)
-    defined_properties: IndexSet<JsString>,
+    defined_properties: LookupSet<JsString>,
 }
 
 impl JavascriptClass {
@@ -146,11 +150,11 @@ impl JavascriptClass {
 }
 
 pub struct ConcretizeStaticInheritanceForInlining {
-    duplicate_class_names: IndexSet<JsString>,
+    duplicate_class_names: LookupSet<JsString>,
     inherits: Arc<dyn JsLibField>,
-    /// Rust: the `JavascriptClass` objects `class_by_alias` refers to.
+    /// Rust: the `JavascriptClass` objects `classByAlias` refers to.
     classes: Vec<JavascriptClass>,
-    class_by_alias: IndexMap<JsString, usize>,
+    class_by_alias: LookupMap<JsString, usize>,
 }
 
 impl ConcretizeStaticInheritanceForInlining {
@@ -162,31 +166,75 @@ impl ConcretizeStaticInheritanceForInlining {
             .unwrap()
             .get_js_lib_field("$jscomp.inherits");
         Self {
-            duplicate_class_names: IndexSet::<_>::default(),
+            duplicate_class_names: LookupSet::default(),
             inherits,
             classes: Vec::new(),
-            class_by_alias: IndexMap::<_, _>::default(),
+            class_by_alias: LookupMap::default(),
         }
     }
 
     /// Rust-only (performance divergence): whether a CALL below `root` calls `$jscomp.inherits`
-    /// (as `FindStaticMembersVisitor::visit` matches it).
+    /// (as `FindStaticMembersVisitor::visit` matches it), scanned in parallel on `&Ast` workers
+    /// with early exit.
     fn has_inherits_call(&self, ast: &Ast, root: NodeId) -> bool {
-        let mut pending = vec![root];
-        while let Some(n) = pending.pop() {
-            if n.is_call(ast)
-                && let Some(callee) = n.get_first_child(ast)
-                && self.inherits.matches(ast, callee)
-            {
-                return true;
-            }
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                pending.push(c);
-                child = c.get_next(ast);
-            }
+        if !ast.has_seen_token(Token::CALL) {
+            return false;
         }
-        false
+        fn scan_unit(
+            ast: &Ast,
+            inherits: &dyn JsLibField,
+            unit: NodeId,
+            found: &AtomicBool,
+        ) -> bool {
+            let mut pending = vec![unit];
+            while let Some(n) = pending.pop() {
+                if found.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let mut child = n.get_first_child(ast);
+                if child.is_none() {
+                    continue;
+                }
+                if n.is_call(ast)
+                    && let Some(callee) = child
+                    && inherits.matches(ast, callee)
+                {
+                    found.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                while let Some(c) = child {
+                    pending.push(c);
+                    child = c.get_next(ast);
+                }
+            }
+            false
+        }
+        let units = parallel_parse::statement_units(ast, root);
+        let threads = parallel_parse::parallel_thread_count_for_chars(
+            units.len(),
+            4,
+            parallel_parse::root_source_chars(ast, root),
+            750_000,
+            8,
+        );
+        let found = AtomicBool::new(false);
+        if threads >= 2 {
+            let inherits = self.inherits.as_ref();
+            let _ = parallel_parse::run_scoped_indexed(
+                "concretize-inherits-scan",
+                threads,
+                &units,
+                |_idx, &unit| {
+                    if !found.load(Ordering::Relaxed) {
+                        scan_unit(ast, inherits, unit, &found);
+                    }
+                    None::<()>
+                },
+            );
+            found.load(Ordering::Relaxed)
+        } else {
+            scan_unit(ast, self.inherits.as_ref(), root, &found)
+        }
     }
 
     /// Rust-only: `classByAlias.get(name)` for a nullable name.
@@ -358,14 +406,14 @@ struct FindStaticMembers {
     inherits_calls: Vec<NodeId>,
     // Store the order we find class definitions and static fields.  Copied statics must occur
     // after both the namespace and the copied property are defined.
-    node_order: IndexMap<NodeId, usize>,
+    node_order: LookupMap<NodeId, usize>,
 }
 
 impl FindStaticMembers {
     fn new() -> Self {
         Self {
             inherits_calls: Vec::new(),
-            node_order: IndexMap::<_, _>::default(),
+            node_order: LookupMap::default(),
         }
     }
 
@@ -430,6 +478,9 @@ impl FindStaticMembersVisitor<'_> {
 
     // port: ConcretizeStaticInheritanceForInlining.FindStaticMembers#visitAssign
     fn visit_assign(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+        if self.outer.class_by_alias.is_empty() {
+            return;
+        }
         // Alias for classes. We assume that the alias appears after the class declaration.
         let existing_class_qname = n.get_last_child(t).unwrap().get_qualified_name(t);
         if existing_class_qname.is_some()
@@ -446,7 +497,9 @@ impl FindStaticMembersVisitor<'_> {
             let get_prop = n.get_first_child(t).unwrap();
             let class_node = get_prop.get_first_child(t).unwrap();
             if self.outer.is_reference_to_class(t, class_node)
-                && !BANNED_PROP_NAMES.contains(&get_prop.get_string(t).to_string_lossy().as_str())
+                && !BANNED_PROP_NAMES
+                    .iter()
+                    .any(|&banned| get_prop.get_string_ref(t) == banned)
             {
                 let class_qname = class_node.get_qualified_name(t);
                 let c = self.outer.class_index(class_qname.as_ref()).unwrap();
@@ -459,6 +512,9 @@ impl FindStaticMembersVisitor<'_> {
 
     // port: ConcretizeStaticInheritanceForInlining.FindStaticMembers#visitVariableDeclaration
     fn visit_variable_declaration(&mut self, ast: &Ast, n: NodeId) {
+        if self.outer.class_by_alias.is_empty() {
+            return;
+        }
         let child = n.get_first_child(ast).unwrap();
         if !child.has_children(ast) {
             return;

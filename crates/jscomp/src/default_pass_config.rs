@@ -1348,7 +1348,13 @@ impl DefaultPassConfig {
                 {
                     optimizations.push(Box::new(ExploitAssigns::new()));
                 }
-                if compiler.get_options().should_optimize_let_and_const() {
+                // Rust-only (performance divergence): `OptimizeLetAndConstPeephole` only visits
+                // `LET` / `CONST` nodes; omit it when neither token has ever been created in the
+                // AST arena.
+                if compiler.get_options().should_optimize_let_and_const()
+                    && (compiler.has_seen_token(closure_rhino::token::Token::LET)
+                        || compiler.has_seen_token(closure_rhino::token::Token::CONST))
+                {
                     optimizations.push(Box::new(OptimizeLetAndConstPeephole::new(
                         compiler
                             .get_options()

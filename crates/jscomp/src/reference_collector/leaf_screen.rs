@@ -56,20 +56,41 @@ use crate::abstract_scope::ImplicitVar;
 use crate::node_util::NodeUtil;
 use crate::reference::Reference;
 use crate::scope::ScopeId;
+use crate::syntactic_scope_cache::SyntacticScopeCache;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
+use std::sync::Arc;
 
 /// Which scope exits a leaf screen answers for (`Behavior::leaf_screen`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LeafScreen {
     /// No leaf function is screened.
     None,
-    /// Those of InlineVariables in `Mode::ALL`: every variable of the function must be refused.
+    /// Those of InlineVariables in `Mode::ALL` or `Mode::LOCALS_ONLY`: every variable of the
+    /// function must be refused.
     InlineVariables,
+    /// Those of InlineVariables in `Mode::CONSTANTS_ONLY`: every constant variable must be
+    /// refused (non-constants are always refused immediately without alias lookups).
+    InlineVariablesConstantsOnly,
     /// Scope exits that do nothing (CrossChunkReferenceCollector): every leaf with sites is clean.
     FreeReferencesOnly,
+}
+
+/// Rust-only (performance divergence): result of running `leaf_screen::screen` in parallel on
+/// `&Ast` workers inside `FunctionReferenceCache::precompute_parallel`.
+pub(super) struct PreScreenedLeaf {
+    body_stamp: u32,
+    sites: Arc<FunctionBodySites>,
+    bindings: Box<[Binding]>,
+    /// Precomputed `FreeSites` for the common case where every `Binding::Free` spelling resolves
+    /// in the enclosing scope.
+    all_resolved_free: FreeSites,
+}
+
+pub(super) fn seeds_enabled() -> bool {
+    *SEEDS
 }
 
 /// No parent in the kept block structure: the block the traversal is in at the function.
@@ -208,14 +229,26 @@ fn screen(
         }
     }
     // Every declared variable must be refused.
-    if kind == LeafScreen::InlineVariables {
-        for (binding, refs) in bindings.iter().zip(&refs) {
-            if let Binding::Declared(declaration) = *binding
-                && !is_refused(ast, declaration, refs)?
-            {
-                return None;
+    match kind {
+        LeafScreen::InlineVariables => {
+            for (binding, refs) in bindings.iter().zip(&refs) {
+                if let Binding::Declared(declaration) = *binding
+                    && !is_refused(ast, declaration, refs)?
+                {
+                    return None;
+                }
             }
         }
+        LeafScreen::InlineVariablesConstantsOnly => {
+            for (binding, refs) in bindings.iter().zip(&refs) {
+                if let Binding::Declared(declaration) = *binding
+                    && !is_refused_constants_only(ast, declaration, refs)?
+                {
+                    return None;
+                }
+            }
+        }
+        LeafScreen::FreeReferencesOnly | LeafScreen::None => {}
     }
     Some(bindings)
 }
@@ -284,6 +317,28 @@ fn free_sites(
         sites: free.into_boxed_slice(),
         absent_names,
     })
+}
+
+/// Rust-only (performance divergence): whether `StandardVarExpert#analyze` in
+/// `Mode::CONSTANTS_ONLY` refuses `declaration` without inlining or alias lookup.
+fn is_refused_constants_only(
+    ast: &Ast,
+    declaration: NodeId,
+    refs: &[(NodeId, u32)],
+) -> Option<bool> {
+    let is_constant = declaration.is_declared_constant_var(ast)
+        || declaration.is_inferred_constant_var(ast)
+        || declaration.get_boolean_prop(ast, NodeId::IS_CONSTANT_NAME);
+    if !is_constant {
+        return Some(true);
+    }
+    let node = |i: usize| refs[i].0;
+    let initialization = (0..refs.len()).find(|&i| {
+        Reference::is_initializing_declaration_node(ast, node(i))
+            || is_initializing_assignment_at(ast, refs, i)
+    });
+    let init_value = initialization.and_then(|i| NodeUtil::get_r_value_of_l_value(ast, node(i)));
+    Some(!init_value.is_some_and(|v| NodeUtil::is_immutable_value(ast, v)))
 }
 
 /// Whether `StandardVarExpert#analyze` refuses the variable declared at `declaration` whose
@@ -414,6 +469,69 @@ fn all_references_are_valid(
 /// functions then come from traversals alone.
 static SEEDS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_CLEAN_SEEDS").as_deref() != Ok("off"));
+
+/// Rust-only (performance divergence): runs `screen` and builds `all_resolved_free` on an `&Ast`
+/// worker inside `FunctionReferenceCache::precompute_parallel`.
+pub(super) fn precompute(
+    ast: &Ast,
+    fn_node: NodeId,
+    body_stamp: u32,
+    sites: Arc<FunctionBodySites>,
+    normalized: bool,
+    kind: LeafScreen,
+) -> Option<PreScreenedLeaf> {
+    if !may_screen(ast, fn_node) {
+        return None;
+    }
+    let bindings = screen(ast, fn_node, &sites, normalized, kind)?;
+    let all_free_resolved: Vec<bool> = bindings.iter().map(|b| *b == Binding::Free).collect();
+    let all_resolved_free = free_sites(ast, fn_node, &sites, &bindings, &all_free_resolved)?;
+    Some(PreScreenedLeaf {
+        body_stamp,
+        sites,
+        bindings: bindings.into_boxed_slice(),
+        all_resolved_free,
+    })
+}
+
+/// Rust-only (performance divergence): finishes keeping a worker-precomputed `PreScreenedLeaf`
+/// once the traversal reaches `fn_node` with `enclosing` scope.
+pub(super) fn keep_precomputed(
+    compiler: &mut AbstractCompiler,
+    cache: CacheOf,
+    fn_node: NodeId,
+    enclosing: ScopeId,
+    pre: PreScreenedLeaf,
+) -> bool {
+    let body = fn_node.get_last_child(compiler).expect("function body");
+    if SyntacticScopeCache::subtree_stamp(compiler, body) != pre.body_stamp {
+        return false;
+    }
+    let mut all_resolved = true;
+    let mut resolves: Vec<bool> = Vec::new();
+    for (idx, (&binding, &name)) in pre.bindings.iter().zip(&pre.sites.first_names).enumerate() {
+        if binding == Binding::Free {
+            let resolved = enclosing.get_var_of_node(compiler, name).is_some();
+            if !resolved && all_resolved {
+                all_resolved = false;
+                resolves = pre.bindings.iter().map(|b| *b == Binding::Free).collect();
+                resolves[idx] = false;
+            } else if !all_resolved {
+                resolves[idx] = resolved;
+            }
+        }
+    }
+    let free = if all_resolved {
+        pre.all_resolved_free
+    } else {
+        match free_sites(compiler, fn_node, &pre.sites, &pre.bindings, &resolves) {
+            Some(free) => free,
+            None => return false,
+        }
+    };
+    CleanSubtreeCache::keep_screened(compiler, cache, fn_node, free);
+    true
+}
 
 /// Screens `fn_node`, which the traversal is about to enter with `enclosing` the scope around it
 /// and does not keep as clean and unchanged in `cache`, and keeps it as clean when the screen finds

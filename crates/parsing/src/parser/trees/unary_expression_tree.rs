@@ -19,20 +19,28 @@
 //! Port of UnaryExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+// Rust-only (performance divergence): store only `operator_type: TokenType` (1B).
+#[derive(Clone, Copy, Debug)]
 pub struct UnaryExpressionTree {
-    pub operator: Token,
     pub operand: Tree,
+    pub operator_type: TokenType,
 }
 
 impl UnaryExpressionTree {
     // port: UnaryExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, operator: Token, operand: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::UNARY_EXPRESSION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        operator: Token,
+        operand: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::UnaryExpressionTree(Box::new(Self { operator, operand })),
+            ParseTreeData::UnaryExpressionTree(Self {
+                operand,
+                operator_type: operator.type_,
+            }),
         )
     }
 }

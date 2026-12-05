@@ -62,9 +62,9 @@ use crate::{
     symbol_type::SymbolTypeData,
     template_type::TemplateTypeData,
     template_type_map::TemplateTypeMap,
-    template_type_replacer::TemplateTypeReplacer,
+    template_type_replacer::{SeenTypeCycleSet, TemplateTypeReplacer},
     templatized_type::TemplatizedTypeData,
-    union_type::UnionTypeData,
+    union_type::{UnionAlternates, UnionTypeData},
     unknown_type::UnknownTypeData,
     value_type::ValueTypeData,
     void_type::VoidTypeData,
@@ -80,7 +80,7 @@ use closure_rhino::{
 use std::{
     cell::Cell,
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// Why a state cannot be written: it holds something the encoding does not know.
@@ -344,6 +344,12 @@ impl Writer {
         *count += 1;
     }
 
+    /// Numbers an unshared `KeyCache` entry (from a lazily-unallocated `PropertyMap.cache`)
+    /// without inserting a pointer into `self.shared`.
+    fn bump_unshared_key_cache(&mut self) {
+        self.shared_counts[Shared::KeyCache as usize] += 1;
+    }
+
     /// The snapshot: the string tables, then the body.
     pub fn finish(self) -> Vec<u8> {
         self.bytes()
@@ -411,6 +417,12 @@ impl Writer {
     }
 }
 
+#[derive(Clone)]
+enum RestoredKeyCache {
+    Uncached(i32),
+    Cached(Arc<Mutex<KeyCache>>),
+}
+
 /// Reads a snapshot `Writer::finish` wrote.
 pub struct Reader<'a> {
     bytes: &'a [u8],
@@ -418,10 +430,10 @@ pub struct Reader<'a> {
     strings: Vec<JsString>,
     rust_strings: Vec<Arc<str>>,
     template_maps: Vec<Arc<TemplateTypeMap>>,
-    alternates: Vec<Arc<Vec<TypeId>>>,
-    property_tables: Vec<Arc<IndexMap<JsString, PropertyId>>>,
+    alternates: Vec<Arc<UnionAlternates>>,
+    property_tables: Vec<PropertyTable>,
     known_symbols: Vec<Arc<Vec<(TypeId, PropertyId)>>>,
-    key_caches: Vec<Arc<Mutex<KeyCache>>>,
+    key_caches: Vec<RestoredKeyCache>,
     key_sets: Vec<Arc<BTreeSet<JsString>>>,
     symbol_keys: Vec<Arc<Vec<TypeId>>>,
     scopes: Vec<Arc<dyn StaticTypedScope>>,
@@ -798,43 +810,44 @@ fn write_property_map(
         parent_source,
         properties,
         known_symbols,
+        key_counter,
         cache,
         immutable_empty,
     } = m;
     w.oty(*parent_source);
-    let PropertyTable(table) = properties;
+    let has_table = properties.is_allocated();
     // The cache of the process-wide immutable empty map is shared by every clone of that map.
-    let static_cache = Arc::ptr_eq(cache, &PropertyMap::immutable_empty_map().cache);
+    let static_cache = *immutable_empty;
     w.flags(&[
-        table.is_some(),
+        has_table,
         known_symbols.is_some(),
         static_cache,
         *immutable_empty,
     ]);
     // The synthetic externs' properties are left out, and so are the counts they added.
-    let synthetic = table.as_ref().map_or(0, |table| {
-        w.synthetic.as_ref().map_or(0, |norm| {
-            table
-                .values()
-                .filter(|&&p| norm.is_synthetic_prop(p))
-                .count()
-        })
-    });
-    if let Some(table) = table
-        && w.shared_begin(Shared::PropertyTable, ptr(table))
+    let mut synthetic = 0usize;
+    if has_table && let Some(norm) = w.synthetic.as_ref() {
+        properties.for_each_entry(|_, p| {
+            if norm.is_synthetic_prop(p) {
+                synthetic += 1;
+            }
+        });
+    }
+    if let Some(table_ptr) = properties.shared_ptr()
+        && w.shared_begin(Shared::PropertyTable, table_ptr)
     {
-        w.u((table.len() - synthetic) as u64);
-        for (name, &p) in table.iter() {
+        w.u((properties.len() - synthetic) as u64);
+        properties.for_each_entry(|name, p| {
             if w.synthetic
                 .as_ref()
                 .is_some_and(|norm| norm.is_synthetic_prop(p))
             {
-                continue;
+                return;
             }
             w.js(name);
             w.prop(p);
-        }
-        w.shared_end(Shared::PropertyTable, ptr(table));
+        });
+        w.shared_end(Shared::PropertyTable, table_ptr);
     }
     if let Some(symbols) = known_symbols
         && w.shared_begin(Shared::KnownSymbols, ptr(symbols))
@@ -847,32 +860,39 @@ fn write_property_map(
         w.shared_end(Shared::KnownSymbols, ptr(symbols));
     }
     if !static_cache {
-        if w.shared_begin(Shared::KeyCache, ptr(cache)) {
-            let guard = cache.lock().unwrap();
-            let KeyCache {
-                counter,
-                string_keys,
-                symbol_keys,
-            } = &*guard;
-            w.i(i64::from(*counter) - synthetic as i64);
-            w.flags(&[string_keys.is_some(), symbol_keys.is_some()]);
-            if let Some(keys) = string_keys
-                && w.shared_begin(Shared::KeySet, ptr(keys))
-            {
-                w.u(keys.len() as u64);
-                for key in keys.iter() {
-                    w.js(key);
+        if let Some(cache) = cache.get() {
+            if w.shared_begin(Shared::KeyCache, ptr(cache)) {
+                let guard = cache.lock().unwrap();
+                let KeyCache {
+                    counter,
+                    string_keys,
+                    symbol_keys,
+                } = &*guard;
+                w.i(i64::from(*counter) - synthetic as i64);
+                w.flags(&[string_keys.is_some(), symbol_keys.is_some()]);
+                if let Some(keys) = string_keys
+                    && w.shared_begin(Shared::KeySet, ptr(keys))
+                {
+                    w.u(keys.len() as u64);
+                    for key in keys.iter() {
+                        w.js(key);
+                    }
+                    w.shared_end(Shared::KeySet, ptr(keys));
                 }
-                w.shared_end(Shared::KeySet, ptr(keys));
+                if let Some(keys) = symbol_keys
+                    && w.shared_begin(Shared::SymbolKeys, ptr(keys))
+                {
+                    w.tys(keys);
+                    w.shared_end(Shared::SymbolKeys, ptr(keys));
+                }
+                drop(guard);
+                w.shared_end(Shared::KeyCache, ptr(cache));
             }
-            if let Some(keys) = symbol_keys
-                && w.shared_begin(Shared::SymbolKeys, ptr(keys))
-            {
-                w.tys(keys);
-                w.shared_end(Shared::SymbolKeys, ptr(keys));
-            }
-            drop(guard);
-            w.shared_end(Shared::KeyCache, ptr(cache));
+        } else {
+            w.u(0);
+            w.i(i64::from(*key_counter) - synthetic as i64);
+            w.flags(&[false, false]);
+            w.bump_unshared_key_cache();
         }
     }
     Ok(())
@@ -881,23 +901,21 @@ fn write_property_map(
 fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
     let parent_source = r.oty();
     let flags = r.flags();
-    let table = if flags & 1 != 0 {
-        Some(match r.u() as usize {
+    let properties = if flags & 1 != 0 {
+        match r.u() as usize {
             0 => {
                 let len = r.u() as usize;
-                let mut table = IndexMap::with_capacity_and_hasher(len, Default::default());
-                for _ in 0..len {
+                let table = PropertyTable::from_snapshot_entries(len, || {
                     let name = r.js();
-                    table.insert(name, r.prop());
-                }
-                let table = Arc::new(table);
+                    (name, r.prop())
+                });
                 r.property_tables.push(table.clone());
                 table
             }
             index => r.property_tables[index - 1].clone(),
-        })
+        }
     } else {
-        None
+        PropertyTable::Empty
     };
     let known_symbols = if flags & 2 != 0 {
         Some(match r.u() as usize {
@@ -914,8 +932,8 @@ fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
     } else {
         None
     };
-    let cache = if flags & 4 != 0 {
-        PropertyMap::immutable_empty_map().cache.clone()
+    let (key_counter, cache) = if flags & 4 != 0 {
+        (0, OnceLock::new())
     } else {
         match r.u() as usize {
             0 => {
@@ -947,22 +965,34 @@ fn read_property_map(r: &mut Reader<'_>) -> PropertyMap {
                 } else {
                     None
                 };
-                let cache = Arc::new(Mutex::new(KeyCache {
-                    counter,
-                    string_keys,
-                    symbol_keys,
-                }));
-                r.key_caches.push(cache.clone());
-                cache
+                if string_keys.is_none() && symbol_keys.is_none() {
+                    r.key_caches.push(RestoredKeyCache::Uncached(counter));
+                    (counter, OnceLock::new())
+                } else {
+                    let cache = Arc::new(Mutex::new(KeyCache {
+                        counter,
+                        string_keys,
+                        symbol_keys,
+                    }));
+                    r.key_caches.push(RestoredKeyCache::Cached(cache.clone()));
+                    (counter, OnceLock::from(cache))
+                }
             }
-            index => r.key_caches[index - 1].clone(),
+            index => match &r.key_caches[index - 1] {
+                RestoredKeyCache::Uncached(counter) => (*counter, OnceLock::new()),
+                RestoredKeyCache::Cached(arc) => {
+                    let counter = arc.lock().unwrap().counter;
+                    (counter, OnceLock::from(arc.clone()))
+                }
+            },
         }
     };
     let immutable_empty = flags & 8 != 0;
     PropertyMap {
         parent_source,
-        properties: PropertyTable(table),
+        properties,
         known_symbols,
+        key_counter,
         cache,
         immutable_empty,
     }
@@ -1318,22 +1348,6 @@ fn read_named(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> Named
     }
 }
 
-fn write_type_set(w: &mut Writer, set: &IndexSet<TypeId>) {
-    w.u(set.len() as u64);
-    for &t in set {
-        w.ty(t);
-    }
-}
-
-fn read_type_set(r: &mut Reader<'_>) -> IndexSet<TypeId> {
-    let len = r.u() as usize;
-    let mut set = IndexSet::with_capacity_and_hasher(len, Default::default());
-    for _ in 0..len {
-        set.insert(r.ty());
-    }
-    set
-}
-
 fn write_replacer(w: &mut Writer, t: &TemplateTypeReplacer) {
     let TemplateTypeReplacer {
         bindings,
@@ -1353,11 +1367,13 @@ fn write_replacer(w: &mut Writer, t: &TemplateTypeReplacer) {
     w.b(*has_made_replacement);
     w.oty(*key_type);
     w.i(i64::from(*own_sub_map_boundary));
-    match seen_types {
-        None => w.b(false),
-        Some(seen) => {
-            w.b(true);
-            write_type_set(w, seen);
+    if !seen_types.is_initialized() {
+        w.b(false);
+    } else {
+        w.b(true);
+        w.u(seen_types.len() as u64);
+        for t in seen_types.iter() {
+            w.ty(t);
         }
     }
     match visited_object_types {
@@ -1381,7 +1397,12 @@ fn read_replacer(r: &mut Reader<'_>) -> TemplateTypeReplacer {
     let has_made_replacement = r.b();
     let key_type = r.oty();
     let own_sub_map_boundary = r.i() as i32;
-    let seen_types = r.b().then(|| read_type_set(r));
+    let seen_types = if r.b() {
+        let len = r.u() as usize;
+        SeenTypeCycleSet::from_snapshot(true, (0..len).map(|_| r.ty()))
+    } else {
+        SeenTypeCycleSet::new()
+    };
     let visited_object_types = r.b().then(|| {
         let len = r.u() as usize;
         let mut map = IndexMap::with_capacity_and_hasher(len, Default::default());
@@ -1758,7 +1779,7 @@ fn read_kind(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast, code: u64
         22 => {
             let alternates = match r.u() as usize {
                 0 => {
-                    let alternates = Arc::new(r.tys());
+                    let alternates = Arc::new(UnionAlternates::from_slice(&r.tys()));
                     r.alternates.push(alternates.clone());
                     alternates
                 }
@@ -2103,11 +2124,11 @@ impl SyntheticEntries {
             .splice(start..start, self.properties.iter().cloned());
         let k = self.table_entries.len();
         let map = &mut crate::js_type::prototype_data_mut(self.global_this, reg).properties;
-        let table = Arc::make_mut(map.properties.0.get_or_insert_with(Arc::default));
         for (i, (name, p)) in self.table_entries.iter().enumerate() {
-            table.shift_insert(self.table_position + i, name.clone(), *p);
+            map.properties
+                .shift_insert(self.table_position + i, name.clone(), *p);
         }
-        map.cache.lock().unwrap().counter += k as i32;
+        map.add_cached_key_set_counter(k as i32);
         let mut epoch = 0;
         for (index, entries) in [
             &mut reg.non_ref_types_indexed_by_property,
@@ -2154,20 +2175,18 @@ impl JSTypeRegistry {
         }
         let global_this = self.get_native_type(crate::JSTypeNative::GLOBAL_THIS);
         let map = &crate::js_type::prototype_data(global_this, self).properties;
-        let entries = map.properties.entries();
-        if entries.len() < k {
+        let Some((table_position, tail)) = map.properties.tail_entries(k) else {
             return Err("the global this table".into());
-        }
-        let table_position = entries.len() - k;
+        };
         let mut table_entries = Vec::with_capacity(k);
-        for (j, (name, &p)) in entries[table_position..].iter().enumerate() {
-            if *name != names[j] || p.0 as usize != props_start + j {
+        for (j, (name, p)) in tail.into_iter().enumerate() {
+            if name != names[j] || p.0 as usize != props_start + j {
                 return Err(format!(
                     "the global this entry of synthetic extern {}",
                     names[j]
                 ));
             }
-            table_entries.push((name.clone(), p));
+            table_entries.push((name, p));
         }
         let names: IndexSet<JsString> = names.iter().cloned().collect();
         let mut index_entries: [Vec<_>; 2] = [Vec::new(), Vec::new()];
@@ -2207,13 +2226,14 @@ impl JSTypeRegistry {
     /// The names of the global this type's own properties.
     pub fn snapshot_global_this_names(&self) -> IndexSet<JsString> {
         let global_this = self.get_native_type(crate::JSTypeNative::GLOBAL_THIS);
+        let mut names = IndexSet::default();
         crate::js_type::prototype_data(global_this, self)
             .properties
             .properties
-            .entries()
-            .keys()
-            .cloned()
-            .collect()
+            .for_each_key(|name| {
+                names.insert(name.clone());
+            });
+        names
     }
 }
 

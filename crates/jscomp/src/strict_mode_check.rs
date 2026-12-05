@@ -23,21 +23,36 @@
 //! Port of `StrictModeCheck.java`.
 
 use crate::abstract_compiler::AbstractCompiler;
+use crate::abstract_scope::{ImplicitVar, view_is_made_by_scope};
+use crate::ast_analyzer::{AstAnalyzer, TypedAstAnalyzerContext};
+use crate::check_jsdoc::CheckJSDoc;
 use crate::check_level::CheckLevel;
-use crate::check_reg_exp::CheckRegExp;
-use crate::check_side_effects::CheckSideEffects;
-use crate::check_super::CheckSuper;
+use crate::check_reg_exp::{
+    CheckRegExp, MALFORMED_REGEXP, REGEXP_PROPERTY_SKIPLIST, REGEXP_REFERENCE,
+};
+use crate::check_side_effects::{CheckSideEffects, SideEffectEvent, USELESS_CODE_ERROR};
+use crate::check_super::{
+    CheckSuper, INVALID_SUPER_ACCESS, INVALID_SUPER_CALL, INVALID_SUPER_CALL_WITH_SUGGESTION,
+    INVALID_SUPER_USAGE, MISSING_CALL_TO_SUPER, MISSING_ROOT_LEVEL_CALL_TO_SUPER,
+    RETURN_WITHOUT_CALL_TO_SUPER, SUPER_ACCESS_BEFORE_SUPER_CONSTRUCTOR, SUPER_CALL_IN_ARROW,
+    THIS_BEFORE_SUPER,
+};
+use crate::coding_convention::CodingConvention;
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;
+use crate::es6_check_module::{ES6_MODULE_REFERENCES_THIS, IMPORT_CANNOT_BE_REASSIGNED};
 use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
 use crate::syntactic_scope_cache::{ChangeMark, SyntacticScopeCache};
+use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use closure_jstype::prelude::*;
-use closure_rhino::fast_hash::IndexSet;
+use closure_regex::reg_exp_tree::RegExpTree;
+use closure_rhino::fast_hash::LookupSet;
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
+use closure_rhino::{check_argument, check_not_null, check_state};
 use std::sync::LazyLock;
 
 // port: StrictModeCheck#USE_OF_WITH
@@ -187,10 +202,15 @@ impl StrictModeCheck {
     /// Checks that object literal keys or class method names are valid.
     // port: StrictModeCheck#checkObjectLiteralOrClass
     fn check_object_literal_or_class(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        let mut getters: IndexSet<JsString> = IndexSet::<_>::default();
-        let mut setters: IndexSet<JsString> = IndexSet::<_>::default();
-        let mut static_getters: IndexSet<JsString> = IndexSet::<_>::default();
-        let mut static_setters: IndexSet<JsString> = IndexSet::<_>::default();
+        // Rust-only (performance divergence): 0 or 1 children cannot have duplicates; avoid
+        // allocating 4 sets.
+        if n.get_first_child(compiler) == n.get_last_child(compiler) {
+            return;
+        }
+        let mut getters: LookupSet<JsString> = LookupSet::default();
+        let mut setters: LookupSet<JsString> = LookupSet::default();
+        let mut static_getters: LookupSet<JsString> = LookupSet::default();
+        let mut static_setters: LookupSet<JsString> = LookupSet::default();
 
         /*
          * Iterate backwards because the last duplicate is the one that will be used in sloppy or
@@ -415,18 +435,30 @@ impl NonExternChecks {
     // port: StrictModeCheck.NonExternChecks#checkGetProp
     fn check_get_prop(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
         let target = n.get_first_child(compiler).unwrap();
-        let name = n.get_string(compiler);
-        if name == "callee" {
+        // Rust-only (performance divergence): inspect `&JsString` without cloning on every GETPROP.
+        let prop_kind = {
+            let name = n.get_string_ref(compiler);
+            if name == "callee" {
+                1u8
+            } else if name == "caller" {
+                2u8
+            } else if name == "arguments" {
+                3u8
+            } else {
+                0u8
+            }
+        };
+        if prop_kind == 1 {
             if target.is_name(compiler) && target.get_string_ref(compiler) == "arguments" {
                 self.report(compiler, n, &ARGUMENTS_CALLEE_FORBIDDEN, &[]);
             }
-        } else if name == "caller" {
+        } else if prop_kind == 2 {
             if target.is_name(compiler) && target.get_string_ref(compiler) == "arguments" {
                 self.report(compiler, n, &ARGUMENTS_CALLER_FORBIDDEN, &[]);
             } else if StrictModeCheck::is_function_type(compiler, target) {
                 self.report(compiler, n, &FUNCTION_CALLER_FORBIDDEN, &[]);
             }
-        } else if name == "arguments" && StrictModeCheck::is_function_type(compiler, target) {
+        } else if prop_kind == 3 && StrictModeCheck::is_function_type(compiler, target) {
             self.report(compiler, n, &FUNCTION_ARGUMENTS_PROP_FORBIDDEN, &[]);
         }
     }
@@ -545,6 +577,39 @@ impl CheckLookahead {
             && (reads == LookaheadReads::CodeStructure || !lookahead.changed(compiler, true));
         compiler.check_lookahead = Some(lookahead);
         kept.filter(|_| valid)
+    }
+
+    /// Rust-only (performance divergence): whether `check_reg_exp` was kept for `root` and no
+    /// structural changes have occurred below `root` since the shared traversal.
+    pub(crate) fn can_advance_regexp_past_protection(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+    ) -> bool {
+        let Some(mut lookahead) = compiler.check_lookahead.take() else {
+            return false;
+        };
+        let can_advance = lookahead.js_root == root
+            && lookahead.check_reg_exp.is_some()
+            && !lookahead.changed(compiler, false);
+        compiler.check_lookahead = Some(lookahead);
+        can_advance
+    }
+
+    /// Rust-only (performance divergence): advances watched marks past `CheckSideEffects`
+    /// `JSCOMPILER_PRESERVE` wrapping, retaining only `check_reg_exp`.
+    pub(crate) fn advance_regexp_past_protection(
+        compiler: &mut AbstractCompiler,
+        mark: ChangeMark,
+    ) {
+        if let Some(lookahead) = &mut compiler.check_lookahead {
+            lookahead.structure_watched = mark;
+            lookahead.flags_watched = mark;
+            lookahead.code_structure_changed = false;
+            lookahead.code_flags_changed = false;
+            lookahead.strict_mode = None;
+            lookahead.check_super = None;
+            lookahead.check_side_effects = None;
+        }
     }
 
     /// Whether the structure (or with `flags`, the JSDoc or flags) of the code changed since the
@@ -706,6 +771,1429 @@ impl Callback for Shared<'_> {
     }
 }
 
+/// Rust-only (performance divergence): `CLOSURE_RS_CHECKS_PARALLEL=off` runs `traverse_leading`
+/// serially on the compiler thread; `=verify` runs both parallel per-script workers and serial
+/// `Shared` traversal and compares every leader diagnostic and `CheckLookahead` capture.
+static CHECKS_PARALLEL_MODE: LazyLock<crate::parallel_parse::ParallelAnalysisMode> = LazyLock::new(
+    || match std::env::var("CLOSURE_RS_CHECKS_PARALLEL").as_deref() {
+        Ok("off") => crate::parallel_parse::ParallelAnalysisMode::Off,
+        Ok("verify") => crate::parallel_parse::ParallelAnalysisMode::Verify,
+        _ => crate::parallel_parse::ParallelAnalysisMode::On,
+    },
+);
+
+#[inline]
+fn name_bloom_bit(s: &JsString) -> u64 {
+    let u = s.as_units();
+    let len = u.len() as u64;
+    let first = u.first().copied().unwrap_or(0) as u64;
+    let last = u.last().copied().unwrap_or(0) as u64;
+    let h = len.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ first.wrapping_mul(0x517c_c1b7_2722_0a95)
+        ^ last.wrapping_mul(0x94d0_49bb_1331_11eb);
+    1u64 << ((h ^ (h >> 32)) & 63)
+}
+
+struct WorkerScopeFrame {
+    root: NodeId,
+    populated: bool,
+    start: usize,
+    len: usize,
+    bloom: u64,
+}
+
+/// Rust-only (performance divergence): lazy read-only lexical/hoist scope tracker over `&Ast` for
+/// parallel `traverse_leading` workers (mirrors `SyntacticScopeCreator` + `AbstractScope::get_var`
+/// without allocating arena scopes unless queried).
+struct WorkerScopeStack {
+    frames: Vec<WorkerScopeFrame>,
+    entries: Vec<(JsString, NodeId)>,
+    may_contain_synthetic_blocks: bool,
+}
+
+impl WorkerScopeStack {
+    fn new(may_contain_synthetic_blocks: bool) -> Self {
+        Self {
+            frames: Vec::with_capacity(16),
+            entries: Vec::with_capacity(64),
+            may_contain_synthetic_blocks,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, root: NodeId) {
+        self.frames.push(WorkerScopeFrame {
+            root,
+            populated: false,
+            start: 0,
+            len: 0,
+            bloom: 0,
+        });
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if let Some(frame) = self.frames.pop()
+            && frame.populated
+        {
+            self.entries.truncate(frame.start);
+        }
+    }
+
+    fn ensure_populated_through(&mut self, ast: &Ast, target_idx: usize) {
+        for idx in 0..=target_idx {
+            if !self.frames[idx].populated {
+                self.populate_frame(ast, idx);
+            }
+        }
+    }
+
+    fn declare_in_frame(&mut self, ast: &Ast, frame_idx: usize, name_node: NodeId) {
+        let name = name_node.get_string_ref(ast);
+        let bit = name_bloom_bit(name);
+        let frame = &mut self.frames[frame_idx];
+        if frame.bloom & bit != 0 {
+            let slice = &self.entries[frame.start..frame.start + frame.len];
+            if slice.iter().any(|(existing, _)| existing == name) {
+                return;
+            }
+        }
+        frame.bloom |= bit;
+        frame.len += 1;
+        self.entries.push((name.clone(), name_node));
+    }
+
+    fn declare_lhs_in_frame(&mut self, ast: &Ast, frame_idx: usize, n: NodeId) {
+        if n.has_one_child(ast)
+            && let Some(first) = n.get_first_child(ast)
+            && first.is_name(ast)
+        {
+            self.declare_in_frame(ast, frame_idx, first);
+        } else {
+            NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| {
+                self.declare_in_frame(ast, frame_idx, lhs);
+            });
+        }
+    }
+
+    fn scan_vars_in_frame(
+        &mut self,
+        ast: &Ast,
+        frame_idx: usize,
+        scope_root: NodeId,
+        n: NodeId,
+        hoist: bool,
+        block: bool,
+    ) {
+        match n.get_token(ast) {
+            Token::VAR => {
+                if hoist {
+                    self.declare_lhs_in_frame(ast, frame_idx, n);
+                }
+                return;
+            }
+            Token::LET | Token::CONST => {
+                if block {
+                    self.declare_lhs_in_frame(ast, frame_idx, n);
+                }
+                return;
+            }
+            Token::IMPORT => {
+                if hoist {
+                    self.declare_lhs_in_frame(ast, frame_idx, n);
+                }
+                return;
+            }
+            Token::EXPORT => {
+                let decl = check_not_null!(n.get_first_child(ast));
+                self.scan_vars_in_frame(ast, frame_idx, scope_root, decl, hoist, block);
+                return;
+            }
+            Token::FUNCTION => {
+                if NodeUtil::is_function_expression(ast, n) || !block {
+                    return;
+                }
+                let fn_name_node = check_not_null!(n.get_first_child(ast));
+                if !fn_name_node.get_string_ref(ast).is_empty() {
+                    self.declare_in_frame(ast, frame_idx, fn_name_node);
+                }
+                return;
+            }
+            Token::CLASS => {
+                if NodeUtil::is_class_expression(ast, n) || !block {
+                    return;
+                }
+                let class_name_node = check_not_null!(n.get_first_child(ast));
+                if !class_name_node.get_string_ref(ast).is_empty() {
+                    self.declare_in_frame(ast, frame_idx, class_name_node);
+                }
+                return;
+            }
+            Token::CATCH => {
+                if block {
+                    self.declare_lhs_in_frame(ast, frame_idx, n);
+                }
+                let body = check_not_null!(n.get_second_child(ast));
+                self.scan_vars_in_frame(ast, frame_idx, scope_root, body, hoist, block);
+                return;
+            }
+            Token::MODULE_BODY if n != scope_root => {
+                return;
+            }
+            _ => {}
+        }
+
+        let is_block_start = block && n == scope_root;
+        let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+        if entering_new_block && !hoist {
+            return;
+        }
+        if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+            let child_block = if entering_new_block { false } else { block };
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                self.scan_vars_in_frame(ast, frame_idx, scope_root, c, hoist, child_block);
+                child = c.get_next(ast);
+            }
+        }
+    }
+
+    fn populate_frame(&mut self, ast: &Ast, frame_idx: usize) {
+        let root = self.frames[frame_idx].root;
+        let start = self.entries.len();
+        self.frames[frame_idx].start = start;
+        self.frames[frame_idx].len = 0;
+        self.frames[frame_idx].bloom = 0;
+        self.frames[frame_idx].populated = true;
+        match root.get_token(ast) {
+            Token::FUNCTION => {
+                let fn_name_node = check_not_null!(root.get_first_child(ast));
+                let args = check_not_null!(fn_name_node.get_next(ast));
+                self.declare_lhs_in_frame(ast, frame_idx, args);
+                if !fn_name_node.get_string_ref(ast).is_empty()
+                    && NodeUtil::is_function_expression(ast, root)
+                {
+                    self.declare_in_frame(ast, frame_idx, fn_name_node);
+                }
+            }
+            Token::CLASS => {
+                let class_name_node = check_not_null!(root.get_first_child(ast));
+                if !class_name_node.is_empty(ast) && NodeUtil::is_class_expression(ast, root) {
+                    self.declare_in_frame(ast, frame_idx, class_name_node);
+                }
+            }
+            Token::MODULE_BODY => {
+                self.scan_vars_in_frame(ast, frame_idx, root, root, true, true);
+            }
+            Token::FOR
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::FOR_IN
+            | Token::SWITCH_BODY => {
+                self.scan_vars_in_frame(ast, frame_idx, root, root, false, true);
+            }
+            Token::BLOCK => {
+                let hoist = NodeUtil::is_function_block(ast, root)
+                    || NodeUtil::is_class_static_block(ast, root);
+                self.scan_vars_in_frame(ast, frame_idx, root, root, hoist, true);
+            }
+            Token::COMPUTED_FIELD_DEF | Token::MEMBER_FIELD_DEF => {}
+            _ => {}
+        }
+    }
+
+    fn is_declared(
+        &mut self,
+        ast: &Ast,
+        global_var_names: &LookupSet<JsString>,
+        name: &JsString,
+    ) -> bool {
+        if global_var_names.contains(name) {
+            return true;
+        }
+        if let Some(imp) = ImplicitVar::of(name)
+            && self
+                .frames
+                .iter()
+                .rev()
+                .any(|f| view_is_made_by_scope(ast, f.root, imp))
+        {
+            return true;
+        }
+        if self.frames.is_empty() {
+            return false;
+        }
+        self.ensure_populated_through(ast, self.frames.len() - 1);
+        let bit = name_bloom_bit(name);
+        for frame in self.frames.iter().rev() {
+            if frame.bloom & bit != 0 {
+                let slice = &self.entries[frame.start..frame.start + frame.len];
+                if slice.iter().any(|(existing, _)| existing == name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn resolve_local_decl(&mut self, ast: &Ast, name: &JsString) -> Option<NodeId> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        self.ensure_populated_through(ast, self.frames.len() - 1);
+        let imp = ImplicitVar::of(name);
+        let bit = name_bloom_bit(name);
+        for frame in self.frames.iter().rev() {
+            if frame.bloom & bit != 0 {
+                let slice = &self.entries[frame.start..frame.start + frame.len];
+                if let Some((_, node)) = slice.iter().find(|(existing, _)| existing == name) {
+                    return Some(*node);
+                }
+            }
+            if let Some(imp) = imp
+                && view_is_made_by_scope(ast, frame.root, imp)
+            {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn creates_block_scope(&self, ast: &Ast, n: NodeId) -> bool {
+        match n.get_token(ast) {
+            Token::BLOCK => {
+                if self.may_contain_synthetic_blocks && n.is_synthetic_block(ast) {
+                    return false;
+                }
+                n.get_parent(ast)
+                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY
+            | Token::CLASS => true,
+            _ => false,
+        }
+    }
+}
+
+struct WorkerSuperContext {
+    context_node: NodeId,
+    kind: WorkerSuperContextKind,
+}
+
+enum WorkerSuperContextKind {
+    SuperPropertyAccessAllowed,
+    SuperNotAllowed,
+    Method { is_class_method: bool },
+    Constructor(WorkerSuperConstructor),
+    ConstructorArrow { constructor_context: usize },
+}
+
+struct WorkerSuperConstructor {
+    has_parent_class: bool,
+    has_instance_elements: bool,
+    first_super_call: Option<NodeId>,
+    root_level_super_call: Option<NodeId>,
+    has_multiple_super_calls: bool,
+    returns_a_value: bool,
+    returns_before_root_level_super_call: bool,
+    this_accessed_before_super: Option<NodeId>,
+    super_property_accessed_before_super_call: Option<NodeId>,
+}
+
+/// Rust-only (performance divergence): `&Ast`-only `CheckSuper` mirror for parallel
+/// `traverse_leading` workers. Reuses the enclosing `SuperNotAllowed` context on plain non-method
+/// functions to avoid allocating a context for every ES5 function.
+struct WorkerCheckSuper {
+    contexts: Vec<WorkerSuperContext>,
+    context_stack: Vec<usize>,
+    errors: Vec<JSError>,
+}
+
+impl WorkerCheckSuper {
+    fn new(root: NodeId) -> Self {
+        let mut contexts = Vec::with_capacity(8);
+        contexts.push(WorkerSuperContext {
+            context_node: root,
+            kind: WorkerSuperContextKind::SuperNotAllowed,
+        });
+        Self {
+            contexts,
+            context_stack: vec![0],
+            errors: Vec::new(),
+        }
+    }
+
+    fn new_context(&mut self, context: WorkerSuperContext) -> usize {
+        self.contexts.push(context);
+        self.contexts.len() - 1
+    }
+
+    fn should_traverse(&mut self, ast: &Ast, n: NodeId) {
+        match n.get_token(ast) {
+            Token::FUNCTION => {
+                let current_context = *self.context_stack.last().unwrap();
+                let new_context = if NodeUtil::is_method_declaration(ast, n) {
+                    if NodeUtil::is_es6_constructor(ast, n) {
+                        check_argument!(
+                            NodeUtil::is_es6_constructor(ast, n),
+                            "%s",
+                            n.to_string(ast)
+                        );
+                        let class_node = NodeUtil::get_enclosing_class(ast, n).unwrap();
+                        let has_parent_class =
+                            !class_node.get_second_child(ast).unwrap().is_empty(ast);
+                        let has_instance_elements =
+                            NodeUtil::has_instance_elements(ast, class_node);
+                        self.new_context(WorkerSuperContext {
+                            context_node: n,
+                            kind: WorkerSuperContextKind::Constructor(WorkerSuperConstructor {
+                                has_parent_class,
+                                has_instance_elements,
+                                first_super_call: None,
+                                root_level_super_call: None,
+                                has_multiple_super_calls: false,
+                                returns_a_value: false,
+                                returns_before_root_level_super_call: false,
+                                this_accessed_before_super: None,
+                                super_property_accessed_before_super_call: None,
+                            }),
+                        })
+                    } else {
+                        let obj_lit_or_class_members = check_not_null!(n.get_grandparent(ast));
+                        let is_class_method = if obj_lit_or_class_members.is_object_lit(ast) {
+                            false
+                        } else {
+                            check_state!(
+                                obj_lit_or_class_members.is_class_members(ast),
+                                "%s",
+                                obj_lit_or_class_members.to_string(ast)
+                            );
+                            true
+                        };
+                        self.new_context(WorkerSuperContext {
+                            context_node: n,
+                            kind: WorkerSuperContextKind::Method { is_class_method },
+                        })
+                    }
+                } else if n.is_arrow_function(ast) {
+                    match self.contexts[current_context].kind {
+                        WorkerSuperContextKind::Constructor(_) => {
+                            self.new_context(WorkerSuperContext {
+                                context_node: n,
+                                kind: WorkerSuperContextKind::ConstructorArrow {
+                                    constructor_context: current_context,
+                                },
+                            })
+                        }
+                        _ => current_context,
+                    }
+                } else if matches!(
+                    self.contexts[current_context].kind,
+                    WorkerSuperContextKind::SuperNotAllowed
+                ) {
+                    current_context
+                } else {
+                    self.new_context(WorkerSuperContext {
+                        context_node: n,
+                        kind: WorkerSuperContextKind::SuperNotAllowed,
+                    })
+                };
+                if new_context != current_context {
+                    self.context_stack.push(new_context);
+                }
+            }
+            Token::MEMBER_FIELD_DEF => {
+                let ctx = self.new_context(WorkerSuperContext {
+                    context_node: n,
+                    kind: WorkerSuperContextKind::SuperPropertyAccessAllowed,
+                });
+                self.context_stack.push(ctx);
+            }
+            Token::BLOCK if NodeUtil::is_class_static_block(ast, n) => {
+                let ctx = self.new_context(WorkerSuperContext {
+                    context_node: n,
+                    kind: WorkerSuperContextKind::SuperPropertyAccessAllowed,
+                });
+                self.context_stack.push(ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_super_constructor_call(&mut self, ast: &Ast, context: usize, super_node: NodeId) {
+        let context_node = self.contexts[context].context_node;
+        match &mut self.contexts[context].kind {
+            WorkerSuperContextKind::SuperPropertyAccessAllowed
+            | WorkerSuperContextKind::SuperNotAllowed => {
+                self.errors
+                    .push(JSError::make(ast, super_node, &INVALID_SUPER_CALL, &[]));
+            }
+            WorkerSuperContextKind::Method { is_class_method } => {
+                if *is_class_method {
+                    let parent = check_not_null!(context_node.get_parent(ast));
+                    let prop_name = if parent.is_member_function_def(ast)
+                        || parent.is_getter_def(ast)
+                        || parent.is_setter_def(ast)
+                    {
+                        Some(parent.get_string(ast).to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(prop_name) = prop_name {
+                        self.errors.push(JSError::make(
+                            ast,
+                            super_node,
+                            &INVALID_SUPER_CALL_WITH_SUGGESTION,
+                            &[prop_name.as_str()],
+                        ));
+                    } else {
+                        self.errors
+                            .push(JSError::make(ast, super_node, &INVALID_SUPER_CALL, &[]));
+                    }
+                } else {
+                    self.errors
+                        .push(JSError::make(ast, super_node, &INVALID_SUPER_CALL, &[]));
+                }
+            }
+            WorkerSuperContextKind::Constructor(constructor) => {
+                if constructor.first_super_call.is_none() {
+                    constructor.first_super_call = Some(super_node);
+                } else {
+                    constructor.has_multiple_super_calls = true;
+                }
+                let call = super_node.get_parent(ast).unwrap();
+                if constructor.root_level_super_call.is_none()
+                    && NodeUtil::get_enclosing_statement(ast, call)
+                        .unwrap()
+                        .get_parent(ast)
+                        == Some(NodeUtil::get_function_body(ast, context_node))
+                    && NodeUtil::is_executed_exactly_once(ast, call)
+                {
+                    constructor.root_level_super_call = Some(super_node);
+                }
+            }
+            WorkerSuperContextKind::ConstructorArrow {
+                constructor_context,
+            } => {
+                let constructor_context = *constructor_context;
+                self.errors
+                    .push(JSError::make(ast, super_node, &SUPER_CALL_IN_ARROW, &[]));
+                let WorkerSuperContextKind::Constructor(constructor) =
+                    &mut self.contexts[constructor_context].kind
+                else {
+                    unreachable!("ConstructorArrow refers to Constructor")
+                };
+                if constructor.first_super_call.is_none() {
+                    constructor.first_super_call = Some(super_node);
+                }
+                if constructor.root_level_super_call.is_none() {
+                    constructor.root_level_super_call = Some(super_node);
+                }
+            }
+        }
+    }
+
+    fn visit_super_property_access(&mut self, ast: &Ast, context: usize, super_node: NodeId) {
+        match &mut self.contexts[context].kind {
+            WorkerSuperContextKind::SuperPropertyAccessAllowed
+            | WorkerSuperContextKind::Method { .. } => {}
+            WorkerSuperContextKind::SuperNotAllowed => {
+                self.errors
+                    .push(JSError::make(ast, super_node, &INVALID_SUPER_ACCESS, &[]));
+            }
+            WorkerSuperContextKind::Constructor(constructor) => {
+                if constructor.first_super_call.is_none() {
+                    constructor.super_property_accessed_before_super_call = Some(super_node);
+                }
+            }
+            WorkerSuperContextKind::ConstructorArrow {
+                constructor_context,
+            } => {
+                let constructor_context = *constructor_context;
+                self.visit_super_property_access(ast, constructor_context, super_node);
+            }
+        }
+    }
+
+    fn visit(&mut self, ast: &Ast, n: NodeId, token: Token) {
+        let current_context = *self.context_stack.last().unwrap();
+        match token {
+            Token::SUPER => {
+                let parent = n.get_parent(ast).unwrap();
+                if parent.is_call(ast) && n.is_first_child_of(ast, Some(parent)) {
+                    // Deferred to parent CALL node.
+                } else if NodeUtil::is_normal_get(ast, parent)
+                    && n.is_first_child_of(ast, Some(parent))
+                {
+                    self.visit_super_property_access(ast, current_context, n);
+                } else {
+                    self.errors
+                        .push(JSError::make(ast, n, &INVALID_SUPER_USAGE, &[]));
+                }
+            }
+            Token::CALL => {
+                let callee = n.get_first_child(ast).unwrap();
+                if callee.is_super(ast) {
+                    self.visit_super_constructor_call(ast, current_context, callee);
+                }
+            }
+            Token::THIS => {
+                if let WorkerSuperContextKind::Constructor(constructor) =
+                    &mut self.contexts[current_context].kind
+                    && constructor.first_super_call.is_none()
+                {
+                    constructor.this_accessed_before_super = Some(n);
+                }
+            }
+            Token::RETURN => {
+                if let WorkerSuperContextKind::Constructor(constructor) =
+                    &mut self.contexts[current_context].kind
+                {
+                    if n.has_children(ast) {
+                        constructor.returns_a_value = true;
+                    }
+                    if constructor.root_level_super_call.is_none() {
+                        constructor.returns_before_root_level_super_call = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if n == self.contexts[current_context].context_node {
+            if let WorkerSuperContextKind::Constructor(constructor) =
+                &self.contexts[current_context].kind
+            {
+                let context_node = self.contexts[current_context].context_node;
+                if !constructor.has_parent_class {
+                    if let Some(first_super_call) = constructor.first_super_call {
+                        self.errors.push(JSError::make(
+                            ast,
+                            first_super_call,
+                            &INVALID_SUPER_CALL,
+                            &[],
+                        ));
+                    }
+                } else {
+                    if constructor.first_super_call.is_none() {
+                        self.errors.push(JSError::make(
+                            ast,
+                            context_node.get_parent(ast).unwrap(),
+                            if constructor.returns_a_value {
+                                &RETURN_WITHOUT_CALL_TO_SUPER
+                            } else {
+                                &MISSING_CALL_TO_SUPER
+                            },
+                            &[],
+                        ));
+                    } else if constructor.has_instance_elements
+                        && (constructor.root_level_super_call.is_none()
+                            || constructor.returns_before_root_level_super_call
+                            || constructor.has_multiple_super_calls)
+                    {
+                        self.errors.push(JSError::make(
+                            ast,
+                            context_node.get_parent(ast).unwrap(),
+                            &MISSING_ROOT_LEVEL_CALL_TO_SUPER,
+                            &[],
+                        ));
+                    }
+                    if let Some(this_node) = constructor.this_accessed_before_super {
+                        self.errors
+                            .push(JSError::make(ast, this_node, &THIS_BEFORE_SUPER, &[]));
+                    }
+                    if let Some(super_prop) = constructor.super_property_accessed_before_super_call
+                    {
+                        self.errors.push(JSError::make(
+                            ast,
+                            super_prop,
+                            &SUPER_ACCESS_BEFORE_SUPER_CONSTRUCTOR,
+                            &[],
+                        ));
+                    }
+                }
+            }
+            self.context_stack.pop();
+        }
+    }
+}
+
+enum LeaderEventKind {
+    Error(JSError),
+    JsDocTypeRewrite(NodeId, JsString),
+}
+
+struct LeaderEvent {
+    node: NodeId,
+    kind: LeaderEventKind,
+}
+
+struct ScriptCheckResult {
+    leader_events: Vec<LeaderEvent>,
+    strict_errors: Vec<JSError>,
+    non_extern_errors: Vec<JSError>,
+    strict_gave_up: bool,
+    super_errors: Vec<JSError>,
+    side_effect_events: Vec<SideEffectEvent>,
+    saw_protector_name: bool,
+    saw_j2cl_protector_name: bool,
+    regexp_errors: Vec<JSError>,
+    global_reg_exp_properties_used: bool,
+}
+
+struct ParallelChecksCtx<'a> {
+    ast: &'a Ast,
+    coding_convention: &'a dyn CodingConvention,
+    ast_analyzer: AstAnalyzer,
+    global_var_names: LookupSet<JsString>,
+    default_level: CheckLevel,
+    check_side_effects_report: bool,
+    check_reg_exp: bool,
+    may_contain_synthetic_blocks: bool,
+}
+
+struct ScriptWorker<'a> {
+    ctx: &'a ParallelChecksCtx<'a>,
+    scopes: WorkerScopeStack,
+    current_hoist_scope_root: Option<NodeId>,
+    module_imports: LookupSet<JsString>,
+    module_imports_bloom: u64,
+    check_super: WorkerCheckSuper,
+    jsdoc_errors_scratch: Vec<JSError>,
+    jsdoc_rewrites_scratch: Vec<(NodeId, JsString)>,
+    result: ScriptCheckResult,
+}
+
+impl<'a> ScriptWorker<'a> {
+    fn run_script(
+        ctx: &'a ParallelChecksCtx<'a>,
+        root: NodeId,
+        script: NodeId,
+    ) -> ScriptCheckResult {
+        let mut module_imports = LookupSet::default();
+        let mut module_imports_bloom = 0u64;
+        if let Some(first) = script.get_first_child(ctx.ast)
+            && first.is_module_body(ctx.ast)
+        {
+            let mut stmt = first.get_first_child(ctx.ast);
+            while let Some(s) = stmt {
+                if s.is_import(ctx.ast) {
+                    NodeUtil::visit_lhs_nodes_in_node_readonly(ctx.ast, s, &mut |lhs| {
+                        let name = lhs.get_string_ref(ctx.ast);
+                        module_imports_bloom |= name_bloom_bit(name);
+                        module_imports.insert(name.clone());
+                    });
+                }
+                stmt = s.get_next(ctx.ast);
+            }
+        }
+        let mut worker = Self {
+            ctx,
+            scopes: WorkerScopeStack::new(ctx.may_contain_synthetic_blocks),
+            current_hoist_scope_root: None,
+            module_imports,
+            module_imports_bloom,
+            check_super: WorkerCheckSuper::new(root),
+            jsdoc_errors_scratch: Vec::new(),
+            jsdoc_rewrites_scratch: Vec::new(),
+            result: ScriptCheckResult {
+                leader_events: Vec::new(),
+                strict_errors: Vec::new(),
+                non_extern_errors: Vec::new(),
+                strict_gave_up: false,
+                super_errors: Vec::new(),
+                side_effect_events: Vec::new(),
+                saw_protector_name: false,
+                saw_j2cl_protector_name: false,
+                regexp_errors: Vec::new(),
+                global_reg_exp_properties_used: false,
+            },
+        };
+        worker.walk_branch(script, Some(root));
+        check_state!(worker.check_super.context_stack.len() == 1);
+        worker.result.super_errors = worker.check_super.errors;
+        worker.result
+    }
+
+    fn walk_branch(&mut self, n: NodeId, parent: Option<NodeId>) {
+        let ast = self.ctx.ast;
+        let token = n.get_token(ast);
+        match token {
+            Token::FUNCTION => {
+                self.check_super.should_traverse(ast, n);
+                let fn_name = n.get_first_child(ast).unwrap();
+                let is_function_declaration =
+                    parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+                if is_function_declaration {
+                    self.walk_branch(fn_name, Some(n));
+                }
+                let prev_hoist = self.current_hoist_scope_root;
+                self.current_hoist_scope_root = Some(n);
+                self.scopes.push(n);
+                if !is_function_declaration {
+                    self.walk_branch(fn_name, Some(n));
+                }
+                let args = fn_name.get_next(ast).unwrap();
+                let body = args.get_next(ast).unwrap();
+                self.walk_branch(args, Some(n));
+                self.walk_branch(body, Some(n));
+                self.scopes.pop();
+                self.current_hoist_scope_root = prev_hoist;
+                self.visit_node(n, parent, token);
+                return;
+            }
+            Token::MODULE_BODY => {
+                self.current_hoist_scope_root = Some(n);
+                self.scopes.push(n);
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_branch(c, Some(n));
+                    child = c.get_next(ast);
+                }
+                self.visit_node(n, parent, token);
+                self.scopes.pop();
+                self.current_hoist_scope_root = None;
+                return;
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                let is_class_expression = NodeUtil::is_class_expression(ast, n);
+                self.walk_branch(extends_clause, Some(n));
+                if !is_class_expression {
+                    self.walk_branch(class_name, Some(n));
+                }
+                self.scopes.push(n);
+                if is_class_expression {
+                    self.walk_branch(class_name, Some(n));
+                }
+                self.walk_branch(body, Some(n));
+                self.scopes.pop();
+                self.visit_node(n, parent, token);
+                return;
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                        self.walk_branch(c.get_first_child(ast).unwrap(), Some(c));
+                    }
+                    child = c.get_next(ast);
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    match c.get_token(ast) {
+                        Token::COMPUTED_PROP => {
+                            self.walk_branch(c.get_last_child(ast).unwrap(), Some(c));
+                            self.visit_node(c, Some(n), Token::COMPUTED_PROP);
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            let prev_hoist = self.current_hoist_scope_root;
+                            self.current_hoist_scope_root = Some(n);
+                            self.scopes.push(c);
+                            if c.has_two_children(ast) {
+                                self.walk_branch(c.get_last_child(ast).unwrap(), Some(c));
+                            }
+                            self.visit_node(c, Some(n), Token::COMPUTED_FIELD_DEF);
+                            self.scopes.pop();
+                            self.current_hoist_scope_root = prev_hoist;
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            let prev_hoist = self.current_hoist_scope_root;
+                            self.current_hoist_scope_root = Some(n);
+                            self.scopes.push(c);
+                            self.walk_branch(c, Some(n));
+                            self.scopes.pop();
+                            self.current_hoist_scope_root = prev_hoist;
+                        }
+                        _ => self.walk_branch(c, Some(n)),
+                    }
+                    child = c.get_next(ast);
+                }
+                self.visit_node(n, parent, token);
+                return;
+            }
+            Token::MEMBER_FIELD_DEF | Token::BLOCK => {
+                self.check_super.should_traverse(ast, n);
+            }
+            _ => {}
+        }
+
+        let creates_block_scope = matches!(
+            token,
+            Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY
+        ) && self.scopes.creates_block_scope(ast, n);
+        let prev_hoist = self.current_hoist_scope_root;
+        if creates_block_scope {
+            self.scopes.push(n);
+            if NodeUtil::is_class_static_block(ast, n) {
+                self.current_hoist_scope_root = Some(n);
+            }
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            self.walk_branch(c, Some(n));
+            child = c.get_next(ast);
+        }
+        if creates_block_scope {
+            self.scopes.pop();
+            self.current_hoist_scope_root = prev_hoist;
+        }
+        self.visit_node(n, parent, token);
+    }
+
+    #[inline]
+    fn in_module_hoist_scope(&self, ast: &Ast) -> bool {
+        let Some(mut module_root) = self.current_hoist_scope_root else {
+            return false;
+        };
+        if module_root.is_function(ast) {
+            module_root = module_root.get_last_child(ast).unwrap();
+        }
+        NodeUtil::is_module_scope_root(ast, module_root)
+    }
+
+    fn report_strict(&mut self, n: NodeId, diagnostic: &'static DiagnosticType, args: &[&str]) {
+        self.result.strict_errors.push(
+            JSError::builder(diagnostic, args)
+                .set_level(self.ctx.default_level)
+                .set_node(self.ctx.ast, n)
+                .build(),
+        );
+    }
+
+    fn report_non_extern(&mut self, n: NodeId, diagnostic: &'static DiagnosticType, args: &[&str]) {
+        self.result.non_extern_errors.push(
+            JSError::builder(diagnostic, args)
+                .set_level(self.ctx.default_level)
+                .set_node(self.ctx.ast, n)
+                .build(),
+        );
+    }
+
+    fn check_object_literal_or_class(&mut self, n: NodeId) {
+        let ast = self.ctx.ast;
+        if n.get_first_child(ast) == n.get_last_child(ast) {
+            return;
+        }
+        let mut getters: LookupSet<JsString> = LookupSet::default();
+        let mut setters: LookupSet<JsString> = LookupSet::default();
+        let mut static_getters: LookupSet<JsString> = LookupSet::default();
+        let mut static_setters: LookupSet<JsString> = LookupSet::default();
+        let mut key = n.get_last_child(ast);
+        while let Some(k) = key {
+            if k.is_empty(ast)
+                || k.is_computed_prop(ast)
+                || k.is_spread(ast)
+                || k.is_computed_field_def(ast)
+                || NodeUtil::is_class_static_block(ast, k)
+            {
+                key = k.get_previous(ast);
+                continue;
+            }
+            let key_name = k.get_string(ast);
+            if !k.is_setter_def(ast) {
+                let set = if k.is_static_member(ast) {
+                    &mut static_getters
+                } else {
+                    &mut getters
+                };
+                if !set.insert(key_name.clone()) {
+                    self.report_strict(k, &DUPLICATE_MEMBER, &[&key_name.to_string()]);
+                }
+            }
+            if !k.is_getter_def(ast) {
+                let set = if k.is_static_member(ast) {
+                    &mut static_setters
+                } else {
+                    &mut setters
+                };
+                if !set.insert(key_name.clone()) {
+                    self.report_strict(k, &DUPLICATE_MEMBER, &[&key_name.to_string()]);
+                }
+            }
+            key = k.get_previous(ast);
+        }
+    }
+
+    fn visit_node(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
+        let ast = self.ctx.ast;
+
+        // 1. CheckJSDoc (leader callback #1)
+        CheckJSDoc::visit_node_readonly(
+            ast,
+            self.ctx.coding_convention,
+            /* in_externs= */ false,
+            n,
+            &mut self.jsdoc_errors_scratch,
+            &mut self.jsdoc_rewrites_scratch,
+        );
+        if !self.jsdoc_errors_scratch.is_empty() {
+            for error in self.jsdoc_errors_scratch.drain(..) {
+                self.result.leader_events.push(LeaderEvent {
+                    node: n,
+                    kind: LeaderEventKind::Error(error),
+                });
+            }
+        }
+        if !self.jsdoc_rewrites_scratch.is_empty() {
+            for (type_ref_node, new_name) in self.jsdoc_rewrites_scratch.drain(..) {
+                self.result.leader_events.push(LeaderEvent {
+                    node: n,
+                    kind: LeaderEventKind::JsDocTypeRewrite(type_ref_node, new_name),
+                });
+            }
+        }
+
+        // 2. Es6CheckModule (leader callback #2)
+        match token {
+            Token::THIS if self.in_module_hoist_scope(ast) => {
+                self.result.leader_events.push(LeaderEvent {
+                    node: n,
+                    kind: LeaderEventKind::Error(JSError::make(
+                        ast,
+                        n,
+                        &ES6_MODULE_REFERENCES_THIS,
+                        &[],
+                    )),
+                });
+            }
+            Token::GETPROP | Token::GETELEM => {
+                if self.module_imports_bloom != 0
+                    && let Some(first) = n.get_first_child(ast)
+                    && first.is_name(ast)
+                {
+                    let name = first.get_string_ref(ast);
+                    if self.module_imports_bloom & name_bloom_bit(name) != 0
+                        && self.module_imports.contains(name)
+                        && NodeUtil::is_l_value(ast, n)
+                        && !NodeUtil::is_declaration_l_value(ast, n)
+                        && let Some(decl_node) = self.scopes.resolve_local_decl(ast, name)
+                        && decl_node.is_import_star(ast)
+                    {
+                        let decl_name = decl_node.get_string_ref(ast).to_string();
+                        self.result.leader_events.push(LeaderEvent {
+                            node: n,
+                            kind: LeaderEventKind::Error(JSError::make(
+                                ast,
+                                n,
+                                &IMPORT_CANNOT_BE_REASSIGNED,
+                                &[decl_name.as_str()],
+                            )),
+                        });
+                    }
+                }
+            }
+            Token::NAME if self.module_imports_bloom != 0 => {
+                let name = n.get_string_ref(ast);
+                if self.module_imports_bloom & name_bloom_bit(name) != 0
+                    && self.module_imports.contains(name)
+                    && NodeUtil::is_l_value(ast, n)
+                    && !NodeUtil::is_declaration_l_value(ast, n)
+                    && let Some(decl_node) = self.scopes.resolve_local_decl(ast, name)
+                    && decl_node != n
+                    && NodeUtil::is_imported_name(ast, decl_node)
+                {
+                    let decl_name = decl_node.get_string_ref(ast).to_string();
+                    self.result.leader_events.push(LeaderEvent {
+                        node: n,
+                        kind: LeaderEventKind::Error(JSError::make(
+                            ast,
+                            n,
+                            &IMPORT_CANNOT_BE_REASSIGNED,
+                            &[decl_name.as_str()],
+                        )),
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        // 3. StrictModeCheck & 4. NonExternChecks
+        match token {
+            Token::ASSIGN => {
+                let first = n.get_first_child(ast).unwrap();
+                if first.is_name(ast) {
+                    let name = first.get_string_ref(ast);
+                    if name == "arguments" {
+                        self.report_strict(n, &ARGUMENTS_ASSIGNMENT, &[]);
+                    } else if name == "eval" {
+                        self.report_strict(n, &EVAL_ASSIGNMENT, &[]);
+                    }
+                }
+            }
+            Token::DELPROP if n.get_first_child(ast).is_some_and(|c| c.is_name(ast)) => {
+                self.result.strict_gave_up = true;
+            }
+            Token::OBJECTLIT => self.check_object_literal_or_class(n),
+            Token::CLASS => {
+                let last = n.get_last_child(ast).unwrap();
+                self.check_object_literal_or_class(last);
+            }
+            Token::WITH => {
+                let allow_with = n
+                    .get_jsdoc_info_ref(ast)
+                    .is_some_and(|info| info.get_suppressions().contains(&JsString::from("with")));
+                if !allow_with {
+                    self.report_strict(n, &USE_OF_WITH, &[]);
+                }
+            }
+            Token::NAME if StrictModeCheck::is_declaration(ast, n) => {
+                let name = n.get_string_ref(ast);
+                if name == "eval" {
+                    self.report_non_extern(n, &EVAL_DECLARATION, &[]);
+                } else if name == "arguments" {
+                    self.report_non_extern(n, &ARGUMENTS_DECLARATION, &[]);
+                }
+            }
+            Token::GETPROP => {
+                let name = n.get_string_ref(ast);
+                if name == "callee" {
+                    let target = n.get_first_child(ast).unwrap();
+                    if target.is_name(ast) && target.get_string_ref(ast) == "arguments" {
+                        self.report_non_extern(n, &ARGUMENTS_CALLEE_FORBIDDEN, &[]);
+                    }
+                } else if name == "caller" {
+                    let target = n.get_first_child(ast).unwrap();
+                    if target.is_name(ast) && target.get_string_ref(ast) == "arguments" {
+                        self.report_non_extern(n, &ARGUMENTS_CALLER_FORBIDDEN, &[]);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // 5. CheckSuper
+        self.check_super.visit(ast, n, token);
+
+        // 6. CheckSideEffects
+        self.visit_side_effects(n, parent, token);
+
+        // 7. CheckRegExp
+        if self.ctx.check_reg_exp {
+            self.visit_reg_exp(n, parent, token);
+        }
+    }
+
+    fn visit_side_effects(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
+        let ast = self.ctx.ast;
+        if matches!(
+            token,
+            Token::EMPTY | Token::COMMA | Token::EXPR_RESULT | Token::BLOCK
+        ) {
+            return;
+        }
+        if token == Token::NAME {
+            let name = n.get_string_ref(ast);
+            let len = name.length();
+            if len == CheckSideEffects::PROTECTOR_FN.len() && name == CheckSideEffects::PROTECTOR_FN
+            {
+                self.result.saw_protector_name = true;
+            } else if len == CheckSideEffects::J2CL_PROTECTOR_FN.len()
+                && name == CheckSideEffects::J2CL_PROTECTOR_FN
+            {
+                self.result.saw_j2cl_protector_name = true;
+            }
+        }
+        if parent.is_none() {
+            return;
+        }
+        if n.get_jsdoc_info_ref(ast).is_some() && n.is_qualified_name(ast) {
+            return;
+        }
+        if token == Token::STRINGLIT
+            && n.get_parent(ast).unwrap().is_expr_result(ast)
+            && n.get_grandparent(ast).unwrap().is_script(ast)
+            && n.get_source_file_name(ast)
+                .unwrap()
+                .starts_with(AbstractCompiler::RUNTIME_LIB_DIR)
+            && n.get_string_ref(ast).starts_with("require ")
+        {
+            return;
+        }
+        if token == Token::VOID || NodeUtil::is_expression_result_used(ast, n) {
+            return;
+        }
+        let is_simple_op = NodeUtil::is_simple_operator(ast, n)
+            || token == Token::GETPROP
+            || token == Token::GETELEM;
+        let lacks_side_effects = is_simple_op || {
+            let mut cx = TypedAstAnalyzerContext {
+                ast,
+                type_registry: None,
+            };
+            !self.ctx.ast_analyzer.may_have_side_effects(&mut cx, n)
+        };
+        if lacks_side_effects {
+            if self.ctx.check_side_effects_report {
+                let mut msg = String::from("This code lacks side-effects. Is there a bug?");
+                if token == Token::STRINGLIT || token == Token::TEMPLATELIT {
+                    msg = String::from("Is there a missing '+' on the previous line?");
+                } else if is_simple_op {
+                    msg = format!(
+                        "The result of the '{}' operator is not being used.",
+                        token.to_string().to_ascii_lowercase()
+                    );
+                }
+                self.result
+                    .side_effect_events
+                    .push(SideEffectEvent::Report(JSError::make(
+                        ast,
+                        n,
+                        &USELESS_CODE_ERROR,
+                        &[&msg],
+                    )));
+            }
+            if !NodeUtil::is_statement(ast, n) {
+                self.result
+                    .side_effect_events
+                    .push(SideEffectEvent::Problem(n));
+            }
+        } else if token == Token::CALL {
+            let first = n.get_first_child(ast).unwrap();
+            if first.is_get_prop(ast) || first.is_name(ast) || first.is_string_lit(ast) {
+                let qname = first.get_qualified_name(ast);
+                if let Some(qname) = qname {
+                    let is_defined_in_src = if first.is_get_prop(ast) {
+                        let root_name_node = NodeUtil::get_root_of_qualified_name(ast, first);
+                        root_name_node.is_name(ast)
+                            && self.scopes.is_declared(
+                                ast,
+                                &self.ctx.global_var_names,
+                                root_name_node.get_string_ref(ast),
+                            )
+                    } else {
+                        self.scopes
+                            .is_declared(ast, &self.ctx.global_var_names, &qname)
+                    };
+                    self.result
+                        .side_effect_events
+                        .push(SideEffectEvent::ExternCall {
+                            n,
+                            qname,
+                            defined_in_src: is_defined_in_src,
+                        });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::nonminimal_bool)] // Retain Java's condition.
+    fn visit_reg_exp(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
+        let ast = self.ctx.ast;
+        if token == Token::NAME {
+            let name = n.get_string_ref(ast);
+            if name.length() == 6
+                && name == "RegExp"
+                && NodeUtil::is_reference_name(ast, n)
+                && !self
+                    .scopes
+                    .is_declared(ast, &self.ctx.global_var_names, name)
+            {
+                let parent = parent.unwrap();
+                let parent_type = parent.get_token(ast);
+                let first = Some(n) == parent.get_first_child(ast);
+                if !((parent_type == Token::NEW && first)
+                    || (parent_type == Token::CALL && first)
+                    || (parent_type == Token::INSTANCEOF && !first)
+                    || parent_type == Token::EQ
+                    || parent_type == Token::NE
+                    || parent_type == Token::SHEQ
+                    || parent_type == Token::SHNE
+                    || parent_type == Token::CASE
+                    || (parent_type == Token::GETPROP && first && {
+                        let parent_string = parent.get_string_ref(ast);
+                        !REGEXP_PROPERTY_SKIPLIST
+                            .iter()
+                            .any(|skipped| parent_string == *skipped)
+                    }))
+                {
+                    self.result
+                        .regexp_errors
+                        .push(JSError::make(ast, n, &REGEXP_REFERENCE, &[]));
+                    self.result.global_reg_exp_properties_used = true;
+                }
+            }
+        } else if token == Token::REGEXP {
+            let pattern = n.get_first_child(ast).unwrap().get_string_ref(ast);
+            let flags = if n.has_two_children(ast) {
+                n.get_last_child(ast).unwrap().get_string(ast)
+            } else {
+                JsString::from("")
+            };
+            if let Err(ex) = RegExpTree::parse_reg_exp(pattern, &flags) {
+                let message = ex
+                    .get_message()
+                    .map_or_else(|| "null".to_owned(), ToString::to_string);
+                self.result.regexp_errors.push(JSError::make(
+                    ast,
+                    n,
+                    &MALFORMED_REGEXP,
+                    &[message.as_str()],
+                ));
+            }
+        }
+    }
+}
+
+struct MergedParallelChecks {
+    leader_events: Vec<LeaderEvent>,
+    strict_gave_up: bool,
+    strict_errors: Vec<JSError>,
+    non_extern_errors: Vec<JSError>,
+    super_errors: Vec<JSError>,
+    side_effect_events: Vec<SideEffectEvent>,
+    saw_protector_name: bool,
+    saw_j2cl_protector_name: bool,
+    regexp_errors: Vec<JSError>,
+    global_reg_exp_properties_used: bool,
+}
+
+fn run_parallel_leading(
+    compiler: &mut AbstractCompiler,
+    root: NodeId,
+    scripts: &[NodeId],
+    threads: usize,
+    default_level: CheckLevel,
+) -> MergedParallelChecks {
+    let global_scope = SyntacticScopeCreator::new().create_scope(compiler, root, None);
+    let mut global_var_names = LookupSet::default();
+    for v in global_scope.get_var_iterable(compiler) {
+        global_var_names.insert(v.get_name(compiler));
+    }
+    let options = compiler.get_options();
+    let check_side_effects_report = options.get_check_suspicious_code();
+    let check_reg_exp = options.should_compute_function_side_effects();
+    let may_contain_synthetic_blocks = options.get_synthetic_block_start_marker().is_some();
+    let ast_analyzer = compiler.get_ast_analyzer();
+    let ctx = ParallelChecksCtx {
+        ast: &compiler.ast,
+        coding_convention: compiler.get_coding_convention(),
+        ast_analyzer,
+        global_var_names,
+        default_level,
+        check_side_effects_report,
+        check_reg_exp,
+        may_contain_synthetic_blocks,
+    };
+
+    // Order scripts by descending length so large scripts start first while merging stays in
+    // strict script order `0..scripts.len()`.
+    let mut order: Vec<usize> = (0..scripts.len()).collect();
+    order.sort_by(|&a, &b| {
+        scripts[b]
+            .get_length(ctx.ast)
+            .cmp(&scripts[a].get_length(ctx.ast))
+    });
+
+    let batches = crate::parallel_parse::run_scoped_indexed(
+        "closure-checks",
+        threads,
+        &order,
+        |_, &script_idx| {
+            Some((
+                script_idx,
+                ScriptWorker::run_script(&ctx, root, scripts[script_idx]),
+            ))
+        },
+    );
+    let mut per_script: Vec<Option<ScriptCheckResult>> = (0..scripts.len()).map(|_| None).collect();
+    for (_, (script_idx, res)) in batches.into_iter().flatten() {
+        per_script[script_idx] = Some(res);
+    }
+
+    let mut merged = MergedParallelChecks {
+        leader_events: Vec::new(),
+        strict_gave_up: false,
+        strict_errors: Vec::new(),
+        non_extern_errors: Vec::new(),
+        super_errors: Vec::new(),
+        side_effect_events: Vec::new(),
+        saw_protector_name: false,
+        saw_j2cl_protector_name: false,
+        regexp_errors: Vec::new(),
+        global_reg_exp_properties_used: false,
+    };
+    for res in per_script.into_iter().flatten() {
+        merged.leader_events.extend(res.leader_events);
+        merged.strict_gave_up |= res.strict_gave_up;
+        merged.strict_errors.extend(res.strict_errors);
+        merged.non_extern_errors.extend(res.non_extern_errors);
+        merged.super_errors.extend(res.super_errors);
+        merged.side_effect_events.extend(res.side_effect_events);
+        merged.saw_protector_name |= res.saw_protector_name;
+        merged.saw_j2cl_protector_name |= res.saw_j2cl_protector_name;
+        merged.regexp_errors.extend(res.regexp_errors);
+        merged.global_reg_exp_properties_used |= res.global_reg_exp_properties_used;
+    }
+    merged
+}
+
+fn try_traverse_leading_parallel(
+    compiler: &mut AbstractCompiler,
+    root: NodeId,
+    default_level: CheckLevel,
+) -> Option<MergedParallelChecks> {
+    let mode = *CHECKS_PARALLEL_MODE;
+    if mode == crate::parallel_parse::ParallelAnalysisMode::Off
+        || compiler.has_halting_errors()
+        || compiler.get_options().preserves_detailed_source_info()
+        || compiler.type_registry_if_present().is_some()
+        || !root.is_root(compiler)
+        || root.get_jsdoc_info_ref(compiler).is_some()
+    {
+        return None;
+    }
+    let mut scripts = Vec::new();
+    let mut child = root.get_first_child(compiler);
+    while let Some(c) = child {
+        if !c.is_script(compiler) {
+            return None;
+        }
+        scripts.push(c);
+        child = c.get_next(compiler);
+    }
+    if scripts.is_empty() {
+        return None;
+    }
+    let threads = if mode == crate::parallel_parse::ParallelAnalysisMode::Verify {
+        crate::parallel_parse::parallel_thread_count(scripts.len(), 1, 8)
+    } else {
+        let script_chars: usize = scripts
+            .iter()
+            .map(|&s| s.get_length(&compiler.ast).max(0) as usize)
+            .sum();
+        let t = crate::parallel_parse::parallel_thread_count_for_chars(
+            scripts.len(),
+            2,
+            script_chars,
+            500_000,
+            8,
+        );
+        if t < 2 {
+            return None;
+        }
+        t
+    };
+    Some(run_parallel_leading(
+        compiler,
+        root,
+        &scripts,
+        threads,
+        default_level,
+    ))
+}
+
 /// Rust-only (performance divergence): the traversal of checkJsDocAndEs6Modules, a
 /// CombinedCompilerPass of `callbacks`, shared with the passes that `CheckLookahead` names.
 /// Returns false when it cannot lead (a scoped callback), before anything happened.
@@ -729,15 +2217,95 @@ pub(crate) fn traverse_leading(
     } else {
         CheckLevel::OFF
     };
-    let mut check_side_effects = CheckSideEffects::new(
-        options.get_check_suspicious_code(),
-        options.should_protect_hidden_side_effects(),
-    );
-    let mut check_reg_exp = options.should_compute_function_side_effects().then(|| {
-        CheckRegExp::new(
-            options.get_assume_properties_are_statically_analyzable(),
-            /* report_errors= */ true,
-        )
+    let check_side_effects_report = options.get_check_suspicious_code();
+    let protect_side_effect_free_code = options.should_protect_hidden_side_effects();
+    let compute_fn_side_effects = options.should_compute_function_side_effects();
+    let assume_static_props = options.get_assume_properties_are_statically_analyzable();
+
+    let parallel_mode = *CHECKS_PARALLEL_MODE;
+    if parallel_mode == crate::parallel_parse::ParallelAnalysisMode::On
+        && let Some(merged) = try_traverse_leading_parallel(compiler, root, default_level)
+    {
+        let mark = SyntacticScopeCache::change_mark(compiler);
+        let mut halted_at_node: Option<NodeId> = None;
+        let mut ast_mutated = false;
+        for event in merged.leader_events {
+            if let Some(halted_node) = halted_at_node
+                && event.node != halted_node
+            {
+                break;
+            }
+            match event.kind {
+                LeaderEventKind::Error(error) => {
+                    compiler.report(error);
+                    if halted_at_node.is_none() && compiler.has_halting_errors() {
+                        halted_at_node = Some(event.node);
+                    }
+                }
+                LeaderEventKind::JsDocTypeRewrite(type_ref_node, new_name) => {
+                    type_ref_node.set_string(compiler, new_name);
+                    ast_mutated = true;
+                }
+            }
+        }
+        if halted_at_node.is_some()
+            || compiler.has_halting_errors()
+            || ast_mutated
+            || SyntacticScopeCache::change_rounds(compiler) != mark.rounds
+        {
+            return true;
+        }
+        let mut check_super = CheckSuper::new();
+        check_super.capture = Some(merged.super_errors);
+        let check_side_effects = CheckSideEffects::from_lookahead(
+            check_side_effects_report,
+            protect_side_effect_free_code,
+            merged.side_effect_events,
+            merged.saw_protector_name,
+            merged.saw_j2cl_protector_name,
+        );
+        let check_reg_exp = compute_fn_side_effects.then(|| {
+            CheckRegExp::from_lookahead(
+                assume_static_props,
+                /* report_errors= */ true,
+                merged.global_reg_exp_properties_used,
+                merged.regexp_errors,
+            )
+        });
+        compiler.check_lookahead = Some(CheckLookahead {
+            js_root: root,
+            structure_watched: mark,
+            flags_watched: mark,
+            code_structure_changed: false,
+            code_flags_changed: false,
+            strict_mode: (!merged.strict_gave_up).then_some(StrictModeKept {
+                default_level,
+                code_errors: merged.strict_errors,
+                non_extern_errors: merged.non_extern_errors,
+            }),
+            check_super: Some(check_super),
+            check_side_effects: Some(check_side_effects),
+            check_reg_exp,
+        });
+        return true;
+    }
+
+    let parallel_for_verify =
+        if parallel_mode == crate::parallel_parse::ParallelAnalysisMode::Verify {
+            try_traverse_leading_parallel(compiler, root, default_level)
+        } else {
+            None
+        };
+    let (errs_before, warns_before) = if parallel_for_verify.is_some() {
+        (compiler.get_errors(), compiler.get_warnings())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let mut check_side_effects =
+        CheckSideEffects::new(check_side_effects_report, protect_side_effect_free_code);
+    let mut check_reg_exp = compute_fn_side_effects.then(|| {
+        CheckRegExp::new(assume_static_props, /* report_errors= */ true)
     });
     let mut strict = StrictModeCheck::new(compiler, default_level);
     strict.capture = Some(Vec::new());
@@ -778,7 +2346,123 @@ pub(crate) fn traverse_leading(
         halted,
         ..
     } = shared;
-    if halted || SyntacticScopeCache::change_rounds(compiler) != mark.rounds {
+    let ast_unchanged = SyntacticScopeCache::change_rounds(compiler) == mark.rounds;
+
+    if let Some(merged) = parallel_for_verify {
+        let mut expected_errors = Vec::new();
+        let mut expected_warnings = Vec::new();
+        let mut halted_at: Option<NodeId> = None;
+        for event in &merged.leader_events {
+            if let Some(h) = halted_at
+                && event.node != h
+            {
+                break;
+            }
+            if let LeaderEventKind::Error(error) = &event.kind {
+                match compiler.get_error_level(error) {
+                    CheckLevel::ERROR => {
+                        expected_errors.push(error.clone());
+                        if halted_at.is_none() {
+                            halted_at = Some(event.node);
+                        }
+                    }
+                    CheckLevel::WARNING => expected_warnings.push(error.clone()),
+                    CheckLevel::OFF => {}
+                }
+            }
+        }
+        let compare_added = |before: &[JSError], after: &[JSError], expected: &[JSError], msg| {
+            let mut actual_added: Vec<&JSError> =
+                after.iter().filter(|e| !before.contains(e)).collect();
+            let mut expected_added: Vec<&JSError> = Vec::new();
+            for e in expected {
+                if !before.contains(e) && !expected_added.contains(&e) {
+                    expected_added.push(e);
+                }
+            }
+            let cmp = |a: &&JSError, b: &&JSError| {
+                (
+                    a.source_name.as_deref().unwrap_or(""),
+                    a.lineno,
+                    a.charno,
+                    a.description.as_str(),
+                    a.type_.key,
+                )
+                    .cmp(&(
+                        b.source_name.as_deref().unwrap_or(""),
+                        b.lineno,
+                        b.charno,
+                        b.description.as_str(),
+                        b.type_.key,
+                    ))
+            };
+            actual_added.sort_by(cmp);
+            expected_added.sort_by(cmp);
+            assert_eq!(expected_added, actual_added, "{msg}");
+        };
+        compare_added(
+            &errs_before,
+            &compiler.get_errors(),
+            &expected_errors,
+            "CLOSURE_RS_CHECKS_PARALLEL=verify: leader errors differ",
+        );
+        compare_added(
+            &warns_before,
+            &compiler.get_warnings(),
+            &expected_warnings,
+            "CLOSURE_RS_CHECKS_PARALLEL=verify: leader warnings differ",
+        );
+        if !halted && ast_unchanged {
+            assert_eq!(
+                merged.strict_gave_up, strict_gave_up,
+                "CLOSURE_RS_CHECKS_PARALLEL=verify: strict_gave_up differs"
+            );
+            if !strict_gave_up {
+                assert_eq!(
+                    merged.strict_errors,
+                    strict.capture.as_deref().unwrap(),
+                    "CLOSURE_RS_CHECKS_PARALLEL=verify: StrictModeCheck errors differ"
+                );
+                assert_eq!(
+                    merged.non_extern_errors,
+                    non_extern.capture.as_deref().unwrap(),
+                    "CLOSURE_RS_CHECKS_PARALLEL=verify: NonExternChecks errors differ"
+                );
+            }
+            assert_eq!(
+                merged.super_errors,
+                check_super.capture.as_deref().unwrap(),
+                "CLOSURE_RS_CHECKS_PARALLEL=verify: CheckSuper errors differ"
+            );
+            assert_eq!(
+                merged.side_effect_events,
+                check_side_effects.deferred_events().unwrap(),
+                "CLOSURE_RS_CHECKS_PARALLEL=verify: CheckSideEffects events differ"
+            );
+            assert_eq!(
+                (merged.saw_protector_name, merged.saw_j2cl_protector_name),
+                (
+                    check_side_effects.saw_protector_name,
+                    check_side_effects.saw_j2cl_protector_name
+                ),
+                "CLOSURE_RS_CHECKS_PARALLEL=verify: CheckSideEffects protector flags differ"
+            );
+            if let Some(serial_regexp) = &check_reg_exp {
+                assert_eq!(
+                    merged.regexp_errors,
+                    serial_regexp.capture.as_deref().unwrap(),
+                    "CLOSURE_RS_CHECKS_PARALLEL=verify: CheckRegExp errors differ"
+                );
+                assert_eq!(
+                    merged.global_reg_exp_properties_used,
+                    *serial_regexp.replay_fields().global_reg_exp_properties_used,
+                    "CLOSURE_RS_CHECKS_PARALLEL=verify: CheckRegExp global flag differs"
+                );
+            }
+        }
+    }
+
+    if halted || !ast_unchanged {
         return true;
     }
     check_super.check_context_stack_empty();

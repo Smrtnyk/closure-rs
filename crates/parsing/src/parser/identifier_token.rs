@@ -19,7 +19,7 @@
 use super::{
     JsString,
     keywords::Keywords,
-    token::{Token, TokenData},
+    token::{FLAG_PRIVATE_IDENTIFIER, Token, TokenData},
     token_type::TokenType,
     util::SourceRange,
 };
@@ -52,11 +52,38 @@ impl IdentifierToken {
         Token {
             type_: TokenType::IDENTIFIER,
             location,
-            data: TokenData::Identifier(Self {
-                value,
-                private_identifier,
-                keyword,
-            }),
+            data: TokenData::Identifier(value),
+            flags: if private_identifier {
+                FLAG_PRIVATE_IDENTIFIER
+            } else {
+                0
+            },
+            keyword,
+        }
+    }
+
+    // Rust-only (performance divergence): fast constructor for ASCII identifiers already known
+    // not to start with `#` and not to be keywords.
+    #[inline]
+    pub(super) fn new_non_private(location: SourceRange, value: JsString) -> Token {
+        Token {
+            type_: TokenType::IDENTIFIER,
+            location,
+            data: TokenData::Identifier(value),
+            flags: 0,
+            keyword: None,
+        }
+    }
+
+    pub(crate) fn from_parts(
+        value: JsString,
+        private_identifier: bool,
+        keyword: Option<Keywords>,
+    ) -> Self {
+        Self {
+            value,
+            private_identifier,
+            keyword,
         }
     }
 
@@ -68,10 +95,6 @@ impl IdentifierToken {
     // port: IdentifierToken#isKeyword
     pub fn is_keyword(&self) -> bool {
         self.keyword.is_some()
-    }
-
-    pub(super) fn keyword(&self) -> Option<Keywords> {
-        self.keyword
     }
 
     // port: IdentifierToken#valueEquals

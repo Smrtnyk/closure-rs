@@ -27,6 +27,7 @@ use crate::{
     compiler_pass::CompilerPass,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed},
     scope::ScopeId,
     var::VarId,
 };
@@ -42,7 +43,7 @@ use closure_rhino::{
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 /// Java's `Supplier<String>` of unique ids (`Compiler#getUniqueNameIdSupplier`).
@@ -52,13 +53,238 @@ pub type UniqueIdSupplierFn = Arc<dyn Fn() -> String + Send + Sync>;
 /// from their child renamers (`hoistRenamer`); Java identity is `Rc::ptr_eq`.
 pub type RenamerRef = Rc<RefCell<dyn Renamer>>;
 
-/// Rust-only (performance divergence): scope frame on `MakeDeclaredNamesUnique::renamer_stack`.
+/// Rust-only (performance divergence): scope frame on `MakeDeclaredNamesUnique`'s generic stack.
 /// Empty non-hoisting child scopes omit allocating a `Renamer` (`renamer: None`), and per-frame
 /// 64-bit Bloom masks skip `RefCell::borrow()` + hash probes for names with no replacement.
 struct StackFrame {
     renamer: Option<RenamerRef>,
     own_mask: u64,
     cumulative_mask: u64,
+}
+
+/// Rust-only (performance divergence): scope frame inside [`FlatContextualRenamer`], storing
+/// declarations either in a slice of the shared `entries` arena (`len <= FLAT_LINEAR_LIMIT`) or
+/// in a side `LookupMap` for unusually large scopes.
+const FLAT_LINEAR_LIMIT: usize = 12;
+
+struct FlatFrame {
+    offset: usize,
+    len: usize,
+    big_map: Option<LookupMap<JsString, Option<JsString>>>,
+    own_mask: u64,
+    cumulative_mask: u64,
+    is_global: bool,
+}
+
+/// Rust-only (performance divergence): single-owner flat replacement for `ContextualRenamer`
+/// when `MakeDeclaredNamesUnique` is built with the default contextual renamer (e.g. `Normalize`).
+/// Replaces ~80K `Rc<RefCell<ContextualRenamer>>` + per-scope `IndexMap` allocations with one
+/// `LookupMap<JsString, i32>` (probing `&JsString` before cloning) and a reusable flat `entries`
+/// stack of `(offset, len)` slices.
+struct FlatContextualRenamer {
+    name_usage: LookupMap<JsString, i32>,
+    entries: Vec<(JsString, Option<JsString>)>,
+    frames: Vec<FlatFrame>,
+}
+
+impl FlatContextualRenamer {
+    fn new() -> Self {
+        Self {
+            name_usage: LookupMap::default(),
+            entries: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn reserve_name(&mut self, name: &JsString) {
+        if let Some(count) = self.name_usage.get_mut(name) {
+            if *count == 0 {
+                *count = 1;
+            }
+        } else {
+            self.name_usage.insert(name.clone(), 1);
+        }
+    }
+
+    #[inline]
+    fn increment_name_count(&mut self, name: &JsString) -> i32 {
+        if let Some(count) = self.name_usage.get_mut(name) {
+            let old_count = *count;
+            *count = old_count + 1;
+            old_count
+        } else {
+            self.name_usage.insert(name.clone(), 1);
+            0
+        }
+    }
+
+    #[inline]
+    fn allocate_unique_name(&mut self, name: &JsString) -> Option<JsString> {
+        let mut id = self.increment_name_count(name);
+        if id == 0 {
+            return None;
+        }
+        let mut unique_name = ContextualRenamer::get_unique_name(name, id);
+        while self
+            .name_usage
+            .get(&unique_name)
+            .is_some_and(|&count| count > 0)
+        {
+            id = self.increment_name_count(&unique_name);
+            unique_name = ContextualRenamer::get_unique_name(name, id);
+        }
+        self.reserve_name(&unique_name);
+        Some(unique_name)
+    }
+
+    fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
+        let declaration_root = check_not_null!(t.get_scope_root());
+        if self.frames.is_empty() {
+            check_state!(!declaration_root.is_function(t));
+            check_state!(
+                NodeUtil::creates_scope(t, declaration_root) || declaration_root.is_script(t),
+                "%s",
+                declaration_root.to_string(t)
+            );
+            let scope = t.get_scope();
+            for v in scope.get_var_iterable(t.get_compiler()) {
+                let name = v.get_name(t.get_compiler());
+                if name != MakeDeclaredNamesUnique::ARGUMENTS {
+                    self.reserve_name(&name);
+                }
+            }
+            self.frames.push(FlatFrame {
+                offset: 0,
+                len: 0,
+                big_map: None,
+                own_mask: 0,
+                cumulative_mask: 0,
+                is_global: true,
+            });
+            return;
+        }
+
+        check_state!(
+            NodeUtil::creates_scope(t, declaration_root) || declaration_root.is_script(t),
+            "%s",
+            declaration_root.to_string(t)
+        );
+        let scope = t.get_scope();
+        let var_count = scope.get_var_count(t.get_compiler());
+        let parent_mask = self.frames.last().unwrap().cumulative_mask;
+        let offset = self.entries.len();
+        if var_count == 0 {
+            self.frames.push(FlatFrame {
+                offset,
+                len: 0,
+                big_map: None,
+                own_mask: 0,
+                cumulative_mask: parent_mask,
+                is_global: false,
+            });
+            return;
+        }
+
+        let mut own_mask = 0u64;
+        if (var_count as usize) > FLAT_LINEAR_LIMIT {
+            let mut map: LookupMap<JsString, Option<JsString>> =
+                LookupMap::with_capacity(var_count as usize);
+            for v in scope.get_var_iterable(t.get_compiler()) {
+                let name = v.get_name(t.get_compiler());
+                if name == MakeDeclaredNamesUnique::ARGUMENTS || map.contains_key(&name) {
+                    continue;
+                }
+                let new_name = self.allocate_unique_name(&name);
+                if new_name.is_some() {
+                    own_mask |= 1u64 << (name.hash_code() & 63);
+                }
+                map.insert(name, new_name);
+            }
+            self.frames.push(FlatFrame {
+                offset,
+                len: 0,
+                big_map: Some(map),
+                own_mask,
+                cumulative_mask: parent_mask | own_mask,
+                is_global: false,
+            });
+        } else {
+            for v in scope.get_var_iterable(t.get_compiler()) {
+                let name = v.get_name(t.get_compiler());
+                if name == MakeDeclaredNamesUnique::ARGUMENTS
+                    || self.entries[offset..].iter().any(|(k, _)| *k == name)
+                {
+                    continue;
+                }
+                let new_name = self.allocate_unique_name(&name);
+                if new_name.is_some() {
+                    own_mask |= 1u64 << (name.hash_code() & 63);
+                }
+                self.entries.push((name, new_name));
+            }
+            let len = self.entries.len() - offset;
+            self.frames.push(FlatFrame {
+                offset,
+                len,
+                big_map: None,
+                own_mask,
+                cumulative_mask: parent_mask | own_mask,
+                is_global: false,
+            });
+        }
+    }
+
+    #[inline]
+    fn exit_scope(&mut self, t: &mut NodeTraversal<'_>) {
+        if !t.in_global_scope()
+            && let Some(frame) = self.frames.pop()
+        {
+            self.entries.truncate(frame.offset);
+        }
+    }
+
+    #[inline]
+    fn get_replacement_name(&self, old_name: &JsString) -> Option<JsString> {
+        let top = self.frames.last()?;
+        let bit = 1u64 << (old_name.hash_code() & 63);
+        if (top.cumulative_mask & bit) == 0 {
+            return None;
+        }
+        for frame in self.frames.iter().rev() {
+            if (frame.own_mask & bit) == 0 {
+                continue;
+            }
+            if let Some(map) = &frame.big_map {
+                if let Some(Some(new_name)) = map.get(old_name) {
+                    return Some(new_name.clone());
+                }
+            } else {
+                for (k, v) in &self.entries[frame.offset..frame.offset + frame.len] {
+                    if k == old_name {
+                        if let Some(new_name) = v {
+                            return Some(new_name.clone());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn can_fast_path_plain_extern_stub_params(&self) -> bool {
+        self.frames.len() == 1 && self.frames[0].cumulative_mask == 0 && self.frames[0].is_global
+    }
+}
+
+enum RenamerEngine {
+    FlatContextual(FlatContextualRenamer),
+    Generic {
+        renamer_stack: Vec<StackFrame>,
+        root_renamer: RenamerRef,
+    },
 }
 
 /// Find all Functions, VARs, and Exception names and make them unique. Specifically, it will not
@@ -68,8 +294,7 @@ pub struct MakeDeclaredNamesUnique {
     // was in place, so it was necessary to maintain this separate stack, rather than just using
     // the NodeTraversal's stack of scopes, in order to handle catch blocks and function names
     // correctly. (Java's ArrayDeque pushes at its head; the head is the last element here.)
-    renamer_stack: Vec<StackFrame>,
-    root_renamer: RenamerRef,
+    engine: RenamerEngine,
     mark_changes: bool,
     assert_on_change: bool,
 }
@@ -80,17 +305,23 @@ impl MakeDeclaredNamesUnique {
     pub const ARGUMENTS: &'static str = "arguments";
 
     // port: MakeDeclaredNamesUnique#MakeDeclaredNamesUnique
-    fn new(renamer: RenamerRef, mark_changes: bool, assert_on_change: bool) -> Self {
+    fn new(renamer: Option<RenamerRef>, mark_changes: bool, assert_on_change: bool) -> Self {
+        let engine = match renamer {
+            None => RenamerEngine::FlatContextual(FlatContextualRenamer::new()),
+            Some(root_renamer) => RenamerEngine::Generic {
+                renamer_stack: Vec::new(),
+                root_renamer,
+            },
+        };
         Self {
-            renamer_stack: Vec::new(),
-            root_renamer: renamer,
+            engine,
             mark_changes,
             assert_on_change,
         }
     }
 
-    fn nearest_renamer(&self) -> &RenamerRef {
-        self.renamer_stack
+    fn nearest_generic_renamer(renamer_stack: &[StackFrame]) -> &RenamerRef {
+        renamer_stack
             .iter()
             .rev()
             .find_map(|f| f.renamer.as_ref())
@@ -131,7 +362,14 @@ impl MakeDeclaredNamesUnique {
             );
         }
 
-        let strip_const = self.nearest_renamer().borrow().strip_const_if_replaced();
+        let strip_const = match &self.engine {
+            RenamerEngine::FlatContextual(_) => false,
+            RenamerEngine::Generic { renamer_stack, .. } => {
+                Self::nearest_generic_renamer(renamer_stack)
+                    .borrow()
+                    .strip_const_if_replaced()
+            }
+        };
         if strip_const {
             n.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, false);
             let js_doc_info_node = NodeUtil::get_best_jsdoc_info_node(t, n);
@@ -159,28 +397,37 @@ impl MakeDeclaredNamesUnique {
     /// Walks the stack of name maps and finds the replacement name for the current scope.
     // port: MakeDeclaredNamesUnique#getReplacementName
     fn get_replacement_name(&self, old_name: &JsString) -> Option<JsString> {
-        let top = self.renamer_stack.last()?;
-        let bit = 1u64 << (old_name.hash_code() & 63);
-        if (top.cumulative_mask & bit) == 0 {
-            return None;
-        }
-        for frame in self.renamer_stack.iter().rev() {
-            if (frame.own_mask & bit) != 0
-                && let Some(renamer) = &frame.renamer
-            {
-                let new_name = renamer.borrow().get_replacement_name(old_name);
-                if new_name.is_some() {
-                    return new_name;
+        match &self.engine {
+            RenamerEngine::FlatContextual(flat) => flat.get_replacement_name(old_name),
+            RenamerEngine::Generic { renamer_stack, .. } => {
+                let top = renamer_stack.last()?;
+                let bit = 1u64 << (old_name.hash_code() & 63);
+                if (top.cumulative_mask & bit) == 0 {
+                    return None;
                 }
+                for frame in renamer_stack.iter().rev() {
+                    if (frame.own_mask & bit) != 0
+                        && let Some(renamer) = &frame.renamer
+                    {
+                        let new_name = renamer.borrow().get_replacement_name(old_name);
+                        if new_name.is_some() {
+                            return new_name;
+                        }
+                    }
+                }
+                None
             }
         }
-        None
     }
 
     /// Traverses the current scope and collects declared names by calling `addDeclaredName` on
     /// the `Renamer` that is at the top of the `renamerStack`.
     // port: MakeDeclaredNamesUnique#findDeclaredNames
-    fn find_declared_names(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) {
+    fn find_declared_names_generic(
+        renamer_stack: &mut [StackFrame],
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+    ) {
         check_state!(
             NodeUtil::creates_scope(t, n) || n.is_script(t),
             "%s",
@@ -188,7 +435,7 @@ impl MakeDeclaredNamesUnique {
         );
 
         let scope = t.get_scope();
-        let top_renamer = self.renamer_stack.last().unwrap().renamer.as_ref().unwrap();
+        let top_renamer = renamer_stack.last().unwrap().renamer.as_ref().unwrap();
         let mut borrowed = top_renamer.borrow_mut();
         for v in scope.get_var_iterable(t.get_compiler()) {
             let name = v.get_name(t.get_compiler());
@@ -196,12 +443,12 @@ impl MakeDeclaredNamesUnique {
         }
         let own_mask = borrowed.replacement_mask();
         drop(borrowed);
-        let parent_mask = if self.renamer_stack.len() >= 2 {
-            self.renamer_stack[self.renamer_stack.len() - 2].cumulative_mask
+        let parent_mask = if renamer_stack.len() >= 2 {
+            renamer_stack[renamer_stack.len() - 2].cumulative_mask
         } else {
             0
         };
-        let top = self.renamer_stack.last_mut().unwrap();
+        let top = renamer_stack.last_mut().unwrap();
         top.own_mask = own_mask;
         top.cumulative_mask = parent_mask | own_mask;
     }
@@ -209,12 +456,17 @@ impl MakeDeclaredNamesUnique {
     /// Rust-only (performance divergence): whether `process_plain_extern_stub_params` can handle
     /// empty bundled extern function stubs without building per-function scopes or child renamers.
     pub(crate) fn can_fast_path_plain_extern_stub_params(&self) -> bool {
-        self.renamer_stack.len() == 1
-            && self.renamer_stack[0].cumulative_mask == 0
-            && self.renamer_stack[0]
-                .renamer
-                .as_ref()
-                .is_some_and(|r| r.borrow().is_global_contextual_renamer())
+        match &self.engine {
+            RenamerEngine::FlatContextual(flat) => flat.can_fast_path_plain_extern_stub_params(),
+            RenamerEngine::Generic { renamer_stack, .. } => {
+                renamer_stack.len() == 1
+                    && renamer_stack[0].cumulative_mask == 0
+                    && renamer_stack[0]
+                        .renamer
+                        .as_ref()
+                        .is_some_and(|r| r.borrow().is_global_contextual_renamer())
+            }
+        }
     }
 
     /// Rust-only (performance divergence): processes distinct, non-`arguments` plain `NAME`
@@ -231,27 +483,51 @@ impl MakeDeclaredNamesUnique {
         if param.is_none() {
             return;
         }
-        let renamer = self.renamer_stack[0].renamer.as_ref().unwrap().clone();
-        while let Some(p) = param {
-            let new_name = renamer
-                .borrow_mut()
-                .rename_plain_extern_stub_param(p.get_string_ref(t))
-                .expect("checked global contextual renamer");
-            if let Some(new_name) = new_name {
-                if self.assert_on_change {
-                    panic!(
-                        "Unexpected renaming in MakeDeclaredNamesUnique. new name: {} for {}",
-                        new_name,
-                        p.to_string(t)
-                    );
-                }
-                p.set_string(t, new_name);
-                if self.mark_changes {
-                    t.position_at_node(p);
-                    t.report_code_change();
+        match &mut self.engine {
+            RenamerEngine::FlatContextual(flat) => {
+                while let Some(p) = param {
+                    let new_name = flat.allocate_unique_name(p.get_string_ref(t));
+                    if let Some(new_name) = new_name {
+                        if self.assert_on_change {
+                            panic!(
+                                "Unexpected renaming in MakeDeclaredNamesUnique. new name: {} for {}",
+                                new_name,
+                                p.to_string(t)
+                            );
+                        }
+                        p.set_string(t, new_name);
+                        if self.mark_changes {
+                            t.position_at_node(p);
+                            t.report_code_change();
+                        }
+                    }
+                    param = p.get_next(t);
                 }
             }
-            param = p.get_next(t);
+            RenamerEngine::Generic { renamer_stack, .. } => {
+                let renamer = renamer_stack[0].renamer.as_ref().unwrap().clone();
+                while let Some(p) = param {
+                    let new_name = renamer
+                        .borrow_mut()
+                        .rename_plain_extern_stub_param(p.get_string_ref(t))
+                        .expect("checked global contextual renamer");
+                    if let Some(new_name) = new_name {
+                        if self.assert_on_change {
+                            panic!(
+                                "Unexpected renaming in MakeDeclaredNamesUnique. new name: {} for {}",
+                                new_name,
+                                p.to_string(t)
+                            );
+                        }
+                        p.set_string(t, new_name);
+                        if self.mark_changes {
+                            t.position_at_node(p);
+                            t.report_code_change();
+                        }
+                    }
+                    param = p.get_next(t);
+                }
+            }
         }
     }
 }
@@ -283,64 +559,78 @@ impl Callback for MakeDeclaredNamesUnique {
 impl ScopedCallback for MakeDeclaredNamesUnique {
     // port: MakeDeclaredNamesUnique#enterScope
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
-        let declaration_root = check_not_null!(t.get_scope_root());
+        match &mut self.engine {
+            RenamerEngine::FlatContextual(flat) => flat.enter_scope(t),
+            RenamerEngine::Generic {
+                renamer_stack,
+                root_renamer,
+            } => {
+                let declaration_root = check_not_null!(t.get_scope_root());
 
-        if self.renamer_stack.is_empty() {
-            // If the contextual renamer is being used, the starting context can not
-            // be a function.
-            check_state!(
-                !declaration_root.is_function(t)
-                    || !self.root_renamer.borrow().is_contextual_renamer()
-            );
-            self.renamer_stack.push(StackFrame {
-                renamer: Some(self.root_renamer.clone()),
-                own_mask: 0,
-                cumulative_mask: 0,
-            });
-            self.find_declared_names(t, declaration_root);
-            return;
+                if renamer_stack.is_empty() {
+                    // If the contextual renamer is being used, the starting context can not
+                    // be a function.
+                    check_state!(
+                        !declaration_root.is_function(t)
+                            || !root_renamer.borrow().is_contextual_renamer()
+                    );
+                    renamer_stack.push(StackFrame {
+                        renamer: Some(root_renamer.clone()),
+                        own_mask: 0,
+                        cumulative_mask: 0,
+                    });
+                    Self::find_declared_names_generic(renamer_stack, t, declaration_root);
+                    return;
+                }
+
+                let hoist = !declaration_root.is_function(t)
+                    && !NodeUtil::creates_block_scope(t, declaration_root);
+                let scope = t.get_scope();
+                if !hoist
+                    && renamer_stack.len() > 1
+                    && scope.get_var_count(t.get_compiler()) == 0
+                    && (NodeUtil::creates_block_scope(t, declaration_root)
+                        || declaration_root.is_function(t))
+                {
+                    check_state!(
+                        NodeUtil::creates_scope(t, declaration_root)
+                            || declaration_root.is_script(t),
+                        "%s",
+                        declaration_root.to_string(t)
+                    );
+                    let parent_mask = renamer_stack.last().unwrap().cumulative_mask;
+                    renamer_stack.push(StackFrame {
+                        renamer: None,
+                        own_mask: 0,
+                        cumulative_mask: parent_mask,
+                    });
+                    return;
+                }
+
+                let scope_root = check_not_null!(t.get_scope_root());
+                let top = Self::nearest_generic_renamer(renamer_stack).clone();
+                let renamer = top.borrow().create_for_child_scope(t, scope_root, hoist);
+                let parent_mask = renamer_stack.last().unwrap().cumulative_mask;
+                renamer_stack.push(StackFrame {
+                    renamer: Some(renamer),
+                    own_mask: 0,
+                    cumulative_mask: parent_mask,
+                });
+
+                Self::find_declared_names_generic(renamer_stack, t, declaration_root);
+            }
         }
-
-        let hoist =
-            !declaration_root.is_function(t) && !NodeUtil::creates_block_scope(t, declaration_root);
-        let scope = t.get_scope();
-        if !hoist
-            && self.renamer_stack.len() > 1
-            && scope.get_var_count(t.get_compiler()) == 0
-            && (NodeUtil::creates_block_scope(t, declaration_root)
-                || declaration_root.is_function(t))
-        {
-            check_state!(
-                NodeUtil::creates_scope(t, declaration_root) || declaration_root.is_script(t),
-                "%s",
-                declaration_root.to_string(t)
-            );
-            let parent_mask = self.renamer_stack.last().unwrap().cumulative_mask;
-            self.renamer_stack.push(StackFrame {
-                renamer: None,
-                own_mask: 0,
-                cumulative_mask: parent_mask,
-            });
-            return;
-        }
-
-        let scope_root = check_not_null!(t.get_scope_root());
-        let top = self.nearest_renamer().clone();
-        let renamer = top.borrow().create_for_child_scope(t, scope_root, hoist);
-        let parent_mask = self.renamer_stack.last().unwrap().cumulative_mask;
-        self.renamer_stack.push(StackFrame {
-            renamer: Some(renamer),
-            own_mask: 0,
-            cumulative_mask: parent_mask,
-        });
-
-        self.find_declared_names(t, declaration_root);
     }
 
     // port: MakeDeclaredNamesUnique#exitScope
     fn exit_scope(&mut self, t: &mut NodeTraversal<'_>) {
-        if !t.in_global_scope() {
-            self.renamer_stack.pop();
+        match &mut self.engine {
+            RenamerEngine::FlatContextual(flat) => flat.exit_scope(t),
+            RenamerEngine::Generic { renamer_stack, .. } => {
+                if !t.in_global_scope() {
+                    renamer_stack.pop();
+                }
+            }
         }
     }
 }
@@ -388,15 +678,8 @@ impl Builder {
     }
 
     // port: MakeDeclaredNamesUnique.Builder#build
-    pub fn build(mut self) -> MakeDeclaredNamesUnique {
-        if self.renamer.is_none() {
-            self.renamer = Some(ContextualRenamer::new());
-        }
-        MakeDeclaredNamesUnique::new(
-            self.renamer.unwrap(),
-            self.mark_changes,
-            self.assert_on_change,
-        )
+    pub fn build(self) -> MakeDeclaredNamesUnique {
+        MakeDeclaredNamesUnique::new(self.renamer, self.mark_changes, self.assert_on_change)
     }
 }
 
@@ -450,6 +733,25 @@ pub trait Renamer {
     }
 }
 
+/// Rust-only (performance divergence): `CLOSURE_RS_INVERT_RENAME_PARALLEL=off` uses serial
+/// `NodeTraversal` + `SyntacticScopeCreator`; `=verify` runs both the `&Ast` worker path and
+/// serial `NodeTraversal` and asserts identical renames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvertRenameParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+static INVERT_RENAME_PARALLEL: LazyLock<InvertRenameParallelMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_INVERT_RENAME_PARALLEL").as_deref() {
+            Ok("off") => InvertRenameParallelMode::Off,
+            Ok("verify") => InvertRenameParallelMode::Verify,
+            _ => InvertRenameParallelMode::On,
+        },
+    );
+
 /// Inverts the transformation by `ContextualRenamer`, when possible.
 pub struct ContextualRenameInverter {
     /// The top of this stack is always an object storing information about the current variable
@@ -468,12 +770,21 @@ pub struct ContextualRenameInverter {
     // Rust-only arena of the Java VariableInfo objects; a VariableInfoId is Java object identity.
     // It is emptied together with variablesStackedByName, when no ScopeContext refers to it.
     variable_infos: Vec<VariableInfo>,
+
+    /// Rust-only (`CLOSURE_RS_INVERT_RENAME_PARALLEL=verify`): collects serial renames to compare
+    /// against the parallel `&Ast` worker results.
+    verify_log: Option<Vec<(Vec<NodeId>, JsString)>>,
 }
 
 impl CompilerPass for ContextualRenameInverter {
     // port: MakeDeclaredNamesUnique.ContextualRenameInverter#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, js: NodeId) {
-        NodeTraversal::traverse(compiler, js, self);
+        let mode = *INVERT_RENAME_PARALLEL;
+        if mode == InvertRenameParallelMode::Off {
+            NodeTraversal::traverse(compiler, js, self);
+            return;
+        }
+        self.process_parallel(compiler, js, mode == InvertRenameParallelMode::Verify);
     }
 }
 
@@ -484,6 +795,7 @@ impl ContextualRenameInverter {
             scope_context_stack: Vec::new(),
             variables_stacked_by_name: VariableInfoStackMap::new(),
             variable_infos: Vec::new(),
+            verify_log: None,
         }
     }
 
@@ -540,7 +852,8 @@ impl ContextualRenameInverter {
         if let Some(renaming_info) = &declared.renaming_info {
             // update the name for the sake of other variables that may check this one for
             // conflicts.
-            let name = renaming_info.attempt_rename(compiler, &self.variable_infos);
+            let name =
+                renaming_info.attempt_rename(compiler, &self.variable_infos, &mut self.verify_log);
             let VariableInfo::Declared(declared) = &mut self.variable_infos[id.0] else {
                 unreachable!()
             };
@@ -740,6 +1053,7 @@ impl RenamingInfo {
         &self,
         compiler: &mut AbstractCompiler,
         variable_infos: &[VariableInfo],
+        verify_log: &mut Option<Vec<(Vec<NodeId>, JsString)>>,
     ) -> JsString {
         let mut disallowed_names: LookupSet<&JsString> =
             LookupSet::with_capacity(self.potential_shadow_variables.len());
@@ -786,6 +1100,9 @@ impl RenamingInfo {
         // Rust-only (performance divergence): intern once before renaming every reference node
         // so `set_string` takes the interned fast path without re-hashing/locking per reference.
         let new_name = RhinoStringPool::add_or_get(new_name);
+        if let Some(log) = verify_log {
+            log.push((self.reference_nodes.clone(), new_name.clone()));
+        }
         for reference_node in self.reference_nodes.iter().copied() {
             reference_node.set_string(compiler, new_name.clone());
             // NOTE: This could probably be made more efficient by only reporting after doing all
@@ -1252,7 +1569,11 @@ impl ContextualRenamer {
     fn reserve_name(&self, name: &JsString) {
         // Multiset#setCount(name, 0, 1)
         let mut name_usage = self.name_usage.borrow_mut();
-        if name_usage.get(name).copied().unwrap_or(0) == 0 {
+        if let Some(count) = name_usage.get_mut(name) {
+            if *count == 0 {
+                *count = 1;
+            }
+        } else {
             name_usage.insert(name.clone(), 1);
         }
     }
@@ -1261,10 +1582,14 @@ impl ContextualRenamer {
     fn increment_name_count(&self, name: &JsString) -> i32 {
         // Multiset#add(name, 1) returns the count before the addition.
         let mut name_usage = self.name_usage.borrow_mut();
-        let count = name_usage.entry(name.clone()).or_insert(0);
-        let old_count = *count;
-        *count += 1;
-        old_count
+        if let Some(count) = name_usage.get_mut(name) {
+            let old_count = *count;
+            *count = old_count + 1;
+            old_count
+        } else {
+            name_usage.insert(name.clone(), 1);
+            0
+        }
     }
 
     // Rust-only: Java's `this` as a shared renamer.
@@ -1676,4 +2001,850 @@ impl Renamer for TargettedRenamer {
     fn replacement_mask(&self) -> u64 {
         self.delegate.borrow().replacement_mask()
     }
+}
+
+/// Rust-only (performance divergence): parallel per-script/top-level-statement driver for
+/// [`ContextualRenameInverter`] on `&Ast` workers without arena `SyntacticScope`s.
+enum InvertWorkUnit {
+    /// A slice of `count` sibling top-level statements inside `script` (or directly under `js`),
+    /// starting at `first`.
+    StmtRange {
+        script_idx: usize,
+        first: NodeId,
+        count: usize,
+    },
+}
+
+const INVERT_STMT_CHUNK: usize = 16;
+
+impl ContextualRenameInverter {
+    fn process_parallel(&mut self, compiler: &mut AbstractCompiler, js: NodeId, verify: bool) {
+        let ast: &Ast = &compiler.ast;
+        // Partition `js` into scripts (if `js` is ROOT containing SCRIPTs) or a single root.
+        let mut scripts: Vec<NodeId> = Vec::new();
+        let mut units: Vec<InvertWorkUnit> = Vec::new();
+        if js.is_root(ast) {
+            let mut child = js.get_first_child(ast);
+            while let Some(c) = child {
+                let script_idx = scripts.len();
+                scripts.push(c);
+                if c.is_script(ast) {
+                    push_invert_stmt_chunks(ast, script_idx, c, &mut units);
+                } else {
+                    units.push(InvertWorkUnit::StmtRange {
+                        script_idx,
+                        first: c,
+                        count: 1,
+                    });
+                }
+                child = c.get_next(ast);
+            }
+        } else {
+            scripts.push(js);
+            push_invert_stmt_chunks(ast, 0, js, &mut units);
+        }
+
+        if units.is_empty() {
+            if verify {
+                NodeTraversal::traverse(compiler, js, self);
+            }
+            return;
+        }
+
+        let threads =
+            parallel_thread_count_for_chars(units.len(), 2, root_source_chars(ast, js), 500_000, 8);
+        let worker_batches = run_scoped_indexed("invert-rename", threads, &units, |idx, unit| {
+            let InvertWorkUnit::StmtRange {
+                script_idx,
+                first,
+                count,
+            } = *unit;
+            let mut inverter = LocalInverter::new();
+            let mut cur = Some(first);
+            let mut rem = count;
+            while rem > 0
+                && let Some(stmt) = cur
+            {
+                if inverter.traverse_global_subtree(ast, stmt).is_err() {
+                    return Some((idx, script_idx, None));
+                }
+                cur = stmt.get_next(ast);
+                rem -= 1;
+            }
+            Some((idx, script_idx, Some(inverter.pending_renames)))
+        });
+
+        type RenameBatch = Vec<(Vec<NodeId>, JsString)>;
+        let mut per_unit: Vec<Option<RenameBatch>> = vec![None; units.len()];
+        let mut fallback_script: Vec<bool> = vec![false; scripts.len()];
+        for batch in worker_batches {
+            for (_, (unit_idx, script_idx, res)) in batch {
+                match res {
+                    Some(renames) => per_unit[unit_idx] = Some(renames),
+                    None => fallback_script[script_idx] = true,
+                }
+            }
+        }
+
+        if verify {
+            let mut expected: Vec<(Vec<NodeId>, JsString)> = Vec::new();
+            let all_parallel = fallback_script.iter().all(|&f| !f);
+            if all_parallel {
+                for renames in per_unit.into_iter().flatten() {
+                    expected.extend(renames);
+                }
+            }
+            self.verify_log = Some(Vec::new());
+            NodeTraversal::traverse(compiler, js, self);
+            let actual = self.verify_log.take().unwrap_or_default();
+            if all_parallel {
+                assert_eq!(
+                    expected.len(),
+                    actual.len(),
+                    "CLOSURE_RS_INVERT_RENAME_PARALLEL=verify: rename count mismatch (parallel={}, serial={})",
+                    expected.len(),
+                    actual.len()
+                );
+                for (i, ((p_nodes, p_name), (s_nodes, s_name))) in
+                    expected.iter().zip(actual.iter()).enumerate()
+                {
+                    assert!(
+                        p_nodes == s_nodes && p_name == s_name,
+                        "CLOSURE_RS_INVERT_RENAME_PARALLEL=verify: rename #{i} mismatch: parallel=({p_nodes:?}, {p_name}) vs serial=({s_nodes:?}, {s_name})"
+                    );
+                }
+            }
+            return;
+        }
+
+        // Apply renames in exact unit/script order; fall back serially only for scripts with an
+        // unsupported construct.
+        let mut unit_cursor = 0usize;
+        for (script_idx, &script_node) in scripts.iter().enumerate() {
+            let start = unit_cursor;
+            while unit_cursor < units.len() {
+                let InvertWorkUnit::StmtRange {
+                    script_idx: u_script,
+                    ..
+                } = units[unit_cursor];
+                if u_script != script_idx {
+                    break;
+                }
+                unit_cursor += 1;
+            }
+            if fallback_script[script_idx] {
+                NodeTraversal::traverse(compiler, script_node, self);
+                continue;
+            }
+            for item in &mut per_unit[start..unit_cursor] {
+                if let Some(renames) = item.take() {
+                    for (nodes, new_name) in renames {
+                        let new_name = RhinoStringPool::add_or_get(new_name);
+                        for reference_node in nodes {
+                            reference_node.set_string(compiler, new_name.clone());
+                            compiler.report_change_to_enclosing_scope(reference_node);
+                            let parent = reference_node.get_parent(compiler).unwrap();
+                            if parent.is_function(compiler)
+                                && NodeUtil::is_function_declaration(compiler, parent)
+                            {
+                                compiler.report_change_to_enclosing_scope(parent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_invert_stmt_chunks(
+    ast: &Ast,
+    script_idx: usize,
+    container: NodeId,
+    units: &mut Vec<InvertWorkUnit>,
+) {
+    let mut cur = container.get_first_child(ast);
+    while let Some(first) = cur {
+        let mut count = 0usize;
+        let mut c = Some(first);
+        while let Some(node) = c {
+            count += 1;
+            c = node.get_next(ast);
+            if count >= INVERT_STMT_CHUNK {
+                break;
+            }
+        }
+        units.push(InvertWorkUnit::StmtRange {
+            script_idx,
+            first,
+            count,
+        });
+        cur = c;
+    }
+}
+
+/// Fast check: whether `s` contains `"$jscomp$"` at index > 0.
+#[inline]
+fn has_jscomp_separator_str(s: &JsString) -> bool {
+    let units = s.as_units();
+    if units.len() <= 8 {
+        return false;
+    }
+    // Check if any '$' occurs after index 0 before running `last_index_of`.
+    if !units[1..].contains(&(b'$' as u16)) {
+        return false;
+    }
+    ContextualRenameInverter::index_of_separator(s) > 0
+}
+
+/// Fast pre-scan over a top-level local scope subtree: returns `true` iff any `NAME` or
+/// `IMPORT_STAR` node in the subtree contains `"$jscomp$"` at index > 0.
+fn subtree_has_jscomp_name(ast: &Ast, root: NodeId) -> bool {
+    let token = root.get_token(ast);
+    if matches!(token, Token::NAME | Token::IMPORT_STAR)
+        && has_jscomp_separator_str(root.get_string_ref(ast))
+    {
+        return true;
+    }
+    let mut child = root.get_first_child(ast);
+    while let Some(c) = child {
+        if subtree_has_jscomp_name(ast, c) {
+            return true;
+        }
+        child = c.get_next(ast);
+    }
+    false
+}
+
+/// Read-only `&Ast` mirror of `NodeUtil::visit_lhs_nodes_in_node`.
+fn visit_lhs_nodes_ro(ast: &Ast, n: NodeId, cb: &mut impl FnMut(NodeId)) {
+    match n.get_token(ast) {
+        Token::IMPORT => {
+            if let Some(first) = n.get_first_child(ast) {
+                visit_lhs_nodes_ro(ast, first, cb);
+            }
+            if let Some(second) = n.get_second_child(ast) {
+                visit_lhs_nodes_ro(ast, second, cb);
+            }
+        }
+        Token::VAR
+        | Token::CONST
+        | Token::LET
+        | Token::OBJECT_PATTERN
+        | Token::ARRAY_PATTERN
+        | Token::PARAM_LIST
+        | Token::IMPORT_SPECS => {
+            let mut child = n.get_first_child(ast);
+            while let Some(cur) = child {
+                visit_lhs_nodes_ro(ast, cur, cb);
+                child = cur.get_next(ast);
+            }
+        }
+        Token::DESTRUCTURING_LHS
+        | Token::DEFAULT_VALUE
+        | Token::CATCH
+        | Token::ITER_REST
+        | Token::OBJECT_REST
+        | Token::CAST => {
+            if let Some(first) = n.get_first_child(ast) {
+                visit_lhs_nodes_ro(ast, first, cb);
+            }
+        }
+        Token::IMPORT_SPEC | Token::COMPUTED_PROP | Token::STRING_KEY => {
+            if let Some(last) = n.get_last_child(ast) {
+                visit_lhs_nodes_ro(ast, last, cb);
+            }
+        }
+        Token::NAME | Token::IMPORT_STAR | Token::GETPROP | Token::GETELEM => cb(n),
+        Token::EMPTY => {}
+        Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+            if let Some(first) = n.get_first_child(ast) {
+                visit_lhs_nodes_ro(ast, first, cb);
+            }
+        }
+        _ => {
+            if NodeUtil::is_assignment_op(ast, n)
+                && let Some(first) = n.get_first_child(ast)
+            {
+                visit_lhs_nodes_ro(ast, first, cb);
+            }
+        }
+    }
+}
+
+struct LocalDeclaredVariableInfo {
+    scope_depth: i32,
+    name: JsString,
+    renaming_info: Option<RenamingInfo>,
+}
+
+enum LocalVariableInfo {
+    Declared(LocalDeclaredVariableInfo),
+    Undeclared(UndeclaredVariableInfo),
+}
+
+impl LocalVariableInfo {
+    #[inline]
+    fn get_name(&self) -> &JsString {
+        match self {
+            Self::Declared(d) => &d.name,
+            Self::Undeclared(u) => &u.name,
+        }
+    }
+
+    #[inline]
+    fn get_scope_depth(&self) -> i32 {
+        match self {
+            Self::Declared(d) => d.scope_depth,
+            Self::Undeclared(_) => 0,
+        }
+    }
+
+    #[inline]
+    fn add_reference_node(&mut self, node: NodeId) {
+        if let Self::Declared(d) = self
+            && let Some(info) = &mut d.renaming_info
+        {
+            info.reference_nodes.push(node);
+        }
+    }
+}
+
+struct LocalScopeContext {
+    scope_depth: i32,
+    declared_variable_infos: Vec<VariableInfoId>,
+    has_renamable_declared: bool,
+    referenced_variables: IndexSet<VariableInfoId>,
+    /// Populated only for `Token::FUNCTION` scopes so their child function-block scope can check
+    /// `SyntacticScopeCreator::is_shadowing_allowed`.
+    param_names: Option<LookupSet<JsString>>,
+}
+
+impl LocalScopeContext {
+    fn record_potential_conflicts(
+        &self,
+        parents: &[LocalScopeContext],
+        variable_infos: &mut [LocalVariableInfo],
+        referenced_variable: VariableInfoId,
+    ) {
+        let this_scope_depth = self.scope_depth;
+        let referenced_decl_depth = variable_infos[referenced_variable.0].get_scope_depth();
+        if this_scope_depth >= referenced_decl_depth {
+            let ref_renamable = matches!(
+                &variable_infos[referenced_variable.0],
+                LocalVariableInfo::Declared(d) if d.renaming_info.is_some()
+            );
+            if ref_renamable || self.has_renamable_declared {
+                for &declared_variable_info in &self.declared_variable_infos {
+                    if ref_renamable {
+                        local_add_potential_conflict(
+                            variable_infos,
+                            referenced_variable,
+                            declared_variable_info,
+                        );
+                    }
+                    if self.has_renamable_declared {
+                        local_add_potential_conflict(
+                            variable_infos,
+                            declared_variable_info,
+                            referenced_variable,
+                        );
+                    }
+                }
+            }
+            if let Some((parent, grandparents)) = parents.split_last() {
+                parent.record_potential_conflicts(
+                    grandparents,
+                    variable_infos,
+                    referenced_variable,
+                );
+            }
+        }
+    }
+}
+
+fn local_add_potential_conflict(
+    variable_infos: &mut [LocalVariableInfo],
+    this: VariableInfoId,
+    variable_info: VariableInfoId,
+) {
+    if let LocalVariableInfo::Declared(declared) = &mut variable_infos[this.0]
+        && let Some(renaming_info) = &mut declared.renaming_info
+        && variable_info != this
+    {
+        renaming_info.add_potential_shadow_variable(variable_info);
+    }
+}
+
+struct LocalInverter {
+    scope_context_stack: Vec<LocalScopeContext>,
+    variables_stacked_by_name: VariableInfoStackMap,
+    variable_infos: Vec<LocalVariableInfo>,
+    pending_renames: Vec<(Vec<NodeId>, JsString)>,
+}
+
+impl LocalInverter {
+    fn new() -> Self {
+        Self {
+            scope_context_stack: Vec::new(),
+            variables_stacked_by_name: VariableInfoStackMap::new(),
+            variable_infos: Vec::new(),
+            pending_renames: Vec::new(),
+        }
+    }
+
+    fn new_variable_info(&mut self, info: LocalVariableInfo) -> VariableInfoId {
+        self.variable_infos.push(info);
+        VariableInfoId(self.variable_infos.len() - 1)
+    }
+
+    fn push_var_info_on_stack(&mut self, info: VariableInfoId) {
+        let name = self.variable_infos[info.0].get_name();
+        if let Some(stack) = self.variables_stacked_by_name.map_of_stacks.get_mut(name) {
+            stack.push(info);
+        } else {
+            self.variables_stacked_by_name
+                .map_of_stacks
+                .insert(name.clone(), vec![info]);
+        }
+    }
+
+    fn get_or_create_current_variable_info(&mut self, name: &JsString) -> VariableInfoId {
+        if let Some(stack) = self.variables_stacked_by_name.map_of_stacks.get(name)
+            && let Some(&top) = stack.last()
+        {
+            return top;
+        }
+        let variable_info = self.new_variable_info(LocalVariableInfo::Undeclared(
+            UndeclaredVariableInfo::new(name.clone()),
+        ));
+        self.variables_stacked_by_name
+            .get_variable_info_stack(name)
+            .push(variable_info);
+        variable_info
+    }
+
+    /// Walks a global-scope subtree at depth 0, skipping any top-level local scope that contains
+    /// zero `$jscomp$` names and running `LocalInverter` on those that do.
+    fn traverse_global_subtree(&mut self, ast: &Ast, n: NodeId) -> Result<(), ()> {
+        match n.get_token(ast) {
+            Token::MODULE_BODY => return Err(()),
+            Token::FUNCTION => {
+                if !subtree_has_jscomp_name(ast, n) {
+                    return Ok(());
+                }
+                return self.traverse_function(ast, n, n.get_parent(ast));
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                self.traverse_global_subtree(ast, extends_clause)?;
+                if !subtree_has_jscomp_name(ast, n) {
+                    return Ok(());
+                }
+                let is_class_expression = NodeUtil::is_class_expression(ast, n);
+                self.enter_local_scope(ast, n)?;
+                if is_class_expression {
+                    self.traverse_local_node(ast, class_name, Some(n))?;
+                }
+                self.traverse_local_node(ast, body, Some(n))?;
+                self.exit_local_scope();
+                return Ok(());
+            }
+            _ => {}
+        }
+        if NodeUtil::creates_block_scope(ast, n) {
+            if !subtree_has_jscomp_name(ast, n) {
+                return Ok(());
+            }
+            self.enter_local_scope(ast, n)?;
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                self.traverse_local_node(ast, c, Some(n))?;
+                child = c.get_next(ast);
+            }
+            self.exit_local_scope();
+            return Ok(());
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            self.traverse_global_subtree(ast, c)?;
+            child = c.get_next(ast);
+        }
+        Ok(())
+    }
+
+    fn traverse_function(
+        &mut self,
+        ast: &Ast,
+        n: NodeId,
+        parent: Option<NodeId>,
+    ) -> Result<(), ()> {
+        let fn_name = n.get_first_child(ast).unwrap();
+        let is_function_declaration = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+        if is_function_declaration && !self.scope_context_stack.is_empty() {
+            self.traverse_local_node(ast, fn_name, Some(n))?;
+        }
+        self.enter_local_scope(ast, n)?;
+        if !is_function_declaration {
+            self.traverse_local_node(ast, fn_name, Some(n))?;
+        }
+        let args = fn_name.get_next(ast).unwrap();
+        let body = args.get_next(ast).unwrap();
+        self.traverse_local_node(ast, args, Some(n))?;
+        self.traverse_local_node(ast, body, Some(n))?;
+        self.exit_local_scope();
+        Ok(())
+    }
+
+    fn traverse_local_node(
+        &mut self,
+        ast: &Ast,
+        n: NodeId,
+        parent: Option<NodeId>,
+    ) -> Result<(), ()> {
+        match n.get_token(ast) {
+            Token::MODULE_BODY | Token::IMPORT | Token::EXPORT => return Err(()),
+            Token::FUNCTION => {
+                return self.traverse_function(ast, n, parent);
+            }
+            Token::CLASS => {
+                let class_name = n.get_first_child(ast).unwrap();
+                let extends_clause = class_name.get_next(ast).unwrap();
+                let body = extends_clause.get_next(ast).unwrap();
+                let is_class_expression = NodeUtil::is_class_expression(ast, n);
+                self.traverse_local_node(ast, extends_clause, Some(n))?;
+                if !is_class_expression {
+                    self.traverse_local_node(ast, class_name, Some(n))?;
+                }
+                self.enter_local_scope(ast, n)?;
+                if is_class_expression {
+                    self.traverse_local_node(ast, class_name, Some(n))?;
+                }
+                self.traverse_local_node(ast, body, Some(n))?;
+                self.exit_local_scope();
+                return Ok(());
+            }
+            Token::CLASS_MEMBERS => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                        self.traverse_local_node(ast, c.get_first_child(ast).unwrap(), Some(c))?;
+                    }
+                    child = c.get_next(ast);
+                }
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    match c.get_token(ast) {
+                        Token::COMPUTED_PROP => {
+                            self.traverse_local_node(ast, c.get_last_child(ast).unwrap(), Some(c))?;
+                        }
+                        Token::COMPUTED_FIELD_DEF => {
+                            self.enter_local_scope(ast, c)?;
+                            if c.has_two_children(ast) {
+                                self.traverse_local_node(
+                                    ast,
+                                    c.get_last_child(ast).unwrap(),
+                                    Some(c),
+                                )?;
+                            }
+                            self.exit_local_scope();
+                        }
+                        Token::MEMBER_FIELD_DEF => {
+                            self.enter_local_scope(ast, c)?;
+                            let mut fchild = c.get_first_child(ast);
+                            while let Some(fc) = fchild {
+                                self.traverse_local_node(ast, fc, Some(c))?;
+                                fchild = fc.get_next(ast);
+                            }
+                            self.exit_local_scope();
+                        }
+                        _ => {
+                            self.traverse_local_node(ast, c, Some(n))?;
+                        }
+                    }
+                    child = c.get_next(ast);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let creates_block = NodeUtil::creates_block_scope(ast, n);
+        if creates_block {
+            self.enter_local_scope(ast, n)?;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            self.traverse_local_node(ast, c, Some(n))?;
+            child = c.get_next(ast);
+        }
+        if creates_block {
+            self.exit_local_scope();
+        }
+
+        if NodeUtil::is_reference_name(ast, n) || n.is_import_star(ast) {
+            let name = n.get_string_ref(ast);
+            let variable_info = self.get_or_create_current_variable_info(name);
+            self.variable_infos[variable_info.0].add_reference_node(n);
+            self.scope_context_stack
+                .last_mut()
+                .unwrap()
+                .referenced_variables
+                .insert(variable_info);
+        }
+        Ok(())
+    }
+
+    fn enter_local_scope(&mut self, ast: &Ast, root: NodeId) -> Result<(), ()> {
+        let scope_depth = self.scope_context_stack.len() as i32 + 1;
+        let is_function_scope = root.is_function(ast);
+        let is_function_block_scope = root.is_block(ast) && NodeUtil::is_function_block(ast, root);
+        let parent_params: Option<&LookupSet<JsString>> = if is_function_block_scope {
+            self.scope_context_stack
+                .last()
+                .and_then(|p| p.param_names.as_ref())
+        } else {
+            None
+        };
+
+        let mut seen: LookupSet<JsString> = LookupSet::default();
+        let mut declared_names: Vec<JsString> = Vec::new();
+        let mut param_names: Option<LookupSet<JsString>> = if is_function_scope {
+            Some(LookupSet::default())
+        } else {
+            None
+        };
+
+        let mut declare = |node: NodeId, is_param: bool| {
+            let name = node.get_string_ref(ast);
+            if seen.contains(name) {
+                return;
+            }
+            if is_function_block_scope && parent_params.is_some_and(|pp| pp.contains(name)) {
+                return;
+            }
+            if (is_function_scope || is_function_block_scope)
+                && *name == MakeDeclaredNamesUnique::ARGUMENTS
+            {
+                return;
+            }
+            let owned = name.clone();
+            seen.insert(owned.clone());
+            if is_param && let Some(pp) = &mut param_names {
+                pp.insert(owned.clone());
+            }
+            declared_names.push(owned);
+        };
+
+        match root.get_token(ast) {
+            Token::FUNCTION => {
+                let fn_name_node = root.get_first_child(ast).unwrap();
+                let args = fn_name_node.get_next(ast).unwrap();
+                visit_lhs_nodes_ro(ast, args, &mut |lhs| declare(lhs, true));
+                if !fn_name_node.get_string_ref(ast).is_empty()
+                    && NodeUtil::is_function_expression(ast, root)
+                {
+                    declare(fn_name_node, false);
+                }
+            }
+            Token::CLASS => {
+                let class_name_node = root.get_first_child(ast).unwrap();
+                if !class_name_node.is_empty(ast) && NodeUtil::is_class_expression(ast, root) {
+                    declare(class_name_node, false);
+                }
+            }
+            Token::BLOCK => {
+                let hoist = is_function_block_scope || NodeUtil::is_class_static_block(ast, root);
+                scan_vars_local(ast, root, root, hoist, true, &mut |lhs| declare(lhs, false))?;
+            }
+            Token::FOR
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::FOR_IN
+            | Token::SWITCH_BODY => {
+                scan_vars_local(ast, root, root, false, true, &mut |lhs| declare(lhs, false))?;
+            }
+            Token::COMPUTED_FIELD_DEF | Token::MEMBER_FIELD_DEF => {}
+            _ => return Err(()),
+        }
+
+        let mut declared_variable_infos = Vec::with_capacity(declared_names.len());
+        let mut has_renamable_declared = false;
+        for current_name in declared_names {
+            let index_of_separator = ContextualRenameInverter::index_of_separator(&current_name);
+            let renaming_info = if index_of_separator > 0 {
+                has_renamable_declared = true;
+                let inverted_name = current_name.substring(0, index_of_separator as usize);
+                Some(RenamingInfo::new(current_name.clone(), inverted_name))
+            } else {
+                None
+            };
+            let id =
+                self.new_variable_info(LocalVariableInfo::Declared(LocalDeclaredVariableInfo {
+                    scope_depth,
+                    name: current_name,
+                    renaming_info,
+                }));
+            declared_variable_infos.push(id);
+            self.push_var_info_on_stack(id);
+        }
+
+        self.scope_context_stack.push(LocalScopeContext {
+            scope_depth,
+            declared_variable_infos,
+            has_renamable_declared,
+            referenced_variables: IndexSet::default(),
+            param_names,
+        });
+        Ok(())
+    }
+
+    fn exit_local_scope(&mut self) {
+        let scope_context = self.scope_context_stack.pop().unwrap();
+        for &referenced_variable in &scope_context.referenced_variables {
+            scope_context.record_potential_conflicts(
+                &self.scope_context_stack,
+                &mut self.variable_infos,
+                referenced_variable,
+            );
+        }
+        for &declared_variable_info in &scope_context.declared_variable_infos {
+            let variable_name = self.variable_infos[declared_variable_info.0]
+                .get_name()
+                .clone();
+            let old_stack_top = self
+                .variables_stacked_by_name
+                .pop_variable_info(&variable_name);
+            debug_assert_eq!(old_stack_top, declared_variable_info);
+            self.try_to_invert_local(declared_variable_info);
+        }
+        if self.scope_context_stack.is_empty() {
+            self.variables_stacked_by_name.clear();
+            self.variable_infos.clear();
+        }
+    }
+
+    fn try_to_invert_local(&mut self, id: VariableInfoId) {
+        let LocalVariableInfo::Declared(declared) = &self.variable_infos[id.0] else {
+            unreachable!();
+        };
+        let Some(renaming_info) = &declared.renaming_info else {
+            return;
+        };
+        let mut disallowed_names: LookupSet<&JsString> =
+            LookupSet::with_capacity(renaming_info.potential_shadow_variables.len());
+        for &potential_shadow_variable in &renaming_info.potential_shadow_variables {
+            let potential_shadow_name = self.variable_infos[potential_shadow_variable.0].get_name();
+            disallowed_names.insert(potential_shadow_name);
+        }
+        let mut new_name = renaming_info.preferred_name.clone();
+        if renaming_info.preferred_name == MakeDeclaredNamesUnique::ARGUMENTS
+            || disallowed_names.contains(&renaming_info.preferred_name)
+        {
+            let base_name = renaming_info
+                .preferred_name
+                .concat(&ContextualRenamer::UNIQUE_ID_SEPARATOR.into());
+            let mut i: i32 = 0;
+            loop {
+                new_name = base_name.concat(&JsString::from(i.to_string()));
+                i += 1;
+                if new_name != MakeDeclaredNamesUnique::ARGUMENTS
+                    && !disallowed_names.contains(&new_name)
+                {
+                    break;
+                }
+            }
+        }
+        let changed = new_name != renaming_info.current_name;
+        drop(disallowed_names);
+        let LocalVariableInfo::Declared(declared) = &mut self.variable_infos[id.0] else {
+            unreachable!();
+        };
+        if changed {
+            let nodes =
+                std::mem::take(&mut declared.renaming_info.as_mut().unwrap().reference_nodes);
+            self.pending_renames.push((nodes, new_name.clone()));
+            declared.name = new_name;
+        }
+        declared.renaming_info = None;
+    }
+}
+
+fn scan_vars_local(
+    ast: &Ast,
+    n: NodeId,
+    scope_root: NodeId,
+    hoist_scope: bool,
+    block_scope: bool,
+    declare: &mut impl FnMut(NodeId),
+) -> Result<(), ()> {
+    match n.get_token(ast) {
+        Token::VAR => {
+            if hoist_scope {
+                visit_lhs_nodes_ro(ast, n, declare);
+            }
+            return Ok(());
+        }
+        Token::LET | Token::CONST => {
+            if block_scope {
+                visit_lhs_nodes_ro(ast, n, declare);
+            }
+            return Ok(());
+        }
+        Token::IMPORT | Token::EXPORT | Token::MODULE_BODY => return Err(()),
+        Token::FUNCTION => {
+            if NodeUtil::is_function_expression(ast, n) || !block_scope {
+                return Ok(());
+            }
+            let fn_name_node = n.get_first_child(ast).unwrap();
+            if !fn_name_node.get_string_ref(ast).is_empty() {
+                declare(fn_name_node);
+            }
+            return Ok(());
+        }
+        Token::CLASS => {
+            if NodeUtil::is_class_expression(ast, n) || !block_scope {
+                return Ok(());
+            }
+            let class_name_node = n.get_first_child(ast).unwrap();
+            if !class_name_node.get_string_ref(ast).is_empty() {
+                declare(class_name_node);
+            }
+            return Ok(());
+        }
+        Token::CATCH => {
+            if block_scope {
+                visit_lhs_nodes_ro(ast, n, declare);
+            }
+            let block = n.get_second_child(ast).unwrap();
+            return scan_vars_local(ast, block, scope_root, hoist_scope, block_scope, declare);
+        }
+        _ => {}
+    }
+    let is_block_start = block_scope && n == scope_root;
+    let entering_new_block = !is_block_start && NodeUtil::creates_block_scope(ast, n);
+    if entering_new_block && !hoist_scope {
+        return Ok(());
+    }
+    if NodeUtil::is_shallow_statement_tree(ast, Some(n)) {
+        let mut child = n.get_first_child(ast);
+        while let Some(current) = child {
+            scan_vars_local(
+                ast,
+                current,
+                scope_root,
+                hoist_scope,
+                if entering_new_block {
+                    false
+                } else {
+                    block_scope
+                },
+                declare,
+            )?;
+            child = current.get_next(ast);
+        }
+    }
+    Ok(())
 }

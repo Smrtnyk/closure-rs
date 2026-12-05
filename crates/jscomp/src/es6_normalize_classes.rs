@@ -3252,8 +3252,7 @@ impl Es6NormalizeClasses {
 
     // port: Es6NormalizeClasses#maybeUpdateClassSelfRef
     fn maybe_update_class_self_ref(&mut self, t: &mut NodeTraversal<'_>, name_node: NodeId) {
-        for i in 0..self.class_stack.len() {
-            let klass = &self.class_stack[i];
+        for klass in &self.class_stack {
             let Some(binding_identifier) = klass.binding_identifier else {
                 continue;
             };
@@ -3283,9 +3282,7 @@ impl Es6NormalizeClasses {
                 continue;
             }
 
-            let new_name_node = self.class_stack[i]
-                .create_new_name_reference_node(t)
-                .srcref(t, name_node);
+            let new_name_node = klass.create_new_name_reference_node(t).srcref(t, name_node);
             name_node.replace_with(t, new_name_node);
             t.get_compiler()
                 .report_change_to_enclosing_scope(new_name_node);

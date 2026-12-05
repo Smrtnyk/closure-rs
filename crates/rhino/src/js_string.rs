@@ -154,16 +154,16 @@ impl JsString {
         const P2: i32 = 31 * 31;
         const P3: i32 = P2 * 31;
         const P4: i32 = P3 * 31;
-        let mut blocks = units.chunks_exact(16);
+        let (blocks, rem) = units.as_chunks::<16>();
         let mut h = 0i32;
-        for block in &mut blocks {
+        for block in blocks {
             let dot = block.iter().zip(POW).fold(0i32, |sum, (&u, p)| {
                 sum.wrapping_add(i32::from(u).wrapping_mul(p))
             });
             h = h.wrapping_mul(P16).wrapping_add(dot);
         }
-        let mut chunks = blocks.remainder().chunks_exact(4);
-        for c in &mut chunks {
+        let (chunks, tail) = rem.as_chunks::<4>();
+        for c in chunks {
             h = h
                 .wrapping_mul(P4)
                 .wrapping_add(i32::from(c[0]).wrapping_mul(P3))
@@ -171,9 +171,7 @@ impl JsString {
                 .wrapping_add(i32::from(c[2]).wrapping_mul(31))
                 .wrapping_add(i32::from(c[3]));
         }
-        chunks
-            .remainder()
-            .iter()
+        tail.iter()
             .fold(h, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(*c))) as u32
     }
     /// Rust-only: whether the string pool made this string.
@@ -412,16 +410,12 @@ fn find_units(hay: &[u16], needle: &[u16]) -> Option<usize> {
     let last_start = hay.len().checked_sub(needle.len())?;
     let mut i = 0;
     while i <= last_start {
-        match hay[i..=last_start].iter().position(|u| *u == first) {
-            None => return None,
-            Some(off) => {
-                let at = i + off;
-                if hay[at + 1..at + needle.len()] == *rest {
-                    return Some(at);
-                }
-                i = at + 1;
-            }
+        let off = hay[i..=last_start].iter().position(|u| *u == first)?;
+        let at = i + off;
+        if hay[at + 1..at + needle.len()] == *rest {
+            return Some(at);
         }
+        i = at + 1;
     }
     None
 }

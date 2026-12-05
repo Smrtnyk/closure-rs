@@ -19,19 +19,27 @@
 //! Port of LiteralExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+// Rust-only (performance divergence): literals share `ParseTree::location` and slice raw text
+// from `SourceFile`, so no `Token` entry or `JsString` is stored in the arena.
+#[derive(Clone, Copy, Debug)]
 pub struct LiteralExpressionTree {
-    pub literal_token: Token,
+    pub literal_type: TokenType,
+    pub has_unescaped_unicode_sep: bool,
+    pub has_numeric_separator: bool,
 }
 
 impl LiteralExpressionTree {
     // port: LiteralExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, literal_token: Token) -> Tree {
-        ParseTree::new(
-            ParseTreeType::LITERAL_EXPRESSION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, literal_token: Token) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::LiteralExpressionTree(Box::new(Self { literal_token })),
+            ParseTreeData::LiteralExpressionTree(Self {
+                literal_type: literal_token.type_,
+                has_unescaped_unicode_sep: literal_token
+                    .has_unescaped_unicode_line_or_paragraph_separator(),
+                has_numeric_separator: literal_token.has_numeric_separator(),
+            }),
         )
     }
 }

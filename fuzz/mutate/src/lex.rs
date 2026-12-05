@@ -263,8 +263,7 @@ impl Lexer<'_> {
         let b = self.b;
         let start = self.i;
         let c = b[self.i];
-        let kind;
-        if c == b'\'' || c == b'"' {
+        let kind = if c == b'\'' || c == b'"' {
             self.i += 1;
             loop {
                 if self.i >= b.len() || b[self.i] == b'\n' || b[self.i] == b'\r' {
@@ -287,29 +286,29 @@ impl Lexer<'_> {
                 self.i += 1;
             }
             self.i = self.i.min(b.len());
-            kind = Kind::Str;
+            Kind::Str
         } else if c == b'`' {
             self.template();
-            kind = Kind::Template;
+            Kind::Template
         } else if c.is_ascii_digit()
             || (c == b'.' && b.get(self.i + 1).is_some_and(|d| d.is_ascii_digit()))
         {
-            kind = self.number();
+            self.number()
         } else if ident_start(c) {
             self.ident();
             let t = &self.src[start..self.i];
-            kind = if is_reserved(t) {
+            if is_reserved(t) {
                 Kind::Keyword
             } else {
                 Kind::Ident
-            };
+            }
         } else if c == b'#' && b.get(self.i + 1).is_some_and(|&d| ident_start(d)) {
             self.i += 1;
             self.ident();
-            kind = Kind::Private;
+            Kind::Private
         } else if c == b'/' && !self.prev_ends_expr() {
             self.regex();
-            kind = Kind::Regex;
+            Kind::Regex
         } else {
             let rest = &self.src[self.i..];
             let p = PUNCTS.iter().find(|p| rest.starts_with(**p)).filter(|p| {
@@ -318,8 +317,8 @@ impl Lexer<'_> {
             });
             self.i += p.map(|p| p.len()).unwrap_or(1);
             self.bump_boundary();
-            kind = Kind::Punct;
-        }
+            Kind::Punct
+        };
         self.toks.push(Tok {
             start,
             end: self.i,

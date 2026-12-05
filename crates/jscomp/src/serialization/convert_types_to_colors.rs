@@ -25,7 +25,8 @@ use super::string_pool::StringPool;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::{IndexMap, LookupMap};
+use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jsdoc_info::{JSDocInfo, OptimizationTagsKey};
 use closure_rhino::jstype::TypeId;
 use closure_rhino::node::{Ast, NodeId};
@@ -61,7 +62,7 @@ struct RemoveTypes;
 impl RemoveTypes {
     // port: ConvertTypesToColors.RemoveTypes#visit
     #[inline]
-    fn visit_node(ast: &mut Ast, n: NodeId, jsdoc_cache: &mut IndexMap<u32, Arc<JSDocInfo>>) {
+    fn visit_node(ast: &mut Ast, n: NodeId, jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>) {
         use closure_rhino::node::Prop;
         const TYPE_DECL_MASK: u64 = (1 << Prop::TYPE_BEFORE_CAST as u8)
             | (1 << Prop::DECLARED_TYPE_EXPR as u8)
@@ -111,7 +112,7 @@ impl RemoveTypes {
     /// `NodeTraversal`, skipping nodes with no types, type-declaration props, or JSDoc via one
     /// dense bitmask check when the arena is untyped.
     fn traverse(ast: &mut Ast, n: NodeId) {
-        let mut jsdoc_cache = IndexMap::default();
+        let mut jsdoc_cache = LookupMap::default();
         if ast.has_types() {
             Self::traverse_with_cache(ast, n, &mut jsdoc_cache);
         } else {
@@ -122,7 +123,7 @@ impl RemoveTypes {
     fn traverse_untyped_with_cache(
         ast: &mut Ast,
         n: NodeId,
-        jsdoc_cache: &mut IndexMap<u32, Arc<JSDocInfo>>,
+        jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
     ) {
         use closure_rhino::node::Prop;
         const RELEVANT_MASK: u64 = (1 << Prop::JSDOC_INFO as u8)
@@ -143,7 +144,7 @@ impl RemoveTypes {
     fn traverse_with_cache(
         ast: &mut Ast,
         n: NodeId,
-        jsdoc_cache: &mut IndexMap<u32, Arc<JSDocInfo>>,
+        jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
     ) {
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
@@ -172,17 +173,28 @@ static COLOR_SLOT_MEMO: std::sync::LazyLock<MemoMode> =
         },
     );
 
+/// Rust-only (performance divergence): `CLOSURE_RS_DIRECT_COLOR_POOL=off|verify` controls direct
+/// in-memory `JSType -> Color` lowering without intermediate `TypePool` protobuf serialization.
+static DIRECT_COLOR_POOL: std::sync::LazyLock<MemoMode> =
+    std::sync::LazyLock::new(
+        || match std::env::var("CLOSURE_RS_DIRECT_COLOR_POOL").as_deref() {
+            Ok("off") => MemoMode::Off,
+            Ok("verify") => MemoMode::Verify,
+            _ => MemoMode::On,
+        },
+    );
+
 /// port: ConvertTypesToColors.RemoveTypesAndApplyColors
 struct RemoveTypesAndApplyColors {
     // TypeId is an index in this compiler's type registry. Resolve the immutable shard
     // once per observed type, including colors shared by many nodes.
-    colors: Vec<Option<closure_rhino::jscomp_colors::color::Color>>,
+    colors: Vec<Option<Color>>,
     /// Rust-only (performance divergence): the node color slot of each type's color once a node
     /// got it (`Ast::color_slot_of`), so later nodes of the type skip finding the slot by the
     /// color's address. `CLOSURE_RS_COLOR_SLOT_MEMO=off` finds it every time, `=verify` finds it
     /// on a hit too and compares.
     slots: Vec<Option<u32>>,
-    jsdoc_cache: IndexMap<u32, Arc<JSDocInfo>>,
+    jsdoc_cache: LookupMap<u32, Arc<JSDocInfo>>,
 }
 
 impl RemoveTypesAndApplyColors {
@@ -196,10 +208,14 @@ impl RemoveTypesAndApplyColors {
         for (id, &pointer) in pointers {
             colors[id.0 as usize] = Some(shard.get_color(pointer));
         }
+        Self::from_colors(colors)
+    }
+
+    fn from_colors(colors: Vec<Option<Color>>) -> Self {
         Self {
             slots: vec![None; colors.len()],
             colors,
-            jsdoc_cache: IndexMap::default(),
+            jsdoc_cache: LookupMap::default(),
         }
     }
 
@@ -279,6 +295,52 @@ impl CompilerPass for ConvertTypesToColors {
             return;
         }
 
+        let direct_mode = *DIRECT_COLOR_POOL;
+        if direct_mode != MemoMode::Off && !compiler.is_debug_logging_enabled() {
+            let mut color_pool_builder = ColorPool::builder();
+            compiler.init_runtime_library_typed_asts(Some(&mut color_pool_builder));
+
+            if direct_mode == MemoMode::Verify {
+                let mut ref_builder = color_pool_builder.clone_registered_shards_for_verify();
+                let (direct_pool, direct_colors, (type_pool, color_ids, strings, seen_pointers)) =
+                    SerializeTypesToPointers::gather_and_lower_direct_with_verify(
+                        compiler,
+                        externs_and_js_root,
+                        self.serialization_options.clone(),
+                        &mut color_pool_builder,
+                    );
+                let ref_shard = ref_builder.add_optimization_shard(type_pool, color_ids, strings);
+                let ref_pool = ref_builder.build();
+                verify_direct_matches_reference(
+                    &direct_pool,
+                    &direct_colors,
+                    &ref_pool,
+                    &ref_shard,
+                    &seen_pointers,
+                );
+
+                let mut callback = RemoveTypesAndApplyColors::from_colors(direct_colors);
+                callback.traverse(compiler, externs_and_js_root);
+
+                compiler.clear_js_type_registry();
+                compiler.set_color_registry(Arc::clone(direct_pool.get_registry()));
+                return;
+            }
+
+            let (color_pool, colors) = SerializeTypesToPointers::gather_and_lower_direct(
+                compiler,
+                externs_and_js_root,
+                self.serialization_options.clone(),
+                &mut color_pool_builder,
+            );
+            let mut callback = RemoveTypesAndApplyColors::from_colors(colors);
+            callback.traverse(compiler, externs_and_js_root);
+
+            compiler.clear_js_type_registry();
+            compiler.set_color_registry(Arc::clone(color_pool.get_registry()));
+            return;
+        }
+
         let string_pool_builder = Rc::new(RefCell::new(StringPool::builder()));
         let mut serialize_jstypes = SerializeTypesToPointers::create(
             compiler,
@@ -303,5 +365,86 @@ impl CompilerPass for ConvertTypesToColors {
 
         compiler.clear_js_type_registry();
         compiler.set_color_registry(Arc::clone(color_pool.get_registry()));
+    }
+}
+
+/// Rust-only: asserts exact equivalence (including `IndexMap`/`IndexSet` element order) between
+/// direct single-shard lowering and the reference `TypePool` protobuf round-trip.
+fn verify_direct_matches_reference(
+    direct_pool: &ColorPool,
+    direct_colors: &[Option<Color>],
+    ref_pool: &ColorPool,
+    ref_shard: &ShardView,
+    seen_pointers: &[i32],
+) {
+    let assert_color_exact = |a: &Color, b: &Color, ctx: &str| {
+        assert_eq!(
+            a, b,
+            "CLOSURE_RS_DIRECT_COLOR_POOL=verify: Color eq mismatch ({ctx})"
+        );
+        assert_eq!(
+            a.get_own_properties().iter().collect::<Vec<_>>(),
+            b.get_own_properties().iter().collect::<Vec<_>>(),
+            "CLOSURE_RS_DIRECT_COLOR_POOL=verify: own_properties order mismatch ({ctx})"
+        );
+        assert_eq!(
+            a.get_prototypes().iter().collect::<Vec<_>>(),
+            b.get_prototypes().iter().collect::<Vec<_>>(),
+            "CLOSURE_RS_DIRECT_COLOR_POOL=verify: prototypes order mismatch ({ctx})"
+        );
+        assert_eq!(
+            a.get_instance_colors().iter().collect::<Vec<_>>(),
+            b.get_instance_colors().iter().collect::<Vec<_>>(),
+            "CLOSURE_RS_DIRECT_COLOR_POOL=verify: instance_colors order mismatch ({ctx})"
+        );
+        assert_eq!(
+            a.get_union_elements().iter().collect::<Vec<_>>(),
+            b.get_union_elements().iter().collect::<Vec<_>>(),
+            "CLOSURE_RS_DIRECT_COLOR_POOL=verify: union_elements order mismatch ({ctx})"
+        );
+    };
+
+    let (d_native, d_graph) = direct_pool.get_registry().replay_fields();
+    let (r_native, r_graph) = ref_pool.get_registry().replay_fields();
+    assert_eq!(
+        d_native.keys().collect::<Vec<_>>(),
+        r_native.keys().collect::<Vec<_>>(),
+        "CLOSURE_RS_DIRECT_COLOR_POOL=verify: native_colors key order mismatch"
+    );
+    for (id, dc) in d_native {
+        assert_color_exact(dc, &r_native[id], "native_color");
+    }
+    assert_eq!(
+        d_graph.len(),
+        r_graph.len(),
+        "CLOSURE_RS_DIRECT_COLOR_POOL=verify: disambiguation graph len mismatch"
+    );
+    for ((dk, dv), (rk, rv)) in d_graph.iter().zip(r_graph.iter()) {
+        assert_color_exact(dk, rk, "disambiguation_graph key");
+        assert_eq!(
+            dv.iter().collect::<Vec<_>>(),
+            rv.iter().collect::<Vec<_>>(),
+            "CLOSURE_RS_DIRECT_COLOR_POOL=verify: disambiguation_graph value order mismatch"
+        );
+    }
+    assert_eq!(
+        direct_pool
+            .get_registry()
+            .get_mismatch_locations_for_debugging(),
+        ref_pool
+            .get_registry()
+            .get_mismatch_locations_for_debugging(),
+        "CLOSURE_RS_DIRECT_COLOR_POOL=verify: mismatch_locations mismatch"
+    );
+    for (idx, &ptr) in seen_pointers.iter().enumerate() {
+        if ptr < 0 {
+            continue;
+        }
+        let rc = ref_shard.get_color(ptr);
+        let dc = direct_colors
+            .get(idx)
+            .and_then(Option::as_ref)
+            .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing direct color for TypeId");
+        assert_color_exact(dc, &rc, "ast TypeId");
     }
 }

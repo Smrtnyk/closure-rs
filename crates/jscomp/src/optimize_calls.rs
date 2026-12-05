@@ -28,7 +28,7 @@ use crate::node_util::NodeUtil;
 use crate::parallel_parse::parallel_thread_count;
 use crate::scope::ScopeId;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -627,7 +627,7 @@ struct ReferenceMapBuilder<'a> {
     ast: &'a Ast,
     coding_convention: &'a dyn CodingConvention,
     extern_props: &'a IndexSet<JsString>,
-    global_names: &'a IndexSet<JsString>,
+    global_names: &'a LookupSet<JsString>,
     global_name_bloom: [u64; 64],
     consider_externs: bool,
     current_script: Option<NodeId>,
@@ -696,11 +696,168 @@ impl GroupedRefs {
     }
 }
 
+const SUB_IIFE_SPLIT_CHARS: usize = 16_000;
+const SUB_IIFE_CHUNK_CHARS: usize = 24_000;
+const SUB_IIFE_CHUNK_STMTS: usize = 48;
+
+/// Rust-only (performance divergence): a unit of AST nodes walked together in `OptimizeCalls`
+/// (a chunk of consecutive top-level script statements, a body-statement chunk of a split giant
+/// top-level IIFE / UMD factory, or a whole script/root).
+struct OptCallUnit {
+    script: Option<NodeId>,
+    parent: Option<NodeId>,
+    nodes: Vec<NodeId>,
+}
+
+fn is_splittable_iife_function(ast: &Ast, f: NodeId) -> bool {
+    if (f.get_length(ast).max(0) as usize) < SUB_IIFE_SPLIT_CHARS {
+        return false;
+    }
+    let Some(body) = f.get_last_child(ast) else {
+        return false;
+    };
+    if !body.is_block(ast) || body.is_synthetic_block(ast) {
+        return false;
+    }
+    body.get_first_child(ast)
+        .and_then(|c| c.get_next(ast))
+        .and_then(|c| c.get_next(ast))
+        .and_then(|c| c.get_next(ast))
+        .is_some()
+}
+
+fn push_split_iife_function(ast: &Ast, script: NodeId, f: NodeId, units: &mut Vec<OptCallUnit>) {
+    let fn_name = f.get_first_child(ast).unwrap();
+    let params = fn_name.get_next(ast).unwrap();
+    let body = params.get_next(ast).unwrap();
+    units.push(OptCallUnit {
+        script: Some(script),
+        parent: Some(f),
+        nodes: vec![fn_name, params],
+    });
+    let mut chunk: Vec<NodeId> = Vec::new();
+    let mut chunk_chars = 0usize;
+    let mut st = body.get_first_child(ast);
+    while let Some(stmt) = st {
+        let len = stmt.get_length(ast).max(0) as usize;
+        if !chunk.is_empty()
+            && (chunk.len() >= SUB_IIFE_CHUNK_STMTS || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
+        {
+            units.push(OptCallUnit {
+                script: Some(script),
+                parent: Some(body),
+                nodes: std::mem::take(&mut chunk),
+            });
+            chunk_chars = 0;
+        }
+        chunk.push(stmt);
+        chunk_chars += len;
+        if chunk_chars >= SUB_IIFE_CHUNK_CHARS {
+            units.push(OptCallUnit {
+                script: Some(script),
+                parent: Some(body),
+                nodes: std::mem::take(&mut chunk),
+            });
+            chunk_chars = 0;
+        }
+        st = stmt.get_next(ast);
+    }
+    if !chunk.is_empty() {
+        units.push(OptCallUnit {
+            script: Some(script),
+            parent: Some(body),
+            nodes: chunk,
+        });
+    }
+}
+
+fn try_push_split_top_level_iife(
+    ast: &Ast,
+    coding_convention: &dyn CodingConvention,
+    script: NodeId,
+    stmt: NodeId,
+    units: &mut Vec<OptCallUnit>,
+) -> bool {
+    if !stmt.is_expr_result(ast) {
+        return false;
+    }
+    let Some(mut cur) = stmt.get_first_child(ast) else {
+        return false;
+    };
+    for _ in 0..3 {
+        match cur.get_token(ast) {
+            Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
+                let Some(child) = cur.get_first_child(ast) else {
+                    return false;
+                };
+                cur = child;
+            }
+            Token::CALL | Token::OPTCHAIN_CALL => break,
+            _ => return false,
+        }
+    }
+    if !cur.is_call(ast) && !cur.is_opt_chain_call(ast) {
+        return false;
+    }
+    let Some(callee) = cur.get_first_child(ast) else {
+        return false;
+    };
+    // Keep property-rename calls intact so `visit(CALL)` sees them.
+    if cur.is_call(ast) && coding_convention.is_property_rename_function(ast, callee) {
+        return false;
+    }
+    // Only split direct `FUNCTION` callees (not `GETPROP(fn, "call")`, whose `visit(GETPROP)`
+    // records `"call"`) or giant `FUNCTION` arguments (e.g. UMD factories).
+    let split_callee = callee.is_function(ast) && is_splittable_iife_function(ast, callee);
+    let mut any_split_arg = false;
+    if !split_callee {
+        let mut arg = callee.get_next(ast);
+        while let Some(a) = arg {
+            if a.is_function(ast) && is_splittable_iife_function(ast, a) {
+                any_split_arg = true;
+                break;
+            }
+            arg = a.get_next(ast);
+        }
+    }
+    if !split_callee && !any_split_arg {
+        return false;
+    }
+    if split_callee {
+        push_split_iife_function(ast, script, callee, units);
+    } else {
+        units.push(OptCallUnit {
+            script: Some(script),
+            parent: Some(cur),
+            nodes: vec![callee],
+        });
+    }
+    let mut arg = callee.get_next(ast);
+    while let Some(a) = arg {
+        if a.is_function(ast) && is_splittable_iife_function(ast, a) {
+            push_split_iife_function(ast, script, a, units);
+        } else {
+            units.push(OptCallUnit {
+                script: Some(script),
+                parent: Some(cur),
+                nodes: vec![a],
+            });
+        }
+        arg = a.get_next(ast);
+    }
+    true
+}
+
 #[derive(Default, PartialEq)]
 struct UnitReferences {
     /// The unit's script argument of the walk.
     script: Option<NodeId>,
-    /// The unit and every function in it, with the change stamp of each
+    /// The parent of the unit's root nodes when recorded.
+    parent: Option<NodeId>,
+    /// For multi-node chunks (`nodes.len() > 1`), `nodes[1..]` so insertions/removals/reorderings
+    /// invalidate the chunk.
+    extra_nodes: Option<Box<[NodeId]>>,
+    /// The unit root nodes and every function in them, with the change stamp of each
     /// (`SyntacticScopeCache::cached_subtree_stamp`): a change anywhere in the unit advances one
     /// of them (a function is a change scope of its own; a function added later changes the
     /// change scope it is added to).
@@ -745,10 +902,39 @@ fn add_references_sized(
     }
 }
 
+/// Appends a pre-built bucket's `(JsString, Vec<NodeId>)` entries into `dest` in exact order,
+/// sizing newly inserted vectors from `previous` to avoid repeated reallocations.
+fn merge_bucket_map(
+    dest: &mut IndexMap<JsString, Vec<NodeId>>,
+    previous: Option<&IndexMap<JsString, Vec<NodeId>>>,
+    bucket: IndexMap<JsString, Vec<NodeId>>,
+) {
+    for (k, mut v) in bucket {
+        if let Some(existing) = dest.get_mut(&k) {
+            existing.extend_from_slice(&v);
+        } else {
+            if let Some(prev_len) = previous.and_then(|p| p.get(&k)).map(Vec::len)
+                && v.capacity() < prev_len
+            {
+                v.reserve(prev_len - v.len());
+            }
+            dest.insert(k, v);
+        }
+    }
+}
+
 impl UnitReferences {
     /// Whether nothing the walk of the unit read has changed since.
-    fn is_current(&self, compiler: &AbstractCompiler, script: Option<NodeId>) -> bool {
+    fn is_current(
+        &self,
+        compiler: &AbstractCompiler,
+        script: Option<NodeId>,
+        parent: Option<NodeId>,
+        extra_nodes: &[NodeId],
+    ) -> bool {
         self.script == script
+            && self.parent == parent
+            && self.extra_nodes.as_deref().unwrap_or(&[]) == extra_nodes
             && self.stamps.iter().all(|&(n, stamp)| {
                 crate::syntactic_scope_cache::SyntacticScopeCache::cached_subtree_stamp(compiler, n)
                     == stamp
@@ -783,7 +969,7 @@ impl ReferenceMapBuilder<'_> {
         let global_scope = SyntacticScopeCreator::new().create_scope(compiler, scope_root, None);
         references.global_scope = Some(global_scope);
 
-        let mut global_names = IndexSet::<JsString>::default();
+        let mut global_names = LookupSet::<JsString>::default();
         let mut global_name_bloom = [0u64; 64];
         for var in global_scope.get_var_iterable(compiler) {
             if consider_externs || !var.is_extern(compiler) {
@@ -795,36 +981,88 @@ impl ReferenceMapBuilder<'_> {
         }
         let extern_props = check_not_null!(compiler.get_extern_property_set_js().cloned());
 
-        // Collect ordered top-level units (scripts under `externs` and `root`, or the top-level
-        // statements of each non-module script) so multi-script, chunked and single-bundle
-        // compilations scan units in parallel while merging in exact AST order.
-        let mut units: Vec<(NodeId, Option<NodeId>)> = Vec::new();
-        for (is_externs, tree) in [(true, externs), (false, root)] {
-            if tree.is_root(compiler) {
-                let mut child = tree.get_first_child(compiler);
-                while let Some(c) = child {
-                    if !c.is_script(compiler) || consider_externs || !c.is_from_externs(compiler) {
-                        if !is_externs
-                            && c.is_script(compiler)
-                            && let Some(first) = c.get_first_child(compiler)
-                            && !first.is_module_body(compiler)
-                        {
-                            let mut st = Some(first);
-                            while let Some(s) = st {
-                                units.push((s, Some(c)));
-                                st = s.get_next(compiler);
+        // Collect ordered top-level units (scripts under `externs` and `root`, or chunked
+        // top-level statements and split giant top-level IIFE / UMD factory bodies of each
+        // non-module script) so multi-script, chunked and single-bundle compilations scan units in
+        // parallel while keeping edits localized across runs and merging in exact AST order.
+        let mut units: Vec<OptCallUnit> = Vec::new();
+        {
+            let ast: &Ast = &compiler.ast;
+            let coding_convention = compiler.get_coding_convention();
+            for (is_externs, tree) in [(true, externs), (false, root)] {
+                if tree.is_root(ast) {
+                    let mut child = tree.get_first_child(ast);
+                    while let Some(c) = child {
+                        if !c.is_script(ast) || consider_externs || !c.is_from_externs(ast) {
+                            if !is_externs
+                                && c.is_script(ast)
+                                && let Some(first) = c.get_first_child(ast)
+                                && !first.is_module_body(ast)
+                            {
+                                let mut chunk: Vec<NodeId> = Vec::new();
+                                let mut chunk_chars = 0usize;
+                                let flush_chunk =
+                                    |units: &mut Vec<OptCallUnit>,
+                                     chunk: &mut Vec<NodeId>,
+                                     chunk_chars: &mut usize| {
+                                        if !chunk.is_empty() {
+                                            units.push(OptCallUnit {
+                                                script: Some(c),
+                                                parent: Some(c),
+                                                nodes: std::mem::take(chunk),
+                                            });
+                                            *chunk_chars = 0;
+                                        }
+                                    };
+                                let mut st = Some(first);
+                                while let Some(s) = st {
+                                    let len = s.get_length(ast).max(0) as usize;
+                                    let before_len = units.len();
+                                    if try_push_split_top_level_iife(
+                                        ast,
+                                        coding_convention,
+                                        c,
+                                        s,
+                                        &mut units,
+                                    ) {
+                                        if !chunk.is_empty() {
+                                            let split_tail = units.split_off(before_len);
+                                            flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+                                            units.extend(split_tail);
+                                        }
+                                    } else {
+                                        if !chunk.is_empty()
+                                            && (chunk.len() >= SUB_IIFE_CHUNK_STMTS
+                                                || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
+                                        {
+                                            flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+                                        }
+                                        chunk.push(s);
+                                        chunk_chars += len;
+                                        if chunk_chars >= SUB_IIFE_CHUNK_CHARS {
+                                            flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+                                        }
+                                    }
+                                    st = s.get_next(ast);
+                                }
+                                flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+                            } else {
+                                units.push(OptCallUnit {
+                                    script: None,
+                                    parent: Some(tree),
+                                    nodes: vec![c],
+                                });
                             }
-                        } else {
-                            units.push((c, None));
                         }
+                        child = c.get_next(ast);
                     }
-                    child = c.get_next(compiler);
+                } else if !tree.is_script(ast) || consider_externs || !tree.is_from_externs(ast) {
+                    units.push(OptCallUnit {
+                        script: None,
+                        parent: tree.get_parent(ast),
+                        nodes: vec![tree],
+                    });
                 }
-            } else if !tree.is_script(compiler)
-                || consider_externs
-                || !tree.is_from_externs(compiler)
-            {
-                units.push((tree, None));
             }
         }
 
@@ -840,11 +1078,13 @@ impl ReferenceMapBuilder<'_> {
             return;
         }
 
-        let threads = if compiler.ast.node_count() >= 20_000 {
-            parallel_thread_count(units.len(), 2, 8)
-        } else {
-            1
-        };
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            units.len(),
+            2,
+            crate::parallel_parse::root_source_chars(&compiler.ast, root),
+            500_000,
+            8,
+        );
 
         if threads <= 1 {
             let err = {
@@ -866,11 +1106,13 @@ impl ReferenceMapBuilder<'_> {
                     rec_props: IndexMap::default(),
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    for &(unit, script) in &units {
-                        if script.is_some() {
-                            builder.current_script = script;
+                    for unit in &units {
+                        if unit.script.is_some() {
+                            builder.current_script = unit.script;
                         }
-                        builder.walk_node(unit, true);
+                        for &node in &unit.nodes {
+                            builder.walk_node(node, true);
+                        }
                     }
                 }));
                 references.names = builder.names;
@@ -894,7 +1136,7 @@ impl ReferenceMapBuilder<'_> {
 
         let num_buckets = (threads * 2).min(units.len());
         let bucket_size = units.len().div_ceil(num_buckets);
-        let slices: Vec<&[(NodeId, Option<NodeId>)]> = units.chunks(bucket_size).collect();
+        let slices: Vec<&[OptCallUnit]> = units.chunks(bucket_size).collect();
         type BucketMaps = (
             IndexMap<JsString, Vec<NodeId>>,
             IndexMap<JsString, Vec<NodeId>>,
@@ -928,11 +1170,13 @@ impl ReferenceMapBuilder<'_> {
                         rec_props: IndexMap::default(),
                     };
                     let res = catch_unwind(AssertUnwindSafe(|| {
-                        for &(unit, script) in *slice {
-                            if script.is_some() {
-                                builder.current_script = script;
+                        for unit in *slice {
+                            if unit.script.is_some() {
+                                builder.current_script = unit.script;
                             }
-                            builder.walk_node(unit, true);
+                            for &node in &unit.nodes {
+                                builder.walk_node(node, true);
+                            }
                         }
                     }));
                     let out = match res {
@@ -991,11 +1235,12 @@ impl ReferenceMapBuilder<'_> {
 
     /// Rust-only (performance divergence): `collect` with the references of unchanged units
     /// taken from `UnitReferenceCache`; the others are walked (on workers when there are many),
-    /// and all are merged in unit order, as one walk in order would add them.
+    /// and all are merged in exact unit order (in parallel across contiguous balanced slices when
+    /// large), as one walk in order would add them.
     fn collect_with_unit_cache(
         compiler: &mut AbstractCompiler,
-        units: &[(NodeId, Option<NodeId>)],
-        global_names: &IndexSet<JsString>,
+        units: &[OptCallUnit],
+        global_names: &LookupSet<JsString>,
         global_name_bloom: [u64; 64],
         extern_props: &std::sync::Arc<IndexSet<JsString>>,
         references: &mut ReferenceMap,
@@ -1003,8 +1248,8 @@ impl ReferenceMapBuilder<'_> {
         use crate::syntactic_scope_cache::SyntacticScopeCache;
         use std::sync::Arc;
         // Brings the change stamps up to date.
-        if let Some(&(unit, _)) = units.first() {
-            SyntacticScopeCache::subtree_stamp(compiler, unit);
+        if let Some(unit) = units.first() {
+            SyntacticScopeCache::subtree_stamp(compiler, unit.nodes[0]);
         }
         let set_props = compiler.get_extern_property_set_js().cloned();
         let mut cache = std::mem::take(&mut compiler.optimize_calls_unit_cache);
@@ -1019,11 +1264,13 @@ impl ReferenceMapBuilder<'_> {
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
         let mut entries: Vec<Option<Arc<UnitReferences>>> = units
             .iter()
-            .map(|&(unit, script)| {
+            .map(|unit| {
                 cache
                     .units
-                    .get(&unit)
-                    .filter(|entry| entry.is_current(compiler, script))
+                    .get(&unit.nodes[0])
+                    .filter(|entry| {
+                        entry.is_current(compiler, unit.script, unit.parent, &unit.nodes[1..])
+                    })
                     .cloned()
             })
             .collect();
@@ -1035,8 +1282,8 @@ impl ReferenceMapBuilder<'_> {
         // its size much); only capacity changes.
         let previous_sizes: Vec<[usize; 4]> = units
             .iter()
-            .map(|(unit, _)| {
-                cache.units.get(unit).map_or([0; 4], |entry| {
+            .map(|unit| {
+                cache.units.get(&unit.nodes[0]).map_or([0; 4], |entry| {
                     [
                         entry.stamps.len(),
                         entry.names.keys.len(),
@@ -1052,9 +1299,9 @@ impl ReferenceMapBuilder<'_> {
         // The script a walk in order has at the start of each unit (for a failure report).
         let mut script_before = Vec::with_capacity(units.len());
         let mut last_script = None;
-        for &(_, script) in units {
-            if script.is_some() {
-                last_script = script;
+        for unit in units {
+            if unit.script.is_some() {
+                last_script = unit.script;
             }
             script_before.push(last_script);
         }
@@ -1064,18 +1311,22 @@ impl ReferenceMapBuilder<'_> {
                          rec_names: &mut IndexMap<JsString, SmallRefList>,
                          rec_props: &mut IndexMap<JsString, SmallRefList>|
          -> Result<UnitReferences, WalkFailure> {
-            let (unit, script) = units[i];
-            let [stamps, names, props, quoted] = previous_sizes[i];
-            let mut stamps = Vec::with_capacity(stamps.max(1));
-            stamps.push((unit, 0));
+            let unit = &units[i];
+            let [stamps_cap, names_cap, props_cap, quoted_cap] = previous_sizes[i];
+            let mut stamps = Vec::with_capacity(stamps_cap.max(unit.nodes.len()));
+            for &n in &unit.nodes {
+                stamps.push((n, 0));
+            }
             rec_names.clear();
             rec_props.clear();
-            if rec_names.capacity() < names {
-                rec_names.reserve(names - rec_names.len());
+            if rec_names.capacity() < names_cap {
+                rec_names.reserve(names_cap - rec_names.len());
             }
-            if rec_props.capacity() < props {
-                rec_props.reserve(props - rec_props.len());
+            if rec_props.capacity() < props_cap {
+                rec_props.reserve(props_cap - rec_props.len());
             }
+            let extra_nodes =
+                (unit.nodes.len() > 1).then(|| unit.nodes[1..].to_vec().into_boxed_slice());
             let mut builder = ReferenceMapBuilder {
                 ast,
                 coding_convention,
@@ -1088,16 +1339,22 @@ impl ReferenceMapBuilder<'_> {
                 names: IndexMap::default(),
                 props: IndexMap::default(),
                 recording: Some(UnitReferences {
-                    script,
+                    script: unit.script,
+                    parent: unit.parent,
+                    extra_nodes,
                     stamps,
                     names: GroupedRefs::default(),
                     props: GroupedRefs::default(),
-                    quoted: Vec::with_capacity(quoted),
+                    quoted: Vec::with_capacity(quoted_cap),
                 }),
                 rec_names: std::mem::take(rec_names),
                 rec_props: std::mem::take(rec_props),
             };
-            let result = match catch_unwind(AssertUnwindSafe(|| builder.walk_node(unit, true))) {
+            let result = match catch_unwind(AssertUnwindSafe(|| {
+                for &n in &unit.nodes {
+                    builder.walk_node(n, true);
+                }
+            })) {
                 Ok(()) => {
                     let mut rec = builder.recording.take().unwrap();
                     rec.names = GroupedRefs::drain_small_map(&mut builder.rec_names);
@@ -1114,11 +1371,23 @@ impl ReferenceMapBuilder<'_> {
             *rec_props = builder.rec_props;
             result
         };
-        let threads = if compiler.ast.node_count() >= 20_000 {
-            parallel_thread_count(stale.len(), 2, 8)
-        } else {
-            1
-        };
+        let stale_chars: usize = stale
+            .iter()
+            .map(|&i| {
+                units[i]
+                    .nodes
+                    .iter()
+                    .map(|&n| n.get_length(&compiler.ast).max(0) as usize)
+                    .sum::<usize>()
+            })
+            .sum();
+        let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            stale.len(),
+            2,
+            stale_chars,
+            500_000,
+            8,
+        );
         let mut fresh: Vec<Option<Result<UnitReferences, WalkFailure>>> =
             (0..stale.len()).map(|_| None).collect();
         {
@@ -1137,18 +1406,45 @@ impl ReferenceMapBuilder<'_> {
                     }
                 }
             } else {
-                let num_buckets = (threads * 2).min(stale.len());
-                let bucket_size = stale.len().div_ceil(num_buckets);
-                let slices: Vec<&[usize]> = stale.chunks(bucket_size).collect();
+                // Partition `stale` into ~4x threads contiguous char-balanced slices so large
+                // units do not bottleneck a single worker.
+                let weights: Vec<usize> = stale
+                    .iter()
+                    .map(|&i| {
+                        units[i]
+                            .nodes
+                            .iter()
+                            .map(|&n| n.get_length(ast).max(1) as usize)
+                            .sum::<usize>()
+                            .max(1)
+                    })
+                    .collect();
+                let total_weight: usize = weights.iter().sum();
+                let target_buckets = (threads * 4).min(stale.len());
+                let target_weight = (total_weight / target_buckets).max(1);
+                let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(target_buckets + 1);
+                let mut start = 0usize;
+                let mut acc = 0usize;
+                for (k, &w) in weights.iter().enumerate() {
+                    acc += w;
+                    if acc >= target_weight && k + 1 < stale.len() {
+                        ranges.push((start, k + 1));
+                        start = k + 1;
+                        acc = 0;
+                    }
+                }
+                if start < stale.len() {
+                    ranges.push((start, stale.len()));
+                }
                 let batches = crate::parallel_parse::run_scoped_indexed(
                     "closure-optcalls",
                     threads,
-                    &slices,
-                    |_idx, slice| {
+                    &ranges,
+                    |_idx, &(s, e)| {
                         let mut rec_names = IndexMap::default();
                         let mut rec_props = IndexMap::default();
-                        let mut out = Vec::with_capacity(slice.len());
-                        for &i in *slice {
+                        let mut out = Vec::with_capacity(e - s);
+                        for &i in &stale[s..e] {
                             let result = walk_unit(
                                 ast,
                                 coding_convention,
@@ -1162,12 +1458,11 @@ impl ReferenceMapBuilder<'_> {
                                 break;
                             }
                         }
-                        Some(out)
+                        Some((s, out))
                     },
                 );
                 for batch in batches {
-                    for (idx, out) in batch {
-                        let start = idx * bucket_size;
+                    for (_, (start, out)) in batch {
                         for (k, result) in out.into_iter().enumerate() {
                             fresh[start + k] = Some(result);
                         }
@@ -1187,7 +1482,7 @@ impl ReferenceMapBuilder<'_> {
                                 && cached.props == walked.props
                                 && cached.quoted == walked.quoted,
                             "OptimizeCalls unit cache: cached references of {} differ from a walk",
-                            units[i].0.to_string(compiler)
+                            units[i].nodes[0].to_string(compiler)
                         );
                     }
                     entries[i] = Some(Arc::new(walked));
@@ -1208,30 +1503,158 @@ impl ReferenceMapBuilder<'_> {
         let mut names = std::mem::take(&mut references.names);
         let mut props = std::mem::take(&mut references.props);
         let previous = cache.previous.take();
-        for entry in entries.iter().flatten() {
-            let name_nodes = &entry.names.nodes;
-            for (name, start, end) in &entry.names.keys {
-                let h = name.hash_code() as usize;
-                if (global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
-                    && global_names.contains(name)
-                {
+        let total_keys: usize = entries
+            .iter()
+            .flatten()
+            .map(|e| e.names.keys.len() + e.props.keys.len())
+            .sum();
+        let merge_threads = if total_keys >= 65_536 {
+            parallel_thread_count(total_keys, 32_768, 8)
+        } else {
+            1
+        };
+        if merge_threads < 2 {
+            for entry in entries.iter().flatten() {
+                let name_nodes = &entry.names.nodes;
+                for (name, start, end) in &entry.names.keys {
+                    let h = name.hash_code() as usize;
+                    if (global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
+                        && global_names.contains(name)
+                    {
+                        add_references_sized(
+                            &mut names,
+                            previous.as_ref().map(|p| &p.names),
+                            name,
+                            &name_nodes[*start as usize..*end as usize],
+                        );
+                    }
+                }
+                let prop_nodes = &entry.props.nodes;
+                for (name, start, end) in &entry.props.keys {
                     add_references_sized(
-                        &mut names,
-                        previous.as_ref().map(|p| &p.names),
+                        &mut props,
+                        previous.as_ref().map(|p| &p.props),
                         name,
-                        &name_nodes[*start as usize..*end as usize],
+                        &prop_nodes[*start as usize..*end as usize],
                     );
                 }
             }
-            let prop_nodes = &entry.props.nodes;
-            for (name, start, end) in &entry.props.keys {
-                add_references_sized(
-                    &mut props,
-                    previous.as_ref().map(|p| &p.props),
-                    name,
-                    &prop_nodes[*start as usize..*end as usize],
-                );
+        } else {
+            // Rust-only (performance divergence): build per-slice `(names, props)` maps in
+            // parallel across contiguous key-count-balanced slices of `entries`, then concatenate
+            // bucket maps in exact order `0..K` (merging `names` and `props` concurrently across
+            // two threads) to preserve exact `IndexMap` key insertion order and `Vec<NodeId>`
+            // concatenation order.
+            let target_per_slice = (total_keys / merge_threads).max(1);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(merge_threads + 1);
+            let mut start = 0usize;
+            let mut acc = 0usize;
+            for (i, entry) in entries.iter().enumerate() {
+                if let Some(e) = entry {
+                    acc += e.names.keys.len() + e.props.keys.len();
+                }
+                if acc >= target_per_slice
+                    && i + 1 < entries.len()
+                    && ranges.len() + 1 < merge_threads
+                {
+                    ranges.push((start, i + 1));
+                    start = i + 1;
+                    acc = 0;
+                }
             }
+            if start < entries.len() {
+                ranges.push((start, entries.len()));
+            }
+            type MergeBucket = (
+                IndexMap<JsString, Vec<NodeId>>,
+                IndexMap<JsString, Vec<NodeId>>,
+            );
+            let mut buckets: Vec<Option<MergeBucket>> = (0..ranges.len()).map(|_| None).collect();
+            {
+                let entries_ref = &entries;
+                let previous_ref = previous.as_ref();
+                let batches = crate::parallel_parse::run_scoped_indexed(
+                    "closure-optcalls-merge",
+                    merge_threads,
+                    &ranges,
+                    |bucket_idx, &(s, e)| {
+                        let prev_names = (bucket_idx == 0)
+                            .then(|| previous_ref.map(|p| &p.names))
+                            .flatten();
+                        let prev_props = (bucket_idx == 0)
+                            .then(|| previous_ref.map(|p| &p.props))
+                            .flatten();
+                        let mut b_names = if let Some(p) = prev_names {
+                            IndexMap::with_capacity_and_hasher(p.len(), Default::default())
+                        } else {
+                            IndexMap::default()
+                        };
+                        let mut b_props = if let Some(p) = prev_props {
+                            IndexMap::with_capacity_and_hasher(p.len(), Default::default())
+                        } else {
+                            IndexMap::default()
+                        };
+                        for entry in entries_ref[s..e].iter().flatten() {
+                            let name_nodes = &entry.names.nodes;
+                            for (name, st, en) in &entry.names.keys {
+                                let h = name.hash_code() as usize;
+                                if (global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
+                                    && global_names.contains(name)
+                                {
+                                    add_references_sized(
+                                        &mut b_names,
+                                        prev_names,
+                                        name,
+                                        &name_nodes[*st as usize..*en as usize],
+                                    );
+                                }
+                            }
+                            let prop_nodes = &entry.props.nodes;
+                            for (name, st, en) in &entry.props.keys {
+                                add_references_sized(
+                                    &mut b_props,
+                                    prev_props,
+                                    name,
+                                    &prop_nodes[*st as usize..*en as usize],
+                                );
+                            }
+                        }
+                        Some((b_names, b_props))
+                    },
+                );
+                for batch in batches {
+                    for (idx, bucket) in batch {
+                        buckets[idx] = Some(bucket);
+                    }
+                }
+            }
+            let mut name_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
+                Vec::with_capacity(buckets.len());
+            let mut prop_buckets: Vec<IndexMap<JsString, Vec<NodeId>>> =
+                Vec::with_capacity(buckets.len());
+            for (idx, bucket) in buckets.into_iter().enumerate() {
+                let (bn, bp) = bucket.expect("every merge bucket processed");
+                if idx == 0 && names.is_empty() && props.is_empty() {
+                    names = bn;
+                    props = bp;
+                } else {
+                    name_buckets.push(bn);
+                    prop_buckets.push(bp);
+                }
+            }
+            let prev_names = previous.as_ref().map(|p| &p.names);
+            let prev_props = previous.as_ref().map(|p| &p.props);
+            std::thread::scope(|scope| {
+                let names_ref = &mut names;
+                scope.spawn(move || {
+                    for b in name_buckets {
+                        merge_bucket_map(names_ref, prev_names, b);
+                    }
+                });
+                for b in prop_buckets {
+                    merge_bucket_map(&mut props, prev_props, b);
+                }
+            });
         }
         drop(previous);
         references.names = names;
@@ -1241,7 +1664,7 @@ impl ReferenceMapBuilder<'_> {
             units: units
                 .iter()
                 .zip(entries)
-                .filter_map(|(&(unit, _), entry)| Some((unit, entry?)))
+                .filter_map(|(unit, entry)| Some((unit.nodes[0], entry?)))
                 .collect(),
             previous: None,
         };

@@ -19,7 +19,7 @@
 //! Port of WithStatementTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct WithStatementTree {
     pub expression: Tree,
     pub body: Tree,
@@ -28,9 +28,13 @@ pub struct WithStatementTree {
 impl WithStatementTree {
     // port: WithStatementTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree, body: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::WITH_STATEMENT,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        expression: Tree,
+        body: Tree,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::WithStatementTree(Self { expression, body }),
         )

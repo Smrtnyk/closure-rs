@@ -85,7 +85,11 @@ impl CompilerExecutor {
         Self::get_default_executor_service()
             .spawn(move || {
                 PROCESS_COMPILER_THREAD.with(|flag| flag.set(true));
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                // Rust-only (performance divergence): keep a thread-local string-pool cache on the
+                // compiler thread so interning avoids shard mutex locks across the compilation.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(f)
+                }));
                 let _ = sender.send(result);
                 loop {
                     thread::park();
@@ -111,7 +115,11 @@ impl CompilerExecutor {
         if dump_trace_report {
             crate::tracer::Tracer::init_current_thread_trace();
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callable));
+        // Rust-only (performance divergence): ensure compiler-thread execution has a thread-local
+        // string-pool cache even when not launched through `run_process_on_compiler_thread`.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(callable)
+        }));
         *compiler_thread.lock().unwrap() = None;
         if dump_trace_report {
             crate::tracer::Tracer::log_current_thread_trace();

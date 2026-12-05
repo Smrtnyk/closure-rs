@@ -19,27 +19,29 @@
 //! Port of ExportSpecifierTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExportSpecifierTree {
-    pub imported_name: Token,
-    pub destination_name: Option<Token>,
+    pub imported_name: TokenId,
+    pub destination_name: Option<TokenId>,
 }
 
 impl ExportSpecifierTree {
     // port: ExportSpecifierTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         imported_name: Token,
         destination_name: impl Into<Option<Token>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::EXPORT_SPECIFIER,
+        let imported_name = arena.alloc_token(imported_name);
+        let destination_name = arena.alloc_opt_token(destination_name.into());
+        arena.alloc(
             location,
-            ParseTreeData::ExportSpecifierTree(Box::new(Self {
+            ParseTreeData::ExportSpecifierTree(Self {
                 imported_name,
-                destination_name: destination_name.into(),
-            })),
+                destination_name,
+            }),
         )
     }
 }

@@ -69,7 +69,7 @@ use closure_jstype::{
     template_type_map::TemplateTypeMap,
     template_type_replacer::TemplateTypeReplacer,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     input_id::InputId,
@@ -311,14 +311,17 @@ pub struct TypedScopeCreator {
 
     // Maps from scope root to declared variable names. Populated by FirstOrderFunctionAnalyzer to
     // reserve names before the TypedScope is populated.
-    reserved_names_for_scope: IndexMap<NodeId, Vec<JsString>>,
+    // Rust-only (performance divergence): lookup-only tables use `LookupMap`/`LookupSet` to avoid
+    // `IndexMap`/`IndexSet`'s dual allocation and entries-vector indirection.
+    reserved_names_for_scope: LookupMap<NodeId, Vec<JsString>>,
 
     // Set of functions with non-empty returns, for passing to FunctionTypeBuilder.
-    functions_with_non_empty_returns: IndexSet<NodeId>,
+    functions_with_non_empty_returns: LookupSet<NodeId>,
     // Includes both simple and qualified names.
-    escaped_var_names: IndexSet<Simple>,
+    escaped_var_names: LookupSet<Simple>,
     // Count of how many times each variable is assigned, for marking effectively final.
-    // (Java HashMultiset: element -> count; only add, count and remove are used.)
+    // (Java HashMultiset: element -> count; only add, count and remove are used;
+    // `typed_externs::input_digest` iterates it.)
     assigned_var_names: IndexMap<Simple, i32>,
 
     // For convenience
@@ -333,10 +336,10 @@ pub struct TypedScopeCreator {
     // when assigned. Treat simple names in this list as if they were declared `const`. E.g. treat
     // `exports = class {};` as `const exports = class {};`. Treat GETPROP and STRING_KEY nodes as
     // if they were annotated @const.
-    undeclared_names_for_closure: IndexSet<NodeId>,
+    undeclared_names_for_closure: LookupSet<NodeId>,
 
     // Maps EXPR_RESULT nodes from goog.provides to all implicitly provided names from the call
-    provided_names_from_call: IndexMap<NodeId, Vec<ProvidedName>>,
+    provided_names_from_call: LookupMap<NodeId, Vec<ProvidedName>>,
 
     stage: Stage,
 
@@ -390,15 +393,15 @@ impl TypedScopeCreator {
             module_import_resolver,
             process_closure_primitives,
             memoized: IndexMap::<_, _>::default(),
-            reserved_names_for_scope: IndexMap::<_, _>::default(),
-            functions_with_non_empty_returns: IndexSet::<_>::default(),
-            escaped_var_names: IndexSet::<_>::default(),
+            reserved_names_for_scope: LookupMap::default(),
+            functions_with_non_empty_returns: LookupSet::default(),
+            escaped_var_names: LookupSet::default(),
             assigned_var_names: IndexMap::<_, _>::default(),
             unknown_type,
             weak_imports: Vec::new(),
             unresolved_nodes: Vec::new(),
-            undeclared_names_for_closure: IndexSet::<_>::default(),
-            provided_names_from_call: IndexMap::<_, _>::default(),
+            undeclared_names_for_closure: LookupSet::default(),
+            provided_names_from_call: LookupMap::default(),
             stage: Stage::BUILDING,
             omit_empty_extern_stub_scopes: false,
         };
@@ -565,7 +568,7 @@ impl TypedScopeCreator {
             // is shadowed.
             // Java HashMap#remove; the map is never iterated, so the O(1) swap_remove keeps
             // the output (shift_remove is O(n) per call).
-            let mut reserved_names = match self.reserved_names_for_scope.swap_remove(&root) {
+            let mut reserved_names = match self.reserved_names_for_scope.remove(&root) {
                 Some(names) if !names.is_empty() => {
                     let mut set =
                         IndexSet::with_capacity_and_hasher(names.len(), Default::default());
@@ -959,14 +962,14 @@ impl TypedScopeCreator {
 
     // port: TypedScopeCreator#clearCommonState
     fn clear_common_state(&mut self) {
-        self.reserved_names_for_scope = IndexMap::<_, _>::default();
-        self.functions_with_non_empty_returns = IndexSet::<_>::default();
-        self.escaped_var_names = IndexSet::<_>::default();
+        self.reserved_names_for_scope = LookupMap::default();
+        self.functions_with_non_empty_returns = LookupSet::default();
+        self.escaped_var_names = LookupSet::default();
         self.assigned_var_names = IndexMap::<_, _>::default();
         self.weak_imports = Vec::new();
         self.unresolved_nodes = Vec::new();
-        self.undeclared_names_for_closure = IndexSet::<_>::default();
-        self.provided_names_from_call = IndexMap::<_, _>::default();
+        self.undeclared_names_for_closure = LookupSet::default();
+        self.provided_names_from_call = LookupMap::default();
     }
 
     // port: TypedScopeCreator#getNativeType
@@ -4498,15 +4501,9 @@ impl AbstractScopeBuilder<'_> {
         // Check if this is assigned in an inner scope.
         // Functions assigned in inner scopes are inferred.
         let owner_root = owner_scope.get_root_node(compiler);
-        if self
-            .creator
+        self.creator
             .escaped_var_names
             .contains(&<dyn ScopedName>::of(q_name, Some(owner_root)))
-        {
-            return true;
-        }
-
-        false
     }
 
     // port: TypedScopeCreator.AbstractScopeBuilder#unwrapIfAssign
@@ -6047,7 +6044,7 @@ struct FirstOrderFunctionAnalyzer<'a> {
     creator: &'a mut TypedScopeCreator,
     externs: NodeId,
     /// Current statements requiring the immediately following enum/typedef traversal, in order.
-    enum_statements: IndexMap<NodeId, Vec<NodeId>>,
+    enum_statements: LookupMap<NodeId, Vec<NodeId>>,
     /// Rust-only (performance divergence): the sources root, and the statements of the sources
     /// that `IdentifyEnumsAndTypedefsAsNonNullable` visits, with their scopes, in traversal order
     /// (its `replay`).
@@ -6062,7 +6059,7 @@ impl<'a> FirstOrderFunctionAnalyzer<'a> {
         Self {
             creator,
             externs,
-            enum_statements: IndexMap::default(),
+            enum_statements: LookupMap::default(),
             js,
             in_js: false,
             js_enum_statements: Vec::new(),
@@ -6342,7 +6339,7 @@ const WELL_KNOWN_SYMBOLS: [&str; 12] = [
 /// the same order instead of walking the sources again (`replay`); the externs are walked.
 // port: TypedScopeCreator.IdentifyEnumsAndTypedefsAsNonNullable
 struct IdentifyEnumsAndTypedefsAsNonNullable {
-    bundled_statements: IndexMap<NodeId, Vec<NodeId>>,
+    bundled_statements: LookupMap<NodeId, Vec<NodeId>>,
     /// The sources root, which the traversal leaves to `replay`.
     js: Option<NodeId>,
 }
@@ -6508,7 +6505,7 @@ impl Callback for IdentifyEnumsAndTypedefsAsNonNullable {
         n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
-        if let Some(statements) = self.bundled_statements.swap_remove(&n) {
+        if let Some(statements) = self.bundled_statements.remove(&n) {
             // Both initial-scope callbacks only read the tree. Resolve every candidate in its
             // original position, with the current scope and all preceding registry updates.
             for statement in statements {
@@ -6755,7 +6752,7 @@ mod bundled_declaration_tests {
 
     #[test]
     fn initial_declarations_follow_live_scopes_and_alias_order() {
-        fn gather(bundled: bool) -> TypedScopeCreator {
+        fn gather(bundled: bool) -> (TypedScopeCreator, Vec<NodeId>, Vec<Simple>) {
             let mut compiler = Compiler::new();
             let mut options = CompilerOptions::new();
             options.set_language_in(LanguageMode::ECMASCRIPT_NEXT);
@@ -6874,11 +6871,18 @@ mod bundled_declaration_tests {
             let mut creator = TypedScopeCreator::new(&mut compiler);
             creator.create_initial_scope(&mut compiler, root);
             assert_eq!(
-                creator.reserved_names_for_scope[&duplicate_stub],
-                [JsString::from("type"), "opt_options".into()]
+                creator
+                    .reserved_names_for_scope
+                    .get(&duplicate_stub)
+                    .unwrap(),
+                &[JsString::from("type"), "opt_options".into()]
             );
             assert_eq!(
-                creator.assigned_var_names[&Simple::new("type".into(), Some(duplicate_stub))],
+                creator
+                    .assigned_var_names
+                    .get(&Simple::new("type".into(), Some(duplicate_stub)))
+                    .copied()
+                    .unwrap(),
                 2
             );
             assert!(
@@ -6907,19 +6911,86 @@ mod bundled_declaration_tests {
                     "{name}"
                 );
             }
-            creator
+            // Collect all AST nodes and candidate scoped names so LookupMap/LookupSet equality
+            // can be checked exhaustively without exposing map iteration.
+            let mut all_nodes = Vec::new();
+            let mut all_names: IndexSet<JsString> = IndexSet::default();
+            all_names.insert(JsString::from("arguments"));
+            all_names.insert(JsString::from("this"));
+            fn collect_nodes(
+                c: &Compiler,
+                n: NodeId,
+                nodes: &mut Vec<NodeId>,
+                names: &mut IndexSet<JsString>,
+            ) {
+                nodes.push(n);
+                if n.is_name(c) || n.is_string_key(c) {
+                    names.insert(n.get_string(c));
+                }
+                if let Some(qname) = n.get_qualified_name(c) {
+                    names.insert(qname);
+                }
+                for child in n.children(c) {
+                    collect_nodes(c, child, nodes, names);
+                }
+            }
+            collect_nodes(&compiler, root, &mut all_nodes, &mut all_names);
+            let mut candidate_scoped = Vec::new();
+            for &node in &all_nodes {
+                for name in &all_names {
+                    let key = Simple::new(name.clone(), Some(node));
+                    if creator.assigned_var_names.contains_key(&key)
+                        || creator.escaped_var_names.contains(&key)
+                    {
+                        candidate_scoped.push(key);
+                    }
+                }
+            }
+            (creator, all_nodes, candidate_scoped)
         }
-        let bundled = gather(true);
-        let parsed = gather(false);
+        let (bundled, nodes, mut scoped_keys) = gather(true);
+        let (parsed, parsed_nodes, parsed_scoped_keys) = gather(false);
+        assert_eq!(nodes, parsed_nodes);
+        scoped_keys.extend(parsed_scoped_keys);
         assert_eq!(
-            bundled.reserved_names_for_scope,
-            parsed.reserved_names_for_scope
+            bundled.reserved_names_for_scope.len(),
+            parsed.reserved_names_for_scope.len()
         );
-        assert_eq!(bundled.assigned_var_names, parsed.assigned_var_names);
-        assert_eq!(bundled.escaped_var_names, parsed.escaped_var_names);
         assert_eq!(
-            bundled.functions_with_non_empty_returns,
-            parsed.functions_with_non_empty_returns
+            bundled.assigned_var_names.len(),
+            parsed.assigned_var_names.len()
         );
+        assert_eq!(
+            bundled.escaped_var_names.len(),
+            parsed.escaped_var_names.len()
+        );
+        assert_eq!(
+            bundled.functions_with_non_empty_returns.len(),
+            parsed.functions_with_non_empty_returns.len()
+        );
+        for &node in &nodes {
+            assert_eq!(
+                bundled.reserved_names_for_scope.get(&node),
+                parsed.reserved_names_for_scope.get(&node),
+                "reserved_names_for_scope mismatch at {node:?}"
+            );
+            assert_eq!(
+                bundled.functions_with_non_empty_returns.contains(&node),
+                parsed.functions_with_non_empty_returns.contains(&node),
+                "functions_with_non_empty_returns mismatch at {node:?}"
+            );
+        }
+        for key in &scoped_keys {
+            assert_eq!(
+                bundled.assigned_var_names.get(key),
+                parsed.assigned_var_names.get(key),
+                "assigned_var_names mismatch at {key:?}"
+            );
+            assert_eq!(
+                bundled.escaped_var_names.contains(key),
+                parsed.escaped_var_names.contains(key),
+                "escaped_var_names mismatch at {key:?}"
+            );
+        }
     }
 }

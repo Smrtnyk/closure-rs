@@ -21,19 +21,19 @@ use super::*;
 
 // A production representing a literal portion of a template literal.
 // Eg: `hello`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct TemplateLiteralPortionTree {
-    pub value: Token,
+    pub value: TokenId,
 }
 
 impl TemplateLiteralPortionTree {
     // port: TemplateLiteralPortionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, value: Token) -> Tree {
-        ParseTree::new(
-            ParseTreeType::TEMPLATE_LITERAL_PORTION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, value: Token) -> Tree {
+        let value = arena.alloc_token(value);
+        arena.alloc(
             location,
-            ParseTreeData::TemplateLiteralPortionTree(Box::new(Self { value })),
+            ParseTreeData::TemplateLiteralPortionTree(Self { value }),
         )
     }
 }

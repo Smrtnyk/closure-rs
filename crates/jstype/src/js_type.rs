@@ -361,6 +361,21 @@ pub(crate) fn prototype_data_opt(
         _ => None,
     }
 }
+pub(crate) fn prototype_data_opt_mut(
+    t: TypeId,
+    reg: &mut JSTypeRegistry,
+) -> Option<&mut crate::prototype_object_type::PrototypeObjectTypeData> {
+    match &mut reg.data_mut(t).kind {
+        JSTypeKind::Enum(d) => Some(&mut d.prototype),
+        JSTypeKind::Function(d) => Some(&mut d.prototype),
+        JSTypeKind::InstanceObject(d) => Some(&mut d.prototype),
+        JSTypeKind::No(d) => Some(&mut d.no_object.function.prototype),
+        JSTypeKind::NoObject(d) => Some(&mut d.function.prototype),
+        JSTypeKind::PrototypeObject(d) => Some(d),
+        JSTypeKind::Record(d) => Some(&mut d.prototype),
+        _ => None,
+    }
+}
 // port: JSType#testForEqualityHelper
 pub(crate) fn test_for_equality_helper(
     a_type: TypeId,
@@ -763,7 +778,11 @@ pub trait JSType {
         that: TypeId,
     ) -> TypePair;
     fn is_null_type_or_void_type(self, reg: &JSTypeRegistry) -> bool;
-    fn get_union_members(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Option<Arc<Vec<TypeId>>>;
+    fn get_union_members(
+        self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+    ) -> Option<Arc<crate::union_type::UnionAlternates>>;
     fn restrict_by_not_null_or_undefined(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId;
     fn restrict_by_not_undefined(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId;
     fn restrict_by_not_null(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId;
@@ -2472,7 +2491,11 @@ impl JSType for TypeId {
         self.is_null_type(reg) || self.is_void_type(reg)
     }
     // port: JSType#getUnionMembers
-    fn get_union_members(self, reg: &mut JSTypeRegistry, ast: &Ast) -> Option<Arc<Vec<TypeId>>> {
+    fn get_union_members(
+        self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+    ) -> Option<Arc<crate::union_type::UnionAlternates>> {
         self.to_maybe_union_type(reg)
             .map(|t| crate::union_type::get_alternates(t, reg, ast))
     }

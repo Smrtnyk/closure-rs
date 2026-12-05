@@ -68,11 +68,11 @@ use crate::{
     string_type::StringType,
     symbol_type::SymbolType,
     template_type_map::TemplateTypeMap,
-    union_type::{UnionType, UnionTypeBuilder},
+    union_type::UnionTypeBuilder,
     unknown_type::UnknownType,
     void_type::VoidType,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_argument, check_state,
     error_reporter::ErrorReporter,
@@ -98,6 +98,11 @@ pub trait ForwardDeclaredTypeSet: Send + Sync {
 impl ForwardDeclaredTypeSet for IndexSet<JsString> {
     fn contains(&self, name: &JsString) -> bool {
         IndexSet::contains(self, name)
+    }
+}
+impl ForwardDeclaredTypeSet for LookupSet<JsString> {
+    fn contains(&self, name: &JsString) -> bool {
+        LookupSet::contains(self, name)
     }
 }
 /// A set its owner keeps changing (Java's `LinkedHashSet` shared with the registry).
@@ -625,7 +630,10 @@ impl JSTypeRegistry {
         }
         if let Some(union) = type_.to_maybe_union_type(self) {
             let mut names = Vec::new();
-            for alternate in union.get_alternates(self, ast).iter().copied() {
+            for alternate in crate::union_type::get_alternates_inline(union, self, ast)
+                .iter()
+                .copied()
+            {
                 names.push(self.get_simple_readable_js_type_name(ast, alternate)?);
             }
             return Some(format!("({})", names.join("|")));
@@ -797,7 +805,10 @@ impl JSTypeRegistry {
     ) {
         let property_name = property_name.into();
         if let Some(union) = type_.to_maybe_union_type(self) {
-            for alternate in union.get_alternates(self, ast).iter().copied() {
+            for alternate in crate::union_type::get_alternates_inline(union, self, ast)
+                .iter()
+                .copied()
+            {
                 self.register_property_on_type(ast, property_name.clone(), alternate);
             }
             return;
@@ -999,6 +1010,12 @@ impl JSTypeRegistry {
     ) -> Option<&crate::prototype_object_type::PrototypeObjectTypeData> {
         crate::js_type::prototype_data_opt(id, self)
     }
+    pub(crate) fn prototype_data_opt_mut(
+        &mut self,
+        id: TypeId,
+    ) -> Option<&mut crate::prototype_object_type::PrototypeObjectTypeData> {
+        crate::js_type::prototype_data_opt_mut(id, self)
+    }
     // port: JSTypeRegistry#nativeConstructorBuilder
     fn native_constructor_builder(&self, name: impl Into<JsString>) -> FunctionTypeBuilder {
         FunctionTypeBuilder::new()
@@ -1054,6 +1071,13 @@ impl JSTypeRegistry {
     pub(crate) fn function_data(&self, id: TypeId) -> &crate::function_type::FunctionTypeData {
         crate::js_type::function_data(id, self)
     }
+    /// Rust-only (performance divergence): borrow a constructor/interface's directly extended and
+    /// implemented interface slices without cloning two `Vec<TypeId>`s per object type.
+    #[inline]
+    pub fn function_own_ancestor_interfaces(&self, id: TypeId) -> (&[TypeId], &[TypeId]) {
+        let data = self.function_data(id);
+        (&data.extended_interfaces, &data.implemented_interfaces)
+    }
     pub(crate) fn function_data_mut(
         &mut self,
         id: TypeId,
@@ -1066,7 +1090,7 @@ impl JSTypeRegistry {
         reporter: Box<dyn ErrorReporter + Send>,
         forward_declared_types: impl IntoIterator<Item = JsString>,
     ) -> Self {
-        let forward_declared_types: IndexSet<JsString> =
+        let forward_declared_types: LookupSet<JsString> =
             forward_declared_types.into_iter().collect();
         Self::new_with_shared_forward_declared_types(
             ast,

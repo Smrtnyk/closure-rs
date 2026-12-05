@@ -64,6 +64,8 @@ impl TemplateLiteralToken {
                 error_level,
                 error_position: position,
             })),
+            flags: 0,
+            keyword: None,
         }
     }
 

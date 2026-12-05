@@ -848,12 +848,7 @@ impl PotentialDeclaration {
             Token::GETPROP => {
                 Self::is_qualified_alias_expression(ast, n.get_first_child(ast).unwrap())
             }
-            Token::CALL => {
-                if GOOG_MODULE_GET.matches(ast, n.get_first_child(ast).unwrap()) {
-                    return true;
-                }
-                false
-            }
+            Token::CALL => GOOG_MODULE_GET.matches(ast, n.get_first_child(ast).unwrap()),
             // MEMBER_FUNCTION_DEF: these are explicitly *not* qualified name components.
             _ => false,
         }

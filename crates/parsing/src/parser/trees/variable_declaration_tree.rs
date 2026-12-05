@@ -19,7 +19,7 @@
 //! Port of VariableDeclarationTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct VariableDeclarationTree {
     // An IdentifierExpressionTree, ArrayPatternTree or ObjectLiteralTree
     pub lvalue: Tree,
@@ -29,9 +29,13 @@ pub struct VariableDeclarationTree {
 impl VariableDeclarationTree {
     // port: VariableDeclarationTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, lvalue: Tree, initializer: impl Into<Option<Tree>>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::VARIABLE_DECLARATION,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        lvalue: Tree,
+        initializer: impl Into<Option<Tree>>,
+    ) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::VariableDeclarationTree(Self {
                 lvalue,

@@ -19,7 +19,7 @@
 //! Port of FinallyTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct FinallyTree {
     pub block: Tree,
 }
@@ -27,11 +27,7 @@ pub struct FinallyTree {
 impl FinallyTree {
     // port: FinallyTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, block: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::FINALLY,
-            location,
-            ParseTreeData::FinallyTree(Self { block }),
-        )
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, block: Tree) -> Tree {
+        arena.alloc(location, ParseTreeData::FinallyTree(Self { block }))
     }
 }

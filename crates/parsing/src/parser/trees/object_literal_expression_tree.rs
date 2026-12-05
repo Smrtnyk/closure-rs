@@ -19,9 +19,9 @@
 //! Port of ObjectLiteralExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ObjectLiteralExpressionTree {
-    pub property_name_and_values: Vec<Tree>,
+    pub property_name_and_values: TreeList,
     pub has_trailing_comma: bool,
 }
 
@@ -29,17 +29,17 @@ impl ObjectLiteralExpressionTree {
     // port: ObjectLiteralExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
-        property_name_and_values: Vec<Tree>,
+        property_name_and_values: TreeList,
         has_trailing_comma: bool,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::OBJECT_LITERAL_EXPRESSION,
+        arena.alloc(
             location,
-            ParseTreeData::ObjectLiteralExpressionTree(Box::new(Self {
+            ParseTreeData::ObjectLiteralExpressionTree(Self {
                 property_name_and_values,
                 has_trailing_comma,
-            })),
+            }),
         )
     }
 }

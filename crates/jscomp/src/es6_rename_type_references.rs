@@ -64,16 +64,16 @@ impl<'a> Es6RenameTypeReferences<'a> {
     fn rename_type_reference(&self, t: &mut NodeTraversal<'_>, n: NodeId) {
         check_state!(n.is_string_lit(t));
         let full_name = n.get_string(t);
-        let root_name;
-        let rest;
+
         let end_pos = full_name.index_of_char(u16::from(b'.'));
-        if end_pos == -1 {
-            root_name = full_name;
-            rest = None;
+        let (root_name, rest) = if end_pos == -1 {
+            (full_name, None)
         } else {
-            root_name = full_name.substring(0, end_pos as usize);
-            rest = Some(full_name.substring_from(end_pos as usize));
-        }
+            (
+                full_name.substring(0, end_pos as usize),
+                Some(full_name.substring_from(end_pos as usize)),
+            )
+        };
         self.rename_reference(t, n, &root_name, rest.as_ref());
     }
 

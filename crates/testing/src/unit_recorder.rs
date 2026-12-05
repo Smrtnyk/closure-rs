@@ -476,7 +476,6 @@ pub fn post_call_snapshot(
     Ok(JsonValue::Object(snap))
 }
 // port: UnitRecorder#collect
-#[expect(clippy::collapsible_match, reason = "Java collection depth check")]
 fn collect(
     value: &DslValue,
     depth: i32,

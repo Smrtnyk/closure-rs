@@ -914,11 +914,9 @@ impl ExpressionDecomposer {
             .copy_type_from(compiler, expr)
             .srcref(compiler, expr);
 
-        let temp_name_value: NodeId;
-
         // If it is ASSIGN_XXX and not a logical assignment operator keep the
         // assignment in place and extract the original value of the LHS operand.
-        if is_lhs_of_assign_op {
+        let temp_name_value: NodeId = if is_lhs_of_assign_op {
             check_state!(
                 expr.is_name(compiler) || NodeUtil::is_normal_get(compiler, expr),
                 "%s",
@@ -941,7 +939,7 @@ impl ExpressionDecomposer {
             op_node.add_child_to_back(compiler, right_operand);
 
             // The original expression is still being used, so make a clone.
-            temp_name_value = expr.clone_tree(compiler);
+            expr.clone_tree(compiler)
         } else if expr.is_spread(compiler) {
             // We need to treat spreads differently because unlike other expressions, they can't
             // be directly assigned to new variables. Instead we wrap them in a literal.
@@ -957,7 +955,7 @@ impl ExpressionDecomposer {
             expr.replace_with(compiler, spread_copy);
 
             // Move the original node into a legal context.
-            temp_name_value = match parent.get_token(compiler) {
+            match parent.get_token(compiler) {
                 Token::ARRAYLIT | Token::CALL | Token::NEW => {
                     let only_child = expr.get_only_child(compiler);
                     self.ast_factory
@@ -974,15 +972,15 @@ impl ExpressionDecomposer {
                     "Unexpected parent of SPREAD:{}",
                     parent.to_string_tree(compiler)
                 ),
-            };
+            }
         } else {
             // Replace the expression with the temporary name.
             expr.replace_with(compiler, replacement_value_node);
 
             // Keep the original node so that CALL expressions can still be found
             // and inlined properly.
-            temp_name_value = expr;
-        }
+            expr
+        };
 
         // Re-add the expression in the declaration of the temporary name.
         let temp_var_node =
@@ -1089,29 +1087,27 @@ impl ExpressionDecomposer {
         let orig_this_value = get_expr_node
             .get_first_child(compiler)
             .expect("NullPointerException");
-        let receiver_node: NodeId;
 
-        if orig_this_value.is_this(compiler) {
+        let receiver_node: NodeId = if orig_this_value.is_this(compiler) {
             // No need to create a variable for `this`, just clone it.
-            receiver_node = orig_this_value.clone_node(compiler);
+            orig_this_value.clone_node(compiler)
         } else if orig_this_value.is_super(compiler) {
             // Original callee was like `super.prop(args)`.
             // The correct way to call the value `super.prop` from a temporary variable is
             // `tmpVar.call(this, args)`, so just create a `this` here.
             let this_type = AstFactory::type_node(orig_this_value);
-            receiver_node = self
-                .ast_factory
+            self.ast_factory
                 .create_this(compiler, this_type)
-                .srcref(compiler, orig_this_value);
+                .srcref(compiler, orig_this_value)
         } else {
             let this_var_node =
                 self.extract_expression(compiler, orig_this_value, state.extract_before_statement);
             state.extract_before_statement = this_var_node;
-            receiver_node = this_var_node
+            this_var_node
                 .get_first_child(compiler)
                 .expect("NullPointerException")
-                .clone_node(compiler);
-        }
+                .clone_node(compiler)
+        };
 
         // CALL
         //   GETPROP "call"

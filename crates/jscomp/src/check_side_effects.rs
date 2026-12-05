@@ -20,23 +20,47 @@
 
 use crate::{
     abstract_compiler::AbstractCompiler,
+    change_tracker::ChangeTracker,
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
     j2cl_source_utils::J2clSourceUtils,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse::ParallelAnalysisMode,
     strict_mode_check::{
         CheckLookahead, LOOKAHEAD_MODE, LookaheadMode, LookaheadReads, report_all, verify_kept,
     },
+    syntactic_scope_cache::SyntacticScopeCache,
 };
 use closure_rhino::fast_hash::IndexSet;
-use closure_rhino::node::SnapshotUse;
+use closure_rhino::node::{Ast, SnapshotUse};
 use closure_rhino::{
     check_state,
     ir::IR,
     js_string::JsString,
     node::{NodeId, Prop},
 };
+use std::sync::LazyLock;
+
+/// Rust-only (performance divergence): `CLOSURE_RS_STRIP_PROTECTION_FAST=off` uses the serial
+/// `NodeTraversal` walk; `=verify` compares fast-skip / parallel scan hits against serial traversal.
+static STRIP_PROTECTION_MODE: LazyLock<ParallelAnalysisMode> = LazyLock::new(
+    || match std::env::var("CLOSURE_RS_STRIP_PROTECTION_FAST").as_deref() {
+        Ok("off") => ParallelAnalysisMode::Off,
+        Ok("verify") => ParallelAnalysisMode::Verify,
+        _ => ParallelAnalysisMode::On,
+    },
+);
+
+/// Rust-only (performance divergence): tracks the `JSCOMPILER_PRESERVE` wrapper `CALL` nodes
+/// injected by `CheckSideEffects::protect_side_effects` on `js_root`, and whether the code
+/// already contained any `JSCOMPILER_PRESERVE` or `$J2CL_PRESERVE$` name before protection.
+pub(crate) struct SideEffectProtections {
+    pub(crate) js_root: NodeId,
+    pub(crate) wrapped_calls: Vec<NodeId>,
+    pub(crate) saw_protector_name: bool,
+    pub(crate) saw_j2cl_protector_name: bool,
+}
 
 // port: CheckSideEffects#USELESS_CODE_ERROR
 pub static USELESS_CODE_ERROR: DiagnosticType =
@@ -60,6 +84,12 @@ pub struct CheckSideEffects {
     protect_side_effect_free_code: bool,
     /// Whether the synthetic extern for JSCOMPILER_PRESERVE has been injected
     preserve_function_injected: bool,
+    /// Rust-only (performance divergence): whether `JSCOMPILER_PRESERVE` appeared as a `NAME` in
+    /// the traversed code (before `protect_side_effects`).
+    pub(crate) saw_protector_name: bool,
+    /// Rust-only (performance divergence): whether `$J2CL_PRESERVE$` appeared as a `NAME` in
+    /// the traversed code.
+    pub(crate) saw_j2cl_protector_name: bool,
     /// Rust-only (performance divergence): see `CheckSuper::capture`.
     pub(crate) capture: Option<Vec<crate::js_error::JSError>>,
     /// Rust-only (performance divergence): while checkJsDocAndEs6Modules makes this pass's
@@ -70,6 +100,7 @@ pub struct CheckSideEffects {
 }
 
 /// Rust-only (performance divergence): what the traversal of the code does (`deferred`).
+#[derive(Debug, PartialEq)]
 pub(crate) enum SideEffectEvent {
     /// `t.report(n, USELESS_CODE_ERROR, msg)`.
     Report(crate::js_error::JSError),
@@ -106,6 +137,8 @@ impl CheckSideEffects {
             no_side_effect_externs: IndexSet::<_>::default(),
             protect_side_effect_free_code,
             preserve_function_injected: false,
+            saw_protector_name: false,
+            saw_j2cl_protector_name: false,
             capture: None,
             deferred: None,
         }
@@ -114,21 +147,63 @@ impl CheckSideEffects {
     /// Protect side-effect free nodes by making them parameters to a extern function call. This call
     /// will be removed after all the optimizations passes have run.
     // port: CheckSideEffects#protectSideEffects
-    fn protect_side_effects(&mut self, compiler: &mut AbstractCompiler) {
-        if !self.problem_nodes.is_empty() {
-            if !self.preserve_function_injected {
-                Self::add_extern(compiler);
+    fn protect_side_effects(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+    ) -> Vec<NodeId> {
+        if self.problem_nodes.is_empty() {
+            return Vec::new();
+        }
+        if !self.preserve_function_injected {
+            Self::add_extern(compiler);
+        }
+
+        // Rust-only (performance divergence): wrapping non-lvalue side-effect-free expressions in
+        // `JSCOMPILER_PRESERVE(expr)` adds no declarations, writes, basic-block structure changes,
+        // or references to code variables (when `JSCOMPILER_PRESERVE` is absent from code), and
+        // does not alter `CheckRegExp` when no wrapped node is a `NAME("RegExp")`. Check whether
+        // `InferConstsHandoff` and `CheckLookahead::check_reg_exp` were clean up to this point so
+        // their marks can advance past only these wrapper nodes.
+        let advance_handoff = if !self.saw_protector_name {
+            let handoff = compiler.infer_consts_handoff.take();
+            let clean = handoff
+                .as_ref()
+                .is_some_and(|h| h.is_clean_below(compiler, root));
+            compiler.infer_consts_handoff = handoff;
+            clean
+        } else {
+            false
+        };
+        let wrapped_regexp_name = self
+            .problem_nodes
+            .iter()
+            .any(|&n| n.is_name(compiler) && n.get_string_ref(compiler) == "RegExp");
+        let advance_lookahead_regexp = !wrapped_regexp_name
+            && CheckLookahead::can_advance_regexp_past_protection(compiler, root);
+
+        let mut wrapped_calls = Vec::with_capacity(self.problem_nodes.len());
+        for &n in &self.problem_nodes {
+            let name = IR::name(compiler, Self::PROTECTOR_FN).srcref(compiler, n);
+            name.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+            let replacement = IR::call(compiler, name, &[]).srcref(compiler, n);
+            replacement.put_boolean_prop(compiler, Prop::FREE_CALL, true);
+            n.replace_with(compiler, replacement);
+            replacement.add_child_to_back(compiler, n);
+            compiler.report_change_to_enclosing_scope(replacement);
+            wrapped_calls.push(replacement);
+        }
+
+        if advance_handoff || advance_lookahead_regexp {
+            let after_mark = SyntacticScopeCache::change_mark(compiler);
+            if advance_handoff && let Some(handoff) = &mut compiler.infer_consts_handoff {
+                handoff.advance_mark(after_mark);
             }
-            for &n in &self.problem_nodes {
-                let name = IR::name(compiler, Self::PROTECTOR_FN).srcref(compiler, n);
-                name.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
-                let replacement = IR::call(compiler, name, &[]).srcref(compiler, n);
-                replacement.put_boolean_prop(compiler, Prop::FREE_CALL, true);
-                n.replace_with(compiler, replacement);
-                replacement.add_child_to_back(compiler, n);
-                compiler.report_change_to_enclosing_scope(replacement);
+            if advance_lookahead_regexp {
+                CheckLookahead::advance_regexp_past_protection(compiler, after_mark);
             }
         }
+        wrapped_calls
     }
 
     /// Injects JSCOMPILER_PRESEVE into the synthetic externs
@@ -143,6 +218,33 @@ impl CheckSideEffects {
     /// (`deferred`).
     pub(crate) fn defer_externs(&mut self) {
         self.deferred = Some(Vec::new());
+    }
+
+    /// Rust-only (performance divergence): constructs a `CheckSideEffects` populated by parallel
+    /// `CheckLookahead` workers (`strict_mode_check::traverse_leading`).
+    pub(crate) fn from_lookahead(
+        report: bool,
+        protect_side_effect_free_code: bool,
+        events: Vec<SideEffectEvent>,
+        saw_protector_name: bool,
+        saw_j2cl_protector_name: bool,
+    ) -> Self {
+        Self {
+            report,
+            problem_nodes: Vec::new(),
+            no_side_effect_externs: IndexSet::<_>::default(),
+            protect_side_effect_free_code,
+            preserve_function_injected: false,
+            saw_protector_name,
+            saw_j2cl_protector_name,
+            capture: None,
+            deferred: Some(events),
+        }
+    }
+
+    /// Rust-only (verify mode): inspects the deferred events kept for `CheckLookahead`.
+    pub(crate) fn deferred_events(&self) -> Option<&[SideEffectEvent]> {
+        self.deferred.as_deref()
     }
 
     /// Rust-only (performance divergence): does what the traversal of the code kept (`deferred`),
@@ -212,7 +314,11 @@ impl CompilerPass for CheckSideEffects {
                 && kept.protect_side_effect_free_code == self.protect_side_effect_free_code
         });
         self.collect_no_side_effect_externs(compiler, externs);
-        if let Some(events) = kept.and_then(|mut kept| kept.deferred.take()) {
+        if let Some(mut kept) = kept
+            && let Some(events) = kept.deferred.take()
+        {
+            let kept_saw_protector = kept.saw_protector_name;
+            let kept_saw_j2cl = kept.saw_j2cl_protector_name;
             if *LOOKAHEAD_MODE == LookaheadMode::Verify {
                 self.capture = Some(Vec::new());
                 self.replay(compiler, events);
@@ -231,8 +337,15 @@ impl CompilerPass for CheckSideEffects {
                     kept_problem_nodes,
                     self.problem_nodes
                 );
+                assert_eq!(
+                    (kept_saw_protector, kept_saw_j2cl),
+                    (self.saw_protector_name, self.saw_j2cl_protector_name),
+                    "CLOSURE_RS_CHECK_LOOKAHEAD=verify: CheckSideEffects protector name flags differ"
+                );
                 report_all(compiler, kept_errors);
             } else {
+                self.saw_protector_name = kept_saw_protector;
+                self.saw_j2cl_protector_name = kept_saw_j2cl;
                 self.replay(compiler, events);
             }
         } else {
@@ -245,9 +358,17 @@ impl CompilerPass for CheckSideEffects {
         // protect the "side-effect free" code in the source.
         //
         // This also includes function calls such as with document.createElement
-        if self.protect_side_effect_free_code {
-            self.protect_side_effects(compiler);
-        }
+        let wrapped_calls = if self.protect_side_effect_free_code {
+            self.protect_side_effects(compiler, root)
+        } else {
+            Vec::new()
+        };
+        compiler.side_effect_protections = Some(SideEffectProtections {
+            js_root: root,
+            wrapped_calls,
+            saw_protector_name: self.saw_protector_name,
+            saw_j2cl_protector_name: self.saw_j2cl_protector_name,
+        });
     }
 }
 
@@ -270,6 +391,19 @@ impl Callback for CheckSideEffects {
         // so we'll allow it.
         if n.is_empty(t) || n.is_comma(t) {
             return;
+        }
+
+        // Rust-only (performance divergence): note whether the input code already mentions either
+        // protector function name so `protect_side_effects` and `StripProtection` know whether
+        // untracked occurrences can exist.
+        if n.is_name(t) {
+            let name = n.get_string_ref(t);
+            let len = name.length();
+            if len == Self::PROTECTOR_FN.len() && name == Self::PROTECTOR_FN {
+                self.saw_protector_name = true;
+            } else if len == Self::J2CL_PROTECTOR_FN.len() && name == Self::J2CL_PROTECTOR_FN {
+                self.saw_j2cl_protector_name = true;
+            }
         }
 
         if parent.is_none() {
@@ -412,6 +546,145 @@ impl StripProtection {
     pub fn new() -> Self {
         Self
     }
+
+    /// Rust-only (performance divergence): post-order `&Ast` walk collecting `(call_node, is_j2cl)`
+    /// for all `JSCOMPILER_PRESERVE(...)` (and optionally `$J2CL_PRESERVE$(...)`) calls under `root`.
+    fn collect_protector_calls(
+        ast: &Ast,
+        root: NodeId,
+        check_j2cl: bool,
+        out: &mut Vec<(NodeId, bool)>,
+    ) {
+        let mut child = root.get_first_child(ast);
+        while let Some(c) = child {
+            Self::collect_protector_calls(ast, c, check_j2cl, out);
+            child = c.get_next(ast);
+        }
+        if root.is_call(ast)
+            && let Some(target) = root.get_first_child(ast)
+            && target.is_name(ast)
+        {
+            let name = target.get_string_ref(ast);
+            let len = name.length();
+            if check_j2cl
+                && len == CheckSideEffects::J2CL_PROTECTOR_FN.len()
+                && name == CheckSideEffects::J2CL_PROTECTOR_FN
+            {
+                out.push((root, true));
+            } else if len == CheckSideEffects::PROTECTOR_FN.len()
+                && name == CheckSideEffects::PROTECTOR_FN
+            {
+                out.push((root, false));
+            }
+        }
+    }
+
+    /// Rust-only (performance divergence): collects all protector calls under `root` in exact
+    /// post-order, skipping the walk when `CheckSideEffects` proved no protector names or wrappers
+    /// exist, and scanning in weight-balanced parallel batches otherwise.
+    fn find_protector_calls(compiler: &AbstractCompiler, root: NodeId) -> Vec<(NodeId, bool)> {
+        let options = compiler.get_options();
+        let has_precompiled = options.get_merged_precompiled_libraries();
+        let has_j2cl_pass = options.get_j2cl_pass().should_add_j2cl_passes();
+        let check_j2cl = has_precompiled
+            || has_j2cl_pass
+            || compiler
+                .side_effect_protections
+                .as_ref()
+                .is_none_or(|p| p.js_root != root || p.saw_j2cl_protector_name);
+        if !has_precompiled
+            && !has_j2cl_pass
+            && let Some(prot) = &compiler.side_effect_protections
+            && prot.js_root == root
+            && !prot.saw_protector_name
+            && !prot.saw_j2cl_protector_name
+            && prot.wrapped_calls.is_empty()
+        {
+            return Vec::new();
+        }
+        let ast = &compiler.ast;
+        let root_chars = crate::parallel_parse::root_source_chars(ast, root);
+        if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
+            && root_chars >= 1_500_000
+            && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
+        {
+            let units = crate::parallel_parse::statement_units(ast, root);
+            const TARGET_WEIGHT: u64 = 4096;
+            const MAX_UNITS_PER_BATCH: usize = 64;
+            let mut batches: Vec<(Vec<NodeId>, u64)> = Vec::new();
+            let mut cur_units = Vec::new();
+            let mut cur_weight = 0u64;
+            for unit in units {
+                let w = (unit.get_length(ast).max(64)) as u64;
+                if !cur_units.is_empty()
+                    && (cur_weight + w > TARGET_WEIGHT || cur_units.len() >= MAX_UNITS_PER_BATCH)
+                {
+                    batches.push((std::mem::take(&mut cur_units), cur_weight));
+                    cur_weight = 0;
+                }
+                cur_units.push(unit);
+                cur_weight += w;
+                if cur_weight >= TARGET_WEIGHT {
+                    batches.push((std::mem::take(&mut cur_units), cur_weight));
+                    cur_weight = 0;
+                }
+            }
+            if !cur_units.is_empty() {
+                batches.push((cur_units, cur_weight));
+            }
+            let threads = crate::parallel_parse::parallel_thread_count(batches.len(), 1, 8);
+            if threads > 1 {
+                let mut order: Vec<usize> = (0..batches.len()).collect();
+                order.sort_by(|&a, &b| batches[b].1.cmp(&batches[a].1));
+                let results = crate::parallel_parse::run_scoped_indexed(
+                    "closure-strip-prot",
+                    threads,
+                    &order,
+                    |_, &batch_idx| {
+                        let mut local = Vec::new();
+                        for &unit in &batches[batch_idx].0 {
+                            Self::collect_protector_calls(ast, unit, check_j2cl, &mut local);
+                        }
+                        Some((batch_idx, local))
+                    },
+                );
+                let mut ordered: Vec<Option<Vec<(NodeId, bool)>>> =
+                    (0..batches.len()).map(|_| None).collect();
+                for (_, (batch_idx, local)) in results.into_iter().flatten() {
+                    ordered[batch_idx] = Some(local);
+                }
+                let mut hits = Vec::new();
+                for local in ordered.into_iter().flatten() {
+                    hits.extend(local);
+                }
+                return hits;
+            }
+        }
+        let mut hits = Vec::new();
+        Self::collect_protector_calls(ast, root, check_j2cl, &mut hits);
+        hits
+    }
+
+    fn apply_protector_calls(compiler: &mut AbstractCompiler, hits: Vec<(NodeId, bool)>) {
+        for (n, is_j2cl) in hits {
+            if is_j2cl {
+                check_state!(
+                    J2clSourceUtils::is_j2cl_source(n.get_source_file_name(compiler).as_deref()),
+                    "Only allowed for J2CL code"
+                );
+                NodeUtil::delete_function_call(compiler, n);
+            } else {
+                let change_scope =
+                    ChangeTracker::get_enclosing_change_scope_root(compiler, Some(n));
+                let expr = n.get_last_child(compiler).unwrap();
+                n.detach_children(compiler);
+                n.replace_with(compiler, expr);
+                if let Some(change_scope) = change_scope {
+                    compiler.report_change_to_change_scope(change_scope);
+                }
+            }
+        }
+    }
 }
 
 impl Default for StripProtection {
@@ -423,7 +696,36 @@ impl Default for StripProtection {
 impl CompilerPass for StripProtection {
     // port: CheckSideEffects.StripProtection#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
-        NodeTraversal::traverse(compiler, root, self);
+        match *STRIP_PROTECTION_MODE {
+            ParallelAnalysisMode::Off => {
+                NodeTraversal::traverse(compiler, root, self);
+            }
+            ParallelAnalysisMode::On => {
+                let hits = Self::find_protector_calls(compiler, root);
+                if hits.iter().any(|&(n, is_j2cl)| {
+                    is_j2cl
+                        && !J2clSourceUtils::is_j2cl_source(
+                            n.get_source_file_name(compiler).as_deref(),
+                        )
+                }) {
+                    // Fall back to `NodeTraversal` so an illegal `$J2CL_PRESERVE$` panic carries
+                    // Java's `INTERNAL COMPILER ERROR` node/parent/source wrapper.
+                    NodeTraversal::traverse(compiler, root, self);
+                } else {
+                    Self::apply_protector_calls(compiler, hits);
+                }
+            }
+            ParallelAnalysisMode::Verify => {
+                let fast_hits = Self::find_protector_calls(compiler, root);
+                let mut serial_hits = Vec::new();
+                Self::collect_protector_calls(&compiler.ast, root, true, &mut serial_hits);
+                assert_eq!(
+                    fast_hits, serial_hits,
+                    "CLOSURE_RS_STRIP_PROTECTION_FAST=verify: protector calls differ"
+                );
+                NodeTraversal::traverse(compiler, root, self);
+            }
+        }
     }
 }
 

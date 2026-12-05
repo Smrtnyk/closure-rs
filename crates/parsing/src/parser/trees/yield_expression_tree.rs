@@ -19,7 +19,7 @@
 //! Port of YieldExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct YieldExpressionTree {
     pub expression: Option<Tree>,
     pub is_yield_all: bool,
@@ -29,12 +29,12 @@ impl YieldExpressionTree {
     // port: YieldExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
+        arena: &mut ParseTreeArena,
         location: SourceRange,
         is_yield_all: bool,
         expression: impl Into<Option<Tree>>,
     ) -> Tree {
-        ParseTree::new(
-            ParseTreeType::YIELD_EXPRESSION,
+        arena.alloc(
             location,
             ParseTreeData::YieldExpressionTree(Self {
                 expression: expression.into(),

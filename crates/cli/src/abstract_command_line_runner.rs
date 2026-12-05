@@ -2484,7 +2484,8 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
     }
     /// Rust-only (performance divergence): `writeChunkOutput` for a chunk of
     /// `Compiler::prepare_chunk_outputs`, whose code was computed ahead. The compiler's source
-    /// map gets the wrapper prefix only if it holds the chunk's mappings.
+    /// map gets the wrapper prefix only if it holds the chunk's mappings. When the prepared code
+    /// is Latin-1 (`HeldCode::Narrow`), streams bytes directly without UTF-16 expansion.
     fn write_prepared_chunk_output(
         &mut self,
         filename: &str,
@@ -2495,10 +2496,45 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
         Self::maybe_create_dirs_for_path(filename);
         let wrapper = self.chunk_wrapper(chunk, filename);
         let mut compiler = self.compiler.take().unwrap();
-        let code = compiler.take_prepared_chunk_code(prepared);
+        let code = compiler.take_prepared_chunk_code_bytes_or_js(prepared);
         let compiler_map = (!prepared.has_source_map()).then_some(&mut compiler);
-        let result =
-            self.write_output_code(out, compiler_map, &code, &wrapper, "%s", None, filename);
+        let result = match code {
+            Ok(bytes) => {
+                if let Some(pos) = wrapper.find("%s") {
+                    let prefix = &wrapper[..pos];
+                    (|| -> std::io::Result<()> {
+                        if pos > 0 {
+                            out.append(&prefix.into())?;
+                        }
+                        out.append_latin1(&bytes)?;
+                        let suffix_start = pos + 2;
+                        if suffix_start != wrapper.len() {
+                            out.append(&wrapper[suffix_start..].into())?;
+                        }
+                        if self.config.include_trailing_newline {
+                            out.append(&"\n".into())?;
+                        }
+                        if let Some(compiler) = compiler_map
+                            && let Some(map) = compiler.get_source_map()
+                        {
+                            map.lock().unwrap().set_wrapper_prefix(&prefix.into());
+                        }
+                        Ok(())
+                    })()
+                } else {
+                    (|| -> std::io::Result<()> {
+                        out.append_latin1(&bytes)?;
+                        if self.config.include_trailing_newline {
+                            out.append(&"\n".into())?;
+                        }
+                        Ok(())
+                    })()
+                }
+            }
+            Err(code) => {
+                self.write_output_code(out, compiler_map, &code, &wrapper, "%s", None, filename)
+            }
+        };
         self.compiler = Some(compiler);
         result.map_err(RunnerException::from)
     }

@@ -28,10 +28,9 @@ pub(super) fn is_line_terminator(unit: u16) -> bool {
 /// the CRs of each block of 64 units are counted in bytes, without a branch.
 pub(super) fn num_lines(units: &[u16]) -> i32 {
     let is_terminator = |unit: u16| (unit == 0x0A) | (unit == 0x0D) | ((unit | 1) == 0x2029);
-    let mut blocks = units.chunks_exact(64);
+    let (blocks, rem) = units.as_chunks::<64>();
     let (mut terminators, mut crs) = (0usize, 0usize);
-    for block in &mut blocks {
-        let block: &[u16; 64] = block.try_into().unwrap();
+    for block in blocks {
         terminators += usize::from(
             block
                 .iter()
@@ -43,7 +42,7 @@ pub(super) fn num_lines(units: &[u16]) -> i32 {
                 .fold(0u8, |n, &unit| n + u8::from(unit == 0x0D)),
         );
     }
-    for &unit in blocks.remainder() {
+    for &unit in rem {
         terminators += usize::from(is_terminator(unit));
         crs += usize::from(unit == 0x0D);
     }
@@ -74,10 +73,9 @@ pub(super) fn line_offsets(units: &[u16]) -> Vec<i32> {
             offsets.push((i + 1) as i32);
         }
     };
-    let mut blocks = units.chunks_exact(16);
+    let (blocks, rem) = units.as_chunks::<16>();
     let mut start = 0;
-    for block in &mut blocks {
-        let block: &[u16; 16] = block.try_into().unwrap();
+    for block in blocks {
         let lanes: [u16; 16] = std::array::from_fn(|j| {
             let unit = block[j];
             0u16.wrapping_sub(u16::from(
@@ -95,7 +93,7 @@ pub(super) fn line_offsets(units: &[u16]) -> Vec<i32> {
         }
         start += 16;
     }
-    for (j, &unit) in blocks.remainder().iter().enumerate() {
+    for (j, &unit) in rem.iter().enumerate() {
         if is_line_terminator(unit) {
             push(start + j);
         }

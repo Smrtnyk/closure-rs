@@ -1689,15 +1689,12 @@ impl PeepholeRemoveDeadCode {
         }
 
         // Transform "(a = 2) ? x =2 : y" into "a=2,x=2"
-        let branch_to_keep;
-        let branch_to_remove;
-        if cond_value.to_boolean(true) {
-            branch_to_keep = then_body;
-            branch_to_remove = else_body;
+
+        let (branch_to_keep, branch_to_remove) = if cond_value.to_boolean(true) {
+            (then_body, else_body)
         } else {
-            branch_to_keep = else_body;
-            branch_to_remove = then_body;
-        }
+            (else_body, then_body)
+        };
 
         let replacement;
         let cond_has_side_effects = self.may_have_side_effects(compiler, cond);

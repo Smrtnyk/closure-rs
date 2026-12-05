@@ -470,11 +470,27 @@ impl AggressiveInlineAliases {
         _externs: NodeId,
         root: NodeId,
     ) {
-        NodeTraversal::traverse(
-            compiler,
-            root,
-            &mut RewriteSimpleDestructuringAliases::callback(),
-        );
+        // Rust-only (performance divergence): `RewriteSimpleDestructuringAliases` only rewrites
+        // `CONST` statements with a `DESTRUCTURING_LHS` child; skip the full-AST traversal when
+        // no live `DESTRUCTURING_LHS` under a `CONST` exists under `root`.
+        let has_const_destructuring = compiler.has_seen_token(Token::DESTRUCTURING_LHS)
+            && compiler.has_seen_token(Token::CONST)
+            && compiler
+                .ast
+                .with_token_candidates(&[Token::DESTRUCTURING_LHS], |ast, nodes| {
+                    nodes.iter().any(|&n| {
+                        n.is_destructuring_lhs(ast)
+                            && n.get_parent(ast).is_some_and(|p| p.is_const(ast))
+                            && n.is_descendant_of(ast, root)
+                    })
+                });
+        if has_const_destructuring {
+            NodeTraversal::traverse(
+                compiler,
+                root,
+                &mut RewriteSimpleDestructuringAliases::callback(),
+            );
+        }
 
         // Building the `GlobalNamespace` dominates the cost of this pass, so it is built once and
         // updated as changes are made so it can be reused for the next iteration.
@@ -757,9 +773,7 @@ impl AggressiveInlineAliases {
         }
         // the first rhs value Node we find assigned to the name
         let mut first_rhs: Option<NodeId> = None;
-        let size = alias_refs.references.len();
-        for i in 0..size {
-            let r#ref = &alias_refs.references[i];
+        for r#ref in &alias_refs.references {
             if r#ref.is_var_declaration(compiler) || r#ref.get_parent(compiler).is_assign(compiler)
             {
                 let rhs = if r#ref.get_parent(compiler).is_assign(compiler) {
@@ -859,15 +873,13 @@ impl AggressiveInlineAliases {
             {
                 // The alias is well-formed, so do the inlining now.
                 let mut read_nodes: IndexSet<AstChange> = IndexSet::<_>::default();
-                let size = alias_refs.references.len();
                 // It's initialized on either the first or second reference.
                 let first_read = if alias_refs.references[0].is_initializing_declaration(compiler) {
                     1
                 } else {
                     2
                 };
-                for i in first_read..size {
-                    let alias_ref = &alias_refs.references[i];
+                for alias_ref in alias_refs.references.iter().skip(first_read) {
                     read_nodes.insert(
                         self.replace_alias_reference(compiler, namespace, alias, alias_ref),
                     );
@@ -2438,13 +2450,8 @@ impl CollapseProperties {
                 child = c.get_next(compiler);
             }
         }
-        if name.props(namespace).is_none_or(|props| props.is_empty())
+        name.props(namespace).is_none_or(|props| props.is_empty())
             || self.property_collapse_level != Some(PropertyCollapseLevel::MODULE_EXPORT)
-        {
-            return true;
-        }
-
-        false
     }
 
     /// Runs through all namespaces (prefixes of classes and enums), and checks if any of them

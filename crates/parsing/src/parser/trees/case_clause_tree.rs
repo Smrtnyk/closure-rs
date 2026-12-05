@@ -19,23 +19,27 @@
 //! Port of CaseClauseTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct CaseClauseTree {
     pub expression: Tree,
-    pub statements: Vec<Tree>,
+    pub statements: TreeList,
 }
 
 impl CaseClauseTree {
     // port: CaseClauseTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expression: Tree, statements: Vec<Tree>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::CASE_CLAUSE,
+    pub fn new(
+        arena: &mut ParseTreeArena,
+        location: SourceRange,
+        expression: Tree,
+        statements: TreeList,
+    ) -> Tree {
+        arena.alloc(
             location,
-            ParseTreeData::CaseClauseTree(Box::new(Self {
+            ParseTreeData::CaseClauseTree(Self {
                 expression,
                 statements,
-            })),
+            }),
         )
     }
 }

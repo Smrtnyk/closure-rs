@@ -19,17 +19,16 @@
 //! Port of CommaExpressionTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct CommaExpressionTree {
-    pub expressions: Vec<Tree>,
+    pub expressions: TreeList,
 }
 
 impl CommaExpressionTree {
     // port: CommaExpressionTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, expressions: Vec<Tree>) -> Tree {
-        ParseTree::new(
-            ParseTreeType::COMMA_EXPRESSION,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, expressions: TreeList) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::CommaExpressionTree(Self { expressions }),
         )

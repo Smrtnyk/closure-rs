@@ -24,6 +24,7 @@ use crate::{
     compiler_pass::CompilerPass,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    parallel_parse,
     scope::ScopeId,
     this_and_arguments_reference_updater::{
         ThisAndArgumentsContext, ThisAndArgumentsReferenceUpdater,
@@ -32,7 +33,7 @@ use crate::{
     var::VarId,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_not_null, check_state,
     ir::IR,
@@ -41,12 +42,85 @@ use closure_rhino::{
     node::{Ast, NodeId, Prop},
     token::Token,
 };
+use std::sync::LazyLock;
+
+/// Rust-only (performance divergence): controls script-level `FeatureSet` gating and loop-closure
+/// pruning in `Es6RewriteBlockScopedDeclaration` (`CLOSURE_RS_BLOCK_SCOPED_FAST=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastMode {
+    On,
+    Off,
+    Verify,
+}
+
+static FAST_MODE: LazyLock<FastMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_BLOCK_SCOPED_FAST").as_deref() {
+            Ok("off") => FastMode::Off,
+            Ok("verify") => FastMode::Verify,
+            _ => FastMode::On,
+        },
+    );
 
 // port: Es6RewriteBlockScopedDeclaration#transpiledFeatures
 fn transpiled_features() -> FeatureSet {
     FeatureSet::BARE_MINIMUM
         .with(Feature::LET_DECLARATIONS)
         .with(Feature::CONST_DECLARATIONS)
+}
+
+/// Rust-only: returns the innermost enclosing loop node before hitting a `FUNCTION` (matching
+/// `LoopClosureTransformer`'s declaration-scope climb), or `None` if not declared in a loop.
+fn enclosing_loop_before_function(ast: &Ast, decl: NodeId) -> Option<NodeId> {
+    let mut cur = decl.get_parent(ast);
+    while let Some(node) = cur {
+        if NodeUtil::is_loop_structure(ast, node) {
+            return Some(node);
+        }
+        if node.is_function(ast) {
+            return None;
+        }
+        cur = node.get_parent(ast);
+    }
+    None
+}
+
+/// Rust-only: whether the subtree rooted at `root` contains any `Token::FUNCTION` node.
+fn has_descendant_function(ast: &Ast, root: NodeId) -> bool {
+    let mut stack = Vec::new();
+    let mut c = root.get_first_child(ast);
+    while let Some(child) = c {
+        stack.push(child);
+        c = child.get_next(ast);
+    }
+    while let Some(n) = stack.pop() {
+        if n.is_function(ast) {
+            return true;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(ch) = child {
+            stack.push(ch);
+            child = ch.get_next(ast);
+        }
+    }
+    false
+}
+
+/// Rust-only (`=verify`): asserts that a skipped script contains no `LET`, `CONST`, or `FOR_OF`.
+fn assert_no_let_const_or_for_of(ast: &Ast, root: NodeId) {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let tok = n.get_token(ast);
+        assert!(
+            tok != Token::LET && tok != Token::CONST && tok != Token::FOR_OF,
+            "CLOSURE_RS_BLOCK_SCOPED_FAST=verify: skipped subtree contained {tok:?}"
+        );
+        let mut child = n.get_first_child(ast);
+        while let Some(ch) = child {
+            stack.push(ch);
+            child = ch.get_next(ast);
+        }
+    }
 }
 
 const LOOP_PARAM_NAME_PREFIX: &str = "$jscomp$loop_param$";
@@ -118,15 +192,22 @@ impl Es6RewriteBlockScopedDeclaration {
         src_name: NodeId,
         dest_declaration: NodeId,
     ) {
-        let mut existing_info = src_declaration.get_jsdoc_info(ast);
-        if existing_info.is_none() {
+        let existing_info = if let Some(info) = src_declaration.get_jsdoc_info(ast) {
+            Some(info)
+        } else if let Some(info) = src_name.get_jsdoc_info(ast) {
             // Extract inline JSDoc from "src" and add it to the "dest" node.
-            existing_info = src_name.get_jsdoc_info(ast);
             src_name.set_jsdoc_info(ast, None);
+            Some(info)
+        } else {
+            None
+        };
+        if let Some(info) = existing_info {
+            let mut builder = JSDocInfoBuilder::maybe_copy_from(Some(info.as_ref()));
+            let built = builder.build();
+            dest_declaration.set_jsdoc_info(ast, built);
+        } else if dest_declaration.get_jsdoc_info_ref(ast).is_some() {
+            dest_declaration.set_jsdoc_info(ast, None);
         }
-        let mut builder = JSDocInfoBuilder::maybe_copy_from(existing_info.as_deref());
-        let built = builder.build();
-        dest_declaration.set_jsdoc_info(ast, built);
     }
 
     // port: Es6RewriteBlockScopedDeclaration#maybeAddConstJSDoc
@@ -137,6 +218,20 @@ impl Es6RewriteBlockScopedDeclaration {
         dest_declaration: NodeId,
     ) {
         if src_declaration.is_const(ast) {
+            if src_declaration.get_jsdoc_info_ref(ast).is_none()
+                && src_name.get_jsdoc_info_ref(ast).is_none()
+            {
+                static CONST_ONLY_JSDOC: LazyLock<
+                    std::sync::Arc<closure_rhino::jsdoc_info::JSDocInfo>,
+                > = LazyLock::new(|| {
+                    let mut builder = JSDocInfoBuilder::maybe_copy_from(None);
+                    builder.record_constancy();
+                    builder.build().unwrap()
+                });
+                dest_declaration
+                    .set_jsdoc_info(ast, Some(std::sync::Arc::clone(&CONST_ONLY_JSDOC)));
+                return;
+            }
             Self::extract_inline_jsdoc(ast, src_declaration, src_name, dest_declaration);
             let info = dest_declaration.get_jsdoc_info(ast);
             let mut builder = JSDocInfoBuilder::maybe_copy_from(info.as_deref());
@@ -389,20 +484,276 @@ impl Es6RewriteBlockScopedDeclaration {
             }
         }
     }
+
+    /// Rust-only (performance divergence): Pass 1 (`visit`) never calls `t.get_scope()` and only
+    /// reacts to `Token::LET`, `Token::CONST`, and unexpected `Token::FOR_OF` children. Collect
+    /// `LET`/`CONST` nodes across candidate scripts in parallel on `&Ast` in exact `NodeTraversal`
+    /// post-order, then run `visit_block_scoped_name_declaration` serially on the collected nodes.
+    fn collect_let_consts_parallel(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        mode: FastMode,
+    ) -> bool {
+        let mut units: Vec<NodeId> = Vec::new();
+        if root.is_root(compiler) {
+            let mut child = root.get_first_child(compiler);
+            while let Some(c) = child {
+                if c.is_script(compiler) {
+                    let container = match c.get_first_child(compiler) {
+                        Some(body) if body.is_module_body(compiler) => body,
+                        _ => c,
+                    };
+                    let mut stmt = container.get_first_child(compiler);
+                    while let Some(s) = stmt {
+                        units.push(s);
+                        stmt = s.get_next(compiler);
+                    }
+                } else {
+                    units.push(c);
+                }
+                child = c.get_next(compiler);
+            }
+        } else {
+            units.push(root);
+        }
+
+        if units.is_empty() {
+            return true;
+        }
+
+        let ast: &Ast = &compiler.ast;
+        let unit_chars: usize = units
+            .iter()
+            .map(|&u| u.get_length(ast).max(0) as usize)
+            .sum();
+        let threads =
+            parallel_parse::parallel_thread_count_for_chars(units.len(), 4, unit_chars, 750_000, 8);
+        let mut collected: Vec<NodeId> = Vec::new();
+        let mut saw_for_of_child = false;
+
+        if threads >= 2 {
+            let buckets = parallel_parse::run_scoped_indexed(
+                "block-scoped-scan",
+                threads,
+                &units,
+                |_idx, &unit| {
+                    let mut out = Vec::new();
+                    let mut for_of_bad = false;
+                    collect_let_const_postorder(ast, unit, &mut out, &mut for_of_bad);
+                    if out.is_empty() && !for_of_bad {
+                        None
+                    } else {
+                        Some((out, for_of_bad))
+                    }
+                },
+            );
+            let mut indexed = Vec::new();
+            for bucket in buckets {
+                indexed.extend(bucket);
+            }
+            indexed.sort_unstable_by_key(|(idx, _)| *idx);
+            for (_, (out, bad)) in indexed {
+                if bad {
+                    saw_for_of_child = true;
+                    break;
+                }
+                collected.extend(out);
+            }
+        } else {
+            for &unit in &units {
+                collect_let_const_postorder(ast, unit, &mut collected, &mut saw_for_of_child);
+                if saw_for_of_child {
+                    break;
+                }
+            }
+        }
+
+        if saw_for_of_child {
+            // Fall back to serial `NodeTraversal` so the exact `check_state!` panic fires.
+            return false;
+        }
+
+        if mode == FastMode::Verify {
+            let mut serial = Vec::new();
+            let mut serial_bad = false;
+            collect_let_const_postorder(&compiler.ast, root, &mut serial, &mut serial_bad);
+            assert!(!serial_bad);
+            assert_eq!(
+                collected, serial,
+                "CLOSURE_RS_BLOCK_SCOPED_FAST=verify: Pass 1 let/const collection mismatch"
+            );
+        }
+
+        for n in collected {
+            self.let_consts.insert(n);
+            let mut name_node = n.get_first_child(compiler);
+            while let Some(name) = name_node {
+                self.visit_block_scoped_name_declaration(compiler, n, name);
+                name_node = name.get_next(compiler);
+            }
+        }
+        true
+    }
+}
+
+/// Rust-only (performance divergence): recursive post-order collector for Pass 1 of
+/// `Es6RewriteBlockScopedDeclaration`, matching `NodeTraversal` (`CLASS` / `CLASS_MEMBERS` order).
+fn collect_let_const_postorder(
+    ast: &Ast,
+    n: NodeId,
+    out: &mut Vec<NodeId>,
+    saw_for_of_child: &mut bool,
+) {
+    let tok = n.get_token(ast);
+    if tok == Token::FOR_OF && n.has_children(ast) {
+        *saw_for_of_child = true;
+        return;
+    }
+    match tok {
+        Token::CLASS => {
+            let class_name = n.get_first_child(ast).unwrap();
+            let extends_clause = class_name.get_next(ast).unwrap();
+            let body = extends_clause.get_next(ast).unwrap();
+            collect_let_const_postorder(ast, extends_clause, out, saw_for_of_child);
+            collect_let_const_postorder(ast, class_name, out, saw_for_of_child);
+            collect_let_const_postorder(ast, body, out, saw_for_of_child);
+            return;
+        }
+        Token::CLASS_MEMBERS => {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let c_tok = c.get_token(ast);
+                if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
+                    collect_let_const_postorder(
+                        ast,
+                        c.get_first_child(ast).unwrap(),
+                        out,
+                        saw_for_of_child,
+                    );
+                }
+                child = c.get_next(ast);
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let c_tok = c.get_token(ast);
+                if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
+                    if c_tok == Token::COMPUTED_PROP || c.has_two_children(ast) {
+                        collect_let_const_postorder(
+                            ast,
+                            c.get_last_child(ast).unwrap(),
+                            out,
+                            saw_for_of_child,
+                        );
+                    }
+                } else {
+                    collect_let_const_postorder(ast, c, out, saw_for_of_child);
+                }
+                child = c.get_next(ast);
+            }
+            return;
+        }
+        _ => {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                collect_let_const_postorder(ast, c, out, saw_for_of_child);
+                if *saw_for_of_child {
+                    return;
+                }
+                child = c.get_next(ast);
+            }
+        }
+    }
+    if matches!(tok, Token::LET | Token::CONST) {
+        out.push(n);
+    }
 }
 
 impl CompilerPass for Es6RewriteBlockScopedDeclaration {
     // port: Es6RewriteBlockScopedDeclaration#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        let mode = *FAST_MODE;
+        // Rust-only (performance divergence): if the AST arena has never seen `LET`, `CONST`, or
+        // `FOR_OF`, neither Pass 1 nor Pass 2 can find any declaration or loop closure.
+        if mode != FastMode::Off
+            && !compiler.has_seen_token(Token::LET)
+            && !compiler.has_seen_token(Token::CONST)
+            && !compiler.has_seen_token(Token::FOR_OF)
+        {
+            if mode == FastMode::Verify {
+                assert_no_let_const_or_for_of(compiler, root);
+            }
+            TranspilationPasses::maybe_mark_features_as_transpiled_away(
+                compiler,
+                root,
+                transpiled_features(),
+            );
+            return;
+        }
         // All declared names are already unique post normalize, so we can safely just switch
         // 'let' or 'const' to 'var' in all non-loop cases.
         // - Gather a list of let & const variables
         // - Also add `= void 0` to any that are not initialized.
-        NodeTraversal::traverse(compiler, root, self);
-        let mut transformer = LoopClosureTransformer::new();
-        NodeTraversal::traverse(compiler, root, &mut transformer);
-        transformer.transform_loop_closure(compiler, self);
+        if mode == FastMode::Off || !self.collect_let_consts_parallel(compiler, root, mode) {
+            NodeTraversal::traverse(compiler, root, self);
+        }
+        // Rust-only (performance divergence): Pass 2 (`LoopClosureTransformer`) only rewrites
+        // loops that declare a `let`/`const` AND contain a nested `FUNCTION` capturing it. When no
+        // `let`/`const` exists, or no loop-declared `let`/`const` sits in a loop with a nested
+        // `FUNCTION`, Pass 2 cannot populate `loop_object_map` and can be skipped. Otherwise prune
+        // Pass 2 to the candidate loops and filter `NAME` lookups by loop-declared variable names.
+        if mode == FastMode::Off {
+            let mut transformer = LoopClosureTransformer::new();
+            NodeTraversal::traverse(compiler, root, &mut transformer);
+            transformer.transform_loop_closure(compiler, self);
+        } else if !self.let_consts.is_empty() {
+            let filter = LoopClosureFilter::build(compiler, root, &self.let_consts);
+            if let Some(filter) = filter {
+                let mut transformer = LoopClosureTransformer::with_filter(filter);
+                NodeTraversal::traverse(compiler, root, &mut transformer);
+                if mode == FastMode::Verify {
+                    let mut verifier = LoopClosureVerifier::default();
+                    NodeTraversal::traverse(compiler, root, &mut verifier);
+                    let fast_loops: IndexSet<NodeId> =
+                        transformer.loop_object_map.keys().copied().collect();
+                    assert_eq!(
+                        fast_loops, verifier.loops,
+                        "CLOSURE_RS_BLOCK_SCOPED_FAST=verify: loop_object_map mismatch"
+                    );
+                    let fast_wraps: IndexSet<NodeId> = transformer
+                        .nodes_requiring_loop_objects_closure_map
+                        .keys()
+                        .copied()
+                        .collect();
+                    assert_eq!(
+                        fast_wraps, verifier.nodes_to_wrap,
+                        "CLOSURE_RS_BLOCK_SCOPED_FAST=verify: nodes_to_wrap mismatch"
+                    );
+                    for (&var, refs) in &verifier.reference_map {
+                        if transformer
+                            .loop_objects
+                            .iter()
+                            .any(|o| o.vars.contains(&var))
+                        {
+                            assert_eq!(
+                                transformer.reference_map.get(&var),
+                                Some(refs),
+                                "CLOSURE_RS_BLOCK_SCOPED_FAST=verify: reference_map mismatch"
+                            );
+                        }
+                    }
+                }
+                transformer.transform_loop_closure(compiler, self);
+            } else if mode == FastMode::Verify {
+                let mut verifier = LoopClosureVerifier::default();
+                NodeTraversal::traverse(compiler, root, &mut verifier);
+                assert!(
+                    verifier.loops.is_empty(),
+                    "CLOSURE_RS_BLOCK_SCOPED_FAST=verify: skipped Pass 2 but found loop closures"
+                );
+            }
+        }
         self.rewrite_decls_to_vars(compiler);
         TranspilationPasses::maybe_mark_features_as_transpiled_away(
             compiler,
@@ -450,6 +801,147 @@ const LOOP_OBJECT_NAME: &str = "$jscomp$loop";
 /// Java's inner class reaches the enclosing pass's fields; here the pass is passed in after the
 /// traversal. LoopObjects are identity objects in Java; they live in `loop_objects` and are named
 /// by index.
+/// Rust-only (performance divergence): pruning state built from Pass 1's `let_consts` so Pass 2
+/// only enters loops that declare a `let`/`const` and contain a nested `FUNCTION`, and only
+/// resolves `NAME`s matching one of those loop-declared names.
+struct LoopClosureFilter {
+    candidate_loops: LookupSet<NodeId>,
+    candidate_ancestors: LookupSet<NodeId>,
+    loop_decl_names: LookupSet<JsString>,
+    filter_by_name: bool,
+    in_candidate_loop_depth: usize,
+}
+
+impl LoopClosureFilter {
+    fn build(ast: &Ast, root: NodeId, let_consts: &IndexSet<NodeId>) -> Option<Self> {
+        let mut decl_loops: Vec<(NodeId, NodeId)> = Vec::new();
+        for &decl in let_consts {
+            if let Some(loop_node) = enclosing_loop_before_function(ast, decl) {
+                decl_loops.push((decl, loop_node));
+            }
+        }
+        if decl_loops.is_empty() {
+            return None;
+        }
+        let mut candidate_loops: LookupSet<NodeId> = LookupSet::default();
+        let mut checked_loops: LookupSet<NodeId> = LookupSet::default();
+        for &(_, loop_node) in &decl_loops {
+            if checked_loops.insert(loop_node) && has_descendant_function(ast, loop_node) {
+                candidate_loops.insert(loop_node);
+            }
+        }
+        if candidate_loops.is_empty() {
+            return None;
+        }
+        let mut candidate_ancestors: LookupSet<NodeId> = LookupSet::default();
+        let mut loop_decl_names: LookupSet<JsString> = LookupSet::default();
+        let mut filter_by_name = true;
+        let mut ancestors_added: LookupSet<NodeId> = LookupSet::default();
+        for &(decl, loop_node) in &decl_loops {
+            if !candidate_loops.contains(&loop_node) {
+                continue;
+            }
+            if ancestors_added.insert(loop_node) {
+                let mut cur = loop_node.get_parent(ast);
+                while let Some(ancestor) = cur {
+                    if !candidate_ancestors.insert(ancestor) || ancestor == root {
+                        break;
+                    }
+                    cur = ancestor.get_parent(ast);
+                }
+                candidate_ancestors.insert(root);
+            }
+            for child in decl.children(ast) {
+                if child.is_name(ast) {
+                    loop_decl_names.insert(child.get_string(ast));
+                } else {
+                    filter_by_name = false;
+                }
+            }
+        }
+        Some(Self {
+            candidate_loops,
+            candidate_ancestors,
+            loop_decl_names,
+            filter_by_name,
+            in_candidate_loop_depth: 0,
+        })
+    }
+}
+
+/// Rust-only (`=verify`): read-only replica of unpruned `LoopClosureTransformer` without mutating
+/// `unique_id_supplier`, used to cross-check `LoopClosureFilter`.
+#[derive(Default)]
+struct LoopClosureVerifier {
+    loops: IndexSet<NodeId>,
+    nodes_to_wrap: IndexSet<NodeId>,
+    reference_map: IndexMap<VarId, IndexSet<NodeId>>,
+}
+
+impl Callback for LoopClosureVerifier {
+    fn should_traverse(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        _parent: Option<NodeId>,
+    ) -> bool {
+        if !NodeUtil::is_reference_name(t, n) {
+            return true;
+        }
+        let referenced_in = t.get_scope();
+        let Some(var) = referenced_in.get_var_of_node(t.get_compiler(), n) else {
+            return true;
+        };
+        let compiler = t.get_compiler();
+        if !var.is_let(compiler) && !var.is_const(compiler) {
+            return true;
+        }
+        let declared_in = var.get_scope(compiler);
+        let loop_node;
+        let mut s = declared_in;
+        loop {
+            let scope_root = s.get_root_node(compiler);
+            if NodeUtil::is_loop_structure(compiler, scope_root) {
+                loop_node = scope_root;
+                break;
+            } else if let Some(scope_root_parent) = scope_root.get_parent(compiler)
+                && NodeUtil::is_loop_structure(compiler, scope_root_parent)
+            {
+                loop_node = scope_root_parent;
+                break;
+            } else if s.is_function_block_scope(compiler) || s.is_global(compiler) {
+                return true;
+            }
+            s = check_not_null!(s.get_parent(compiler));
+        }
+        self.reference_map.entry(var).or_default().insert(n);
+        let mut outer_most_function_scope: Option<ScopeId> = None;
+        let mut s = referenced_in;
+        while s != declared_in && s.get_root_node(compiler) != loop_node {
+            if s.is_function_scope(compiler) {
+                outer_most_function_scope = Some(s);
+            }
+            s = check_not_null!(s.get_parent(compiler));
+        }
+        if let Some(outer_most_function_scope) = outer_most_function_scope {
+            let enclosing_function = outer_most_function_scope.get_root_node(compiler);
+            let enclosing_function_parent =
+                check_not_null!(enclosing_function.get_parent(compiler));
+            let node_to_wrap = if enclosing_function_parent.is_getter_def(compiler)
+                || enclosing_function_parent.is_setter_def(compiler)
+            {
+                check_not_null!(enclosing_function.get_grandparent(compiler))
+            } else {
+                enclosing_function
+            };
+            self.loops.insert(loop_node);
+            self.nodes_to_wrap.insert(node_to_wrap);
+        }
+        true
+    }
+    fn visit(&mut self, _t: &mut NodeTraversal<'_>, _n: NodeId, _parent: Option<NodeId>) {}
+}
+
 // port: Es6RewriteBlockScopedDeclaration.LoopClosureTransformer
 struct LoopClosureTransformer {
     loop_objects: Vec<LoopObject>,
@@ -457,6 +949,7 @@ struct LoopClosureTransformer {
     nodes_requiring_loop_objects_closure_map: IndexMap<NodeId, IndexSet<usize>>,
     nodes_handled_for_loop_object_closure: IndexSet<(NodeId, JsString)>,
     reference_map: IndexMap<VarId, IndexSet<NodeId>>,
+    filter: Option<LoopClosureFilter>,
 }
 
 impl LoopClosureTransformer {
@@ -467,6 +960,14 @@ impl LoopClosureTransformer {
             nodes_requiring_loop_objects_closure_map: IndexMap::<_, _>::default(),
             nodes_handled_for_loop_object_closure: IndexSet::<_>::default(),
             reference_map: IndexMap::<_, _>::default(),
+            filter: None,
+        }
+    }
+
+    fn with_filter(filter: LoopClosureFilter) -> Self {
+        Self {
+            filter: Some(filter),
+            ..Self::new()
         }
     }
 
@@ -1097,13 +1598,26 @@ impl Callback for LoopClosureTransformer {
         n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
-        if !NodeUtil::is_reference_name(t, n) {
+        if let Some(filter) = &mut self.filter {
+            if filter.candidate_loops.contains(&n) {
+                filter.in_candidate_loop_depth += 1;
+                return true;
+            }
+            if filter.in_candidate_loop_depth == 0 {
+                return filter.candidate_ancestors.contains(&n);
+            }
+            if !NodeUtil::is_reference_name(t, n) {
+                return true;
+            }
+            if filter.filter_by_name && !filter.loop_decl_names.contains(n.get_string_ref(t)) {
+                return true;
+            }
+        } else if !NodeUtil::is_reference_name(t, n) {
             return true;
         }
 
-        let name = n.get_string(t);
         let referenced_in: ScopeId = t.get_scope();
-        let Some(var) = referenced_in.get_var(t.get_compiler(), name.clone()) else {
+        let Some(var) = referenced_in.get_var_of_node(t.get_compiler(), n) else {
             return true;
         };
 
@@ -1168,6 +1682,7 @@ impl Callback for LoopClosureTransformer {
             } else {
                 enclosing_function
             };
+            let name = n.get_string(compiler);
             if self
                 .nodes_handled_for_loop_object_closure
                 .contains(&(node_to_wrap_in_closure, name.clone()))
@@ -1197,7 +1712,13 @@ impl Callback for LoopClosureTransformer {
         true
     }
 
-    fn visit(&mut self, _t: &mut NodeTraversal<'_>, _n: NodeId, _parent: Option<NodeId>) {}
+    fn visit(&mut self, _t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
+        if let Some(filter) = &mut self.filter
+            && filter.candidate_loops.contains(&n)
+        {
+            filter.in_candidate_loop_depth -= 1;
+        }
+    }
 }
 
 // port: Es6RewriteBlockScopedDeclaration.LoopClosureTransformer.LoopObject

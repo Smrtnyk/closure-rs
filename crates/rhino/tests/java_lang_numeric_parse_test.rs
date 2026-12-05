@@ -23,7 +23,9 @@ fn units(encoded: &str) -> Vec<u16> {
     assert_eq!(encoded.len() % 4, 0, "invalid fixture UTF-16 encoding");
     encoded
         .as_bytes()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|unit| u16::from_str_radix(std::str::from_utf8(unit).unwrap(), 16).unwrap())
         .collect()
 }

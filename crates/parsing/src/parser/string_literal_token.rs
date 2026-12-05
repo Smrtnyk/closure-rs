@@ -17,9 +17,7 @@
 //   src/com/google/javascript/jscomp/parsing/parser/StringLiteralToken.java.
 
 use super::{
-    JsString,
-    literal_token::LiteralToken,
-    token::{Token, TokenData},
+    token::{FLAG_UNESCAPED_UNICODE_SEP, Token, TokenData},
     token_type::TokenType,
     util::SourceRange,
 };
@@ -27,25 +25,28 @@ use super::{
 /// A single or double quoted JavaScript string literal.
 #[derive(Clone, Debug)]
 pub struct StringLiteralToken {
-    pub literal: LiteralToken,
     has_unescaped_unicode_line_or_paragraph_separator: bool,
 }
 
 impl StringLiteralToken {
     // port: StringLiteralToken#<init>
+    // Rust-only (performance divergence): raw string text is sliced from `SourceFile` via
+    // `location` in IRFactory instead of allocating a temporary quoted `JsString`.
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(
-        value: JsString,
+    pub fn new_source_backed(
         location: SourceRange,
         has_unescaped_unicode_line_or_paragraph_separator: bool,
     ) -> Token {
         Token {
             type_: TokenType::STRING,
             location,
-            data: TokenData::StringLiteral(Self {
-                literal: LiteralToken { value },
-                has_unescaped_unicode_line_or_paragraph_separator,
-            }),
+            data: TokenData::SourceLiteral,
+            flags: if has_unescaped_unicode_line_or_paragraph_separator {
+                FLAG_UNESCAPED_UNICODE_SEP
+            } else {
+                0
+            },
+            keyword: None,
         }
     }
 

@@ -49,8 +49,8 @@ impl Digest {
 
     pub fn feed_units(&mut self, units: &[u16]) {
         self.feed(units.len() as u64);
-        let mut chunks = units.chunks_exact(4);
-        for chunk in &mut chunks {
+        let (chunks, rem) = units.as_chunks::<4>();
+        for chunk in chunks {
             self.feed(
                 u64::from(chunk[0])
                     | (u64::from(chunk[1]) << 16)
@@ -58,7 +58,7 @@ impl Digest {
                     | (u64::from(chunk[3]) << 48),
             );
         }
-        for &unit in chunks.remainder() {
+        for &unit in rem {
             self.feed(u64::from(unit));
         }
     }

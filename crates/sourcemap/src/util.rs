@@ -38,6 +38,12 @@ impl Util {
         (u.wrapping_sub(0x20) < 0x60) & (u != 0x22) & (u != 0x3c) & (u != 0x3e) & (u != 0x5c)
     }
 
+    /// Byte-width `SAFE_JSON_ASCII` predicate for 16-byte SIMD-friendly UTF-8 runs.
+    #[inline(always)]
+    fn is_safe_json_ascii_byte(b: u8) -> bool {
+        (b.wrapping_sub(0x20) < 0x60) & (b != 0x22) & (b != 0x3c) & (b != 0x3e) & (b != 0x5c)
+    }
+
     // port: Util#escapeString
     pub fn escape_string(s: impl Into<JsString>) -> JsString {
         let s = s.into();
@@ -125,6 +131,148 @@ impl Util {
         }
         buf[len] = b'"';
         out.write_str(std::str::from_utf8(&buf[..=len]).unwrap())
+    }
+
+    /// Rust-only (performance divergence): escape valid UTF-8 bytes directly to JSON ASCII without
+    /// decoding to UTF-16 `JsString` first. Produces byte-identical output to
+    /// `write_escaped_string(&JsString::from(s))`.
+    pub fn write_escaped_utf8_bytes(out: &mut dyn Write, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let mut buf = [0u8; 16384];
+        buf[0] = b'"';
+        let mut len = 1;
+        let mut i = 0;
+        let n = bytes.len();
+        while i < n {
+            // Keep 13 bytes free: up to 12 bytes for a surrogate pair (`\uXXXX\uYYYY`) plus 1 byte
+            // for the closing quote.
+            let avail = (buf.len() - 13).saturating_sub(len);
+            if avail == 0 {
+                out.write_str(std::str::from_utf8(&buf[..len]).unwrap())?;
+                len = 0;
+                continue;
+            }
+            let b = bytes[i];
+            if b < 128 && Self::SAFE_JSON_ASCII[b as usize] {
+                let run_limit = (i + avail).min(n);
+                let mut j = i;
+                // Rust-only (performance divergence): 16 ASCII bytes per step while all are safe.
+                while j + 16 <= run_limit {
+                    let block: &[u8; 16] = bytes[j..j + 16].try_into().unwrap();
+                    if !block
+                        .iter()
+                        .fold(true, |all, &c| all & Self::is_safe_json_ascii_byte(c))
+                    {
+                        break;
+                    }
+                    buf[len..len + 16].copy_from_slice(block);
+                    len += 16;
+                    j += 16;
+                }
+                while j < run_limit {
+                    let c = bytes[j];
+                    if c >= 128 || !Self::SAFE_JSON_ASCII[c as usize] {
+                        break;
+                    }
+                    buf[len] = c;
+                    len += 1;
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            if b >= 0x80 {
+                let ch = s[i..].chars().next().unwrap();
+                let mut u16_buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut u16_buf).iter() {
+                    buf[len..len + 6].copy_from_slice(&Self::hex_escape(u));
+                    len += 6;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            let (escape, escape_len): ([u8; 6], usize) = match b {
+                0x0a => (*b"\\n    ", 2),
+                0x0d => (*b"\\r    ", 2),
+                0x09 => (*b"\\t    ", 2),
+                0x5c => (*b"\\\\    ", 2),
+                0x22 => (*b"\\\"    ", 2),
+                0x3e if i >= 2
+                    && bytes[i - 1] == bytes[i - 2]
+                    && matches!(bytes[i - 1], 0x2d | 0x5d) =>
+                {
+                    (*b"\\u003e", 6)
+                }
+                0x3c if Self::starts_html_sequence_utf8(s, i + 1) => (*b"\\u003c", 6),
+                0x20..=0x7f => {
+                    buf[len] = b;
+                    len += 1;
+                    i += 1;
+                    continue;
+                }
+                _ => (Self::hex_escape(u16::from(b)), 6),
+            };
+            buf[len..len + 6].copy_from_slice(&escape);
+            len += escape_len;
+            i += 1;
+        }
+        buf[len] = b'"';
+        out.write_str(std::str::from_utf8(&buf[..=len]).unwrap())
+    }
+
+    fn starts_html_sequence_utf8(s: &str, start: usize) -> bool {
+        let tail = &s.as_bytes()[start..];
+        if tail.starts_with(b"!--") {
+            return true;
+        }
+        if tail.first() != Some(&b'/') {
+            return false;
+        }
+        if tail.len() >= 7 && tail[..7].is_ascii() {
+            return tail[1..7].eq_ignore_ascii_case(b"script");
+        }
+        // Fallback for non-ASCII case folding (e.g., U+017F long s or U+0130 dotted I).
+        let mut units = [0u16; 7];
+        let mut count = 0usize;
+        for ch in s[start..].chars() {
+            let mut tmp = [0u16; 2];
+            for &u in ch.encode_utf16(&mut tmp).iter() {
+                units[count] = u;
+                count += 1;
+                if count == 7 {
+                    break;
+                }
+            }
+            if count == 7 {
+                break;
+            }
+        }
+        if count < 7 {
+            return false;
+        }
+        const END_SCRIPT: [u16; 7] = [
+            b'/' as u16,
+            b's' as u16,
+            b'c' as u16,
+            b'r' as u16,
+            b'i' as u16,
+            b'p' as u16,
+            b't' as u16,
+        ];
+        for (c1, c2) in units.into_iter().zip(END_SCRIPT) {
+            if c1 == c2 {
+                continue;
+            }
+            let u1 = crate::java_string::to_upper_case(c1);
+            let u2 = crate::java_string::to_upper_case(c2);
+            if u1 == u2
+                || crate::java_string::to_lower_case(u1) == crate::java_string::to_lower_case(u2)
+            {
+                continue;
+            }
+            return false;
+        }
+        true
     }
 
     fn starts_html_sequence(s: &JsString, start: usize) -> bool {
@@ -217,6 +365,29 @@ mod escape_block_tests {
                 // scalar path, which the blocks never take for '<' or '>'.
                 assert!(actual.starts_with('"') && actual.ends_with('"'));
             }
+        }
+    }
+
+    #[test]
+    fn utf8_escaping_matches_utf16_escaping() {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "plain ascii string longer than sixteen bytes 0123456789abcdef".into(),
+            "abcdefgh\"ijklmnop\\qrstuvwx<yz</script></SCRIPT></\u{017f}cript></scr\u{0130}pt><!--comment-->]]>-> ]> \u{00}\u{08}\u{09}\u{0a}\u{0d}\u{1f}\u{7f}\u{80}\u{2028}\u{2029}\u{1f600}🚀".into(),
+            "<!--".into(),
+            "</script>".into(),
+            "-->".into(),
+            "]]>".into(),
+        ];
+        let mut big = "0123456789abcdef".repeat(1024);
+        big.push_str("🚀</script>-->]]>\n\t\"\\");
+        cases.push(big);
+        for text in &cases {
+            let mut expected = String::new();
+            Util::write_escaped_string(&mut expected, &JsString::from(text.as_str())).unwrap();
+            let mut actual = String::new();
+            Util::write_escaped_utf8_bytes(&mut actual, text).unwrap();
+            assert_eq!(actual, expected, "mismatch on {text:?}");
         }
     }
 }

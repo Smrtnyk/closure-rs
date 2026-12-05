@@ -42,7 +42,7 @@ pub static MALFORMED_REGEXP: DiagnosticType =
     DiagnosticType::warning("JSC_MALFORMED_REGEXP", "Malformed Regular Expression: {0}");
 
 // port: CheckRegExp#REGEXP_PROPERTY_SKIPLIST
-const REGEXP_PROPERTY_SKIPLIST: [&str; 21] = [
+pub(crate) const REGEXP_PROPERTY_SKIPLIST: [&str; 21] = [
     "$1",
     "$2",
     "$3",
@@ -95,6 +95,22 @@ impl CheckRegExp {
             report_errors,
             global_reg_exp_properties_used: false,
             capture: None,
+        }
+    }
+
+    /// Rust-only (performance divergence): constructs a `CheckRegExp` populated by parallel
+    /// `CheckLookahead` workers (`strict_mode_check::traverse_leading`).
+    pub(crate) fn from_lookahead(
+        assume_all_global_regexp_usages_visible: bool,
+        report_errors: bool,
+        global_reg_exp_properties_used: bool,
+        errors: Vec<crate::js_error::JSError>,
+    ) -> Self {
+        Self {
+            assume_all_global_regexp_usages_visible,
+            report_errors,
+            global_reg_exp_properties_used,
+            capture: Some(errors),
         }
     }
 }

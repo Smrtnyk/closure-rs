@@ -66,6 +66,10 @@ pub struct MappedCodePrinter<'a> {
     source_map_detail_level: DetailLevel,
     license_tracker: Option<&'a mut dyn LicenseTracker>,
     pub code: Vec<u16>,
+    /// Rust-only (performance divergence): line lengths recorded incrementally on every newline
+    /// and line cut when `create_src_map` is true, avoiding rescanning the full output string in
+    /// `finish`.
+    line_lengths: Vec<i32>,
     line_length_threshold: i32,
     line_length: i32,
     line_index: i32,
@@ -88,6 +92,7 @@ impl<'a> MappedCodePrinter<'a> {
             source_map_detail_level,
             license_tracker,
             code: Vec::with_capacity(1024),
+            line_lengths: Vec::new(),
             line_length_threshold: if line_length_threshold <= 0 {
                 i32::MAX
             } else {
@@ -119,11 +124,17 @@ impl<'a> MappedCodePrinter<'a> {
             .clone()
             .map(|mappings| Self::adjust_mappings(code, mappings))
     }
-    fn adjust_mappings(code: &JsString, mut mappings: Vec<Mapping>) -> Vec<Mapping> {
+    fn adjust_mappings(code: &JsString, mappings: Vec<Mapping>) -> Vec<Mapping> {
         let line_lengths = Self::compute_line_lengths(code);
+        Self::adjust_mappings_with_line_lengths(&line_lengths, mappings)
+    }
+    fn adjust_mappings_with_line_lengths(
+        line_lengths: &[i32],
+        mut mappings: Vec<Mapping>,
+    ) -> Vec<Mapping> {
         for mapping in &mut mappings {
             mapping.end = Some(Self::adjust_end_position(
-                &line_lengths,
+                line_lengths,
                 mapping
                     .end
                     .expect("NullPointerException: source mapping end"),
@@ -132,10 +143,14 @@ impl<'a> MappedCodePrinter<'a> {
         mappings
     }
     // Rust-only (performance divergence): after the final token, the builder owns both
-    // buffers. Reuse them while adjusting line ends. Public getters can still be read again.
+    // buffers and the incrementally recorded line lengths. Reuse them while adjusting line ends.
+    // Public getters can still be read again.
     fn finish(self) -> SourceAndMappings {
         let source = JsString::from_units(self.code);
-        let mappings = self.all_mappings.map(|m| Self::adjust_mappings(&source, m));
+        let mappings = self.all_mappings.map(|m| {
+            debug_assert_eq!(self.line_lengths, Self::compute_line_lengths(&source));
+            Self::adjust_mappings_with_line_lengths(&self.line_lengths, m)
+        });
         SourceAndMappings { source, mappings }
     }
     /// Reports to the code consumer that the given line has been cut at the given position, i.e. a
@@ -267,6 +282,14 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     fn append(&mut self, str: &JsString) {
         self.code.extend_from_slice(str.as_units());
         self.line_length += str.length() as i32;
+    }
+    /// Rust-only (performance divergence): zero-alloc ASCII append directly into `self.code`.
+    fn append_ascii(&mut self, s: &str) {
+        self.code.extend(s.bytes().map(u16::from));
+        self.line_length += s.len() as i32;
+    }
+    fn add_constant_ascii(&mut self, newcode: &str) {
+        self.add_ascii(newcode);
     }
     // port: CodePrinter.MappedCodePrinter#trackLicenses
     fn track_licenses(&mut self, ast: &Ast, node: NodeId) {
@@ -409,11 +432,27 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         // For pretty printing: indent at the beginning of the line, except template literal lines.
         if self.mapped.line_length == 0 && !self.is_in_template_literal() {
             for _ in 0..self.indent {
-                self.mapped.code.extend(Self::INDENT.encode_utf16());
+                self.mapped
+                    .code
+                    .extend_from_slice(&[b' ' as u16, b' ' as u16]);
                 self.mapped.line_length += Self::INDENT.len() as i32;
             }
         }
         self.mapped.append(str);
+    }
+    fn append_ascii(&mut self, s: &str) {
+        if self.mapped.line_length == 0 && !self.is_in_template_literal() {
+            for _ in 0..self.indent {
+                self.mapped
+                    .code
+                    .extend_from_slice(&[b' ' as u16, b' ' as u16]);
+                self.mapped.line_length += Self::INDENT.len() as i32;
+            }
+        }
+        self.mapped.append_ascii(s);
+    }
+    fn add_constant_ascii(&mut self, newcode: &str) {
+        self.add_ascii(newcode);
     }
     /// Attempt to read the number format out of the original source location, falling back to the
     /// default behavior if we cannot locate it.
@@ -455,6 +494,9 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
         if self.mapped.line_length <= 0 && !self.is_in_template_literal() {
             return;
         }
+        if self.mapped.create_src_map {
+            self.mapped.line_lengths.push(self.mapped.line_length);
+        }
         self.mapped.code.push(b'\n' as u16);
         self.mapped.line_index += 1;
         self.mapped.line_length = 0;
@@ -490,7 +532,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     }
     // port: CodePrinter.PrettyCodePrinter#listSeparator
     fn list_separator(&mut self) {
-        self.add(&", ".into());
+        self.add_ascii(", ");
         self.maybe_line_break();
     }
     // port: CodePrinter.PrettyCodePrinter#optionalListSeparator
@@ -521,11 +563,15 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     // port: CodePrinter.PrettyCodePrinter#appendOp
     fn append_op(&mut self, op: &str, bin_op: bool) {
         if self.get_last_char() != b' ' as u16 && bin_op && !op.starts_with(',') {
-            self.add(ascii_token(b' '));
+            self.add_ascii(" ");
         }
-        self.add(&op.into());
+        if op.is_ascii() {
+            self.add_ascii(op);
+        } else {
+            self.add(&op.into());
+        }
         if bin_op {
-            self.add(ascii_token(b' '));
+            self.add_ascii(" ");
         }
     }
     /// If the body of a for loop or the then clause of an if statement has a single statement,
@@ -560,10 +606,7 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
             && parent.has_x_children(ast, 3)
             && Some(n) == parent.get_last_child(ast);
         let only_child_is_if = n.has_one_child(ast) && n.get_first_child(ast).unwrap().is_if(ast);
-        if is_else && only_child_is_if {
-            return false;
-        }
-        true
+        !(is_else && only_child_is_if)
     }
     // port: CodePrinter.PrettyCodePrinter#maybeInsertSpace
     fn maybe_insert_space(&mut self) {
@@ -666,6 +709,12 @@ impl CodeConsumer for CompactCodePrinter<'_> {
     fn append(&mut self, str: &JsString) {
         self.mapped.append(str);
     }
+    fn append_ascii(&mut self, s: &str) {
+        self.mapped.append_ascii(s);
+    }
+    fn add_constant_ascii(&mut self, newcode: &str) {
+        self.add_ascii(newcode);
+    }
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         self.mapped.start_source_mapping(ast, node);
     }
@@ -680,6 +729,9 @@ impl CodeConsumer for CompactCodePrinter<'_> {
     fn start_new_line(&mut self) {
         if self.mapped.line_length <= 0 && !self.is_in_template_literal() {
             return;
+        }
+        if self.mapped.create_src_map {
+            self.mapped.line_lengths.push(self.mapped.line_length);
         }
         self.mapped.code.push(b'\n' as u16);
         self.mapped.line_length = 0;
@@ -718,15 +770,16 @@ impl CodeConsumer for CompactCodePrinter<'_> {
             && self.preferred_break_position < self.line_start_position + self.mapped.line_length
         {
             // If the preferred break position is on the current line.
+            let cut_len = self.preferred_break_position - self.line_start_position;
             self.mapped
                 .code
                 .insert(self.preferred_break_position as usize, b'\n' as u16);
-            self.mapped.report_line_cut(
-                self.mapped.line_index,
-                self.preferred_break_position - self.line_start_position,
-            );
+            if self.mapped.create_src_map {
+                self.mapped.line_lengths.push(cut_len);
+            }
+            self.mapped.report_line_cut(self.mapped.line_index, cut_len);
             self.mapped.line_index += 1;
-            self.mapped.line_length -= self.preferred_break_position - self.line_start_position;
+            self.mapped.line_length -= cut_len;
             // Jump over the inserted newline.
             self.line_start_position = self.preferred_break_position + 1;
         } else {

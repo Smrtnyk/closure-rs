@@ -26,14 +26,18 @@ pub use leaf_screen::LeafScreen;
 
 pub(crate) use clean_subtree::{CacheOf, CleanSubtreeCache as KeptCleanSubtrees};
 use clean_subtree::{CleanSubtreeCache, Frame, FreeSites, FunctionFrame};
-use function_body::SiteKind;
+pub use function_body::VrcLeafDiag;
 pub(crate) use function_body::{FunctionReferenceCache, Site};
+use function_body::{
+    PrecomputePlan, PrecomputedInferConstLeaf, PrecomputedVrcLeaf, SiteKind, VRC_PARALLEL_LEAF_MODE,
+};
 
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
 use crate::compiler_pass::CompilerPass;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
+use crate::parallel_parse::ParallelAnalysisMode;
 use crate::reference::Reference;
 use crate::reference_collection::ReferenceCollection;
 use crate::reference_map::ReferenceMap;
@@ -42,13 +46,19 @@ use crate::scope_creator::ScopeCreator;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
 use crate::var::VarId;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::LazyLock;
+
+/// Rust-only (performance divergence): whether `CleanSubtreeCache` is enabled (not `off`),
+/// allowing `InlineVariables` to skip redundant legacy `clean_leaves` tracking.
+pub(crate) fn clean_subtrees_enabled() -> bool {
+    *clean_subtree::MODE != clean_subtree::Mode::Off
+}
 
 // Diagnostic comparison with the full ReferenceCollector walk, like CLOSURE_RS_SCOPE_CACHE.
 static REUSE_REFERENCE_SITES: LazyLock<bool> =
@@ -198,7 +208,28 @@ pub struct CollectorCallback<'a, B: Behavior> {
     /// Rust-only: with `CLOSURE_RS_CLEAN_SUBTREES=verify`, a kept function about to be traversed
     /// anyway and its kept free references.
     verify_next: Option<(NodeId, std::sync::Arc<FreeSites>)>,
+    /// Rust-only (performance divergence): reusable scratch buffers for `try_skip_clean_subtree`
+    /// (moved via `std::mem::take` around re-entrant hoisted jumps).
+    kept_blocks_scratch: Vec<Option<Rc<BasicBlock>>>,
+    kept_bindings_scratch: Vec<KeptBinding>,
+    /// Rust-only (performance divergence): worker-precomputed `leaf_screen` outcomes for this run.
+    prescreened_leaves: LookupMap<NodeId, Option<leaf_screen::PreScreenedLeaf>>,
+    /// Rust-only (performance divergence): worker-precomputed `InferConsts` leaf outcomes.
+    precomputed_infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
+    /// Rust-only (performance divergence): worker-precomputed `VariableReferenceCheck` leaf
+    /// outcomes.
+    precomputed_vrc_leaves: LookupMap<NodeId, PrecomputedVrcLeaf>,
+    /// Rust-only (verify mode): active VRC leaves being verified on `visit(fn_node)`.
+    verify_vrc_stack: Vec<VerifyVrcLeafEntry>,
 }
+
+type VerifyVrcLeafEntry = (
+    NodeId,
+    PrecomputedVrcLeaf,
+    Vec<crate::js_error::JSError>,
+    Vec<crate::js_error::JSError>,
+    usize,
+);
 
 /// Rust-only (performance divergence): a free spelling of a kept clean function where it is skipped:
 /// its variable, whether the filter accepts it, its entry in the reference map once made and
@@ -330,13 +361,56 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 subtree_cache,
                 frames: Vec::new(),
                 verify_next: None,
+                kept_blocks_scratch: Vec::new(),
+                kept_bindings_scratch: Vec::new(),
+                prescreened_leaves: LookupMap::default(),
+                precomputed_infer_leaves: LookupMap::default(),
+                precomputed_vrc_leaves: LookupMap::default(),
+                verify_vrc_stack: Vec::new(),
             },
             scope_creator: creator,
         }
     }
 
+    /// Rust-only (performance divergence): runs the appropriate parallel `&Ast` precomputation
+    /// before traversal begins (`FunctionBodySites`, `leaf_screen`, `InferConsts` leaf, or
+    /// `VariableReferenceCheck` leaf).
+    fn precompute_for_root(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+        let cb = &mut self.callback;
+        let should_precompute = *REUSE_REFERENCE_SITES
+            && (cb.reuse_sites
+                || cb.behavior.can_reuse_function_reference_sites()
+                || cb.behavior.use_inline_vars_clean_cache()
+                || cb.behavior.infer_consts_leaf_fast_path()
+                || cb.behavior.vrc_leaf_fast_path().is_some());
+        if !should_precompute {
+            return;
+        }
+        let plan = if let Some(want_handoff) = cb.behavior.vrc_leaf_fast_path() {
+            PrecomputePlan::VrcLeaf { want_handoff }
+        } else if cb.behavior.infer_consts_leaf_fast_path() {
+            PrecomputePlan::InferConstsLeaf
+        } else if let Some(cache) = cb.subtree_cache
+            && cb.behavior.leaf_screen() != LeafScreen::None
+        {
+            let seed_all = cb.behavior.take_leaf_screen_seed_all(compiler);
+            PrecomputePlan::LeafScreen {
+                kind: cb.behavior.leaf_screen(),
+                cache,
+                seed_all,
+            }
+        } else {
+            PrecomputePlan::SitesOnly
+        };
+        let out = function_body::FunctionReferenceCache::precompute_parallel(compiler, root, plan);
+        cb.prescreened_leaves = out.screened;
+        cb.precomputed_infer_leaves = out.infer_leaves;
+        cb.precomputed_vrc_leaves = out.vrc_leaves;
+    }
+
     // port: ReferenceCollector#process(Node)
     pub fn process(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+        self.precompute_for_root(compiler, root);
         let Self {
             callback,
             scope_creator,
@@ -452,18 +526,11 @@ impl<B: Behavior> CompilerPass for ReferenceCollector<'_, B> {
     /// Convenience method for running this pass over a tree with this class as a callback.
     // port: ReferenceCollector#process(Node,Node)
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        self.precompute_for_root(compiler, root);
         let Self {
             callback,
             scope_creator,
         } = self;
-        if *REUSE_REFERENCE_SITES
-            && (callback.reuse_sites
-                || callback.behavior.can_reuse_function_reference_sites()
-                || callback.behavior.use_inline_vars_clean_cache()
-                || callback.behavior.infer_consts_leaf_fast_path())
-        {
-            function_body::FunctionReferenceCache::precompute_parallel(compiler, root);
-        }
 
         if callback.may_skip_externs && compiler.get_externs_root() == Some(externs) {
             // Rust-only (performance divergence): see `skip_externs_when_unread`.
@@ -1239,6 +1306,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         // free sites are replayed with jumps (`replay_body_sites_with_jumps`); `jump_bindings`
         // holds the binding of every needed free name.
         let mut pending_jump = false;
+        let mut has_resolved_free_var = false;
         let mut jump_bindings = std::mem::take(&mut self.body_bindings);
         jump_bindings.clear();
         if let Some(free) = &free {
@@ -1251,6 +1319,8 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 let var = enclosing_scope.get_var_of_node(t.get_compiler(), name);
                 if var.is_none() {
                     self.note_unresolved(name);
+                } else {
+                    has_resolved_free_var = true;
                 }
                 jump_bindings.push((var, None));
                 if self.collect_hoisted_functions_in_reference_order
@@ -1276,7 +1346,10 @@ impl<B: Behavior> CollectorCallback<'_, B> {
 
         let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
         let boundary = BasicBlock::is_block_boundary(t, fn_node, parent);
-        let has_free_refs = !self.free_vars_scratch.is_empty() || pending_jump;
+        // The frames note free references the filter rejects too (`clean_subtree`).
+        let has_free_refs = !self.free_vars_scratch.is_empty()
+            || pending_jump
+            || (!self.frames.is_empty() && has_resolved_free_var);
         if boundary && (is_fn_decl || has_free_refs) {
             self.push_new_block(t, fn_node);
         }
@@ -1307,9 +1380,6 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         } else if has_free_refs {
             let free = free.as_ref().expect("free refs imply free sites");
             let body = fn_node.get_last_child(t).expect("function body");
-            self.body_bindings.clear();
-            self.body_bindings
-                .resize(free.first_names.len(), (None, None));
             for i in 0..self.free_vars_scratch.len() {
                 let (slot, v) = self.free_vars_scratch[i];
                 let entry = self.reference_map.entry(v);
@@ -1335,12 +1405,235 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     /// functions using cached `FunctionBodySites`, avoiding allocating `ScopeId`, `VarId`,
     /// `BasicBlock`, and `Reference` objects for all local variables and parameters while still
     /// recording any active outer-scope references identically to normal traversal.
+    /// Rust-only (performance divergence): replays a worker-precomputed `VariableReferenceCheck`
+    /// leaf function (`PrecomputedVrcLeaf`) without allocating local scopes or `Reference`s,
+    /// emitting diagnostics and `InferConstsHandoff` decisions in exact post-order and recording
+    /// only free outer references.
+    fn try_vrc_leaf_function(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        fn_node: NodeId,
+        parent: Option<NodeId>,
+    ) -> bool {
+        let Some(leaf) = self.precomputed_vrc_leaves.remove(&fn_node) else {
+            return false;
+        };
+        let Some(body) = fn_node.get_last_child(t) else {
+            return false;
+        };
+        if SyntacticScopeCache::subtree_stamp(t.get_compiler(), body) != leaf.body_stamp {
+            return false;
+        }
+        let fn_name = fn_node.get_first_child(t).unwrap();
+        let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
+        let enclosing_scope = t.get_scope();
+        if is_fn_decl {
+            t.position_at_node(fn_name);
+            if self.collect_hoisted_functions_in_reference_order
+                && self.needs_name(t, fn_name)
+                && let Some(v) = enclosing_scope.get_var_of_node(t.get_compiler(), fn_name)
+                && self.pending_hoisted_function(t.get_compiler(), v).is_some()
+            {
+                return false;
+            }
+        }
+        self.free_vars_scratch.clear();
+        for (free_idx, &first_name) in leaf.free_first_names.iter().enumerate() {
+            t.position_at_node(first_name);
+            if !self.needs_name(t, first_name) {
+                continue;
+            }
+            let var = enclosing_scope.get_var_of_node(t.get_compiler(), first_name);
+            if self.collect_hoisted_functions_in_reference_order
+                && var.is_some_and(|v| self.pending_hoisted_function(t.get_compiler(), v).is_some())
+            {
+                return false;
+            }
+            if let Some(v) = var
+                && (self.var_filter)(t.get_compiler(), v)
+                && self.behavior.needs_variable(t.get_compiler(), v)
+            {
+                self.free_vars_scratch.push((free_idx as u32, v));
+            }
+        }
+
+        if *VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::Verify {
+            let errs_before = t.get_compiler().get_errors();
+            let warns_before = t.get_compiler().get_warnings();
+            let handoff_before = self.behavior.vrc_verify_handoff_count();
+            self.verify_vrc_stack
+                .push((fn_node, leaf, errs_before, warns_before, handoff_before));
+            return false;
+        }
+
+        let boundary = BasicBlock::is_block_boundary(t, fn_node, parent);
+        let has_free_refs = !self.free_vars_scratch.is_empty();
+        if boundary && (is_fn_decl || has_free_refs) {
+            self.push_new_block(t, fn_node);
+        }
+        if is_fn_decl {
+            t.position_at_node(fn_name);
+            if self.needs_name(t, fn_name)
+                && let Some(v) = enclosing_scope.get_var_of_node(t.get_compiler(), fn_name)
+            {
+                self.add_reference(v, fn_name, t, enclosing_scope);
+            }
+        }
+        if has_free_refs {
+            self.body_bindings.clear();
+            self.body_bindings
+                .resize(leaf.free_first_names.len(), (None, None));
+            for i in 0..self.free_vars_scratch.len() {
+                let (slot, v) = self.free_vars_scratch[i];
+                let entry = self.reference_map.entry(v);
+                self.body_bindings[slot as usize] = (Some(v), Some(entry.index()));
+                entry.or_default();
+            }
+            let empty_fn_scope =
+                ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node);
+            let fn_block = BasicBlock::new(t, self.block_stack.back().cloned(), fn_node);
+            for &(name, free_idx) in &leaf.free_refs {
+                if let Some(index) = self.body_bindings[free_idx as usize].1 {
+                    t.position_at_node(name);
+                    if let Some(var) = self.body_bindings[free_idx as usize].0 {
+                        self.note_reference(t.get_compiler(), var, name, &fn_block);
+                    }
+                    Rc::make_mut(&mut self.reference_map[index]).add(Reference::in_scope(
+                        name,
+                        t,
+                        fn_block.clone(),
+                        empty_fn_scope,
+                    ));
+                }
+            }
+        }
+        self.behavior
+            .replay_vrc_leaf(t.get_compiler(), &leaf.diags, &leaf.infer_consts_decisions);
+        if boundary && (is_fn_decl || has_free_refs) {
+            self.pop_last_block(t, fn_node);
+        }
+        true
+    }
+
+    /// Rust-only (performance divergence): replays a worker-precomputed `InferConsts` leaf
+    /// function (`PrecomputedInferConstLeaf`) without re-walking `body_sites` on the compiler
+    /// thread.
+    fn try_precomputed_infer_consts_leaf(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        fn_node: NodeId,
+        parent: Option<NodeId>,
+        leaf: &PrecomputedInferConstLeaf,
+    ) -> bool {
+        let Some(body) = fn_node.get_last_child(t) else {
+            return false;
+        };
+        if SyntacticScopeCache::subtree_stamp(t.get_compiler(), body) != leaf.body_stamp {
+            return false;
+        }
+        let fn_name = fn_node.get_first_child(t).unwrap();
+        let is_fn_decl = parent.is_some() && NodeUtil::is_function_declaration(t, fn_node);
+        let enclosing_scope = t.get_scope();
+        if is_fn_decl {
+            t.position_at_node(fn_name);
+            if self.collect_hoisted_functions_in_reference_order
+                && self.needs_name(t, fn_name)
+                && let Some(v) = enclosing_scope.get_var_of_node(t.get_compiler(), fn_name)
+                && self.pending_hoisted_function(t.get_compiler(), v).is_some()
+            {
+                return false;
+            }
+        }
+        self.free_vars_scratch.clear();
+        for (free_idx, &first_name) in leaf.free_first_names.iter().enumerate() {
+            t.position_at_node(first_name);
+            if !self.needs_name(t, first_name) {
+                continue;
+            }
+            let var = enclosing_scope.get_var_of_node(t.get_compiler(), first_name);
+            if self.collect_hoisted_functions_in_reference_order
+                && var.is_some_and(|v| self.pending_hoisted_function(t.get_compiler(), v).is_some())
+            {
+                return false;
+            }
+            if let Some(v) = var
+                && (self.var_filter)(t.get_compiler(), v)
+                && self.behavior.needs_variable(t.get_compiler(), v)
+            {
+                self.free_vars_scratch.push((free_idx as u32, v));
+            }
+        }
+
+        let compiler = t.get_compiler();
+        for &(name_node, declared, inferred) in &leaf.flag_updates {
+            if declared {
+                name_node.set_declared_constant_var(compiler, true);
+            }
+            if inferred {
+                name_node.set_inferred_constant_var(compiler, true);
+            }
+        }
+
+        let boundary = BasicBlock::is_block_boundary(t, fn_node, parent);
+        let has_free_refs = !self.free_vars_scratch.is_empty();
+        if boundary && (is_fn_decl || has_free_refs) {
+            self.push_new_block(t, fn_node);
+        }
+        if is_fn_decl {
+            t.position_at_node(fn_name);
+            if self.needs_name(t, fn_name)
+                && let Some(v) = enclosing_scope.get_var_of_node(t.get_compiler(), fn_name)
+            {
+                self.add_reference(v, fn_name, t, enclosing_scope);
+            }
+        }
+        if has_free_refs {
+            self.body_bindings.clear();
+            self.body_bindings
+                .resize(leaf.free_first_names.len(), (None, None));
+            for i in 0..self.free_vars_scratch.len() {
+                let (slot, v) = self.free_vars_scratch[i];
+                let entry = self.reference_map.entry(v);
+                self.body_bindings[slot as usize] = (Some(v), Some(entry.index()));
+                entry.or_default();
+            }
+            let empty_fn_scope =
+                ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node);
+            let fn_block = BasicBlock::new(t, self.block_stack.back().cloned(), fn_node);
+            for &(name, free_idx) in &leaf.free_refs {
+                if let Some(index) = self.body_bindings[free_idx as usize].1 {
+                    t.position_at_node(name);
+                    if let Some(var) = self.body_bindings[free_idx as usize].0 {
+                        self.note_reference(t.get_compiler(), var, name, &fn_block);
+                    }
+                    Rc::make_mut(&mut self.reference_map[index]).add(Reference::in_scope(
+                        name,
+                        t,
+                        fn_block.clone(),
+                        empty_fn_scope,
+                    ));
+                }
+            }
+        }
+        if boundary && (is_fn_decl || has_free_refs) {
+            self.pop_last_block(t, fn_node);
+        }
+        true
+    }
+
     fn try_infer_consts_leaf_function(
         &mut self,
         t: &mut NodeTraversal<'_>,
         fn_node: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
+        let precomputed = self.precomputed_infer_leaves.remove(&fn_node);
+        if *VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::On
+            && let Some(leaf) = &precomputed
+            && self.try_precomputed_infer_consts_leaf(t, fn_node, parent, leaf)
+        {
+            return true;
+        }
         let fn_name = fn_node.get_first_child(t).unwrap();
         let args = fn_name.get_next(t).unwrap();
         let body = args.get_next(t).unwrap();
@@ -1613,20 +1906,20 @@ impl<B: Behavior> CollectorCallback<'_, B> {
 
         // Apply `declared_constant_var` and `inferred_constant_var` flags directly on each local.
         let compiler = t.get_compiler();
+        let verify_leaf = (*VRC_PARALLEL_LEAF_MODE == ParallelAnalysisMode::Verify)
+            .then_some(precomputed)
+            .flatten();
+        let mut serial_updates = Vec::new();
         for local in &self.infer_locals {
             let name_node = local.decl_node;
-            if !name_node.is_declared_constant_var(compiler)
+            let set_declared = !name_node.is_declared_constant_var(compiler)
                 && (local.decl_token == Token::CONST
                     || NodeUtil::get_best_jsdoc_info(compiler, name_node)
-                        .is_some_and(|d| d.is_constant()))
-            {
-                name_node.set_declared_constant_var(compiler, true);
-            }
-            if !name_node.is_inferred_constant_var(compiler)
+                        .is_some_and(|d| d.is_constant()));
+            let set_inferred = !name_node.is_inferred_constant_var(compiler)
                 && local.assign_count == 1
                 && !local.assign_in_loop
-            {
-                let is_inferred = match local.decl_token {
+                && match local.decl_token {
                     Token::CONST | Token::PARAM_LIST | Token::FUNCTION => true,
                     Token::LET => {
                         !name_node.get_parent(compiler).unwrap().is_let(compiler)
@@ -1635,10 +1928,22 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     Token::VAR => local.first_is_init_decl && local.well_defined,
                     _ => false,
                 };
-                if is_inferred {
-                    name_node.set_inferred_constant_var(compiler, true);
-                }
+            if verify_leaf.is_some() && (set_declared || set_inferred) {
+                serial_updates.push((name_node, set_declared, set_inferred));
             }
+            if set_declared {
+                name_node.set_declared_constant_var(compiler, true);
+            }
+            if set_inferred {
+                name_node.set_inferred_constant_var(compiler, true);
+            }
+        }
+        if let Some(leaf) = verify_leaf {
+            assert_eq!(
+                leaf.flag_updates.as_ref(),
+                serial_updates.as_slice(),
+                "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: InferConsts leaf flag updates differ"
+            );
         }
 
         // Record outer-scope function declaration name and any active free outer references.
@@ -2082,14 +2387,18 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         t: &mut NodeTraversal<'_>,
         enclosing_scope: ScopeId,
         free: &FreeSites,
-    ) -> Option<Vec<KeptBinding>> {
-        let mut bindings: Vec<KeptBinding> = Vec::with_capacity(free.first_names.len());
+        bindings: &mut Vec<KeptBinding>,
+    ) -> bool {
+        bindings.clear();
+        bindings.reserve(free.first_names.len());
         for &name in &free.first_names {
             t.position_at_node(name);
             if !self.needs_name(t, name) {
-                return None;
+                return false;
             }
-            let var = enclosing_scope.get_var_of_node(t.get_compiler(), name)?;
+            let Some(var) = enclosing_scope.get_var_of_node(t.get_compiler(), name) else {
+                return false;
+            };
             let may_jump = self.collect_hoisted_functions_in_reference_order
                 && var
                     .get_parent_node(t.get_compiler())
@@ -2101,14 +2410,14 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 .get_var_of_node(t.get_compiler(), name)
                 .is_some()
             {
-                return None;
+                return false;
             }
         }
-        for binding in &mut bindings {
+        for binding in bindings.iter_mut() {
             binding.1 = (self.var_filter)(t.get_compiler(), binding.0)
                 && self.behavior.needs_variable(t.get_compiler(), binding.0);
         }
-        Some(bindings)
+        true
     }
 
     /// Rust-only (performance divergence): skips `fn_node` when it is kept as clean and unchanged
@@ -2137,27 +2446,56 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         }
         // Every spelling resolves in the scope around the function: no scope in it declares one.
         let enclosing_scope = t.get_scope();
-        let mut bindings = kept
+        let mut bindings = std::mem::take(&mut self.kept_bindings_scratch);
+        let mut resolved_ok = kept
             .as_ref()
-            .and_then(|free| self.resolve_kept(t, enclosing_scope, free));
+            .is_some_and(|free| self.resolve_kept(t, enclosing_scope, free, &mut bindings));
         // Rust-only (performance divergence): a leaf function found clean without a traversal
         // (`leaf_screen`) is kept and skipped as one a traversal found clean; so is one whose kept
         // free references no longer resolve as they did (those of another behavior may have
-        // resolved in other scopes).
+        // resolved in other scopes). Prefer worker-precomputed screening results when available.
         let mut kept = kept;
-        if bindings.is_none()
-            && kind != LeafScreen::None
-            && leaf_screen::screen_and_keep(t.get_compiler(), cache, fn_node, enclosing_scope, kind)
-        {
-            kept = CleanSubtreeCache::current(t.get_compiler(), cache, fn_node);
-            bindings = kept
-                .as_ref()
-                .and_then(|free| self.resolve_kept(t, enclosing_scope, free));
+        if !resolved_ok && kind != LeafScreen::None {
+            let screened_ok = match self.prescreened_leaves.remove(&fn_node) {
+                Some(Some(pre)) => {
+                    leaf_screen::keep_precomputed(
+                        t.get_compiler(),
+                        cache,
+                        fn_node,
+                        enclosing_scope,
+                        pre,
+                    ) || leaf_screen::screen_and_keep(
+                        t.get_compiler(),
+                        cache,
+                        fn_node,
+                        enclosing_scope,
+                        kind,
+                    )
+                }
+                Some(None) => false,
+                None => leaf_screen::screen_and_keep(
+                    t.get_compiler(),
+                    cache,
+                    fn_node,
+                    enclosing_scope,
+                    kind,
+                ),
+            };
+            if screened_ok {
+                kept = CleanSubtreeCache::current(t.get_compiler(), cache, fn_node);
+                resolved_ok = kept
+                    .as_ref()
+                    .is_some_and(|free| self.resolve_kept(t, enclosing_scope, free, &mut bindings));
+            }
         }
-        let (Some(free), Some(mut bindings)) = (kept, bindings) else {
+        let Some(free) = kept.filter(|_| resolved_ok) else {
+            bindings.clear();
+            self.kept_bindings_scratch = bindings;
             return false;
         };
         if *clean_subtree::MODE == clean_subtree::Mode::Verify {
+            bindings.clear();
+            self.kept_bindings_scratch = bindings;
             self.verify_next = Some((fn_node, free));
             return false;
         }
@@ -2198,46 +2536,67 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             }
         }
         if has_free_refs {
-            let scope = ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node);
-            let base = self.block_stack.back().expect("getLast").clone();
-            let mut blocks: Vec<Option<Rc<BasicBlock>>> = vec![None; free.blocks.len()];
-            for &(name, slot, block_index) in &free.sites {
-                let (var, accepted, index, may_jump) = bindings[slot as usize];
-                if accepted || !self.frames.is_empty() {
-                    t.position_at_node(name);
-                    let block = Self::materialize_kept_block(
-                        t,
-                        &free.blocks,
-                        &mut blocks,
-                        &base,
-                        block_index,
-                    );
-                    self.note_reference(t.get_compiler(), var, name, &block);
-                    if accepted {
-                        let index = match index {
-                            Some(index) => index,
-                            None => {
-                                let entry = self.reference_map.entry(var);
-                                let index = entry.index();
-                                entry.or_default();
-                                bindings[slot as usize].2 = Some(index);
-                                index
+            let any_accepted_or_jump = bindings
+                .iter()
+                .any(|&(_, accepted, _, may_jump)| accepted || may_jump);
+            if any_accepted_or_jump || !self.frames.is_empty() {
+                let mut scope: Option<ScopeId> = None;
+                let base = self.block_stack.back().expect("getLast").clone();
+                let mut blocks = std::mem::take(&mut self.kept_blocks_scratch);
+                blocks.clear();
+                blocks.resize(free.blocks.len(), None);
+                for &(name, slot, block_index) in &free.sites {
+                    let (var, accepted, index, may_jump) = bindings[slot as usize];
+                    if accepted || !self.frames.is_empty() {
+                        t.position_at_node(name);
+                        let block = Self::materialize_kept_block(
+                            t,
+                            &free.blocks,
+                            &mut blocks,
+                            &base,
+                            block_index,
+                        );
+                        self.note_reference(t.get_compiler(), var, name, &block);
+                        if accepted {
+                            let fn_scope = *scope.get_or_insert_with(|| {
+                                ScopeId::create_child_scope(
+                                    t.get_compiler(),
+                                    enclosing_scope,
+                                    fn_node,
+                                )
+                            });
+                            let index = match index {
+                                Some(index) => index,
+                                None => {
+                                    let entry = self.reference_map.entry(var);
+                                    let index = entry.index();
+                                    entry.or_default();
+                                    bindings[slot as usize].2 = Some(index);
+                                    index
+                                }
+                            };
+                            let references = Rc::make_mut(&mut self.reference_map[index]);
+                            references.add(Reference::in_scope(name, t, block, fn_scope));
+                            if observe {
+                                let reference = references.references.last().expect("just added");
+                                self.behavior.after_replayed_reference(t, reference);
                             }
-                        };
-                        let references = Rc::make_mut(&mut self.reference_map[index]);
-                        references.add(Reference::in_scope(name, t, block, scope));
-                        if observe {
-                            let reference = references.references.last().expect("just added");
-                            self.behavior.after_replayed_reference(t, reference);
                         }
                     }
+                    if may_jump {
+                        let fn_scope = *scope.get_or_insert_with(|| {
+                            ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node)
+                        });
+                        t.position_at_node(name);
+                        self.maybe_jump_to_hoisted_function(var, t, fn_scope);
+                    }
                 }
-                if may_jump {
-                    t.position_at_node(name);
-                    self.maybe_jump_to_hoisted_function(var, t, scope);
-                }
+                blocks.clear();
+                self.kept_blocks_scratch = blocks;
             }
         }
+        bindings.clear();
+        self.kept_bindings_scratch = bindings;
         t.position_at_node(fn_node);
         self.behavior.after_visit_node(t, fn_node, parent, None);
         if boundary && (is_fn_decl || has_free_refs) {
@@ -2619,6 +2978,13 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
                 return false;
             }
             if !verifying
+                && self.behavior.vrc_leaf_fast_path().is_some()
+                && self.try_vrc_leaf_function(node_traversal, n, parent)
+            {
+                self.note_unrecorded_skip();
+                return false;
+            }
+            if !verifying
                 && self
                     .behavior
                     .can_skip_function_with_no_needed_names(node_traversal, n)
@@ -2679,6 +3045,22 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
         if self.verify_regions.last() == Some(&n) {
             self.verify_regions.pop();
             self.behavior.end_verify_region(t, n);
+        }
+        if self
+            .verify_vrc_stack
+            .last()
+            .is_some_and(|(fn_node, _, _, _, _)| *fn_node == n)
+        {
+            let (_, leaf, errs_before, warns_before, handoff_before) =
+                self.verify_vrc_stack.pop().unwrap();
+            self.behavior.verify_vrc_leaf(
+                t.get_compiler(),
+                &leaf.diags,
+                &leaf.infer_consts_decisions,
+                &errs_before,
+                &warns_before,
+                handoff_before,
+            );
         }
 
         // Rust-only (performance divergence): a block boundary pushed in should_traverse must sit
@@ -2828,6 +3210,13 @@ pub trait Behavior {
         LeafScreen::None
     }
 
+    /// Rust-only (performance divergence): whether parallel `leaf_screen` precomputation should
+    /// scan all leaf functions under `root` (first run for an empty clean-subtree cache) rather
+    /// than only `SyntacticScopeCache::take_changed_functions` (subsequent runs).
+    fn take_leaf_screen_seed_all(&self, _compiler: &mut AbstractCompiler) -> bool {
+        true
+    }
+
     /// Rust-only (performance divergence): for a behavior with `clean_subtree_cache` whose
     /// traversal makes no jumps to hoisted functions, the kept clean functions of another
     /// behavior whose traversal makes them, which this one may use as its own when they were
@@ -2847,6 +3236,39 @@ pub trait Behavior {
     /// functions directly from `FunctionBodySites` without allocating local scopes or references.
     fn infer_consts_leaf_fast_path(&self) -> bool {
         false
+    }
+
+    /// Rust-only (performance divergence): opt in for `VariableReferenceCheck` to precompute leaf
+    /// functions on `&Ast` workers (`Some(want_handoff)`).
+    fn vrc_leaf_fast_path(&self) -> Option<bool> {
+        None
+    }
+
+    /// Rust-only (performance divergence): replays diagnostics and `InferConstsHandoff` decisions
+    /// from a precomputed `VariableReferenceCheck` leaf function.
+    fn replay_vrc_leaf(
+        &mut self,
+        _compiler: &mut AbstractCompiler,
+        _diags: &[VrcLeafDiag],
+        _infer_consts_decisions: &[(NodeId, bool, bool)],
+    ) {
+    }
+
+    /// Rust-only (verify mode): snapshots `HandoffBuilder` var count before traversing a leaf.
+    fn vrc_verify_handoff_count(&self) -> usize {
+        0
+    }
+
+    /// Rust-only (verify mode): asserts a precomputed VRC leaf matches serial traversal.
+    fn verify_vrc_leaf(
+        &self,
+        _compiler: &AbstractCompiler,
+        _diags: &[VrcLeafDiag],
+        _infer_consts_decisions: &[(NodeId, bool, bool)],
+        _errs_before: &[crate::js_error::JSError],
+        _warns_before: &[crate::js_error::JSError],
+        _handoff_before: usize,
+    ) {
     }
 
     /// Rust-only (performance divergence): opt in when `fn_node` declares no variables needed by
@@ -3004,6 +3426,41 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     fn can_reuse_function_reference_sites(&self) -> bool {
         (**self).can_reuse_function_reference_sites()
     }
+    fn infer_consts_leaf_fast_path(&self) -> bool {
+        (**self).infer_consts_leaf_fast_path()
+    }
+    fn vrc_leaf_fast_path(&self) -> Option<bool> {
+        (**self).vrc_leaf_fast_path()
+    }
+    fn replay_vrc_leaf(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        diags: &[VrcLeafDiag],
+        infer_consts_decisions: &[(NodeId, bool, bool)],
+    ) {
+        (**self).replay_vrc_leaf(compiler, diags, infer_consts_decisions);
+    }
+    fn vrc_verify_handoff_count(&self) -> usize {
+        (**self).vrc_verify_handoff_count()
+    }
+    fn verify_vrc_leaf(
+        &self,
+        compiler: &AbstractCompiler,
+        diags: &[VrcLeafDiag],
+        infer_consts_decisions: &[(NodeId, bool, bool)],
+        errs_before: &[crate::js_error::JSError],
+        warns_before: &[crate::js_error::JSError],
+        handoff_before: usize,
+    ) {
+        (**self).verify_vrc_leaf(
+            compiler,
+            diags,
+            infer_consts_decisions,
+            errs_before,
+            warns_before,
+            handoff_before,
+        );
+    }
     fn clean_subtree_cache(&self) -> Option<CacheOf> {
         (**self).clean_subtree_cache()
     }
@@ -3012,6 +3469,9 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     }
     fn leaf_screen(&self) -> LeafScreen {
         (**self).leaf_screen()
+    }
+    fn take_leaf_screen_seed_all(&self, compiler: &mut AbstractCompiler) -> bool {
+        (**self).take_leaf_screen_seed_all(compiler)
     }
     fn take_scope_exit_report(&mut self) -> ScopeExitReport {
         (**self).take_scope_exit_report()

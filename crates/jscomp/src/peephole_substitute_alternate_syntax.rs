@@ -731,7 +731,6 @@ impl AbstractPeepholeOptimization for PeepholeSubstituteAlternateSyntax {
                 Token::NEW,
                 Token::CALL,
                 Token::RETURN,
-                Token::EXPR_RESULT,
                 Token::NAME,
                 Token::ARRAYLIT,
                 Token::GETPROP,

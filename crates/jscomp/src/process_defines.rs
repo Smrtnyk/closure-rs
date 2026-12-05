@@ -1364,13 +1364,9 @@ impl ProcessDefines {
                         return false;
                     };
                     roots.insert(root);
-                    if check_mode
+                    !(check_mode
                         && !node.is_from_externs(ast)
-                        && rhs_may_need_const_table(pass, compiler, lhs.get_next(ast))
-                    {
-                        return false;
-                    }
-                    true
+                        && rhs_may_need_const_table(pass, compiler, lhs.get_next(ast)))
                 }
                 Token::EXPR_RESULT | Token::EXPORT => {
                     let Some(child) = node.get_first_child(ast) else {

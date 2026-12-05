@@ -16,11 +16,14 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
 //   src/com/google/javascript/jscomp/parsing/parser/Keywords.java.
 
+use std::sync::LazyLock;
+
 use super::{JsString, token_type::TokenType};
 
 /// The JavaScript keywords.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Keywords {
     // 7.6.1.1 Keywords
     BREAK,
@@ -72,68 +75,63 @@ pub enum Keywords {
     TRUE,
     FALSE,
 }
-// Java enum singleton fields, constructed in declaration order.
-// (The token type is `Keywords::type_of`, which needs no value string.)
-struct KeywordsData {
-    value: JsString,
-}
-impl KeywordsData {
-    // port: Keywords#<init>
-    fn new(value: JsString) -> Self {
-        Self { value }
-    }
-}
+// Rust-only (performance divergence): pre-intern every keyword spelling once so turning a
+// keyword token into an identifier (e.g. `obj.default`, `obj.return`) copies an interned
+// handle with zero heap allocation or reference-count traffic.
+static KEYWORD_STRINGS: LazyLock<[JsString; 45]> = LazyLock::new(|| {
+    const NAMES: [&str; 45] = [
+        "break",
+        "case",
+        "catch",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "in",
+        "instanceof",
+        "new",
+        "return",
+        "switch",
+        "this",
+        "throw",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "class",
+        "const",
+        "enum",
+        "export",
+        "extends",
+        "import",
+        "super",
+        "implements",
+        "interface",
+        "let",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "static",
+        "yield",
+        "null",
+        "true",
+        "false",
+    ];
+    NAMES.map(|name| {
+        closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(JsString::from(name))
+    })
+});
+
 impl Keywords {
-    fn data(self) -> KeywordsData {
-        let value: &str = match self {
-            Self::BREAK => "break",
-            Self::CASE => "case",
-            Self::CATCH => "catch",
-            Self::CONTINUE => "continue",
-            Self::DEBUGGER => "debugger",
-            Self::DEFAULT => "default",
-            Self::DELETE => "delete",
-            Self::DO => "do",
-            Self::ELSE => "else",
-            Self::FINALLY => "finally",
-            Self::FOR => "for",
-            Self::FUNCTION => "function",
-            Self::IF => "if",
-            Self::IN => "in",
-            Self::INSTANCEOF => "instanceof",
-            Self::NEW => "new",
-            Self::RETURN => "return",
-            Self::SWITCH => "switch",
-            Self::THIS => "this",
-            Self::THROW => "throw",
-            Self::TRY => "try",
-            Self::TYPEOF => "typeof",
-            Self::VAR => "var",
-            Self::VOID => "void",
-            Self::WHILE => "while",
-            Self::WITH => "with",
-            Self::CLASS => "class",
-            Self::CONST => "const",
-            Self::ENUM => "enum",
-            Self::EXPORT => "export",
-            Self::EXTENDS => "extends",
-            Self::IMPORT => "import",
-            Self::SUPER => "super",
-            Self::IMPLEMENTS => "implements",
-            Self::INTERFACE => "interface",
-            Self::LET => "let",
-            Self::PACKAGE => "package",
-            Self::PRIVATE => "private",
-            Self::PROTECTED => "protected",
-            Self::PUBLIC => "public",
-            Self::STATIC => "static",
-            Self::YIELD => "yield",
-            Self::NULL => "null",
-            Self::TRUE => "true",
-            Self::FALSE => "false",
-        };
-        KeywordsData::new(JsString::from(value))
-    }
     fn type_of(self) -> TokenType {
         match self {
             Self::BREAK => TokenType::BREAK,
@@ -184,7 +182,7 @@ impl Keywords {
         }
     }
     pub fn value(self) -> JsString {
-        self.data().value
+        KEYWORD_STRINGS[self as usize].clone()
     }
     pub fn type_(self) -> TokenType {
         // Rust-only: the token type without building the value string (performance divergence).
@@ -229,66 +227,119 @@ impl Keywords {
         Self::get_by_units(value.as_units())
     }
 
+    #[inline]
     pub(super) fn get_by_units(units: &[u16]) -> Option<Self> {
-        // Java looks the name up in a HashMap; every keyword is 2 to 10 lowercase ASCII letters,
-        // so match the bytes instead of comparing against each keyword in turn
-        // (performance divergence).
-        if !(2..=10).contains(&units.len()) {
+        // Rust-only (performance divergence): Java looks the name up in a HashMap; dispatch
+        // directly on `(len, units[0])` over `&[u16]` so identifiers reject in 1-2 comparisons
+        // without copying into a stack buffer.
+        #[inline]
+        fn eq_tail(units: &[u16], ascii: &[u8]) -> bool {
+            units
+                .iter()
+                .zip(ascii.iter())
+                .all(|(&u, &b)| u == u16::from(b))
+        }
+        let len = units.len();
+        if !(2..=10).contains(&len) {
             return None;
         }
-        let mut bytes = [0u8; 10];
-        for (byte, &unit) in bytes.iter_mut().zip(units) {
-            if !(u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
-                return None;
-            }
-            *byte = unit as u8;
+        let first = units[0];
+        if !(u16::from(b'b')..=u16::from(b'y')).contains(&first) {
+            return None;
         }
-        match &bytes[..units.len()] {
-            b"break" => Some(Self::BREAK),
-            b"case" => Some(Self::CASE),
-            b"catch" => Some(Self::CATCH),
-            b"continue" => Some(Self::CONTINUE),
-            b"debugger" => Some(Self::DEBUGGER),
-            b"default" => Some(Self::DEFAULT),
-            b"delete" => Some(Self::DELETE),
-            b"do" => Some(Self::DO),
-            b"else" => Some(Self::ELSE),
-            b"finally" => Some(Self::FINALLY),
-            b"for" => Some(Self::FOR),
-            b"function" => Some(Self::FUNCTION),
-            b"if" => Some(Self::IF),
-            b"in" => Some(Self::IN),
-            b"instanceof" => Some(Self::INSTANCEOF),
-            b"new" => Some(Self::NEW),
-            b"return" => Some(Self::RETURN),
-            b"switch" => Some(Self::SWITCH),
-            b"this" => Some(Self::THIS),
-            b"throw" => Some(Self::THROW),
-            b"try" => Some(Self::TRY),
-            b"typeof" => Some(Self::TYPEOF),
-            b"var" => Some(Self::VAR),
-            b"void" => Some(Self::VOID),
-            b"while" => Some(Self::WHILE),
-            b"with" => Some(Self::WITH),
-            b"class" => Some(Self::CLASS),
-            b"const" => Some(Self::CONST),
-            b"enum" => Some(Self::ENUM),
-            b"export" => Some(Self::EXPORT),
-            b"extends" => Some(Self::EXTENDS),
-            b"import" => Some(Self::IMPORT),
-            b"super" => Some(Self::SUPER),
-            b"implements" => Some(Self::IMPLEMENTS),
-            b"interface" => Some(Self::INTERFACE),
-            b"let" => Some(Self::LET),
-            b"package" => Some(Self::PACKAGE),
-            b"private" => Some(Self::PRIVATE),
-            b"protected" => Some(Self::PROTECTED),
-            b"public" => Some(Self::PUBLIC),
-            b"static" => Some(Self::STATIC),
-            b"yield" => Some(Self::YIELD),
-            b"null" => Some(Self::NULL),
-            b"true" => Some(Self::TRUE),
-            b"false" => Some(Self::FALSE),
+        let tail = &units[1..];
+        match (len, first as u8) {
+            (2, b'd') if units[1] == u16::from(b'o') => Some(Self::DO),
+            (2, b'i') => match units[1] {
+                c if c == u16::from(b'f') => Some(Self::IF),
+                c if c == u16::from(b'n') => Some(Self::IN),
+                _ => None,
+            },
+            (3, b'f') if eq_tail(tail, b"or") => Some(Self::FOR),
+            (3, b'l') if eq_tail(tail, b"et") => Some(Self::LET),
+            (3, b'n') if eq_tail(tail, b"ew") => Some(Self::NEW),
+            (3, b't') if eq_tail(tail, b"ry") => Some(Self::TRY),
+            (3, b'v') if eq_tail(tail, b"ar") => Some(Self::VAR),
+            (4, b'c') if eq_tail(tail, b"ase") => Some(Self::CASE),
+            (4, b'e') => {
+                if eq_tail(tail, b"lse") {
+                    Some(Self::ELSE)
+                } else if eq_tail(tail, b"num") {
+                    Some(Self::ENUM)
+                } else {
+                    None
+                }
+            }
+            (4, b'n') if eq_tail(tail, b"ull") => Some(Self::NULL),
+            (4, b't') => {
+                if eq_tail(tail, b"his") {
+                    Some(Self::THIS)
+                } else if eq_tail(tail, b"rue") {
+                    Some(Self::TRUE)
+                } else {
+                    None
+                }
+            }
+            (4, b'v') if eq_tail(tail, b"oid") => Some(Self::VOID),
+            (4, b'w') if eq_tail(tail, b"ith") => Some(Self::WITH),
+            (5, b'b') if eq_tail(tail, b"reak") => Some(Self::BREAK),
+            (5, b'c') => {
+                if eq_tail(tail, b"atch") {
+                    Some(Self::CATCH)
+                } else if eq_tail(tail, b"lass") {
+                    Some(Self::CLASS)
+                } else if eq_tail(tail, b"onst") {
+                    Some(Self::CONST)
+                } else {
+                    None
+                }
+            }
+            (5, b'f') if eq_tail(tail, b"alse") => Some(Self::FALSE),
+            (5, b's') if eq_tail(tail, b"uper") => Some(Self::SUPER),
+            (5, b't') if eq_tail(tail, b"hrow") => Some(Self::THROW),
+            (5, b'w') if eq_tail(tail, b"hile") => Some(Self::WHILE),
+            (5, b'y') if eq_tail(tail, b"ield") => Some(Self::YIELD),
+            (6, b'd') if eq_tail(tail, b"elete") => Some(Self::DELETE),
+            (6, b'e') if eq_tail(tail, b"xport") => Some(Self::EXPORT),
+            (6, b'i') if eq_tail(tail, b"mport") => Some(Self::IMPORT),
+            (6, b'p') if eq_tail(tail, b"ublic") => Some(Self::PUBLIC),
+            (6, b'r') if eq_tail(tail, b"eturn") => Some(Self::RETURN),
+            (6, b's') => {
+                if eq_tail(tail, b"tatic") {
+                    Some(Self::STATIC)
+                } else if eq_tail(tail, b"witch") {
+                    Some(Self::SWITCH)
+                } else {
+                    None
+                }
+            }
+            (6, b't') if eq_tail(tail, b"ypeof") => Some(Self::TYPEOF),
+            (7, b'd') if eq_tail(tail, b"efault") => Some(Self::DEFAULT),
+            (7, b'e') if eq_tail(tail, b"xtends") => Some(Self::EXTENDS),
+            (7, b'f') if eq_tail(tail, b"inally") => Some(Self::FINALLY),
+            (7, b'p') => {
+                if eq_tail(tail, b"ackage") {
+                    Some(Self::PACKAGE)
+                } else if eq_tail(tail, b"rivate") {
+                    Some(Self::PRIVATE)
+                } else {
+                    None
+                }
+            }
+            (8, b'c') if eq_tail(tail, b"ontinue") => Some(Self::CONTINUE),
+            (8, b'd') if eq_tail(tail, b"ebugger") => Some(Self::DEBUGGER),
+            (8, b'f') if eq_tail(tail, b"unction") => Some(Self::FUNCTION),
+            (9, b'i') if eq_tail(tail, b"nterface") => Some(Self::INTERFACE),
+            (9, b'p') if eq_tail(tail, b"rotected") => Some(Self::PROTECTED),
+            (10, b'i') => {
+                if eq_tail(tail, b"mplements") {
+                    Some(Self::IMPLEMENTS)
+                } else if eq_tail(tail, b"nstanceof") {
+                    Some(Self::INSTANCEOF)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }

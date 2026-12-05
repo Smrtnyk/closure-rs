@@ -19,7 +19,7 @@
 //! Port of IterRestTree.java.
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct IterRestTree {
     pub assignment_target: Tree,
 }
@@ -27,9 +27,8 @@ pub struct IterRestTree {
 impl IterRestTree {
     // port: IterRestTree#<init>
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(location: SourceRange, assignment_target: Tree) -> Tree {
-        ParseTree::new(
-            ParseTreeType::ITER_REST,
+    pub fn new(arena: &mut ParseTreeArena, location: SourceRange, assignment_target: Tree) -> Tree {
+        arena.alloc(
             location,
             ParseTreeData::IterRestTree(Self { assignment_target }),
         )

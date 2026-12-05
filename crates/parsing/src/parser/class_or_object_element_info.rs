@@ -88,6 +88,6 @@ impl ClassOrObjectElementInfo {
 
     // port: ClassOrObjectElementInfo#getNameExpr
     pub fn get_name_expr(&self) -> Tree {
-        self.name_expr.as_ref().expect("null").clone()
+        self.name_expr.expect("null")
     }
 }
