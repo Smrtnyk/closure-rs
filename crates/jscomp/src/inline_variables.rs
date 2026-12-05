@@ -36,6 +36,7 @@
 //! an alias in an enclosing scope.
 
 use crate::abstract_compiler::AbstractCompiler;
+use crate::abstract_var::AbstractVar;
 use crate::accessor_summary::AccessorSummary;
 use crate::basic_block::BasicBlock;
 use crate::compiler_pass::CompilerPass;
@@ -53,7 +54,7 @@ use crate::scope::ScopeId;
 use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId, WatchedName};
 use closure_rhino::{check_argument, check_not_null, check_state};
@@ -72,6 +73,25 @@ static MOTION_MEMO_MODE: LazyLock<Option<bool>> =
             Ok("off") => None,
             Ok("verify") => Some(true),
             _ => Some(false),
+        },
+    );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipExternMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_INLINE_VARS_SKIP_EXTERN`: `off` collects references for extern and exported
+/// variables in `InlineVariables` as Java does; `verify` collects them and asserts every variable
+/// that would be skipped produces `VarExpert::NoInlineSelfOrAliases` and is never `arguments`.
+static SKIP_EXTERN_MODE: LazyLock<SkipExternMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_INLINE_VARS_SKIP_EXTERN").as_deref() {
+            Ok("off") => SkipExternMode::Off,
+            Ok("verify") => SkipExternMode::Verify,
+            _ => SkipExternMode::On,
         },
     );
 
@@ -382,12 +402,14 @@ impl CompilerPass for InlineVariables {
         } else {
             compiler.inline_vars_clean_cache.clear();
         }
+        let export_tests_are_pure = compiler.get_coding_convention().export_tests_are_pure();
         let mut scope_creator = SyntacticScopeCreator::new();
         let mut callback = ReferenceCollector::new_with_filter(
             compiler,
             InliningBehavior::new(
                 mode,
                 use_cache,
+                export_tests_are_pure,
                 // The first run of a mode: a little more than the first run on the benchmark
                 // bundles needed per node outside the externs.
                 // Otherwise an eighth more than the last run (a run that needs a few more would
@@ -404,8 +426,8 @@ impl CompilerPass for InlineVariables {
         callback.reuse_reference_sites();
         callback.skip_externs_when_unread();
         CompilerPass::process(&mut callback, compiler, externs, root);
-        let experts = callback.into_behavior().experts.len();
-        compiler.inline_vars_clean_cache.expert_counts[mode_tag as usize] = Some(experts);
+        compiler.inline_vars_clean_cache.expert_counts[mode_tag as usize] =
+            Some(callback.into_behavior().experts.len());
     }
 }
 
@@ -543,6 +565,7 @@ struct PendingLeafRecord {
 struct InliningBehavior {
     mode: Mode,
     use_cache: bool,
+    export_tests_are_pure: bool,
     current_scope_did_inline: bool,
     pending_leaf: Option<PendingLeafRecord>,
     /// Rust-only (performance divergence): the functions in which a nested block scope inlined a
@@ -580,9 +603,31 @@ struct InliningBehavior {
     prune_remap_scratch: Vec<u32>,
     prune_frames_scratch: Vec<usize>,
     prune_out_scratch: Vec<Site>,
+    /// Rust-only (verify mode): outer variables classified as read-saturated in skipped clean
+    /// subtrees when `CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify`.
+    verify_read_saturated: LookupSet<VarId>,
 }
 
 impl Behavior for InliningBehavior {
+    fn needs_variable(&mut self, compiler: &AbstractCompiler, var: VarId) -> bool {
+        match *SKIP_EXTERN_MODE {
+            SkipExternMode::On => !self.should_skip_extern_or_exported(compiler, var),
+            SkipExternMode::Off | SkipExternMode::Verify => true,
+        }
+    }
+
+    fn inline_vars_read_skip(&self) -> bool {
+        *SKIP_EXTERN_MODE == SkipExternMode::On
+    }
+
+    fn verify_inline_vars_read_skip(&self) -> bool {
+        *SKIP_EXTERN_MODE == SkipExternMode::Verify
+    }
+
+    fn note_verify_read_saturated(&mut self, var: VarId) {
+        self.verify_read_saturated.insert(var);
+    }
+
     fn can_reuse_function_reference_sites(&self) -> bool {
         true
     }
@@ -726,10 +771,11 @@ impl AliasInlineRetryHandler {
 }
 
 impl InliningBehavior {
-    fn new(mode: Mode, use_cache: bool, experts: usize) -> Self {
+    fn new(mode: Mode, use_cache: bool, export_tests_are_pure: bool, experts: usize) -> Self {
         Self {
             mode,
             use_cache,
+            export_tests_are_pure,
             current_scope_did_inline: false,
             pending_leaf: None,
             nested_dirty_fns: IndexSet::default(),
@@ -744,7 +790,28 @@ impl InliningBehavior {
             prune_remap_scratch: Vec::new(),
             prune_frames_scratch: Vec::new(),
             prune_out_scratch: Vec::new(),
+            verify_read_saturated: LookupSet::default(),
         }
+    }
+
+    /// Rust-only (performance divergence): extern variables and (when `export_tests_are_pure`)
+    /// exported variables always receive `VarExpert::NoInlineSelfOrAliases` in
+    /// `create_var_expert` — identical to `reference_info == None` — so their references need not
+    /// be collected. Implicit `arguments` has `input: None` (so `is_extern` is true) and is
+    /// exempted because `vars_in_this_scope_may_be_modified_using_arguments` reads its references.
+    #[inline]
+    fn should_skip_extern_or_exported(&self, compiler: &AbstractCompiler, var: VarId) -> bool {
+        let data = var.var_data(compiler);
+        if data.name == "arguments" && data.scope.is_some_and(|s| s.is_function_scope(compiler)) {
+            return false;
+        }
+        if data.input.as_ref().is_none_or(|input| input.is_extern()) {
+            return true;
+        }
+        self.export_tests_are_pure
+            && compiler
+                .get_coding_convention()
+                .is_exported(&data.name, var.is_local(compiler))
     }
 
     fn has_simple_params(ast: &Ast, fn_node: NodeId) -> bool {
@@ -940,7 +1007,27 @@ impl InliningBehavior {
                 reference_info,
                 may_be_a_parameter_modified_via_arguments,
             );
+            if *SKIP_EXTERN_MODE == SkipExternMode::Verify
+                && self.should_skip_extern_or_exported(compiler, v)
+            {
+                assert!(
+                    matches!(expert, VarExpert::NoInlineSelfOrAliases),
+                    "CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify: skipped var {} produced {:?} instead of NoInlineSelfOrAliases",
+                    v.to_string(compiler),
+                    expert
+                );
+            }
             let analysis = self.analyze(compiler, expert);
+            if *SKIP_EXTERN_MODE == SkipExternMode::Verify
+                && self.verify_read_saturated.contains(&v)
+            {
+                assert!(
+                    !analysis.should_inline() && !analysis.should_wait_for_aliased_var(),
+                    "CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify: read-saturated var {} produced {:?} instead of negative analysis",
+                    v.to_string(compiler),
+                    analysis
+                );
+            }
             if analysis.should_wait_for_aliased_var() {
                 // We need to wait for the aliased variable to be handled.
                 let retry_handler = AliasInlineRetryHandler::new(v, expert);
@@ -1104,6 +1191,14 @@ impl InliningBehavior {
             && !scope.get_root_node(compiler).is_arrow_function(compiler)
         {
             let arguments = scope.get_arguments_var(compiler);
+            if *SKIP_EXTERN_MODE == SkipExternMode::Verify
+                && let Some(arg_var) = arguments
+            {
+                assert!(
+                    !self.should_skip_extern_or_exported(compiler, arg_var),
+                    "CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify: implicit arguments var would be skipped"
+                );
+            }
             let refs = arguments.and_then(|arguments| reference_map.get_references(arguments));
             if let Some(refs) = refs
                 && !refs.references.is_empty()

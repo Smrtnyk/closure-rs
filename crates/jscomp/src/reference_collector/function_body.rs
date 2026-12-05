@@ -30,7 +30,7 @@ use crate::node_traversal::has_traversal_handler;
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::ParallelAnalysisMode;
 use crate::reference::Reference;
-use crate::syntactic_scope_cache::SyntacticScopeCache;
+use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
 use crate::variable_reference_check::{
     BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS, DECLARATION_NOT_DIRECTLY_IN_BLOCK, EARLY_REFERENCE,
     EARLY_REFERENCE_ERROR, REASSIGNED_CONSTANT, REDECLARED_VARIABLE, REDECLARED_VARIABLE_ERROR,
@@ -54,8 +54,8 @@ pub(crate) static VRC_PARALLEL_LEAF_MODE: LazyLock<ParallelAnalysisMode> =
     );
 
 /// Rust-only (performance divergence): a diagnostic or suppression-checked redeclaration emitted
-/// by a worker during parallel leaf-function `VariableReferenceCheck`.
-#[derive(Debug, PartialEq)]
+/// by a worker during parallel leaf/non-leaf `VariableReferenceCheck`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum VrcLeafDiag {
     Error(JSError),
     Redeclaration {
@@ -66,23 +66,32 @@ pub enum VrcLeafDiag {
     },
 }
 
+/// Rust-only (performance divergence): high bit packed into the `u32` slot index of
+/// `PrecomputedVrcLeaf::free_refs` / `PrecomputedInferConstLeaf::free_refs` when the reference
+/// node is an lvalue (`Reference::is_lvalue_node`), avoiding re-checking on the compiler thread.
+pub(super) const FREE_REF_LVALUE_BIT: u32 = 1 << 31;
+
 /// Rust-only (performance divergence): precomputed `VariableReferenceCheck` result for a single
-/// leaf function, produced on `&Ast` workers before traversal begins.
+/// leaf or bottom-up non-leaf function, produced on `&Ast` workers before traversal begins.
 pub(crate) struct PrecomputedVrcLeaf {
     pub(crate) body_stamp: u32,
+    pub(crate) deep_stamp: Option<DeepFunctionStamp>,
     pub(crate) diags: Box<[VrcLeafDiag]>,
     pub(crate) infer_consts_decisions: Box<[(NodeId, bool, bool)]>,
     pub(crate) free_first_names: Box<[NodeId]>,
     pub(crate) free_refs: Box<[(NodeId, u32)]>,
+    pub(crate) has_free_lvalues: bool,
 }
 
-/// Rust-only (performance divergence): precomputed `InferConsts` result for a single leaf
-/// function, produced on `&Ast` workers before traversal begins.
+/// Rust-only (performance divergence): precomputed `InferConsts` result for a single leaf or
+/// bottom-up non-leaf function, produced on `&Ast` workers before traversal begins.
 pub(crate) struct PrecomputedInferConstLeaf {
     pub(crate) body_stamp: u32,
+    pub(crate) deep_stamp: Option<DeepFunctionStamp>,
     pub(crate) flag_updates: Box<[(NodeId, bool, bool)]>,
     pub(crate) free_first_names: Box<[NodeId]>,
     pub(crate) free_refs: Box<[(NodeId, u32)]>,
+    pub(crate) has_free_lvalues: bool,
 }
 
 /// Rust-only (performance divergence): what `FunctionReferenceCache::precompute_parallel` should
@@ -94,7 +103,9 @@ pub(super) enum PrecomputePlan {
         cache: CacheOf,
         seed_all: bool,
     },
-    InferConstsLeaf,
+    InferConstsLeaf {
+        verify_force_small: bool,
+    },
     VrcLeaf {
         want_handoff: bool,
     },
@@ -771,13 +782,116 @@ impl FunctionReferenceCache {
     }
 
     /// Rust-only (performance divergence): finds uncached or stale function bodies under `root`
-    /// and computes `FunctionBodySites` (plus optional `leaf_screen`, `InferConsts` leaf, or
-    /// `VariableReferenceCheck` leaf summaries) in parallel on `&Ast` before traversal begins.
+    /// and computes `FunctionBodySites` (plus optional `leaf_screen`, `InferConsts` leaf/non-leaf,
+    /// or `VariableReferenceCheck` leaf/non-leaf summaries) in parallel on `&Ast` before traversal
+    /// begins.
     pub(super) fn precompute_parallel(
         compiler: &mut AbstractCompiler,
         root: NodeId,
         plan: PrecomputePlan,
     ) -> PrecomputeOutput {
+        const IIFE_SPLIT_CHARS: usize = 16_000;
+        const MAX_BOTTOM_UP_HEIGHT: u16 = 2;
+
+        fn unwrap_splittable_iife(
+            ast: &Ast,
+            stmt: NodeId,
+        ) -> Option<(NodeId, NodeId, NodeId, Option<NodeId>)> {
+            let expr = match stmt.get_token(ast) {
+                Token::EXPR_RESULT => stmt.get_first_child(ast)?,
+                Token::VAR | Token::LET | Token::CONST => {
+                    let name = stmt.get_first_child(ast)?;
+                    if name.get_next(ast).is_some() || !name.is_name(ast) {
+                        return None;
+                    }
+                    name.get_first_child(ast)?
+                }
+                _ => return None,
+            };
+            let mut cur = expr;
+            let mut assign_lhs = None;
+            for _ in 0..3 {
+                match cur.get_token(ast) {
+                    Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
+                        cur = cur.get_first_child(ast)?;
+                    }
+                    Token::ASSIGN => {
+                        if assign_lhs.is_some() {
+                            return None;
+                        }
+                        assign_lhs = cur.get_first_child(ast);
+                        cur = cur.get_last_child(ast)?;
+                    }
+                    Token::CALL => break,
+                    _ => return None,
+                }
+            }
+            if !cur.is_call(ast) {
+                return None;
+            }
+            let callee = cur.get_first_child(ast)?;
+            let fn_node = if callee.is_function(ast) {
+                callee
+            } else if callee.is_get_prop(ast) {
+                let prop = callee.get_string_ref(ast);
+                if prop == "call" || prop == "apply" {
+                    callee.get_first_child(ast).filter(|r| r.is_function(ast))?
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            if (fn_node.get_length(ast).max(0) as usize) < IIFE_SPLIT_CHARS {
+                return None;
+            }
+            let body = fn_node.get_last_child(ast)?;
+            if !body.is_block(ast) || !body.has_children(ast) {
+                return None;
+            }
+            Some((cur, fn_node, body, assign_lhs))
+        }
+
+        type SplitIifeSpan = (NodeId, NodeId, usize, usize);
+
+        fn split_units_with_iifes(ast: &Ast, root: NodeId) -> (Vec<NodeId>, Vec<SplitIifeSpan>) {
+            let top_units = crate::parallel_parse::statement_units(ast, root);
+            let mut units = Vec::with_capacity(top_units.len());
+            let mut split_iifes = Vec::new();
+            for stmt in top_units {
+                if let Some((call_node, fn_node, body, assign_lhs)) =
+                    unwrap_splittable_iife(ast, stmt)
+                {
+                    if let Some(lhs) = assign_lhs {
+                        units.push(lhs);
+                    }
+                    if let Some(callee) = call_node.get_first_child(ast) {
+                        let mut arg = callee.get_next(ast);
+                        while let Some(a) = arg {
+                            units.push(a);
+                            arg = a.get_next(ast);
+                        }
+                    }
+                    let start = units.len();
+                    if let Some(params) = fn_node.get_second_child(ast)
+                        && params.has_children(ast)
+                    {
+                        units.push(params);
+                    }
+                    let mut c = body.get_first_child(ast);
+                    while let Some(child) = c {
+                        units.push(child);
+                        c = child.get_next(ast);
+                    }
+                    let end = units.len();
+                    split_iifes.push((fn_node, body, start, end));
+                } else {
+                    units.push(stmt);
+                }
+            }
+            (units, split_iifes)
+        }
+
         fn collect_leaf_functions_in(
             ast: &Ast,
             n: NodeId,
@@ -819,7 +933,7 @@ impl FunctionReferenceCache {
                 && root_chars >= 1_000_000
                 && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
             {
-                let units = crate::parallel_parse::statement_units(ast, root);
+                let (units, _) = split_units_with_iifes(ast, root);
                 let threads = crate::parallel_parse::parallel_thread_count_for_chars(
                     units.len(),
                     2,
@@ -845,6 +959,125 @@ impl FunctionReferenceCache {
             out
         }
 
+        fn collect_functions_by_height_in(
+            ast: &Ast,
+            n: NodeId,
+            include_empty: bool,
+            skip_externs: bool,
+            out: &mut Vec<(u16, NodeId, NodeId)>,
+        ) -> Option<u16> {
+            if skip_externs && n.is_from_externs(ast) {
+                return None;
+            }
+            let mut max_child: Option<u16> = None;
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                if let Some(h) =
+                    collect_functions_by_height_in(ast, c, include_empty, skip_externs, out)
+                {
+                    max_child = Some(max_child.map_or(h, |prev| prev.max(h)));
+                }
+                child = c.get_next(ast);
+            }
+            if n.is_function(ast) {
+                let height = max_child.map_or(0, |h| h.saturating_add(1));
+                if height <= MAX_BOTTOM_UP_HEIGHT
+                    && let Some(body) = n.get_last_child(ast)
+                    && body.is_block(ast)
+                    && (include_empty || body.has_children(ast))
+                {
+                    out.push((height, n, body));
+                }
+                return Some(height);
+            }
+            max_child
+        }
+
+        /// Collects all candidate functions under `root` grouped by function nesting height
+        /// (`0` = leaf, `1..=MAX_BOTTOM_UP_HEIGHT` = non-leaf).
+        fn collect_all_functions_by_height(
+            ast: &Ast,
+            root: NodeId,
+            include_empty: bool,
+            skip_externs: bool,
+        ) -> Vec<Vec<(NodeId, NodeId)>> {
+            let mut levels: Vec<Vec<(NodeId, NodeId)>> =
+                vec![Vec::new(); (MAX_BOTTOM_UP_HEIGHT as usize) + 1];
+            let root_chars = crate::parallel_parse::root_source_chars(ast, root);
+            if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
+                && root_chars >= 1_000_000
+                && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
+            {
+                let (units, split_iifes) = split_units_with_iifes(ast, root);
+                let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                    units.len(),
+                    2,
+                    root_chars,
+                    500_000,
+                    8,
+                );
+                if threads > 1 {
+                    let batches = crate::parallel_parse::run_scoped_indexed(
+                        "closure-reffns-h",
+                        threads,
+                        &units,
+                        |_idx, &unit| {
+                            let mut fns = Vec::new();
+                            let max_h = collect_functions_by_height_in(
+                                ast,
+                                unit,
+                                include_empty,
+                                skip_externs,
+                                &mut fns,
+                            );
+                            if fns.is_empty() && max_h.is_none() {
+                                None
+                            } else {
+                                Some((max_h, fns))
+                            }
+                        },
+                    );
+                    let mut unit_max_h: Vec<Option<u16>> = if split_iifes.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![None; units.len()]
+                    };
+                    for batch in batches {
+                        for (idx, (max_h, fns)) in batch {
+                            if !unit_max_h.is_empty() {
+                                unit_max_h[idx] = max_h;
+                            }
+                            for (h, fn_node, body) in fns {
+                                levels[h as usize].push((fn_node, body));
+                            }
+                        }
+                    }
+                    for (fn_node, body, start, end) in split_iifes {
+                        if skip_externs && fn_node.is_from_externs(ast) {
+                            continue;
+                        }
+                        let mut max_child: Option<u16> = None;
+                        for &h in &unit_max_h[start..end] {
+                            if let Some(h) = h {
+                                max_child = Some(max_child.map_or(h, |prev| prev.max(h)));
+                            }
+                        }
+                        let height = max_child.map_or(0, |h| h.saturating_add(1));
+                        if height <= MAX_BOTTOM_UP_HEIGHT {
+                            levels[height as usize].push((fn_node, body));
+                        }
+                    }
+                    return levels;
+                }
+            }
+            let mut out = Vec::new();
+            collect_functions_by_height_in(ast, root, include_empty, skip_externs, &mut out);
+            for (h, fn_node, body) in out {
+                levels[h as usize].push((fn_node, body));
+            }
+            levels
+        }
+
         let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
         match plan {
             PrecomputePlan::SitesOnly => {
@@ -854,6 +1087,7 @@ impl FunctionReferenceCache {
                     return PrecomputeOutput::default();
                 }
                 let mut dirty = Vec::new();
+                SyntacticScopeCache::drain_changes(compiler);
                 match SyntacticScopeCache::take_changed_functions(compiler) {
                     Some(changed) => {
                         let mut seen = LookupSet::<NodeId>::default();
@@ -863,7 +1097,8 @@ impl FunctionReferenceCache {
                                 && body.is_block(compiler)
                                 && body.has_children(compiler)
                             {
-                                let stamp = SyntacticScopeCache::subtree_stamp(compiler, body);
+                                let stamp =
+                                    SyntacticScopeCache::cached_subtree_stamp(compiler, body);
                                 let up_to_date = compiler
                                     .function_reference_sites
                                     .bodies
@@ -878,7 +1113,7 @@ impl FunctionReferenceCache {
                     None => {
                         let fns = collect_all_leaf_functions(&compiler.ast, root, false, false);
                         for (_, body) in fns {
-                            let stamp = SyntacticScopeCache::subtree_stamp(compiler, body);
+                            let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
                             let up_to_date = compiler
                                 .function_reference_sites
                                 .bodies
@@ -952,11 +1187,12 @@ impl FunctionReferenceCache {
                 };
                 type CachedSites = Option<Option<Arc<FunctionBodySites>>>;
                 let mut work: Vec<(NodeId, NodeId, u32, CachedSites)> = Vec::new();
+                SyntacticScopeCache::drain_changes(compiler);
                 for (fn_node, body) in candidate_fns {
                     if !seed_all && CleanSubtreeCache::current(compiler, cache, fn_node).is_some() {
                         continue;
                     }
-                    let stamp = SyntacticScopeCache::subtree_stamp(compiler, body);
+                    let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
                     let cached = compiler
                         .function_reference_sites
                         .bodies
@@ -1011,88 +1247,142 @@ impl FunctionReferenceCache {
                 }
                 out
             }
-            PrecomputePlan::InferConstsLeaf => {
+            PrecomputePlan::InferConstsLeaf { verify_force_small } => {
                 let mode = *VRC_PARALLEL_LEAF_MODE;
-                if mode == ParallelAnalysisMode::Off {
+                if mode == ParallelAnalysisMode::Off && !verify_force_small {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
-                if mode == ParallelAnalysisMode::On
+                if !verify_force_small
                     && (root_chars < 1_000_000
                         || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2)
                 {
                     return PrecomputeOutput::default();
                 }
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
-                let all_fns = collect_all_leaf_functions(&compiler.ast, root, true, false);
-                type LeafWorkItem = (
+                let levels = collect_all_functions_by_height(&compiler.ast, root, true, false);
+                let total_fns: usize = levels.iter().map(Vec::len).sum();
+                if !verify_force_small
+                    && crate::parallel_parse::parallel_thread_count(total_fns, 64, 8) < 2
+                {
+                    return PrecomputeOutput::default();
+                }
+                type WorkItem = (
                     NodeId,
                     NodeId,
                     u32,
+                    Option<DeepFunctionStamp>,
                     bool,
                     Option<Option<Arc<FunctionBodySites>>>,
                 );
-                let mut work: Vec<LeafWorkItem> = Vec::with_capacity(all_fns.len());
-                for (fn_node, body) in all_fns {
-                    let non_empty = body.has_children(compiler);
-                    let stamp = SyntacticScopeCache::subtree_stamp(compiler, body);
-                    let cached = if non_empty {
-                        compiler
-                            .function_reference_sites
-                            .bodies
-                            .get(&body)
-                            .and_then(|(old_stamp, sites)| {
-                                (*old_stamp == stamp).then(|| sites.clone())
-                            })
-                    } else {
-                        Some(None)
-                    };
-                    work.push((fn_node, body, stamp, non_empty, cached));
-                }
-                let threads = if mode == ParallelAnalysisMode::Verify {
-                    crate::parallel_parse::parallel_thread_count(work.len(), 64, 8)
-                } else {
-                    let t = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
-                    if t < 2 {
-                        return PrecomputeOutput::default();
-                    }
-                    t
-                };
-                let ast = &compiler.ast;
-                let batches = crate::parallel_parse::run_scoped_indexed(
-                    "closure-inferconst-leaf",
-                    threads,
-                    &work,
-                    |_idx, &(fn_node, body, stamp, non_empty, ref cached)| {
-                        let (fresh_sites, sites) = if !non_empty {
-                            (false, None)
-                        } else {
-                            match cached {
-                                Some(existing) => (false, existing.clone()),
-                                None => (true, FunctionBodySites::collect(ast, body).map(Arc::new)),
-                            }
-                        };
-                        let leaf = if non_empty {
-                            sites.as_deref().and_then(|s| {
-                                compute_infer_const_leaf(ast, fn_node, stamp, Some(s))
-                            })
-                        } else {
-                            compute_infer_const_leaf(ast, fn_node, stamp, None)
-                        };
-                        if !fresh_sites && leaf.is_none() {
-                            return None;
-                        }
-                        Some((fn_node, body, stamp, fresh_sites, sites, leaf))
-                    },
-                );
                 let mut out = PrecomputeOutput::default();
-                out.infer_leaves.reserve(work.len());
-                for batch in batches {
-                    for (_idx, (fn_node, body, stamp, fresh_sites, sites, leaf)) in batch {
-                        if fresh_sites {
+                out.infer_leaves.reserve(total_fns);
+                SyntacticScopeCache::drain_changes(compiler);
+                for (height, level_fns) in levels.into_iter().enumerate() {
+                    if level_fns.is_empty() {
+                        continue;
+                    }
+                    let is_nonleaf = height > 0;
+                    let mut work: Vec<WorkItem> = Vec::with_capacity(level_fns.len());
+                    for (fn_node, body) in level_fns {
+                        let non_empty = body.has_children(compiler);
+                        let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
+                        let deep_stamp = is_nonleaf
+                            .then(|| compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node));
+                        let cached = if !non_empty {
+                            Some(None)
+                        } else if is_nonleaf {
+                            compiler
+                                .function_reference_sites
+                                .delegating
+                                .get(&body)
+                                .and_then(|(old_stamp, sites)| {
+                                    (*old_stamp == stamp).then(|| sites.clone())
+                                })
+                        } else {
                             compiler
                                 .function_reference_sites
                                 .bodies
-                                .insert(body, (stamp, sites));
+                                .get(&body)
+                                .and_then(|(old_stamp, sites)| {
+                                    (*old_stamp == stamp).then(|| sites.clone())
+                                })
+                        };
+                        if matches!(&cached, Some(None)) && non_empty {
+                            continue;
+                        }
+                        work.push((fn_node, body, stamp, deep_stamp, non_empty, cached));
+                    }
+                    if work.is_empty() {
+                        continue;
+                    }
+                    let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
+                    let ast = &compiler.ast;
+                    let completed = &out.infer_leaves;
+                    let process_item =
+                        |&(fn_node, body, stamp, deep_stamp, non_empty, ref cached): &WorkItem| {
+                            let (fresh_sites, sites) = if !non_empty {
+                                (false, None)
+                            } else {
+                                match cached {
+                                    Some(existing) => (false, existing.clone()),
+                                    None => {
+                                        let collected = if is_nonleaf {
+                                            FunctionBodySites::collect_delegating(ast, body)
+                                        } else {
+                                            FunctionBodySites::collect(ast, body)
+                                        };
+                                        (true, collected.map(Arc::new))
+                                    }
+                                }
+                            };
+                            let child_map = is_nonleaf.then_some(completed);
+                            let leaf = if non_empty {
+                                sites.as_deref().and_then(|s| {
+                                    compute_infer_const_fn(
+                                        ast,
+                                        fn_node,
+                                        stamp,
+                                        deep_stamp,
+                                        Some(s),
+                                        child_map,
+                                    )
+                                })
+                            } else {
+                                compute_infer_const_fn(
+                                    ast, fn_node, stamp, deep_stamp, None, child_map,
+                                )
+                            };
+                            if !fresh_sites && leaf.is_none() {
+                                return None;
+                            }
+                            Some((fn_node, body, stamp, fresh_sites, sites, leaf))
+                        };
+                    let results: Vec<_> = if threads >= 2 {
+                        crate::parallel_parse::run_scoped_indexed(
+                            "closure-inferconst-leaf",
+                            threads,
+                            &work,
+                            |_idx, item| process_item(item),
+                        )
+                        .into_iter()
+                        .flat_map(|batch| batch.into_iter().map(|(_, r)| r))
+                        .collect()
+                    } else {
+                        work.iter().filter_map(process_item).collect()
+                    };
+                    for (fn_node, body, stamp, fresh_sites, sites, leaf) in results {
+                        if fresh_sites {
+                            if is_nonleaf {
+                                compiler
+                                    .function_reference_sites
+                                    .delegating
+                                    .insert(body, (stamp, sites));
+                            } else {
+                                compiler
+                                    .function_reference_sites
+                                    .bodies
+                                    .insert(body, (stamp, sites));
+                            }
                         }
                         if let Some(leaf) = leaf {
                             out.infer_leaves.insert(fn_node, leaf);
@@ -1113,79 +1403,140 @@ impl FunctionReferenceCache {
                     return PrecomputeOutput::default();
                 }
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
-                let all_fns = collect_all_leaf_functions(&compiler.ast, root, true, true);
-                type LeafWorkItem = (
+                let levels = collect_all_functions_by_height(&compiler.ast, root, true, true);
+                let total_fns: usize = levels.iter().map(Vec::len).sum();
+                if mode == ParallelAnalysisMode::On
+                    && crate::parallel_parse::parallel_thread_count(total_fns, 64, 8) < 2
+                {
+                    return PrecomputeOutput::default();
+                }
+                type WorkItem = (
                     NodeId,
                     NodeId,
                     u32,
+                    Option<DeepFunctionStamp>,
                     bool,
                     Option<Option<Arc<FunctionBodySites>>>,
                 );
-                let mut work: Vec<LeafWorkItem> = Vec::with_capacity(all_fns.len());
-                for (fn_node, body) in all_fns {
-                    if fn_node.is_from_externs(compiler) {
+                let mut out = PrecomputeOutput::default();
+                out.vrc_leaves.reserve(total_fns);
+                SyntacticScopeCache::drain_changes(compiler);
+                for (height, level_fns) in levels.into_iter().enumerate() {
+                    if level_fns.is_empty() {
                         continue;
                     }
-                    let non_empty = body.has_children(compiler);
-                    let stamp = SyntacticScopeCache::subtree_stamp(compiler, body);
-                    let cached = if non_empty {
-                        compiler
-                            .function_reference_sites
-                            .bodies
-                            .get(&body)
-                            .and_then(|(old_stamp, sites)| {
-                                (*old_stamp == stamp).then(|| sites.clone())
-                            })
-                    } else {
-                        Some(None)
-                    };
-                    work.push((fn_node, body, stamp, non_empty, cached));
-                }
-                let threads = if mode == ParallelAnalysisMode::Verify {
-                    crate::parallel_parse::parallel_thread_count(work.len(), 64, 8)
-                } else {
-                    let t = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
-                    if t < 2 {
-                        return PrecomputeOutput::default();
-                    }
-                    t
-                };
-                let ast = &compiler.ast;
-                let batches = crate::parallel_parse::run_scoped_indexed(
-                    "closure-vrc-leaf",
-                    threads,
-                    &work,
-                    |_idx, &(fn_node, body, stamp, non_empty, ref cached)| {
-                        let (fresh_sites, sites) = if !non_empty {
-                            (false, None)
-                        } else {
-                            match cached {
-                                Some(existing) => (false, existing.clone()),
-                                None => (true, FunctionBodySites::collect(ast, body).map(Arc::new)),
-                            }
-                        };
-                        let leaf = if non_empty {
-                            sites.as_deref().and_then(|s| {
-                                compute_vrc_leaf(ast, fn_node, stamp, Some(s), want_handoff)
-                            })
-                        } else {
-                            compute_vrc_leaf(ast, fn_node, stamp, None, want_handoff)
-                        };
-                        if !fresh_sites && leaf.is_none() {
-                            return None;
+                    let is_nonleaf = height > 0;
+                    let mut work: Vec<WorkItem> = Vec::with_capacity(level_fns.len());
+                    for (fn_node, body) in level_fns {
+                        if fn_node.is_from_externs(compiler) {
+                            continue;
                         }
-                        Some((fn_node, body, stamp, fresh_sites, sites, leaf))
-                    },
-                );
-                let mut out = PrecomputeOutput::default();
-                out.vrc_leaves.reserve(work.len());
-                for batch in batches {
-                    for (_idx, (fn_node, body, stamp, fresh_sites, sites, leaf)) in batch {
-                        if fresh_sites {
+                        let non_empty = body.has_children(compiler);
+                        let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
+                        let deep_stamp = is_nonleaf
+                            .then(|| compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node));
+                        let cached = if !non_empty {
+                            Some(None)
+                        } else if is_nonleaf {
+                            compiler
+                                .function_reference_sites
+                                .delegating
+                                .get(&body)
+                                .and_then(|(old_stamp, sites)| {
+                                    (*old_stamp == stamp).then(|| sites.clone())
+                                })
+                        } else {
                             compiler
                                 .function_reference_sites
                                 .bodies
-                                .insert(body, (stamp, sites));
+                                .get(&body)
+                                .and_then(|(old_stamp, sites)| {
+                                    (*old_stamp == stamp).then(|| sites.clone())
+                                })
+                        };
+                        if matches!(&cached, Some(None)) && non_empty {
+                            continue;
+                        }
+                        work.push((fn_node, body, stamp, deep_stamp, non_empty, cached));
+                    }
+                    if work.is_empty() {
+                        continue;
+                    }
+                    let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
+                    let ast = &compiler.ast;
+                    let completed = &out.vrc_leaves;
+                    let process_item =
+                        |&(fn_node, body, stamp, deep_stamp, non_empty, ref cached): &WorkItem| {
+                            let (fresh_sites, sites) = if !non_empty {
+                                (false, None)
+                            } else {
+                                match cached {
+                                    Some(existing) => (false, existing.clone()),
+                                    None => {
+                                        let collected = if is_nonleaf {
+                                            FunctionBodySites::collect_delegating(ast, body)
+                                        } else {
+                                            FunctionBodySites::collect(ast, body)
+                                        };
+                                        (true, collected.map(Arc::new))
+                                    }
+                                }
+                            };
+                            let child_map = is_nonleaf.then_some(completed);
+                            let leaf = if non_empty {
+                                sites.as_deref().and_then(|s| {
+                                    compute_vrc_fn(
+                                        ast,
+                                        fn_node,
+                                        stamp,
+                                        deep_stamp,
+                                        Some(s),
+                                        want_handoff,
+                                        child_map,
+                                    )
+                                })
+                            } else {
+                                compute_vrc_fn(
+                                    ast,
+                                    fn_node,
+                                    stamp,
+                                    deep_stamp,
+                                    None,
+                                    want_handoff,
+                                    child_map,
+                                )
+                            };
+                            if !fresh_sites && leaf.is_none() {
+                                return None;
+                            }
+                            Some((fn_node, body, stamp, fresh_sites, sites, leaf))
+                        };
+                    let results: Vec<_> = if threads >= 2 {
+                        crate::parallel_parse::run_scoped_indexed(
+                            "closure-vrc-leaf",
+                            threads,
+                            &work,
+                            |_idx, item| process_item(item),
+                        )
+                        .into_iter()
+                        .flat_map(|batch| batch.into_iter().map(|(_, r)| r))
+                        .collect()
+                    } else {
+                        work.iter().filter_map(process_item).collect()
+                    };
+                    for (fn_node, body, stamp, fresh_sites, sites, leaf) in results {
+                        if fresh_sites {
+                            if is_nonleaf {
+                                compiler
+                                    .function_reference_sites
+                                    .delegating
+                                    .insert(body, (stamp, sites));
+                            } else {
+                                compiler
+                                    .function_reference_sites
+                                    .bodies
+                                    .insert(body, (stamp, sites));
+                            }
                         }
                         if let Some(leaf) = leaf {
                             out.vrc_leaves.insert(fn_node, leaf);
@@ -1223,13 +1574,16 @@ fn block_provably_executes_before(blocks: &[LeafBlock], earlier: u32, later: u32
     }
 }
 
-/// Rust-only (performance divergence): pure `&Ast` leaf-function analysis for `InferConsts`,
-/// matching `ReferenceCollector::try_infer_consts_leaf_function`.
-fn compute_infer_const_leaf(
+/// Rust-only (performance divergence): pure `&Ast` leaf and bottom-up non-leaf function analysis
+/// for `InferConsts`, deduplicating read-only `free_refs` per `(free_idx, is_lvalue)` and
+/// absorbing precomputed child function expressions/arrow functions.
+fn compute_infer_const_fn(
     ast: &Ast,
     fn_node: NodeId,
     body_stamp: u32,
+    deep_stamp: Option<DeepFunctionStamp>,
     body_sites: Option<&FunctionBodySites>,
+    child_leaves: Option<&LookupMap<NodeId, PrecomputedInferConstLeaf>>,
 ) -> Option<PrecomputedInferConstLeaf> {
     const SLOT_UNASSIGNED: u32 = u32::MAX;
     const SLOT_FREE_BIT: u32 = 1 << 31;
@@ -1272,10 +1626,22 @@ fn compute_infer_const_leaf(
         param = p.get_next(ast);
     }
 
-    if let Some(sites) = body_sites
-        && (sites.declares_in_nested_scopes || sites.has_delegates)
-    {
-        return None;
+    if let Some(sites) = body_sites {
+        if sites.declares_in_nested_scopes {
+            return None;
+        }
+        if sites.has_delegates {
+            let completed = child_leaves?;
+            for &site in &sites.sites {
+                if let SiteKind::Delegate(d) = site.decode()
+                    && (!d.is_function(ast)
+                        || NodeUtil::is_function_declaration(ast, d)
+                        || !completed.contains_key(&d))
+                {
+                    return None;
+                }
+            }
+        }
     }
 
     let mut locals: Vec<LocalState> = Vec::new();
@@ -1323,8 +1689,11 @@ fn compute_infer_const_leaf(
     }
     let fn_scope_local_count = locals.len();
 
+    let mut flag_updates: Vec<(NodeId, bool, bool)> = Vec::new();
     let mut free_first_names: Vec<NodeId> = Vec::new();
+    let mut free_seen_read: Vec<bool> = Vec::new();
     let mut free_refs: Vec<(NodeId, u32)> = Vec::new();
+    let mut has_free_lvalues = false;
 
     if let Some(sites) = body_sites {
         let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
@@ -1413,8 +1782,26 @@ fn compute_infer_const_leaf(
             }
             let free_idx = free_first_names.len() as u32;
             free_first_names.push(first_name);
+            free_seen_read.push(false);
             slot_map[slot] = SLOT_FREE_BIT | free_idx;
         }
+
+        let mut name_to_slot: LookupMap<&JsString, u32> = if sites.has_delegates {
+            let mut map = LookupMap::with_capacity(locals.len() + free_first_names.len());
+            for (idx, l) in locals.iter().enumerate() {
+                map.insert(l.decl_node.get_string_ref(ast), idx as u32);
+            }
+            for (free_idx, &first_name) in free_first_names.iter().enumerate() {
+                map.insert(
+                    first_name.get_string_ref(ast),
+                    SLOT_FREE_BIT | (free_idx as u32),
+                );
+            }
+            map
+        } else {
+            LookupMap::default()
+        };
+        let mut child_slot_map: Vec<u32> = Vec::new();
 
         let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
             parent: u32::MAX,
@@ -1430,7 +1817,18 @@ fn compute_infer_const_leaf(
                         continue;
                     }
                     if mapped & SLOT_FREE_BIT != 0 {
-                        free_refs.push((node, mapped & !SLOT_FREE_BIT));
+                        let free_idx = mapped & !SLOT_FREE_BIT;
+                        let is_lvalue = Reference::is_lvalue_node(ast, node);
+                        if is_lvalue || !free_seen_read[free_idx as usize] {
+                            let packed = if is_lvalue {
+                                has_free_lvalues = true;
+                                free_idx | FREE_REF_LVALUE_BIT
+                            } else {
+                                free_seen_read[free_idx as usize] = true;
+                                free_idx
+                            };
+                            free_refs.push((node, packed));
+                        }
                     } else {
                         let cur_block = *block_stack.last().expect("block");
                         let local = &mut locals[mapped as usize];
@@ -1457,6 +1855,71 @@ fn compute_infer_const_leaf(
                         }
                     }
                 }
+                SiteKind::Delegate(child_fn) => {
+                    let child = child_leaves?.get(&child_fn)?;
+                    flag_updates.extend_from_slice(&child.flag_updates);
+                    child_slot_map.clear();
+                    child_slot_map.reserve(child.free_first_names.len());
+                    for &first_name in &child.free_first_names {
+                        let spelling = first_name.get_string_ref(ast);
+                        let mapped = if let Some(&m) = name_to_slot.get(spelling) {
+                            m
+                        } else if !is_arrow && spelling == "arguments" {
+                            SLOT_UNASSIGNED
+                        } else {
+                            let free_idx = free_first_names.len() as u32;
+                            free_first_names.push(first_name);
+                            free_seen_read.push(false);
+                            let m = SLOT_FREE_BIT | free_idx;
+                            name_to_slot.insert(spelling, m);
+                            m
+                        };
+                        child_slot_map.push(mapped);
+                    }
+                    let cur_block = *block_stack.last().expect("block");
+                    for &(ref_node, raw_child_free_idx) in &child.free_refs {
+                        let child_free_idx = raw_child_free_idx & !FREE_REF_LVALUE_BIT;
+                        let is_lvalue = (raw_child_free_idx & FREE_REF_LVALUE_BIT) != 0;
+                        let mapped = child_slot_map[child_free_idx as usize];
+                        if mapped == SLOT_UNASSIGNED {
+                            continue;
+                        }
+                        if mapped & SLOT_FREE_BIT != 0 {
+                            let free_idx = mapped & !SLOT_FREE_BIT;
+                            if is_lvalue || !free_seen_read[free_idx as usize] {
+                                let packed = if is_lvalue {
+                                    has_free_lvalues = true;
+                                    free_idx | FREE_REF_LVALUE_BIT
+                                } else {
+                                    free_seen_read[free_idx as usize] = true;
+                                    free_idx
+                                };
+                                free_refs.push((ref_node, packed));
+                            }
+                        } else {
+                            let local = &mut locals[mapped as usize];
+                            if !local.seen_first_ref {
+                                local.seen_first_ref = true;
+                                local.first_is_init_decl = false;
+                                local.init_block_id = cur_block;
+                            } else if local.well_defined
+                                && !block_provably_executes_before(
+                                    &blocks,
+                                    local.init_block_id,
+                                    cur_block,
+                                )
+                            {
+                                local.well_defined = false;
+                            }
+                            if is_lvalue {
+                                local.assign_count = local.assign_count.saturating_add(1);
+                                // An assignment inside a nested function is never assigned once in
+                                // lifetime (`ReferenceCollection::is_assigned_once_in_lifetime`).
+                                local.assign_in_loop = true;
+                            }
+                        }
+                    }
+                }
                 SiteKind::EnterBlock(n) => {
                     let parent_id = *block_stack.last().expect("block");
                     let is_loop = BasicBlock::is_loop_root(ast, n);
@@ -1478,12 +1941,10 @@ fn compute_infer_const_leaf(
                 | SiteKind::ExitEmptyScope
                 | SiteKind::EnterScope(_)
                 | SiteKind::ExitScope => {}
-                SiteKind::Delegate(_) => return None,
             }
         }
     }
 
-    let mut flag_updates = Vec::new();
     for local in &locals {
         let name_node = local.decl_node;
         let declared = !name_node.is_declared_constant_var(ast)
@@ -1507,22 +1968,26 @@ fn compute_infer_const_leaf(
 
     Some(PrecomputedInferConstLeaf {
         body_stamp,
+        deep_stamp,
         flag_updates: flag_updates.into_boxed_slice(),
         free_first_names: free_first_names.into_boxed_slice(),
         free_refs: free_refs.into_boxed_slice(),
+        has_free_lvalues,
     })
 }
 
-/// Rust-only (performance divergence): pure `&Ast` leaf-function analysis for
-/// `VariableReferenceCheck` (and its `InferConstsHandoff` decisions), evaluated in exact scope
-/// exit order (`body_scope` locals in declaration order, then `fn_scope` locals in declaration
-/// order).
-fn compute_vrc_leaf(
+/// Rust-only (performance divergence): pure `&Ast` leaf and bottom-up non-leaf function analysis
+/// for `VariableReferenceCheck` (and its `InferConstsHandoff` decisions), evaluated in exact scope
+/// exit order (nested child functions in traversal order, then `body_scope` locals in declaration
+/// order, then `fn_scope` locals in declaration order), with read-only `free_refs` deduplication.
+fn compute_vrc_fn(
     ast: &Ast,
     fn_node: NodeId,
     body_stamp: u32,
+    deep_stamp: Option<DeepFunctionStamp>,
     body_sites: Option<&FunctionBodySites>,
     want_handoff: bool,
+    child_leaves: Option<&LookupMap<NodeId, PrecomputedVrcLeaf>>,
 ) -> Option<PrecomputedVrcLeaf> {
     const SLOT_UNASSIGNED: u32 = u32::MAX;
     const SLOT_FN_LOCAL_BIT: u32 = 1 << 30;
@@ -1574,18 +2039,35 @@ fn compute_vrc_leaf(
         fn_locals.push((fn_name, Token::FUNCTION));
     }
 
-    if let Some(sites) = body_sites
-        && (sites.declares_in_nested_scopes || sites.has_delegates)
-    {
-        return None;
+    if let Some(sites) = body_sites {
+        if sites.declares_in_nested_scopes {
+            return None;
+        }
+        if sites.has_delegates {
+            let completed = child_leaves?;
+            for &site in &sites.sites {
+                if let SiteKind::Delegate(d) = site.decode()
+                    && (!d.is_function(ast)
+                        || NodeUtil::is_function_declaration(ast, d)
+                        || !completed.contains_key(&d))
+                {
+                    return None;
+                }
+            }
+        }
     }
 
+    let mut diags: Vec<VrcLeafDiag> = Vec::new();
+    let mut infer_consts_decisions: Vec<(NodeId, bool, bool)> = Vec::new();
     let mut body_locals: Vec<(NodeId, Token)> = Vec::new();
-    let mut body_local_refs: Vec<Vec<(NodeId, u32)>> = Vec::new();
+    // `(ref_node, block_id, from_nested_fn)`
+    let mut body_local_refs: Vec<Vec<(NodeId, u32, bool)>> = Vec::new();
     let mut fn_local_assign_count: Vec<u8> = vec![1; fn_locals.len()];
     let mut fn_local_assign_in_loop: Vec<bool> = vec![false; fn_locals.len()];
     let mut free_first_names: Vec<NodeId> = Vec::new();
+    let mut free_seen_read: Vec<bool> = Vec::new();
     let mut free_refs: Vec<(NodeId, u32)> = Vec::new();
+    let mut has_free_lvalues = false;
     let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
         parent: u32::MAX,
         in_loop: false,
@@ -1665,8 +2147,34 @@ fn compute_vrc_leaf(
             }
             let free_idx = free_first_names.len() as u32;
             free_first_names.push(first_name);
+            free_seen_read.push(false);
             slot_map[slot] = SLOT_FREE_BIT | free_idx;
         }
+
+        let mut name_to_slot: LookupMap<&JsString, u32> = if sites.has_delegates {
+            let mut map = LookupMap::with_capacity(
+                fn_locals.len() + body_locals.len() + free_first_names.len(),
+            );
+            for (idx, &(decl_node, _)) in fn_locals.iter().enumerate() {
+                map.insert(
+                    decl_node.get_string_ref(ast),
+                    SLOT_FN_LOCAL_BIT | (idx as u32),
+                );
+            }
+            for (idx, &(decl_node, _)) in body_locals.iter().enumerate() {
+                map.insert(decl_node.get_string_ref(ast), idx as u32);
+            }
+            for (free_idx, &first_name) in free_first_names.iter().enumerate() {
+                map.insert(
+                    first_name.get_string_ref(ast),
+                    SLOT_FREE_BIT | (free_idx as u32),
+                );
+            }
+            map
+        } else {
+            LookupMap::default()
+        };
+        let mut child_slot_map: Vec<u32> = Vec::new();
 
         body_local_refs.resize_with(body_locals.len(), Vec::new);
         let mut block_stack: Vec<u32> = vec![0];
@@ -1679,7 +2187,18 @@ fn compute_vrc_leaf(
                     }
                     let cur_block = *block_stack.last().expect("block");
                     if mapped & SLOT_FREE_BIT != 0 {
-                        free_refs.push((node, mapped & !SLOT_FREE_BIT));
+                        let free_idx = mapped & !SLOT_FREE_BIT;
+                        let is_lvalue = Reference::is_lvalue_node(ast, node);
+                        if is_lvalue || !free_seen_read[free_idx as usize] {
+                            let packed = if is_lvalue {
+                                has_free_lvalues = true;
+                                free_idx | FREE_REF_LVALUE_BIT
+                            } else {
+                                free_seen_read[free_idx as usize] = true;
+                                free_idx
+                            };
+                            free_refs.push((node, packed));
+                        }
                     } else if mapped & SLOT_FN_LOCAL_BIT != 0 {
                         let idx = (mapped & !SLOT_FN_LOCAL_BIT) as usize;
                         if Reference::is_lvalue_node(ast, node)
@@ -1692,7 +2211,61 @@ fn compute_vrc_leaf(
                             }
                         }
                     } else {
-                        body_local_refs[mapped as usize].push((node, cur_block));
+                        body_local_refs[mapped as usize].push((node, cur_block, false));
+                    }
+                }
+                SiteKind::Delegate(child_fn) => {
+                    let child = child_leaves?.get(&child_fn)?;
+                    diags.extend(child.diags.iter().cloned());
+                    infer_consts_decisions.extend_from_slice(&child.infer_consts_decisions);
+                    child_slot_map.clear();
+                    child_slot_map.reserve(child.free_first_names.len());
+                    for &first_name in &child.free_first_names {
+                        let spelling = first_name.get_string_ref(ast);
+                        let mapped = if let Some(&m) = name_to_slot.get(spelling) {
+                            m
+                        } else if !is_arrow && spelling == "arguments" {
+                            SLOT_UNASSIGNED
+                        } else {
+                            let free_idx = free_first_names.len() as u32;
+                            free_first_names.push(first_name);
+                            free_seen_read.push(false);
+                            let m = SLOT_FREE_BIT | free_idx;
+                            name_to_slot.insert(spelling, m);
+                            m
+                        };
+                        child_slot_map.push(mapped);
+                    }
+                    let cur_block = *block_stack.last().expect("block");
+                    for &(ref_node, raw_child_free_idx) in &child.free_refs {
+                        let child_free_idx = raw_child_free_idx & !FREE_REF_LVALUE_BIT;
+                        let is_lvalue = (raw_child_free_idx & FREE_REF_LVALUE_BIT) != 0;
+                        let mapped = child_slot_map[child_free_idx as usize];
+                        if mapped == SLOT_UNASSIGNED {
+                            continue;
+                        }
+                        if mapped & SLOT_FREE_BIT != 0 {
+                            let free_idx = mapped & !SLOT_FREE_BIT;
+                            if is_lvalue || !free_seen_read[free_idx as usize] {
+                                let packed = if is_lvalue {
+                                    has_free_lvalues = true;
+                                    free_idx | FREE_REF_LVALUE_BIT
+                                } else {
+                                    free_seen_read[free_idx as usize] = true;
+                                    free_idx
+                                };
+                                free_refs.push((ref_node, packed));
+                            }
+                        } else if mapped & SLOT_FN_LOCAL_BIT != 0 {
+                            let idx = (mapped & !SLOT_FN_LOCAL_BIT) as usize;
+                            if is_lvalue {
+                                fn_local_assign_count[idx] =
+                                    fn_local_assign_count[idx].saturating_add(1);
+                                fn_local_assign_in_loop[idx] = true;
+                            }
+                        } else {
+                            body_local_refs[mapped as usize].push((ref_node, cur_block, true));
+                        }
                     }
                 }
                 SiteKind::EnterBlock(n) => {
@@ -1716,13 +2289,10 @@ fn compute_vrc_leaf(
                 | SiteKind::ExitEmptyScope
                 | SiteKind::EnterScope(_)
                 | SiteKind::ExitScope => {}
-                SiteKind::Delegate(_) => return None,
             }
         }
     }
 
-    let mut diags: Vec<VrcLeafDiag> = Vec::new();
-    let mut infer_consts_decisions: Vec<(NodeId, bool, bool)> = Vec::new();
     let mut blocks_with_decl: Vec<u32> = Vec::new();
 
     // 1. Check `body_scope` locals in exact declaration order (`after_exit_scope(body_scope)`).
@@ -1738,12 +2308,13 @@ fn compute_vrc_leaf(
 
         let mut assign_count: u8 = 0;
         let mut assign_in_loop = false;
-        let first_is_init_decl = Reference::is_initializing_declaration_node(ast, refs[0].0);
+        let first_is_init_decl =
+            !refs[0].2 && Reference::is_initializing_declaration_node(ast, refs[0].0);
         let first_block = refs[0].1;
         let mut well_defined = true;
 
-        for (i, &(ref_node, block_id)) in refs.iter().enumerate() {
-            let is_declaration = Reference::is_declaration_node(ast, ref_node);
+        for (i, &(ref_node, block_id, from_nested_fn)) in refs.iter().enumerate() {
+            let is_declaration = !from_nested_fn && Reference::is_declaration_node(ast, ref_node);
             if is_declaration {
                 has_seen_declaration = true;
                 let p_tok = ref_node.get_parent(ast).unwrap().get_token(ast);
@@ -1792,34 +2363,40 @@ fn compute_vrc_leaf(
                 }
             } else {
                 if !has_seen_declaration {
-                    let mut bypass = false;
-                    if decl_token == Token::VAR {
-                        let mut curr = ref_node.get_parent(ast).unwrap();
-                        while curr.is_or(ast)
-                            && curr.get_parent(ast).unwrap().get_first_child(ast) == Some(curr)
-                        {
-                            curr = curr.get_parent(ast).unwrap();
-                        }
-                        if curr.is_name(ast) && curr.get_string_ref(ast) == name_ref {
-                            bypass = true;
-                        }
-                    }
-                    if !bypass && name_ref != "goog" {
-                        let diag = if matches!(decl_token, Token::LET | Token::CONST) {
-                            &EARLY_REFERENCE_ERROR
-                        } else {
-                            &EARLY_REFERENCE
-                        };
-                        let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                        diags.push(VrcLeafDiag::Error(JSError::make(
-                            ast,
-                            ref_node,
-                            diag,
-                            &[name.as_str()],
-                        )));
-                        has_errors = true;
-                    } else {
+                    if from_nested_fn {
+                        // A reference in a nested function has a different container scope, so
+                        // `check_early_reference` always returns false.
                         has_errors = false;
+                    } else {
+                        let mut bypass = false;
+                        if decl_token == Token::VAR {
+                            let mut curr = ref_node.get_parent(ast).unwrap();
+                            while curr.is_or(ast)
+                                && curr.get_parent(ast).unwrap().get_first_child(ast) == Some(curr)
+                            {
+                                curr = curr.get_parent(ast).unwrap();
+                            }
+                            if curr.is_name(ast) && curr.get_string_ref(ast) == name_ref {
+                                bypass = true;
+                            }
+                        }
+                        if !bypass && name_ref != "goog" {
+                            let diag = if matches!(decl_token, Token::LET | Token::CONST) {
+                                &EARLY_REFERENCE_ERROR
+                            } else {
+                                &EARLY_REFERENCE
+                            };
+                            let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                            diags.push(VrcLeafDiag::Error(JSError::make(
+                                ast,
+                                ref_node,
+                                diag,
+                                &[name.as_str()],
+                            )));
+                            has_errors = true;
+                        } else {
+                            has_errors = false;
+                        }
                     }
                 }
                 if !has_errors
@@ -1837,10 +2414,11 @@ fn compute_vrc_leaf(
             }
 
             if want_handoff {
-                let is_init_decl = Reference::is_initializing_declaration_node(ast, ref_node);
+                let is_init_decl =
+                    !from_nested_fn && Reference::is_initializing_declaration_node(ast, ref_node);
                 if is_init_decl || Reference::is_lvalue_node(ast, ref_node) {
                     assign_count = assign_count.saturating_add(1);
-                    if blocks[block_id as usize].in_loop {
+                    if from_nested_fn || blocks[block_id as usize].in_loop {
                         assign_in_loop = true;
                     }
                 }
@@ -1893,10 +2471,12 @@ fn compute_vrc_leaf(
 
     Some(PrecomputedVrcLeaf {
         body_stamp,
+        deep_stamp,
         diags: diags.into_boxed_slice(),
         infer_consts_decisions: infer_consts_decisions.into_boxed_slice(),
         free_first_names: free_first_names.into_boxed_slice(),
         free_refs: free_refs.into_boxed_slice(),
+        has_free_lvalues,
     })
 }
 

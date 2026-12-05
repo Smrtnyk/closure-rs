@@ -77,6 +77,19 @@ pub(crate) static MODE: LazyLock<Mode> =
         },
     );
 
+/// `CLOSURE_RS_RC_DIRTY_FRAME_SKIP`: `off` keeps recording references and absent names into dirty
+/// frames and materializing blocks while any frame is open; `verify` skips dirty frames and
+/// asserts that `visible_clean_frames` matches a live scan of `frames` and that finished dirty
+/// frames hold no retained references or absent names.
+pub(crate) static DIRTY_FRAME_SKIP_MODE: LazyLock<Mode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_RC_DIRTY_FRAME_SKIP").as_deref() {
+            Ok("off") => Mode::Off,
+            Ok("verify") => Mode::Verify,
+            _ => Mode::On,
+        },
+    );
+
 /// No parent in the kept block structure: the block the traversal is in at the function.
 const BASE: u32 = u32::MAX;
 
@@ -239,26 +252,54 @@ pub(super) fn visible_frames(frames: &mut [Frame]) -> impl Iterator<Item = &mut 
         })
 }
 
-/// Notes a reference to a variable declared at `var_depth` in every visible frame of a function
-/// that does not declare it.
+/// Counts the visible frames at the top of `frames` that are not dirty.
+pub(super) fn count_visible_clean_frames(frames: &[Frame]) -> u32 {
+    let mut limit = i32::MAX;
+    let mut count = 0u32;
+    for frame in frames.iter().rev() {
+        match frame {
+            Frame::Jump(depth) => {
+                limit = limit.min(*depth);
+            }
+            Frame::Function(f) if f.depth <= limit => {
+                if f.dirty.is_none() {
+                    count += 1;
+                }
+            }
+            Frame::Function(_) => {}
+        }
+    }
+    count
+}
+
+/// Notes a reference to a variable declared at `var_depth` in every visible non-dirty frame of a
+/// function that does not declare it.
 pub(super) fn note_reference(
     frames: &mut [Frame],
     var_depth: i32,
     name: NodeId,
     block: &Rc<BasicBlock>,
 ) {
+    let skip_dirty = *DIRTY_FRAME_SKIP_MODE != Mode::Off;
     for frame in visible_frames(frames) {
         // The visible frames are those of nested functions, innermost first.
         if var_depth >= frame.depth {
             break;
         }
+        if skip_dirty && frame.dirty.is_some() {
+            continue;
+        }
         frame.refs.push((name, block.clone()));
     }
 }
 
-/// Notes a name that resolved to no variable in every visible frame.
+/// Notes a name that resolved to no variable in every visible non-dirty frame.
 pub(super) fn note_absent(frames: &mut [Frame], name: NodeId) {
+    let skip_dirty = *DIRTY_FRAME_SKIP_MODE != Mode::Off;
     for frame in visible_frames(frames) {
+        if skip_dirty && frame.dirty.is_some() {
+            continue;
+        }
         frame.absent.push(name);
     }
 }
@@ -266,21 +307,34 @@ pub(super) fn note_absent(frames: &mut [Frame], name: NodeId) {
 /// Notes a jump to a hoisted function declared in a scope at `depth` in the visible frames of the
 /// functions around that scope.
 pub(super) fn note_jump(frames: &mut [Frame], depth: i32) {
+    let skip_dirty = *DIRTY_FRAME_SKIP_MODE != Mode::Off;
     for frame in visible_frames(frames) {
-        if frame.depth <= depth {
+        if frame.depth <= depth && (!skip_dirty || frame.dirty.is_none()) {
             frame.jumped = true;
         }
     }
 }
 
-/// Marks dirty the visible frame of every function whose scope is deeper than `depth`.
-pub(super) fn mark_dirty_deeper_than(frames: &mut [Frame], depth: i32, why: &'static str) {
+/// Marks dirty the visible frame of every function whose scope is deeper than `depth`, releasing
+/// its accumulated `refs`/`absent` buffers immediately, and returns how many frames transitioned
+/// from clean to dirty.
+pub(super) fn mark_dirty_deeper_than(frames: &mut [Frame], depth: i32, why: &'static str) -> u32 {
+    let skip_dirty = *DIRTY_FRAME_SKIP_MODE != Mode::Off;
+    let mut newly_dirtied = 0u32;
     for frame in visible_frames(frames) {
         if frame.depth <= depth {
             break;
         }
-        frame.dirty.get_or_insert(why);
+        if frame.dirty.is_none() {
+            frame.dirty = Some(why);
+            newly_dirtied += 1;
+            if skip_dirty {
+                frame.refs = Vec::new();
+                frame.absent = Vec::new();
+            }
+        }
     }
+    newly_dirtied
 }
 
 /// Builds the free references of a clean frame, or `None` when a block of one is not below the
@@ -334,6 +388,15 @@ pub(super) fn free_sites(ast: &Ast, frame: &FunctionFrame) -> Option<FreeSites> 
 /// Keeps a finished frame's function when it is clean (else forgets it); with `verify`, panics
 /// unless the frame is clean with the kept free references.
 pub(super) fn finish_frame(compiler: &mut AbstractCompiler, cache: CacheOf, frame: FunctionFrame) {
+    if *DIRTY_FRAME_SKIP_MODE == Mode::Verify && frame.dirty.is_some() {
+        assert!(
+            frame.refs.is_empty() && frame.absent.is_empty(),
+            "CLOSURE_RS_RC_DIRTY_FRAME_SKIP=verify: dirty frame at {} retained {} refs and {} absents",
+            frame.fn_node.get_location(compiler),
+            frame.refs.len(),
+            frame.absent.len()
+        );
+    }
     let free = if frame.dirty.is_some() {
         None
     } else {

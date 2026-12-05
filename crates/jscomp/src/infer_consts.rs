@@ -28,7 +28,7 @@ use crate::reference_map::ReferenceMap;
 use crate::syntactic_scope_cache::{ChangeMark, SyntacticScopeCache};
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -132,6 +132,15 @@ impl HandoffBuilder {
         self.vars.len()
     }
 
+    /// Rust-only (verify mode): snapshot of handoff state for bundled-extern skip verification.
+    pub(crate) fn verify_state(&self) -> (usize, bool, bool) {
+        (
+            self.vars.len(),
+            self.global_hoisted_jump_from_externs,
+            self.usable,
+        )
+    }
+
     /// Rust-only (verify mode): decisions produced by `vars[start..]`.
     pub(crate) fn decisions_since(
         &self,
@@ -156,15 +165,19 @@ impl HandoffBuilder {
             return;
         }
         // A variable declared in the externs (read from the scope arena before the name node).
+        // `ReferenceCollector::pending_hoisted_function` only jumps to `v.get_parent_node()`, so
+        // an extern-declared var can only jump into `js` if its declaring node itself is a
+        // non-extern hoisted function declaration.
         if v.input_ref(compiler).is_some_and(|input| input.is_extern()) {
             if global
+                && v.get_parent_node(compiler).is_some_and(|p| {
+                    !p.is_from_externs(compiler)
+                        && NodeUtil::is_hoisted_function_declaration(compiler, p)
+                })
                 && references
                     .references
                     .iter()
                     .any(|r| r.get_node().is_from_externs(compiler))
-                && references.references.iter().any(|r| {
-                    r.is_hoisted_function(compiler) && !r.get_node().is_from_externs(compiler)
-                })
             {
                 self.global_hoisted_jump_from_externs = true;
             }
@@ -185,17 +198,41 @@ impl HandoffBuilder {
                 .iter()
                 .any(|r| r.get_node().is_from_externs(compiler))
         {
-            // Rust-only (performance divergence): exclude only conflicting global vars instead of
-            // aborting local functions when a global var is referenced in externs. If the extern
-            // reference jumped into a hoisted function in `js`, other globals may have reordered
-            // references, so mark all globals excluded while keeping local functions.
-            if references
-                .references
-                .iter()
-                .any(|r| r.is_hoisted_function(compiler))
+            // Rust-only (performance divergence): if an extern reference jumped into a hoisted
+            // function declared in `js`, other globals may have reordered references, so mark all
+            // globals excluded while keeping local functions. Otherwise no extern->js jump
+            // occurred, so filtering out the extern references yields the exact `js`-only
+            // `ReferenceCollection` in the same order with the same relative basic blocks.
+            if v.get_parent_node(compiler)
+                .is_some_and(|p| NodeUtil::is_hoisted_function_declaration(compiler, p))
             {
                 self.global_hoisted_jump_from_externs = true;
+                return;
             }
+            if !var_needs_const_analysis(compiler, v) {
+                return;
+            }
+            let answer = if name_node.is_inferred_constant_var(compiler) {
+                None
+            } else {
+                let js_only = ReferenceCollection {
+                    references: references
+                        .references
+                        .iter()
+                        .filter(|r| !r.get_node().is_from_externs(compiler))
+                        .cloned()
+                        .collect(),
+                };
+                match InferConsts::inferred_const_from_references(compiler, v, &js_only) {
+                    Some(answer) => Some(answer),
+                    None => {
+                        self.usable = false;
+                        return;
+                    }
+                }
+            };
+            self.globals.insert(name_node);
+            self.vars.push((v, answer, global));
             return;
         }
         if !var_needs_const_analysis(compiler, v) {
@@ -309,13 +346,20 @@ impl InferConstsHandoff {
     }
 }
 
-/// Rust-only (performance divergence): enables `ReferenceCollector`'s zero-allocation leaf
-/// function fast path for `InferConsts`.
-struct InferConstsBehavior;
+/// Rust-only (performance divergence): enables `ReferenceCollector`'s zero-allocation leaf and
+/// bottom-up non-leaf function fast path for `InferConsts`.
+struct InferConstsBehavior {
+    leaf_fast_path: bool,
+    force_precompute_small: bool,
+}
 
 impl Behavior for InferConstsBehavior {
     fn infer_consts_leaf_fast_path(&self) -> bool {
-        true
+        self.leaf_fast_path
+    }
+
+    fn infer_consts_force_precompute_small(&self) -> bool {
+        self.force_precompute_small
     }
 
     // The scope exits do nothing.
@@ -328,81 +372,922 @@ impl Behavior for InferConstsBehavior {
 
 /// Rust-only (performance divergence): selective behavior for collecting only the few global
 /// variables excluded from `InferConstsHandoff` (e.g. globals also referenced/declared in externs).
-/// Resolves only those global spellings plus hoisted function declaration names (so hoisted jumps
-/// execute in exact reference order), skipping all leaf functions that mention none of them.
+/// Resolves only those global spellings plus hoisted function declaration names whose subtree
+/// mentions a missing global (or transitively references a visible hoisted function that does),
+/// backed by a 4096-bit Bloom filter so unrelated functions are skipped cleanly.
 struct MissingGlobalsBehavior {
     needed_names: LookupSet<JsString>,
-    bloom: u64,
+    bloom: [u64; 64],
+    /// `FUNCTION` nodes whose subtree contains at least one `NAME`/`IMPORT_STAR` in
+    /// `needed_names`. Any `FUNCTION` absent from this set (including non-leaf functions and
+    /// giant IIFEs) is skipped in O(1) without entering its scope or probing `FunctionBodySites`.
+    fns_with_needed_names: LookupSet<NodeId>,
+}
+
+#[inline]
+fn bloom_word_bit(name: &JsString) -> (usize, u64) {
+    let h = (name.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    (((h >> 26) & 63) as usize, 1u64 << ((h >> 20) & 63))
+}
+
+#[inline]
+fn bloom_insert(bloom: &mut [u64; 64], name: &JsString) {
+    let (word, bit) = bloom_word_bit(name);
+    bloom[word] |= bit;
+}
+
+#[inline]
+fn bloom_contains(bloom: &[u64; 64], name: &JsString) -> bool {
+    let (word, bit) = bloom_word_bit(name);
+    bloom[word] & bit != 0
 }
 
 impl MissingGlobalsBehavior {
     fn new(ast: &Ast, js: NodeId, missing_list: &[NodeId]) -> Self {
-        let mut needed_names = LookupSet::with_capacity(missing_list.len() + 64);
-        let mut bloom = 0u64;
-        let mut insert_name = |name: &JsString| {
-            bloom |= 1u64 << (name.hash_code() as u32 & 63);
-            if !needed_names.contains(name) {
-                needed_names.insert(name.clone());
-            }
-        };
-        for &name_node in missing_list {
-            insert_name(name_node.get_string_ref(ast));
+        const IIFE_SPLIT_CHARS: usize = 16_000;
+        const WORKER_LOCAL_BIT: u32 = 1 << 31;
+
+        struct EnclosingHoistedScope<'a> {
+            parent: Option<usize>,
+            by_name: LookupMap<&'a JsString, u32>,
+            /// Combined Bloom of this scope and all ancestor scopes.
+            bloom: [u64; 64],
         }
-        // Include hoisted function declaration names in `js` so `ReferenceCollector` performs every
-        // hoisted-function jump that could reorder references to a missing global.
-        fn collect_hoisted_in(ast: &Ast, n: NodeId, out: &mut Vec<JsString>) {
-            if n.is_function(ast) && NodeUtil::is_hoisted_function_declaration(ast, n) {
-                let fn_name = n.get_first_child(ast).unwrap().get_string_ref(ast);
-                if !fn_name.is_empty() {
-                    out.push(fn_name.clone());
+
+        struct WorkUnit {
+            node: NodeId,
+            enclosing_scope: usize,
+            /// Pre-assigned hoisted ID if `node` itself is a hoisted function declaration in
+            /// `enclosing_scope`.
+            root_hoisted_id: Option<u32>,
+            /// Enclosing split IIFE `FUNCTION` node (if this unit came from splitting a giant IIFE).
+            enclosing_iife: Option<NodeId>,
+        }
+
+        struct WorkerHoistedResult {
+            /// Direct `missing_names` hits for pre-assigned hoisted IDs.
+            preassigned_missing: Vec<u32>,
+            /// Edges `(caller, callee)` where caller/callee may have `WORKER_LOCAL_BIT` set.
+            edges: Vec<(u32, u32)>,
+            /// Worker-local hoisted functions discovered inside nested scopes: `(name, direct_missing)`.
+            local_fns: Vec<(JsString, bool)>,
+            /// `FUNCTION` nodes whose subtree directly mentions a name in `missing_names`.
+            fns_with_missing: Vec<NodeId>,
+            /// Whether this unit's subtree directly mentioned any name in `missing_names`.
+            found_missing: bool,
+        }
+
+        fn unwrap_splittable_iife(
+            ast: &Ast,
+            stmt: NodeId,
+        ) -> Option<(NodeId, NodeId, NodeId, Option<NodeId>)> {
+            let expr = match stmt.get_token(ast) {
+                Token::EXPR_RESULT => stmt.get_first_child(ast)?,
+                Token::VAR | Token::LET | Token::CONST => {
+                    let name = stmt.get_first_child(ast)?;
+                    if name.get_next(ast).is_some() || !name.is_name(ast) {
+                        return None;
+                    }
+                    name.get_first_child(ast)?
+                }
+                _ => return None,
+            };
+            let mut cur = expr;
+            let mut assign_lhs = None;
+            for _ in 0..3 {
+                match cur.get_token(ast) {
+                    Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
+                        cur = cur.get_first_child(ast)?;
+                    }
+                    Token::ASSIGN => {
+                        if assign_lhs.is_some() {
+                            return None;
+                        }
+                        assign_lhs = cur.get_first_child(ast);
+                        cur = cur.get_last_child(ast)?;
+                    }
+                    Token::CALL => break,
+                    _ => return None,
                 }
             }
-            let mut child = n.get_first_child(ast);
+            if !cur.is_call(ast) {
+                return None;
+            }
+            let callee = cur.get_first_child(ast)?;
+            let fn_node = if callee.is_function(ast) {
+                callee
+            } else if callee.is_get_prop(ast) {
+                let prop = callee.get_string_ref(ast);
+                if prop == "call" || prop == "apply" {
+                    callee.get_first_child(ast).filter(|r| r.is_function(ast))?
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            if (fn_node.get_length(ast).max(0) as usize) < IIFE_SPLIT_CHARS {
+                return None;
+            }
+            let body = fn_node.get_last_child(ast)?;
+            if !body.is_block(ast) || !body.has_children(ast) {
+                return None;
+            }
+            Some((cur, fn_node, body, assign_lhs))
+        }
+
+        fn register_hoisted_in<'a>(
+            ast: &'a Ast,
+            parent: NodeId,
+            names: &mut Vec<JsString>,
+            by_name: &mut LookupMap<&'a JsString, u32>,
+            bloom: &mut [u64; 64],
+            node_to_id: &mut LookupMap<NodeId, u32>,
+        ) {
+            let mut child = parent.get_first_child(ast);
             while let Some(c) = child {
-                collect_hoisted_in(ast, c, out);
+                let fn_node =
+                    if c.is_function(ast) && NodeUtil::is_hoisted_function_declaration(ast, c) {
+                        Some(c)
+                    } else if c.is_export(ast) {
+                        c.get_first_child(ast).filter(|f| {
+                            f.is_function(ast) && NodeUtil::is_hoisted_function_declaration(ast, *f)
+                        })
+                    } else {
+                        None
+                    };
+                if let Some(f) = fn_node {
+                    let fn_name = f.get_first_child(ast).unwrap().get_string_ref(ast);
+                    if !fn_name.is_empty() {
+                        let id = match by_name.get(fn_name) {
+                            Some(&existing) => existing,
+                            None => {
+                                let id = names.len() as u32;
+                                names.push(fn_name.clone());
+                                by_name.insert(fn_name, id);
+                                bloom_insert(bloom, fn_name);
+                                id
+                            }
+                        };
+                        node_to_id.insert(f, id);
+                    }
+                }
                 child = c.get_next(ast);
             }
         }
-        let hoisted = if *crate::parallel_parse::PARALLEL_ANALYSIS
-            != crate::parallel_parse::ParallelAnalysisMode::Off
-            && ast.node_count() >= 50_000
-            && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
-        {
-            let units = crate::parallel_parse::statement_units(ast, js);
-            let threads = crate::parallel_parse::parallel_thread_count(units.len(), 2, 8);
-            if threads > 1 {
-                crate::parallel_parse::collect_in_unit_order(
-                    "closure-ic-hoist",
-                    threads,
-                    &units,
-                    |unit, out| collect_hoisted_in(ast, unit, out),
-                )
-            } else {
-                None
+
+        let mut missing_names = LookupSet::with_capacity(missing_list.len());
+        let mut missing_bloom = [0u64; 64];
+        for &name_node in missing_list {
+            let name = name_node.get_string_ref(ast);
+            bloom_insert(&mut missing_bloom, name);
+            if !missing_names.contains(name) {
+                missing_names.insert(name.clone());
             }
-        } else {
-            None
-        };
-        let hoisted = hoisted.unwrap_or_else(|| {
-            let mut out = Vec::new();
-            collect_hoisted_in(ast, js, &mut out);
-            out
-        });
-        for name in hoisted {
-            insert_name(&name);
         }
+
+        // Pre-scan top-level global scope, module bodies, and giant splittable IIFEs so work units
+        // can scan their subtrees in parallel with immutable enclosing hoisted-scope tables.
+        let mut preassigned_names: Vec<JsString> = Vec::new();
+        let mut global_by_name: LookupMap<&JsString, u32> = LookupMap::default();
+        let mut global_bloom = [0u64; 64];
+        let mut preassigned_node_to_id: LookupMap<NodeId, u32> = LookupMap::default();
+
+        let mut scripts = Vec::new();
+        if js.is_root(ast) {
+            let mut c = js.get_first_child(ast);
+            while let Some(s) = c {
+                if s.is_script(ast) {
+                    scripts.push(s);
+                }
+                c = s.get_next(ast);
+            }
+        } else if js.is_script(ast) {
+            scripts.push(js);
+        }
+
+        for &script in &scripts {
+            if !script
+                .get_first_child(ast)
+                .is_some_and(|c| c.is_module_body(ast))
+            {
+                register_hoisted_in(
+                    ast,
+                    script,
+                    &mut preassigned_names,
+                    &mut global_by_name,
+                    &mut global_bloom,
+                    &mut preassigned_node_to_id,
+                );
+            }
+        }
+        let global_hoisted_count = preassigned_names.len();
+
+        let mut enclosing_scopes: Vec<EnclosingHoistedScope<'_>> = vec![EnclosingHoistedScope {
+            parent: None,
+            by_name: global_by_name,
+            bloom: global_bloom,
+        }];
+        let mut units: Vec<WorkUnit> = Vec::new();
+
+        fn push_stmt_units<'a>(
+            ast: &'a Ast,
+            stmt: NodeId,
+            scope_idx: usize,
+            enclosing_scopes: &mut Vec<EnclosingHoistedScope<'a>>,
+            preassigned_names: &mut Vec<JsString>,
+            preassigned_node_to_id: &mut LookupMap<NodeId, u32>,
+            units: &mut Vec<WorkUnit>,
+        ) {
+            if let Some((call_node, fn_node, body, assign_lhs)) = unwrap_splittable_iife(ast, stmt)
+            {
+                let mut iife_by_name: LookupMap<&'a JsString, u32> = LookupMap::default();
+                let mut iife_bloom = enclosing_scopes[scope_idx].bloom;
+                register_hoisted_in(
+                    ast,
+                    body,
+                    preassigned_names,
+                    &mut iife_by_name,
+                    &mut iife_bloom,
+                    preassigned_node_to_id,
+                );
+                let iife_scope_idx = if iife_by_name.is_empty() {
+                    scope_idx
+                } else {
+                    let idx = enclosing_scopes.len();
+                    enclosing_scopes.push(EnclosingHoistedScope {
+                        parent: Some(scope_idx),
+                        by_name: iife_by_name,
+                        bloom: iife_bloom,
+                    });
+                    idx
+                };
+                if let Some(lhs) = assign_lhs {
+                    units.push(WorkUnit {
+                        node: lhs,
+                        enclosing_scope: scope_idx,
+                        root_hoisted_id: None,
+                        enclosing_iife: None,
+                    });
+                }
+                if let Some(fn_name) = fn_node.get_first_child(ast)
+                    && !fn_name.get_string_ref(ast).is_empty()
+                {
+                    units.push(WorkUnit {
+                        node: fn_name,
+                        enclosing_scope: iife_scope_idx,
+                        root_hoisted_id: None,
+                        enclosing_iife: Some(fn_node),
+                    });
+                }
+                if let Some(params) = fn_node.get_second_child(ast)
+                    && params.has_children(ast)
+                {
+                    units.push(WorkUnit {
+                        node: params,
+                        enclosing_scope: iife_scope_idx,
+                        root_hoisted_id: None,
+                        enclosing_iife: Some(fn_node),
+                    });
+                }
+                // Scan any arguments passed to the IIFE call (in case they contain nested hoisted
+                // functions).
+                if let Some(callee) = call_node.get_first_child(ast) {
+                    let mut arg = callee.get_next(ast);
+                    while let Some(a) = arg {
+                        units.push(WorkUnit {
+                            node: a,
+                            enclosing_scope: scope_idx,
+                            root_hoisted_id: None,
+                            enclosing_iife: None,
+                        });
+                        arg = a.get_next(ast);
+                    }
+                }
+                let mut child = body.get_first_child(ast);
+                while let Some(c) = child {
+                    let root_hoisted_id = preassigned_node_to_id.get(&c).copied();
+                    units.push(WorkUnit {
+                        node: c,
+                        enclosing_scope: iife_scope_idx,
+                        root_hoisted_id,
+                        enclosing_iife: Some(fn_node),
+                    });
+                    child = c.get_next(ast);
+                }
+            } else {
+                let root_hoisted_id = if stmt.is_export(ast) {
+                    stmt.get_first_child(ast)
+                        .and_then(|f| preassigned_node_to_id.get(&f).copied())
+                } else {
+                    preassigned_node_to_id.get(&stmt).copied()
+                };
+                units.push(WorkUnit {
+                    node: stmt,
+                    enclosing_scope: scope_idx,
+                    root_hoisted_id,
+                    enclosing_iife: None,
+                });
+            }
+        }
+
+        if scripts.is_empty() {
+            units.push(WorkUnit {
+                node: js,
+                enclosing_scope: 0,
+                root_hoisted_id: None,
+                enclosing_iife: None,
+            });
+        } else {
+            for &script in &scripts {
+                if let Some(body) = script
+                    .get_first_child(ast)
+                    .filter(|c| c.is_module_body(ast))
+                {
+                    let mut mod_by_name: LookupMap<&JsString, u32> = LookupMap::default();
+                    let mut mod_bloom = enclosing_scopes[0].bloom;
+                    register_hoisted_in(
+                        ast,
+                        body,
+                        &mut preassigned_names,
+                        &mut mod_by_name,
+                        &mut mod_bloom,
+                        &mut preassigned_node_to_id,
+                    );
+                    let mod_scope_idx = if mod_by_name.is_empty() {
+                        0
+                    } else {
+                        let idx = enclosing_scopes.len();
+                        enclosing_scopes.push(EnclosingHoistedScope {
+                            parent: Some(0),
+                            by_name: mod_by_name,
+                            bloom: mod_bloom,
+                        });
+                        idx
+                    };
+                    let mut child = body.get_first_child(ast);
+                    while let Some(c) = child {
+                        push_stmt_units(
+                            ast,
+                            c,
+                            mod_scope_idx,
+                            &mut enclosing_scopes,
+                            &mut preassigned_names,
+                            &mut preassigned_node_to_id,
+                            &mut units,
+                        );
+                        child = c.get_next(ast);
+                    }
+                } else {
+                    let mut child = script.get_first_child(ast);
+                    while let Some(c) = child {
+                        push_stmt_units(
+                            ast,
+                            c,
+                            0,
+                            &mut enclosing_scopes,
+                            &mut preassigned_names,
+                            &mut preassigned_node_to_id,
+                            &mut units,
+                        );
+                        child = c.get_next(ast);
+                    }
+                }
+            }
+        }
+
+        fn lookup_enclosing(
+            enclosing_scopes: &[EnclosingHoistedScope<'_>],
+            scope_idx: usize,
+            spelling: &JsString,
+        ) -> Option<u32> {
+            if !bloom_contains(&enclosing_scopes[scope_idx].bloom, spelling) {
+                return None;
+            }
+            let mut cur = Some(scope_idx);
+            while let Some(idx) = cur {
+                if let Some(&id) = enclosing_scopes[idx].by_name.get(spelling) {
+                    return Some(id);
+                }
+                cur = enclosing_scopes[idx].parent;
+            }
+            None
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn scan_node<'a>(
+            ast: &'a Ast,
+            n: NodeId,
+            enclosing_scopes: &[EnclosingHoistedScope<'a>],
+            enclosing_scope_idx: usize,
+            missing_names: &LookupSet<JsString>,
+            missing_bloom: &[u64; 64],
+            active_hoisted: &mut Vec<u32>,
+            local_scopes: &mut Vec<LookupMap<&'a JsString, u32>>,
+            out: &mut WorkerHoistedResult,
+            is_unit_root_hoisted: bool,
+        ) -> bool {
+            let token = n.get_token(ast);
+            if token == Token::FUNCTION {
+                let pushed_hoisted = if !is_unit_root_hoisted
+                    && NodeUtil::is_hoisted_function_declaration(ast, n)
+                {
+                    let fn_name = n.get_first_child(ast).unwrap().get_string_ref(ast);
+                    if !fn_name.is_empty()
+                        && let Some(id) = local_scopes.last().and_then(|s| s.get(fn_name).copied())
+                    {
+                        active_hoisted.push(id);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let mut found_missing = false;
+                if let Some(name_node) = n.get_first_child(ast) {
+                    found_missing |= scan_node(
+                        ast,
+                        name_node,
+                        enclosing_scopes,
+                        enclosing_scope_idx,
+                        missing_names,
+                        missing_bloom,
+                        active_hoisted,
+                        local_scopes,
+                        out,
+                        false,
+                    );
+                    if let Some(params) = name_node.get_next(ast) {
+                        found_missing |= scan_node(
+                            ast,
+                            params,
+                            enclosing_scopes,
+                            enclosing_scope_idx,
+                            missing_names,
+                            missing_bloom,
+                            active_hoisted,
+                            local_scopes,
+                            out,
+                            false,
+                        );
+                        if let Some(body) = params.get_next(ast) {
+                            if body.is_block(ast) {
+                                // Scan direct children of `body` for hoisted function declarations.
+                                let mut nested_map: Option<LookupMap<&'a JsString, u32>> = None;
+                                let mut c = body.get_first_child(ast);
+                                while let Some(stmt) = c {
+                                    if stmt.is_function(ast)
+                                        && NodeUtil::is_hoisted_function_declaration(ast, stmt)
+                                    {
+                                        let fn_name =
+                                            stmt.get_first_child(ast).unwrap().get_string_ref(ast);
+                                        if !fn_name.is_empty() {
+                                            let map =
+                                                nested_map.get_or_insert_with(LookupMap::default);
+                                            map.entry(fn_name).or_insert_with(|| {
+                                                let local_idx = out.local_fns.len() as u32;
+                                                out.local_fns.push((fn_name.clone(), false));
+                                                WORKER_LOCAL_BIT | local_idx
+                                            });
+                                        }
+                                    }
+                                    c = stmt.get_next(ast);
+                                }
+                                let pushed_scope = if let Some(map) = nested_map {
+                                    local_scopes.push(map);
+                                    true
+                                } else {
+                                    false
+                                };
+                                let mut c = body.get_first_child(ast);
+                                while let Some(stmt) = c {
+                                    found_missing |= scan_node(
+                                        ast,
+                                        stmt,
+                                        enclosing_scopes,
+                                        enclosing_scope_idx,
+                                        missing_names,
+                                        missing_bloom,
+                                        active_hoisted,
+                                        local_scopes,
+                                        out,
+                                        false,
+                                    );
+                                    c = stmt.get_next(ast);
+                                }
+                                if pushed_scope {
+                                    local_scopes.pop();
+                                }
+                            } else {
+                                found_missing |= scan_node(
+                                    ast,
+                                    body,
+                                    enclosing_scopes,
+                                    enclosing_scope_idx,
+                                    missing_names,
+                                    missing_bloom,
+                                    active_hoisted,
+                                    local_scopes,
+                                    out,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+                if found_missing {
+                    out.fns_with_missing.push(n);
+                }
+                if pushed_hoisted {
+                    active_hoisted.pop();
+                }
+                return found_missing;
+            }
+
+            let mut found_missing = false;
+            if token == Token::NAME || token == Token::IMPORT_STAR {
+                let spelling = n.get_string_ref(ast);
+                if !spelling.is_empty() {
+                    if bloom_contains(missing_bloom, spelling) && missing_names.contains(spelling) {
+                        found_missing = true;
+                        for &caller in active_hoisted.iter() {
+                            if caller & WORKER_LOCAL_BIT != 0 {
+                                out.local_fns[(caller & !WORKER_LOCAL_BIT) as usize].1 = true;
+                            } else {
+                                out.preassigned_missing.push(caller);
+                            }
+                        }
+                    }
+                    if !active_hoisted.is_empty() {
+                        let mut target = None;
+                        for scope in local_scopes.iter().rev() {
+                            if let Some(&id) = scope.get(spelling) {
+                                target = Some(id);
+                                break;
+                            }
+                        }
+                        if target.is_none() {
+                            target =
+                                lookup_enclosing(enclosing_scopes, enclosing_scope_idx, spelling);
+                        }
+                        if let Some(callee) = target {
+                            for &caller in active_hoisted.iter() {
+                                if caller != callee {
+                                    out.edges.push((caller, callee));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                found_missing |= scan_node(
+                    ast,
+                    c,
+                    enclosing_scopes,
+                    enclosing_scope_idx,
+                    missing_names,
+                    missing_bloom,
+                    active_hoisted,
+                    local_scopes,
+                    out,
+                    false,
+                );
+                child = c.get_next(ast);
+            }
+            found_missing
+        }
+
+        let scan_unit = |unit: &WorkUnit| -> Option<WorkerHoistedResult> {
+            let mut out = WorkerHoistedResult {
+                preassigned_missing: Vec::new(),
+                edges: Vec::new(),
+                local_fns: Vec::new(),
+                fns_with_missing: Vec::new(),
+                found_missing: false,
+            };
+            let mut active_hoisted = Vec::new();
+            let mut local_scopes = Vec::new();
+            let (node, is_root_hoisted) = if let Some(id) = unit.root_hoisted_id {
+                active_hoisted.push(id);
+                let target = if unit.node.is_export(ast) {
+                    unit.node.get_first_child(ast).unwrap()
+                } else {
+                    unit.node
+                };
+                (target, true)
+            } else {
+                (unit.node, false)
+            };
+            let found_missing = scan_node(
+                ast,
+                node,
+                &enclosing_scopes,
+                unit.enclosing_scope,
+                &missing_names,
+                &missing_bloom,
+                &mut active_hoisted,
+                &mut local_scopes,
+                &mut out,
+                is_root_hoisted,
+            );
+            out.found_missing = found_missing;
+            if found_missing && let Some(iife_fn) = unit.enclosing_iife {
+                out.fns_with_missing.push(iife_fn);
+            }
+            if !out.found_missing
+                && out.preassigned_missing.is_empty()
+                && out.edges.is_empty()
+                && out.local_fns.is_empty()
+                && out.fns_with_missing.is_empty()
+            {
+                None
+            } else {
+                Some(out)
+            }
+        };
+
+        let root_chars = crate::parallel_parse::root_source_chars(ast, js);
+        let parallel_threads = if *crate::parallel_parse::PARALLEL_ANALYSIS
+            != crate::parallel_parse::ParallelAnalysisMode::Off
+            && root_chars >= 500_000
+            && units.len() >= 16
+        {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                units.len(),
+                4,
+                root_chars,
+                500_000,
+                8,
+            )
+        } else {
+            1
+        };
+        let worker_results: Vec<(usize, WorkerHoistedResult)> = if parallel_threads > 1 {
+            crate::parallel_parse::run_scoped_indexed(
+                "closure-ic-hoist",
+                parallel_threads,
+                &units,
+                |_idx, unit| scan_unit(unit),
+            )
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            units
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, unit)| scan_unit(unit).map(|r| (idx, r)))
+                .collect()
+        };
+
+        // Merge pre-assigned and worker-local hoisted functions into a single reachability graph.
+        let mut all_names = preassigned_names;
+        let mut reaches = vec![false; all_names.len()];
+        let mut rev_edges: Vec<Vec<u32>> = Vec::new();
+        let mut fns_with_missing: LookupSet<NodeId> = LookupSet::default();
+        let mut iifes_with_missing: LookupSet<NodeId> = LookupSet::default();
+        let mut scopes_with_missing: LookupSet<usize> = LookupSet::default();
+        let mut unit_has_missing: LookupSet<usize> = LookupSet::default();
+
+        for (unit_idx, res) in worker_results {
+            if res.found_missing {
+                let unit = &units[unit_idx];
+                if let Some(iife_fn) = unit.enclosing_iife {
+                    iifes_with_missing.insert(iife_fn);
+                }
+                if unit.enclosing_scope != 0 {
+                    scopes_with_missing.insert(unit.enclosing_scope);
+                }
+                if unit.enclosing_iife.is_none() && unit.enclosing_scope == 0 {
+                    unit_has_missing.insert(unit_idx);
+                }
+            }
+            let base = all_names.len() as u32;
+            for (name, direct_missing) in res.local_fns {
+                all_names.push(name);
+                reaches.push(direct_missing);
+            }
+            for id in res.preassigned_missing {
+                reaches[id as usize] = true;
+            }
+            for fn_node in res.fns_with_missing {
+                fns_with_missing.insert(fn_node);
+            }
+            if rev_edges.len() < all_names.len() {
+                rev_edges.resize_with(all_names.len(), Vec::new);
+            }
+            let remap = |id: u32| -> u32 {
+                if id & WORKER_LOCAL_BIT != 0 {
+                    base + (id & !WORKER_LOCAL_BIT)
+                } else {
+                    id
+                }
+            };
+            for (caller, callee) in res.edges {
+                let caller = remap(caller);
+                let callee = remap(callee);
+                if caller != callee {
+                    rev_edges[callee as usize].push(caller);
+                }
+            }
+        }
+
+        // Propagate reachability backwards from hoisted functions that directly mention a missing
+        // global to any hoisted function that can transitively jump to them.
+        let mut worklist: Vec<u32> = reaches
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| r.then_some(i as u32))
+            .collect();
+        while let Some(callee) = worklist.pop() {
+            if let Some(callers) = rev_edges.get(callee as usize) {
+                for &caller in callers {
+                    if !reaches[caller as usize] {
+                        reaches[caller as usize] = true;
+                        worklist.push(caller);
+                    }
+                }
+            }
+        }
+
+        let initial_missing_len = missing_names.len();
+        let mut needed_names = missing_names;
+        let mut bloom = missing_bloom;
+        let mut global_needed_names: LookupSet<JsString> = LookupSet::default();
+        let mut global_needed_bloom = [0u64; 64];
+        let mut added_global_hoisted = false;
+        for (id, reachable) in reaches.into_iter().enumerate() {
+            if reachable {
+                let name = &all_names[id];
+                bloom_insert(&mut bloom, name);
+                if !needed_names.contains(name) {
+                    needed_names.insert(name.clone());
+                    if id < global_hoisted_count {
+                        added_global_hoisted = true;
+                        bloom_insert(&mut global_needed_bloom, name);
+                        global_needed_names.insert(name.clone());
+                    }
+                }
+            }
+        }
+
+        // Collect all `FUNCTION` nodes whose subtree may reach a missing global directly or via a
+        // hoisted jump. If BFS added no new hoisted function names, `fns_with_missing` is already
+        // exact. If BFS added new global hoisted function names, first find any additional
+        // containers (IIFEs / module bodies / top-level units) mentioning those global names; then
+        // scan ONLY containers that mention a missing global or reachable global hoisted function
+        // with the full `needed_names` set so unrelated IIFEs never pay for local-name collisions.
+        let fns_with_needed_names = if needed_names.len() == initial_missing_len {
+            fns_with_missing
+        } else {
+            fn mark_needed_fns(
+                ast: &Ast,
+                n: NodeId,
+                needed_names: &LookupSet<JsString>,
+                bloom: &[u64; 64],
+                out: &mut Vec<NodeId>,
+            ) -> bool {
+                let token = n.get_token(ast);
+                let mut found = (token == Token::NAME || token == Token::IMPORT_STAR) && {
+                    let s = n.get_string_ref(ast);
+                    !s.is_empty() && bloom_contains(bloom, s) && needed_names.contains(s)
+                };
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    found |= mark_needed_fns(ast, c, needed_names, bloom, out);
+                    child = c.get_next(ast);
+                }
+                if token == Token::FUNCTION && found {
+                    out.push(n);
+                }
+                found
+            }
+            if added_global_hoisted {
+                fn contains_any_name(
+                    ast: &Ast,
+                    n: NodeId,
+                    names: &LookupSet<JsString>,
+                    bloom: &[u64; 64],
+                ) -> bool {
+                    let token = n.get_token(ast);
+                    if (token == Token::NAME || token == Token::IMPORT_STAR) && {
+                        let s = n.get_string_ref(ast);
+                        !s.is_empty() && bloom_contains(bloom, s) && names.contains(s)
+                    } {
+                        return true;
+                    }
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if contains_any_name(ast, c, names, bloom) {
+                            return true;
+                        }
+                        child = c.get_next(ast);
+                    }
+                    false
+                }
+                let scan_global_hit = |idx: usize, unit: &WorkUnit| -> Option<()> {
+                    let already = unit
+                        .enclosing_iife
+                        .is_some_and(|f| iifes_with_missing.contains(&f))
+                        || (unit.enclosing_scope != 0
+                            && scopes_with_missing.contains(&unit.enclosing_scope))
+                        || unit_has_missing.contains(&idx);
+                    if already {
+                        return None;
+                    }
+                    contains_any_name(ast, unit.node, &global_needed_names, &global_needed_bloom)
+                        .then_some(())
+                };
+                let extra_hits: Vec<usize> = if parallel_threads > 1 {
+                    crate::parallel_parse::run_scoped_indexed(
+                        "closure-ic-ghit",
+                        parallel_threads,
+                        &units,
+                        |idx, unit| scan_global_hit(idx, unit),
+                    )
+                    .into_iter()
+                    .flat_map(|batch| batch.into_iter().map(|(idx, ())| idx))
+                    .collect()
+                } else {
+                    units
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, unit)| scan_global_hit(idx, unit).map(|()| idx))
+                        .collect()
+                };
+                for idx in extra_hits {
+                    let unit = &units[idx];
+                    if let Some(iife_fn) = unit.enclosing_iife {
+                        iifes_with_missing.insert(iife_fn);
+                    }
+                    if unit.enclosing_scope != 0 {
+                        scopes_with_missing.insert(unit.enclosing_scope);
+                    }
+                    if unit.enclosing_iife.is_none() && unit.enclosing_scope == 0 {
+                        unit_has_missing.insert(idx);
+                    }
+                }
+            }
+            let scan_needed = |unit: &WorkUnit| -> Option<Vec<NodeId>> {
+                let mut out = Vec::new();
+                let found = mark_needed_fns(ast, unit.node, &needed_names, &bloom, &mut out);
+                if found && let Some(iife_fn) = unit.enclosing_iife {
+                    out.push(iife_fn);
+                }
+                (!out.is_empty()).then_some(out)
+            };
+            let mut set = fns_with_missing;
+            let active_units: Vec<usize> = units
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, unit)| {
+                    let in_missing_container = unit
+                        .enclosing_iife
+                        .is_some_and(|f| iifes_with_missing.contains(&f))
+                        || (unit.enclosing_scope != 0
+                            && scopes_with_missing.contains(&unit.enclosing_scope))
+                        || unit_has_missing.contains(&idx);
+                    in_missing_container.then_some(idx)
+                })
+                .collect();
+            if parallel_threads > 1 && active_units.len() >= 16 {
+                for batch in crate::parallel_parse::run_scoped_indexed(
+                    "closure-ic-fns",
+                    parallel_threads,
+                    &active_units,
+                    |_i, &idx| scan_needed(&units[idx]),
+                ) {
+                    for (_, fns) in batch {
+                        for fn_node in fns {
+                            set.insert(fn_node);
+                        }
+                    }
+                }
+            } else {
+                for idx in active_units {
+                    if let Some(fns) = scan_needed(&units[idx]) {
+                        for fn_node in fns {
+                            set.insert(fn_node);
+                        }
+                    }
+                }
+            }
+            set
+        };
+
         Self {
             needed_names,
             bloom,
+            fns_with_needed_names,
         }
     }
 }
 
 impl Behavior for MissingGlobalsBehavior {
-    fn can_reuse_function_reference_sites(&self) -> bool {
-        true
-    }
-
     fn scope_exits_change_only_their_scopes(&self) -> bool {
         true
     }
@@ -410,12 +1295,12 @@ impl Behavior for MissingGlobalsBehavior {
     #[inline]
     fn needs_name(&self, ast: &Ast, node: NodeId) -> bool {
         let name = node.get_string_ref(ast);
-        let bit = 1u64 << (name.hash_code() as u32 & 63);
-        self.bloom & bit != 0 && self.needed_names.contains(name)
+        bloom_contains(&self.bloom, name) && self.needed_names.contains(name)
     }
 
-    fn can_skip_function_with_no_needed_names(&self, _ast: &Ast, _fn_node: NodeId) -> bool {
-        true
+    #[inline]
+    fn can_skip_entire_function_subtree(&self, fn_node: NodeId) -> bool {
+        !self.fns_with_needed_names.contains(&fn_node)
     }
 
     fn after_exit_scope(&mut self, _t: &mut NodeTraversal<'_>, _reference_map: &dyn ReferenceMap) {}
@@ -654,7 +1539,6 @@ impl InferConsts {
                         .is_some_and(|n| missing_globals.contains(&n))
             }),
         );
-        collector.reuse_reference_sites();
         collector.process(compiler, js);
 
         for v in collector.get_all_symbols() {
@@ -682,7 +1566,6 @@ impl InferConsts {
                         .is_some_and(|n| missing_globals.contains(&n))
             }),
         );
-        collector.reuse_reference_sites();
         collector.process(compiler, js);
 
         let mut decisions = Vec::new();
@@ -724,11 +1607,16 @@ impl InferConsts {
     }
 
     // port: InferConsts#process (the reference collection and the considerVar calls for the code)
-    fn collect_and_consider(&mut self, compiler: &mut AbstractCompiler, js: NodeId) {
+    fn collect_and_consider_with(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        js: NodeId,
+        behavior: InferConstsBehavior,
+    ) {
         let mut scope_creator = SyntacticScopeCreator::new();
         let mut collector = ReferenceCollector::new_with_filter(
             compiler,
-            InferConstsBehavior,
+            behavior,
             &mut scope_creator,
             Box::new(var_needs_const_analysis),
         );
@@ -738,6 +1626,71 @@ impl InferConsts {
         for v in collector.get_all_symbols() {
             self.consider_var(compiler, v, collector.get_references(v));
         }
+    }
+
+    fn collect_and_consider(&mut self, compiler: &mut AbstractCompiler, js: NodeId) {
+        if *crate::reference_collector::VRC_PARALLEL_LEAF_MODE
+            == crate::parallel_parse::ParallelAnalysisMode::Verify
+        {
+            let before = Self::constant_flags(compiler, js);
+            self.collect_and_consider_with(
+                compiler,
+                js,
+                InferConstsBehavior {
+                    leaf_fast_path: true,
+                    force_precompute_small: true,
+                },
+            );
+            let fast_after = Self::constant_flags(compiler, js);
+            for &node in fast_after.keys() {
+                let (declared, inferred) = before.get(&node).copied().unwrap_or((false, false));
+                node.set_declared_constant_var(compiler, declared);
+                node.set_inferred_constant_var(compiler, inferred);
+            }
+            self.collect_and_consider_with(
+                compiler,
+                js,
+                InferConstsBehavior {
+                    leaf_fast_path: false,
+                    force_precompute_small: false,
+                },
+            );
+            let serial_after = Self::constant_flags(compiler, js);
+            if fast_after != serial_after {
+                let nodes: IndexSet<NodeId> = fast_after
+                    .keys()
+                    .chain(serial_after.keys())
+                    .copied()
+                    .collect();
+                let mut differences = Vec::new();
+                for n in nodes {
+                    let fast = fast_after.get(&n).copied().unwrap_or_default();
+                    let serial = serial_after.get(&n).copied().unwrap_or_default();
+                    if fast != serial {
+                        differences.push(format!(
+                            "{} (declared, inferred): before {:?}, fast {:?}, serial {:?}",
+                            n.to_string(compiler),
+                            before.get(&n).copied().unwrap_or_default(),
+                            fast,
+                            serial
+                        ));
+                    }
+                }
+                panic!(
+                    "CLOSURE_RS_VRC_PARALLEL_LEAF=verify: InferConsts constant flags differ:\n{}",
+                    differences.join("\n")
+                );
+            }
+            return;
+        }
+        self.collect_and_consider_with(
+            compiler,
+            js,
+            InferConstsBehavior {
+                leaf_fast_path: true,
+                force_precompute_small: false,
+            },
+        );
     }
 }
 
