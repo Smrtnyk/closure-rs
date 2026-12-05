@@ -80,8 +80,8 @@ const SAFE_STR_ASCII: [bool; 128] = {
 };
 
 /// CodeGenerator generates codes from a parse tree, sending it to the specified CodeConsumer.
-pub struct CodeGenerator<'a> {
-    cc: &'a mut dyn CodeConsumer,
+pub struct CodeGenerator<'a, C: CodeConsumer + ?Sized = dyn CodeConsumer + 'a> {
+    cc: &'a mut C,
     output_charset_encoder: Option<OutputCharsetEncoder>,
     prefer_single_quotes: bool,
     preserve_type_annotations: bool,
@@ -95,50 +95,14 @@ pub struct CodeGenerator<'a> {
     use_original_name: bool,
     output_feature_set: FeatureSet,
     js_doc_info_printer: JSDocInfoPrinter,
+    /// Rust-only (performance divergence): reusable buffer for `add_js_string` so emitting string
+    /// literals does not allocate a temporary `JsString` per literal.
+    scratch_u16: Vec<u16>,
 }
-impl<'a> CodeGenerator<'a> {
+impl<'a> CodeGenerator<'a, dyn CodeConsumer + 'a> {
     pub const LT_ESCAPED: &'static str = "\\x3c";
     pub const GT_ESCAPED: &'static str = "\\x3e";
     const JSCOMP_SCOPE: &'static str = "$jscomp.scope";
-    // port: CodeGenerator#CodeGenerator(CodeConsumer)
-    fn new_for_cost_estimation(consumer: &'a mut dyn CodeConsumer) -> Self {
-        Self {
-            cc: consumer,
-            output_charset_encoder: None,
-            prefer_single_quotes: false,
-            trusted_strings: true,
-            preserve_type_annotations: false,
-            print_non_js_doc_comments: false,
-            gents_mode: false,
-            quote_keyword_properties: false,
-            use_original_name: false,
-            output_feature_set: FeatureSet::BARE_MINIMUM,
-            js_doc_info_printer: JSDocInfoPrinter::new(false),
-        }
-    }
-
-    // port: CodeGenerator#CodeGenerator(CodeConsumer,CompilerOptions)
-    pub fn new(consumer: &'a mut dyn CodeConsumer, options: &CompilerOptions) -> Self {
-        let use_original_name = options.get_use_original_names_in_output();
-        Self {
-            cc: consumer,
-            output_charset_encoder: Some(OutputCharsetEncoder::new(options.get_output_charset())),
-            prefer_single_quotes: options.should_prefer_single_quotes(),
-            trusted_strings: options.assume_trusted_strings(),
-            preserve_type_annotations: options.should_preserve_type_annotations(),
-            print_non_js_doc_comments: options.get_preserve_non_jsdoc_comments(),
-            gents_mode: options.get_gents_mode(),
-            quote_keyword_properties: options.should_quote_keyword_properties(),
-            use_original_name,
-            output_feature_set: options.get_output_feature_set(),
-            js_doc_info_printer: JSDocInfoPrinter::new(use_original_name),
-        }
-    }
-
-    // port: CodeGenerator#forCostEstimation
-    pub fn for_cost_estimation(consumer: &'a mut dyn CodeConsumer) -> Self {
-        Self::new_for_cost_estimation(consumer)
-    }
 
     // port: CodeGenerator#isSimpleNumber
     pub fn is_simple_number(s: &JsString) -> bool {
@@ -199,38 +163,10 @@ impl<'a> CodeGenerator<'a> {
         }
     }
 
-    // port: CodeGenerator#isLogicalAndOrLogicalOrChildOfNullishCoalesce
-    fn is_logical_and_or_logical_or_child_of_nullish_coalesce(&self, ast: &Ast, n: NodeId) -> bool {
-        let expr = self.skip_transparent_casts(ast, n);
-        let parent = n.get_parent(ast);
-        let logical_and_or_logical_or = expr.is_and(ast) || expr.is_or(ast);
-        let child_of_nullish_coalesce = parent.is_some_and(|p| p.is_nullish_coalesce(ast));
-        logical_and_or_logical_or && child_of_nullish_coalesce
-    }
-
-    // port: CodeGenerator#isNullishCoalesceChildOfLogicalAndOrLogicalOr
-    fn is_nullish_coalesce_child_of_logical_and_or_logical_or(&self, ast: &Ast, n: NodeId) -> bool {
-        let expr = self.skip_transparent_casts(ast, n);
-        let parent = n.get_parent(ast);
-        let child_of_logical_and_or_logical_or =
-            parent.is_some_and(|p| p.is_and(ast) || p.is_or(ast));
-        expr.is_nullish_coalesce(ast) && child_of_logical_and_or_logical_or
-    }
-
     /// Returns the expression underneath any enclosing CAST nodes.
     // port: CodeGenerator#skipCasts
     fn skip_casts(ast: &Ast, mut n: NodeId) -> NodeId {
         while n.is_cast(ast) {
-            n = n.get_first_child(ast).unwrap();
-        }
-        n
-    }
-
-    /// Returns the expression printed for `n`, looking through CAST nodes that are printed
-    /// without their own parentheses (i.e. when type annotations are not preserved).
-    // port: CodeGenerator#skipTransparentCasts
-    fn skip_transparent_casts(&self, ast: &Ast, mut n: NodeId) -> NodeId {
-        while !self.preserve_type_annotations && n.is_cast(ast) {
             n = n.get_first_child(ast).unwrap();
         }
         n
@@ -317,6 +253,77 @@ impl<'a> CodeGenerator<'a> {
         } else {
             Context::START_OF_ARROW_FN_BODY
         }
+    }
+}
+impl<'a, C: CodeConsumer + ?Sized> CodeGenerator<'a, C> {
+    // port: CodeGenerator#CodeGenerator(CodeConsumer)
+    fn new_for_cost_estimation(consumer: &'a mut C) -> Self {
+        Self {
+            cc: consumer,
+            output_charset_encoder: None,
+            prefer_single_quotes: false,
+            trusted_strings: true,
+            preserve_type_annotations: false,
+            print_non_js_doc_comments: false,
+            gents_mode: false,
+            quote_keyword_properties: false,
+            use_original_name: false,
+            output_feature_set: FeatureSet::BARE_MINIMUM,
+            js_doc_info_printer: JSDocInfoPrinter::new(false),
+            scratch_u16: Vec::new(),
+        }
+    }
+
+    // port: CodeGenerator#CodeGenerator(CodeConsumer,CompilerOptions)
+    pub fn new(consumer: &'a mut C, options: &CompilerOptions) -> Self {
+        let use_original_name = options.get_use_original_names_in_output();
+        Self {
+            cc: consumer,
+            output_charset_encoder: Some(OutputCharsetEncoder::new(options.get_output_charset())),
+            prefer_single_quotes: options.should_prefer_single_quotes(),
+            trusted_strings: options.assume_trusted_strings(),
+            preserve_type_annotations: options.should_preserve_type_annotations(),
+            print_non_js_doc_comments: options.get_preserve_non_jsdoc_comments(),
+            gents_mode: options.get_gents_mode(),
+            quote_keyword_properties: options.should_quote_keyword_properties(),
+            use_original_name,
+            output_feature_set: options.get_output_feature_set(),
+            js_doc_info_printer: JSDocInfoPrinter::new(use_original_name),
+            scratch_u16: Vec::new(),
+        }
+    }
+
+    // port: CodeGenerator#forCostEstimation
+    pub fn for_cost_estimation(consumer: &'a mut C) -> Self {
+        Self::new_for_cost_estimation(consumer)
+    }
+
+    // port: CodeGenerator#isLogicalAndOrLogicalOrChildOfNullishCoalesce
+    fn is_logical_and_or_logical_or_child_of_nullish_coalesce(&self, ast: &Ast, n: NodeId) -> bool {
+        let expr = self.skip_transparent_casts(ast, n);
+        let parent = n.get_parent(ast);
+        let logical_and_or_logical_or = expr.is_and(ast) || expr.is_or(ast);
+        let child_of_nullish_coalesce = parent.is_some_and(|p| p.is_nullish_coalesce(ast));
+        logical_and_or_logical_or && child_of_nullish_coalesce
+    }
+
+    // port: CodeGenerator#isNullishCoalesceChildOfLogicalAndOrLogicalOr
+    fn is_nullish_coalesce_child_of_logical_and_or_logical_or(&self, ast: &Ast, n: NodeId) -> bool {
+        let expr = self.skip_transparent_casts(ast, n);
+        let parent = n.get_parent(ast);
+        let child_of_logical_and_or_logical_or =
+            parent.is_some_and(|p| p.is_and(ast) || p.is_or(ast));
+        expr.is_nullish_coalesce(ast) && child_of_logical_and_or_logical_or
+    }
+
+    /// Returns the expression printed for `n`, looking through CAST nodes that are printed
+    /// without their own parentheses (i.e. when type annotations are not preserved).
+    // port: CodeGenerator#skipTransparentCasts
+    fn skip_transparent_casts(&self, ast: &Ast, mut n: NodeId) -> NodeId {
+        while !self.preserve_type_annotations && n.is_cast(ast) {
+            n = n.get_first_child(ast).unwrap();
+        }
+        n
     }
 
     // Rust receiver adapter for CodeGeneration.
@@ -424,9 +431,9 @@ impl<'a> CodeGenerator<'a> {
 
 /// Java's overridable CodeGenerator methods, with the base fields reached through accessors.
 /// Subclasses hold a CodeGenerator and return it from these two accessors.
-pub trait CodeGeneration<'a> {
-    fn code_generator(&self) -> &CodeGenerator<'a>;
-    fn code_generator_mut(&mut self) -> &mut CodeGenerator<'a>;
+pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 'a> {
+    fn code_generator(&self) -> &CodeGenerator<'a, C>;
+    fn code_generator_mut(&mut self) -> &mut CodeGenerator<'a, C>;
     /// Insert a top-level identifying file as .i.js generated typing file.
     // port: CodeGenerator#tagAsTypeSummary
     fn tag_as_type_summary(&mut self) {
@@ -543,6 +550,7 @@ pub trait CodeGeneration<'a> {
     }
 
     // port: CodeGenerator#add(String)
+    #[inline]
     fn add(&mut self, str: &JsString) {
         self.code_generator_mut().cc.add(str);
     }
@@ -554,11 +562,13 @@ pub trait CodeGeneration<'a> {
     }
 
     // port: CodeGenerator#add(Node)
+    #[inline]
     fn add_node(&mut self, ast: &Ast, n: NodeId) {
         self.add_node_with_context(ast, n, Context::OTHER);
     }
 
     // port: CodeGenerator#add(Node,Context)
+    #[inline]
     fn add_node_with_context(&mut self, ast: &Ast, node: NodeId, context: Context) {
         self.add_node_with_comments(ast, node, context, true);
     }
@@ -612,7 +622,7 @@ pub trait CodeGeneration<'a> {
                     || context.at_arrow_function_body())
                     && first.unwrap().is_object_pattern(ast);
                 if node.is_assign(ast) && needs_parens {
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                 }
                 if NodeUtil::is_assignment_op(ast, node) || type_ == Token::EXPONENT {
                     // Assignment operators and '**' are the only right-associative binary operators
@@ -632,7 +642,7 @@ pub trait CodeGeneration<'a> {
                     );
                 }
                 if node.is_assign(ast) && needs_parens {
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                 }
                 return;
             }
@@ -676,9 +686,9 @@ pub trait CodeGeneration<'a> {
 
                     if (!first.unwrap().is_empty(ast)) {
                         // optional catch binding
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                         self.add_node(ast, first.unwrap());
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     }
 
                     self.add_node(ast, last.unwrap());
@@ -705,9 +715,9 @@ pub trait CodeGeneration<'a> {
                         if (self.code_generator().preserve_type_annotations
                             && first.unwrap().get_jsdoc_info_ref(ast).is_some())
                         {
-                            self.add(ascii_token(b'('));
+                            self.add_ascii("(");
                             self.add_node(ast, first.unwrap());
-                            self.add(ascii_token(b')'));
+                            self.add_ascii(")");
                         } else {
                             self.add_node(ast, first.unwrap());
                         }
@@ -815,14 +825,14 @@ pub trait CodeGeneration<'a> {
                     }
                 }
                 Token::ARRAYLIT => {
-                    self.add(ascii_token(b'['));
+                    self.add_ascii("[");
                     self.add_array_list(ast, first);
-                    self.add(ascii_token(b']'));
+                    self.add_ascii("]");
                 }
                 Token::ARRAY_PATTERN => {
-                    self.add(ascii_token(b'['));
+                    self.add_ascii("[");
                     self.add_array_list(ast, first);
-                    self.add(ascii_token(b']'));
+                    self.add_ascii("]");
                     self.maybe_add_type_decl(ast, node);
                 }
                 Token::PARAM_LIST => {
@@ -834,9 +844,9 @@ pub trait CodeGeneration<'a> {
                     {
                         self.add_node(ast, first.unwrap());
                     } else {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                         self.add_list(ast, first);
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     }
                 }
                 Token::DEFAULT_VALUE => {
@@ -954,7 +964,7 @@ pub trait CodeGeneration<'a> {
                         self.add_ascii("default");
                     }
                     if (node.get_boolean_prop(ast, NodeId::EXPORT_ALL_FROM)) {
-                        self.add(ascii_token(b'*'));
+                        self.add_ascii("*");
                         check_state!(
                             first.is_some() && first.unwrap().is_empty(ast),
                             "%s",
@@ -993,14 +1003,14 @@ pub trait CodeGeneration<'a> {
                         .end_statement(has_trailing_comment_on_same_line);
                 }
                 Token::EXPORT_SPECS | Token::IMPORT_SPECS => {
-                    self.add(ascii_token(b'{'));
+                    self.add_ascii("{");
                     for c in node.children(ast) {
                         if (Some(c) != first) {
                             self.code_generator_mut().cc.list_separator();
                         }
                         self.add_node(ast, c);
                     }
-                    self.add(ascii_token(b'}'));
+                    self.add_ascii("}");
                 }
                 Token::EXPORT_SPEC | Token::IMPORT_SPEC => {
                     self.add_node(ast, first.unwrap());
@@ -1013,14 +1023,14 @@ pub trait CodeGeneration<'a> {
                     self.add_node(ast, last.unwrap());
                 }
                 Token::IMPORT_STAR => {
-                    self.add(ascii_token(b'*'));
+                    self.add_ascii("*");
                     self.add_ascii("as");
                     self.add(node.get_string_ref(ast));
                 }
                 Token::DYNAMIC_IMPORT => {
                     self.add_ascii("import(");
                     self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                 }
                 Token::IMPORT_META => self.add_ascii("import.meta"),
 
@@ -1029,7 +1039,7 @@ pub trait CodeGeneration<'a> {
                     check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     let mut class_needs_parens = (context == Context::START_OF_EXPR);
                     if (class_needs_parens) {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                     }
 
                     let mut name = first.unwrap();
@@ -1069,7 +1079,7 @@ pub trait CodeGeneration<'a> {
                         self.add_node(ast, child);
                         while let Some(next) = child.get_next(ast) {
                             child = next;
-                            self.add(ascii_token(b','));
+                            self.add_ascii(",");
                             self.code_generator_mut().cc.maybe_insert_space();
                             self.add_node(ast, child);
                         }
@@ -1080,7 +1090,7 @@ pub trait CodeGeneration<'a> {
                         .end_class(context == Context::STATEMENT);
 
                     if (class_needs_parens) {
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     }
                 }
                 Token::CLASS_MEMBERS | Token::INTERFACE_MEMBERS | Token::NAMESPACE_ELEMENTS => {
@@ -1097,7 +1107,7 @@ pub trait CodeGeneration<'a> {
                     for c in node.children(ast) {
                         self.add_node(ast, c);
                         if (c.get_next(ast).is_some()) {
-                            self.add(ascii_token(b','));
+                            self.add_ascii(",");
                         }
                         self.code_generator_mut().cc.end_line();
                     }
@@ -1137,7 +1147,7 @@ pub trait CodeGeneration<'a> {
                             "%s",
                             node.to_string(ast)
                         );
-                        self.add(ascii_token(b'*'));
+                        self.add_ascii("*");
                     }
 
                     match type_ {
@@ -1249,11 +1259,11 @@ pub trait CodeGeneration<'a> {
                             init = first;
                         }
                         Token::COMPUTED_FIELD_DEF => {
-                            self.add(ascii_token(b'['));
+                            self.add_ascii("[");
                             // Must use addExpr() with a priority of 1, because comma expressions aren't allowed.
                             // https://www.ecma-international.org/ecma-262/9.0/index.html#prod-ComputedPropertyName
                             self.add_expr(ast, first.unwrap(), 1, Context::OTHER);
-                            self.add(ascii_token(b']'));
+                            self.add_ascii("]");
                             init = node.get_second_child(ast);
                         }
                         _ => {}
@@ -1263,7 +1273,7 @@ pub trait CodeGeneration<'a> {
                         self.code_generator_mut().cc.add_op("=", true);
                         self.add_expr(ast, init.unwrap(), 1, Context::OTHER);
                     }
-                    self.add(ascii_token(b';'));
+                    self.add_ascii(";");
                 }
                 Token::SCRIPT | Token::MODULE_BODY | Token::BLOCK | Token::ROOT => {
                     if node.get_class(ast) != "com.google.javascript.rhino.Node" {
@@ -1316,7 +1326,7 @@ pub trait CodeGeneration<'a> {
                     check_state!(node.has_x_children(ast, 4), "%s", node.to_string(ast));
                     self.add_ascii("for");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     if (NodeUtil::is_name_declaration(ast, first)) {
                         self.add_node_with_context(
                             ast,
@@ -1326,12 +1336,12 @@ pub trait CodeGeneration<'a> {
                     } else {
                         self.add_expr(ast, first.unwrap(), 0, Context::IN_FOR_INIT_CLAUSE);
                     }
-                    self.add(ascii_token(b';'));
+                    self.add_ascii(";");
                     if (!first.unwrap().get_next(ast).unwrap().is_empty(ast)) {
                         self.code_generator_mut().cc.maybe_insert_space();
                     }
                     self.add_node(ast, first.unwrap().get_next(ast).unwrap());
-                    self.add(ascii_token(b';'));
+                    self.add_ascii(";");
                     if (!first
                         .unwrap()
                         .get_next(ast)
@@ -1346,7 +1356,7 @@ pub trait CodeGeneration<'a> {
                         ast,
                         first.unwrap().get_next(ast).unwrap().get_next(ast).unwrap(),
                     );
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_non_empty_statement(
                         ast,
                         last.unwrap(),
@@ -1358,11 +1368,11 @@ pub trait CodeGeneration<'a> {
                     check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     self.add_ascii("for");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_node(ast, first.unwrap());
                     self.add_ascii("in");
                     self.add_node(ast, first.unwrap().get_next(ast).unwrap());
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_non_empty_statement(
                         ast,
                         last.unwrap(),
@@ -1374,7 +1384,7 @@ pub trait CodeGeneration<'a> {
                     check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     self.add_ascii("for");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_node(ast, first.unwrap());
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add_ascii("of");
@@ -1387,7 +1397,7 @@ pub trait CodeGeneration<'a> {
                         NodeUtil::precedence(Token::ASSIGN),
                         Context::OTHER,
                     );
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_non_empty_statement(
                         ast,
                         last.unwrap(),
@@ -1399,7 +1409,7 @@ pub trait CodeGeneration<'a> {
                     check_state!(node.has_x_children(ast, 3), "%s", node.to_string(ast));
                     self.add_ascii("for await");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_node(ast, first.unwrap());
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add_ascii("of");
@@ -1412,7 +1422,7 @@ pub trait CodeGeneration<'a> {
                         NodeUtil::precedence(Token::ASSIGN),
                         Context::OTHER,
                     );
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_non_empty_statement(
                         ast,
                         last.unwrap(),
@@ -1427,9 +1437,9 @@ pub trait CodeGeneration<'a> {
                     self.code_generator_mut().cc.maybe_insert_space();
                     self.add_ascii("while");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_node(ast, last.unwrap());
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     let has_trailing_comment_on_same_line =
                         self.has_trailing_comment_on_same_line(ast, node);
                     self.code_generator_mut()
@@ -1440,9 +1450,9 @@ pub trait CodeGeneration<'a> {
                     check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     self.add_ascii("while");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_non_empty_statement(
                         ast,
                         last.unwrap(),
@@ -1492,11 +1502,11 @@ pub trait CodeGeneration<'a> {
                     let mut needs_parens =
                         unwrapped_first.is_number(ast) || break_out_of_optional_chain;
                     if (needs_parens) {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                     }
                     self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
                     if (needs_parens) {
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     }
                     if (self.code_generator().quote_keyword_properties
                         && TokenStream::is_keyword(node.get_string_ref(ast)))
@@ -1511,7 +1521,7 @@ pub trait CodeGeneration<'a> {
                                 .concat(&"\"]".into())),
                         );
                     } else {
-                        self.add(ascii_token(b'.'));
+                        self.add_ascii(".");
                         self.add_getprop_identifier(ast, node);
                     }
                 }
@@ -1526,9 +1536,9 @@ pub trait CodeGeneration<'a> {
                     if (node.is_optional_chain_start(ast)) {
                         self.add_ascii("?.");
                     }
-                    self.add(ascii_token(b'['));
+                    self.add_ascii("[");
                     self.add_node(ast, first.unwrap().get_next(ast).unwrap());
-                    self.add(ascii_token(b']'));
+                    self.add_ascii("]");
                 }
                 Token::GETELEM => {
                     check_state!(
@@ -1543,21 +1553,21 @@ pub trait CodeGeneration<'a> {
                             .skip_transparent_casts(ast, first.unwrap()),
                     );
                     if (needs_parens) {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                     }
                     self.add_expr(ast, first.unwrap(), NodeUtil::precedence(type_), context);
                     if (needs_parens) {
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     }
-                    self.add(ascii_token(b'['));
+                    self.add_ascii("[");
                     self.add_node(ast, first.unwrap().get_next(ast).unwrap());
-                    self.add(ascii_token(b']'));
+                    self.add_ascii("]");
                 }
                 Token::WITH => {
                     check_state!(node.has_two_children(ast), "%s", node.to_string(ast));
                     self.add_ascii("with(");
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_non_empty_statement(
                         ast,
                         last.unwrap(),
@@ -1583,16 +1593,16 @@ pub trait CodeGeneration<'a> {
                     if (node.is_optional_chain_start(ast)) {
                         self.add_ascii("?.");
                     }
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_list(ast, args);
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                 }
                 Token::CALL => {
                     self.add_invocation_target(ast, node, context);
 
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_list(ast, first.unwrap().get_next(ast));
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                 }
                 Token::IF => {
                     let has_else = node.has_x_children(ast, 3);
@@ -1609,9 +1619,9 @@ pub trait CodeGeneration<'a> {
 
                     self.add_ascii("if");
                     self.code_generator_mut().cc.maybe_insert_space();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
 
                     if (has_else) {
                         self.add_non_empty_statement(
@@ -1661,7 +1671,7 @@ pub trait CodeGeneration<'a> {
                     self.add_ascii("yield");
                     if (node.is_yield_all(ast)) {
                         first.unwrap();
-                        self.add(ascii_token(b'*'));
+                        self.add_ascii("*");
                     }
                     if (first.is_some()) {
                         self.code_generator_mut().cc.maybe_insert_space();
@@ -1697,7 +1707,7 @@ pub trait CodeGeneration<'a> {
                         if (!first.unwrap().is_label_name(ast)) {
                             panic!("Unexpected token type. Should be LABEL_NAME.");
                         }
-                        self.add(ascii_token(b' '));
+                        self.add_ascii(" ");
                         self.add_node(ast, first.unwrap());
                     }
                     let has_trailing_comment_on_same_line =
@@ -1722,7 +1732,7 @@ pub trait CodeGeneration<'a> {
                         if (!first.unwrap().is_label_name(ast)) {
                             panic!("Unexpected token type. Should be LABEL_NAME.");
                         }
-                        self.add(ascii_token(b' '));
+                        self.add_ascii(" ");
                         self.add_node(ast, first.unwrap());
                     }
                     let has_trailing_comment_on_same_line =
@@ -1775,17 +1785,17 @@ pub trait CodeGeneration<'a> {
                     // '()' is optional when no arguments are present
                     let mut next = first.unwrap().get_next(ast);
                     if (next.is_some()) {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                         self.add_list(ast, next);
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     } else {
                         if (self
                             .code_generator_mut()
                             .cc
                             .should_preserve_extras(ast, node))
                         {
-                            self.add(ascii_token(b'('));
-                            self.add(ascii_token(b')'));
+                            self.add_ascii("(");
+                            self.add_ascii(")");
                         }
                     }
                 }
@@ -1808,9 +1818,9 @@ pub trait CodeGeneration<'a> {
                     let mut needs_parens =
                         context == Context::START_OF_EXPR || context.at_arrow_function_body();
                     if (needs_parens) {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                     }
-                    self.add(ascii_token(b'{'));
+                    self.add_ascii("{");
                     for c in node.children(ast) {
                         if (Some(c) != first) {
                             self.code_generator_mut().cc.list_separator();
@@ -1826,9 +1836,9 @@ pub trait CodeGeneration<'a> {
                     if (first.is_some() && node.has_trailing_comma(ast)) {
                         self.code_generator_mut().cc.optional_list_separator();
                     }
-                    self.add(ascii_token(b'}'));
+                    self.add_ascii("}");
                     if (needs_parens) {
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     }
                 }
                 Token::COMPUTED_PROP => {
@@ -1846,15 +1856,15 @@ pub trait CodeGeneration<'a> {
                             self.add_ascii("async");
                         }
                         if (last.unwrap().get_boolean_prop(ast, NodeId::GENERATOR_FN)) {
-                            self.add(ascii_token(b'*'));
+                            self.add_ascii("*");
                         }
                     }
-                    self.add(ascii_token(b'['));
+                    self.add_ascii("[");
 
                     // Must use addExpr() with a priority of 1, because comma expressions aren't allowed.
                     // https://www.ecma-international.org/ecma-262/9.0/index.html#prod-ComputedPropertyName
                     self.add_expr(ast, first.unwrap(), 1, Context::OTHER);
-                    self.add(ascii_token(b']'));
+                    self.add_ascii("]");
 
                     // TODO(martinprobst): There's currently no syntax for properties in object literals that
                     // have type declarations on them (a la `{foo: number: 12}`). This comes up for, e.g.,
@@ -1883,7 +1893,7 @@ pub trait CodeGeneration<'a> {
                                 !is_in_class,
                                 "initializers should only exist in object literals, not classes"
                             );
-                            self.code_generator_mut().cc.add(ascii_token(b':'));
+                            self.code_generator_mut().cc.add_ascii(":");
 
                             // Must use addExpr() with a priority of 1, because a comma expression here would cause
                             // a syntax error within the object literal.
@@ -1906,7 +1916,7 @@ pub trait CodeGeneration<'a> {
                 Token::SWITCH => {
                     self.add_ascii("switch(");
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.add_node_with_context(ast, last.unwrap(), context);
                 }
                 Token::SWITCH_BODY => {
@@ -1933,7 +1943,7 @@ pub trait CodeGeneration<'a> {
                         panic!("Unexpected token type. Should be LABEL_NAME.");
                     }
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b':'));
+                    self.add_ascii(":");
                     if (!last.unwrap().is_block(ast)) {
                         self.code_generator_mut().cc.maybe_insert_space();
                     }
@@ -1946,10 +1956,10 @@ pub trait CodeGeneration<'a> {
                 }
                 Token::CAST => {
                     if (self.code_generator().preserve_type_annotations) {
-                        self.add(ascii_token(b'('));
+                        self.add_ascii("(");
                         self.add_node(ast, first.unwrap());
                         // drop context because of added parentheses
-                        self.add(ascii_token(b')'));
+                        self.add_ascii(")");
                     } else {
                         self.add_node_with_context(ast, first.unwrap(), context);
                     }
@@ -1998,30 +2008,30 @@ pub trait CodeGeneration<'a> {
                 }
                 Token::FUNCTION_TYPE => {
                     let mut return_type = first.unwrap();
-                    self.add(ascii_token(b'('));
+                    self.add_ascii("(");
                     self.add_list(ast, first.unwrap().get_next(ast));
-                    self.add(ascii_token(b')'));
+                    self.add_ascii(")");
                     self.code_generator_mut().cc.add_op("=>", true);
                     self.add_node(ast, return_type);
                 }
                 Token::UNION_TYPE => self.add_list_with_separator(ast, first, "|"),
                 Token::RECORD_TYPE => {
-                    self.add(ascii_token(b'{'));
+                    self.add_ascii("{");
                     self.add_list_full(ast, first, false, Context::OTHER, ",");
-                    self.add(ascii_token(b'}'));
+                    self.add_ascii("}");
                 }
                 Token::PARAMETERIZED_TYPE => {
                     // First child is the type that's parameterized, later children are the arguments.
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b'<'));
+                    self.add_ascii("<");
                     self.add_list(ast, first.unwrap().get_next(ast));
-                    self.add(ascii_token(b'>'));
+                    self.add_ascii(">");
                 }
                 // CLASS -> NAME,EXPR|EMPTY,BLOCK
                 Token::GENERIC_TYPE_LIST => {
-                    self.add(ascii_token(b'<'));
+                    self.add_ascii("<");
                     self.add_list_full(ast, first, false, Context::STATEMENT, ",");
-                    self.add(ascii_token(b'>'));
+                    self.add_ascii(">");
                 }
                 Token::GENERIC_TYPE => {
                     self.add_identifier_ref(node.get_string_ref(ast));
@@ -2046,7 +2056,7 @@ pub trait CodeGeneration<'a> {
                         self.add_node(ast, super_type);
                         while let Some(next) = super_type.get_next(ast) {
                             super_type = next;
-                            self.add(ascii_token(b','));
+                            self.add_ascii(",");
                             self.code_generator_mut().cc.maybe_insert_space();
                             self.add_node(ast, super_type);
                         }
@@ -2087,9 +2097,9 @@ pub trait CodeGeneration<'a> {
                     self.process_end(ast, node, context);
                 }
                 Token::INDEX_SIGNATURE => {
-                    self.add(ascii_token(b'['));
+                    self.add_ascii("[");
                     self.add_node(ast, first.unwrap());
-                    self.add(ascii_token(b']'));
+                    self.add_ascii("]");
                     self.maybe_add_type_decl(ast, node);
                     let has_trailing_comment_on_same_line =
                         self.has_trailing_comment_on_same_line(ast, node);
@@ -2185,7 +2195,7 @@ pub trait CodeGeneration<'a> {
                 NodeUtil::precedence(Token::COMMA),
                 Context::OTHER,
             );
-            self.add(ascii_token(b')'));
+            self.add_ascii(")");
         } else {
             // Unlike indirect eval and FREE_CALL, parentheses emitted for a preserved CAST do terminate
             // an optional chain, so only skip transparent CASTs when checking whether parens are needed.
@@ -2195,7 +2205,7 @@ pub trait CodeGeneration<'a> {
                     self.code_generator().skip_transparent_casts(ast, first),
                 );
             if needs_parens {
-                self.add(ascii_token(b'('));
+                self.add_ascii("(");
             }
             self.add_expr(
                 ast,
@@ -2204,7 +2214,7 @@ pub trait CodeGeneration<'a> {
                 context,
             );
             if needs_parens {
-                self.add(ascii_token(b')'));
+                self.add_ascii(")");
             }
         }
     }
@@ -2294,7 +2304,7 @@ pub trait CodeGeneration<'a> {
         );
         let func_needs_parens = self.arrow_function_needs_parens(ast, n);
         if func_needs_parens {
-            self.add(ascii_token(b'('));
+            self.add_ascii("(");
         }
         self.maybe_add_generic_types(ast, first);
         if n.is_async_function(ast) {
@@ -2320,7 +2330,7 @@ pub trait CodeGeneration<'a> {
             .cc
             .end_function(context == Context::STATEMENT);
         if func_needs_parens {
-            self.add(ascii_token(b')'));
+            self.add_ascii(")");
         }
     }
 
@@ -2335,7 +2345,7 @@ pub trait CodeGeneration<'a> {
     ) {
         let func_needs_parens = context == Context::START_OF_EXPR;
         if func_needs_parens {
-            self.add(ascii_token(b'('));
+            self.add_ascii("(");
         }
         self.add_ascii(if n.is_async_function(ast) {
             "async function"
@@ -2343,7 +2353,7 @@ pub trait CodeGeneration<'a> {
             "function"
         });
         if n.is_generator_function(ast) {
-            self.add(ascii_token(b'*'));
+            self.add_ascii("*");
             if !first.get_string_ref(ast).is_empty() {
                 self.code_generator_mut().cc.maybe_insert_space();
             }
@@ -2358,7 +2368,7 @@ pub trait CodeGeneration<'a> {
             .cc
             .end_function(context == Context::STATEMENT);
         if func_needs_parens {
-            self.add(ascii_token(b')'));
+            self.add_ascii(")");
         }
     }
 
@@ -2372,7 +2382,7 @@ pub trait CodeGeneration<'a> {
     // port: CodeGenerator#maybeAddTypeDecl
     fn maybe_add_type_decl(&mut self, ast: &Ast, n: NodeId) {
         if let Some(ty) = n.get_declared_type_expression(ast) {
-            self.add(ascii_token(b':'));
+            self.add_ascii(":");
             self.code_generator_mut().cc.maybe_insert_space();
             self.add_node(ast, ty);
         }
@@ -2388,7 +2398,7 @@ pub trait CodeGeneration<'a> {
     // port: CodeGenerator#maybeAddOptional
     fn maybe_add_optional(&mut self, ast: &Ast, n: NodeId) {
         if n.get_boolean_prop(ast, NodeId::OPT_ES6_TYPED) {
-            self.add(ascii_token(b'?'));
+            self.add_ascii("?");
         }
     }
     /// We could use addList recursively here, but sometimes we produce very deeply nested operators
@@ -2516,9 +2526,9 @@ pub trait CodeGeneration<'a> {
     // port: CodeGenerator#addExpr
     fn add_expr(&mut self, ast: &Ast, n: NodeId, min_precedence: i32, context: Context) {
         if self.op_requires_parentheses(ast, n, min_precedence, context) {
-            self.add(ascii_token(b'('));
+            self.add_ascii("(");
             self.add_node_with_context(ast, n, Context::OTHER);
-            self.add(ascii_token(b')'));
+            self.add_ascii(")");
         } else {
             self.add_node_with_context(ast, n, context);
         }
@@ -2657,21 +2667,21 @@ pub trait CodeGeneration<'a> {
             // NOTE: the only time a STRING_KEY node does *not* have children is when it's
             // inside a TypeScript enum.  We should change these to their own ENUM_KEY token
             // so that the bifurcating logic can be removed from STRING_KEY.
-            self.add(ascii_token(b':'));
+            self.add_ascii(":");
             self.add_expr(ast, n.get_first_child(ast).unwrap(), 1, Context::OTHER);
         }
     }
 
     // port: CodeGenerator#addObjectPattern
     fn add_object_pattern(&mut self, ast: &Ast, n: NodeId) {
-        self.add(ascii_token(b'{'));
+        self.add_ascii("{");
         for child in n.children(ast) {
             if Some(child) != n.get_first_child(ast) {
                 self.code_generator_mut().cc.list_separator();
             }
             self.add_node(ast, child);
         }
-        self.add(ascii_token(b'}'));
+        self.add_ascii("}");
     }
     /// Adds a comma-separated list as is specified by an ARRAYLIT node.
     ///
@@ -2774,59 +2784,32 @@ pub trait CodeGeneration<'a> {
     /// Outputs a JS string, using the optimal (single/double) quote character
     // port: CodeGenerator#addJsString
     fn add_js_string(&mut self, ast: &Ast, n: NodeId) {
-        let escaped = self.js_string(n.get_string_ref(ast));
-        self.add(&escaped);
+        let s = n.get_string_ref(ast);
+        let cg = self.code_generator_mut();
+        cg.scratch_u16.clear();
+        js_string_into(
+            s,
+            cg.prefer_single_quotes,
+            cg.trusted_strings,
+            cg.output_feature_set,
+            cg.output_charset_encoder.as_ref(),
+            &mut cg.scratch_u16,
+        );
+        cg.cc.add_units(&cg.scratch_u16);
     }
 
     // port: CodeGenerator#jsString
     fn js_string(&self, s: &JsString) -> JsString {
-        // Rust-only (performance divergence): scan UTF-16 units once to count quotes and detect
-        // plain safe ASCII strings that need no escaping, then build the quoted string in one
-        // pre-sized `Vec<u16>` without an intermediate `JsString`.
-        let units = s.as_units();
-        let mut singleq = 0usize;
-        let mut doubleq = 0usize;
-        let mut all_safe_ascii = true;
-        for &c in units {
-            if c < 128 && SAFE_STR_ASCII[c as usize] {
-                continue;
-            }
-            all_safe_ascii = false;
-            if c == DOUBLE_QUOTE {
-                doubleq += 1;
-            } else if c == SINGLE_QUOTE {
-                singleq += 1;
-            }
-        }
-        let (quote, doublequote, singlequote) = if if self.code_generator().prefer_single_quotes {
-            singleq <= doubleq
-        } else {
-            singleq < doubleq
-        } {
-            (b'\'' as u16, "\"", "\\'")
-        } else {
-            // skip non-quote characters
-            // more double quotes so enclose in single quotes.
-            (b'"' as u16, "\\\"", "'")
-        };
-        // more single quotes so escape the doubles
-        let mut out = Vec::with_capacity(units.len() + 2);
-        out.push(quote);
-        if all_safe_ascii {
-            out.extend_from_slice(units);
-        } else {
-            self.str_escape_into(
-                s,
-                doublequote,
-                singlequote,
-                "`",
-                "\\\\",
-                "$",
-                false,
-                &mut out,
-            );
-        }
-        out.push(quote);
+        let cg = self.code_generator();
+        let mut out = Vec::with_capacity(s.length() + 2);
+        js_string_into(
+            s,
+            cg.prefer_single_quotes,
+            cg.trusted_strings,
+            cg.output_feature_set,
+            cg.output_charset_encoder.as_ref(),
+            &mut out,
+        );
         JsString::from_units(out)
     }
     /// Escapes regular expression
@@ -2877,163 +2860,52 @@ pub trait CodeGeneration<'a> {
         is_regexp: bool,
         sb: &mut Vec<u16>,
     ) {
-        let units = s.as_units();
-        let len = units.len();
-        // For regexps, output index of a backslash that starts an escape sequence, or -1.
-        let mut escape_start: Option<usize> = None;
-        let mut i = 0;
-        while i < len {
-            let c = units[i];
-            if c < 128 && SAFE_STR_ASCII[c as usize] {
-                let start = i;
-                i += 1;
-                while i < len {
-                    let u = units[i];
-                    if u >= 128 || !SAFE_STR_ASCII[u as usize] {
-                        break;
-                    }
-                    i += 1;
-                }
-                sb.extend_from_slice(&units[start..i]);
-                // Each character of the run is output as itself (one unit, never a backslash), so
-                // the first one ends a pending escape sequence unchanged.
-                escape_start = None;
-                continue;
-            }
-            let start = sb.len();
-            match c {
-                NUL => sb.extend("\\x00".encode_utf16()),
-                VERTICAL_TAB => sb.extend(if !is_regexp { "\\v" } else { "\\x0B" }.encode_utf16()),
-                // From the SingleEscapeCharacter grammar production.
-                BACKSPACE => {
-                    if !is_regexp {
-                        sb.extend("\\b".encode_utf16());
-                    } else {
-                        // \b is a word boundary in a regular expression.
-                        sb.extend("\\x08".encode_utf16());
-                    }
-                }
-                FORM_FEED => sb.extend("\\f".encode_utf16()),
-                NEWLINE => sb.extend("\\n".encode_utf16()),
-                CARRIAGE_RETURN => sb.extend("\\r".encode_utf16()),
-                TAB => sb.extend("\\t".encode_utf16()),
-                BACKSLASH => sb.extend(backslash_escape.encode_utf16()),
-                DOUBLE_QUOTE => sb.extend(doublequote_escape.encode_utf16()),
-                SINGLE_QUOTE => sb.extend(singlequote_escape.encode_utf16()),
-                DOLLAR => sb.extend(dollar_escape.encode_utf16()),
-                BACKTICK => sb.extend(backtick_escape.encode_utf16()),
-                EQUALS => self.append_escaped_eq(sb, is_regexp),
-                AMPERSAND => self.append_escaped_amp(sb, is_regexp),
-                GREATER_THAN => self.append_escaped_gt(sb, s, i, is_regexp),
-                LESS_THAN => self.append_escaped_lt(sb, s, i, is_regexp),
-                _ => {
-                    // In 2019 these characters (line and paragraph separators) are valid in strings but
-                    // not regular expressions.
-                    // https://github.com/tc39/proposal-json-superset
-                    if (is_regexp
-                        || !self
-                            .code_generator()
-                            .output_feature_set
-                            .contains(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP))
-                        && (c == 0x2028 || c == 0x2029)
-                    {
-                        sb.extend(if c == 0x2028 { "\\u2028" } else { "\\u2029" }.encode_utf16());
-                    } else if self
-                        .code_generator()
-                        .output_charset_encoder
-                        .as_ref()
-                        .is_some_and(|encoder| encoder.can_encode(c))
-                        || (c > 0x1f && c < 0x7f)
-                    {
-                        // If we're given an outputCharsetEncoder, then check if the character can be
-                        // represented in this character set. If no charsetEncoder provided - pass straight
-                        // Latin characters through, and escape the rest. Doing the explicit character check is
-                        // measurably faster than using the CharsetEncoder.
-                        sb.push(c);
-                    } else {
-                        // Other characters can be misinterpreted by some JS parsers,
-                        // or perhaps mangled by proxies along the way,
-                        // so we play it safe and Unicode escape them.
-                        append_hex(sb, c);
-                    }
-                }
-            }
-            if is_regexp {
-                if let Some(escape_start_index) = escape_start {
-                    // If the escaped character was escaped again (e.g. `\<!--` -> `\\x3c!--`),
-                    // drop the leading backslash so it does not escape the new sequence's
-                    // backslash.
-                    if sb.len() - start > 1 {
-                        sb.remove(escape_start_index);
-                    }
-                    escape_start = None;
-                } else if c == BACKSLASH {
-                    escape_start = Some(start);
-                }
-            }
-            i += 1;
-        }
+        let cg = self.code_generator();
+        str_escape_into_raw(
+            s,
+            doublequote_escape,
+            singlequote_escape,
+            backtick_escape,
+            backslash_escape,
+            dollar_escape,
+            is_regexp,
+            cg.trusted_strings,
+            cg.output_feature_set,
+            cg.output_charset_encoder.as_ref(),
+            sb,
+        );
     }
 
     // port: CodeGenerator#appendEscapedEq
     fn append_escaped_eq(&self, sb: &mut Vec<u16>, is_regexp: bool) {
-        // '=' is a syntactically significant regexp character.
-        if self.code_generator().trusted_strings || is_regexp {
-            sb.push(b'=' as u16);
-        } else {
-            sb.extend("\\x3d".encode_utf16());
-        }
+        append_escaped_eq_raw(sb, is_regexp, self.code_generator().trusted_strings);
     }
 
     // port: CodeGenerator#appendEscapedAmp
     fn append_escaped_amp(&self, sb: &mut Vec<u16>, is_regexp: bool) {
-        if self.code_generator().trusted_strings || is_regexp {
-            sb.push(b'&' as u16);
-        } else {
-            sb.extend("\\x26".encode_utf16());
-        }
+        append_escaped_amp_raw(sb, is_regexp, self.code_generator().trusted_strings);
     }
 
     // port: CodeGenerator#appendEscapedGt
     fn append_escaped_gt(&self, sb: &mut Vec<u16>, s: &JsString, index: usize, is_regexp: bool) {
-        if !self.code_generator().trusted_strings && !is_regexp {
-            sb.extend(CodeGenerator::GT_ESCAPED.encode_utf16());
-            return;
-        }
-        // Break --> into --\> or ]]> into ]]\>
-        // This is just to prevent developers from shooting themselves in the
-        // foot, and does not provide the level of security that you get
-        // with trustedString == false.
-        if index >= 2
-            && ((s.char_at(index - 1) == b'-' as u16 && s.char_at(index - 2) == b'-' as u16)
-                || (s.char_at(index - 1) == b']' as u16 && s.char_at(index - 2) == b']' as u16))
-        {
-            sb.extend(CodeGenerator::GT_ESCAPED.encode_utf16());
-        } else {
-            sb.push(b'>' as u16);
-        }
+        append_escaped_gt_raw(
+            sb,
+            s,
+            index,
+            is_regexp,
+            self.code_generator().trusted_strings,
+        );
     }
 
     // port: CodeGenerator#appendEscapedLt
     fn append_escaped_lt(&self, sb: &mut Vec<u16>, s: &JsString, index: usize, is_regexp: bool) {
-        if !self.code_generator().trusted_strings && !is_regexp {
-            sb.extend(CodeGenerator::LT_ESCAPED.encode_utf16());
-            return;
-        }
-        // Break </script into <\/script and </style into <\/style
-        // As above, this is just to prevent developers from doing this accidentally.
-        let end_script = "/script";
-        let end_style = "/style";
-        // Break <!-- into <\!--
-        let start_comment = "!--";
-        if region_matches(s, true, index + 1, end_script)
-            || region_matches(s, true, index + 1, end_style)
-            || region_matches(s, false, index + 1, start_comment)
-        {
-            sb.extend(CodeGenerator::LT_ESCAPED.encode_utf16());
-        } else {
-            sb.push(b'<' as u16);
-        }
+        append_escaped_lt_raw(
+            sb,
+            s,
+            index,
+            is_regexp,
+            self.code_generator().trusted_strings,
+        );
     }
     /// Helper to escape the characters that might be misinterpreted
     ///
@@ -3167,12 +3039,248 @@ pub trait CodeGeneration<'a> {
         }
     }
 }
-impl<'a> CodeGeneration<'a> for CodeGenerator<'a> {
-    fn code_generator(&self) -> &CodeGenerator<'a> {
+impl<'a, C: CodeConsumer + ?Sized> CodeGeneration<'a, C> for CodeGenerator<'a, C> {
+    #[inline]
+    fn code_generator(&self) -> &CodeGenerator<'a, C> {
         self
     }
-    fn code_generator_mut(&mut self) -> &mut CodeGenerator<'a> {
+    #[inline]
+    fn code_generator_mut(&mut self) -> &mut CodeGenerator<'a, C> {
         self
+    }
+}
+
+fn js_string_into(
+    s: &JsString,
+    prefer_single_quotes: bool,
+    trusted_strings: bool,
+    output_feature_set: FeatureSet,
+    output_charset_encoder: Option<&OutputCharsetEncoder>,
+    out: &mut Vec<u16>,
+) {
+    // Rust-only (performance divergence): scan UTF-16 units once to count quotes and detect
+    // plain safe ASCII strings that need no escaping, then build the quoted string in one
+    // pre-sized buffer without an intermediate `JsString`.
+    let units = s.as_units();
+    let mut singleq = 0usize;
+    let mut doubleq = 0usize;
+    let mut all_safe_ascii = true;
+    for &c in units {
+        if c < 128 && SAFE_STR_ASCII[c as usize] {
+            continue;
+        }
+        all_safe_ascii = false;
+        if c == DOUBLE_QUOTE {
+            doubleq += 1;
+        } else if c == SINGLE_QUOTE {
+            singleq += 1;
+        }
+    }
+    let (quote, doublequote, singlequote) = if if prefer_single_quotes {
+        singleq <= doubleq
+    } else {
+        singleq < doubleq
+    } {
+        (b'\'' as u16, "\"", "\\'")
+    } else {
+        // skip non-quote characters
+        // more double quotes so enclose in single quotes.
+        (b'"' as u16, "\\\"", "'")
+    };
+    // more single quotes so escape the doubles
+    out.reserve(units.len() + 2);
+    out.push(quote);
+    if all_safe_ascii {
+        out.extend_from_slice(units);
+    } else {
+        str_escape_into_raw(
+            s,
+            doublequote,
+            singlequote,
+            "`",
+            "\\\\",
+            "$",
+            false,
+            trusted_strings,
+            output_feature_set,
+            output_charset_encoder,
+            out,
+        );
+    }
+    out.push(quote);
+}
+
+fn str_escape_into_raw(
+    s: &JsString,
+    doublequote_escape: &str,
+    singlequote_escape: &str,
+    backtick_escape: &str,
+    backslash_escape: &str,
+    dollar_escape: &str,
+    is_regexp: bool,
+    trusted_strings: bool,
+    output_feature_set: FeatureSet,
+    output_charset_encoder: Option<&OutputCharsetEncoder>,
+    sb: &mut Vec<u16>,
+) {
+    let units = s.as_units();
+    let len = units.len();
+    // For regexps, output index of a backslash that starts an escape sequence, or -1.
+    let mut escape_start: Option<usize> = None;
+    let mut i = 0;
+    while i < len {
+        let c = units[i];
+        if c < 128 && SAFE_STR_ASCII[c as usize] {
+            let start = i;
+            i += 1;
+            while i < len {
+                let u = units[i];
+                if u >= 128 || !SAFE_STR_ASCII[u as usize] {
+                    break;
+                }
+                i += 1;
+            }
+            sb.extend_from_slice(&units[start..i]);
+            // Each character of the run is output as itself (one unit, never a backslash), so
+            // the first one ends a pending escape sequence unchanged.
+            escape_start = None;
+            continue;
+        }
+        let start = sb.len();
+        match c {
+            NUL => sb.extend("\\x00".encode_utf16()),
+            VERTICAL_TAB => sb.extend(if !is_regexp { "\\v" } else { "\\x0B" }.encode_utf16()),
+            // From the SingleEscapeCharacter grammar production.
+            BACKSPACE => {
+                if !is_regexp {
+                    sb.extend("\\b".encode_utf16());
+                } else {
+                    // \b is a word boundary in a regular expression.
+                    sb.extend("\\x08".encode_utf16());
+                }
+            }
+            FORM_FEED => sb.extend("\\f".encode_utf16()),
+            NEWLINE => sb.extend("\\n".encode_utf16()),
+            CARRIAGE_RETURN => sb.extend("\\r".encode_utf16()),
+            TAB => sb.extend("\\t".encode_utf16()),
+            BACKSLASH => sb.extend(backslash_escape.encode_utf16()),
+            DOUBLE_QUOTE => sb.extend(doublequote_escape.encode_utf16()),
+            SINGLE_QUOTE => sb.extend(singlequote_escape.encode_utf16()),
+            DOLLAR => sb.extend(dollar_escape.encode_utf16()),
+            BACKTICK => sb.extend(backtick_escape.encode_utf16()),
+            EQUALS => append_escaped_eq_raw(sb, is_regexp, trusted_strings),
+            AMPERSAND => append_escaped_amp_raw(sb, is_regexp, trusted_strings),
+            GREATER_THAN => append_escaped_gt_raw(sb, s, i, is_regexp, trusted_strings),
+            LESS_THAN => append_escaped_lt_raw(sb, s, i, is_regexp, trusted_strings),
+            _ => {
+                // In 2019 these characters (line and paragraph separators) are valid in strings but
+                // not regular expressions.
+                // https://github.com/tc39/proposal-json-superset
+                if (is_regexp
+                    || !output_feature_set
+                        .contains(Feature::UNESCAPED_UNICODE_LINE_OR_PARAGRAPH_SEP))
+                    && (c == 0x2028 || c == 0x2029)
+                {
+                    sb.extend(if c == 0x2028 { "\\u2028" } else { "\\u2029" }.encode_utf16());
+                } else if output_charset_encoder.is_some_and(|encoder| encoder.can_encode(c))
+                    || (c > 0x1f && c < 0x7f)
+                {
+                    // If we're given an outputCharsetEncoder, then check if the character can be
+                    // represented in this character set. If no charsetEncoder provided - pass straight
+                    // Latin characters through, and escape the rest. Doing the explicit character check is
+                    // measurably faster than using the CharsetEncoder.
+                    sb.push(c);
+                } else {
+                    // Other characters can be misinterpreted by some JS parsers,
+                    // or perhaps mangled by proxies along the way,
+                    // so we play it safe and Unicode escape them.
+                    append_hex(sb, c);
+                }
+            }
+        }
+        if is_regexp {
+            if let Some(escape_start_index) = escape_start {
+                // If the escaped character was escaped again (e.g. `\<!--` -> `\\x3c!--`),
+                // drop the leading backslash so it does not escape the new sequence's
+                // backslash.
+                if sb.len() - start > 1 {
+                    sb.remove(escape_start_index);
+                }
+                escape_start = None;
+            } else if c == BACKSLASH {
+                escape_start = Some(start);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn append_escaped_eq_raw(sb: &mut Vec<u16>, is_regexp: bool, trusted_strings: bool) {
+    // '=' is a syntactically significant regexp character.
+    if trusted_strings || is_regexp {
+        sb.push(b'=' as u16);
+    } else {
+        sb.extend("\\x3d".encode_utf16());
+    }
+}
+
+fn append_escaped_amp_raw(sb: &mut Vec<u16>, is_regexp: bool, trusted_strings: bool) {
+    if trusted_strings || is_regexp {
+        sb.push(b'&' as u16);
+    } else {
+        sb.extend("\\x26".encode_utf16());
+    }
+}
+
+fn append_escaped_gt_raw(
+    sb: &mut Vec<u16>,
+    s: &JsString,
+    index: usize,
+    is_regexp: bool,
+    trusted_strings: bool,
+) {
+    if !trusted_strings && !is_regexp {
+        sb.extend(CodeGenerator::GT_ESCAPED.encode_utf16());
+        return;
+    }
+    // Break --> into --\> or ]]> into ]]\>
+    // This is just to prevent developers from shooting themselves in the
+    // foot, and does not provide the level of security that you get
+    // with trustedString == false.
+    if index >= 2
+        && ((s.char_at(index - 1) == b'-' as u16 && s.char_at(index - 2) == b'-' as u16)
+            || (s.char_at(index - 1) == b']' as u16 && s.char_at(index - 2) == b']' as u16))
+    {
+        sb.extend(CodeGenerator::GT_ESCAPED.encode_utf16());
+    } else {
+        sb.push(b'>' as u16);
+    }
+}
+
+fn append_escaped_lt_raw(
+    sb: &mut Vec<u16>,
+    s: &JsString,
+    index: usize,
+    is_regexp: bool,
+    trusted_strings: bool,
+) {
+    if !trusted_strings && !is_regexp {
+        sb.extend(CodeGenerator::LT_ESCAPED.encode_utf16());
+        return;
+    }
+    // Break </script into <\/script and </style into <\/style
+    // As above, this is just to prevent developers from doing this accidentally.
+    let end_script = "/script";
+    let end_style = "/style";
+    // Break <!-- into <\!--
+    let start_comment = "!--";
+    if region_matches(s, true, index + 1, end_script)
+        || region_matches(s, true, index + 1, end_style)
+        || region_matches(s, false, index + 1, start_comment)
+    {
+        sb.extend(CodeGenerator::LT_ESCAPED.encode_utf16());
+    } else {
+        sb.push(b'<' as u16);
     }
 }
 
