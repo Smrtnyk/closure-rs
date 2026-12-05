@@ -20,7 +20,7 @@
 
 use super::color_graph_node::{ColorGraphNode, ColorGraphNodeId, DisambiguateArena};
 use crate::colors::{Color, ColorId, color_registry::ColorRegistry, standard_colors};
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use std::sync::Arc;
 
 /// The overridable instance methods of {@link ColorGraphNodeFactory} (Java virtual dispatch:
@@ -60,7 +60,7 @@ pub struct ColorGraphNodeFactory {
     // Rust-only (performance divergence): caches raw `ColorId -> ColorGraphNodeId` before
     // `simplify_color` so repeated lookups on union/primitive/normal colors avoid cloning
     // `Color` or rebuilding simplified unions.
-    raw_cache: IndexMap<ColorId, ColorGraphNodeId>,
+    raw_cache: LookupMap<ColorId, ColorGraphNodeId>,
     unknown_node: Option<ColorGraphNodeId>,
     registry: Arc<ColorRegistry>,
 }
@@ -74,7 +74,7 @@ impl ColorGraphNodeFactory {
         let unknown_node = initial_type_index.get(&*standard_colors::UNKNOWN).copied();
         Self {
             type_index: initial_type_index,
-            raw_cache: IndexMap::default(),
+            raw_cache: LookupMap::default(),
             unknown_node,
             registry,
         }
@@ -154,6 +154,12 @@ impl ColorGraphNodeFactory {
         self.type_index.values().copied().collect()
     }
 
+    /// Rust-only (performance divergence): snapshot known node IDs in `type_index` order
+    /// without building an `IndexSet`.
+    pub(super) fn all_known_types_vec(&self) -> Vec<ColorGraphNodeId> {
+        self.type_index.values().copied().collect()
+    }
+
     /// Rust-only: the private fields `typeIndex` and `registry`, read by the unit-record replay
     /// (UnitRecorder dumps of the factory).
     pub fn replay_fields(&self) -> (&IndexMap<Color, ColorGraphNodeId>, &Arc<ColorRegistry>) {
@@ -169,30 +175,39 @@ impl ColorGraphNodeFactory {
     /// Merges different colors with the same ambiguation-behavior into one
     // port: ColorGraphNodeFactory#simplifyColor
     fn simplify_color(&self, r#type: Option<&Color>) -> Color {
-        let Some(r#type) = r#type else {
-            return standard_colors::UNKNOWN.clone();
-        };
+        simplify_color_with_registry(&self.registry, r#type)
+    }
+}
 
+/// Shared implementation of `ColorGraphNodeFactory::simplify_color` so pre-graph scans use the
+/// exact same simplification rules.
+pub(super) fn simplify_color_with_registry(
+    registry: &ColorRegistry,
+    r#type: Option<&Color>,
+) -> Color {
+    let Some(r#type) = r#type else {
+        return standard_colors::UNKNOWN.clone();
+    };
+
+    if r#type.is_union() {
+        // First remove null/void, then recursively simplify any primitive components
+        let r#type = r#type.subtract_null_or_void();
         if r#type.is_union() {
-            // First remove null/void, then recursively simplify any primitive components
-            let r#type = r#type.subtract_null_or_void();
-            if r#type.is_union() {
-                Color::create_union(
-                    &r#type
-                        .get_union_elements()
-                        .iter()
-                        .map(|e| self.simplify_color(Some(e)))
-                        .collect::<IndexSet<_>>(),
-                )
-            } else {
-                self.simplify_color(Some(&r#type))
-            }
-        } else if let Some(box_id) = r#type.get_box_id() {
-            self.registry.get(box_id)
-        } else if *r#type == *standard_colors::NULL_OR_VOID {
-            standard_colors::UNKNOWN.clone()
+            Color::create_union(
+                &r#type
+                    .get_union_elements()
+                    .iter()
+                    .map(|e| simplify_color_with_registry(registry, Some(e)))
+                    .collect::<IndexSet<_>>(),
+            )
         } else {
-            r#type.clone()
+            simplify_color_with_registry(registry, Some(&r#type))
         }
+    } else if let Some(box_id) = r#type.get_box_id() {
+        registry.get(box_id)
+    } else if *r#type == *standard_colors::NULL_OR_VOID {
+        standard_colors::UNKNOWN.clone()
+    } else {
+        r#type.clone()
     }
 }

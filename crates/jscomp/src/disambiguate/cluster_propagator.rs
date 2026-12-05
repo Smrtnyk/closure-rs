@@ -110,6 +110,7 @@ pub(super) struct RenamePropagation {
 }
 
 impl RenamePropagation {
+    #[cfg(test)]
     pub(super) fn new(arena: &mut DisambiguateArena) -> Self {
         let nodes = (0..arena.nodes.len())
             .map(|i| {
@@ -147,19 +148,42 @@ impl RenamePropagation {
         arena: &mut DisambiguateArena,
         graph: &ColorGraph,
     ) -> (Self, Vec<ColorGraphNodeId>) {
-        let mut this = Self::new(arena);
-        let n = this.nodes.len();
+        let n = arena.nodes.len();
+        let mut nodes: Vec<PropagatedProperties> =
+            (0..n).map(|_| PropagatedProperties::default()).collect();
         let mut reach_src = vec![false; n];
         let mut queue = VecDeque::new();
-        for (i, props) in this.nodes.iter().enumerate() {
-            if !props.source.is_empty() {
-                let id = ColorGraphNodeId(i as u32);
-                if let Some(di_node) = graph.get_node(&id) {
-                    reach_src[i] = true;
-                    queue.push_back((id, di_node));
+        for di_node in graph.get_nodes() {
+            let id = *di_node.get_value(graph);
+            let i = id.0 as usize;
+            let mut properties = PropagatedProperties::default();
+            let associations = std::mem::take(id.get_associated_props_mut(arena));
+            for (prop, _) in associations {
+                if prop.is_invalidated(arena) {
+                    continue;
+                }
+                if prop.is_extern_only(arena) {
+                    let word = prop.0 / 64;
+                    let bit = 1u64 << (prop.0 % 64);
+                    match properties.externs.binary_search_by_key(&word, |&(w, _)| w) {
+                        Ok(pos) => properties.externs[pos].1 |= bit,
+                        Err(pos) => properties.externs.insert(pos, (word, bit)),
+                    }
+                } else {
+                    properties.source.insert(prop);
                 }
             }
+            if !properties.source.is_empty() {
+                reach_src[i] = true;
+                queue.push_back((id, di_node));
+            }
+            nodes[i] = properties;
         }
+        let mut this = Self {
+            nodes,
+            active: None,
+            merge_scratch: Vec::new(),
+        };
         if queue.is_empty() {
             this.active = Some(vec![false; n]);
             return (this, Vec::new());
