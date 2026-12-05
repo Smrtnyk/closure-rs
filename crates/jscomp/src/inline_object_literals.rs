@@ -204,15 +204,21 @@ impl InlineObjectLiterals {
 struct CandidateNames {
     assigned_objects: LookupSet<JsString>,
     to_resolve: LookupSet<JsString>,
-    /// Rust-only (performance divergence): the spellings a dry run resolves (see
-    /// `InlineObjectLiterals::process`): `assigned_objects` and the names of the hoisted functions
-    /// not declared directly in a script. A dry run does not jump to a hoisted global function, so
-    /// it need not resolve their names.
+    /// Rust-only (performance divergence): the spellings an order-free traversal resolves (see
+    /// `InlineObjectLiterals::process`): `assigned_objects` and only the non-global hoisted
+    /// function names inside candidate scopes that can reach a candidate function or an
+    /// `assigned_objects` / generated spelling. An order-free traversal does not jump to hoisted
+    /// global functions, so it need not resolve their names.
     dry_run_names: LookupSet<JsString>,
     /// Rust-only (performance divergence): all `FUNCTION` nodes that contain (directly or in a
     /// nested function) at least one candidate `OBJECTLIT` assignment. A `FUNCTION` absent from
     /// this set cannot declare any inlinable object variable.
     candidate_fns: LookupSet<NodeId>,
+    /// Rust-only (performance divergence): hoisted global function declarations present in
+    /// `candidate_fns`. When all of these are cached clean (or the list is empty), no hoisted
+    /// global jump can split an object, so the full mutating run can use
+    /// `order_free_global_functions()` directly and skip the dry run.
+    global_hoisted_candidates: Vec<NodeId>,
     has_script_level_object_lit: bool,
     /// Rust-only (performance divergence): the top-level statements of scripts (the children of
     /// a SCRIPT) that hold a candidate `OBJECTLIT` assignment. A variable the pass can split is
@@ -226,9 +232,148 @@ struct CandidateNames {
     /// would have been skipped via `clean_local_fns`, verified during traversal to split nothing
     /// and assign no `OBJECTLIT` to an outer variable.
     verify_clean_local_fns: LookupSet<NodeId>,
+    /// Rust-only: whether any candidate `OBJECTLIT` lay outside a `SCRIPT` statement (e.g. direct
+    /// child of a synthetic `ROOT` in unit tests).
+    has_non_script_objlit: bool,
+    /// Rust-only: non-global hoisted function declarations inside the scanned tree that lay
+    /// outside candidate scopes; materialized into `to_resolve` only if a full run cannot use
+    /// `order_free_global_functions()`, avoiding any extra `with_token_candidates` scan.
+    other_local_hoisted: Vec<NodeId>,
+    /// Rust-only: whether non-candidate local hoisted functions have already been loaded into
+    /// `to_resolve` (only needed when a full run cannot use `order_free_global_functions()`).
+    all_local_hoisted_loaded: bool,
 }
 
 impl CandidateNames {
+    /// Rust-only (performance divergence): visits every `SCRIPT` below `scope_root` (excluding
+    /// `excluded`) and collects direct-child hoisted global function declaration names into
+    /// `to_resolve`, avoiding scanning all `Token::FUNCTION` postings across the entire arena.
+    fn collect_global_hoisted_names(
+        ast: &Ast,
+        scope_root: NodeId,
+        excluded: Option<NodeId>,
+        to_resolve: &mut LookupSet<JsString>,
+    ) {
+        let mut stack = Vec::with_capacity(8);
+        let mut c = scope_root.get_first_child(ast);
+        while let Some(child) = c {
+            stack.push(child);
+            c = child.get_next(ast);
+        }
+        while let Some(n) = stack.pop() {
+            if Some(n) == excluded {
+                continue;
+            }
+            if n.is_root(ast) {
+                let mut ch = n.get_first_child(ast);
+                while let Some(child) = ch {
+                    stack.push(child);
+                    ch = child.get_next(ast);
+                }
+            } else if n.is_script(ast) {
+                let mut st = n.get_first_child(ast);
+                while let Some(stmt) = st {
+                    if stmt.is_function(ast)
+                        && NodeUtil::is_hoisted_function_declaration(ast, stmt)
+                        && let Some(name) = stmt.get_first_child(ast).filter(|k| k.is_name(ast))
+                        && let Some(s) = name.string_payload(ast)
+                        && !s.is_empty()
+                        && !to_resolve.contains(s)
+                    {
+                        to_resolve.insert(s.clone());
+                    }
+                    st = stmt.get_next(ast);
+                }
+            }
+        }
+    }
+
+    /// Rust-only (performance divergence): classifies the non-global hoisted function declarations
+    /// gathered during the single `with_token_candidates` pass into candidate-scope names (added
+    /// immediately to `dry_run_names` and `to_resolve`) vs `other_local_hoisted` (deferred unless
+    /// a full run requires Java hoisted-jump order).
+    fn classify_local_hoisted_names(
+        ast: &Ast,
+        scope_root: NodeId,
+        excluded: Option<NodeId>,
+        raw_local_hoisted: &[(NodeId, NodeId)],
+        names: &mut Self,
+    ) {
+        for &(node, container) in raw_local_hoisted {
+            let Some(name_node) = node.get_first_child(ast).filter(|k| k.is_name(ast)) else {
+                continue;
+            };
+            let Some(s) = name_node.string_payload(ast) else {
+                continue;
+            };
+            if s.is_empty() || names.dry_run_names.contains(s) {
+                continue;
+            }
+            let mut cur = container;
+            let mut in_scanned_tree = false;
+            let mut in_candidate_scope = names.candidate_fns.contains(&node);
+            for _ in 0..ast.node_count() {
+                if Some(cur) == excluded {
+                    in_scanned_tree = false;
+                    break;
+                }
+                if !in_candidate_scope && cur.is_function(ast) && names.candidate_fns.contains(&cur)
+                {
+                    in_candidate_scope = true;
+                }
+                let Some(p) = cur.get_parent(ast) else {
+                    break;
+                };
+                if !in_candidate_scope
+                    && p.is_script(ast)
+                    && names.has_script_level_object_lit
+                    && names.candidate_statements.contains(&cur)
+                {
+                    in_candidate_scope = true;
+                }
+                if p == scope_root {
+                    in_scanned_tree = true;
+                    if names.has_non_script_objlit {
+                        in_candidate_scope = true;
+                    }
+                    break;
+                }
+                cur = p;
+            }
+            if !in_scanned_tree {
+                continue;
+            }
+            if in_candidate_scope {
+                let owned = s.clone();
+                names.dry_run_names.insert(owned.clone());
+                if !names.to_resolve.contains(&owned) {
+                    names.to_resolve.insert(owned);
+                }
+            } else if !names.to_resolve.contains(s) {
+                names.other_local_hoisted.push(node);
+            }
+        }
+    }
+
+    /// Rust-only: ensures `to_resolve` also includes all remaining non-global hoisted functions
+    /// outside candidate statements (used only when a full run cannot use
+    /// `order_free_global_functions()`).
+    fn load_all_local_hoisted_names(&mut self, ast: &Ast) {
+        if self.all_local_hoisted_loaded {
+            return;
+        }
+        self.all_local_hoisted_loaded = true;
+        for node in std::mem::take(&mut self.other_local_hoisted) {
+            if let Some(name) = node.get_first_child(ast).filter(|n| n.is_name(ast))
+                && let Some(s) = name.string_payload(ast)
+                && !s.is_empty()
+                && !self.to_resolve.contains(s)
+            {
+                self.to_resolve.insert(s.clone());
+            }
+        }
+    }
+
     fn collect(
         compiler: &mut AbstractCompiler,
         externs: NodeId,
@@ -249,12 +394,14 @@ impl CandidateNames {
             encl_start: u32,
             encl_len: u32,
         }
-        let (raw_objlits, encl_pool, mut names) = compiler.with_token_candidates(
+        // Single `with_token_candidates` call so `Ast`'s 2-slot LRU cache is never thrashed
+        // against other passes (`RenameLabels`, `GatherGetterAndSetter`, etc.).
+        let (raw_objlits, encl_pool, raw_local_hoisted) = compiler.with_token_candidates(
             &[Token::OBJECTLIT, Token::FUNCTION],
             |ast, candidates| {
-                let mut names = Self::default();
                 let mut raw_objlits: Vec<RawObjLit> = Vec::new();
                 let mut encl_pool: Vec<NodeId> = Vec::new();
+                let mut raw_local_hoisted: Vec<(NodeId, NodeId)> = Vec::new();
                 let mut enclosing_fns = Vec::new();
                 for &node in candidates {
                     // Postings can include detached nodes and nodes whose token changed.
@@ -297,43 +444,40 @@ impl CandidateNames {
                             });
                         }
                         Token::FUNCTION => {
-                            // In a detached subtree the parent of a function may have no parent
-                            // of its own, which `is_hoisted_function_declaration` relies on.
-                            if node
-                                .get_parent(ast)
-                                .and_then(|parent| parent.get_parent(ast))
-                                .is_none()
-                                || !NodeUtil::is_hoisted_function_declaration(ast, node)
-                            {
-                                continue;
-                            }
-                            let Some(name) = node.get_first_child(ast).filter(|n| n.is_name(ast))
-                            else {
+                            let Some(parent) = node.get_parent(ast) else {
                                 continue;
                             };
-                            if name.string_payload(ast).is_some_and(JsString::is_empty) {
-                                continue;
-                            }
-                            let in_script = node.get_parent(ast).is_some_and(|p| p.is_script(ast));
-                            if name.string_payload(ast).is_some_and(|s| {
-                                names.to_resolve.contains(s)
-                                    && (in_script || names.dry_run_names.contains(s))
-                            }) {
-                                continue;
-                            }
-                            if Self::is_in_scanned_tree(ast, node, scope_root, excluded) {
-                                if !in_script {
-                                    names.dry_run_names.insert(name.get_string(ast));
+                            // Global hoisted functions (`parent == SCRIPT`) are collected in
+                            // `collect_global_hoisted_names`; reject the ~97% non-hoisted
+                            // function expressions in 2 pointer hops without ancestor walks.
+                            let container = match parent.get_token(ast) {
+                                Token::BLOCK => {
+                                    if !parent.get_parent(ast).is_some_and(|gp| gp.is_function(ast))
+                                    {
+                                        continue;
+                                    }
+                                    parent
                                 }
-                                names.to_resolve.insert(name.get_string(ast));
+                                Token::MODULE_BODY => parent,
+                                Token::EXPORT => {
+                                    let Some(gp) = parent.get_parent(ast) else {
+                                        continue;
+                                    };
+                                    gp
+                                }
+                                _ => continue,
+                            };
+                            if NodeUtil::is_hoisted_function_declaration(ast, node) {
+                                raw_local_hoisted.push((node, container));
                             }
                         }
-                        _ => continue,
+                        _ => {}
                     }
                 }
-                (raw_objlits, encl_pool, names)
+                (raw_objlits, encl_pool, raw_local_hoisted)
             },
         );
+        let mut names = Self::default();
         if raw_objlits.is_empty() {
             return Some(names);
         }
@@ -343,27 +487,16 @@ impl CandidateNames {
             // Sync change stamps once so `cached_subtree_stamp` checks below are O(1).
             SyntacticScopeCache::subtree_stamp(compiler, root);
 
-            // Track functions that strictly enclose another function containing an `OBJECTLIT`:
-            // only functions with no nested `OBJECTLIT` functions are eligible for fast
-            // read-only pre-screening (`screen_fn_clean`).
-            let mut has_nested_objlit_fn: LookupSet<NodeId> = LookupSet::default();
-            for raw in &raw_objlits {
-                if raw.encl_len > 1 {
-                    let encl = &encl_pool
-                        [raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
-                    for &f in &encl[1..] {
-                        if !has_nested_objlit_fn.insert(f) {
-                            break;
-                        }
-                    }
-                }
-            }
+            let verify_nested = nested_mode == NestedCleanMode::Verify;
+            let allow_clean_fns_filter = !verify_nested
+                && *CLASS_MEMBERS_MODE != ClassMembersMode::Verify
+                && *STATEMENTS_MODE != StatementsMode::Verify
+                && *DEFER_HOISTED != DeferMode::Verify;
 
-            // Check cached clean status of enclosing functions and collect unscreened innermost
-            // candidate functions for parallel pre-screening.
+            // Check cached clean status of enclosing functions (`clean_local_fns`, and
+            // `clean_fns` when skip-verify modes are inactive).
             let mut clean_status: LookupMap<NodeId, bool> = LookupMap::default();
-            let mut to_prescreen: Vec<NodeId> = Vec::new();
-            let mut seen_prescreen: LookupSet<NodeId> = LookupSet::default();
+            let mut clean_global_status: LookupMap<NodeId, bool> = LookupMap::default();
             let check_cached = |compiler: &mut AbstractCompiler,
                                 clean_status: &mut LookupMap<NodeId, bool>,
                                 fn_node: NodeId|
@@ -406,42 +539,149 @@ impl CandidateNames {
                     None => None,
                 }
             };
-            for raw in &raw_objlits {
-                if raw.encl_len == 0
-                    || raw
-                        .lhs
+            let check_clean_global = |compiler: &mut AbstractCompiler,
+                                      clean_global_status: &mut LookupMap<NodeId, bool>,
+                                      fn_node: NodeId|
+             -> bool {
+                if let Some(&is_clean) = clean_global_status.get(&fn_node) {
+                    return is_clean;
+                }
+                let is_clean = match compiler
+                    .inline_object_literals_clean_cache
+                    .clean_fns
+                    .get(&fn_node)
+                    .copied()
+                {
+                    Some(stamp) => {
+                        if SyntacticScopeCache::deep_function_stamp_is_current(
+                            compiler, fn_node, stamp,
+                        ) {
+                            true
+                        } else {
+                            compiler
+                                .inline_object_literals_clean_cache
+                                .clean_fns
+                                .remove(&fn_node);
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                clean_global_status.insert(fn_node, is_clean);
+                is_clean
+            };
+
+            let raw_is_generated: Vec<bool> = raw_objlits
+                .iter()
+                .map(|raw| {
+                    raw.lhs
                         .string_payload(&compiler.ast)
                         .is_some_and(Self::generated)
-                {
+                })
+                .collect();
+
+            // Seed `clean_status` from cached `clean_local_fns`.
+            for (raw, &is_gen) in raw_objlits.iter().zip(&raw_is_generated) {
+                if raw.encl_len == 0 || is_gen {
                     continue;
                 }
                 let encl =
                     &encl_pool[raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
-                let mut any_clean = false;
                 for &f in encl {
                     if check_cached(compiler, &mut clean_status, f) == Some(true) {
-                        any_clean = true;
                         break;
                     }
                 }
-                if !any_clean {
-                    let innermost = encl[0];
-                    if !has_nested_objlit_fn.contains(&innermost)
+            }
+
+            // Bottom-up wave pre-screening: once all nested `OBJECTLIT` functions inside an
+            // enclosing function `F` are `Clean`, `F` itself becomes eligible for
+            // `screen_fn_clean` on the next wave (since its nested `OBJECTLIT` functions neither
+            // split nor assign to outer variables).
+            let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
+            let mut gen_blocked: LookupSet<NodeId> = LookupSet::default();
+            let mut active_raw: Vec<usize> = Vec::new();
+            for (idx, (raw, &is_gen)) in raw_objlits.iter().zip(&raw_is_generated).enumerate() {
+                if raw.encl_len == 0 {
+                    continue;
+                }
+                let encl =
+                    &encl_pool[raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
+                if is_gen {
+                    if raw.encl_len > 1 {
+                        for &f in &encl[1..] {
+                            if !gen_blocked.insert(f) {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let already_clean = encl
+                    .iter()
+                    .any(|f| clean_status.get(f).copied() == Some(true))
+                    || (allow_clean_fns_filter
+                        && encl
+                            .iter()
+                            .any(|&f| check_clean_global(compiler, &mut clean_global_status, f)));
+                if !already_clean {
+                    active_raw.push(idx);
+                }
+            }
+            let mut blocked: LookupSet<NodeId> = LookupSet::default();
+            let mut to_prescreen: Vec<NodeId> = Vec::new();
+            let mut seen_prescreen: LookupSet<NodeId> = LookupSet::default();
+            for _wave in 0..8 {
+                if active_raw.is_empty() {
+                    break;
+                }
+                blocked.clear();
+                to_prescreen.clear();
+                seen_prescreen.clear();
+                for &idx in &active_raw {
+                    let raw = &raw_objlits[idx];
+                    if raw.encl_len > 1 {
+                        let encl = &encl_pool
+                            [raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
+                        for &f in &encl[1..] {
+                            if !blocked.insert(f) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                for &idx in &active_raw {
+                    let raw = &raw_objlits[idx];
+                    let innermost = encl_pool[raw.encl_start as usize];
+                    if !blocked.contains(&innermost)
+                        && !gen_blocked.contains(&innermost)
                         && !clean_status.contains_key(&innermost)
                         && seen_prescreen.insert(innermost)
                     {
                         to_prescreen.push(innermost);
                     }
                 }
-            }
-            if !to_prescreen.is_empty() {
-                let threads = crate::parallel_parse::parallel_thread_count_for_chars(
-                    to_prescreen.len(),
-                    32,
-                    crate::parallel_parse::root_source_chars(&compiler.ast, root),
-                    500_000,
-                    8,
-                );
+                if to_prescreen.is_empty() {
+                    break;
+                }
+                let prescreen_chars: usize = to_prescreen
+                    .iter()
+                    .map(|&f| f.get_length(&compiler.ast).max(0) as usize)
+                    .sum();
+                let threads = if root_chars >= 500_000
+                    && *crate::parallel_parse::PARALLEL_ANALYSIS
+                        != crate::parallel_parse::ParallelAnalysisMode::Off
+                {
+                    crate::parallel_parse::parallel_thread_count_for_chars(
+                        to_prescreen.len(),
+                        32,
+                        prescreen_chars,
+                        250_000,
+                        8,
+                    )
+                } else {
+                    1
+                };
                 let mut results = vec![false; to_prescreen.len()];
                 {
                     let ast: &Ast = &compiler.ast;
@@ -451,32 +691,36 @@ impl CandidateNames {
                             *slot = screen_fn_clean(ast, cc, fn_node);
                         }
                     } else {
-                        let num_batches = (threads * 4).min(to_prescreen.len());
-                        let batch_size = to_prescreen.len().div_ceil(num_batches);
-                        let batches: Vec<&[NodeId]> = to_prescreen.chunks(batch_size).collect();
+                        let order = crate::function_vars::lpt_indices(to_prescreen.len(), |i| {
+                            to_prescreen[i].get_length(ast).max(0) as usize
+                        });
+                        let num_batches = (threads * 4).min(order.len());
+                        let batch_size = order.len().div_ceil(num_batches);
+                        let batches: Vec<&[usize]> = order.chunks(batch_size).collect();
                         for worker_out in crate::parallel_parse::run_scoped_indexed(
                             "closure-iol-screen",
                             threads,
                             &batches,
                             |_, slice| {
                                 let mut out = Vec::with_capacity(slice.len());
-                                for &fn_node in *slice {
-                                    out.push(screen_fn_clean(ast, cc, fn_node));
+                                for &idx in *slice {
+                                    out.push((idx, screen_fn_clean(ast, cc, to_prescreen[idx])));
                                 }
                                 Some(out)
                             },
                         ) {
-                            for (batch_idx, out) in worker_out {
-                                let base = batch_idx * batch_size;
-                                for (k, is_clean) in out.into_iter().enumerate() {
-                                    results[base + k] = is_clean;
+                            for (_, out) in worker_out {
+                                for (idx, is_clean) in out {
+                                    results[idx] = is_clean;
                                 }
                             }
                         }
                     }
                 }
+                let mut any_new_clean = false;
                 for (&fn_node, is_clean) in to_prescreen.iter().zip(results) {
                     let entry = if is_clean {
+                        any_new_clean = true;
                         let stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
                         LocalFnCacheEntry::Clean(stamp)
                     } else {
@@ -489,14 +733,20 @@ impl CandidateNames {
                         .insert(fn_node, entry);
                     clean_status.insert(fn_node, is_clean);
                 }
+                if !any_new_clean {
+                    break;
+                }
+                active_raw.retain(|&idx| {
+                    let raw = &raw_objlits[idx];
+                    let encl = &encl_pool
+                        [raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
+                    !encl
+                        .iter()
+                        .any(|f| clean_status.get(f).copied() == Some(true))
+                });
             }
 
-            let verify_nested = nested_mode == NestedCleanMode::Verify;
-            for raw in raw_objlits {
-                let is_generated = raw
-                    .lhs
-                    .string_payload(&compiler.ast)
-                    .is_some_and(Self::generated);
+            for (raw, is_generated) in raw_objlits.into_iter().zip(raw_is_generated) {
                 // Rust-only (performance divergence): an `OBJECTLIT` directly in global scope
                 // (not inside any function, module, block, loop, switch, catch, or class scope)
                 // can only target a global variable, which `InlineObjectLiterals` never splits.
@@ -519,15 +769,31 @@ impl CandidateNames {
                         continue;
                     }
                 }
+                if !is_generated
+                    && allow_clean_fns_filter
+                    && encl
+                        .iter()
+                        .any(|&f| check_clean_global(compiler, &mut clean_global_status, f))
+                {
+                    continue;
+                }
                 if let Some(statement) = raw.statement {
                     names.candidate_statements.insert(statement);
+                } else {
+                    names.has_non_script_objlit = true;
                 }
                 if encl.is_empty() {
                     names.has_script_level_object_lit = true;
                 } else {
+                    let ast = &compiler.ast;
                     for &fn_node in encl {
                         if !names.candidate_fns.insert(fn_node) {
                             break;
+                        }
+                        if fn_node.get_parent(ast).is_some_and(|p| p.is_script(ast))
+                            && NodeUtil::is_hoisted_function_declaration(ast, fn_node)
+                        {
+                            names.global_hoisted_candidates.push(fn_node);
                         }
                     }
                 }
@@ -537,30 +803,56 @@ impl CandidateNames {
                     names.dry_run_names.insert(lhs_name);
                 }
             }
+        } else {
+            for raw in raw_objlits {
+                let encl =
+                    &encl_pool[raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
+                if let Some(statement) = raw.statement {
+                    names.candidate_statements.insert(statement);
+                } else {
+                    names.has_non_script_objlit = true;
+                }
+                if encl.is_empty() {
+                    names.has_script_level_object_lit = true;
+                } else {
+                    let ast = &compiler.ast;
+                    for &fn_node in encl {
+                        if !names.candidate_fns.insert(fn_node) {
+                            break;
+                        }
+                        if fn_node.get_parent(ast).is_some_and(|p| p.is_script(ast))
+                            && NodeUtil::is_hoisted_function_declaration(ast, fn_node)
+                        {
+                            names.global_hoisted_candidates.push(fn_node);
+                        }
+                    }
+                }
+                let lhs_name = raw.lhs.get_string(&compiler.ast);
+                if names.assigned_objects.insert(lhs_name.clone()) {
+                    names.to_resolve.insert(lhs_name.clone());
+                    names.dry_run_names.insert(lhs_name);
+                }
+            }
+        }
+
+        if names.assigned_objects.is_empty() {
             return Some(names);
         }
 
-        for raw in raw_objlits {
-            let encl =
-                &encl_pool[raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
-            if let Some(statement) = raw.statement {
-                names.candidate_statements.insert(statement);
-            }
-            if encl.is_empty() {
-                names.has_script_level_object_lit = true;
-            } else {
-                for &fn_node in encl {
-                    if !names.candidate_fns.insert(fn_node) {
-                        break;
-                    }
-                }
-            }
-            let lhs_name = raw.lhs.get_string(&compiler.ast);
-            if names.assigned_objects.insert(lhs_name.clone()) {
-                names.to_resolve.insert(lhs_name.clone());
-                names.dry_run_names.insert(lhs_name);
-            }
-        }
+        Self::collect_global_hoisted_names(
+            &compiler.ast,
+            scope_root,
+            excluded,
+            &mut names.to_resolve,
+        );
+        Self::classify_local_hoisted_names(
+            &compiler.ast,
+            scope_root,
+            excluded,
+            &raw_local_hoisted,
+            &mut names,
+        );
+
         Some(names)
     }
 
@@ -615,6 +907,7 @@ impl CandidateNames {
         false
     }
 
+    #[cfg(test)]
     fn is_in_scanned_tree(
         ast: &Ast,
         mut node: NodeId,
@@ -968,50 +1261,189 @@ impl CompilerPass for InlineObjectLiterals {
             return;
         }
         let mut candidates = candidates;
-        // Rust-only (performance divergence): the pass splits only local variables, and whether
-        // it splits one depends on the references inside the function that declares it, so as
-        // long as it splits nothing, the order in which it looks at functions does not matter.
-        // A dry run that changes nothing looks at every function that is not cached clean
-        // (`InlineObjectLiteralsCleanCache`), whatever it references, and when it finds nothing
-        // to split, neither would the pass: the pass would find the first split in some function,
-        // with the tree unchanged up to then, and the dry run looks at that function the same way
-        // or knows it clean. Only when the dry run finds something to split does the pass run
-        // (in Java's order, which decides the generated names). Before any function is kept
-        // clean (the first run) the dry run would look at every function the pass looks at, so it
-        // saves nothing when it finds nothing and doubles the work when it finds a split: the
-        // pass runs at once then (the dry run changes nothing either way).
         let dry_run_mode = *DRY_RUN_MODE;
+        let any_skip_verify = *CLASS_MEMBERS_MODE == ClassMembersMode::Verify
+            || *STATEMENTS_MODE == StatementsMode::Verify
+            || *DEFER_HOISTED == DeferMode::Verify
+            || *NESTED_CLEAN_MODE == NestedCleanMode::Verify;
+
+        // Rust-only (performance divergence): hoisted global function jumps only affect
+        // `InlineObjectLiterals` when at least one hoisted global function can actually split an
+        // object (changing `safe_name_id_supplier` order). We determine that using a targeted
+        // dry run over ONLY the uncached-clean candidate hoisted global functions (skipping giant
+        // IIFEs and all other statements):
+        // - If zero hoisted global functions remain uncached-clean (Theorem 1), skip the dry run
+        //   entirely and run `full` directly with `order_free_global_functions()`.
+        // - Otherwise, run a targeted order-free dry run over ONLY `unclean_global_hoisted`
+        //   (~1–2ms): every non-splitting hoisted global function is cached clean, and if none of
+        //   them split, we immediately run `full` ONCE with `order_free_global_functions()`!
+        let unclean_global_hoisted: Vec<NodeId> = match &candidates {
+            Some(names) if use_cache => names
+                .global_hoisted_candidates
+                .iter()
+                .copied()
+                .filter(|&f| {
+                    compiler
+                        .inline_object_literals_clean_cache
+                        .clean_fns
+                        .get(&f)
+                        .copied()
+                        .is_none_or(|stamp| {
+                            !SyntacticScopeCache::deep_function_stamp_is_current(compiler, f, stamp)
+                        })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
         let mut dry_run_found_split = true;
+        let mut dry_run_has_splitting_global_hoisted = true;
+        let mut dry_run_verify_info: Option<(LookupSet<NodeId>, LookupSet<NodeId>, bool, bool)> =
+            None;
+        let mut full_order_free = false;
+
         if use_cache
-            && dry_run_mode != DryRunMode::Off
-            && (dry_run_mode == DryRunMode::Verify
-                || compiler
-                    .inline_object_literals_clean_cache
-                    .has_completed_run)
+            && dry_run_mode == DryRunMode::On
+            && !any_skip_verify
+            && *STATEMENTS_MODE == StatementsMode::On
+            && candidates
+                .as_ref()
+                .is_some_and(|names| !names.has_non_script_objlit)
         {
-            let behavior = self.behavior(candidates, use_cache, true);
+            if unclean_global_hoisted.is_empty() {
+                // Theorem 1: zero hoisted global functions are non-clean candidates.
+                full_order_free = true;
+            } else {
+                // Targeted dry run over ONLY the uncached-clean hoisted global functions.
+                let mut targeted_stmts = LookupSet::with_capacity(unclean_global_hoisted.len());
+                for &f in &unclean_global_hoisted {
+                    targeted_stmts.insert(f);
+                }
+                let (orig_stmts, orig_script_level) = {
+                    let names = candidates.as_mut().unwrap();
+                    let orig_stmts =
+                        std::mem::replace(&mut names.candidate_statements, targeted_stmts);
+                    let orig_script_level = names.has_script_level_object_lit;
+                    names.has_script_level_object_lit = false;
+                    (orig_stmts, orig_script_level)
+                };
+                let behavior = self.behavior(candidates, use_cache, true, true, false);
+                let mut scope_creator = SyntacticScopeCreator::new();
+                let mut callback = ReferenceCollector::new(compiler, behavior, &mut scope_creator);
+                callback.reuse_reference_sites();
+                callback.skip_externs_when_unread();
+                callback.order_free_global_functions();
+                CompilerPass::process(&mut callback, compiler, externs, root);
+                let behavior = callback.into_behavior();
+                behavior.print_debug_counts("dry");
+                candidates = behavior.candidates;
+                compiler.start_scope_handout_round();
+
+                if let Some(names) = candidates.as_mut() {
+                    names.candidate_statements = orig_stmts;
+                    names.has_script_level_object_lit = orig_script_level;
+                    // Every `f` in `unclean_global_hoisted` that did not split is now proven clean
+                    // (and cached in `clean_fns`); drop it from `candidate_statements` and
+                    // `candidate_fns` so `full` skips it immediately.
+                    let mut splitting_hoisted: Vec<NodeId> = Vec::new();
+                    for &f in &unclean_global_hoisted {
+                        if behavior.split_fns.contains(&f) {
+                            splitting_hoisted.push(f);
+                        } else {
+                            names.candidate_statements.remove(&f);
+                            names.candidate_fns.remove(&f);
+                        }
+                    }
+                    if !behavior.found_split {
+                        if names.candidate_statements.is_empty()
+                            && !names.has_script_level_object_lit
+                        {
+                            compiler
+                                .inline_object_literals_clean_cache
+                                .has_completed_run = true;
+                            return;
+                        }
+                        full_order_free = true;
+                    } else if splitting_hoisted.len() == 1 {
+                        if names.candidate_statements.len() <= 1
+                            && !names.has_script_level_object_lit
+                        {
+                            full_order_free = true;
+                        } else {
+                            // Exactly one hoisted global function splits. Check with an
+                            // early-stopping order-free dry run whether ANY other statement
+                            // splits: if none does, we narrow `full` to only that single hoisted
+                            // function with `order_free_global_functions()`!
+                            let sole_hoisted = splitting_hoisted[0];
+                            names.candidate_statements.remove(&sole_hoisted);
+                            names.candidate_fns.remove(&sole_hoisted);
+                            let other_behavior =
+                                self.behavior(candidates, use_cache, true, true, true);
+                            let mut other_scope_creator = SyntacticScopeCreator::new();
+                            let mut other_callback = ReferenceCollector::new(
+                                compiler,
+                                other_behavior,
+                                &mut other_scope_creator,
+                            );
+                            other_callback.reuse_reference_sites();
+                            other_callback.skip_externs_when_unread();
+                            other_callback.order_free_global_functions();
+                            CompilerPass::process(&mut other_callback, compiler, externs, root);
+                            let other_behavior = other_callback.into_behavior();
+                            other_behavior.print_debug_counts("dry-other");
+                            candidates = other_behavior.candidates;
+                            compiler.start_scope_handout_round();
+                            if let Some(names) = candidates.as_mut() {
+                                names.candidate_fns.insert(sole_hoisted);
+                                if !other_behavior.found_split {
+                                    names.candidate_statements.clear();
+                                    names.candidate_statements.insert(sole_hoisted);
+                                    names.has_script_level_object_lit = false;
+                                    full_order_free = true;
+                                } else {
+                                    names.candidate_statements.insert(sole_hoisted);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if use_cache && dry_run_mode == DryRunMode::Verify {
+            // Complete order-free dry run to verify all skip/narrowing invariants against `full`.
+            let behavior = self.behavior(candidates, use_cache, true, true, false);
             let mut scope_creator = SyntacticScopeCreator::new();
             let mut callback = ReferenceCollector::new(compiler, behavior, &mut scope_creator);
             callback.reuse_reference_sites();
             callback.skip_externs_when_unread();
             callback.order_free_global_functions();
             CompilerPass::process(&mut callback, compiler, externs, root);
-            let behavior = callback.into_behavior();
+            let mut behavior = callback.into_behavior();
             behavior.print_debug_counts("dry");
             dry_run_found_split = behavior.found_split;
-            if !dry_run_found_split && dry_run_mode == DryRunMode::On {
-                return;
-            }
-            candidates = behavior.candidates;
-            // The dry run changed no scope it received.
+            dry_run_has_splitting_global_hoisted = behavior.has_splitting_global_hoisted;
+            candidates = behavior.candidates.take();
+            dry_run_verify_info = Some((
+                std::mem::take(&mut behavior.split_fns),
+                std::mem::take(&mut behavior.split_statements),
+                behavior.has_script_level_split,
+                behavior.saw_non_script_split,
+            ));
             compiler.start_scope_handout_round();
         }
-        let behavior = self.behavior(candidates, use_cache, false);
+
+        if !full_order_free && let Some(names) = candidates.as_mut() {
+            names.load_all_local_hoisted_names(&compiler.ast);
+        }
+
+        let behavior = self.behavior(candidates, use_cache, false, full_order_free, false);
         let mut scope_creator = SyntacticScopeCreator::new();
         let mut callback = ReferenceCollector::new(compiler, behavior, &mut scope_creator);
         // Rust-only (performance divergence): vars declared in the externs are never inlined.
         callback.reuse_reference_sites();
         callback.skip_externs_when_unread();
+        if full_order_free {
+            callback.order_free_global_functions();
+        }
         CompilerPass::process(&mut callback, compiler, externs, root);
         let behavior = callback.into_behavior();
         behavior.print_debug_counts("full");
@@ -1024,6 +1456,50 @@ impl CompilerPass for InlineObjectLiterals {
             dry_run_found_split || !behavior.found_split,
             "InlineObjectLiterals split an object after a dry run found nothing to split"
         );
+        if let Some((dry_fns, dry_stmts, dry_script_level, dry_non_script)) = dry_run_verify_info {
+            assert!(
+                dry_run_has_splitting_global_hoisted || !behavior.has_splitting_global_hoisted,
+                "CLOSURE_RS_IOL_DRY_RUN=verify: full run split inside a hoisted global function \
+                 not predicted by dry run"
+            );
+            for scope_root in behavior.verify_split_scopes {
+                let mut cur = Some(scope_root);
+                let mut saw_fn = false;
+                while let Some(node) = cur {
+                    if node.is_function(compiler) {
+                        saw_fn = true;
+                        assert!(
+                            dry_fns.contains(&node),
+                            "CLOSURE_RS_IOL_DRY_RUN=verify: full run split inside function {} \
+                             not predicted by dry run",
+                            node.to_string(compiler)
+                        );
+                    }
+                    let parent = node.get_parent(compiler);
+                    if let Some(p) = parent
+                        && p.is_script(compiler)
+                    {
+                        if !dry_non_script {
+                            assert!(
+                                dry_stmts.contains(&node),
+                                "CLOSURE_RS_IOL_DRY_RUN=verify: full run split inside statement {} \
+                                 not predicted by dry run",
+                                node.to_string(compiler)
+                            );
+                        }
+                        break;
+                    }
+                    cur = parent;
+                }
+                if !saw_fn {
+                    assert!(
+                        dry_script_level,
+                        "CLOSURE_RS_IOL_DRY_RUN=verify: full run had script-level split not \
+                         predicted by dry run"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1033,17 +1509,27 @@ impl InlineObjectLiterals {
         candidates: Option<CandidateNames>,
         use_cache: bool,
         dry_run: bool,
+        order_free: bool,
+        early_stop_on_split: bool,
     ) -> InliningBehavior {
         InliningBehavior {
             candidates,
             use_cache,
             dry_run,
+            order_free,
+            early_stop_on_split,
             found_split: false,
             referenced_scopes: LookupSet::default(),
             safe_name_id_supplier: self.safe_name_id_supplier.clone(),
             stale_vars: LookupSet::default(),
             last_scope_enclosing_fn: None,
             fn_stack: Vec::new(),
+            split_fns: LookupSet::default(),
+            split_statements: LookupSet::default(),
+            has_script_level_split: false,
+            saw_non_script_split: false,
+            has_splitting_global_hoisted: false,
+            verify_split_scopes: Vec::new(),
             verify_regions: Vec::new(),
             deferred_skips: 0,
             verified_skips: 0,
@@ -1068,9 +1554,16 @@ struct ActiveFnFrame {
 struct InliningBehavior {
     candidates: Option<CandidateNames>,
     use_cache: bool,
-    /// Rust-only (performance divergence): look for an object to split without splitting it
+    /// Rust-only (performance divergence): look for objects to split without mutating the AST
     /// (see `InlineObjectLiterals::process`).
     dry_run: bool,
+    /// Rust-only (performance divergence): whether `ReferenceCollector::order_free_global_functions`
+    /// is enabled for this traversal (uses `dry_run_names` instead of `to_resolve`).
+    order_free: bool,
+    /// Rust-only (performance divergence): in an order-free dry run that only tests whether ANY
+    /// remaining statement splits, skip all remaining statements/functions once `found_split` is
+    /// set (without caching any incomplete functions as clean).
+    early_stop_on_split: bool,
     /// Whether an object was split (or, in a dry run, found splittable).
     found_split: bool,
     referenced_scopes: LookupSet<NodeId>,
@@ -1086,6 +1579,16 @@ struct InliningBehavior {
     /// Rust-only (performance divergence): stack of currently active functions (global, class
     /// member, and nested) used to populate `clean_fns` and `clean_local_fns`.
     fn_stack: Vec<ActiveFnFrame>,
+    /// Rust-only (performance divergence): enclosing functions and top-level statements that
+    /// actually split during a complete dry run, used to narrow the subsequent mutating pass.
+    split_fns: LookupSet<NodeId>,
+    split_statements: LookupSet<NodeId>,
+    has_script_level_split: bool,
+    saw_non_script_split: bool,
+    has_splitting_global_hoisted: bool,
+    /// Rust-only: under `CLOSURE_RS_IOL_DRY_RUN=verify`, records splitting scope roots of the full
+    /// run to assert they are covered by the dry run's predictions.
+    verify_split_scopes: Vec<NodeId>,
     /// Rust-only: the nodes a verify mode had traversed instead of skipped (`verify_skip`), with
     /// the pending hoisted functions their skip deferred, innermost last.
     verify_regions: Vec<(NodeId, Vec<NodeId>)>,
@@ -1106,7 +1609,14 @@ impl Behavior for InliningBehavior {
         true
     }
 
+    fn can_skip_entire_function_subtree(&self, _fn_node: NodeId) -> bool {
+        self.early_stop_on_split && self.found_split
+    }
+
     fn can_skip_function_with_no_needed_names(&self, _ast: &Ast, fn_node: NodeId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return true;
+        }
         self.candidates
             .as_ref()
             .is_some_and(|names| !names.candidate_fns.contains(&fn_node))
@@ -1117,11 +1627,13 @@ impl Behavior for InliningBehavior {
         compiler: &mut AbstractCompiler,
         fn_node: NodeId,
     ) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return true;
+        }
         if self
             .candidates
             .as_ref()
             .is_some_and(|names| !names.candidate_fns.contains(&fn_node))
-            || (self.dry_run && self.found_split)
         {
             return true;
         }
@@ -1174,10 +1686,6 @@ impl Behavior for InliningBehavior {
         if !deferred.is_empty() {
             self.deferred_skips += 1;
         }
-        // Once the dry run found a split it skips everything: those skips claim nothing.
-        if self.dry_run && self.found_split {
-            return false;
-        }
         let verify = (!deferred.is_empty() && *DEFER_HOISTED == DeferMode::Verify)
             || (n.is_function(compiler) && *CLASS_MEMBERS_MODE == ClassMembersMode::Verify)
             || (!n.is_function(compiler) && *STATEMENTS_MODE == StatementsMode::Verify);
@@ -1199,6 +1707,9 @@ impl Behavior for InliningBehavior {
     }
 
     fn can_skip_top_level_statement(&self, _ast: &Ast, n: NodeId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return true;
+        }
         let mode = *STATEMENTS_MODE;
         mode != StatementsMode::Off
             && self
@@ -1213,7 +1724,7 @@ impl Behavior for InliningBehavior {
         n: NodeId,
         parent: Option<NodeId>,
     ) {
-        if !self.use_cache {
+        if !self.use_cache || (self.early_stop_on_split && self.found_split) {
             return;
         }
         if n.is_function(t) {
@@ -1278,9 +1789,12 @@ impl Behavior for InliningBehavior {
     }
 
     fn needs_name(&self, ast: &Ast, node: NodeId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return false;
+        }
         let name = node.get_string_ref(ast);
         self.candidates.as_ref().is_none_or(|names| {
-            let resolved = if self.dry_run {
+            let resolved = if self.order_free {
                 &names.dry_run_names
             } else {
                 &names.to_resolve
@@ -1290,6 +1804,9 @@ impl Behavior for InliningBehavior {
     }
 
     fn needs_variable(&mut self, compiler: &AbstractCompiler, var: VarId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return false;
+        }
         if var.is_global(compiler) || var.is_extern(compiler) {
             return false;
         }
@@ -1329,6 +1846,9 @@ impl Behavior for InliningBehavior {
 
     // port: InlineObjectLiterals.InliningBehavior#afterExitScope
     fn after_exit_scope(&mut self, t: &mut NodeTraversal<'_>, reference_map: &dyn ReferenceMap) {
+        if self.early_stop_on_split && self.found_split {
+            return;
+        }
         let scope_root = t.get_scope_root().unwrap();
         let mut did_split_here = false;
         if self.referenced_scopes.contains(&scope_root) {
@@ -1404,6 +1924,9 @@ impl Behavior for InliningBehavior {
             }
         }
         if did_split_here {
+            if self.dry_run || *DRY_RUN_MODE == DryRunMode::Verify {
+                self.record_split_location(&t.get_compiler().ast, scope_root);
+            }
             for frame in &mut self.fn_stack {
                 frame.did_split = true;
             }
@@ -1411,7 +1934,7 @@ impl Behavior for InliningBehavior {
         if let Some(frame) = self.fn_stack.pop_if(|frame| frame.fn_node == scope_root)
             && self.use_cache
             && !frame.did_split
-            && !(self.dry_run && self.found_split)
+            && !(self.early_stop_on_split && self.found_split)
         {
             let is_candidate_fn = self
                 .candidates
@@ -1441,6 +1964,45 @@ impl Behavior for InliningBehavior {
 }
 
 impl InliningBehavior {
+    /// Rust-only: records enclosing functions, top-level statement, and hoisted-global status of a
+    /// scope that splits an object literal.
+    fn record_split_location(&mut self, ast: &Ast, scope_root: NodeId) {
+        if !self.dry_run {
+            self.verify_split_scopes.push(scope_root);
+        }
+        let mut cur = Some(scope_root);
+        let mut saw_fn = false;
+        let mut saw_script_stmt = false;
+        while let Some(node) = cur {
+            if node.is_function(ast) {
+                saw_fn = true;
+                if self.dry_run {
+                    self.split_fns.insert(node);
+                }
+            }
+            let parent = node.get_parent(ast);
+            if let Some(p) = parent
+                && p.is_script(ast)
+            {
+                saw_script_stmt = true;
+                if self.dry_run {
+                    self.split_statements.insert(node);
+                }
+                if node.is_function(ast) && NodeUtil::is_hoisted_function_declaration(ast, node) {
+                    self.has_splitting_global_hoisted = true;
+                }
+                break;
+            }
+            cur = parent;
+        }
+        if !saw_fn {
+            self.has_script_level_split = true;
+        }
+        if !saw_script_stmt {
+            self.saw_non_script_split = true;
+        }
+    }
+
     /// Rust-only: see `DEBUG_COUNTS`.
     fn print_debug_counts(&self, run: &str) {
         if *DEBUG_COUNTS {
