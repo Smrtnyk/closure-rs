@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 
 // Rust-only (performance divergence): Java passes the same string literal for punctuation.
 // Borrow the UTF-16 token across printer and cost-estimator calls.
+#[inline]
 pub(crate) fn ascii_token(c: u8) -> &'static JsString {
     static TOKENS: [OnceLock<JsString>; 128] = [const { OnceLock::new() }; 128];
     TOKENS[c as usize].get_or_init(|| JsString::from_slice(&[u16::from(c)]))
@@ -160,18 +161,22 @@ pub trait CodeConsumer {
     /// Starts the source mapping for the given
     /// node at the current position.
     // port: CodeConsumer#startSourceMapping
+    #[inline]
     fn start_source_mapping(&mut self, _ast: &Ast, _node: NodeId) {}
     /// Finishes the source mapping for the given
     /// node at the current position.
     // port: CodeConsumer#endSourceMapping
+    #[inline]
     fn end_source_mapping(&mut self, _ast: &Ast, _node: NodeId) {}
     /// Indicates to the CodeConsumer that this Node might carry licensing information, and allows the
     /// code consumer to manage licenses as it sees fit.
     // port: CodeConsumer#trackLicenses
+    #[inline]
     fn track_licenses(&mut self, _ast: &Ast, _node: NodeId) {}
     /// Provides a means of interrupting the CodeGenerator. Derived classes should return false to stop
     /// further processing.
     // port: CodeConsumer#continueProcessing
+    #[inline]
     fn continue_processing(&self) -> bool {
         true
     }
@@ -184,6 +189,7 @@ pub trait CodeConsumer {
     /// <p>Clients should use this method rather than {@link #append()}. It sanitizes the input to
     /// {@link #append()}.
     // port: CodeConsumer#add
+    #[inline]
     fn add(&mut self, newcode: &JsString) {
         self.maybe_end_statement();
         if newcode.is_empty() {
@@ -193,7 +199,7 @@ pub trait CodeConsumer {
         if (is_word_char(c) || c == b'\\' as u16) && is_word_char(self.get_last_char()) {
             // need space to separate. This is not pretty printing.
             // For example: "return foo;"
-            self.append(ascii_token(b' '));
+            self.append_ascii(" ");
         } else if c == b'/' as u16
             && (self.get_last_char() == b'/' as u16 || self.get_last_char() == b'<' as u16)
         {
@@ -202,7 +208,7 @@ pub trait CodeConsumer {
             // REGEXP DIV REGEXP
             // is valid and should print like
             // / // / /
-            self.append(ascii_token(b' '));
+            self.append_ascii(" ");
         } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(self.get_last_char()) {
             self.maybe_insert_space();
         }
@@ -246,8 +252,49 @@ pub trait CodeConsumer {
     /// characters should either be ignored or cause an {@link Exception}.
     // port: CodeConsumer#append
     fn append(&mut self, str: &JsString);
+    /// Rust-only (performance divergence): zero-allocation UTF-16 slice equivalent of `append`,
+    /// avoiding temporary `JsString` allocations for escaped string literals.
+    #[inline]
+    fn append_units(&mut self, units: &[u16]) {
+        self.append(&JsString::from_slice(units));
+    }
+    /// Rust-only (performance divergence): zero-allocation UTF-16 slice equivalent of `add`.
+    #[inline]
+    fn add_units(&mut self, units: &[u16]) {
+        self.maybe_end_statement();
+        if units.is_empty() {
+            return;
+        }
+        let c = units[0];
+        let last = self.get_last_char();
+        if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
+            self.append_ascii(" ");
+        } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
+            self.append_ascii(" ");
+        } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
+            self.maybe_insert_space();
+        }
+        if !units.contains(&(b'\n' as u16)) {
+            self.append_units(units);
+            return;
+        }
+        let mut start = 0;
+        for (i, &u) in units.iter().enumerate() {
+            if u == b'\n' as u16 {
+                if i > start {
+                    self.append_units(&units[start..i]);
+                }
+                self.start_new_line();
+                start = i + 1;
+            }
+        }
+        if start < units.len() {
+            self.append_units(&units[start..]);
+        }
+    }
     /// Rust-only (performance divergence): zero-allocation ASCII equivalent of `append`, avoiding
     /// temporary `JsString` heap allocations for keywords, operators, and formatted numbers.
+    #[inline]
     fn append_ascii(&mut self, s: &str) {
         match s.as_bytes() {
             [] => {}
@@ -262,6 +309,7 @@ pub trait CodeConsumer {
         }
     }
     /// Rust-only (performance divergence): zero-allocation ASCII equivalent of `add`.
+    #[inline]
     fn add_ascii(&mut self, newcode: &str) {
         self.maybe_end_statement();
         let bytes = newcode.as_bytes();
@@ -300,6 +348,7 @@ pub trait CodeConsumer {
     /// not override `add_constant` (such as `CodePrinter`) can override this to route straight to
     /// `add_ascii`; consumers that override `add_constant` (such as `InlineCostEstimator`) still
     /// dispatch through `add_constant`.
+    #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
         match newcode.as_bytes() {
             [c] if c.is_ascii() => self.add_constant(ascii_token(*c)),
@@ -313,33 +362,42 @@ pub trait CodeConsumer {
         }
     }
     // port: CodeConsumer#addIdentifier
+    #[inline]
     fn add_identifier(&mut self, identifier: &JsString) {
         self.add(identifier);
     }
     // port: CodeConsumer#appendBlockStart
+    #[inline]
     fn append_block_start(&mut self) {
-        self.append(ascii_token(b'{'));
+        self.append_ascii("{");
     }
     // port: CodeConsumer#appendBlockEnd
+    #[inline]
     fn append_block_end(&mut self) {
-        self.append(ascii_token(b'}'));
+        self.append_ascii("}");
     }
     // port: CodeConsumer#startNewLine
+    #[inline]
     fn start_new_line(&mut self) {}
     // port: CodeConsumer#maybeLineBreak
+    #[inline]
     fn maybe_line_break(&mut self) {
         self.maybe_cut_line();
     }
     // port: CodeConsumer#maybeCutLine
+    #[inline]
     fn maybe_cut_line(&mut self) {}
     // port: CodeConsumer#endLine
+    #[inline]
     fn end_line(&mut self) {}
     // port: CodeConsumer#notePreferredLineBreak
+    #[inline]
     fn note_preferred_line_break(&mut self) {}
     // port: CodeConsumer#beginBlock
+    #[inline]
     fn begin_block(&mut self) {
         if self.state().statement_needs_ended {
-            self.append(ascii_token(b';'));
+            self.append_ascii(";");
             self.maybe_line_break();
         }
         self.append_block_start();
@@ -347,10 +405,12 @@ pub trait CodeConsumer {
         self.state_mut().statement_needs_ended = false;
     }
     // port: CodeConsumer#endBlock()
+    #[inline]
     fn end_block(&mut self) {
         self.end_block_with_end_line(false);
     }
     // port: CodeConsumer#endBlock(boolean)
+    #[inline]
     fn end_block_with_end_line(&mut self, should_end_line: bool) {
         self.append_block_end();
         if should_end_line {
@@ -359,27 +419,31 @@ pub trait CodeConsumer {
         self.state_mut().statement_needs_ended = false;
     }
     // port: CodeConsumer#listSeparator
+    #[inline]
     fn list_separator(&mut self) {
-        self.add(ascii_token(b','));
+        self.add_ascii(",");
         self.maybe_line_break();
     }
     // port: CodeConsumer#optionalListSeparator
+    #[inline]
     fn optional_list_separator(&mut self) {}
     /// Indicates the end of a statement and a ';' may need to be added. But we don't add it now, in
     /// case we're at the end of a block (in which case we don't have to add the ';'). See
     /// maybeEndStatement()
     // port: CodeConsumer#endStatement(boolean)
+    #[inline]
     fn end_statement(&mut self, has_trailing_comment_on_same_line: bool) {
         self.end_statement_with_semicolon(false, has_trailing_comment_on_same_line);
     }
     // port: CodeConsumer#endStatement(boolean,boolean)
+    #[inline]
     fn end_statement_with_semicolon(
         &mut self,
         need_semi_colon: bool,
         has_trailing_comment_on_same_line: bool,
     ) {
         if need_semi_colon {
-            self.append(ascii_token(b';'));
+            self.append_ascii(";");
             if !has_trailing_comment_on_same_line {
                 self.maybe_line_break();
             }
@@ -391,10 +455,11 @@ pub trait CodeConsumer {
     /// This is to be called when we're in a statement. If the prev statement
     /// needs to be ended, add a ';'.
     // port: CodeConsumer#maybeEndStatement
+    #[inline]
     fn maybe_end_statement(&mut self) {
         // Add a ';' if we need to.
         if self.state().statement_needs_ended {
-            self.append(ascii_token(b';'));
+            self.append_ascii(";");
             self.maybe_line_break();
             self.end_line();
             self.state_mut().statement_needs_ended = false;
@@ -402,6 +467,7 @@ pub trait CodeConsumer {
         self.state_mut().statement_started = true;
     }
     // port: CodeConsumer#endFunction
+    #[inline]
     fn end_function(&mut self, statement_context: bool) {
         self.state_mut().saw_function = true;
         if statement_context {
@@ -409,18 +475,22 @@ pub trait CodeConsumer {
         }
     }
     // port: CodeConsumer#endClass
+    #[inline]
     fn end_class(&mut self, statement_context: bool) {
         if statement_context {
             self.end_line();
         }
     }
     // port: CodeConsumer#beginCaseBody
+    #[inline]
     fn begin_case_body(&mut self) {
-        self.append(ascii_token(b':'));
+        self.append_ascii(":");
     }
     // port: CodeConsumer#endCaseBody
+    #[inline]
     fn end_case_body(&mut self) {}
     // port: CodeConsumer#beginTemplateLit
+    #[inline]
     fn begin_template_lit(&mut self) {
         check_state!(self.state().template_lit_depth == self.state().template_lit_sub_depth);
         self.maybe_end_statement();
@@ -428,6 +498,7 @@ pub trait CodeConsumer {
         self.state_mut().template_lit_depth += 1;
     }
     // port: CodeConsumer#beginTemplateLitSub
+    #[inline]
     fn begin_template_lit_sub(&mut self) {
         // This method pair exists because '$' behaves differently inside template literals. We want to
         // append it without sanitizing in the generic way {@link #add()} would.
@@ -436,6 +507,7 @@ pub trait CodeConsumer {
         self.state_mut().template_lit_sub_depth += 1;
     }
     // port: CodeConsumer#endTemplateLitSub
+    #[inline]
     fn end_template_lit_sub(&mut self) {
         // This method pair exists because '$' behaves differently inside template literals. We want to
         // append it without sanitizing in the generic way {@link #add()} would.
@@ -445,6 +517,7 @@ pub trait CodeConsumer {
         self.state_mut().template_lit_sub_depth -= 1;
     }
     // port: CodeConsumer#endTemplateLit
+    #[inline]
     fn end_template_lit(&mut self) {
         check_state!(self.state().template_lit_depth > 0);
         check_state!(self.is_in_template_literal());
@@ -452,11 +525,13 @@ pub trait CodeConsumer {
         self.state_mut().template_lit_depth -= 1;
     }
     // port: CodeConsumer#isInTemplateLiteral
+    #[inline]
     fn is_in_template_literal(&self) -> bool {
         // We're inside a template literal but not a substitution within that literal.
         self.state().template_lit_depth == self.state().template_lit_sub_depth + 1
     }
     // port: CodeConsumer#appendOp
+    #[inline]
     fn append_op(&mut self, op: &str, _bin_op: bool) {
         if op.is_ascii() {
             self.append_ascii(op);
@@ -465,6 +540,7 @@ pub trait CodeConsumer {
         }
     }
     // port: CodeConsumer#addOp
+    #[inline]
     fn add_op(&mut self, op: &str, bin_op: bool) {
         self.maybe_end_statement();
         let first = match op.as_bytes().first() {
@@ -500,6 +576,7 @@ pub trait CodeConsumer {
         }
     }
     // port: CodeConsumer#addNumber
+    #[inline]
     fn add_number(&mut self, x: f64, _ast: &Ast, _n: Option<NodeId>) {
         add_number(self, x);
     }
@@ -517,6 +594,7 @@ pub trait CodeConsumer {
         );
     }
     // port: CodeConsumer#addConstant
+    #[inline]
     fn add_constant(&mut self, newcode: &JsString) {
         self.add(newcode);
     }
@@ -527,6 +605,7 @@ pub trait CodeConsumer {
     /// @param n node to process
     /// @return {@boolean true} if such expressions should be wrapped
     // port: CodeConsumer#shouldPreserveExtras
+    #[inline]
     fn should_preserve_extras(&self, _ast: &Ast, _n: NodeId) -> bool {
         false
     }
@@ -535,14 +614,17 @@ pub trait CodeConsumer {
     /// places as after a statement and before opening parentheses, or after the
     /// end of a if block before the start of an else block.
     // port: CodeConsumer#maybeInsertSpace
+    #[inline]
     fn maybe_insert_space(&mut self) {}
     /// @return Whether the a line break can be added after the specified BLOCK.
     // port: CodeConsumer#breakAfterBlockFor
+    #[inline]
     fn break_after_block_for(&self, _ast: &Ast, _n: NodeId, statement_context: bool) -> bool {
         statement_context
     }
     /// Called when we're at the end of a file.
     // port: CodeConsumer#endFile
+    #[inline]
     fn end_file(&mut self) {}
 }
 // port: CodeConsumer#addNumber
@@ -680,6 +762,7 @@ pub fn format_number(x: f64) -> String {
     }
 }
 // port: CodeConsumer#isWordChar
+#[inline]
 pub fn is_word_char(ch: u16) -> bool {
     if ch < 0x80 {
         matches!(

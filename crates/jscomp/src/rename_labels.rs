@@ -32,12 +32,17 @@ use crate::{
     abstract_compiler::AbstractCompiler,
     change_tracker::ChangeTracker,
     compiler_pass::CompilerPass,
+    convert_to_dotted_properties::{
+        QuickPassFastMode, collect_postorder_in_parallel, collect_split_postorder_units,
+        quick_pass_fast_mode,
+    },
     default_name_generator::DefaultNameGenerator,
     name_generator::NameGenerator,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
+    parallel_parse::{parallel_thread_count_for_chars, root_source_chars},
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_state,
     js_string::JsString,
@@ -84,10 +89,11 @@ impl RenameLabels {
     ) {
         // Do variable reference counting.
         let mut callback = ProcessLabels::new(self, self.mark_changes);
-        if *DIRECT_MODE != DirectMode::Off
+        let direct_mode = effective_direct_mode();
+        if direct_mode != DirectMode::Off
             && let Some(labels) = outermost_labels(compiler, root)
         {
-            if *DIRECT_MODE == DirectMode::Verify {
+            if direct_mode == DirectMode::Verify {
                 callback.expected_labels = Some((labels, 0));
                 NodeTraversal::traverse(compiler, root, &mut callback);
                 let (labels, next) = callback.expected_labels.as_ref().unwrap();
@@ -132,78 +138,212 @@ static DIRECT_MODE: std::sync::LazyLock<DirectMode> = std::sync::LazyLock::new(|
     }
 });
 
-/// At most this many outermost labels are put in order without a traversal.
-const MAX_DIRECT_LABELS: usize = 256;
+fn effective_direct_mode() -> DirectMode {
+    match (*DIRECT_MODE, quick_pass_fast_mode()) {
+        (DirectMode::Off, _) | (_, QuickPassFastMode::Off) => DirectMode::Off,
+        (DirectMode::Verify, _) | (_, QuickPassFastMode::Verify) => DirectMode::Verify,
+        (DirectMode::On, QuickPassFastMode::On) => DirectMode::On,
+    }
+}
 
-/// Rust-only (performance divergence): the LABELs under `root` without a LABEL above them, in the
-/// order Java's traversal reaches them, or `None` when there are more than `MAX_DIRECT_LABELS`.
-/// The traversal visits children in the order of the tree, except under CLASS_MEMBERS, whose
-/// computed keys it traverses first (`handle_class_members`).
-fn outermost_labels(compiler: &mut AbstractCompiler, root: NodeId) -> Option<Vec<NodeId>> {
-    let labels: Vec<NodeId> = compiler
+fn walk_outermost_labels(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+    match n.get_token(ast) {
+        Token::LABEL => {
+            out.push(n);
+        }
+        Token::CLASS_MEMBERS => {
+            // Exact `NodeTraversal::handle_class_members` order: computed keys first, then
+            // member values and other members.
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                    walk_outermost_labels(ast, c.get_first_child(ast).unwrap(), out);
+                }
+                child = next;
+            }
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                match c.get_token(ast) {
+                    Token::COMPUTED_PROP => {
+                        walk_outermost_labels(ast, c.get_last_child(ast).unwrap(), out);
+                    }
+                    Token::COMPUTED_FIELD_DEF => {
+                        if c.has_two_children(ast) {
+                            walk_outermost_labels(ast, c.get_last_child(ast).unwrap(), out);
+                        }
+                    }
+                    _ => walk_outermost_labels(ast, c, out),
+                }
+                child = next;
+            }
+        }
+        _ => {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                walk_outermost_labels(ast, c, out);
+                child = next;
+            }
+        }
+    }
+}
+
+/// Maximum outermost labels sorted via pruned ancestor DFS when falling back to
+/// `with_token_candidates(&[Token::LABEL])` (raised from 256 to 8192).
+const MAX_DIRECT_LABELS: usize = 8192;
+
+fn walk_pruned_outermost_labels(
+    ast: &Ast,
+    n: NodeId,
+    outermost: &LookupSet<NodeId>,
+    ancestors: &LookupSet<NodeId>,
+    out: &mut Vec<NodeId>,
+) {
+    if outermost.contains(&n) {
+        out.push(n);
+        return;
+    }
+    if !ancestors.contains(&n) {
+        return;
+    }
+    if n.is_class_members(ast) {
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                let key = c.get_first_child(ast).unwrap();
+                walk_pruned_outermost_labels(ast, key, outermost, ancestors, out);
+            }
+            child = next;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            match c.get_token(ast) {
+                Token::COMPUTED_PROP => {
+                    walk_pruned_outermost_labels(
+                        ast,
+                        c.get_last_child(ast).unwrap(),
+                        outermost,
+                        ancestors,
+                        out,
+                    );
+                }
+                Token::COMPUTED_FIELD_DEF => {
+                    if c.has_two_children(ast) {
+                        walk_pruned_outermost_labels(
+                            ast,
+                            c.get_last_child(ast).unwrap(),
+                            outermost,
+                            ancestors,
+                            out,
+                        );
+                    }
+                }
+                _ => walk_pruned_outermost_labels(ast, c, outermost, ancestors, out),
+            }
+            child = next;
+        }
+        return;
+    }
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        let next = c.get_next(ast);
+        walk_pruned_outermost_labels(ast, c, outermost, ancestors, out);
+        child = next;
+    }
+}
+
+fn outermost_labels_from_candidates(
+    compiler: &mut AbstractCompiler,
+    root: NodeId,
+) -> Option<Vec<NodeId>> {
+    compiler
         .ast
         .with_token_candidates(&[Token::LABEL], |ast, nodes| {
-            let mut labels = Vec::new();
+            let mut outermost = LookupSet::default();
             for &n in nodes {
                 if !n.is_label(ast) {
                     continue;
                 }
-                // Attached under `root`, with no LABEL above it.
-                let mut outermost = true;
+                let mut is_outermost = true;
                 let mut current = n.get_parent(ast);
                 let attached = loop {
                     match current {
                         None => break false,
                         Some(c) if c == root => break true,
                         Some(c) => {
-                            outermost &= !c.is_label(ast);
+                            if c.is_label(ast) {
+                                is_outermost = false;
+                            }
                             current = c.get_parent(ast);
                         }
                     }
                 };
-                if attached && outermost {
-                    labels.push(n);
+                if attached && is_outermost {
+                    outermost.insert(n);
+                    if outermost.len() > MAX_DIRECT_LABELS {
+                        return None;
+                    }
                 }
             }
-            labels
-        });
-    if labels.len() > MAX_DIRECT_LABELS {
+            if outermost.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut ancestors = LookupSet::default();
+            for &n in nodes {
+                if !outermost.contains(&n) {
+                    continue;
+                }
+                let mut cur = n.get_parent(ast);
+                while let Some(c) = cur {
+                    if !ancestors.insert(c) || c == root {
+                        break;
+                    }
+                    cur = c.get_parent(ast);
+                }
+            }
+            let mut ordered = Vec::with_capacity(outermost.len());
+            walk_pruned_outermost_labels(ast, root, &outermost, &ancestors, &mut ordered);
+            Some(ordered)
+        })
+}
+
+/// Rust-only (performance divergence): finds every `LABEL` under `root` without an enclosing
+/// `LABEL` in exact `NodeTraversal` order. Small subtrees walk `&Ast` directly; large roots
+/// parallelize across scripts/split-IIFEs when worker threads are available, or use
+/// `with_token_candidates(&[Token::LABEL])` (up to `MAX_DIRECT_LABELS = 8192`) + pruned ancestor
+/// DFS when running serially on a busy machine.
+fn outermost_labels(compiler: &mut AbstractCompiler, root: NodeId) -> Option<Vec<NodeId>> {
+    if root.is_label(&compiler.ast) {
         return None;
     }
-    let ast: &Ast = &compiler.ast;
-    // The traversal's order: by the position of each ancestor among its siblings, where a member
-    // of class members is ordered after every computed key unless the label is in its key.
-    const AFTER_KEYS: u32 = 1 << 31;
-    let mut keyed: Vec<(Vec<u32>, NodeId)> = labels
-        .into_iter()
-        .map(|label| {
-            let mut path = Vec::new();
-            let mut below = label;
-            let mut n = label;
-            while n != root {
-                let parent = n.get_parent(ast).unwrap();
-                let mut index = 0u32;
-                let mut sibling = parent.get_first_child(ast);
-                while sibling != Some(n) {
-                    index += 1;
-                    sibling = sibling.unwrap().get_next(ast);
+    let work_chars = root_source_chars(&compiler.ast, root);
+    if work_chars < 500_000 {
+        let mut labels = Vec::new();
+        walk_outermost_labels(&compiler.ast, root, &mut labels);
+        return Some(labels);
+    }
+    let units = collect_split_postorder_units(&compiler.ast, root, true);
+    let threads = parallel_thread_count_for_chars(units.len(), 4, work_chars, 250_000, 8);
+    if threads >= 2 {
+        let ast: &Ast = &compiler.ast;
+        let labels =
+            collect_postorder_in_parallel("closure-rename-labels", threads, &units, |item, out| {
+                if item.descend {
+                    walk_outermost_labels(ast, item.node, out);
                 }
-                if parent.is_class_members(ast)
-                    && !((n.is_computed_prop(ast) || n.is_computed_field_def(ast))
-                        && n.get_first_child(ast) == Some(below))
-                {
-                    index |= AFTER_KEYS;
-                }
-                path.push(index);
-                below = n;
-                n = parent;
-            }
-            path.reverse();
-            (path, label)
-        })
-        .collect();
-    keyed.sort();
-    Some(keyed.into_iter().map(|(_, label)| label).collect())
+            });
+        return Some(labels);
+    }
+    if let Some(labels) = outermost_labels_from_candidates(compiler, root) {
+        return Some(labels);
+    }
+    let mut labels = Vec::new();
+    walk_outermost_labels(&compiler.ast, root, &mut labels);
+    Some(labels)
 }
 
 impl Default for RenameLabels {

@@ -28,10 +28,16 @@
 //! `RewritePolyfills`.
 use crate::js::runtime_js_lib_manager::RuntimeJsLibManager;
 use crate::{
-    abstract_compiler::AbstractCompiler, compiler_pass::CompilerPass, node_util::NodeUtil,
+    abstract_compiler::AbstractCompiler,
+    compiler_pass::CompilerPass,
+    convert_to_dotted_properties::{QuickPassFastMode, quick_pass_fast_mode},
+    node_util::NodeUtil,
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::{
+    node::{Ast, NodeId},
+    token::Token,
+};
 use std::{
     cell::Cell,
     sync::{Arc, Mutex},
@@ -100,10 +106,32 @@ impl InjectTranspilationRuntimeLibraries {
         }
     }
 
-    /// `NodeUtil.visitPostOrder(root, this::checkForClassExtends, (unused) ->
-    /// !this.injectedClassExtendsLibraries)`.
-    // port: InjectTranspilationRuntimeLibraries#checkForClassExtends
-    fn check_for_class_extends(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+    fn has_class_extends_candidates(compiler: &mut AbstractCompiler, root: NodeId) -> bool {
+        compiler
+            .ast
+            .with_token_candidates(&[Token::CLASS], |ast, nodes| {
+                for &n in nodes {
+                    if !n.is_class(ast) {
+                        continue;
+                    }
+                    let superclass = n.get_second_child(ast).unwrap();
+                    if superclass.is_empty(ast) {
+                        continue;
+                    }
+                    // Verify `n` is attached under `root` (excludes detached nodes and externs).
+                    let mut cur = Some(n);
+                    while let Some(c) = cur {
+                        if c == root {
+                            return true;
+                        }
+                        cur = c.get_parent(ast);
+                    }
+                }
+                false
+            })
+    }
+
+    fn has_class_extends_legacy(&self, compiler: &mut AbstractCompiler, root: NodeId) -> bool {
         let injected = Cell::new(self.injected_class_extends_libraries);
         let found = Cell::new(false);
         NodeUtil::visit_post_order_with_predicate(
@@ -118,15 +146,45 @@ impl InjectTranspilationRuntimeLibraries {
             },
             &|_, _| !injected.get(),
         );
-        if found.get() {
+        found.get()
+    }
+
+    /// `NodeUtil.visitPostOrder(root, this::checkForClassExtends, (unused) ->
+    /// !this.injectedClassExtendsLibraries)`.
+    // port: InjectTranspilationRuntimeLibraries#checkForClassExtends
+    fn check_for_class_extends(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        used: FeatureSet,
+    ) {
+        if self.injected_class_extends_libraries {
+            return;
+        }
+        let mode = quick_pass_fast_mode();
+        let found = if mode == QuickPassFastMode::Off {
+            self.has_class_extends_legacy(compiler, root)
+        } else {
+            let fast = used.contains(Feature::CLASSES)
+                && Self::has_class_extends_candidates(compiler, root);
+            if mode == QuickPassFastMode::Verify {
+                let legacy = self.has_class_extends_legacy(compiler, root);
+                assert_eq!(
+                    fast, legacy,
+                    "CLOSURE_RS_QUICK_PASSES_FAST=verify: InjectTranspilationRuntimeLibraries class extends mismatch"
+                );
+            }
+            fast
+        };
+        if found {
             self.inject_lib_for_field(compiler, "$jscomp.construct");
             self.inject_lib_for_field(compiler, "$jscomp.inherits");
             // We must automatically generate the default constructor for descendent classes,
             // and those must call super(...arguments), so we end up injecting our own spread
             // expressions for such cases.
             self.inject_lib_for_field(compiler, "$jscomp.arrayFromIterable");
+            self.injected_class_extends_libraries = true;
         }
-        self.injected_class_extends_libraries = injected.get();
     }
 }
 
@@ -144,7 +202,7 @@ impl CompilerPass for InjectTranspilationRuntimeLibraries {
 
         // Check for references to class `extends` clauses
         if !output_features.contains(used) {
-            self.check_for_class_extends(compiler, root);
+            self.check_for_class_extends(compiler, root, used);
         }
 
         let must_be_compiled_away = used.without_set(output_features);
