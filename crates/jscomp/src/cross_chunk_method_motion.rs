@@ -21,15 +21,161 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::analyze_prototype_properties::{AnalyzePrototypeProperties, NameInfoId, Symbol};
 use crate::ast_factory::AstFactory;
+use crate::compiler_input::CompilerInput;
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;
 use crate::id_generator::IdGenerator;
 use crate::js_chunk::JSChunk;
 use crate::js_error::JSError;
 use crate::node_util::NodeUtil;
+use crate::parallel_parse;
+use crate::syntactic_scope_creator::SyntacticScopeCreator;
+use closure_rhino::fast_hash::LookupSet;
 use closure_rhino::js_string::JsString;
-use closure_rhino::node::NodeId;
+use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// Rust-only (performance divergence): controls fast read-only `&Ast` pre-scan in
+/// `CrossChunkMethodMotion` (`CLOSURE_RS_CCMM_PRESCAN=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CcmmPrescanMode {
+    On,
+    Off,
+    Verify,
+}
+
+static CCMM_PRESCAN_MODE: LazyLock<CcmmPrescanMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_CCMM_PRESCAN").as_deref() {
+            Ok("off") => CcmmPrescanMode::Off,
+            Ok("verify") => CcmmPrescanMode::Verify,
+            _ => CcmmPrescanMode::On,
+        },
+    );
+
+#[derive(Clone, Copy)]
+struct PrescanUnit {
+    first: NodeId,
+    count: u32,
+}
+
+const CCMM_SPLIT_CHARS: usize = 128_000;
+const CCMM_CHUNK_CHARS: usize = 64_000;
+const CCMM_PARALLEL_MIN_CHARS: usize = 750_000;
+
+#[inline]
+fn prescan_should_split(ast: &Ast, n: NodeId) -> bool {
+    if n.get_length(ast).max(0) as usize >= CCMM_SPLIT_CHARS {
+        return true;
+    }
+    if matches!(
+        n.get_token(ast),
+        Token::EXPR_RESULT
+            | Token::CALL
+            | Token::NOT
+            | Token::VOID
+            | Token::ASSIGN
+            | Token::VAR
+            | Token::LET
+            | Token::CONST
+    ) {
+        let mut c = n.get_first_child(ast);
+        while let Some(ch) = c {
+            if ch.get_length(ast).max(0) as usize >= CCMM_SPLIT_CHARS {
+                return true;
+            }
+            c = ch.get_next(ast);
+        }
+    }
+    false
+}
+
+fn push_prescan_siblings(
+    ast: &Ast,
+    first_child: Option<NodeId>,
+    depth: u8,
+    units: &mut Vec<PrescanUnit>,
+    node_is_candidate: &impl Fn(&Ast, NodeId) -> bool,
+) -> bool {
+    let mut chunk_first: Option<NodeId> = None;
+    let mut chunk_count: u32 = 0;
+    let mut chunk_chars: usize = 0;
+    let flush = |first: &mut Option<NodeId>,
+                 count: &mut u32,
+                 chars: &mut usize,
+                 units: &mut Vec<PrescanUnit>| {
+        if let Some(f) = first.take() {
+            units.push(PrescanUnit {
+                first: f,
+                count: *count,
+            });
+            *count = 0;
+            *chars = 0;
+        }
+    };
+    let mut cur = first_child;
+    while let Some(n) = cur {
+        let len = n.get_length(ast).max(0) as usize;
+        if depth < 8 && n.has_children(ast) && prescan_should_split(ast, n) {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_chars, units);
+            if node_is_candidate(ast, n) {
+                return true;
+            }
+            if push_prescan_siblings(
+                ast,
+                n.get_first_child(ast),
+                depth + 1,
+                units,
+                node_is_candidate,
+            ) {
+                return true;
+            }
+            cur = n.get_next(ast);
+            continue;
+        }
+        if len >= CCMM_CHUNK_CHARS {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_chars, units);
+            units.push(PrescanUnit { first: n, count: 1 });
+            cur = n.get_next(ast);
+            continue;
+        }
+        if chunk_first.is_some() && chunk_chars + len > CCMM_CHUNK_CHARS {
+            flush(&mut chunk_first, &mut chunk_count, &mut chunk_chars, units);
+        }
+        if chunk_first.is_none() {
+            chunk_first = Some(n);
+        }
+        chunk_count += 1;
+        chunk_chars += len.max(64);
+        cur = n.get_next(ast);
+    }
+    flush(&mut chunk_first, &mut chunk_count, &mut chunk_chars, units);
+    false
+}
+
+fn subtree_has_movable_method_candidate(
+    ast: &Ast,
+    start: NodeId,
+    node_is_candidate: &impl Fn(&Ast, NodeId) -> bool,
+) -> bool {
+    let mut stack = vec![start];
+    while let Some(n) = stack.pop() {
+        if node_is_candidate(ast, n) {
+            return true;
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            stack.push(c);
+            child = c.get_next(ast);
+        }
+    }
+    false
+}
 
 // Internal errors
 // port: CrossChunkMethodMotion#NULL_COMMON_CHUNK_ERROR
@@ -54,6 +200,8 @@ pub struct CrossChunkMethodMotion {
     analyzer: AnalyzePrototypeProperties,
     no_stub_functions: bool,
     ast_factory: AstFactory,
+    /// Rust-only (`CLOSURE_RS_CCMM_PRESCAN=verify`): tracks whether any method moved.
+    mutated: bool,
 }
 
 impl CrossChunkMethodMotion {
@@ -103,6 +251,7 @@ impl CrossChunkMethodMotion {
             analyzer,
             no_stub_functions,
             ast_factory: compiler.create_ast_factory(),
+            mutated: false,
         }
     }
 
@@ -245,6 +394,7 @@ impl CrossChunkMethodMotion {
             }
             let name = info.name.clone();
             let dest_parent = compiler.get_node_for_code_insertion(Some(deepest_common_chunk_ref));
+            self.mutated = true;
             if value_parent.is_member_function_def(compiler) {
                 self.move_prototype_object_literal_method_shorthand(
                     compiler,
@@ -638,6 +788,7 @@ impl CrossChunkMethodMotion {
 
             let destination_parent =
                 compiler.get_node_for_code_insertion(Some(deepest_common_chunk_ref));
+            self.mutated = true;
             let class_name_node = root_var.get_name_node(compiler).unwrap();
             if self.no_stub_functions {
                 self.move_class_instance_method_without_stub(
@@ -818,12 +969,233 @@ impl CrossChunkMethodMotion {
         }
         false
     }
+    /// Rust-only (performance divergence): fast read-only `&Ast` pre-scan verifying whether any
+    /// non-leaf chunk defines a global prototype method or global class instance method AND
+    /// verifying that `NULL_COMMON_CHUNK_ERROR` cannot fire (unique depth-0 root chunk and every
+    /// script belongs to a chunk). Returns `true` only when the pass is guaranteed to be a no-op.
+    fn can_skip_prescan(compiler: &mut AbstractCompiler, root: NodeId) -> bool {
+        if !root.is_root(compiler) {
+            return false;
+        }
+        let graph = compiler.get_chunk_graph().unwrap();
+        // Verify unique depth-0 root chunk so every pair of chunks has a non-null deepest common
+        // dependency (`NULL_COMMON_CHUNK_ERROR` can never fire).
+        if !graph
+            .replay_fields()
+            .chunks_by_depth
+            .first()
+            .is_some_and(|depth0| depth0.len() == 1)
+        {
+            return false;
+        }
+
+        let chunks = graph.get_all_chunks();
+        let populated: Vec<bool> = chunks.iter().map(|c| !c.get_inputs().is_empty()).collect();
+        let mut has_populated_dependent = vec![false; chunks.len()];
+        for (ci, c) in chunks.iter().enumerate() {
+            for (di, d) in chunks.iter().enumerate() {
+                if populated[di] && ci != di && graph.depends_on(d, c) {
+                    has_populated_dependent[ci] = true;
+                    break;
+                }
+            }
+        }
+
+        // Verify every script under `root` has a chunk (so no `None` chunk edge enters the symbol
+        // graph) and collect scripts in non-leaf chunks.
+        let mut non_leaf_scripts: Vec<NodeId> = Vec::new();
+        let mut non_leaf_chars = 0usize;
+        let mut script = root.get_first_child(compiler);
+        while let Some(s) = script {
+            if !s.is_script(compiler) {
+                return false;
+            }
+            let Some(input_id) = NodeUtil::get_input_id(compiler, s) else {
+                return false;
+            };
+            let Some(chunk) = compiler
+                .get_input(&input_id)
+                .and_then(CompilerInput::get_chunk)
+            else {
+                return false;
+            };
+            if has_populated_dependent[chunk.get_index() as usize] {
+                non_leaf_chars =
+                    non_leaf_chars.saturating_add(s.get_length(compiler).max(0) as usize);
+                non_leaf_scripts.push(s);
+            }
+            script = s.get_next(compiler);
+        }
+        if non_leaf_scripts.is_empty() {
+            return true;
+        }
+
+        // `AnalyzePrototypeProperties` traverses `root` only (not `externs`), so `root_var` can
+        // only be global if its spelling is declared in `root`'s global syntactic scope.
+        let mut scope_creator = SyntacticScopeCreator::new();
+        let global_scope = scope_creator.create_scope(compiler, root, None);
+        let symbols = global_scope.get_all_symbols(compiler);
+        if symbols.is_empty() {
+            return true;
+        }
+        let mut global_var_names: LookupSet<JsString> = LookupSet::with_capacity(symbols.len());
+        for var in symbols {
+            global_var_names.insert(var.get_name(compiler));
+        }
+
+        let ast: &Ast = compiler;
+        let node_is_candidate = |ast: &Ast, n: NodeId| -> bool {
+            match n.get_token(ast) {
+                Token::GETPROP => {
+                    if n.get_string_ref(ast) != "prototype" || !n.is_qualified_name(ast) {
+                        return false;
+                    }
+                    let root_name = NodeUtil::get_root_of_qualified_name(ast, n);
+                    if !root_name.is_name(ast)
+                        || !global_var_names.contains(root_name.get_string_ref(ast))
+                    {
+                        return false;
+                    }
+                    let Some(parent) = n.get_parent(ast) else {
+                        return false;
+                    };
+                    match parent.get_token(ast) {
+                        Token::GETPROP => {
+                            let Some(gp) = parent.get_parent(ast) else {
+                                return false;
+                            };
+                            let Some(ggp) = gp.get_parent(ast) else {
+                                return false;
+                            };
+                            NodeUtil::is_expr_assign(ast, ggp)
+                                && NodeUtil::is_name_decl_or_simple_assign_lhs(ast, parent, gp)
+                                && gp.get_second_child(ast).is_some_and(|v| v.is_function(ast))
+                        }
+                        Token::ASSIGN => {
+                            if parent.get_first_child(ast) != Some(n) {
+                                return false;
+                            }
+                            let Some(obj) = parent
+                                .get_second_child(ast)
+                                .filter(|o| o.is_object_lit(ast))
+                            else {
+                                return false;
+                            };
+                            let mut key = obj.get_first_child(ast);
+                            while let Some(k) = key {
+                                if !k.is_quoted_string_key(ast)
+                                    && !k.is_computed_prop(ast)
+                                    && !k.is_getter_def(ast)
+                                    && !k.is_setter_def(ast)
+                                    && k.get_first_child(ast).is_some_and(|v| v.is_function(ast))
+                                {
+                                    return true;
+                                }
+                                key = k.get_next(ast);
+                            }
+                            false
+                        }
+                        _ => false,
+                    }
+                }
+                Token::CLASS => {
+                    let Some(class_name) = NodeUtil::get_name_node(ast, n) else {
+                        return false;
+                    };
+                    if !class_name.is_name(ast)
+                        || !global_var_names.contains(class_name.get_string_ref(ast))
+                    {
+                        return false;
+                    }
+                    let Some(class_members) = n.get_last_child(ast) else {
+                        return false;
+                    };
+                    let mut member = class_members.get_first_child(ast);
+                    while let Some(m) = member {
+                        if m.is_member_function_def(ast)
+                            && !m.is_static_member(ast)
+                            && !NodeUtil::is_es6_constructor_member_function_def(ast, m)
+                        {
+                            return true;
+                        }
+                        member = m.get_next(ast);
+                    }
+                    false
+                }
+                _ => false,
+            }
+        };
+
+        if non_leaf_chars >= CCMM_PARALLEL_MIN_CHARS {
+            let mut work_units: Vec<PrescanUnit> = Vec::new();
+            for &s in &non_leaf_scripts {
+                let container = s
+                    .get_first_child(ast)
+                    .filter(|c| c.is_module_body(ast))
+                    .unwrap_or(s);
+                if push_prescan_siblings(
+                    ast,
+                    container.get_first_child(ast),
+                    0,
+                    &mut work_units,
+                    &node_is_candidate,
+                ) {
+                    return false;
+                }
+            }
+            let threads = parallel_parse::parallel_thread_count_for_chars(
+                work_units.len(),
+                4,
+                non_leaf_chars,
+                500_000,
+                8,
+            );
+            if threads >= 2 {
+                let found = AtomicBool::new(false);
+                let found_ref = &found;
+                parallel_parse::run_scoped_for_each(
+                    "ccmm-prescan",
+                    threads,
+                    &work_units,
+                    |_idx, &unit| {
+                        if found_ref.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut cur = Some(unit.first);
+                        for _ in 0..unit.count {
+                            let Some(start) = cur else {
+                                break;
+                            };
+                            if subtree_has_movable_method_candidate(ast, start, &node_is_candidate)
+                            {
+                                found_ref.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            if found_ref.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            cur = start.get_next(ast);
+                        }
+                    },
+                );
+                return !found.load(Ordering::Relaxed);
+            }
+        }
+
+        for &s in &non_leaf_scripts {
+            if subtree_has_movable_method_candidate(ast, s, &node_is_candidate) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl CompilerPass for CrossChunkMethodMotion {
     // port: CrossChunkMethodMotion#process
     fn process(&mut self, compiler: &mut AbstractCompiler, extern_root: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        self.mutated = false;
         // If there are < 2 chunks, then we will never move anything,
         // so we're done.
         // Rust-only (performance divergence): ignore empty chunks (such as the empty `$weak$`
@@ -836,9 +1208,24 @@ impl CompilerPass for CrossChunkMethodMotion {
             .filter(|chunk| !chunk.get_inputs().is_empty())
             .count();
         if graph.get_chunk_count() > 1 && populated_chunks > 1 {
+            let mode = *CCMM_PRESCAN_MODE;
+            let would_skip = mode != CcmmPrescanMode::Off && Self::can_skip_prescan(compiler, root);
+            if would_skip && mode != CcmmPrescanMode::Verify {
+                return;
+            }
+            let errors_before = compiler.get_errors().len();
+            let ids_before = self.id_generator(compiler).has_generated_any_ids();
             self.analyzer.process(compiler, extern_root, root);
             let all_name_info = self.analyzer.get_all_name_info();
             self.move_methods(compiler, all_name_info);
+            if mode == CcmmPrescanMode::Verify && would_skip {
+                assert!(
+                    !self.mutated
+                        && compiler.get_errors().len() == errors_before
+                        && self.id_generator(compiler).has_generated_any_ids() == ids_before,
+                    "CLOSURE_RS_CCMM_PRESCAN=verify: prescan skipped CCMM but pass had observable effects"
+                );
+            }
         }
     }
 }

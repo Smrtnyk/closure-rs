@@ -1402,9 +1402,9 @@ impl CompilerPass for ProcessDefines {
             if all_live.is_empty() {
                 skip_namespace_scan = true;
             } else if let Some(roots) = self.extract_define_watched_roots(compiler, &all_live) {
-                self.namespace = Some(Rc::new(RefCell::new(GlobalNamespace::new_filtered_roots(
-                    compiler, externs, root, roots,
-                ))));
+                self.namespace = Some(Rc::new(RefCell::new(
+                    GlobalNamespace::new_filtered_roots_for_defines(compiler, externs, root, roots),
+                )));
                 skip_valid_expr_table = true;
             } else {
                 self.init_namespace(compiler, externs, root);

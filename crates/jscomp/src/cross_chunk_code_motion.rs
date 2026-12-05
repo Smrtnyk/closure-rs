@@ -50,17 +50,21 @@
 //! reads it from the compiler (DESIGN section 6: a pass never stores the compiler).
 
 use crate::abstract_compiler::AbstractCompiler;
+use crate::compiler_input::CompilerInput;
 use crate::compiler_pass::CompilerPass;
-use crate::cross_chunk_reference_collector::{CrossChunkReferenceCollector, TopLevelStatement};
+use crate::cross_chunk_reference_collector::{
+    CccmFastMode, CrossChunkReferenceCollector, FastCrossChunkCollector, can_move_value_optimistic,
+    cccm_fast_mode, extract_declaration_draft, has_instanceof_rhs_in_set,
+};
 use crate::diagnostic::log_file::LogFile;
 use crate::js_chunk::JSChunk;
 use crate::js_chunk_graph::{BitSet, JSChunkGraph};
 use crate::node_util::NodeUtil;
-use crate::reference::Reference;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use crate::var::VarId;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::ir::IR;
+use closure_rhino::js_string::JsString;
 use closure_rhino::node::NodeId;
 use closure_rhino::token::Token;
 use closure_rhino::{check_not_null, check_state};
@@ -69,6 +73,113 @@ use std::collections::VecDeque;
 type GlobalSymbolId = usize;
 type DsgId = usize;
 type StatementId = usize;
+
+/// Rust-only (performance divergence): abstracts over full `CrossChunkReferenceCollector` and
+/// `FastCrossChunkCollector` so `CrossChunkCodeMotion` runs the exact same graph/move logic on
+/// either source.
+#[derive(Clone, Copy)]
+enum CccmSource<'a, 'b> {
+    Full(&'b CrossChunkReferenceCollector<'a>),
+    Fast(&'b FastCrossChunkCollector),
+}
+
+impl CccmSource<'_, '_> {
+    #[inline]
+    fn statement_count(&self) -> usize {
+        match self {
+            Self::Full(c) => c.get_top_level_statements().len(),
+            Self::Fast(c) => c.top_level_statements.len(),
+        }
+    }
+
+    fn declaration_count(&self) -> usize {
+        match self {
+            Self::Full(c) => c
+                .get_top_level_statements()
+                .iter()
+                .filter(|s| s.is_declaration_statement())
+                .count(),
+            Self::Fast(c) => c
+                .top_level_statements
+                .iter()
+                .filter(|s| s.declared_var.is_some())
+                .count(),
+        }
+    }
+
+    #[inline]
+    fn is_declaration_statement(&self, id: StatementId) -> bool {
+        match self {
+            Self::Full(c) => c.get_top_level_statements()[id].is_declaration_statement(),
+            Self::Fast(c) => c.top_level_statements[id].declared_var.is_some(),
+        }
+    }
+
+    #[inline]
+    fn statement_node(&self, id: StatementId) -> NodeId {
+        match self {
+            Self::Full(c) => c.get_top_level_statements()[id].get_statement_node(),
+            Self::Fast(c) => c.top_level_statements[id].statement_node,
+        }
+    }
+
+    #[inline]
+    fn statement_order(&self, id: StatementId) -> i32 {
+        match self {
+            Self::Full(c) => c.get_top_level_statements()[id].get_original_order(),
+            Self::Fast(c) => c.top_level_statements[id].original_order,
+        }
+    }
+
+    #[inline]
+    fn statement_chunk(&self, id: StatementId) -> &JSChunk {
+        match self {
+            Self::Full(c) => c.get_top_level_statements()[id].get_chunk().unwrap(),
+            Self::Fast(c) => &c.top_level_statements[id].chunk,
+        }
+    }
+
+    #[inline]
+    fn declared_var(&self, compiler: &mut AbstractCompiler, id: StatementId) -> VarId {
+        match self {
+            Self::Full(c) => c.get_top_level_statements()[id]
+                .get_declared_name_reference()
+                .get_symbol(compiler)
+                .unwrap(),
+            Self::Fast(c) => c.top_level_statements[id].declared_var.unwrap(),
+        }
+    }
+
+    #[inline]
+    fn is_movable_declaration(&self, compiler: &mut AbstractCompiler, id: StatementId) -> bool {
+        match self {
+            Self::Full(c) => c.get_top_level_statements()[id].is_movable_declaration(compiler, c),
+            Self::Fast(c) => c.is_movable_declaration(compiler, id),
+        }
+    }
+
+    #[inline]
+    fn for_each_non_declaration_ref(
+        &self,
+        compiler: &mut AbstractCompiler,
+        id: StatementId,
+        mut f: impl FnMut(&mut AbstractCompiler, NodeId, VarId),
+    ) {
+        match self {
+            Self::Full(c) => {
+                for r in c.get_top_level_statements()[id].get_non_declaration_references() {
+                    let sym = r.get_symbol(compiler).unwrap();
+                    f(compiler, r.get_node(), sym);
+                }
+            }
+            Self::Fast(c) => {
+                for &(node, sym) in &c.top_level_statements[id].non_declaration_refs {
+                    f(compiler, node, sym);
+                }
+            }
+        }
+    }
+}
 
 pub struct CrossChunkCodeMotion {
     // Allocated & cleaned up by process()
@@ -79,6 +190,10 @@ pub struct CrossChunkCodeMotion {
     chunk_insertion_point_map: IndexMap<JSChunk, NodeId>,
 
     parent_chunk_can_see_symbols_declared_in_children: bool,
+
+    /// Rust-only (`CLOSURE_RS_CCCM_FAST=verify`): tracks whether any statement moved or instanceof
+    /// guard was added during `process`.
+    mutated: bool,
 }
 
 impl CrossChunkCodeMotion {
@@ -89,6 +204,7 @@ impl CrossChunkCodeMotion {
             cccm_log: None,
             chunk_insertion_point_map: IndexMap::<_, _>::default(),
             parent_chunk_can_see_symbols_declared_in_children,
+            mutated: false,
         }
     }
 
@@ -114,7 +230,7 @@ impl CrossChunkCodeMotion {
                 if !arena.declarations_cover_chunk(Self::graph(compiler), global_symbol, &chunk) {
                     self.add_guard_to_instanceof_reference(
                         compiler,
-                        instanceof_reference.get_reference().get_node(),
+                        instanceof_reference.get_reference_node(),
                     );
                 }
             }
@@ -128,7 +244,7 @@ impl CrossChunkCodeMotion {
         &mut self,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
         global_symbols: &VecDeque<GlobalSymbolId>,
     ) {
         for global_symbol_cycle in
@@ -145,7 +261,7 @@ impl CrossChunkCodeMotion {
         &mut self,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
         cycle: &GlobalSymbolCycle,
     ) {
         for &symbol in &cycle.symbols {
@@ -200,6 +316,7 @@ impl CrossChunkCodeMotion {
         and.srcref_tree_if_missing(compiler, instanceof_node);
         tmp.replace_with(compiler, and);
         compiler.report_change_to_enclosing_scope(and);
+        self.mutated = true;
     }
 
     // port: CrossChunkCodeMotion.DeclarationStatementGroupCycle#moveToPreferredChunk
@@ -207,7 +324,7 @@ impl CrossChunkCodeMotion {
         &mut self,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
         dsg_cycle: &DeclarationStatementGroupCycle,
         chunks_with_immovable_references: &BitSet,
     ) {
@@ -250,7 +367,7 @@ impl CrossChunkCodeMotion {
         &mut self,
         compiler: &mut AbstractCompiler,
         arena: &GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
         dsg_cycle: &DeclarationStatementGroupCycle,
         preferred_chunk: &JSChunk,
     ) {
@@ -265,8 +382,7 @@ impl CrossChunkCodeMotion {
         };
         let statements_last_first = dsg_cycle.get_statements_last_first(arena, collector);
         for statement in statements_last_first {
-            let statement_node =
-                collector.get_top_level_statements()[statement].get_statement_node();
+            let statement_node = collector.statement_node(statement);
             // Remove it
             compiler.report_change_to_enclosing_scope(statement_node);
             let original_script = NodeUtil::get_enclosing_script(compiler, statement_node).unwrap();
@@ -278,6 +394,7 @@ impl CrossChunkCodeMotion {
             let features = NodeUtil::get_feature_set_of_script(compiler, original_script).unwrap();
             NodeUtil::add_features_to_script(compiler, dest_parent, features);
             compiler.report_change_to_enclosing_scope(statement_node);
+            self.mutated = true;
         }
     }
 
@@ -410,12 +527,145 @@ impl CrossChunkCodeMotion {
                 .unwrap()
                 .is_equivalent_to(compiler, reference)
     }
+    /// Rust-only (performance divergence): fast top-level scan of `root` checking whether any
+    /// non-exported global has a potentially movable declaration statement group in a non-leaf
+    /// chunk or an uncovered `instanceof` RHS requiring a guard. Returns `true` only when the
+    /// entire pass is guaranteed to be a no-op.
+    fn can_skip_fast(&self, compiler: &mut AbstractCompiler, root: NodeId) -> bool {
+        if !root.is_root(compiler) {
+            return false;
+        }
+        let mut scope_creator = SyntacticScopeCreator::new();
+        let global_scope = scope_creator.create_scope(compiler, root, None);
+        let symbols = global_scope.get_all_symbols(compiler);
+        let mut non_exported_globals: LookupSet<JsString> = LookupSet::with_capacity(symbols.len());
+        let mut non_exported_list: Vec<JsString> = Vec::with_capacity(symbols.len());
+        for var in symbols {
+            let name = var.get_name(compiler);
+            if !compiler
+                .get_coding_convention()
+                .is_exported(&name, /* local= */ false)
+                && non_exported_globals.insert(name.clone())
+            {
+                non_exported_list.push(name);
+            }
+        }
+        if non_exported_list.is_empty() {
+            return true;
+        }
+
+        let graph = Self::graph(compiler);
+        let chunks = graph.get_all_chunks();
+        let n_chunks = chunks.len();
+        let populated: Vec<bool> = chunks.iter().map(|c| !c.get_inputs().is_empty()).collect();
+        let mut has_populated_dependent = vec![false; n_chunks];
+        let mut covers_all_populated = vec![false; n_chunks];
+        for (ci, c) in chunks.iter().enumerate() {
+            let mut covers = true;
+            for (di, d) in chunks.iter().enumerate() {
+                if !populated[di] {
+                    continue;
+                }
+                if ci != di && graph.depends_on(d, c) {
+                    has_populated_dependent[ci] = true;
+                }
+                if ci != di && !graph.depends_on(d, c) {
+                    covers = false;
+                }
+            }
+            covers_all_populated[ci] = covers;
+        }
+
+        // Track consecutive DSGs per global symbol in script order, mirroring
+        // `GlobalSymbolArena::add_declaration_statement`.
+        let mut active_dsg: IndexMap<JsString, (usize, bool)> = IndexMap::<_, _>::default();
+        let mut covered_by_root: LookupSet<JsString> = LookupSet::default();
+
+        let mut script = root.get_first_child(compiler);
+        while let Some(s) = script {
+            if !s.is_script(compiler) {
+                return false;
+            }
+            if s.get_first_child(compiler)
+                .is_some_and(|c| c.is_module_body(compiler))
+            {
+                return false;
+            }
+            let Some(input_id) = NodeUtil::get_input_id(compiler, s) else {
+                return false;
+            };
+            let Some(chunk) = compiler
+                .get_input(&input_id)
+                .and_then(CompilerInput::get_chunk)
+            else {
+                return false;
+            };
+            let chunk_idx = chunk.get_index() as usize;
+
+            let mut stmt = s.get_first_child(compiler);
+            while let Some(st) = stmt {
+                if let Some((name_node, value_node)) = extract_declaration_draft(compiler, st)
+                    && name_node.is_name(compiler)
+                {
+                    let name_ref = name_node.get_string_ref(compiler);
+                    if non_exported_globals.contains(name_ref) {
+                        let movable =
+                            can_move_value_optimistic(compiler, value_node, &non_exported_globals);
+                        if covers_all_populated[chunk_idx] {
+                            covered_by_root.insert(name_ref.clone());
+                        }
+                        if let Some((prev_chunk, prev_movable)) = active_dsg.get_mut(name_ref) {
+                            if *prev_chunk == chunk_idx {
+                                *prev_movable &= movable;
+                            } else {
+                                if has_populated_dependent[*prev_chunk] && *prev_movable {
+                                    return false;
+                                }
+                                *prev_chunk = chunk_idx;
+                                *prev_movable = movable;
+                            }
+                        } else {
+                            active_dsg.insert(name_ref.clone(), (chunk_idx, movable));
+                        }
+                    }
+                }
+                stmt = st.get_next(compiler);
+            }
+            script = s.get_next(compiler);
+        }
+
+        for &(chunk_idx, movable) in active_dsg.values() {
+            if has_populated_dependent[chunk_idx] && movable {
+                return false;
+            }
+        }
+
+        // Zero statements can move; now check whether `add_instanceof_guards` could possibly fire.
+        if !self.parent_chunk_can_see_symbols_declared_in_children
+            || !compiler.has_seen_token(Token::INSTANCEOF)
+        {
+            return true;
+        }
+        let mut uncovered: LookupSet<JsString> = LookupSet::default();
+        let mut uncovered_list: Vec<JsString> = Vec::new();
+        for name in &non_exported_list {
+            if !covered_by_root.contains(name) {
+                uncovered.insert(name.clone());
+                uncovered_list.push(name.clone());
+            }
+        }
+        if uncovered_list.is_empty() {
+            return true;
+        }
+        !has_instanceof_rhs_in_set(compiler, root, &uncovered_list, &uncovered)
+    }
 }
 
 impl CompilerPass for CrossChunkCodeMotion {
     // port: CrossChunkCodeMotion#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
+        self.mutated = false;
         let log_file =
             compiler.create_or_reopen_indexed_log("CrossChunkCodeMotion", "cccm.log", &[]);
         self.cccm_log = Some(log_file);
@@ -435,18 +685,51 @@ impl CompilerPass for CrossChunkCodeMotion {
                 .count()
         };
         if graph.get_chunk_count() > 1 && populated_chunks > 1 {
-            let mut reference_collector =
-                CrossChunkReferenceCollector::new(Box::new(SyntacticScopeCreator::new()));
-            reference_collector.process_root(compiler, root);
-            let mut arena = GlobalSymbolArena::default();
-            let global_symbols = GlobalSymbolCollector::new().collect_global_symbols(
-                self,
-                compiler,
-                &mut arena,
-                &reference_collector,
-            );
-            self.move_global_symbols(compiler, &mut arena, &reference_collector, &global_symbols);
-            self.add_instanceof_guards(compiler, &arena, &global_symbols);
+            let mode = cccm_fast_mode();
+            let would_skip = mode != CccmFastMode::Off
+                && !compiler.is_debug_logging_enabled()
+                && self.can_skip_fast(compiler, root);
+            if !would_skip || mode == CccmFastMode::Verify {
+                let run_with = |this: &mut Self,
+                                compiler: &mut AbstractCompiler,
+                                source: CccmSource<'_, '_>| {
+                    let mut arena = GlobalSymbolArena::default();
+                    let global_symbols = GlobalSymbolCollector::new()
+                        .collect_global_symbols(this, compiler, &mut arena, source);
+                    this.move_global_symbols(compiler, &mut arena, source, &global_symbols);
+                    this.add_instanceof_guards(compiler, &arena, &global_symbols);
+                };
+
+                if mode != CccmFastMode::Off && !would_skip {
+                    if let Some(fast) = FastCrossChunkCollector::collect(compiler, root) {
+                        if mode == CccmFastMode::Verify {
+                            let mut full = CrossChunkReferenceCollector::new(Box::new(
+                                SyntacticScopeCreator::new(),
+                            ));
+                            full.process_root_unfiltered(compiler, root);
+                            fast.verify_against_full(compiler, &full);
+                        }
+                        run_with(self, compiler, CccmSource::Fast(&fast));
+                    } else {
+                        let mut reference_collector = CrossChunkReferenceCollector::new(Box::new(
+                            SyntacticScopeCreator::new(),
+                        ));
+                        reference_collector.process_root(compiler, root);
+                        run_with(self, compiler, CccmSource::Full(&reference_collector));
+                    }
+                } else {
+                    let mut reference_collector =
+                        CrossChunkReferenceCollector::new(Box::new(SyntacticScopeCreator::new()));
+                    reference_collector.process_root_unfiltered(compiler, root);
+                    run_with(self, compiler, CccmSource::Full(&reference_collector));
+                    if mode == CccmFastMode::Verify && would_skip {
+                        assert!(
+                            !self.mutated,
+                            "CLOSURE_RS_CCCM_FAST=verify: can_skip_fast returned true but CCCM mutated the AST"
+                        );
+                    }
+                }
+            }
         } else {
             self.cccm_log()
                 .log(&mut || "only one chunk exists".to_string());
@@ -488,29 +771,33 @@ impl GlobalSymbolCollector {
         outer: &CrossChunkCodeMotion,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        reference_collector: &CrossChunkReferenceCollector<'_>,
+        reference_collector: CccmSource<'_, '_>,
     ) -> VecDeque<GlobalSymbolId> {
         // Rust-only (performance divergence): room for a symbol and a group per declaration
         // statement, about how many there are, so that the tables are not copied each time they
         // double; only capacity changes.
-        let declarations = reference_collector
-            .get_top_level_statements()
-            .iter()
-            .filter(|statement| statement.is_declaration_statement())
-            .count();
+        let declarations = reference_collector.declaration_count();
         arena.symbols.reserve(declarations);
         arena.dsgs.reserve(declarations);
         self.global_symbolfor_var.reserve(declarations);
         self.symbol_stack.reserve(declarations);
-        for (statement_id, statement) in reference_collector
-            .get_top_level_statements()
-            .iter()
-            .enumerate()
-        {
-            if statement.is_declaration_statement() {
-                self.process_declaration_statement(outer, compiler, arena, statement_id, statement);
+        for statement_id in 0..reference_collector.statement_count() {
+            if reference_collector.is_declaration_statement(statement_id) {
+                self.process_declaration_statement(
+                    outer,
+                    compiler,
+                    arena,
+                    statement_id,
+                    reference_collector,
+                );
             } else {
-                self.process_immovable_statement(outer, compiler, arena, statement);
+                self.process_immovable_statement(
+                    outer,
+                    compiler,
+                    arena,
+                    statement_id,
+                    reference_collector,
+                );
             }
         }
         self.symbol_stack
@@ -522,17 +809,13 @@ impl GlobalSymbolCollector {
         outer: &CrossChunkCodeMotion,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        statement: &TopLevelStatement,
+        statement_id: StatementId,
+        source: CccmSource<'_, '_>,
     ) {
-        for r#ref in statement.get_non_declaration_references() {
-            self.process_immovable_reference(
-                outer,
-                compiler,
-                arena,
-                r#ref,
-                statement.get_chunk().unwrap(),
-            );
-        }
+        let chunk = source.statement_chunk(statement_id);
+        source.for_each_non_declaration_ref(compiler, statement_id, |compiler, node, symbol| {
+            self.process_immovable_reference(outer, compiler, arena, node, symbol, chunk);
+        });
     }
 
     // port: CrossChunkCodeMotion.GlobalSymbolCollector#processImmovableReference
@@ -541,24 +824,23 @@ impl GlobalSymbolCollector {
         outer: &CrossChunkCodeMotion,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        r#ref: &Reference,
+        ref_node: NodeId,
+        symbol: VarId,
         chunk: &JSChunk,
     ) {
-        let symbol = r#ref.get_symbol(compiler).unwrap();
         let global_symbol = self.get_global_symbol(arena, symbol);
         if outer.parent_chunk_can_see_symbols_declared_in_children {
             // It is possible to move the declaration of `Foo` after
             // `'undefined' != typeof Foo && x instanceof Foo`.
             // We'll add the undefined check, if necessary.
-            let n = r#ref.get_node();
-            if outer.is_guarded_instanceof_reference(compiler, n)
-                || outer.is_undefined_typeof_guard_reference(compiler, n)
+            if outer.is_guarded_instanceof_reference(compiler, ref_node)
+                || outer.is_undefined_typeof_guard_reference(compiler, ref_node)
             {
                 return;
-            } else if outer.is_unguarded_instanceof_reference(compiler, n) {
+            } else if outer.is_unguarded_instanceof_reference(compiler, ref_node) {
                 let instanceof_reference = InstanceofReference::Immovable {
                     chunk: chunk.clone(),
-                    reference: r#ref.clone(),
+                    reference_node: ref_node,
                 };
 
                 arena.symbols[global_symbol]
@@ -577,64 +859,70 @@ impl GlobalSymbolCollector {
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
         statement_id: StatementId,
-        statement: &TopLevelStatement,
+        source: CccmSource<'_, '_>,
     ) {
-        let symbol = statement
-            .get_declared_name_reference()
-            .get_symbol(compiler)
-            .unwrap();
+        let symbol = source.declared_var(compiler, statement_id);
         let declared_symbol = self.get_global_symbol(arena, symbol);
-        let dsg = arena.add_declaration_statement(declared_symbol, statement_id, statement);
+        let dsg = arena.add_declaration_statement(
+            declared_symbol,
+            statement_id,
+            source.statement_chunk(statement_id),
+        );
         self.process_declaration_statement_contained_references(
             outer,
             compiler,
             arena,
-            statement,
+            statement_id,
+            source,
             declared_symbol,
             dsg,
         );
     }
 
     // port: CrossChunkCodeMotion.GlobalSymbolCollector#processDeclarationStatementContainedReferences
+    #[allow(clippy::too_many_arguments)]
     fn process_declaration_statement_contained_references(
         &mut self,
         outer: &CrossChunkCodeMotion,
         compiler: &mut AbstractCompiler,
         arena: &mut GlobalSymbolArena,
-        statement: &TopLevelStatement,
+        statement_id: StatementId,
+        source: CccmSource<'_, '_>,
         declared_symbol: GlobalSymbolId,
         dsg: DsgId,
     ) {
-        for r#ref in statement.get_non_declaration_references() {
-            let symbol = r#ref.get_symbol(compiler).unwrap();
-            let ref_symbol = self.get_global_symbol(arena, symbol);
-            if ref_symbol == declared_symbol {
-                continue; // ignore circular reference
-            }
-            if outer.parent_chunk_can_see_symbols_declared_in_children {
-                // It is possible to move the declaration of `Foo` after
-                // `'undefined' != typeof Foo && x instanceof Foo`.
-                // We'll add the undefined check, if necessary.
-                let n = r#ref.get_node();
-                if outer.is_guarded_instanceof_reference(compiler, n)
-                    || outer.is_undefined_typeof_guard_reference(compiler, n)
-                {
-                    continue;
-                } else if outer.is_unguarded_instanceof_reference(compiler, n) {
-                    let instanceof_reference = InstanceofReference::Movable {
-                        containing_dsg: dsg,
-                        reference: r#ref.clone(),
-                    };
-
-                    arena.symbols[ref_symbol]
-                        .instanceof_references_to_guard
-                        .push_front(instanceof_reference);
-                    continue;
+        source.for_each_non_declaration_ref(
+            compiler,
+            statement_id,
+            |compiler, ref_node, symbol| {
+                let ref_symbol = self.get_global_symbol(arena, symbol);
+                if ref_symbol == declared_symbol {
+                    return; // ignore circular reference
                 }
-            }
-            arena.dsgs[dsg].add_reference_to_global_symbol(ref_symbol);
-            arena.symbols[ref_symbol].add_referring_global_symbol(declared_symbol);
-        }
+                if outer.parent_chunk_can_see_symbols_declared_in_children {
+                    // It is possible to move the declaration of `Foo` after
+                    // `'undefined' != typeof Foo && x instanceof Foo`.
+                    // We'll add the undefined check, if necessary.
+                    if outer.is_guarded_instanceof_reference(compiler, ref_node)
+                        || outer.is_undefined_typeof_guard_reference(compiler, ref_node)
+                    {
+                        return;
+                    } else if outer.is_unguarded_instanceof_reference(compiler, ref_node) {
+                        let instanceof_reference = InstanceofReference::Movable {
+                            containing_dsg: dsg,
+                            reference_node: ref_node,
+                        };
+
+                        arena.symbols[ref_symbol]
+                            .instanceof_references_to_guard
+                            .push_front(instanceof_reference);
+                        return;
+                    }
+                }
+                arena.dsgs[dsg].add_reference_to_global_symbol(ref_symbol);
+                arena.symbols[ref_symbol].add_referring_global_symbol(declared_symbol);
+            },
+        );
     }
 
     // port: CrossChunkCodeMotion.GlobalSymbolCollector#getGlobalSymbol
@@ -715,9 +1003,8 @@ impl GlobalSymbolArena {
         &mut self,
         symbol: GlobalSymbolId,
         statement_id: StatementId,
-        statement: &TopLevelStatement,
+        chunk: &JSChunk,
     ) -> DsgId {
-        let chunk = statement.get_chunk().unwrap();
         let last_dsg = match self.symbols[symbol].dsg_stack.front() {
             Some(&last_dsg) => last_dsg,
             None => {
@@ -900,11 +1187,10 @@ impl DeclarationStatementGroup {
     fn all_statements_can_move(
         &self,
         compiler: &mut AbstractCompiler,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
     ) -> bool {
         for &s in &self.statement_stack {
-            if !collector.get_top_level_statements()[s].is_movable_declaration(compiler, collector)
-            {
+            if !collector.is_movable_declaration(compiler, s) {
                 return false;
             }
         }
@@ -1071,10 +1357,9 @@ impl DeclarationStatementGroupCycle {
     fn get_statements_last_first(
         &self,
         arena: &GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
     ) -> VecDeque<StatementId> {
-        let statements = collector.get_top_level_statements();
-        let order = |s: StatementId| statements[s].get_original_order();
+        let order = |s: StatementId| collector.statement_order(s);
         let mut result: VecDeque<StatementId> = VecDeque::new();
 
         for &dsg in &self.dsgs {
@@ -1117,7 +1402,7 @@ impl DeclarationStatementGroupCycle {
         &self,
         compiler: &mut AbstractCompiler,
         arena: &GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
         chunks_with_immovable_references: &BitSet,
     ) -> JSChunk {
         if chunks_with_immovable_references.is_empty() {
@@ -1137,7 +1422,7 @@ impl DeclarationStatementGroupCycle {
         &self,
         compiler: &mut AbstractCompiler,
         arena: &GlobalSymbolArena,
-        collector: &CrossChunkReferenceCollector<'_>,
+        collector: CccmSource<'_, '_>,
     ) -> bool {
         for &dsg in &self.dsgs {
             if !arena.dsgs[dsg].all_statements_can_move(compiler, collector) {
@@ -1153,12 +1438,12 @@ enum InstanceofReference {
     // port: CrossChunkCodeMotion.ImmovableInstanceofReference#ImmovableInstanceofReference
     Immovable {
         chunk: JSChunk,
-        reference: Reference,
+        reference_node: NodeId,
     },
     // port: CrossChunkCodeMotion.MovableInstanceofReference#MovableInstanceofReference
     Movable {
         containing_dsg: DsgId,
-        reference: Reference,
+        reference_node: NodeId,
     },
 }
 
@@ -1176,9 +1461,11 @@ impl InstanceofReference {
     }
 
     // port: CrossChunkCodeMotion.InstanceofReference#getReference
-    fn get_reference(&self) -> &Reference {
+    fn get_reference_node(&self) -> NodeId {
         match self {
-            Self::Immovable { reference, .. } | Self::Movable { reference, .. } => reference,
+            Self::Immovable { reference_node, .. } | Self::Movable { reference_node, .. } => {
+                *reference_node
+            }
         }
     }
 }
