@@ -545,33 +545,47 @@ const INLINE_INT_PROPS_MASK: u64 = INLINE_BOOL_PROPS_MASK
     | (1u64 << Prop::CHANGE_TIME as u8)
     | (1u64 << Prop::SIDE_EFFECT_FLAGS as u8);
 
-/// Rust-only: splits any inline-eligible integer properties out of a `PropListItem` chain (used
-/// when loading bundled extern snapshots) so restored nodes also avoid keeping boolean props in
-/// linked lists.
+pub(crate) const SOURCE_FILE_BIT: u64 = 1u64 << (Prop::SOURCE_FILE as u8);
+const INLINE_PROPS_MASK: u64 = INLINE_INT_PROPS_MASK | SOURCE_FILE_BIT;
+
+/// Rust-only: splits any inline-eligible integer properties (and optionally `Prop::SOURCE_FILE`
+/// matching `inline_source_id`) out of a `PropListItem` chain (used when loading bundled extern
+/// snapshots) so restored nodes avoid keeping boolean or source-file props in linked lists.
+#[expect(
+    clippy::type_complexity,
+    reason = "Internal unpacked property tuple for snapshot loading"
+)]
 pub(crate) fn split_inline_from_list(
     head: Option<Arc<PropListItem>>,
+    inline_source_id: Option<u16>,
 ) -> (
     Option<Arc<PropListItem>>,
     u64,
     Option<Arc<JSDocInfo>>,
     i32,
     u8,
+    u16,
 ) {
     let mut items = Vec::new();
     let mut x = head.as_deref();
     let mut any_hoistable = false;
     while let Some(item) = x {
         let bit = 1u64 << item.prop_type;
-        let hoistable = match item.value {
+        let hoistable = match &item.value {
             PropValue::Int(1) if INLINE_BOOL_PROPS_MASK & bit != 0 => true,
             PropValue::Int(v)
-                if item.prop_type == Prop::CONSTANT_VAR_FLAGS as u8 && (1..=3).contains(&v) =>
+                if item.prop_type == Prop::CONSTANT_VAR_FLAGS as u8 && (1..=3).contains(v) =>
             {
                 true
             }
-            PropValue::Int(v) if item.prop_type == Prop::CHANGE_TIME as u8 && v != 0 => true,
+            PropValue::Int(v) if item.prop_type == Prop::CHANGE_TIME as u8 && *v != 0 => true,
             PropValue::Int(v)
-                if item.prop_type == Prop::SIDE_EFFECT_FLAGS as u8 && (1..=255).contains(&v) =>
+                if item.prop_type == Prop::SIDE_EFFECT_FLAGS as u8 && (1..=255).contains(v) =>
+            {
+                true
+            }
+            PropValue::Object(ObjectProp::StaticSourceFile(_))
+                if item.prop_type == Prop::SOURCE_FILE as u8 && inline_source_id.is_some() =>
             {
                 true
             }
@@ -586,17 +600,18 @@ pub(crate) fn split_inline_from_list(
     if !any_hoistable {
         let (list_mask, jsdoc, _) = prop_list_summary(head.as_ref());
         let mask = list_mask
-            | if list_mask & INLINE_INT_PROPS_MASK != 0 {
+            | if list_mask & INLINE_PROPS_MASK != 0 {
                 PROP_MASK_SPILLED_INLINE
             } else {
                 0
             };
-        return (head, mask, jsdoc, 0, 0);
+        return (head, mask, jsdoc, 0, 0, 0);
     }
     let mut remaining: Option<Arc<PropListItem>> = None;
     let mut inline_mask = 0u64;
     let mut change_time = 0i32;
     let mut side_effect = 0u8;
+    let mut source_file_id = 0u16;
     // Walk back-to-front so retained items preserve their exact linked-list order and tail sharing.
     let mut seen_mask = 0u64;
     // First find which props are shadowed by earlier entries in the list (Java's lookupProperty
@@ -626,6 +641,9 @@ pub(crate) fn split_inline_from_list(
             } else if item.prop_type == Prop::SIDE_EFFECT_FLAGS as u8 {
                 inline_mask |= bit;
                 side_effect = item.get_int_value() as u8;
+            } else if item.prop_type == Prop::SOURCE_FILE as u8 {
+                inline_mask |= bit;
+                source_file_id = inline_source_id.unwrap();
             }
         } else {
             remaining = Some(item.chain(remaining));
@@ -634,12 +652,19 @@ pub(crate) fn split_inline_from_list(
     let (list_mask, jsdoc, _) = prop_list_summary(remaining.as_ref());
     let mask = list_mask
         | inline_mask
-        | if list_mask & INLINE_INT_PROPS_MASK != 0 {
+        | if list_mask & INLINE_PROPS_MASK != 0 {
             PROP_MASK_SPILLED_INLINE
         } else {
             0
         };
-    (remaining, mask, jsdoc, change_time, side_effect)
+    (
+        remaining,
+        mask,
+        jsdoc,
+        change_time,
+        side_effect,
+        source_file_id,
+    )
 }
 
 /// Rust-only: the `Ast::prop_masks` and `Ast::jsdocs` entries of a property list: the mask of
@@ -1050,15 +1075,22 @@ pub struct Ast {
     /// Rust-only (performance divergence): lazily grown per-node `Prop::SIDE_EFFECT_FLAGS` values
     /// (5-bit flags), avoiding `Arc<PropListItem>` allocations on call/new sites.
     side_effect_flags: Vec<u8>,
-    /// Rust-only (performance divergence): per node, the JSDocInfo of its property list (a second
-    /// reference to it), so that `getJSDocInfo`, which most passes call on most nodes, reads this
-    /// dense array instead of the node and its list. Kept in step with `prop_list_head` by
-    /// `Ast::set_props` (a JSDOC_INFO item that holds no JSDocInfo fails there instead of in
-    /// `getJSDocInfo`).
-    jsdocs: Vec<Option<Arc<JSDocInfo>>>,
+    /// Rust-only (performance divergence): per-node inline `Prop::SOURCE_FILE` index (`0` = absent
+    /// or spilled in `props`; `id > 0` indexes `source_file_table[id as usize - 1]`). Leaves
+    /// `Ast::props[i] == None` for ~95% of nodes and avoids millions of `Arc` refcount operations.
+    source_files: Vec<u16>,
+    source_file_table: Vec<Arc<dyn StaticSourceFile>>,
+    /// Rust-only (performance divergence): sparse mirror of each node's `Prop::JSDOC_INFO` item,
+    /// gated by `prop_masks[slot] & (1 << Prop::JSDOC_INFO as u8) != 0`. Replaces an 8B/node
+    /// dense column (>98% `None` on user JS) while keeping `get_jsdoc_info_ref` O(1).
+    jsdocs: crate::fast_hash::LookupMap<NodeId, Arc<JSDocInfo>>,
     links: Vec<NodeLinks>,
     /// Enabled on the first subtree size query so earlier child edits skip invalidation.
     tracking_subtree_sizes: bool,
+    /// Rust-only (performance divergence): exact subtree sizes for nodes whose subtree has at
+    /// least `NodeKindTag::SUBTREE_SIZE_MASK` (8191) nodes, keyed by sentinel `SUBTREE_SIZE_MASK`
+    /// in `NodeLinks::subtree_size_and_kind`. Evicted in `invalidate_subtree_size`.
+    large_subtree_sizes: crate::fast_hash::LookupMap<NodeId, u32>,
     pub(crate) implicit_template_bound: Option<Arc<JSTypeExpression>>,
     /// port: JSDocSerializer#placeholderType (a Java static holding nodes, so one per arena; the
     /// serialization code in closure-jscomp creates it on first use).
@@ -1388,13 +1420,32 @@ impl Ast {
             self.changed_nodes.push(n);
         }
     }
+    /// Rust-only: allocates a fresh `source_file_table` slot (`1..=u16::MAX`), preserving Java's
+    /// distinct `PropListItem` identity per `setStaticSourceFile` call for memory-guarantee tests.
+    /// Returns `None` if the table is full (callers spill into `props`).
+    #[inline]
+    pub(crate) fn alloc_source_file_id(&mut self, file: Arc<dyn StaticSourceFile>) -> Option<u16> {
+        if self.source_file_table.len() >= u16::MAX as usize {
+            return None;
+        }
+        self.source_file_table.push(file);
+        Some(self.source_file_table.len() as u16)
+    }
+
+    #[inline]
+    pub(crate) fn inline_source_file(&self, slot: usize) -> Option<&Arc<dyn StaticSourceFile>> {
+        let id = self.source_files[slot];
+        if id == 0 {
+            None
+        } else {
+            Some(&self.source_file_table[usize::from(id) - 1])
+        }
+    }
+
     /// Rust-only: replaces `prop_list_head` of `n` while preserving any inline properties stored
-    /// in `prop_masks`, `change_times`, or `side_effect_flags`.
+    /// in `prop_masks`, `source_files`, `change_times`, or `side_effect_flags`.
     fn set_prop_list_preserving_inline(&mut self, n: NodeId, head: Option<Arc<PropListItem>>) {
         let (list_mask, jsdoc, refers_to_nodes) = prop_list_summary(head.as_ref());
-        if let Some(info) = &jsdoc {
-            self.presence.note_jsdoc(info);
-        }
         let slot = n.arena_index();
         if self.preparse && refers_to_nodes {
             let slot_u32 = slot as u32;
@@ -1403,22 +1454,24 @@ impl Ast {
             }
         }
         let old = self.prop_masks[slot];
-        let keep_inline = old & (INLINE_INT_PROPS_MASK | PROP_MASK_CONST_BITS);
-        let spilled = if list_mask & INLINE_INT_PROPS_MASK != 0 {
+        let keep_inline = old & (INLINE_PROPS_MASK | PROP_MASK_CONST_BITS);
+        let spilled = if list_mask & INLINE_PROPS_MASK != 0 {
             PROP_MASK_SPILLED_INLINE
         } else {
             0
         };
         self.prop_masks[slot] = keep_inline | list_mask | spilled;
-        self.jsdocs[slot] = jsdoc;
+        if let Some(info) = jsdoc {
+            self.presence.note_jsdoc(&info);
+            self.jsdocs.insert(n, info);
+        } else if old & (1u64 << Prop::JSDOC_INFO as u8) != 0 {
+            self.jsdocs.remove(&n);
+        }
         self.props[slot] = head;
     }
     /// Rust-only: replaces ALL properties of `n` (both list and inline) from `head`.
     fn set_props_replacing_all(&mut self, n: NodeId, head: Option<Arc<PropListItem>>) {
         let (list_mask, jsdoc, refers_to_nodes) = prop_list_summary(head.as_ref());
-        if let Some(info) = &jsdoc {
-            self.presence.note_jsdoc(info);
-        }
         let slot = n.arena_index();
         if self.preparse && refers_to_nodes {
             let slot_u32 = slot as u32;
@@ -1426,19 +1479,26 @@ impl Ast {
                 self.preparse_node_prop_slots.push(slot_u32);
             }
         }
+        let old = self.prop_masks[slot];
         if slot < self.change_times.len() {
             self.change_times[slot] = 0;
         }
         if slot < self.side_effect_flags.len() {
             self.side_effect_flags[slot] = 0;
         }
-        let spilled = if list_mask & INLINE_INT_PROPS_MASK != 0 {
+        self.source_files[slot] = 0;
+        let spilled = if list_mask & INLINE_PROPS_MASK != 0 {
             PROP_MASK_SPILLED_INLINE
         } else {
             0
         };
         self.prop_masks[slot] = list_mask | spilled;
-        self.jsdocs[slot] = jsdoc;
+        if let Some(info) = jsdoc {
+            self.presence.note_jsdoc(&info);
+            self.jsdocs.insert(n, info);
+        } else if old & (1u64 << Prop::JSDOC_INFO as u8) != 0 {
+            self.jsdocs.remove(&n);
+        }
         self.props[slot] = head;
     }
     /// Rust-only test helper: swaps raw node payloads (props, string, kind tag, sparse kind)
@@ -1477,8 +1537,11 @@ impl Ast {
     /// Rust-only: takes `prop_list_head` of `n` without clearing inline properties.
     fn take_prop_list(&mut self, n: NodeId) -> Option<Arc<PropListItem>> {
         let slot = n.arena_index();
-        self.prop_masks[slot] &= INLINE_INT_PROPS_MASK | PROP_MASK_CONST_BITS;
-        self.jsdocs[slot] = None;
+        let old = self.prop_masks[slot];
+        self.prop_masks[slot] = old & (INLINE_PROPS_MASK | PROP_MASK_CONST_BITS);
+        if old & (1u64 << Prop::JSDOC_INFO as u8) != 0 {
+            self.jsdocs.remove(&n);
+        }
         self.props[slot].take()
     }
     #[inline]
@@ -1509,13 +1572,34 @@ impl Ast {
             self.side_effect_flags[slot] = 0;
         }
     }
+    /// Rust-only: appends `tail` at the end of `head` (preserving item order).
+    pub(crate) fn chain_prop_tail(
+        head: Option<&Arc<PropListItem>>,
+        tail: Arc<PropListItem>,
+    ) -> Arc<PropListItem> {
+        let Some(head) = head else {
+            return tail;
+        };
+        let mut items = Vec::new();
+        let mut cur = Some(head.as_ref());
+        while let Some(item) = cur {
+            items.push(item);
+            cur = item.next.as_deref();
+        }
+        let mut out = tail;
+        for item in items.into_iter().rev() {
+            out = item.chain(Some(out));
+        }
+        out
+    }
     /// Rust-only: materializes any inline properties on `n` onto `prop_list_head` for snapshot
-    /// capture. Returns the original `prop_list_head` without allocation when no inline props exist.
+    /// capture or testing. Returns the original `prop_list_head` without allocation when no
+    /// inline props exist.
     pub(crate) fn materialize_full_prop_list(&self, n: NodeId) -> Option<Arc<PropListItem>> {
         let slot = n.arena_index();
         let mask = self.prop_masks[slot];
         let mut head = self.props[slot].clone();
-        let inline_candidates = mask & INLINE_INT_PROPS_MASK;
+        let inline_candidates = mask & INLINE_PROPS_MASK;
         if inline_candidates == 0 {
             return head;
         }
@@ -1527,7 +1611,17 @@ impl Ast {
                 x = item.next.as_deref();
             }
         }
-        let mut bits = inline_candidates & !list_mask;
+        if (inline_candidates & !list_mask) & SOURCE_FILE_BIT != 0
+            && let Some(file) = self.inline_source_file(slot)
+        {
+            let tail = PropListItem::object(
+                Prop::SOURCE_FILE as u8,
+                ObjectProp::StaticSourceFile(Arc::clone(file)),
+                None,
+            );
+            head = Some(Self::chain_prop_tail(head.as_ref(), tail));
+        }
+        let mut bits = (inline_candidates & INLINE_INT_PROPS_MASK) & !list_mask;
         while bits != 0 {
             let p = bits.trailing_zeros() as u8;
             bits &= bits - 1;
@@ -1594,7 +1688,47 @@ impl Ast {
     /// Count exactly the nodes reachable from this root. The optimizer compares the
     /// result over several rounds that leave most of the tree intact.
     pub fn cached_subtree_size(&mut self, root: NodeId) -> i32 {
-        fn count(links: &mut [NodeLinks], node: NodeId) -> u32 {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            On,
+            Off,
+            Verify,
+        }
+        fn cache_mode() -> Mode {
+            static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+            *MODE.get_or_init(|| {
+                match std::env::var("CLOSURE_RS_LARGE_SUBTREE_CACHE")
+                    .ok()
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("off" | "0" | "false") => Mode::Off,
+                    Some("verify") => Mode::Verify,
+                    _ => Mode::On,
+                }
+            })
+        }
+        fn parallel_threads(work_items: usize) -> usize {
+            static ENABLED_CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let cpus = *ENABLED_CPUS.get_or_init(|| {
+                if matches!(
+                    std::env::var("CLOSURE_RS_PARALLEL")
+                        .ok()
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("0" | "off" | "false")
+                ) {
+                    return 1;
+                }
+                std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(8)
+            });
+            cpus.min(work_items)
+        }
+        fn count_legacy(links: &mut [NodeLinks], node: NodeId) -> u32 {
             let index = node.arena_index();
             let cached = links[index].subtree_size();
             if cached != 0 && cached != NodeKindTag::SUBTREE_SIZE_MASK {
@@ -1603,7 +1737,7 @@ impl Ast {
             let mut total = 1u32;
             let mut child = links[index].first;
             while let Some(c) = child {
-                total = total.wrapping_add(count(links, c));
+                total = total.wrapping_add(count_legacy(links, c));
                 child = links[c.arena_index()].next;
             }
             let clamped = if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
@@ -1614,18 +1748,295 @@ impl Ast {
             links[index].set_subtree_size(clamped);
             total
         }
+        fn count_uncapped(
+            links: &mut [NodeLinks],
+            large: &mut crate::fast_hash::LookupMap<NodeId, u32>,
+            node: NodeId,
+        ) -> u32 {
+            let index = node.arena_index();
+            let Some(first) = links[index].first else {
+                return 1;
+            };
+            let cached = links[index].subtree_size();
+            if cached != 0 {
+                if cached != NodeKindTag::SUBTREE_SIZE_MASK {
+                    return u32::from(cached);
+                }
+                if let Some(&exact) = large.get(&node) {
+                    return exact;
+                }
+            }
+            let mut total = 1u32;
+            let mut child = Some(first);
+            while let Some(c) = child {
+                total = total.wrapping_add(count_uncapped(links, large, c));
+                child = links[c.arena_index()].next;
+            }
+            let clamped = if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
+                total as u16
+            } else {
+                large.insert(node, total);
+                NodeKindTag::SUBTREE_SIZE_MASK
+            };
+            links[index].set_subtree_size(clamped);
+            total
+        }
+        fn count_script_readonly(
+            links: &[NodeLinks],
+            existing_large: &crate::fast_hash::LookupMap<NodeId, u32>,
+            script: NodeId,
+            small_out: &mut Vec<(u32, u16)>,
+            large_out: &mut Vec<(NodeId, u32)>,
+        ) -> u32 {
+            let idx = script.arena_index();
+            let Some(first) = links[idx].first else {
+                return 1;
+            };
+            let cached = links[idx].subtree_size();
+            if cached != 0 {
+                if cached != NodeKindTag::SUBTREE_SIZE_MASK {
+                    return u32::from(cached);
+                }
+                if let Some(&exact) = existing_large.get(&script) {
+                    return exact;
+                }
+            }
+            let mut stack: Vec<(NodeId, Option<NodeId>, u32)> = Vec::new();
+            stack.push((script, Some(first), 1));
+            loop {
+                let top = stack.last_mut().unwrap();
+                if let Some(child) = top.1 {
+                    let c_idx = child.arena_index();
+                    let c_link = &links[c_idx];
+                    top.1 = c_link.next;
+                    let Some(c_first) = c_link.first else {
+                        top.2 = top.2.wrapping_add(1);
+                        continue;
+                    };
+                    let c_cached = c_link.subtree_size();
+                    if c_cached != 0 {
+                        if c_cached != NodeKindTag::SUBTREE_SIZE_MASK {
+                            top.2 = top.2.wrapping_add(u32::from(c_cached));
+                            continue;
+                        }
+                        if let Some(&exact) = existing_large.get(&child) {
+                            top.2 = top.2.wrapping_add(exact);
+                            continue;
+                        }
+                    }
+                    stack.push((child, Some(c_first), 1));
+                } else {
+                    let (node, _, total) = stack.pop().unwrap();
+                    let clamped = if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
+                        total as u16
+                    } else {
+                        large_out.push((node, total));
+                        NodeKindTag::SUBTREE_SIZE_MASK
+                    };
+                    small_out.push((node.arena_index() as u32, clamped));
+                    if let Some(parent) = stack.last_mut() {
+                        parent.2 = parent.2.wrapping_add(total);
+                    } else {
+                        return total;
+                    }
+                }
+            }
+        }
+        fn verify_subtree_sizes(
+            links: &[NodeLinks],
+            large: &crate::fast_hash::LookupMap<NodeId, u32>,
+            node: NodeId,
+        ) -> u32 {
+            let index = node.arena_index();
+            let cached = links[index].subtree_size();
+            let Some(first) = links[index].first else {
+                assert_eq!(
+                    cached, 0,
+                    "leaf node {node:?} unexpectedly cached subtree size {cached}"
+                );
+                assert!(
+                    !large.contains_key(&node),
+                    "leaf node {node:?} present in large_subtree_sizes"
+                );
+                return 1;
+            };
+            let mut total = 1u32;
+            let mut child = Some(first);
+            while let Some(c) = child {
+                total = total.wrapping_add(verify_subtree_sizes(links, large, c));
+                child = links[c.arena_index()].next;
+            }
+            if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
+                assert_eq!(
+                    u32::from(cached),
+                    total,
+                    "cached subtree size mismatch at {node:?}"
+                );
+                assert!(
+                    !large.contains_key(&node),
+                    "small node {node:?} present in large_subtree_sizes"
+                );
+            } else {
+                assert_eq!(
+                    cached,
+                    NodeKindTag::SUBTREE_SIZE_MASK,
+                    "large node {node:?} missing SUBTREE_SIZE_MASK sentinel"
+                );
+                assert_eq!(
+                    large.get(&node).copied(),
+                    Some(total),
+                    "large_subtree_sizes mismatch at {node:?}"
+                );
+            }
+            total
+        }
+
         self.tracking_subtree_sizes = true;
-        count(&mut self.links, root) as i32
+        let mode = cache_mode();
+        if mode == Mode::Off {
+            return count_legacy(&mut self.links, root) as i32;
+        }
+        let root_idx = root.arena_index();
+        let root_link = self.links[root_idx];
+        let total = if root_link.first.is_none() {
+            1
+        } else {
+            let root_cached = root_link.subtree_size();
+            if root_cached != 0 && root_cached != NodeKindTag::SUBTREE_SIZE_MASK {
+                u32::from(root_cached)
+            } else if root_cached == NodeKindTag::SUBTREE_SIZE_MASK
+                && let Some(&exact) = self.large_subtree_sizes.get(&root)
+            {
+                exact
+            } else {
+                // Parallel cold sizing for large multi-script `js_root` (`>= 4` scripts and
+                // `>= 50_000` user-code nodes). Small jobs never spawn threads.
+                let extern_nodes = self
+                    .snapshot_watches
+                    .ranges
+                    .last()
+                    .map_or(0, |r| r.end as usize);
+                let user_nodes = self.links.len().saturating_sub(extern_nodes);
+                let mut did_parallel = false;
+                let mut parallel_total = 0u32;
+                if root_link.token == Token::ROOT && user_nodes >= 50_000 {
+                    let mut all_children = Vec::new();
+                    let mut uncached_children = Vec::new();
+                    let mut uncached_chars = 0usize;
+                    let mut child = root_link.first;
+                    while let Some(c) = child {
+                        all_children.push(c);
+                        let c_idx = c.arena_index();
+                        let c_link = self.links[c_idx];
+                        if c_link.first.is_some() && c_link.subtree_size() == 0 {
+                            uncached_children.push(c);
+                            uncached_chars = uncached_chars
+                                .saturating_add(self.cold[c_idx].length.max(0) as usize);
+                        }
+                        child = c_link.next;
+                    }
+                    let enough_work = uncached_children.len() >= 4
+                        && (uncached_children.len() == all_children.len()
+                            || uncached_chars >= 250_000);
+                    let threads = if enough_work {
+                        parallel_threads(uncached_children.len())
+                    } else {
+                        1
+                    };
+                    if threads >= 2 {
+                        let links_ref: &[NodeLinks] = &self.links;
+                        let large_ref = &self.large_subtree_sizes;
+                        let scripts_ref: &[NodeId] = &uncached_children;
+                        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                        type ScriptSizeBatch = (Vec<(u32, u16)>, Vec<(NodeId, u32)>);
+                        let results: Vec<ScriptSizeBatch> = std::thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(threads);
+                            for _ in 0..threads {
+                                let next_idx = &next_idx;
+                                handles.push(scope.spawn(move || {
+                                    let mut small_out = Vec::new();
+                                    let mut large_out = Vec::new();
+                                    loop {
+                                        let i = next_idx
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if i >= scripts_ref.len() {
+                                            break;
+                                        }
+                                        count_script_readonly(
+                                            links_ref,
+                                            large_ref,
+                                            scripts_ref[i],
+                                            &mut small_out,
+                                            &mut large_out,
+                                        );
+                                    }
+                                    (small_out, large_out)
+                                }));
+                            }
+                            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        for (small_out, large_out) in results {
+                            for (idx, clamped) in small_out {
+                                self.links[idx as usize].set_subtree_size(clamped);
+                            }
+                            if !large_out.is_empty() {
+                                self.large_subtree_sizes.reserve(large_out.len());
+                                for (node, exact) in large_out {
+                                    self.large_subtree_sizes.insert(node, exact);
+                                }
+                            }
+                        }
+                        let mut sum = 1u32;
+                        for c in all_children {
+                            let c_val =
+                                count_uncapped(&mut self.links, &mut self.large_subtree_sizes, c);
+                            sum = sum.wrapping_add(c_val);
+                        }
+                        let clamped = if sum < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
+                            sum as u16
+                        } else {
+                            self.large_subtree_sizes.insert(root, sum);
+                            NodeKindTag::SUBTREE_SIZE_MASK
+                        };
+                        self.links[root_idx].set_subtree_size(clamped);
+                        parallel_total = sum;
+                        did_parallel = true;
+                    }
+                }
+                if did_parallel {
+                    parallel_total
+                } else {
+                    count_uncapped(&mut self.links, &mut self.large_subtree_sizes, root)
+                }
+            }
+        };
+        if mode == Mode::Verify {
+            let expected = verify_subtree_sizes(&self.links, &self.large_subtree_sizes, root);
+            assert_eq!(total, expected, "cached_subtree_size verify mismatch");
+        }
+        total as i32
     }
 
     #[inline]
     fn invalidate_subtree_size(&mut self, node: NodeId) {
         if self.tracking_subtree_sizes {
-            let mut current = Some(node);
+            let link = &mut self.links[node.arena_index()];
+            let prev = link.subtree_size();
+            if prev != 0 {
+                if prev == NodeKindTag::SUBTREE_SIZE_MASK {
+                    self.large_subtree_sizes.remove(&node);
+                }
+                link.set_subtree_size(0);
+            }
+            let mut current = link.parent;
             while let Some(n) = current {
                 let link = &mut self.links[n.arena_index()];
-                if link.subtree_size() == 0 {
+                let prev = link.subtree_size();
+                if prev == 0 {
                     break;
+                }
+                if prev == NodeKindTag::SUBTREE_SIZE_MASK {
+                    self.large_subtree_sizes.remove(&n);
                 }
                 link.set_subtree_size(0);
                 current = link.parent;
@@ -1655,7 +2066,7 @@ impl Ast {
         self.links.reserve_exact(additional);
         self.cold.reserve_exact(additional);
         self.prop_masks.reserve_exact(additional);
-        self.jsdocs.reserve_exact(additional);
+        self.source_files.reserve_exact(additional);
     }
     /// Rust-only (performance divergence): about how many nodes parsing `units` code units of
     /// JavaScript makes, for `reserve_nodes`: a sixth of the units (esbuild's output on the
@@ -1739,12 +2150,16 @@ impl Ast {
             return Vec::new();
         }
         let mask = bit.mask();
+        let jsdoc_bit = 1u64 << (Prop::JSDOC_INFO as u8);
         let mut out = Vec::new();
-        for (idx, jsdoc) in self.jsdocs.iter().enumerate() {
-            if let Some(info) = jsdoc
-                && info.property_bits() & mask != 0
-            {
-                out.push(NodeId(NonZeroU32::new(idx as u32 + 1).unwrap()));
+        for (idx, &pm) in self.prop_masks.iter().enumerate() {
+            if pm & jsdoc_bit != 0 {
+                let n = NodeId(NonZeroU32::new(idx as u32 + 1).unwrap());
+                if let Some(info) = self.jsdocs.get(&n)
+                    && info.property_bits() & mask != 0
+                {
+                    out.push(n);
+                }
             }
         }
         out
@@ -1818,6 +2233,11 @@ impl Ast {
                     .unwrap_or(0)
                     .hash(state);
             }
+            if mask & SOURCE_FILE_BIT != 0
+                && let Some(f) = self.inline_source_file(slot)
+            {
+                (3u8, Arc::as_ptr(f) as *const () as usize, f.get_name()).hash(state);
+            }
             let head = self.props[slot].as_ref();
             head.map(|h| Arc::as_ptr(h) as usize).hash(state);
             let mut item = head.map(|h| &**h);
@@ -1880,6 +2300,8 @@ impl Ast {
             prop_masks,
             change_times,
             side_effect_flags,
+            source_files,
+            source_file_table,
             jsdocs,
             preparse_bound_first_use,
             mut preparse_node_prop_slots,
@@ -1899,6 +2321,12 @@ impl Ast {
                 }
             }
         }
+        let sf_remap: Vec<Option<u16>> = source_file_table
+            .iter()
+            .map(|f| self.alloc_source_file_id(Arc::clone(f)))
+            .collect();
+        let all_sf_inline = sf_remap.iter().all(Option::is_some);
+        let mut overflow_sf_slots: Vec<(usize, usize)> = Vec::new();
         let map = PreparsedIdMap {
             base: u32::try_from(self.links.len()).unwrap(),
             // Parsing into this arena would have created the bound (one node) at that point.
@@ -1910,11 +2338,11 @@ impl Ast {
         self.links.reserve(extra);
         self.cold.reserve(extra);
         self.prop_masks.reserve(extra);
-        self.jsdocs.reserve(extra);
+        self.source_files.reserve(extra);
         if map.bound_at.is_none() {
             // Fast bulk append when no implicit template bound splits the renumbered node range:
-            // property masks and JSDoc caches move intact and only slots referencing NodeIds or
-            // JSDocInfos are remapped below.
+            // property masks and inline source file ids move intact and only slots referencing
+            // NodeIds or JSDocInfos are remapped below.
             let base = map.base;
             let shift = |n: NodeId| NodeId(NonZeroU32::new(base + n.0.get()).unwrap());
             self.links.extend(links.into_iter().map(|link| NodeLinks {
@@ -1929,23 +2357,58 @@ impl Ast {
             self.props.extend(props);
             self.cold.extend(cold);
             self.prop_masks.extend(prop_masks);
-            self.jsdocs.extend(jsdocs);
+            if all_sf_inline {
+                if sf_remap.len() == 1 {
+                    let dst_id = sf_remap[0].unwrap();
+                    self.source_files.extend(
+                        source_files
+                            .into_iter()
+                            .map(|id| if id == 0 { 0 } else { dst_id }),
+                    );
+                } else {
+                    self.source_files.extend(source_files.into_iter().map(|id| {
+                        if id == 0 {
+                            0
+                        } else {
+                            sf_remap[usize::from(id) - 1].unwrap()
+                        }
+                    }));
+                }
+            } else {
+                for (i, id) in source_files.into_iter().enumerate() {
+                    if id == 0 {
+                        self.source_files.push(0);
+                    } else if let Some(dst_id) = sf_remap[usize::from(id) - 1] {
+                        self.source_files.push(dst_id);
+                    } else {
+                        self.source_files.push(0);
+                        overflow_sf_slots.push((i, usize::from(id) - 1));
+                    }
+                }
+            }
         } else {
             let count = links.len();
-            for (i, (((((s, prop), link), cold), mask), jsdoc)) in strings
+            for (i, (((((s, prop), link), cold), mask), sf_id)) in strings
                 .into_iter()
                 .zip(props)
                 .zip(links)
                 .zip(cold)
                 .zip(prop_masks)
-                .zip(jsdocs)
+                .zip(source_files)
                 .enumerate()
             {
                 if map.bound_at == Some(u32::try_from(i).unwrap()) {
                     crate::js_type_expression::JSTypeExpression::implicit_template_bound(self);
                 }
                 self.prop_masks.push(mask);
-                self.jsdocs.push(jsdoc);
+                if sf_id == 0 {
+                    self.source_files.push(0);
+                } else if let Some(dst_id) = sf_remap[usize::from(sf_id) - 1] {
+                    self.source_files.push(dst_id);
+                } else {
+                    self.source_files.push(0);
+                    overflow_sf_slots.push((i, usize::from(sf_id) - 1));
+                }
                 self.links.push(NodeLinks {
                     subtree_size_and_kind: NodeLinks::pack_kind(link.kind_tag()),
                     token: link.token,
@@ -1961,6 +2424,34 @@ impl Ast {
             if map.bound_at == Some(u32::try_from(count).unwrap()) {
                 crate::js_type_expression::JSTypeExpression::implicit_template_bound(self);
             }
+        }
+        if !overflow_sf_slots.is_empty() {
+            let spilled_tails: Vec<Option<Arc<PropListItem>>> = source_file_table
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    sf_remap[idx].is_none().then(|| {
+                        PropListItem::object(
+                            Prop::SOURCE_FILE as u8,
+                            ObjectProp::StaticSourceFile(Arc::clone(f)),
+                            None,
+                        )
+                    })
+                })
+                .collect();
+            for (local_i, table_idx) in overflow_sf_slots {
+                let dst = map.node_at(local_i);
+                let tail = Arc::clone(spilled_tails[table_idx].as_ref().unwrap());
+                let head = self.props[dst.arena_index()].take();
+                let chained = Self::chain_prop_tail(head.as_ref(), tail);
+                self.set_prop_list_preserving_inline(dst, Some(chained));
+            }
+        }
+        if !jsdocs.is_empty() {
+            self.jsdocs.reserve(jsdocs.len());
+            jsdocs.drain_into(|local_node, doc| {
+                self.jsdocs.insert(map.map(local_node), doc);
+            });
         }
         if !other_kinds.is_empty() {
             self.other_kinds.reserve(other_kinds.len());
@@ -2030,7 +2521,7 @@ impl Ast {
         self.links.reserve(extra);
         self.cold.reserve(extra);
         self.prop_masks.reserve(extra);
-        self.jsdocs.reserve(extra);
+        self.source_files.reserve(extra);
         let mut heads = Vec::with_capacity(rows.len());
         for (i, (kind, link, cold, head)) in rows.enumerate() {
             if map.bound_at == Some(u32::try_from(i).unwrap()) {
@@ -2044,7 +2535,7 @@ impl Ast {
                 .unwrap(),
             );
             self.prop_masks.push(0);
-            self.jsdocs.push(None);
+            self.source_files.push(0);
             self.links.push(NodeLinks {
                 subtree_size_and_kind: 0,
                 token: link.token,
@@ -2088,7 +2579,7 @@ impl Ast {
             original_name: None,
         });
         self.prop_masks.push(0);
-        self.jsdocs.push(None);
+        self.source_files.push(0);
         id
     }
     // port: Node#Node(Token, Node)
@@ -2458,12 +2949,13 @@ impl NodeId {
     }
     // port: Node#setIsInClosureUnawareSubtree
     pub fn set_is_in_closure_unaware_subtree(self, ast: &mut Ast, value: bool) {
+        let slot = self.arena_index();
         check_argument!(
-            (ast.prop_masks[self.arena_index()] & PROP_BITS_MASK)
-                == (1u64 << Prop::SOURCE_FILE as u8)
-                && ast.props[self.arena_index()]
-                    .as_ref()
-                    .is_some_and(|h| h.prop_type == Prop::SOURCE_FILE as u8 && h.next.is_none()),
+            (ast.prop_masks[slot] & PROP_BITS_MASK) == SOURCE_FILE_BIT
+                && (ast.props[slot].is_none()
+                    || ast.props[slot].as_ref().is_some_and(|h| h.prop_type
+                        == Prop::SOURCE_FILE as u8
+                        && h.next.is_none())),
             "Cannot set IS_IN_CLOSURE_UNAWARE_SUBTREE property on a node which proplist is not a single SOURCE_FILE prop: %s %s",
             self.to_string(ast),
             self.get_prop_list_debug_string(ast)
@@ -2749,25 +3241,25 @@ impl NodeId {
         if mask & bit == 0 {
             return None;
         }
-        if mask & PROP_MASK_SPILLED_INLINE != 0 || INLINE_INT_PROPS_MASK & bit == 0 {
+        if mask & PROP_MASK_SPILLED_INLINE != 0 || INLINE_PROPS_MASK & bit == 0 {
             if let Some(item) = self.lookup_list_item_ref(ast, prop) {
                 return Some(Arc::clone(item));
             }
         }
+        if prop == Prop::SOURCE_FILE {
+            return ast.inline_source_file(slot).map(|f| {
+                PropListItem::object(
+                    Prop::SOURCE_FILE as u8,
+                    ObjectProp::StaticSourceFile(Arc::clone(f)),
+                    None,
+                )
+            });
+        }
         let val = self.inline_int_value_unchecked(ast, slot, mask, prop);
         (val != 0).then(|| PropListItem::int(prop as u8, val, None))
     }
-    // Java walks the list by reference; walking with borrows avoids an Arc clone (two atomic
-    // operations) per list item.
-    fn lookup_property_ref(self, ast: &Ast, prop: Prop) -> Option<&Arc<PropListItem>> {
-        let prop_type = prop as u8;
-        if ast.prop_masks[self.0.get() as usize - 1] & (1u64 << prop_type) == 0 {
-            return None;
-        }
-        self.lookup_list_item_ref(ast, prop)
-    }
     #[inline]
-    fn lookup_list_item_ref(self, ast: &Ast, prop: Prop) -> Option<&Arc<PropListItem>> {
+    pub(crate) fn lookup_list_item_ref(self, ast: &Ast, prop: Prop) -> Option<&Arc<PropListItem>> {
         let prop_type = prop as u8;
         let mut x = ast.props[self.arena_index()].as_ref();
         while let Some(item) = x {
@@ -2794,6 +3286,7 @@ impl NodeId {
         }
     }
     // port: Node#clonePropsFrom
+    #[inline]
     pub fn clone_props_from(self, ast: &mut Ast, other: NodeId) -> Self {
         let dst = self.arena_index();
         let src = other.arena_index();
@@ -2801,14 +3294,16 @@ impl NodeId {
             ast.props[dst].is_none() && (ast.prop_masks[dst] & PROP_BITS_MASK) == 0,
             "Node has existing properties."
         );
-        let head = ast.props[src].clone();
+        let src_mask = ast.prop_masks[src];
         ast.snapshot_watches.change(self, snapshot_watch::DOC);
-        ast.set_props_replacing_all(self, head);
+        if let Some(head) = ast.props[src].clone() {
+            ast.set_props_replacing_all(self, Some(head));
+        }
         if ast.tracking_data_changes {
             ast.record_data_change_now(self);
         }
-        let src_mask = ast.prop_masks[src];
         ast.prop_masks[dst] = src_mask;
+        ast.source_files[dst] = ast.source_files[src];
         if src_mask & (1u64 << Prop::CHANGE_TIME as u8) != 0 {
             let ct = ast.change_times.get(src).copied().unwrap_or(0);
             ast.set_inline_change_time(dst, ct);
@@ -2931,8 +3426,18 @@ impl NodeId {
         if mask & bit == 0 {
             return None;
         }
+        if prop_type == Prop::SOURCE_FILE && mask & PROP_MASK_SPILLED_INLINE == 0 {
+            return ast
+                .inline_source_file(slot)
+                .map(|f| ObjectProp::StaticSourceFile(Arc::clone(f)));
+        }
         if let Some(item) = self.lookup_list_item_ref(ast, prop_type) {
             return Some(item.get_object_value());
+        }
+        if prop_type == Prop::SOURCE_FILE
+            && let Some(f) = ast.inline_source_file(slot)
+        {
+            return Some(ObjectProp::StaticSourceFile(Arc::clone(f)));
         }
         // Present inline as an int property -> matches Java's IntPropListItem#getObjectValue.
         panic!("UnsupportedOperationException")
@@ -2961,16 +3466,65 @@ impl NodeId {
                 Prop::SIDE_EFFECT_FLAGS => {
                     return i32::from(ast.side_effect_flags.get(slot).copied().unwrap_or(0));
                 }
+                Prop::SOURCE_FILE => panic!("UnsupportedOperationException"),
                 _ => {}
             }
         }
         if let Some(item) = self.lookup_list_item_ref(ast, prop_type) {
             return item.get_int_value();
         }
+        if prop_type == Prop::SOURCE_FILE {
+            panic!("UnsupportedOperationException");
+        }
         self.inline_int_value_unchecked(ast, slot, mask, prop_type)
     }
     // port: Node#putProp
     pub fn put_prop(self, ast: &mut Ast, prop: Prop, value: Option<ObjectProp>) {
+        if prop == Prop::SOURCE_FILE {
+            match value {
+                None => {
+                    self.remove_prop(ast, Prop::SOURCE_FILE);
+                    return;
+                }
+                Some(ObjectProp::StaticSourceFile(file)) => {
+                    if let Some(id) = ast.alloc_source_file_id(Arc::clone(&file)) {
+                        let slot = self.arena_index();
+                        if ast.prop_masks[slot] & PROP_MASK_SPILLED_INLINE != 0
+                            && self.lookup_list_item_ref(ast, Prop::SOURCE_FILE).is_some()
+                        {
+                            let head = ast.take_prop_list(self);
+                            ast.set_prop_list_preserving_inline(
+                                self,
+                                Self::rebuild_list_without_prop(head, Prop::SOURCE_FILE),
+                            );
+                        }
+                        ast.source_files[slot] = id;
+                        ast.prop_masks[slot] |= SOURCE_FILE_BIT;
+                        return;
+                    }
+                    self.remove_prop(ast, Prop::SOURCE_FILE);
+                    let head = ast.take_prop_list(self);
+                    ast.set_prop_list_preserving_inline(
+                        self,
+                        Some(PropListItem::object(
+                            Prop::SOURCE_FILE as u8,
+                            ObjectProp::StaticSourceFile(file),
+                            head,
+                        )),
+                    );
+                    return;
+                }
+                Some(other) => {
+                    self.remove_prop(ast, Prop::SOURCE_FILE);
+                    let head = ast.take_prop_list(self);
+                    ast.set_prop_list_preserving_inline(
+                        self,
+                        Some(PropListItem::object(Prop::SOURCE_FILE as u8, other, head)),
+                    );
+                    return;
+                }
+            }
+        }
         self.remove_prop(ast, prop);
         if let Some(value) = value {
             if prop == Prop::JSDOC_INFO {
@@ -3110,7 +3664,7 @@ impl NodeId {
         if record_flag && (TRACKED_FLAG_PROPS_MASK | ast.data_props_mask()) & bit != 0 {
             ast.record_flag_change(self);
         }
-        if INLINE_INT_PROPS_MASK & bit != 0 {
+        if INLINE_PROPS_MASK & bit != 0 {
             ast.prop_masks[slot] &= !bit;
             if prop == Prop::CONSTANT_VAR_FLAGS {
                 ast.prop_masks[slot] &= !PROP_MASK_CONST_BITS;
@@ -3118,6 +3672,8 @@ impl NodeId {
                 ast.set_inline_change_time(slot, 0);
             } else if prop == Prop::SIDE_EFFECT_FLAGS {
                 ast.set_inline_side_effect_flags(slot, 0);
+            } else if prop == Prop::SOURCE_FILE {
+                ast.source_files[slot] = 0;
             }
             if mask & PROP_MASK_SPILLED_INLINE == 0
                 || self.lookup_list_item_ref(ast, prop).is_none()
@@ -3950,6 +4506,30 @@ impl NodeId {
     // port: Node#setStaticSourceFileFrom
     pub fn set_static_source_file_from(self, ast: &mut Ast, other: NodeId) {
         let other_slot = other.arena_index();
+        let other_mask = ast.prop_masks[other_slot];
+        if other_mask & SOURCE_FILE_BIT == 0 {
+            self.remove_prop(ast, Prop::SOURCE_FILE);
+            return;
+        }
+        let other_id = ast.source_files[other_slot];
+        if other_id != 0
+            && (other_mask & PROP_MASK_SPILLED_INLINE == 0
+                || other.lookup_list_item_ref(ast, Prop::SOURCE_FILE).is_none())
+        {
+            let self_slot = self.arena_index();
+            if ast.prop_masks[self_slot] & PROP_MASK_SPILLED_INLINE != 0
+                && self.lookup_list_item_ref(ast, Prop::SOURCE_FILE).is_some()
+            {
+                let head = ast.take_prop_list(self);
+                ast.set_prop_list_preserving_inline(
+                    self,
+                    Self::rebuild_list_without_prop(head, Prop::SOURCE_FILE),
+                );
+            }
+            ast.source_files[self_slot] = other_id;
+            ast.prop_masks[self_slot] |= SOURCE_FILE_BIT;
+            return;
+        }
         let self_slot = self.arena_index();
         if ast.props[other_slot].is_some()
             && ast.props[self_slot]
@@ -3963,6 +4543,7 @@ impl NodeId {
             }
             if tail.prop_type == Prop::SOURCE_FILE as u8 {
                 let tail = tail.clone();
+                ast.source_files[self_slot] = 0;
                 ast.set_prop_list_preserving_inline(self, Some(tail));
                 return;
             }
@@ -4003,13 +4584,24 @@ impl NodeId {
     }
     // port: Node#getStaticSourceFile
     /// Rust-only: `get_static_source_file` by reference (no reference-count traffic).
+    #[inline]
     pub fn get_static_source_file_ref(self, ast: &Ast) -> Option<&Arc<dyn StaticSourceFile>> {
-        self.lookup_property_ref(ast, Prop::SOURCE_FILE)
-            .map(|item| match &item.value {
+        let slot = self.arena_index();
+        let mask = ast.prop_masks[slot];
+        if mask & SOURCE_FILE_BIT == 0 {
+            return None;
+        }
+        if mask & PROP_MASK_SPILLED_INLINE == 0 {
+            return ast.inline_source_file(slot);
+        }
+        if let Some(item) = self.lookup_list_item_ref(ast, Prop::SOURCE_FILE) {
+            return Some(match &item.value {
                 PropValue::Object(ObjectProp::StaticSourceFile(f)) => f,
                 PropValue::Object(_) => panic!("ClassCastException"),
                 PropValue::Int(_) => panic!("UnsupportedOperationException"),
-            })
+            });
+        }
+        ast.inline_source_file(slot)
     }
     // port: Node#setInputId
     pub fn set_input_id(self, ast: &mut Ast, input_id: Option<Arc<InputId>>) {
@@ -4376,8 +4968,24 @@ impl NodeId {
         ast: &Ast,
         should_node_be_closure_unaware: bool,
     ) -> bool {
+        let slot = self.arena_index();
+        let mask = ast.prop_masks[slot];
+        if mask & SOURCE_FILE_BIT == 0 {
+            return false;
+        }
+        let inline_sf = ast.source_files[slot] != 0
+            && (mask & PROP_MASK_SPILLED_INLINE == 0
+                || self.lookup_list_item_ref(ast, Prop::SOURCE_FILE).is_none());
+        if inline_sf {
+            if should_node_be_closure_unaware {
+                return self
+                    .get_last_prop_list_item(ast)
+                    .is_some_and(|p| p.prop_type == Prop::IS_IN_CLOSURE_UNAWARE_SUBTREE as u8);
+            }
+            return true;
+        }
         let mut prev = None;
-        let Some(mut curr) = ast.props[self.arena_index()].clone() else {
+        let Some(mut curr) = ast.props[slot].clone() else {
             return false;
         };
         while let Some(next) = &curr.next {
@@ -4408,20 +5016,39 @@ impl NodeId {
         if !node2.validate_prop_list_tail_ordering(ast, should_node2_be_closure_unaware) {
             return false;
         }
-        if !arc_option_ptr_eq(
-            &node1.get_last_prop_list_item(ast),
-            &node2.get_last_prop_list_item(ast),
-        ) {
+        let s1 = node1.arena_index();
+        let s2 = node2.arena_index();
+        let inline1 = ast.source_files[s1] != 0
+            && (ast.prop_masks[s1] & PROP_MASK_SPILLED_INLINE == 0
+                || node1.lookup_list_item_ref(ast, Prop::SOURCE_FILE).is_none());
+        let inline2 = ast.source_files[s2] != 0
+            && (ast.prop_masks[s2] & PROP_MASK_SPILLED_INLINE == 0
+                || node2.lookup_list_item_ref(ast, Prop::SOURCE_FILE).is_none());
+        let same_sf = match (inline1, inline2) {
+            (true, true) => ast.source_files[s1] == ast.source_files[s2],
+            (false, false) => arc_option_ptr_eq(
+                &node1.get_last_prop_list_item(ast),
+                &node2.get_last_prop_list_item(ast),
+            ),
+            _ => false,
+        };
+        if !same_sf {
             return false;
         }
-        if should_node1_be_closure_unaware
-            && should_node2_be_closure_unaware
-            && !arc_option_ptr_eq(
-                &node1.get_second_to_last_prop_list_item(ast),
-                &node2.get_second_to_last_prop_list_item(ast),
-            )
-        {
-            return false;
+        if should_node1_be_closure_unaware && should_node2_be_closure_unaware {
+            let cu1 = if inline1 {
+                node1.get_last_prop_list_item(ast)
+            } else {
+                node1.get_second_to_last_prop_list_item(ast)
+            };
+            let cu2 = if inline2 {
+                node2.get_last_prop_list_item(ast)
+            } else {
+                node2.get_second_to_last_prop_list_item(ast)
+            };
+            if !arc_option_ptr_eq(&cu1, &cu2) {
+                return false;
+            }
         }
         true
     }
@@ -4951,7 +5578,12 @@ impl NodeId {
         let src_mask = ast.prop_masks[src_slot];
         ast.props[dst_slot] = ast.props[src_slot].clone();
         ast.prop_masks[dst_slot] = src_mask;
-        ast.jsdocs[dst_slot] = ast.jsdocs[src_slot].clone();
+        ast.source_files[dst_slot] = ast.source_files[src_slot];
+        if src_mask & (1u64 << Prop::JSDOC_INFO as u8) != 0
+            && let Some(doc) = ast.jsdocs.get(&source).cloned()
+        {
+            ast.jsdocs.insert(dest, doc);
+        }
         if src_mask & (1u64 << Prop::CHANGE_TIME as u8) != 0 {
             let ct = ast.change_times.get(src_slot).copied().unwrap_or(0);
             ast.set_inline_change_time(dst_slot, ct);
@@ -5140,10 +5772,14 @@ impl NodeId {
     }
     // port: Node#getJSDocInfo
     /// Rust-only: `get_jsdoc_info` by reference (no reference-count traffic).
+    #[inline]
     pub fn get_jsdoc_info_ref(self, ast: &Ast) -> Option<&Arc<JSDocInfo>> {
-        // Rust-only (performance divergence): read from the arena's dense mirror of the JSDOC_INFO
-        // items (`Ast::jsdocs`) instead of walking the property list.
-        ast.jsdocs[self.0.get() as usize - 1].as_ref()
+        // Rust-only (performance divergence): gate the sparse `Ast::jsdocs` lookup on the dense
+        // `Ast::prop_masks` presence bit (>98% false on user JS -> zero hash probes).
+        if ast.prop_masks[self.0.get() as usize - 1] & (1u64 << Prop::JSDOC_INFO as u8) == 0 {
+            return None;
+        }
+        ast.jsdocs.get(&self)
     }
     // port: Node#setJSDocInfo
     pub fn set_jsdoc_info(self, ast: &mut Ast, info: Option<Arc<JSDocInfo>>) -> Self {
@@ -6294,6 +6930,57 @@ mod arena_storage_tests {
         leaf.detach(&mut ast);
         assert_eq!(ast.cached_subtree_size(root), limit);
         assert_eq!(ast.cached_subtree_size(wide), limit - 1);
+    }
+
+    #[test]
+    fn large_subtree_cache_and_parallel_cold_sizing_stay_exact() {
+        let mut ast = Ast::new();
+        let root = ast.new_node(Token::ROOT);
+        let mut scripts = Vec::new();
+        let mut empty_blocks = Vec::new();
+        for s in 0..6 {
+            let script = ast.new_node(Token::SCRIPT);
+            let block = ast.new_node(Token::BLOCK);
+            script.add_child_to_back(&mut ast, block);
+            // 9000 leaves per script (> 8191 sentinel, 6 * ~9003 > 50_000 parallel threshold).
+            for _ in 0..9000 {
+                let leaf = ast.new_node(Token::EMPTY);
+                block.add_child_to_back(&mut ast, leaf);
+            }
+            let empty_leaf_block = ast.new_node(Token::BLOCK);
+            script.add_child_to_back(&mut ast, empty_leaf_block);
+            root.add_child_to_back(&mut ast, script);
+            scripts.push(script);
+            empty_blocks.push(empty_leaf_block);
+            let _ = s;
+        }
+        let expected_per_script = 1 + 1 + 9000 + 1;
+        let expected_total = 1 + 6 * expected_per_script;
+        // Cold parallel count on ROOT.
+        assert_eq!(ast.cached_subtree_size(root), expected_total);
+        assert!(ast.large_subtree_sizes.contains_key(&root));
+        for &script in &scripts {
+            assert_eq!(ast.cached_subtree_size(script), expected_per_script);
+            assert!(ast.large_subtree_sizes.contains_key(&script));
+        }
+        // Mutating a previously-leaf child (empty_leaf_block) must still invalidate script & root!
+        let added = ast.new_node(Token::EMPTY);
+        empty_blocks[2].add_child_to_back(&mut ast, added);
+        assert!(!ast.large_subtree_sizes.contains_key(&root));
+        assert!(!ast.large_subtree_sizes.contains_key(&scripts[2]));
+        assert!(ast.large_subtree_sizes.contains_key(&scripts[0]));
+        assert_eq!(ast.cached_subtree_size(root), expected_total + 1);
+        assert_eq!(ast.cached_subtree_size(scripts[2]), expected_per_script + 1);
+        // Shrinking a large subtree below 8191 evicts it from large_subtree_sizes.
+        let detached = scripts[0].get_first_child(&ast).unwrap().detach(&mut ast);
+        assert!(!ast.large_subtree_sizes.contains_key(&scripts[0]));
+        assert_eq!(ast.cached_subtree_size(scripts[0]), 2);
+        assert_eq!(
+            ast.cached_subtree_size(root),
+            expected_total + 1 - (1 + 9000)
+        );
+        scripts[0].add_child_to_front(&mut ast, detached);
+        assert_eq!(ast.cached_subtree_size(root), expected_total + 1);
     }
 
     #[test]

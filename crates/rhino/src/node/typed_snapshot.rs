@@ -205,12 +205,38 @@ impl Ast {
         digest.feed(1);
         digest.feed(u64::from(end - start));
         digest.feed_bytes(loaded.source_name.as_bytes());
+        // Cache the primary inline source_file_table id for `loaded.source_name` so the fast check
+        // only compares a `u16` per node while still detecting any `SOURCE_FILE` replacement.
+        let mut expected_sf_id: u16 = 0;
         let mut names = NameDigests::default();
         for (offset, &index) in loaded.index.iter().enumerate() {
             let slot = start as usize + offset;
             let (list, mask) = &loaded.lists[usize::from(index)];
             let head = self.props[slot].as_ref();
+            let sf_unchanged = if *mask & super::SOURCE_FILE_BIT == 0
+                || *mask & super::PROP_MASK_SPILLED_INLINE != 0
+            {
+                true
+            } else {
+                let sf_id = self.source_files[slot];
+                if sf_id == 0 {
+                    false
+                } else if sf_id == expected_sf_id {
+                    true
+                } else if self
+                    .inline_source_file(slot)
+                    .is_some_and(|f| f.get_name() == loaded.source_name)
+                {
+                    if expected_sf_id == 0 {
+                        expected_sf_id = sf_id;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
             let unchanged = self.prop_masks[slot] == *mask
+                && sf_unchanged
                 && match (head, list) {
                     (None, None) => true,
                     (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -247,8 +273,38 @@ impl Ast {
         names: &mut NameDigests,
     ) {
         let index = n.arena_index();
-        digest.feed(self.prop_masks[index]);
+        let mask = self.prop_masks[index];
+        digest.feed(mask);
+        let inline_sf = if mask & super::SOURCE_FILE_BIT != 0
+            && (mask & super::PROP_MASK_SPILLED_INLINE == 0
+                || n.lookup_list_item_ref(self, super::Prop::SOURCE_FILE)
+                    .is_none())
+        {
+            self.inline_source_file(index)
+        } else {
+            None
+        };
+        let feed_sf = |file: &std::sync::Arc<dyn crate::static_source_file::StaticSourceFile>,
+                       digest: &mut Digest,
+                       names: &mut NameDigests| {
+            digest.feed(u64::from(super::Prop::SOURCE_FILE as u8));
+            digest.feed(3);
+            let ptr = std::sync::Arc::as_ptr(file) as *const () as usize;
+            digest.feed(names.of(ptr, || file.get_name().as_bytes().to_vec()));
+        };
+        let sf_at_head =
+            inline_sf.is_some() && (mask & (1u64 << super::Prop::NON_INDEXABLE as u8) != 0);
+        let sf_after_input_id = !sf_at_head
+            && inline_sf.is_some()
+            && self.links[index].token == crate::token::Token::SCRIPT
+            && self.props[index]
+                .as_deref()
+                .is_some_and(|h| h.prop_type == super::Prop::INPUT_ID as u8);
+        if sf_at_head {
+            feed_sf(inline_sf.unwrap(), digest, names);
+        }
         let mut item = self.props[index].as_deref();
+        let mut first = true;
         while let Some(current) = item {
             digest.feed(u64::from(current.prop_type));
             match &current.value {
@@ -281,7 +337,17 @@ impl Ast {
                     ObjectProp::Opaque(_) => digest.feed(7),
                 },
             }
+            if first && sf_after_input_id {
+                feed_sf(inline_sf.unwrap(), digest, names);
+            }
+            first = false;
             item = current.next.as_deref();
+        }
+        if let Some(file) = inline_sf
+            && !sf_at_head
+            && !sf_after_input_id
+        {
+            feed_sf(file, digest, names);
         }
     }
 }

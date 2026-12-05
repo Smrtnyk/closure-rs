@@ -28,7 +28,7 @@ use closure_rhino::{
     js_string::JsString,
     node::{
         Ast, NodeId,
-        snapshot::{AstSnapshot, BundledAstSnapshot},
+        snapshot::{AstSnapshot, BundledAstSnapshot, FastBundle, FastBundleBuilder},
     },
     static_source_file::StaticSourceFile,
 };
@@ -60,6 +60,50 @@ pub fn generate_with_ast<T>(
     ))
 }
 
+/// Build-time accumulator for the merged zero-serde bundled browser externs blob.
+pub struct FastExternBundleBuilder(FastBundleBuilder<FeatureSet>);
+
+impl Default for FastExternBundleBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FastExternBundleBuilder {
+    pub fn new() -> Self {
+        Self(FastBundleBuilder::new())
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.0
+            .finish(|features| postcard::to_allocvec(features).expect("serialize feature table"))
+    }
+}
+
+/// Runtime reader for the merged zero-serde bundled browser externs blob.
+pub struct FastExternBundle(FastBundle<FeatureSet>);
+
+impl FastExternBundle {
+    pub fn parse(bytes: &'static [u8]) -> Self {
+        Self(FastBundle::parse(bytes, |b| {
+            postcard::from_bytes(b).expect("deserialize feature table")
+        }))
+    }
+
+    pub fn load(
+        &self,
+        script_index: u16,
+        ast: &mut Ast,
+        file: Arc<dyn StaticSourceFile>,
+        record_loaded_props: bool,
+    ) -> ParseResult {
+        let (root, features) = self
+            .0
+            .append_script(script_index, ast, file, record_loaded_props);
+        ParseResult::new(Some(root), Vec::new(), features, None)
+    }
+}
+
 /// The embedded copy can use borrowed fixed-width rows. Keep generating and accepting the
 /// original serde format for standalone snapshots.
 pub fn generate_bundled_with_ast<T>(
@@ -75,6 +119,24 @@ pub fn generate_bundled_with_ast<T>(
     // A legacy snapshot starts with its nonzero root id, never a zero byte.
     let bytes = postcard::to_allocvec(&(0u8, script));
     Some((bytes.expect("serialize bundled extern"), data))
+}
+
+/// Parse one bundled extern once, recording it into the merged fast bundle while also emitting
+/// the legacy snapshot bytes used for `BUNDLED_EXTERNS_FINGERPRINT` and `=off|verify` modes.
+pub fn generate_bundled_with_ast_and_fast<T>(
+    file: Arc<dyn StaticSourceFile>,
+    code: JsString,
+    fast_builder: &mut FastExternBundleBuilder,
+    inspect: impl FnOnce(&Ast, NodeId) -> T,
+) -> Option<(Vec<u8>, Option<u16>, T)> {
+    let (script, data) = capture(file, code, inspect)?;
+    let fast_index = fast_builder.0.push_snapshot(&script.arena, script.features);
+    let script = Script {
+        arena: script.arena.for_bundle(),
+        features: script.features,
+    };
+    let bytes = postcard::to_allocvec(&(0u8, script));
+    Some((bytes.expect("serialize bundled extern"), fast_index, data))
 }
 
 fn capture<T>(
