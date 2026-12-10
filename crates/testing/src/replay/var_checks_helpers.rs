@@ -19,7 +19,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/CompilerPass.java,
 //   src/com/google/javascript/jscomp/ConstCheck.java,
 //   src/com/google/javascript/jscomp/DeclaredGlobalExternsOnWindow.java,
@@ -47,14 +47,18 @@ use closure_jscomp::{
     compiler_pass::CompilerPass,
     const_check::ConstCheck,
     declared_global_externs_on_window::DeclaredGlobalExternsOnWindow,
+    diagnostic_type::DiagnosticType,
     infer_consts::InferConsts,
+    js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
+    node_util::NodeUtil,
     remove_unnecessary_synthetic_externs::RemoveUnnecessarySyntheticExterns,
     strict_mode_check::StrictModeCheck,
     validity_check::ValidityCheck,
     var_check::VarCheck,
     variable_reference_check::VariableReferenceCheck,
 };
+use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     ir::IR,
@@ -293,6 +297,15 @@ enum OtherPass {
     OtherPass2,
     OtherPass3,
     OtherPass4,
+    OtherPass5,
+    OtherPass6,
+    OtherPass7,
+    OtherPass8,
+    OtherPass9,
+    OtherPass10,
+    OtherPass11,
+    OtherPass12,
+    OtherPass13,
 }
 
 impl OtherPass {
@@ -325,6 +338,88 @@ impl OtherPass {
                 compiler.report_change_to_enclosing_scope(script);
                 compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
             }
+            // port: ValidityCheckTest_Helpers.OtherPass5#process
+            // port: ValidityCheckTest_Helpers.OtherPass6#process
+            OtherPass::OtherPass5 | OtherPass::OtherPass6 => {
+                let script = root.get_first_child(compiler).unwrap();
+                let num = IR::number(compiler, 42.0);
+                let untyped_expr = IR::expr_result(compiler, num).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, untyped_expr);
+                compiler.report_change_to_enclosing_scope(script);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass7#process
+            OtherPass::OtherPass7 => {
+                let script = root.get_first_child(compiler).unwrap();
+                NodeUtil::add_feature_to_script(compiler, script, Feature::LET_DECLARATIONS);
+                compiler.set_allowable_features(FeatureSet::ES5);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass8#process
+            OtherPass::OtherPass8 => {
+                let script = root.get_first_child(compiler).unwrap();
+                let name = IR::name(compiler, "y");
+                let num = IR::number(compiler, 2.0);
+                let let_decl =
+                    IR::let_with_value(compiler, name, num).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, let_decl);
+                compiler.report_change_to_enclosing_scope(script);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass9#process
+            OtherPass::OtherPass9 => {
+                compiler.mark_transpilation_finished();
+                let script = root.get_first_child(compiler).unwrap();
+                let name = IR::name(compiler, "y");
+                let num = IR::number(compiler, 2.0);
+                let let_decl =
+                    IR::let_with_value(compiler, name, num).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, let_decl);
+                compiler.report_change_to_enclosing_scope(script);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass10#process
+            OtherPass::OtherPass10 => {
+                compiler.set_allowable_features(FeatureSet::ES5);
+                compiler.mark_transpilation_finished();
+                let script = root.get_first_child(compiler).unwrap();
+                let name = IR::name(compiler, "y");
+                let num = IR::number(compiler, 2.0);
+                let let_decl =
+                    IR::let_with_value(compiler, name, num).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, let_decl);
+                compiler.report_change_to_enclosing_scope(script);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass11#process
+            OtherPass::OtherPass11 => {
+                static HALTING_ERROR: DiagnosticType =
+                    DiagnosticType::error("JSC_TEST_HALTING", "Halting test error");
+                let script = root.get_first_child(compiler).unwrap();
+                let num = IR::number(compiler, 42.0);
+                let expr = IR::expr_result(compiler, num).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, expr);
+                NodeUtil::add_feature_to_script(compiler, script, Feature::LET_DECLARATIONS);
+                compiler.set_allowable_features(FeatureSet::ES5);
+                let err = JSError::make(compiler, script, &HALTING_ERROR, &[]);
+                compiler.report(err);
+                compiler.report_change_to_enclosing_scope(script);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass12#process
+            OtherPass::OtherPass12 => {
+                compiler
+                    .get_options_mut()
+                    .set_skip_non_transpilation_passes(true);
+                compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+            }
+            // port: ValidityCheckTest_Helpers.OtherPass13#process
+            OtherPass::OtherPass13 => {
+                compiler
+                    .get_options_mut()
+                    .set_skip_non_transpilation_passes(true);
+                let script = root.get_first_child(compiler).unwrap();
+                let const_jscomp = IR::name(compiler, "$jscomp");
+                const_jscomp.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+                let expr = IR::expr_result(compiler, const_jscomp).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, expr);
+                compiler.report_change_to_enclosing_scope(script);
+                compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+            }
         }
     }
 }
@@ -333,6 +428,7 @@ impl OtherPass {
 /// recorded class name, then delegates to getProcessor's anonymous pass.
 struct GetProcessor {
     other_pass: OtherPass,
+    check_type_information: bool,
 }
 
 // port: ValidityCheckTest_Helpers.GetProcessor#GetProcessor
@@ -340,7 +436,13 @@ pub fn validity_check_get_processor(
     _ctx: &mut Ctx,
     args: Vec<DslValue>,
 ) -> Result<DslValue, Throwable> {
-    let [DslValue::Object(_), DslValue::Compiler(_), other_pass_class] = args.as_slice() else {
+    let [
+        DslValue::Object(_),
+        DslValue::Compiler(_),
+        other_pass_class,
+        check_type_info,
+    ] = args.as_slice()
+    else {
         return Err(bad("ValidityCheckTest_Helpers$GetProcessor#<init>"));
     };
     let DslValue::String(other_pass_class) = other_pass_class.untyped() else {
@@ -348,13 +450,30 @@ pub fn validity_check_get_processor(
             "ValidityCheckTest_Helpers$GetProcessor#<init> otherPassClass",
         ));
     };
+    let DslValue::Bool(check_type_information) = check_type_info.untyped() else {
+        return Err(bad(
+            "ValidityCheckTest_Helpers$GetProcessor#<init> checkTypeInformation",
+        ));
+    };
     let other_pass = match other_pass_class.to_string_lossy().as_str() {
         "com.google.javascript.jscomp.ValidityCheckTest$2" => OtherPass::OtherPass2,
         "com.google.javascript.jscomp.ValidityCheckTest$3" => OtherPass::OtherPass3,
         "com.google.javascript.jscomp.ValidityCheckTest$4" => OtherPass::OtherPass4,
+        "com.google.javascript.jscomp.ValidityCheckTest$5" => OtherPass::OtherPass5,
+        "com.google.javascript.jscomp.ValidityCheckTest$6" => OtherPass::OtherPass6,
+        "com.google.javascript.jscomp.ValidityCheckTest$7" => OtherPass::OtherPass7,
+        "com.google.javascript.jscomp.ValidityCheckTest$8" => OtherPass::OtherPass8,
+        "com.google.javascript.jscomp.ValidityCheckTest$9" => OtherPass::OtherPass9,
+        "com.google.javascript.jscomp.ValidityCheckTest$10" => OtherPass::OtherPass10,
+        "com.google.javascript.jscomp.ValidityCheckTest$11" => OtherPass::OtherPass11,
+        "com.google.javascript.jscomp.ValidityCheckTest$12" => OtherPass::OtherPass12,
+        "com.google.javascript.jscomp.ValidityCheckTest$13" => OtherPass::OtherPass13,
         other => panic!("unknown otherPass class {other}"),
     };
-    Ok(pass(GetProcessor { other_pass }))
+    Ok(pass(GetProcessor {
+        other_pass,
+        check_type_information: *check_type_information,
+    }))
 }
 
 impl CompilerPass for GetProcessor {
@@ -362,7 +481,8 @@ impl CompilerPass for GetProcessor {
     // CompilerPass#process)
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         self.other_pass.process(compiler, externs, root);
-        ValidityCheck::new(compiler).process(compiler, externs, root);
+        ValidityCheck::new_with_type_information(compiler, self.check_type_information)
+            .process(compiler, externs, root);
     }
 }
 

@@ -18,7 +18,8 @@ final class MakeDeclaredNamesUniqueTest_Helpers {
   private boolean invert = false;
   private boolean removeConst = false;
   private boolean assertOnChange;
-  private static final String LOCAL_NAME_PREFIX = "unique_";
+  private static final String DEFAULT_LOCAL_NAME_PREFIX = "unique_";
+  private String localNamePrefix = DEFAULT_LOCAL_NAME_PREFIX;
 
   private class Processor implements CompilerPass {
     private final Compiler compiler;
@@ -37,7 +38,7 @@ final class MakeDeclaredNamesUniqueTest_Helpers {
                 new InlineRenamer(
                     compiler.getCodingConvention(),
                     compiler.getUniqueNameIdSupplier(),
-                    LOCAL_NAME_PREFIX,
+                    localNamePrefix,
                     removeConst,
                     true,
                     null));
