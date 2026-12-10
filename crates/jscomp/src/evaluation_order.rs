@@ -21,10 +21,10 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
 use crate::scope::ScopeId;
-use closure_rhino::check_argument;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
+use closure_rhino::{check_argument, check_state};
 
 /// Syntactic rules for the order in which the children of an expression are evaluated, and which
 /// children are only conditionally evaluated.
@@ -106,6 +106,37 @@ impl EvaluationOrder {
         }
     }
 
+    /// Returns the child of `parent` that is evaluated first, or `None` if `parent` has no
+    /// children.
+    ///
+    /// Use with `get_next_evaluated_sibling` to visit the children of a node in evaluation order.
+    // port: EvaluationOrder#getFirstEvaluatedChild
+    pub fn get_first_evaluated_child(ast: &Ast, parent: NodeId) -> Option<NodeId> {
+        if Self::evaluates_last_child_first(ast, parent) {
+            parent.get_last_child(ast)
+        } else {
+            parent.get_first_child(ast)
+        }
+    }
+
+    /// Returns the sibling that is evaluated immediately after `n` within a single evaluation of
+    /// its parent, or `None` if `n` is evaluated last.
+    ///
+    /// Like `is_evaluated_before_sibling`, this only describes evaluation order. It does not
+    /// account for conditionally evaluated children, such as the two arms of a `HOOK`.
+    // port: EvaluationOrder#getNextEvaluatedSibling
+    pub fn get_next_evaluated_sibling(ast: &Ast, n: NodeId) -> Option<NodeId> {
+        let parent = n.get_parent(ast).expect("NullPointerException");
+        if Self::evaluates_last_child_first(ast, parent) {
+            return if Some(n) == parent.get_last_child(ast) {
+                n.get_previous(ast)
+            } else {
+                None
+            };
+        }
+        n.get_next(ast)
+    }
+
     /// Returns whether, within a single evaluation of their common parent, `first` is evaluated
     /// before `second`.
     ///
@@ -128,8 +159,7 @@ impl EvaluationOrder {
             return false;
         }
         if Self::evaluates_last_child_first(ast, parent) {
-            // All the nodes that return true from evaluatesLastChildFirst have exactly two
-            // children.
+            check_state!(parent.has_two_children(ast), "%s", parent.to_string(ast));
             return Some(first) == parent.get_last_child(ast);
         }
         let mut sibling = first.get_next(ast);

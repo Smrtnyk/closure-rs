@@ -1459,7 +1459,12 @@ impl PeepholeReplaceKnownMethods {
         if let Some(arg2) = arg2 {
             let maybe_length = self.get_side_effect_free_number_value(compiler, arg2);
             if let Some(maybe_length) = maybe_length {
-                length = maybe_length as i32;
+                // An undefined length means "to the end of the string", the same as omitting it.
+                length = if NodeUtil::is_undefined(compiler, arg2) {
+                    string_length.wrapping_sub(start)
+                } else {
+                    maybe_length as i32
+                };
             } else {
                 return n;
             }
@@ -1520,7 +1525,12 @@ impl PeepholeReplaceKnownMethods {
         if let Some(arg2) = arg2 {
             let maybe_end = self.get_side_effect_free_number_value(compiler, arg2);
             if let Some(maybe_end) = maybe_end {
-                end = maybe_end as i32;
+                // An undefined end means "to the end of the string", the same as omitting it.
+                end = if NodeUtil::is_undefined(compiler, arg2) {
+                    string_length
+                } else {
+                    maybe_end as i32
+                };
             } else {
                 return n;
             }
