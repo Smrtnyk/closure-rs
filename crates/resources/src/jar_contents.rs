@@ -244,6 +244,22 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/error.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/error.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/error/",
+        content: EntryContent::Directory,
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/error/iserror.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/error/iserror.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/execute_async_generator.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/execute_async_generator.js"
@@ -362,6 +378,12 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/map_upsert.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/map_upsert.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/math.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/math.js"
@@ -414,6 +436,12 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/math/f16round.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/math/f16round.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/math/fround.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/math/fround.js"
@@ -459,6 +487,12 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         name: "com/google/javascript/jscomp/js/es6/math/sinh.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/math/sinh.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/math/sumprecise.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/math/sumprecise.js"
         )),
     },
     ArchiveEntry {
@@ -758,6 +792,16 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/regexp/",
+        content: EntryContent::Directory,
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/regexp/escape.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/regexp/escape.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/set.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/set.js"
@@ -922,6 +966,42 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/typedarray/frombase64.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/typedarray/frombase64.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/typedarray/fromhex.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/typedarray/fromhex.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/typedarray/setfrombase64.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/typedarray/setfrombase64.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/typedarray/setfromhex.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/typedarray/setfromhex.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/typedarray/tobase64.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/typedarray/tobase64.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/typedarray/tohex.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/typedarray/tohex.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/typedarray/toreversed.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/typedarray/toreversed.js"
@@ -980,15 +1060,39 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/util/base64options.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/util/base64options.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/util/construct.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/util/construct.js"
         )),
     },
     ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/util/createdataproperty.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/util/createdataproperty.js"
+        )),
+    },
+    ArchiveEntry {
         name: "com/google/javascript/jscomp/js/es6/util/createtemplatetagfirstarg.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/util/createtemplatetagfirstarg.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/util/decodebase64.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/util/decodebase64.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/util/decodehex.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/util/decodehex.js"
         )),
     },
     ArchiveEntry {
@@ -1079,6 +1183,12 @@ pub static JAR_ENTRIES: &[ArchiveEntry] = &[
         name: "com/google/javascript/jscomp/js/es6/util/validateiteratorcallback.js",
         content: EntryContent::File(include_bytes!(
             "../data/com/google/javascript/jscomp/js/es6/util/validateiteratorcallback.js"
+        )),
+    },
+    ArchiveEntry {
+        name: "com/google/javascript/jscomp/js/es6/util/validateuint8array.js",
+        content: EntryContent::File(include_bytes!(
+            "../data/com/google/javascript/jscomp/js/es6/util/validateuint8array.js"
         )),
     },
     ArchiveEntry {

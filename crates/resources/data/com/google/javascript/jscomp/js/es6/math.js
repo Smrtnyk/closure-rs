@@ -25,6 +25,7 @@
 'require es6/math/clz32';
 'require es6/math/cosh';
 'require es6/math/expm1';
+'require es6/math/f16round';
 'require es6/math/fround';
 'require es6/math/hypot';
 'require es6/math/imul';
@@ -33,5 +34,6 @@
 'require es6/math/log2';
 'require es6/math/sign';
 'require es6/math/sinh';
+'require es6/math/sumprecise';
 'require es6/math/tanh';
 'require es6/math/trunc';

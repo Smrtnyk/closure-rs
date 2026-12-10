@@ -330,6 +330,13 @@ Math.fround = function(value) {};
  */
 Math.f16round = function(x) {};
 
+/**
+ * @param {!Iterable<number>} items
+ * @return {number}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/sumPrecise
+ */
+Math.sumPrecise = function(items) {};
+
 
 /**
  * @param {string} string
@@ -344,6 +351,14 @@ RegExp.escape = function(string) {};
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp/unicodeSets
  */
 RegExp.prototype.unicodeSets;
+
+/**
+ * @param {*} value
+ * @return {boolean} Whether `value` is a native Error instance.
+ * @nosideeffects
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Error/isError
+ */
+Error.isError = function(value) {};
 
 // Well-known symbols
 
@@ -412,6 +427,31 @@ Date.prototype[Symbol.toPrimitive] = function(hint) {};
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/Symbol.toStringTag
  */
 JSONType.prototype[Symbol.toStringTag];
+
+/**
+ * @interface
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/rawJSON
+ */
+function RawJSON() {}
+
+/** @const {string} */
+RawJSON.prototype.rawJSON;
+
+/**
+ * @param {string} text
+ * @return {!RawJSON}
+ * @throws {SyntaxError}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/rawJSON
+ */
+JSONType.prototype.rawJSON = function(text) {};
+
+/**
+ * @param {*} value
+ * @return {boolean}
+ * @nosideeffects
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/isRawJSON
+ */
+JSONType.prototype.isRawJSON = function(value) {};
 
 
 /**
