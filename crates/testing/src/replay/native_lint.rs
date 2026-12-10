@@ -148,12 +148,14 @@ lint_constructors! {
     "CheckVar" => CheckVar,
 }
 
-const EXTRA_REQUIRES_INIT: &str = "com.google.javascript.jscomp.lint.CheckExtraRequires#<init>(com.google.javascript.jscomp.AbstractCompiler,com.google.common.collect.ImmutableSet)";
+const EXTRA_REQUIRES_INIT: &str = "com.google.javascript.jscomp.lint.CheckExtraRequires#<init>(com.google.javascript.jscomp.AbstractCompiler)";
+// TODO(sync-v20261208): remove legacy 2-arg signature once v20261208 records replace v20261201.
+const EXTRA_REQUIRES_INIT_LEGACY: &str = "com.google.javascript.jscomp.lint.CheckExtraRequires#<init>(com.google.javascript.jscomp.AbstractCompiler,com.google.common.collect.ImmutableSet)";
 
 // port: ReplayDsl#invoke (CheckExtraRequires and the sorted-check helpers)
 fn other_entry(signature: &str) -> Option<Entry> {
     Some(match signature {
-        EXTRA_REQUIRES_INIT => extra_requires,
+        EXTRA_REQUIRES_INIT | EXTRA_REQUIRES_INIT_LEGACY => extra_requires,
         s if s == format!("{PROVIDES_SORTED_HOST}#<init>()") => provides_sorted_host,
         s if s
             == format!(
@@ -177,7 +179,7 @@ fn other_entry(signature: &str) -> Option<Entry> {
 // port: ReplayDsl#invoke (CheckExtraRequires under the compiler loan)
 fn other_borrowed_entry(signature: &str) -> Option<BorrowedEntry> {
     Some(match signature {
-        EXTRA_REQUIRES_INIT => extra_requires_borrowed,
+        EXTRA_REQUIRES_INIT | EXTRA_REQUIRES_INIT_LEGACY => extra_requires_borrowed,
         _ => return None,
     })
 }
@@ -206,11 +208,14 @@ fn requires_to_remove(value: &DslValue) -> Result<Option<IndexSet<String>>, Thro
 
 // port: CheckExtraRequires#CheckExtraRequires
 fn extra_requires(_ctx: &mut Ctx, args: Vec<DslValue>) -> Result<DslValue, Throwable> {
-    let [DslValue::Compiler(c), set] = args.as_slice() else {
-        return Err(bad());
+    let pass = match args.as_slice() {
+        [DslValue::Compiler(c)] => CheckExtraRequires::new(&c.borrow(), None),
+        [DslValue::Compiler(c), set] => {
+            let set = requires_to_remove(set)?;
+            CheckExtraRequires::new(&c.borrow(), set)
+        }
+        _ => return Err(bad()),
     };
-    let set = requires_to_remove(set)?;
-    let pass = CheckExtraRequires::new(&c.borrow(), set);
     Ok(pass_value(pass))
 }
 
@@ -220,11 +225,15 @@ fn extra_requires_borrowed(
     args: Vec<DslValue>,
     compiler: &mut Compiler,
 ) -> Result<DslValue, Throwable> {
-    let [DslValue::Compiler(_), set] = args.as_slice() else {
-        return Err(bad());
+    let pass = match args.as_slice() {
+        [DslValue::Compiler(_)] => CheckExtraRequires::new(compiler, None),
+        [DslValue::Compiler(_), set] => {
+            let set = requires_to_remove(set)?;
+            CheckExtraRequires::new(compiler, set)
+        }
+        _ => return Err(bad()),
     };
-    let set = requires_to_remove(set)?;
-    Ok(pass_value(CheckExtraRequires::new(compiler, set)))
+    Ok(pass_value(pass))
 }
 
 // port: ReplayValues#instantiate (helper holder's declared no-argument constructor)

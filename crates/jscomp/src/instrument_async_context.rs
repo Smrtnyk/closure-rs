@@ -517,8 +517,7 @@ impl InstrumentAsyncContext {
         }
         check_not_null!(inner.get_last_child(t)).replace_with(t, generator_body);
 
-        generator_body =
-            self.add_finally_suspend(t.get_compiler(), generator_body, function_context);
+        generator_body = self.add_finally_suspend(t, generator_body, function_context);
         let resume = function_context.resume(t.get_compiler(), &self.ast_factory);
         let resume_statement = IR::expr_result(t, resume);
         generator_body.add_child_to_front(t, resume_statement);
@@ -553,12 +552,6 @@ impl InstrumentAsyncContext {
 
         t.get_compiler().report_change_to_change_scope(f);
         t.get_compiler().report_change_to_change_scope(inner);
-        // Instrumentation may move functions into a new nested scope.
-        NodeUtil::add_feature_to_script(
-            t.get_compiler(),
-            script,
-            Feature::BLOCK_SCOPED_FUNCTION_DECLARATION,
-        );
     }
 
     // port: InstrumentAsyncContext#instrumentGeneratorMethod
@@ -622,7 +615,7 @@ impl InstrumentAsyncContext {
         // Add a finally-suspend wrapper and an initial resume call around the original generator
         // body (which has already had its yields/awaits instrumented).
         let f_body = check_not_null!(f.get_last_child(t));
-        let generator_body = self.add_finally_suspend(t.get_compiler(), f_body, function_context);
+        let generator_body = self.add_finally_suspend(t, f_body, function_context);
         let resume = function_context.resume(t.get_compiler(), &self.ast_factory);
         let resume_statement = IR::expr_result(t, resume);
         generator_body.add_child_to_front(t, resume_statement);
@@ -750,12 +743,6 @@ impl InstrumentAsyncContext {
         t.get_compiler()
             .report_change_to_change_scope(new_inner_method);
         t.get_compiler().report_change_to_enclosing_scope(fp);
-        // Instrumentation may move functions into a new nested scope.
-        NodeUtil::add_feature_to_script(
-            t.get_compiler(),
-            script,
-            Feature::BLOCK_SCOPED_FUNCTION_DECLARATION,
-        );
     }
 
     // port: InstrumentAsyncContext#simplifyParameter
@@ -830,20 +817,20 @@ impl InstrumentAsyncContext {
     // port: InstrumentAsyncContext#instrumentAsyncFunction
     fn instrument_async_function(
         &mut self,
-        compiler: &mut AbstractCompiler,
+        t: &mut NodeTraversal<'_>,
         f: NodeId,
         function_context: &FunctionContext,
     ) {
         // Add a variable to the front of the body
-        let block = check_not_null!(f.get_last_child(compiler));
-        let new_block = self.add_finally_suspend(compiler, block, function_context);
+        let block = check_not_null!(f.get_last_child(t));
+        let new_block = self.add_finally_suspend(t, block, function_context);
         let factory_call = self
-            .create_factory_call(compiler, function_context.factory_name, &[])
-            .srcref_tree_if_missing(compiler, new_block);
-        new_block.add_child_to_front(compiler, factory_call);
-        let first = check_not_null!(new_block.get_first_child(compiler));
-        self.add_suspend_resume_vars_after(compiler, first, function_context);
-        compiler.report_change_to_change_scope(f);
+            .create_factory_call(t.get_compiler(), function_context.factory_name, &[])
+            .srcref_tree_if_missing(t, new_block);
+        new_block.add_child_to_front(t, factory_call);
+        let first = check_not_null!(new_block.get_first_child(t));
+        self.add_suspend_resume_vars_after(t.get_compiler(), first, function_context);
+        t.get_compiler().report_change_to_change_scope(f);
 
         // TODO(sdh): Need to instrument async functions for unhandled rejections.
         // Ideally this would happen after devirtualization and then we can extract a
@@ -856,19 +843,26 @@ impl InstrumentAsyncContext {
     // port: InstrumentAsyncContext#addFinallySuspend
     fn add_finally_suspend(
         &self,
-        compiler: &mut AbstractCompiler,
+        t: &mut NodeTraversal<'_>,
         block: NodeId,
         function_context: &FunctionContext,
     ) -> NodeId {
-        let placeholder = IR::empty(compiler);
-        block.replace_with(compiler, placeholder);
-        let suspend = function_context.suspend(compiler, &self.ast_factory);
-        let suspend_statement = IR::expr_result(compiler, suspend);
-        let finally_block = IR::block_with_child(compiler, suspend_statement);
-        let try_finally = IR::try_finally(compiler, block, finally_block);
-        let new_block =
-            IR::block_with_child(compiler, try_finally).srcref_tree_if_missing(compiler, block);
-        placeholder.replace_with(compiler, new_block);
+        let placeholder = IR::empty(t);
+        block.replace_with(t, placeholder);
+        let suspend = function_context.suspend(t.get_compiler(), &self.ast_factory);
+        let suspend_statement = IR::expr_result(t, suspend);
+        let finally_block = IR::block_with_child(t, suspend_statement);
+        let try_finally = IR::try_finally(t, block, finally_block);
+        let new_block = IR::block_with_child(t, try_finally).srcref_tree_if_missing(t, block);
+        placeholder.replace_with(t, new_block);
+        // Wrapping a function body in try-finally may move function declarations into a nested
+        // block.
+        let script = check_not_null!(t.get_current_script());
+        NodeUtil::add_feature_to_script(
+            t.get_compiler(),
+            script,
+            Feature::BLOCK_SCOPED_FUNCTION_DECLARATION,
+        );
         new_block
     }
 
@@ -1074,7 +1068,7 @@ impl Callback for InstrumentAsyncContext {
                 self.instrument_generator_function(t, n, &context);
             } else {
                 check_state!(n.is_async_function(t));
-                self.instrument_async_function(t.get_compiler(), n, &context);
+                self.instrument_async_function(t, n, &context);
             }
         }
     }

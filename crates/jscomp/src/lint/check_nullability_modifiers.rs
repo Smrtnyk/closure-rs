@@ -22,6 +22,16 @@
 //!
 //! Primitive and literal types should not be preceded by a `!` modifier. Reference types must be
 //! preceded by a `?` or `!` modifier.
+//!
+//! This is a purely syntactic lint check in the `lintChecks` diagnostic group: it does not
+//! consult the type registry, so it can run one file at a time and is fast. Because it cannot tell
+//! whether a name refers to a class, an enum, or a typedef, it only enforces the style guide rule
+//! that a modifier be present, and fixes for its warnings (usually adding '!') may change the
+//! meaning of the type.
+//!
+//! Compare with `crate::implicit_nullability_check::ImplicitNullabilityCheck`, a type-aware check
+//! in the `analyzerChecks` group that resolves each name and only suggests the '?' or '!' that
+//! makes the existing implicit nullability explicit.
 
 use crate::{
     abstract_compiler::AbstractCompiler,

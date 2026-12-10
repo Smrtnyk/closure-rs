@@ -1350,8 +1350,7 @@ impl Es6RewriteDestructuring {
     ) -> NodeId {
         let undefined = self.ast_factory.create_undefined_value(compiler);
         undefined.make_non_indexable(compiler);
-        let color = getprop.get_color(compiler);
-        let getprop_clone = getprop.clone_tree(compiler).set_color(compiler, color);
+        let getprop_clone = getprop.clone_tree(compiler);
         let sheq = self.ast_factory.create_sheq(compiler, getprop, undefined);
         self.ast_factory
             .create_hook(compiler, sheq, default_value, getprop_clone)

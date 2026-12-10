@@ -246,6 +246,32 @@ fn test_class_no_inheritances_does_not_inject() {
     assert!(injected.is_empty(), "{injected:?} is empty");
 }
 
+// port: InjectTranspilationRuntimeLibrariesTest#testPublicClassFields_protoFieldInjectsGlobal_ordinaryFieldDoesNot
+#[test]
+fn test_public_class_fields_proto_field_injects_global_ordinary_field_does_not() {
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected_for_proto = t.parse_and_run_injection_pass("class A { __proto__ = 1; }");
+    assert!(
+        injected_for_proto.contains("util/global"),
+        "{injected_for_proto:?} contains util/global"
+    );
+
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected_for_computed_proto =
+        t.parse_and_run_injection_pass("class A { ['__proto__'] = 1; }");
+    assert!(
+        injected_for_computed_proto.contains("util/global"),
+        "{injected_for_computed_proto:?} contains util/global"
+    );
+
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected_for_ordinary = t.parse_and_run_injection_pass("class A { x = 1; }");
+    assert!(
+        injected_for_ordinary.is_empty(),
+        "{injected_for_ordinary:?} is empty"
+    );
+}
+
 // port: InjectTranspilationRuntimeLibrariesTest#testInjectRuntimeLibraries_forceInject
 #[test]
 fn test_inject_runtime_libraries_force_inject() {

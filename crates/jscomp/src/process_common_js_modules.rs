@@ -43,8 +43,10 @@ use crate::{
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
     scope::ScopeId,
+    syntactic_scope_creator::SyntacticScopeCreator,
     var::VarId,
 };
+use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
@@ -54,6 +56,7 @@ use closure_rhino::{
     qualified_name::QualifiedName,
     token::Token,
 };
+use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, Mutex};
 
 // port: ProcessCommonJSModules#UNKNOWN_REQUIRE_ENSURE
@@ -69,7 +72,7 @@ pub static SUSPICIOUS_EXPORTS_ASSIGNMENT: DiagnosticType = DiagnosticType::warni
 );
 
 // port: ProcessCommonJSModules#EXPORTS
-const EXPORTS: &str = "exports";
+pub(crate) const EXPORTS: &str = "exports";
 // port: ProcessCommonJSModules#MODULE
 const MODULE: &str = "module";
 // port: ProcessCommonJSModules#REQUIRE
@@ -315,7 +318,22 @@ impl ProcessCommonJSModules {
     pub fn is_common_js_export(
         t: &mut NodeTraversal<'_>,
         export: NodeId,
+        resolution_mode: ResolutionMode,
+    ) -> bool {
+        Self::is_common_js_export_with_redeclared(
+            t,
+            export,
+            resolution_mode,
+            /* redeclared_global_exports= */ None,
+        )
+    }
+
+    // port: ProcessCommonJSModules#isCommonJsExport(NodeTraversal, Node, ResolutionMode, Map)
+    pub(crate) fn is_common_js_export_with_redeclared(
+        t: &mut NodeTraversal<'_>,
+        export: NodeId,
         _resolution_mode: ResolutionMode,
+        redeclared_global_exports: Option<&RefCell<IndexMap<CompilerInput, NodeId>>>,
     ) -> bool {
         if export.matches_qualified_name(t, format!("{MODULE}.{EXPORTS}"))
             || (export.is_get_elem(t)
@@ -335,7 +353,7 @@ impl ProcessCommonJSModules {
             let scope = t.get_scope();
             let name = export.get_string(t);
             let v = scope.get_var(t.get_compiler(), name);
-            if v.is_none_or(|v| v.is_global(t.get_compiler())) {
+            if Self::is_implicit_exports_var_with_redeclared(t, v, redeclared_global_exports) {
                 return true;
             }
         }
@@ -346,6 +364,65 @@ impl ProcessCommonJSModules {
     fn is_common_js_export_with_options(t: &mut NodeTraversal<'_>, export: NodeId) -> bool {
         let resolution_mode = t.get_compiler().get_options().get_module_resolution_mode();
         Self::is_common_js_export(t, export, resolution_mode)
+    }
+
+    /// Whether `v` is the implicit CommonJS `exports` object: not declared in the current
+    /// input, declared in externs, or the UMD declaration `var exports = exports`. A top-level
+    /// `var exports = {}` in the current input is an ordinary variable, not the module's exports
+    /// object.
+    // port: ProcessCommonJSModules#isImplicitExportsVar(NodeTraversal, Var)
+    fn is_implicit_exports_var(t: &mut NodeTraversal<'_>, v: Option<VarId>) -> bool {
+        Self::is_implicit_exports_var_with_redeclared(
+            t, v, /* redeclared_global_exports= */ None,
+        )
+    }
+
+    // port: ProcessCommonJSModules#isImplicitExportsVar(NodeTraversal, Var, Map)
+    fn is_implicit_exports_var_with_redeclared(
+        t: &mut NodeTraversal<'_>,
+        v: Option<VarId>,
+        redeclared_global_exports: Option<&RefCell<IndexMap<CompilerInput, NodeId>>>,
+    ) -> bool {
+        let Some(v) = v else {
+            return true;
+        };
+        if v.is_extern(t.get_compiler()) {
+            return true;
+        }
+        if !v.is_global(t.get_compiler()) {
+            return false;
+        }
+        let current_input = check_not_null!(t.get_input()).clone();
+        let var_input = v
+            .get_input(t.get_compiler())
+            .expect("NullPointerException: v.getInput()");
+        let name_node = if var_input != current_input {
+            let node = if let Some(redeclared) = redeclared_global_exports {
+                redeclared.borrow().get(&current_input).copied()
+            } else {
+                let current_script = t.get_current_script().unwrap();
+                let script_scope = SyntacticScopeCreator::new().create_scope(
+                    t.get_compiler(),
+                    current_script,
+                    None,
+                );
+                let script_var = script_scope.get_var(t.get_compiler(), EXPORTS);
+                script_var.and_then(|sv| sv.get_name_node(t.get_compiler()))
+            };
+            let Some(node) = node else {
+                return true;
+            };
+            node
+        } else {
+            check_not_null!(
+                v.get_name_node(t.get_compiler()),
+                "%s",
+                v.to_string(t.get_compiler())
+            )
+        };
+        name_node.has_children(t)
+            && name_node.get_first_child(t).unwrap().is_name(t)
+            && name_node.get_first_child(t).unwrap().get_string_ref(t) == EXPORTS
     }
 
     /// Recognize if a node is a dynamic module import. Currently only the webpack dynamic import
@@ -988,7 +1065,7 @@ impl Callback for FindImportsAndExports {
         if n.is_name(t) && n.get_string(t) == EXPORTS {
             let scope = t.get_scope();
             let v = scope.get_var(t.get_compiler(), EXPORTS);
-            if v.is_none_or(|v| v.is_global(t.get_compiler())) {
+            if ProcessCommonJSModules::is_implicit_exports_var(t, v) {
                 let q_name_root = ProcessCommonJSModules::get_base_qualified_name_node(t, n);
                 if q_name_root.matches_qualified_name(t, EXPORTS)
                     && NodeUtil::is_l_value(t, q_name_root)
@@ -2372,8 +2449,9 @@ impl RewriteModule {
                     return;
                 }
 
-                // refs to 'exports' are handled separately.
-                if name == EXPORTS {
+                // refs to implicit 'exports' are handled separately.
+                if name == EXPORTS && ProcessCommonJSModules::is_implicit_exports_var(t, Some(var))
+                {
                     return;
                 }
 

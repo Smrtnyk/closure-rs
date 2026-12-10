@@ -1356,10 +1356,16 @@ impl Callback for RewriteRequiresForEs6Modules<'_> {
                     // const {a, c:b} = goog.require('an.es6.namespace');
                     // const a = module$es6.a;
                     // const b = module$es6.c;
-                    let mut child = statement_node
-                        .get_first_first_child(t)
-                        .unwrap()
-                        .get_first_child(t);
+                    let obj_pattern = statement_node.get_first_first_child(t).unwrap();
+                    if obj_pattern.has_children(t) {
+                        let current_script = t.get_current_script().unwrap();
+                        NodeUtil::add_feature_to_script(
+                            t.get_compiler(),
+                            current_script,
+                            Feature::CONST_DECLARATIONS,
+                        );
+                    }
+                    let mut child = obj_pattern.get_first_child(t);
                     while let Some(c) = child {
                         check_state!(c.is_string_key(t));
                         check_state!(c.get_first_child(t).unwrap().is_name(t));

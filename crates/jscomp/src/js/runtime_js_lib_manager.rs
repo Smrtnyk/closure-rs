@@ -32,12 +32,13 @@
 //! (`Compiler::get_runtime_js_lib_manager`).
 
 use crate::{change_tracker::ChangeTracker, compiler::Compiler};
+use closure_parsing::parser::feature_set::FeatureSet;
 pub use closure_resources::js::runtime_js_lib_manager::{FieldsTable, RUNTIME_LIB_DIR};
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, ObjectProp},
 };
 use std::sync::{
     Arc,
@@ -340,6 +341,30 @@ impl RuntimeJsLibManager {
 
         // Insert the code immediately after the last-inserted runtime library, if any.
         let parent = (self.node_for_code_insertion)(compiler);
+        check_state!(parent.is_script(compiler), "%s", parent.to_string(compiler));
+        let injected_features = check_not_null!(
+            Self::get_feature_set(compiler, ast),
+            "%s",
+            ast.to_string(compiler)
+        );
+        let parent_features = Self::get_feature_set(compiler, parent);
+        match parent_features {
+            None => {
+                parent.set_feature_set(
+                    compiler,
+                    Some(ObjectProp::Opaque(Arc::new(injected_features))),
+                );
+            }
+            Some(parent_features) if !parent_features.contains(injected_features) => {
+                parent.set_feature_set(
+                    compiler,
+                    Some(ObjectProp::Opaque(Arc::new(
+                        parent_features.union(injected_features),
+                    ))),
+                );
+            }
+            _ => {}
+        }
         if self.last_injected_library.is_none() {
             parent.add_children_to_front(compiler, first_child);
         } else {
@@ -350,6 +375,17 @@ impl RuntimeJsLibManager {
         let (change_tracker, arena) = (self.change_tracker)(compiler);
         change_tracker.report_change_to_enclosing_scope(arena, parent);
         Some(end_of_lib)
+    }
+
+    fn get_feature_set(ast: &Ast, node: NodeId) -> Option<FeatureSet> {
+        node.get_feature_set(ast).map(|prop| match prop {
+            ObjectProp::Opaque(prop) => *prop
+                .as_ref()
+                .as_any()
+                .downcast_ref::<FeatureSet>()
+                .expect("ClassCastException"),
+            _ => panic!("ClassCastException"),
+        })
     }
 
     // port: RuntimeJsLibManager#injectLibraryDependencies
