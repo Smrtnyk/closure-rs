@@ -43,19 +43,25 @@ use closure_jstype::{
     boolean_literal_set::BooleanLiteralSet,
     function_type::{FunctionType, FunctionTypeBuilder},
     js_type::JSType,
+    js_type_class::JSTypeClass,
     js_type_native::JSTypeNative,
     js_type_registry::JSTypeRegistry,
     named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
     no_resolved_type::NoResolvedType,
     object_type::ObjectType,
+    rhino::js_type_expression::JSTypeExpressionExt,
     static_typed_scope::StaticTypedScope,
+    templatized_type::TemplatizedType,
     testing::{
         base_js_type_test_case::{BaseJSTypeTestCase, SharedTestErrorReporter},
         map_based_scope::MapBasedScope,
         type_subject::TypeSubject,
     },
 };
-use closure_rhino::{error_reporter::NullErrorReporter, ir::IR, js_string::JsString, node::Ast};
+use closure_rhino::{
+    error_reporter::NullErrorReporter, ir::IR, js_string::JsString,
+    js_type_expression::JSTypeExpression, node::Ast, token::Token,
+};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -632,4 +638,224 @@ fn test_named_resolve_result_boolean_outcomes_and_null_scope() {
         &mut error_reporter,
     ))
     .is_same_instance_as(none_kind_nt);
+}
+
+// port: NamedTypeTest#testEvaluateAndResolveBangCastOfForwardDeclaredTypePreservesNoResolvedType
+#[test]
+fn test_evaluate_and_resolve_bang_cast_of_forward_declared_type_preserves_no_resolved_type() {
+    let (mut f, _, _) = set_up();
+    f.reset_registry_with_forward_declared_name("SVGElement");
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let str_node = IR::string(&mut f.ast, "SVGElement");
+    let bang_node = f.ast.new_node_with_child(Token::BANG, str_node);
+    let expr = JSTypeExpression::new(bang_node, "svg.js");
+
+    let evaluated = expr.evaluate(&mut f.reg, &mut f.ast, Some(empty_scope.clone()));
+    let resolved = evaluated.resolve_with_reporter(&mut f.reg, &f.ast, &mut error_reporter);
+    assert!(!resolved.is_unknown_type(&mut f.reg, &f.ast));
+    assert!(resolved.is_no_resolved_type(&f.reg));
+    assert_eq!(
+        resolved.get_display_name(&f.reg).as_deref(),
+        Some("SVGElement")
+    );
+    assert_eq!(resolved.get_type_class(&f.reg), JSTypeClass::NO_RESOLVED);
+
+    // Direct resolve on an already-resolved forward-declared NamedType also preserves the
+    // NoResolvedType instance rather than collapsing to UnknownType.
+    let named = named_type_builder(&f, "SVGElement")
+        .set_scope(Some(empty_scope))
+        .build(&mut f.reg, &f.ast);
+    let resolved_direct = named.resolve_with_reporter(&mut f.reg, &f.ast, &mut error_reporter);
+    assert!(!resolved_direct.is_unknown_type(&mut f.reg, &f.ast));
+    assert!(resolved_direct.is_no_resolved_type(&f.reg));
+    assert_eq!(
+        resolved_direct.get_display_name(&f.reg).as_deref(),
+        Some("SVGElement")
+    );
+    assert_eq!(
+        resolved_direct.get_type_class(&f.reg),
+        JSTypeClass::NO_RESOLVED
+    );
+}
+
+// port: NamedTypeTest#testForwardReferencedTypedefAliasToNoResolvedTypePropagatesIsNoResolved
+#[test]
+fn test_forward_referenced_typedef_alias_to_no_resolved_type_propagates_is_no_resolved() {
+    let (f, _, _) = set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![
+            JsString::from("app.view.ViewManager.TimingData"),
+            JsString::from("app.view.NavigationServices.TimingData"),
+        ],
+    );
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let param_bang;
+    let rhs_bang;
+    let fn_type;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let param_raw = NamedTypeBuilder::new(&reg, "app.view.ViewManager.TimingData")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("source", 1, 0)
+            .build(&mut reg, &ast);
+        param_bang = param_raw.get_bang_type(&mut reg, &ast);
+
+        let rhs_raw = NamedTypeBuilder::new(&reg, "app.view.NavigationServices.TimingData")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope))
+            .set_error_reporting_location("source", 1, 0)
+            .build(&mut reg, &ast);
+        rhs_bang = rhs_raw.get_bang_type(&mut reg, &ast);
+        reg.declare_type(&ast, None, "app.view.ViewManager.TimingData", rhs_bang);
+
+        let params = reg.create_parameters(&[param_bang]);
+        fn_type = FunctionTypeBuilder::new()
+            .with_parameters(params)
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    // Parameter slot remains the original NamedType, now marked isNoResolvedType() == true with
+    // its own display name.
+    let kept_param = fn_type.get_parameters(&reg)[0].get_jstype();
+    TypeSubject::assert_type(kept_param).is_same_instance_as(param_bang);
+    assert!(param_bang.is_no_resolved_type(&reg));
+    assert_eq!(
+        param_bang.get_display_name(&reg).as_deref(),
+        Some("app.view.ViewManager.TimingData")
+    );
+    assert!(rhs_bang.is_no_resolved_type(&reg));
+    assert_eq!(
+        rhs_bang.get_display_name(&reg).as_deref(),
+        Some("app.view.NavigationServices.TimingData")
+    );
+
+    // Resolving paramBang or reading its referenced type yields the underlying target
+    // NoResolvedType.
+    let resolved_target = param_bang.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    assert!(resolved_target.is_no_resolved_type(&reg));
+    assert_eq!(
+        resolved_target.get_display_name(&reg).as_deref(),
+        Some("app.view.NavigationServices.TimingData")
+    );
+
+    let referenced =
+        NamedType::get_referenced_type(param_bang.to_maybe_named_type(&reg).unwrap(), &reg);
+    assert!(referenced.is_no_resolved_type(&reg));
+    assert_eq!(
+        referenced.get_display_name(&reg).as_deref(),
+        Some("app.view.NavigationServices.TimingData")
+    );
+}
+
+// port: NamedTypeTest#testForwardReferencedTemplatizedNamedTypeResolvesCompositeTemplateValues
+#[test]
+fn test_forward_referenced_templatized_named_type_resolves_composite_template_values() {
+    let (mut f, _, _) = set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let tpl_o;
+    let tpl_t;
+    let event_inst;
+    let my_event_inst;
+    let direct_ref;
+    let fwd_arg_ref;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        // class Event<E> {}
+        let tpl_e = f.reg.create_template_type(&f.ast, "E");
+        let event_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Event")
+            .with_template_keys(&mut f.reg, &f.ast, vec![tpl_e])
+            .build(&mut f.reg, &f.ast);
+        event_inst = event_ctor.get_instance_type(&f.reg).unwrap();
+
+        // class Observable<O> {}
+        tpl_o = f.reg.create_template_type(&f.ast, "O");
+        let obs_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Observable")
+            .with_template_keys(&mut f.reg, &f.ast, vec![tpl_o])
+            .build(&mut f.reg, &f.ast);
+        let obs_inst = obs_ctor.get_instance_type(&f.reg).unwrap();
+
+        // class MyEvent {}
+        my_event_inst = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("MyEvent")
+            .build(&mut f.reg, &f.ast)
+            .get_instance_type(&f.reg)
+            .unwrap();
+
+        // Forward reference 1: EventObservable<MyEvent> (concrete type argument).
+        direct_ref = named_type_builder(&f, "EventObservable")
+            .set_scope(Some(empty_scope.clone()))
+            .set_template_types(vec![my_event_inst])
+            .build(&mut f.reg, &f.ast);
+
+        // Forward reference 2: EventObservable<FwdMyEvent> (forward-referenced type argument).
+        let fwd_arg = named_type_builder(&f, "FwdMyEvent")
+            .set_scope(Some(empty_scope.clone()))
+            .build(&mut f.reg, &f.ast);
+        fwd_arg_ref = named_type_builder(&f, "EventObservable")
+            .set_scope(Some(empty_scope))
+            .set_template_types(vec![fwd_arg])
+            .build(&mut f.reg, &f.ast);
+
+        // Define class EventObservable<T> extends Observable<Event<T>> {} after both forward
+        // references were created.
+        tpl_t = f.reg.create_template_type(&f.ast, "T");
+        let event_of_t = f.reg.create_templatized_type(&f.ast, event_inst, &[tpl_t]);
+        let obs_of_event_t = f
+            .reg
+            .create_templatized_type(&f.ast, obs_inst, &[event_of_t]);
+        let event_obs_map = obs_of_event_t
+            .get_template_type_map(&f.reg)
+            .copy_with_extension(&mut f.reg, &f.ast, &[tpl_t], &[]);
+        let event_obs_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("EventObservable")
+            .set_template_type_map(event_obs_map)
+            .set_template_param_count(1)
+            .build(&mut f.reg, &f.ast);
+        let event_obs_inst = event_obs_ctor.get_instance_type(&f.reg).unwrap();
+
+        assert!(
+            f.reg
+                .declare_type(&f.ast, None, "EventObservable", event_obs_inst)
+        );
+        assert!(
+            f.reg
+                .declare_type(&f.ast, None, "FwdMyEvent", my_event_inst)
+        );
+        closer.close(&mut f.reg, &f.ast);
+    }
+
+    for r in [direct_ref, fwd_arg_ref] {
+        let resolved = r.resolve_with_reporter(&mut f.reg, &f.ast, &mut error_reporter);
+        assert!(resolved.is_templatized_type(&f.reg));
+        let map = resolved.get_template_type_map(&f.reg);
+        let resolved_t = map.get_resolved_template_type(&mut f.reg, &f.ast, tpl_t);
+        TypeSubject::assert_type(resolved_t).is_equal_to(&mut f.reg, &f.ast, my_event_inst);
+
+        let resolved_o = map.get_resolved_template_type(&mut f.reg, &f.ast, tpl_o);
+        assert!(!resolved_o.has_any_template_types(&mut f.reg, &f.ast));
+        assert!(resolved_o.is_templatized_type(&f.reg));
+        let o_tmpl = resolved_o.to_maybe_templatized_type(&f.reg).unwrap();
+        let o_ref = TemplatizedType::get_referenced_type(o_tmpl, &f.reg);
+        TypeSubject::assert_type(o_ref).is_equal_to(&mut f.reg, &f.ast, event_inst);
+        let o_args = o_tmpl.get_template_types(&f.reg).unwrap();
+        assert_eq!(o_args.len(), 1);
+        assert!(o_args[0].equals(&mut f.reg, &f.ast, my_event_inst));
+    }
 }

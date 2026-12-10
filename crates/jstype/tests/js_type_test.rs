@@ -46,17 +46,20 @@ use closure_jstype::{
     js_type::{JSType, UnitTestingJSType, UnitTestingJSTypeData},
     js_type_class::JSTypeClass,
     js_type_registry::JSTypeRegistry,
-    named_type::{NamedTypeBuilder, ResolutionKind},
+    named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
     no_resolved_type::NoResolvedType,
     object_type::ObjectType,
     property::PropertyKey,
     prototype_object_type::PrototypeObjectTypeBuilder,
     record_type_builder::RecordTypeBuilder,
+    static_typed_scope::StaticTypedScope,
     testing::{
-        asserts::Asserts, base_js_type_test_case::BaseJSTypeTestCase,
-        map_based_scope::MapBasedScope, type_subject::TypeSubject,
+        asserts::Asserts,
+        base_js_type_test_case::{BaseJSTypeTestCase, SharedTestErrorReporter},
+        map_based_scope::MapBasedScope,
+        type_subject::TypeSubject,
     },
-    union_type::UnionType,
+    union_type::{UnionType, UnionTypeBuilder},
 };
 use closure_rhino::{
     js_string::JsString,
@@ -14211,6 +14214,15 @@ fn nullish_outcome_get_restricted_type_given_outcome() {
         Outcome::NULLISH,
     );
     TypeSubject::assert_type(_expr10).is_equal_to(&mut f.base.reg, &f.base.ast, f.base.no_type);
+    let checked_unk_restricted = f
+        .base
+        .checked_unknown_type
+        .get_restricted_type_given_outcome(&mut f.base.reg, &f.base.ast, Outcome::NULLISH);
+    TypeSubject::assert_type(checked_unk_restricted).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.no_type,
+    );
     let _expr11 = f.base.create_nullable_type(f.base.string_type);
     let nullable_string_value = _expr11;
     let _expr12 = nullable_string_value.get_restricted_type_given_outcome(
@@ -14227,6 +14239,33 @@ fn nullish_outcome_get_restricted_type_given_outcome() {
         Outcome::NULLISH,
     );
     TypeSubject::assert_type(_expr14).is_equal_to(&mut f.base.reg, &f.base.ast, f.base.null_type);
+    let string_or_undefined = f
+        .base
+        .create_union_type(&[f.base.string_type, f.base.void_type]);
+    let restricted_str_undef = string_or_undefined.get_restricted_type_given_outcome(
+        &mut f.base.reg,
+        &f.base.ast,
+        Outcome::NULLISH,
+    );
+    TypeSubject::assert_type(restricted_str_undef).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.void_type,
+    );
+    // UnknownType | null collapses to UnknownType, which also restricts to NO_TYPE.
+    let unknown_or_null = f
+        .base
+        .create_union_type(&[f.base.unknown_type, f.base.null_type]);
+    let restricted_unk_null = unknown_or_null.get_restricted_type_given_outcome(
+        &mut f.base.reg,
+        &f.base.ast,
+        Outcome::NULLISH,
+    );
+    TypeSubject::assert_type(restricted_unk_null).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.no_type,
+    );
 }
 
 // port: JSTypeTest#falseNotNullOutcomeGetRestrictedTypeGivenOutcome
@@ -16172,4 +16211,471 @@ fn test_function_get_least_supertype_return_union_order() {
     assert_eq!(alternates.len(), 2);
     assert!(alternates[0].equals(&mut f.base.reg, &f.base.ast, err_b));
     assert!(alternates[1].equals(&mut f.base.reg, &f.base.ast, err_a));
+}
+
+// port: JSTypeTest#testSubclassOfNoResolvedTypeNotSubtypeOfObjectAndPreservedInUnion
+#[test]
+fn test_subclass_of_no_resolved_type_not_subtype_of_object_and_preserved_in_union() {
+    let f = Fixture::set_up();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.base.error_reporter.clone())),
+        vec![JsString::from("app.diagnostics.UserActionType")],
+    );
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let user_action;
+    let normal_cls;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let fwd_base = NamedTypeBuilder::new(&reg, "app.diagnostics.UserActionType")
+            .set_scope(Some(empty_scope))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("source", 1, 0)
+            .build(&mut reg, &ast);
+
+        let sub_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("UserActionType")
+            .with_prototype_based_on(fwd_base)
+            .build(&mut reg, &ast);
+        user_action = sub_ctor.get_instance_type(&reg).unwrap();
+
+        normal_cls = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("NormalClass")
+            .build(&mut reg, &ast)
+            .get_instance_type(&reg)
+            .unwrap();
+        closer.close(&mut reg, &ast);
+    }
+
+    let obj_type = reg.get_native_object_type(JSTypeNative::OBJECT_TYPE);
+    let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+    let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let iter_type = reg.get_native_type(JSTypeNative::ITERABLE_TYPE);
+    let iobj_type = reg.get_native_type(JSTypeNative::I_OBJECT_TYPE);
+
+    // Subclass extending unresolved NoResolvedType does not have Object on its implicit prototype
+    // chain, so it is not a subtype of Object.
+    TypeSubject::assert_type(user_action).is_not_subtype_of(&mut reg, &ast, obj_type);
+
+    // Positive controls: normal classes and native interfaces inherit from Object via prototype.
+    TypeSubject::assert_type(normal_cls).is_subtype_of(&mut reg, &ast, obj_type);
+    TypeSubject::assert_type(iter_type).is_subtype_of(&mut reg, &ast, obj_type);
+    TypeSubject::assert_type(iobj_type).is_subtype_of(&mut reg, &ast, obj_type);
+
+    // Union (!Object|?UserActionType|undefined) must preserve UserActionType.
+    let union = reg.create_union_type(&ast, &[obj_type, user_action, null_type, void_type]);
+    assert!(union.is_union_type(&reg));
+    let alts = union
+        .to_maybe_union_type(&reg)
+        .unwrap()
+        .get_alternates(&mut reg, &ast);
+    assert_eq!(alts.len(), 4);
+    for expected in [obj_type, user_action, null_type, void_type] {
+        assert!(alts.iter().any(|&t| t.equals(&mut reg, &ast, expected)));
+    }
+}
+
+// port: JSTypeTest#testStructuralSubtypingPreservesUninternedSubstitutedGenerics
+#[test]
+fn test_structural_subtyping_preserves_uninterned_substituted_generics() {
+    let mut f = Fixture::set_up();
+    let rec_num;
+    let rec_str;
+    let impl_num;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        // Generic result box Res<R>.
+        let key_r = f.base.reg.create_template_type(&f.base.ast, "R");
+        let res_inst = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Res")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![key_r])
+            .build(&mut f.base.reg, &f.base.ast)
+            .get_instance_type(&f.base.reg)
+            .unwrap();
+
+        // @record Rec<T> with get(): !Res<T> and opt(): null|!Res<T>.
+        let key_t = f.base.reg.create_template_type(&f.base.ast, "T");
+        let rec_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("Rec")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![key_t])
+            .build(&mut f.base.reg, &f.base.ast);
+        rec_ctor.set_implicit_match(&mut f.base.reg, true);
+        let rec_inst = rec_ctor.get_instance_type(&f.base.reg).unwrap();
+        let rec_proto = rec_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+
+        let res_of_t = f
+            .base
+            .reg
+            .create_templatized_type(&f.base.ast, res_inst, &[key_t]);
+        let opt_res_of_t = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[res_of_t, f.base.null_type]);
+        let rec_get_fn = FunctionTypeBuilder::new()
+            .with_return_type(res_of_t)
+            .build(&mut f.base.reg, &f.base.ast);
+        assert!(rec_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "get",
+            rec_get_fn,
+            None,
+        ));
+        let rec_opt_fn = FunctionTypeBuilder::new()
+            .with_return_type(opt_res_of_t)
+            .build(&mut f.base.reg, &f.base.ast);
+        assert!(rec_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "opt",
+            rec_opt_fn,
+            None,
+        ));
+
+        // Concrete class Impl<U> with get(): !Res<U> and opt(): null|!Res<U>.
+        let key_u = f.base.reg.create_template_type(&f.base.ast, "U");
+        let impl_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Impl")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![key_u])
+            .build(&mut f.base.reg, &f.base.ast);
+        let impl_inst = impl_ctor.get_instance_type(&f.base.reg).unwrap();
+        let impl_proto = impl_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+
+        let res_of_u = f
+            .base
+            .reg
+            .create_templatized_type(&f.base.ast, res_inst, &[key_u]);
+        let opt_res_of_u = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[res_of_u, f.base.null_type]);
+        let impl_get_fn = FunctionTypeBuilder::new()
+            .with_return_type(res_of_u)
+            .build(&mut f.base.reg, &f.base.ast);
+        assert!(impl_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "get",
+            impl_get_fn,
+            None,
+        ));
+        let impl_opt_fn = FunctionTypeBuilder::new()
+            .with_return_type(opt_res_of_u)
+            .build(&mut f.base.reg, &f.base.ast);
+        assert!(impl_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "opt",
+            impl_opt_fn,
+            None,
+        ));
+
+        rec_num = f
+            .base
+            .reg
+            .create_templatized_type(&f.base.ast, rec_inst, &[f.base.number_type]);
+        rec_str = f
+            .base
+            .reg
+            .create_templatized_type(&f.base.ast, rec_inst, &[f.base.string_type]);
+        impl_num =
+            f.base
+                .reg
+                .create_templatized_type(&f.base.ast, impl_inst, &[f.base.number_type]);
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    TypeSubject::assert_type(impl_num).is_subtype_of(&mut f.base.reg, &f.base.ast, rec_num);
+    TypeSubject::assert_type(impl_num).is_not_subtype_of(&mut f.base.reg, &f.base.ast, rec_str);
+}
+
+// port: JSTypeTest#testStructuralSubtypingOnlySubstitutesTemplatesOnTemplatizedType
+#[test]
+fn test_structural_subtyping_only_substitutes_templates_on_templatized_type() {
+    let mut f = Fixture::set_up();
+    let spec_inst;
+    let base_num;
+    let sub_inst;
+    let box_str;
+    let str_box_inst;
+    let rec_num;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        // 1. Subtype side: @record Spec requires get(): string. Base<C> declares get(): C.
+        // Non-templatized Sub extends Base<number> inherits TemplateTypeMap {C -> number} on its
+        // InstanceObjectType, whereas Base<number> is a TemplatizedType.
+        let spec_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("Spec")
+            .build(&mut f.base.reg, &f.base.ast);
+        spec_ctor.set_implicit_match(&mut f.base.reg, true);
+        spec_inst = spec_ctor.get_instance_type(&f.base.reg).unwrap();
+        let spec_get_fn = FunctionTypeBuilder::new()
+            .with_return_type(f.base.string_type)
+            .build(&mut f.base.reg, &f.base.ast);
+        let spec_proto = spec_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+        assert!(spec_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "get",
+            spec_get_fn,
+            None,
+        ));
+
+        let key_c = f.base.reg.create_template_type(&f.base.ast, "C");
+        let base_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Base")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![key_c])
+            .build(&mut f.base.reg, &f.base.ast);
+        let base_inst = base_ctor.get_instance_type(&f.base.reg).unwrap();
+        let base_get_fn = FunctionTypeBuilder::new()
+            .with_return_type(key_c)
+            .build(&mut f.base.reg, &f.base.ast);
+        let base_proto = base_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+        assert!(base_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "get",
+            base_get_fn,
+            None,
+        ));
+
+        base_num =
+            f.base
+                .reg
+                .create_templatized_type(&f.base.ast, base_inst, &[f.base.number_type]);
+        let sub_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Sub")
+            .with_prototype_based_on(base_num)
+            .build(&mut f.base.reg, &f.base.ast);
+        sub_inst = sub_ctor.get_instance_type(&f.base.reg).unwrap();
+        sub_inst.merge_supertype_template_types(&mut f.base.reg, &f.base.ast, base_num);
+
+        // 2. Supertype side: @record StringBox extends Box<string>.
+        let key_t = f.base.reg.create_template_type(&f.base.ast, "T");
+        let box_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("Box")
+            .with_template_keys(&mut f.base.reg, &f.base.ast, vec![key_t])
+            .build(&mut f.base.reg, &f.base.ast);
+        box_ctor.set_implicit_match(&mut f.base.reg, true);
+        let box_inst = box_ctor.get_instance_type(&f.base.reg).unwrap();
+        let box_proto = box_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+        assert!(box_proto.define_declared_property(&mut f.base.reg, &f.base.ast, "x", key_t, None));
+
+        box_str = f
+            .base
+            .reg
+            .create_templatized_type(&f.base.ast, box_inst, &[f.base.string_type]);
+        let str_box_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("StringBox")
+            .build(&mut f.base.reg, &f.base.ast);
+        str_box_ctor.set_implicit_match(&mut f.base.reg, true);
+        str_box_ctor.set_extended_interfaces(&mut f.base.reg, &f.base.ast, vec![box_str]);
+        str_box_inst = str_box_ctor.get_instance_type(&f.base.reg).unwrap();
+
+        let mut rec_builder = RecordTypeBuilder::new();
+        rec_builder.add_property("x", f.base.number_type, None);
+        rec_num = rec_builder.build(&mut f.base.reg, &f.base.ast);
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    assert!(!sub_inst.get_template_type_map(&f.base.reg).is_empty());
+    // Non-templatized Sub returns raw C via ObjectType.getPropertyType -> matches.
+    TypeSubject::assert_type(sub_inst).is_subtype_of(&mut f.base.reg, &f.base.ast, spec_inst);
+    // TemplatizedType Base<number> substitutes C -> number -> fails vs string.
+    TypeSubject::assert_type(base_num).is_not_subtype_of(&mut f.base.reg, &f.base.ast, spec_inst);
+    // Non-templatized @record StringBox extends Box<string> returns raw T -> matches.
+    TypeSubject::assert_type(rec_num).is_subtype_of(&mut f.base.reg, &f.base.ast, str_box_inst);
+    // TemplatizedType Box<string> substitutes T -> string -> rejects {x: number}.
+    TypeSubject::assert_type(rec_num).is_not_subtype_of(&mut f.base.reg, &f.base.ast, box_str);
+}
+
+// port: JSTypeTest#testRecordExtendingFunctionInheritsLazyFunctionApplyAndBindShadowing
+#[test]
+fn test_record_extending_function_inherits_lazy_function_apply_and_bind_shadowing() {
+    let f = Fixture::set_up();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.base.error_reporter.clone())),
+        Vec::new(),
+    );
+    let fn_type = reg.get_native_function_type(JSTypeNative::FUNCTION_TYPE);
+    let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+
+    let action_type_inst;
+    let custom_apply_inst;
+    let before_ctor;
+    let after_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        // Seed Function.prototype.apply (returning number) and Function.prototype.bind (returning
+        // Function) so that MyActionBefore.apply (returning string) fails against
+        // Function.prototype.apply before Function.apply is lazily accessed, whereas after
+        // Function.apply is accessed it returns unknown and advances structural checking to bind.
+        let fn_proto = fn_type.get_implicit_prototype(&mut reg, &ast).unwrap();
+        let fn_proto_apply = FunctionTypeBuilder::new()
+            .with_type_of_this(fn_type)
+            .with_return_type(num_type)
+            .build(&mut reg, &ast);
+        let fn_proto_bind = FunctionTypeBuilder::new()
+            .with_type_of_this(fn_type)
+            .with_return_type(fn_type)
+            .build(&mut reg, &ast);
+        assert!(fn_proto.define_declared_property(&mut reg, &ast, "apply", fn_proto_apply, None));
+        assert!(fn_proto.define_declared_property(&mut reg, &ast, "bind", fn_proto_bind, None));
+
+        // @record @extends {Function} function ActionType() {}
+        let action_type_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("ActionType")
+            .build(&mut reg, &ast);
+        action_type_ctor.set_implicit_match(&mut reg, true);
+        action_type_ctor.set_extended_interfaces(&mut reg, &ast, vec![fn_type]);
+        action_type_inst = action_type_ctor.get_instance_type(&reg).unwrap();
+        let _ = action_type_ctor.get_prototype(&mut reg, &ast);
+
+        // @record @extends {Function} function CustomApplyActionType() {} with own apply: number
+        let custom_apply_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("CustomApplyActionType")
+            .build(&mut reg, &ast);
+        custom_apply_ctor.set_implicit_match(&mut reg, true);
+        custom_apply_ctor.set_extended_interfaces(&mut reg, &ast, vec![fn_type]);
+        custom_apply_inst = custom_apply_ctor.get_instance_type(&reg).unwrap();
+        let custom_apply_proto = custom_apply_ctor.get_prototype(&mut reg, &ast);
+        assert!(
+            custom_apply_proto.define_declared_property(&mut reg, &ast, "apply", num_type, None,)
+        );
+
+        before_ctor = FunctionTypeBuilder::new()
+            .with_name("MyActionBefore")
+            .with_return_type(str_type)
+            .build(&mut reg, &ast);
+        after_ctor = FunctionTypeBuilder::new()
+            .with_name("MyActionAfter")
+            .with_return_type(str_type)
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    // Part A: Before Function.apply is lazily accessed, ActionType resolves apply from
+    // Function.prototype (returning number), so MyActionBefore's structural check fails on apply
+    // and falls back to Function.prototype <: ActionType without touching MyActionBefore.bind.
+    assert!(!fn_type.has_own_property(&mut reg, &ast, "apply"));
+    let action_apply_before = action_type_inst.get_property_type(&mut reg, &ast, "apply");
+    assert!(action_apply_before.is_function_type(&reg));
+    let ret_before = action_apply_before
+        .to_maybe_function_type(&reg)
+        .unwrap()
+        .get_return_type(&reg);
+    TypeSubject::assert_type(ret_before).is_equal_to(&mut reg, &ast, num_type);
+    TypeSubject::assert_type(before_ctor).is_subtype_of(&mut reg, &ast, action_type_inst);
+    assert!(before_ctor.has_own_property(&mut reg, &ast, "apply"));
+    assert!(!before_ctor.has_own_property(&mut reg, &ast, "bind"));
+
+    // Part B: Checking Function <: ActionType accesses Function.apply lazily.
+    TypeSubject::assert_type(fn_type).is_subtype_of(&mut reg, &ast, action_type_inst);
+    assert!(fn_type.has_own_property(&mut reg, &ast, "apply"));
+    let action_apply_after = action_type_inst.get_property_type(&mut reg, &ast, "apply");
+    assert!(action_apply_after.is_function_type(&reg));
+    let ret_after = action_apply_after
+        .to_maybe_function_type(&reg)
+        .unwrap()
+        .get_return_type(&reg);
+    TypeSubject::assert_type(ret_after).is_not_equal_to(&mut reg, &ast, num_type);
+    TypeSubject::assert_type(after_ctor).is_subtype_of(&mut reg, &ast, action_type_inst);
+    assert!(after_ctor.has_own_property(&mut reg, &ast, "bind"));
+
+    // Part C: Explicit own apply: number on CustomApplyActionType shadows Function's lazy apply.
+    assert!(
+        custom_apply_inst
+            .get_property_type(&mut reg, &ast, "apply")
+            .is_number_value_type(&reg)
+    );
+}
+
+// port: JSTypeTest#testNamedTypedefAliasToNoResolvedTypeUnwrapsForSubtypingAndUnionCollapse
+#[test]
+fn test_named_typedef_alias_to_no_resolved_type_unwraps_for_subtyping_and_union_collapse() {
+    let f = Fixture::set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.base.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![
+            JsString::from("ns.client.Request"),
+            JsString::from("api.client.Request"),
+            JsString::from("other.OtherRequest"),
+        ],
+    );
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let alias_req;
+    let target_req;
+    let other_req;
+    let union_alias_first;
+    let union_distinct;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        alias_req = NamedTypeBuilder::new(&reg, "ns.client.Request")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("source", 1, 0)
+            .build(&mut reg, &ast);
+
+        let target_req_raw = NamedTypeBuilder::new(&reg, "api.client.Request")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("source", 1, 0)
+            .build(&mut reg, &ast);
+        target_req = target_req_raw.get_bang_type(&mut reg, &ast);
+
+        let other_req_raw = NamedTypeBuilder::new(&reg, "other.OtherRequest")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope))
+            .set_error_reporting_location("source", 1, 0)
+            .build(&mut reg, &ast);
+        other_req = other_req_raw.get_bang_type(&mut reg, &ast);
+
+        // @typedef {!api.client.Request} ns.client.Request
+        reg.declare_type(&ast, None, "ns.client.Request", target_req);
+
+        let mut ub1 = UnionTypeBuilder::new();
+        ub1.add_alternate(&mut reg, &ast, alias_req);
+        ub1.add_alternate(&mut reg, &ast, target_req);
+        union_alias_first = ub1.build(&mut reg, &ast);
+
+        let mut ub2 = UnionTypeBuilder::new();
+        ub2.add_alternate(&mut reg, &ast, other_req);
+        ub2.add_alternate(&mut reg, &ast, target_req);
+        union_distinct = ub2.build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    let resolved_alias_first =
+        union_alias_first.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    let resolved_distinct =
+        union_distinct.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+
+    TypeSubject::assert_type(target_req).is_subtype_of(&mut reg, &ast, alias_req);
+    TypeSubject::assert_type(alias_req).is_subtype_of(&mut reg, &ast, target_req);
+    TypeSubject::assert_type(other_req).is_not_subtype_of(&mut reg, &ast, alias_req);
+    TypeSubject::assert_type(alias_req).is_not_subtype_of(&mut reg, &ast, other_req);
+
+    TypeSubject::assert_type(resolved_alias_first).is_same_instance_as(alias_req);
+    assert!(resolved_distinct.is_union_type(&reg));
 }
