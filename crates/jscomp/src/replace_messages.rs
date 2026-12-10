@@ -314,8 +314,7 @@ impl ReplaceMessages {
         let function =
             self.ast_factory
                 .create_function(compiler, "", param_list, block, type_.clone());
-        let color = node_to_replace.get_color(compiler);
-        function.set_color(compiler, color);
+        function.copy_type_from(compiler, node_to_replace);
         compiler.report_change_to_change_scope(function);
 
         let call_node = self.ast_factory.create_call(compiler, function, type_, &[]);
@@ -406,8 +405,7 @@ impl ReplaceMessages {
         let empty_string1 = IR::string(compiler, "");
         let empty_string2 = IR::string(compiler, "");
         let mut hook_head = IR::hook(compiler, empty_name, empty_string1, empty_string2);
-        let color = node_to_replace.get_color(compiler);
-        hook_head.set_color(compiler, color.clone());
+        hook_head.copy_type_from(compiler, node_to_replace);
         // The previous hook condition needing to be replaced
         let mut placeholder_hook = hook_head;
 
@@ -447,7 +445,7 @@ impl ReplaceMessages {
             )?;
             let empty = self.ast_factory.create_string(compiler, "");
             let current_hook = IR::hook(compiler, condition, message_node, empty);
-            current_hook.set_color(compiler, color.clone());
+            current_hook.copy_type_from(compiler, node_to_replace);
 
             if let Some(parent) = placeholder_hook.get_parent(compiler) {
                 // Replace the previous hook condition with the current hook condition

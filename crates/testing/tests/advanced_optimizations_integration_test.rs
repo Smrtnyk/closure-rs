@@ -18,25 +18,21 @@
 //   test/com/google/javascript/jscomp/integration/AdvancedOptimizationsIntegrationTest.java,
 //   test/com/google/javascript/jscomp/integration/IntegrationTestCase.java.
 
-//! Port of AdvancedOptimizationsIntegrationTest tests that assert on the Java exception chain of a
-//! failed compile. Their records replay from corpus/unit/records (alpha_integration_records.rs),
-//! which compares the top-level exception; this port checks the cause chain on the Rust compiler.
+//! Port of AdvancedOptimizationsIntegrationTest tests that assert directly on the Rust compiler
+//! (compiled output / injected libraries / validity checks). Their records replay from
+//! corpus/unit/records (alpha_integration_records.rs).
 use closure_jscomp::{
     compilation_level::CompilationLevel,
     compiler_options::{CompilerOptions, DevMode, LanguageMode},
     google_coding_convention::GoogleCodingConvention,
+    js::runtime_js_lib_manager::RuntimeLibraryMode,
 };
 use closure_rhino::js_string::JsString;
 use closure_testing::{
-    harness_passes as passes,
-    integration::integration_test_case::IntegrationTestCase,
-    replay::{native_unported, replay_dsl::DslValue},
-    unit_test_utils::externs_builder_call,
+    harness_passes as passes, integration::integration_test_case::IntegrationTestCase,
+    replay::replay_dsl::DslValue, unit_test_utils::externs_builder_call,
 };
-use std::{
-    panic::{AssertUnwindSafe, PanicHookInfo},
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 // port: IntegrationTestCase#setUp (DEFAULT_EXTERNS)
 fn set_up() -> IntegrationTestCase {
@@ -74,108 +70,177 @@ fn add_console_externs(t: &mut IntegrationTestCase) {
     }
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-        .unwrap_or_default()
-}
-
-/// The tests of this file replace the process-wide panic hook while they compile.
-static HOOK_LOCK: Mutex<()> = Mutex::new(());
-
-/// Rust-only: `assertThrows(RuntimeException.class, () -> compile(options, js))`. A panic carries
-/// no cause, so the panic hook records every panic message raised during the compile (the inner
-/// panics are Java's causes); returns the message of the panic that ends the compile and the
-/// recorded messages.
-fn compile_throws(
-    t: &mut IntegrationTestCase,
-    options: CompilerOptions,
-    js: &str,
-) -> (String, Vec<String>) {
-    let _guard = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // The harness's own panic hook is installed once per process; install it before wrapping it.
-    native_unported::capture(|| ()).unwrap();
-    let previous: Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync> =
-        Arc::from(std::panic::take_hook());
-    let messages = Arc::new(Mutex::new(Vec::<String>::new()));
-    {
-        let recorded = messages.clone();
-        let previous = previous.clone();
-        std::panic::set_hook(Box::new(move |info| {
-            recorded.lock().unwrap().push(panic_message(info.payload()));
-            previous(info);
-        }));
-    }
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        t.compile(options, &[JsString::from(js)])
-    }));
-    std::panic::set_hook(Box::new(move |info| previous(info)));
-    let message = match result {
-        Ok(Ok(_)) => panic!("expected a RuntimeException"),
-        Ok(Err(e)) => e.to_string(),
-        Err(payload) => panic_message(&*payload),
-    };
-    let messages = messages.lock().unwrap().clone();
-    (message, messages)
-}
-
-fn assert_normalize_cause(message: &str, causes: &[String]) {
-    assert!(
-        message.contains("Validity check failed for peepholeOptimizations"),
-        "{message}"
-    );
-    // Java: hasCauseThat().hasCauseThat().hasCauseThat().hasMessageThat().contains(...). The cause
-    // chain is the panics recorded before the one that ends the compile, innermost first:
-    // [Normalize's IllegalStateException, the internal error that wraps it, "Validity checks failed
-    // for pass: ...", "Validity check failed for ..."].
-    assert!(causes.len() >= 4, "{causes:?}");
-    assert_eq!(causes[causes.len() - 1], message, "{causes:?}");
-    assert!(
-        causes[causes.len() - 4]
-            .contains("Normalize constraints violated:\nVar destructuring declaration rewritten"),
-        "{causes:?}"
-    );
-}
-
-// port: AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_es2020_knownBug
+// https://github.com/google/closure-compiler/issues/4401
+// port: AdvancedOptimizationsIntegrationTest#testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill
 #[test]
-fn test_destructuring_after_early_return_es2020_known_bug() {
+fn test_exported_es6_method_named_like_iterator_helper_does_not_inject_iterator_polyfill() {
+    let mut t = set_up();
+    let mut options = create_compiler_options();
+    CompilationLevel::ADVANCED_OPTIMIZATIONS.set_options_for_compilation_level(&mut options);
+    CompilationLevel::ADVANCED_OPTIMIZATIONS.set_type_based_optimization_options(&mut options);
+    options.set_generate_exports(true);
+    options.set_rewrite_polyfills(true);
+    options.set_language_out(LanguageMode::ECMASCRIPT_2015);
+    options.set_runtime_library_mode(RuntimeLibraryMode::RECORD_ONLY);
+
+    let compiler = t
+        .compile(
+            options,
+            &[JsString::from(
+                "class Foo {\n\
+                   constructor() { /** @const {!Array<number>} */ this.a = [1, 2]; }\n\
+                   /** @param {number} i @return {number} @export */\n\
+                   find(i) { return this.a[i]; }\n\
+                   /** @param {number} i @return {number} @export */\n\
+                   static some(i) { return i; }\n\
+                 }\n\
+                 window['makeFoo'] = () => new Foo();\n",
+            )],
+        )
+        .unwrap();
+
+    assert!(compiler.borrow().get_errors().is_empty());
+    let output = compiler.borrow_mut().to_source().to_string();
+    assert!(output.contains("\"find\", a.prototype.find"), "{output}");
+    let injected = compiler
+        .borrow()
+        .get_runtime_js_lib_manager()
+        .lock()
+        .unwrap()
+        .get_injected_libraries();
+    assert!(
+        !injected.iter().any(|l| l == "es6/iterator/find"),
+        "{injected:?}"
+    );
+    assert!(
+        !injected.iter().any(|l| l == "es6/iterator/some"),
+        "{injected:?}"
+    );
+}
+
+// https://github.com/google/closure-compiler/issues/4401
+// port: AdvancedOptimizationsIntegrationTest#testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill
+#[test]
+fn test_exported_es5_method_named_like_iterator_helper_does_not_inject_iterator_polyfill() {
+    let mut t = set_up();
+    let mut options = create_compiler_options();
+    CompilationLevel::ADVANCED_OPTIMIZATIONS.set_options_for_compilation_level(&mut options);
+    CompilationLevel::ADVANCED_OPTIMIZATIONS.set_type_based_optimization_options(&mut options);
+    options.set_generate_exports(true);
+    options.set_rewrite_polyfills(true);
+    options.set_language_out(LanguageMode::ECMASCRIPT_2015);
+    options.set_runtime_library_mode(RuntimeLibraryMode::RECORD_ONLY);
+
+    let compiler = t
+        .compile(
+            options,
+            &[JsString::from(
+                "/** @constructor */\n\
+                 function Foo() { /** @const {!Array<number>} */ this.a = [1, 2]; }\n\
+                 /** @param {number} i @return {number} @export */\n\
+                 Foo.prototype.find = function(i) { return this.a[i]; };\n\
+                 /** @param {number} i @return {number} @export */\n\
+                 Foo.some = function(i) { return i; };\n\
+                 window['makeFoo'] = function() { return new Foo(); };\n",
+            )],
+        )
+        .unwrap();
+
+    assert!(compiler.borrow().get_errors().is_empty());
+    let output = compiler.borrow_mut().to_source().to_string();
+    assert!(output.contains("\"find\", a.prototype.find"), "{output}");
+    let injected = compiler
+        .borrow()
+        .get_runtime_js_lib_manager()
+        .lock()
+        .unwrap()
+        .get_injected_libraries();
+    assert!(
+        !injected.iter().any(|l| l == "es6/iterator/find"),
+        "{injected:?}"
+    );
+    assert!(
+        !injected.iter().any(|l| l == "es6/iterator/some"),
+        "{injected:?}"
+    );
+}
+
+// port: AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_es2020_passesValidityCheck
+#[test]
+fn test_destructuring_after_early_return_es2020_passes_validity_check() {
     let mut t = set_up();
     let mut options = create_compiler_options();
     CompilationLevel::ADVANCED_OPTIMIZATIONS.set_options_for_compilation_level(&mut options);
     options.set_language_out(LanguageMode::ECMASCRIPT_2020);
     add_console_externs(&mut t);
 
-    // TODO(b/589806379): MinimizeExitPoints rewrites destructuring `let`/`const` declarations after
-    // an early return to unnormalized `var` destructuring, failing ValidityCheck under EVERY_PASS.
-    let (message, causes) = compile_throws(
-        &mut t,
+    t.test_string(
         options,
-        "function f(skip, fn) {\n  if (skip) return;\n  const [a, b] = fn();\n  console.log(a, b);\n}\n\
-         function g(skip, fn) {\n  if (skip) return;\n  let {x, y} = fn();\n  console.log(x, y);\n}\n\
-         window['f'] = f;\nwindow['g'] = g;\n",
-    );
-    assert_normalize_cause(&message, &causes);
+        &JsString::from(
+            "function f(skip, fn) {\n\
+               if (skip) return;\n\
+               const [a, b] = fn();\n\
+               console.log(a, b);\n\
+             }\n\
+             function g(skip, fn) {\n\
+               if (skip) return;\n\
+               let {x, y} = fn();\n\
+               console.log(x, y);\n\
+             }\n\
+             window['f'] = f;\n\
+             window['g'] = g;\n",
+        ),
+        &JsString::from(
+            "window.f = function(a, b) {\n\
+               if (a) return;\n\
+               var [c, d] = b();\n\
+               console.log(c, d);\n\
+             };\n\
+             window.g = function(a, b) {\n\
+               if (a) return;\n\
+               var {a: c, b: d} = b();\n\
+               console.log(c, d);\n\
+             };\n",
+        ),
+    )
+    .unwrap();
 }
 
-// port: AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_knownBug
+// port: AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_passesValidityCheck
 #[test]
-fn test_destructuring_after_early_return_simple_optimizations_es2020_known_bug() {
+fn test_destructuring_after_early_return_simple_optimizations_es2020_passes_validity_check() {
     let mut t = set_up();
     let mut options = create_compiler_options();
     CompilationLevel::SIMPLE_OPTIMIZATIONS.set_options_for_compilation_level(&mut options);
     options.set_language_out(LanguageMode::ECMASCRIPT_2020);
     add_console_externs(&mut t);
 
-    // TODO(b/589806379): MinimizeExitPoints rewrites destructuring `let`/`const` declarations after
-    // an early return to unnormalized `var` destructuring, failing ValidityCheck under EVERY_PASS.
-    let (message, causes) = compile_throws(
-        &mut t,
+    t.test_string(
         options,
-        "function f(skip, fn) {\n  if (skip) return;\n  const [a, b] = fn();\n  console.log(a, b);\n}\n\
-         function g(skip, fn) {\n  if (skip) return;\n  let {x, y} = fn();\n  console.log(x, y);\n}\n",
-    );
-    assert_normalize_cause(&message, &causes);
+        &JsString::from(
+            "function f(skip, fn) {\n\
+               if (skip) return;\n\
+               const [a, b] = fn();\n\
+               console.log(a, b);\n\
+             }\n\
+             function g(skip, fn) {\n\
+               if (skip) return;\n\
+               let {x, y} = fn();\n\
+               console.log(x, y);\n\
+             }\n",
+        ),
+        &JsString::from(
+            "function f(a, b) {\n\
+               if (a) return;\n\
+               var [c, d] = b();\n\
+               console.log(c, d);\n\
+             }\n\
+             function g(a, b) {\n\
+               if (a) return;\n\
+               var {x: c, y: d} = b();\n\
+               console.log(c, d);\n\
+             }\n",
+        ),
+    )
+    .unwrap();
 }

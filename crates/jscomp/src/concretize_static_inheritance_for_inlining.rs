@@ -91,6 +91,7 @@
 
 use crate::{
     abstract_compiler::AbstractCompiler,
+    ast_factory::AstFactory,
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
     js::runtime_js_lib_manager::JsLibField,
@@ -150,6 +151,7 @@ impl JavascriptClass {
 }
 
 pub struct ConcretizeStaticInheritanceForInlining {
+    ast_factory: AstFactory,
     duplicate_class_names: LookupSet<JsString>,
     inherits: Arc<dyn JsLibField>,
     /// Rust: the `JavascriptClass` objects `classByAlias` refers to.
@@ -159,13 +161,15 @@ pub struct ConcretizeStaticInheritanceForInlining {
 
 impl ConcretizeStaticInheritanceForInlining {
     // port: ConcretizeStaticInheritanceForInlining#ConcretizeStaticInheritanceForInlining
-    pub fn new(compiler: &AbstractCompiler) -> Self {
+    pub fn new(compiler: &mut AbstractCompiler) -> Self {
+        let ast_factory = compiler.create_ast_factory();
         let inherits = compiler
             .get_runtime_js_lib_manager()
             .lock()
             .unwrap()
             .get_js_lib_field("$jscomp.inherits");
         Self {
+            ast_factory,
             duplicate_class_names: LookupSet::default(),
             inherits,
             classes: Vec::new(),
@@ -332,11 +336,25 @@ impl ConcretizeStaticInheritanceForInlining {
             }
             let subclass_name_node = inherits_call.get_second_child(compiler).unwrap();
             let superclass_name_node = subclass_name_node.get_next(compiler).unwrap();
+            let member_type =
+                AstFactory::type_node(static_member.get_first_child(compiler).unwrap());
             let subclass_clone = subclass_name_node.clone_tree(compiler);
-            let sub_getprop = IR::getprop(compiler, subclass_clone, member_name.clone());
+            let sub_getprop = self.ast_factory.create_get_prop(
+                compiler,
+                subclass_clone,
+                member_name.clone(),
+                member_type.clone(),
+            );
             let superclass_clone = superclass_name_node.clone_tree(compiler);
-            let super_getprop = IR::getprop(compiler, superclass_clone, member_name);
-            let assign = IR::assign(compiler, sub_getprop, super_getprop);
+            let super_getprop = self.ast_factory.create_get_prop(
+                compiler,
+                superclass_clone,
+                member_name,
+                member_type,
+            );
+            let assign = self
+                .ast_factory
+                .create_assign(compiler, sub_getprop, super_getprop);
             assign.set_jsdoc_info(compiler, info.build());
             let expr_result = IR::expr_result(compiler, assign);
             expr_result.srcref_tree_if_missing(compiler, source_info_node);

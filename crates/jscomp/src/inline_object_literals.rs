@@ -36,6 +36,7 @@ use closure_rhino::{
     check_state,
     ir::IR,
     js_string::JsString,
+    jscomp_base::tri::Tri,
     node::{Ast, NodeId},
     token::Token,
     token_stream::TokenStream,
@@ -1866,7 +1867,7 @@ impl Behavior for InliningBehavior {
                     continue;
                 };
 
-                if self.is_inlinable_object(compiler, &reference_info.references) {
+                if self.is_inlinable_object(compiler, reference_info) {
                     if *NESTED_CLEAN_MODE == NestedCleanMode::Verify
                         && let Some(names) = &self.candidates
                     {
@@ -2088,10 +2089,16 @@ impl InliningBehavior {
     ///   x.fn();
     /// ```
     // port: InlineObjectLiterals.InliningBehavior#isInlinableObject
-    fn is_inlinable_object(&self, compiler: &AbstractCompiler, refs: &[Reference]) -> bool {
+    fn is_inlinable_object(
+        &self,
+        compiler: &AbstractCompiler,
+        reference_info: &ReferenceCollection,
+    ) -> bool {
+        let refs = &reference_info.references;
         let ast = compiler;
         let mut ret = false;
         let mut valid_properties: LookupSet<JsString> = LookupSet::default();
+        let mut is_well_defined = Tri::UNKNOWN;
         for r in refs {
             let name = r.get_node();
             let parent = r.get_parent(ast);
@@ -2102,6 +2109,17 @@ impl InliningBehavior {
             //
             if NodeUtil::is_normal_or_opt_chain_get_prop(ast, parent) {
                 check_state!(parent.get_first_child(ast) == Some(name));
+                if parent.is_opt_chain_get_prop(ast) {
+                    // Lazily compute isWellDefined.
+                    if is_well_defined == Tri::UNKNOWN {
+                        is_well_defined = Tri::for_boolean(reference_info.is_well_defined(ast));
+                    }
+                    if is_well_defined == Tri::FALSE {
+                        // If `a` may still be `undefined` at `a?.x.y`, splitting `a` and demoting
+                        // `.y` would throw TypeError instead of short-circuiting to `undefined`.
+                        return false;
+                    }
+                }
                 // A call target may be using the object as a 'this' value.
                 if NodeUtil::is_invocation_target(ast, parent) {
                     return false;
@@ -2509,7 +2527,7 @@ impl InliningBehavior {
                 // Replace the GETPROP node with a NAME.
                 let replacement = IR::name(compiler, varmap[&var].clone());
                 replacement.srcref_if_missing(compiler, getprop);
-                r.get_parent(compiler).replace_with(compiler, replacement);
+                NodeUtil::replace_with_and_repair_opt_chain(compiler, getprop, replacement);
             }
         }
     }

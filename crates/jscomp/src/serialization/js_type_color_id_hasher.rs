@@ -532,3 +532,66 @@ impl JSTypeColorIdHasher {
         hasher.put_string_utf8(s);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use closure_rhino::error_reporter::AlwaysThrowsErrorReporter;
+
+    // port: JSTypeColorIdHasherTest#haveSameIds_functionTypeBeforeAndAfterGetPrototype
+    #[test]
+    fn have_same_ids_function_type_before_and_after_get_prototype() {
+        let mut ast = Ast::new();
+        let mut registry = JSTypeRegistry::new(
+            &mut ast,
+            Box::new(AlwaysThrowsErrorReporter),
+            std::iter::empty(),
+        );
+        let hasher = JSTypeColorIdHasher::new(&registry);
+        let void_type = registry.get_native_type(JSTypeNative::VOID_TYPE);
+        let fn_without_prototype = registry.create_function_type(&ast, void_type, &[]);
+        let fn_with_prototype = registry.create_function_type(&ast, void_type, &[]);
+        let _unused_prototype = fn_with_prototype.get_prototype(&mut registry, &ast);
+
+        let id_without_prototype =
+            hasher.hash_object_type(&mut registry, &ast, fn_without_prototype);
+        let id_with_prototype = hasher.hash_object_type(&mut registry, &ast, fn_with_prototype);
+
+        assert!(
+            !fn_without_prototype
+                .get_own_property_names(&registry)
+                .contains(&JsString::from("prototype"))
+        );
+        assert!(
+            fn_with_prototype
+                .get_own_property_names(&registry)
+                .contains(&JsString::from("prototype"))
+        );
+        assert_eq!(id_with_prototype, id_without_prototype);
+    }
+
+    // port: JSTypeColorIdHasherTest#haveDifferentIds_functionTypesWithDifferentOwnPropertiesAfterGetPrototype
+    #[test]
+    fn have_different_ids_function_types_with_different_own_properties_after_get_prototype() {
+        let mut ast = Ast::new();
+        let mut registry = JSTypeRegistry::new(
+            &mut ast,
+            Box::new(AlwaysThrowsErrorReporter),
+            std::iter::empty(),
+        );
+        let hasher = JSTypeColorIdHasher::new(&registry);
+        let void_type = registry.get_native_type(JSTypeNative::VOID_TYPE);
+        let number_type = registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+        let string_type = registry.get_native_type(JSTypeNative::STRING_TYPE);
+        let plain_fn = registry.create_function_type(&ast, void_type, &[]);
+        let fn_with_prop = registry.create_function_type(&ast, number_type, &[]);
+        fn_with_prop.define_declared_property(&mut registry, &ast, "extra", string_type, None);
+        let _unused_plain_prototype = plain_fn.get_prototype(&mut registry, &ast);
+        let _unused_prop_prototype = fn_with_prop.get_prototype(&mut registry, &ast);
+
+        let plain_id = hasher.hash_object_type(&mut registry, &ast, plain_fn);
+        let prop_id = hasher.hash_object_type(&mut registry, &ast, fn_with_prop);
+
+        assert_ne!(prop_id, plain_id);
+    }
+}

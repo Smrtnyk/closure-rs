@@ -68,11 +68,7 @@ pub struct CheckExtraRequires {
 
 impl CheckExtraRequires {
     // port: CheckExtraRequires#CheckExtraRequires
-    // TODO(sync-v20261208): drop `_requires_to_remove` after `default_pass_config.rs` merges.
-    pub fn new(
-        _compiler: &AbstractCompiler,
-        _requires_to_remove: Option<IndexSet<String>>,
-    ) -> Self {
+    pub fn new(_compiler: &AbstractCompiler) -> Self {
         Self {
             requires: IndexMap::<_, _>::default(),
             usages: IndexSet::<_>::default(),

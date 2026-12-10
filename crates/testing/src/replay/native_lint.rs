@@ -69,7 +69,7 @@ use closure_jscomp::{
     },
     node_traversal::NodeTraversal,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::node::NodeId;
 use std::{cell::RefCell, rc::Rc};
 
@@ -122,7 +122,7 @@ macro_rules! lint_constructors {
                     );
                 }
             )*
-            other_borrowed_entry(signature)
+            None
         }
     };
 }
@@ -134,6 +134,7 @@ lint_constructors! {
     "CheckEnums" => CheckEnums,
     "CheckEs6ModuleFileStructure" => CheckEs6ModuleFileStructure,
     "CheckEs6Modules" => CheckEs6Modules,
+    "CheckExtraRequires" => CheckExtraRequires,
     "CheckGoogModuleTypeScriptName" => CheckGoogModuleTypeScriptName,
     "CheckInterfaces" => CheckInterfaces,
     "CheckJSDocStyle" => CheckJSDocStyle,
@@ -148,14 +149,9 @@ lint_constructors! {
     "CheckVar" => CheckVar,
 }
 
-const EXTRA_REQUIRES_INIT: &str = "com.google.javascript.jscomp.lint.CheckExtraRequires#<init>(com.google.javascript.jscomp.AbstractCompiler)";
-// TODO(sync-v20261208): remove legacy 2-arg signature once v20261208 records replace v20261201.
-const EXTRA_REQUIRES_INIT_LEGACY: &str = "com.google.javascript.jscomp.lint.CheckExtraRequires#<init>(com.google.javascript.jscomp.AbstractCompiler,com.google.common.collect.ImmutableSet)";
-
-// port: ReplayDsl#invoke (CheckExtraRequires and the sorted-check helpers)
+// port: ReplayDsl#invoke (the sorted-check helpers)
 fn other_entry(signature: &str) -> Option<Entry> {
     Some(match signature {
-        EXTRA_REQUIRES_INIT | EXTRA_REQUIRES_INIT_LEGACY => extra_requires,
         s if s == format!("{PROVIDES_SORTED_HOST}#<init>()") => provides_sorted_host,
         s if s
             == format!(
@@ -176,64 +172,10 @@ fn other_entry(signature: &str) -> Option<Entry> {
     })
 }
 
-// port: ReplayDsl#invoke (CheckExtraRequires under the compiler loan)
-fn other_borrowed_entry(signature: &str) -> Option<BorrowedEntry> {
-    Some(match signature {
-        EXTRA_REQUIRES_INIT | EXTRA_REQUIRES_INIT_LEGACY => extra_requires_borrowed,
-        _ => return None,
-    })
-}
-
 // port: ReplayDsl#invoke (a constructed callback pass as the processor)
 fn pass_value(pass: impl CompilerPass + 'static) -> DslValue {
     let pass: Box<dyn CompilerPass> = Box::new(pass);
     DslValue::Pass(Rc::new(RefCell::new(pass)))
-}
-
-// port: ReplayDsl#invoke (ImmutableSet<String> or null argument)
-fn requires_to_remove(value: &DslValue) -> Result<Option<IndexSet<String>>, Throwable> {
-    match value.untyped() {
-        DslValue::Null => Ok(None),
-        DslValue::Set(values) => values
-            .iter()
-            .map(|v| match v {
-                DslValue::String(s) => Ok(s.to_string_lossy()),
-                _ => Err(bad()),
-            })
-            .collect::<Result<IndexSet<_>, _>>()
-            .map(Some),
-        _ => Err(bad()),
-    }
-}
-
-// port: CheckExtraRequires#CheckExtraRequires
-fn extra_requires(_ctx: &mut Ctx, args: Vec<DslValue>) -> Result<DslValue, Throwable> {
-    let pass = match args.as_slice() {
-        [DslValue::Compiler(c)] => CheckExtraRequires::new(&c.borrow(), None),
-        [DslValue::Compiler(c), set] => {
-            let set = requires_to_remove(set)?;
-            CheckExtraRequires::new(&c.borrow(), set)
-        }
-        _ => return Err(bad()),
-    };
-    Ok(pass_value(pass))
-}
-
-// port: CheckExtraRequires#CheckExtraRequires (compiler loaned to a factory)
-fn extra_requires_borrowed(
-    _ctx: &mut Ctx,
-    args: Vec<DslValue>,
-    compiler: &mut Compiler,
-) -> Result<DslValue, Throwable> {
-    let pass = match args.as_slice() {
-        [DslValue::Compiler(_)] => CheckExtraRequires::new(compiler, None),
-        [DslValue::Compiler(_), set] => {
-            let set = requires_to_remove(set)?;
-            CheckExtraRequires::new(compiler, set)
-        }
-        _ => return Err(bad()),
-    };
-    Ok(pass_value(pass))
 }
 
 // port: ReplayValues#instantiate (helper holder's declared no-argument constructor)

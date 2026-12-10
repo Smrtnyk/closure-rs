@@ -2338,7 +2338,7 @@ fn test_stage2_runtime_helpers_reject_jstype_mode() {
         jstype_factory.create_jscomp_make_async_iterator_call(&mut t.compiler, expr, &empty_scope);
     });
     assert_throws_illegal_state(|| {
-        jstype_factory.create_empty_async_generator_wrapper_argument(&mut t.compiler, None);
+        jstype_factory.create_empty_async_generator_wrapper_argument(&mut t.compiler);
     });
     assert_throws_illegal_state(|| {
         jstype_factory.create_jscomp_async_execute_promise_generator_function_call(
@@ -2423,8 +2423,7 @@ fn test_stage2_runtime_helpers_support_color_mode() {
         )
     );
 
-    let empty_gen =
-        color_factory.create_empty_async_generator_wrapper_argument(&mut t.compiler, None);
+    let empty_gen = color_factory.create_empty_async_generator_wrapper_argument(&mut t.compiler);
     assert_eq!(
         empty_gen.get_color(&t.compiler),
         Some(standard_colors::TOP_OBJECT.clone())

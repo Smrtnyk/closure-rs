@@ -1483,7 +1483,7 @@ fn concretize_static_inheritance_for_inlining(
 ) -> Result<DslValue, Throwable> {
     let compiler = compiler(&args)?;
     let pass = closure_jscomp::concretize_static_inheritance_for_inlining::ConcretizeStaticInheritanceForInlining::new(
-        &compiler.borrow(),
+        &mut compiler.borrow_mut(),
     );
     Ok(DslValue::Pass(Rc::new(RefCell::new(Box::new(pass)))))
 }

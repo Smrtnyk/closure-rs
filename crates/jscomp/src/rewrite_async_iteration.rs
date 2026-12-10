@@ -360,7 +360,7 @@ impl RewriteAsyncIteration {
             &self.namespace,
             self.async_generator_wrapper.as_ref(),
         );
-        let inner_function = af.create_empty_async_generator_wrapper_argument(compiler, None);
+        let inner_function = af.create_empty_async_generator_wrapper_argument(compiler);
 
         let inner_block = original_function.get_last_child(compiler).unwrap();
         inner_block.detach(compiler);

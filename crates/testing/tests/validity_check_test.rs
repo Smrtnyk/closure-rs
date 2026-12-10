@@ -346,3 +346,44 @@ fn test_halting_error_skips_type_and_feature_validation() {
     t.replace_types_with_colors().unwrap();
     t.test_error(&mut h, "var x = 1;", &HALTING_ERROR).unwrap();
 }
+
+// port: ValidityCheckTest#testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck
+#[test]
+fn test_skip_non_transpilation_passes_allows_undeclared_jscomp_in_var_check() {
+    fn other_pass(compiler: &mut AbstractCompiler, _externs: NodeId, _root: NodeId) {
+        compiler
+            .get_options_mut()
+            .set_skip_non_transpilation_passes(true);
+        compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+    }
+    let (mut t, mut h) = set_up(other_pass);
+    t.test_same_string(&mut h, "$jscomp;").unwrap();
+
+    let message = exception_message("RuntimeException", || {
+        t.test_same_string(&mut h, "undeclaredVar;")
+    });
+    assert!(
+        message.contains("Unexpected variable undeclaredVar"),
+        "{message}"
+    );
+}
+
+// port: ValidityCheckTest#testSkipNonTranspilationPassesAllowsMixedJscompConstness
+#[test]
+fn test_skip_non_transpilation_passes_allows_mixed_jscomp_constness() {
+    fn other_pass(compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+        compiler
+            .get_options_mut()
+            .set_skip_non_transpilation_passes(true);
+        let script = root.get_first_child(compiler).unwrap();
+        let const_jscomp = IR::name(compiler, "$jscomp");
+        const_jscomp.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+        let expr_result = IR::expr_result(compiler, const_jscomp).srcref_tree(compiler, script);
+        script.add_child_to_back(compiler, expr_result);
+        compiler.report_change_to_enclosing_scope(script);
+        compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+    }
+    let (mut t, mut h) = set_up(other_pass);
+    t.test_strings(&mut h, "$jscomp;", "$jscomp; $jscomp;")
+        .unwrap();
+}

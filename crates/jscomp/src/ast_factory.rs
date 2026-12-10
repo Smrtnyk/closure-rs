@@ -2662,11 +2662,9 @@ impl AstFactory {
     /// Creates an empty generator function with the correct return type to be an argument to
     /// `$jscomp.AsyncGeneratorWrapper`.
     // port: AstFactory#createEmptyAsyncGeneratorWrapperArgument
-    // TODO(post-merge): drop unused `_async_generator_wrapper_type` parameter once `rewrite_async_iteration.rs` is updated.
     pub fn create_empty_async_generator_wrapper_argument<C: AstFactoryContext + ?Sized>(
         &self,
         cx: &mut C,
-        _async_generator_wrapper_type: Option<TypeId>,
     ) -> NodeId {
         check_state!(
             self.type_mode != TypeMode::JSTYPE,

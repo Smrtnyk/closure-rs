@@ -730,6 +730,27 @@ fn test_big_int_number_comparison() {
     t.test("1n > null", "true");
 }
 
+// port: PeepholeFoldConstantsTest#testBigIntStrictEqualityWithArithmeticOnVariables
+#[test]
+fn test_big_int_strict_equality_with_arithmetic_on_variables() {
+    let mut t = PeepholeFoldConstantsTest::new();
+    // Arithmetic on operands of unknown type is assumed to produce a Number, but these operators
+    // produce a BigInt when given BigInts, so the comparison can't be folded to false.
+    t.test_same("x * y === 6n");
+    t.test_same("x * y !== 6n");
+    t.test_same("x % y === 0n");
+    t.test_same("x - y !== 0n");
+    t.test_same("-x === 1n");
+    t.test_same("~x !== 0n");
+    t.test_same("6n === x * y");
+
+    // A Number whose value is known is never strictly equal to a BigInt.
+    t.test("1 === 1n", "false");
+    t.test("1 !== 1n", "true");
+    t.test("-1 === 1n", "false");
+    t.test("NaN !== 0n", "true");
+}
+
 // port: PeepholeFoldConstantsTest#testBigIntStringComparison
 #[test]
 fn test_big_int_string_comparison() {
@@ -1963,6 +1984,26 @@ fn test_fold_opt_chain_get_elem2() {
     t.test_same_warning("x = 'string'?.[0.5]", &INVALID_GETELEM_INDEX_ERROR);
     t.test("x = 'string'?.[-1]", "x = void 0;");
     t.test("x = 'string'?.[6]", "x = void 0;");
+}
+
+// port: PeepholeFoldConstantsTest#testFoldGetElem_invokedArrayElementKeepsReceiver
+#[test]
+fn test_fold_get_elem_invoked_array_element_keeps_receiver() {
+    let mut t = PeepholeFoldConstantsTest::new();
+    // The array literal is the receiver of the call, so these can't become plain calls.
+    t.test_same("[function() { return this; }][0]()");
+    t.test_same("[function() { return this; }, 1][0]()");
+    t.test_same("[x][0]()");
+    t.test_same("[a.b][0]()");
+    t.test_same("[x]?.[0]()");
+    t.test_same("[x][0]`str`");
+
+    t.test(
+        "[function() { return 1; }][0]()",
+        "(function() { return 1; })()",
+    );
+    t.test("[() => this][0]()", "(() => { return this; })()");
+    t.test("x = [a.b][0]", "x = a.b");
 }
 
 // port: PeepholeFoldConstantsTest#testFoldArrayLitSpreadGetElem
@@ -3359,29 +3400,24 @@ fn test_fold_add_template_literals_validate_raw_and_cooked_string_for_literal_ba
     assert!(child4.get_raw_string(&c).is_empty());
 }
 
-/// Java's `assertThrows(RuntimeException.class, ..)` around a harness call, for the message
-/// checks on `Throwables.getRootCause(e)`: a compiler crash is a panic in Rust (the root cause's
-/// class is not kept), so this returns the panic message.
-fn assert_throws_message(f: impl FnOnce()) -> String {
-    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .expect_err("expected a RuntimeException");
-    if let Some(s) = err.downcast_ref::<String>() {
-        s.clone()
-    } else if let Some(s) = err.downcast_ref::<&str>() {
-        s.to_string()
-    } else {
-        String::new()
-    }
-}
-
 // port: PeepholeFoldConstantsTest#testFoldOptChain_nonNullReceiver_chainContinues
 #[test]
 fn test_fold_opt_chain_non_null_receiver_chain_continues() {
     let mut t = PeepholeFoldConstantsTest::new();
-    // TODO(b/571220152): folding an opt-chain segment start orphans the continuation
-    let root = assert_throws_message(|| t.test_same("x = [1, 2, 3]?.length.toString()"));
-    assert!(
-        root.contains("Start of optional chain node OPTCHAIN_GETPROP is not marked as the start"),
-        "{root}"
-    );
+    t.test("x = [1, 2, 3]?.length.toString()", "x = (3).toString()");
+}
+
+// port: PeepholeFoldConstantsTest#testFoldOptChain_nonNullReceiver_siblingShapes
+#[test]
+fn test_fold_opt_chain_non_null_receiver_sibling_shapes() {
+    let mut t = PeepholeFoldConstantsTest::new();
+    t.test("x = 'ab'?.length.toString()", "x = (2).toString()");
+    t.test("x = ([10, 20])?.[0].toFixed()", "x = (10).toFixed()");
+    t.test("x = 'abc'?.[1].toUpperCase()", "x = 'b'.toUpperCase()");
+    t.test("x = 'ab'?.[5].x", "x = (void 0).x");
+    t.test("x = [null]?.[0].y", "x = null.y");
+    t.test("x = [1, 2]?.[5].y", "x = (void 0).y");
+    t.test("x = [, 1]?.[0].y", "x = (void 0).y");
+    t.test("x = [a?.b]?.[0].c", "x = (a?.b).c");
+    t.test("x = [1, 2, 3]?.length.a?.b", "x = (3).a?.b");
 }

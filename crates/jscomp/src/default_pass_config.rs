@@ -272,10 +272,9 @@ impl DefaultPassConfig {
             .build();
         let extra_requires = PassFactory::builder()
             .set_name("checkExtraRequires")
-            // TODO(post-merge): drop `None` arg once CheckExtraRequires::new takes 1 argument.
             .set_internal_factory(Arc::new(|compiler| {
                 Box::new(crate::lint::check_extra_requires::CheckExtraRequires::new(
-                    compiler, None,
+                    compiler,
                 ))
             }))
             .build();

@@ -66,6 +66,7 @@ use closure_rhino::{
 use std::{
     cell::RefCell,
     collections::VecDeque,
+    rc::Rc,
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -144,6 +145,8 @@ pub struct InlineAndCollapseProperties {
 
     /// A `GlobalNamespace` that is shared by alias inlining and property collapsing code.
     namespace: Option<GlobalNamespace>,
+
+    ast_factory: Option<Rc<AstFactory>>,
 }
 
 impl InlineAndCollapseProperties {
@@ -158,6 +161,7 @@ impl InlineAndCollapseProperties {
             optional_global_namespace_tester: builder.optional_global_namespace_tester,
             decisions_log: None,
             namespace: None,
+            ast_factory: None,
         }
     }
 
@@ -466,6 +470,7 @@ impl CompilerPass for InlineAndCollapseProperties {
         // NOTE: decisionsLog will be a do-nothing proxy object unless the compiler
         // was given an option telling it to generate log files and where to put them.
         self.decisions_log = Some(log_file.clone());
+        self.ast_factory = Some(Rc::new(compiler.create_ast_factory()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match check_not_null!(property_collapse_level) {
                 PropertyCollapseLevel::NONE => {
@@ -569,6 +574,7 @@ impl Builder {
 /// in cases where CollapseProperties would unsafely collapse the property anyway.
 struct AggressiveInlineAliases {
     code_changed: bool,
+    ast_factory: Option<Rc<AstFactory>>,
     /// Rust-only (performance divergence): see `alias_references`.
     alias_refs_memo: IndexMap<VarId, KeptAliasReferences>,
 }
@@ -606,6 +612,7 @@ impl AggressiveInlineAliases {
     fn new() -> Self {
         Self {
             code_changed: true,
+            ast_factory: None,
             alias_refs_memo: IndexMap::default(),
         }
     }
@@ -702,6 +709,7 @@ impl AggressiveInlineAliases {
         _externs: NodeId,
         root: NodeId,
     ) {
+        self.ast_factory = outer.ast_factory.clone();
         // Rust-only (performance divergence): `RewriteSimpleDestructuringAliases` only rewrites
         // `CONST` statements with a `DESTRUCTURING_LHS` child; skip the full-AST traversal when
         // no live `DESTRUCTURING_LHS` under a `CONST` exists under `root`.
@@ -720,7 +728,7 @@ impl AggressiveInlineAliases {
             NodeTraversal::traverse(
                 compiler,
                 root,
-                &mut RewriteSimpleDestructuringAliases::callback(),
+                &mut RewriteSimpleDestructuringAliases::callback(self.ast_factory.clone().unwrap()),
             );
         }
 
@@ -1295,7 +1303,12 @@ impl AggressiveInlineAliases {
         } else {
             let alias_node = alias.get_node(namespace).unwrap();
             let alias_parent = alias_node.get_parent(compiler).unwrap();
-            let null_node = IR::null_node(compiler);
+            let null_node = self
+                .ast_factory
+                .as_ref()
+                .unwrap()
+                .create_null(compiler)
+                .srcref(compiler, alias_node);
             alias_node.replace_with(compiler, null_node);
             compiler.report_change_to_enclosing_scope(alias_parent);
         }
@@ -1534,11 +1547,14 @@ impl AggressiveInlineAliases {
                     //  aliasing.name = aliased.name
                     // with
                     //  aliasing.name = null;
-                    let null_node = IR::null_node(compiler);
-                    alias
-                        .get_node(namespace)
+                    let alias_node = alias.get_node(namespace).unwrap();
+                    let null_node = self
+                        .ast_factory
+                        .as_ref()
                         .unwrap()
-                        .replace_with(compiler, null_node);
+                        .create_null(compiler)
+                        .srcref(compiler, alias_node);
+                    alias_node.replace_with(compiler, null_node);
                     compiler.report_change_to_enclosing_scope(alias_parent);
                 }
                 self.code_changed = true;
@@ -1782,12 +1798,17 @@ fn describe_references(
 ///
 /// To be specific, this rewrites aliases of the form: const {x} = qualified.name; to: const x =
 /// qualified.name.x;
-struct RewriteSimpleDestructuringAliases;
+struct RewriteSimpleDestructuringAliases {
+    ast_factory: Rc<AstFactory>,
+}
 
 impl RewriteSimpleDestructuringAliases {
     /// Rust-only: the `AbstractPostOrderCallback` instance.
-    fn callback() -> impl Callback {
-        crate::node_traversal::AbstractPostOrderCallback::new(RewriteSimpleDestructuringAliases)
+    // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#RewriteSimpleDestructuringAliases
+    fn callback(ast_factory: Rc<AstFactory>) -> impl Callback {
+        crate::node_traversal::AbstractPostOrderCallback::new(RewriteSimpleDestructuringAliases {
+            ast_factory,
+        })
     }
 
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#isSimpleDestructuringAlias
@@ -1837,6 +1858,7 @@ impl RewriteSimpleDestructuringAliases {
 
     // port: InlineAndCollapseProperties.RewriteSimpleDestructuringAliases#expandObjectPattern
     fn expand_object_pattern(
+        &self,
         t: &mut NodeTraversal<'_>,
         insertion_point: NodeId,
         object_pattern: NodeId,
@@ -1846,8 +1868,20 @@ impl RewriteSimpleDestructuringAliases {
         let mut key = object_pattern.get_first_child(t);
         while let Some(k) = key {
             let key_child = k.get_first_child(t).unwrap();
-            let name_node = if key_child.is_name(t) {
-                key_child.detach(t)
+            let (name_node, new_rhs) = if key_child.is_name(t) {
+                let name_node = key_child.detach(t);
+                let rhs_clone = rhs.clone_tree(t);
+                let key_string = k.get_string(t);
+                let new_rhs = self
+                    .ast_factory
+                    .create_get_prop(
+                        t.get_compiler(),
+                        rhs_clone,
+                        key_string,
+                        AstFactory::type_node(name_node),
+                    )
+                    .srcref(t, name_node);
+                (name_node, new_rhs)
             } else {
                 check_state!(key_child.is_object_pattern(t));
                 let input = t.get_input().cloned().unwrap();
@@ -1855,21 +1889,35 @@ impl RewriteSimpleDestructuringAliases {
                     .get_compiler()
                     .get_unique_id_supplier()
                     .get_unique_id(&input);
-                let name_node =
-                    IR::name(t, format!("destructuring${unique_id}")).srcref(t, key_child);
+                let rhs_clone = rhs.clone_tree(t);
+                let key_string = k.get_string(t);
+                let new_rhs = self
+                    .ast_factory
+                    .create_get_prop(
+                        t.get_compiler(),
+                        rhs_clone,
+                        key_string,
+                        AstFactory::type_node(key_child),
+                    )
+                    .srcref(t, key_child);
+                let name_node = self
+                    .ast_factory
+                    .create_constant_name(
+                        t.get_compiler(),
+                        format!("destructuring${unique_id}"),
+                        AstFactory::type_node(key_child),
+                    )
+                    .srcref(t, key_child);
                 name_node.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
-                name_node
+                (name_node, new_rhs)
             };
-            let rhs_clone = rhs.clone_tree(t);
-            let key_string = k.get_string(t);
-            let new_rhs = IR::getprop(t, rhs_clone, key_string).srcref(t, key_child);
             let new_const_node = IR::const_node(t, name_node, new_rhs).srcref(t, object_pattern);
             new_const_node.insert_after(t, insertion_point);
             insertion_point = new_const_node;
             if key_child.is_object_pattern(t) {
                 let name_clone = name_node.clone_node(t);
                 insertion_point =
-                    Self::expand_object_pattern(t, insertion_point, key_child, name_clone);
+                    self.expand_object_pattern(t, insertion_point, key_child, name_clone);
             }
             key = k.get_next(t);
         }
@@ -1895,10 +1943,16 @@ impl AbstractPostOrderCallbackInterface for RewriteSimpleDestructuringAliases {
                 .get_compiler()
                 .get_unique_id_supplier()
                 .get_unique_id(&input);
-            let temp_name = IR::name(t, format!("destructuring${unique_id}"));
-            temp_name.srcref(t, rhs);
-            temp_name.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
             let detached_rhs = rhs.detach(t);
+            let temp_name = self
+                .ast_factory
+                .create_constant_name(
+                    t.get_compiler(),
+                    format!("destructuring${unique_id}"),
+                    AstFactory::type_node(detached_rhs),
+                )
+                .srcref(t, detached_rhs);
+            temp_name.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
             let temp_const_node = IR::const_node(t, temp_name, detached_rhs);
             temp_const_node.srcref(t, object_pattern);
             temp_const_node.insert_after(t, insertion_point);
@@ -1906,7 +1960,7 @@ impl AbstractPostOrderCallbackInterface for RewriteSimpleDestructuringAliases {
             rhs = temp_name.clone_node(t);
         }
         let _unused_new_insertion_point =
-            Self::expand_object_pattern(t, insertion_point, object_pattern, rhs);
+            self.expand_object_pattern(t, insertion_point, object_pattern, rhs);
         n.detach(t);
         t.report_code_change();
     }
@@ -2772,6 +2826,7 @@ struct CollapseProperties {
     have_modules_been_rewritten: bool,
     module_resolution_mode: Option<ResolutionMode>,
     decisions_log: Option<DecisionsLog>,
+    ast_factory: Option<Rc<AstFactory>>,
 
     /// Maps names (e.g. "a.b.c") to nodes in the global namespace tree
     ///
@@ -2789,6 +2844,7 @@ impl CollapseProperties {
             have_modules_been_rewritten: false,
             module_resolution_mode: None,
             decisions_log: None,
+            ast_factory: None,
             name_map: IndexMap::<_, _>::default(),
             dynamically_imported_modules: IndexSet::<_>::default(),
         }
@@ -2807,6 +2863,7 @@ impl CollapseProperties {
         self.have_modules_been_rewritten = outer.have_modules_been_rewritten;
         self.module_resolution_mode = outer.module_resolution_mode;
         self.decisions_log = outer.decisions_log.clone();
+        self.ast_factory = outer.ast_factory.clone();
 
         if self.property_collapse_level == Some(PropertyCollapseLevel::MODULE_EXPORT)
             || self.chunk_output_type == Some(ChunkOutputType::ES_MODULES)
@@ -3241,7 +3298,8 @@ impl CollapseProperties {
         let r#ref = refs[0];
         let ref_node = r#ref.get_node(namespace).unwrap();
         let name_node =
-            NodeUtil::new_name_with_basis(compiler, alias, ref_node, name.get_full_name(namespace));
+            NodeUtil::new_name_with_basis(compiler, alias, ref_node, name.get_full_name(namespace))
+                .copy_type_from(compiler, ref_node);
         let var_node = IR::var(compiler, name_node).srcref_if_missing(compiler, name_node);
 
         check_state!(
@@ -3320,7 +3378,21 @@ impl CollapseProperties {
                     .unwrap()
                     .is_object_pattern(compiler)
             {
-                let new_node = IR::name(compiler, alias.clone()).srcref(compiler, r_node);
+                let key_child = r_node.get_only_child(compiler);
+                let type_source = if key_child.is_default_value(compiler) {
+                    key_child.get_first_child(compiler).unwrap()
+                } else {
+                    key_child
+                };
+                let new_node = self
+                    .ast_factory
+                    .as_ref()
+                    .unwrap()
+                    .create_name(compiler, alias.clone(), AstFactory::type_node(type_source))
+                    .srcref(compiler, r_node);
+                // AstFactory.createName marks "$jscomp*" names constant when normalized
+                // (b/322009741); clear it before copying annotations from the destructuring key.
+                new_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, false);
                 NodeUtil::copy_name_annotations(compiler, r_node, new_node);
                 DestructuringGlobalNameExtractor::reassign_destructring_lvalue(
                     r_node, new_node, None, r, compiler,
@@ -3614,7 +3686,8 @@ impl CollapseProperties {
             alias,
             grandparent_first_child,
             ref_name.get_full_name(namespace),
-        );
+        )
+        .copy_type_from(compiler, ref_node);
         NodeUtil::copy_name_annotations(compiler, ref_node, name_node);
 
         // BEFORE:
@@ -3824,11 +3897,15 @@ impl CollapseProperties {
                 // Replace `var a$b = () => {};` with `a$b = () = {};`. Having multiple `var`
                 // declarations of the same name is valid JavaScript but violates Normalize
                 // constraints.
-                let detached_name = new_node.detach(compiler);
-                let detached_initializer = initializer.detach(compiler);
-                let assign = IR::assign(compiler, detached_name, detached_initializer);
+                let lhs = new_node.detach(compiler);
+                let rhs = initializer.detach(compiler);
+                let assign = self
+                    .ast_factory
+                    .as_ref()
+                    .unwrap()
+                    .create_assign(compiler, lhs, rhs);
                 let new_assign =
-                    IR::expr_result(compiler, assign).srcref_tree_if_missing(compiler, new_node);
+                    IR::expr_result(compiler, assign).srcref_tree_if_missing(compiler, lhs);
                 var_node.replace_with(compiler, new_assign);
             }
         }
@@ -3897,7 +3974,8 @@ impl CollapseProperties {
                 alias.clone(),
                 basis_node,
                 n.get_full_name(namespace),
-            );
+            )
+            .copy_type_from(compiler, ref_node);
 
             let is_constant_name = self.should_add_constant_name(compiler, Some(ref_node), &alias);
             name_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, is_constant_name);
@@ -4149,11 +4227,13 @@ impl CollapseProperties {
             let member_val = member_val.detach(compiler);
 
             // add a var declaration, creating `var Foo$m = function() {}; class Foo {}`
-            let name_node = NodeUtil::new_name_with_srcref(compiler, alias, member);
+            let name_node = NodeUtil::new_name_with_srcref(compiler, alias, member)
+                .copy_type_from(compiler, member_val);
             IR::var_with_value(compiler, name_node, member_val).srcref(compiler, member)
         } else {
             // Member field defs may not have initializers.
-            let name_node = NodeUtil::new_name_with_srcref(compiler, alias, member);
+            let name_node = NodeUtil::new_name_with_srcref(compiler, alias, member)
+                .copy_type_from(compiler, member);
             IR::var(compiler, name_node).srcref(compiler, member)
         };
         var_decl.insert_before(compiler, enclosing_statement);
@@ -4250,10 +4330,16 @@ impl CollapseProperties {
                 // the tree.
             } else {
                 // Substitute a reference for the value.
-                let new_ref_node = IR::name(compiler, prop_alias.clone());
-                if is_constant_name {
-                    new_ref_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
-                }
+                let new_ref_node = self
+                    .ast_factory
+                    .as_ref()
+                    .unwrap()
+                    .create_name(compiler, prop_alias.clone(), AstFactory::type_node(value))
+                    .srcref(compiler, value);
+                // Explicitly set IS_CONSTANT_NAME (including false) to override
+                // AstFactory.createName's "$jscomp*" constant heuristic (b/322009741) for mutable
+                // collapsed $jscomp properties.
+                new_ref_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, is_constant_name);
 
                 value.replace_with(compiler, new_ref_node);
                 compiler.report_change_to_enclosing_scope(new_ref_node);
@@ -4261,11 +4347,13 @@ impl CollapseProperties {
             }
 
             // Declare the collapsed name as a variable with the original value.
-            let name_node = IR::name(compiler, prop_alias);
+            let name_node = self.ast_factory.as_ref().unwrap().create_name(
+                compiler,
+                prop_alias,
+                AstFactory::type_node(value),
+            );
             name_node.add_child_to_front(compiler, value);
-            if is_constant_name {
-                name_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
-            }
+            name_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, is_constant_name);
             let new_var = IR::var(compiler, name_node).srcref_tree_if_missing(compiler, key);
             if let Some(name_to_add_after) = name_to_add_after {
                 new_var.insert_after(compiler, name_to_add_after);
@@ -4336,22 +4424,27 @@ impl CollapseProperties {
                 continue;
             }
 
-            let prop_alias = self.append_prop_for_alias(&alias, p.get_base_name(namespace));
-            let name_node = IR::name(compiler, prop_alias.clone());
-            let new_var = IR::var(compiler, name_node).srcref_tree_if_missing(compiler, add_after);
-            new_var.insert_after(compiler, add_after);
-
             // Determine if this is a constant var by checking the first
             // reference to it. Don't check the declaration, as it might be null.
             let const_prop_node = p.get_first_ref(namespace).get_node(namespace).unwrap();
+            let prop_alias = self.append_prop_for_alias(&alias, p.get_base_name(namespace));
+            let name_node = self.ast_factory.as_ref().unwrap().create_name(
+                compiler,
+                prop_alias.clone(),
+                AstFactory::type_node(const_prop_node),
+            );
+            let new_var = IR::var(compiler, name_node).srcref_tree_if_missing(compiler, add_after);
+            new_var.insert_after(compiler, add_after);
+
             let is_constant_name =
                 // Don't call shouldAddConstantName because it expects to see a declaration node
                 // for a name, and this name is, by definition, undeclared.
                 const_prop_node.get_boolean_prop(compiler, Prop::IS_CONSTANT_NAME)
                     || compiler.get_coding_convention().is_constant(&prop_alias);
-            if is_constant_name {
-                name_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
-            }
+            // Explicitly set IS_CONSTANT_NAME (including false) to override
+            // AstFactory.createName's "$jscomp*" constant heuristic (b/322009741) for mutable
+            // collapsed $jscomp properties.
+            name_node.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, is_constant_name);
 
             compiler.report_change_to_enclosing_scope(new_var);
             add_after = new_var;

@@ -32,7 +32,7 @@ HAND = [[],['--compilation_level','WHITESPACE_ONLY'],['-O','ADVANCED'],['-O','TR
  ['--assume_function_wrapper'],['--isolation_mode','IIFE'],['--chunk_output_type','ES_MODULES'],
  ['--chunk_output_type','ES_MODULES','-O','ADVANCED'],['--generate_exports','false'],['--export_local_property_definitions','false'],
  ['--formatting','PRETTY_PRINT','--formatting','PRINT_INPUT_DELIMITER','--formatting','SINGLE_QUOTES'],
- ['--process_common_js_modules'],['--process_closure_primitives','false'],['--angular_pass'],['--polymer_version','1'],['--polymer_version','2'],['--chrome_pass'],
+ ['--process_common_js_modules'],['--process_closure_primitives','false'],['--angular_pass'],['--polymer_version','1'],['--polymer_version','2'],
  ['--j2cl_pass','OFF'],['--rename_variable_prefix','prefix'],['--rename_prefix_namespace','name'],['--preserve_type_annotations'],
  ['--inject_libraries','false'],['--force_inject_library','base'],['--rewrite_polyfills','false'],['--isolate_polyfills'],
  ['--strict_mode_input','false'],['--emit_use_strict'],['--source_map_include_content'],['--module_resolution','NODE'],
