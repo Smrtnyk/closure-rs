@@ -36,7 +36,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/rhino/jstype/TemplatizedType.java.
 
 use crate::TypeId;
@@ -64,7 +64,7 @@ pub(crate) struct TemplatizedTypeData {
 }
 
 // port: TemplatizedType#TemplatizedType
-pub(crate) fn create(
+pub fn create(
     reg: &mut JSTypeRegistry,
     ast: &Ast,
     object_type: TypeId,

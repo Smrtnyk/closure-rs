@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/LiveVariablesAnalysis.java.
 
 use crate::graph::adjacency_graph::AdjacencyGraph;
@@ -24,6 +24,7 @@ use crate::{
     data_flow_analysis::{
         DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals, compute_escaped,
     },
+    evaluation_order::EvaluationOrder,
     graph::di_graph::DiGraph,
     node_util::NodeUtil,
     scope::ScopeId,
@@ -713,104 +714,6 @@ impl LiveVariablesAnalysis {
                     }
                 }
             }
-            Token::AND
-            | Token::OR
-            | Token::COALESCE
-            | Token::OPTCHAIN_GETELEM
-            | Token::OPTCHAIN_GETPROP => {
-                Self::compute_gen_kill_ast_inner(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    conditional,
-                    local_var_indices,
-                    escaped_bits,
-                    ordered_escaped_bits,
-                    escaped.as_deref_mut(),
-                    param_vars,
-                );
-                Self::compute_gen_kill_ast_inner(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    true,
-                    local_var_indices,
-                    escaped_bits,
-                    ordered_escaped_bits,
-                    escaped,
-                    param_vars,
-                );
-            }
-            Token::OPTCHAIN_CALL => {
-                Self::compute_gen_kill_ast_inner(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    conditional,
-                    local_var_indices,
-                    escaped_bits,
-                    ordered_escaped_bits,
-                    escaped.as_deref_mut(),
-                    param_vars,
-                );
-                let mut c = n.get_second_child(ast);
-                while let Some(child) = c {
-                    Self::compute_gen_kill_ast_inner(
-                        ast,
-                        child,
-                        r#gen,
-                        kill,
-                        true,
-                        local_var_indices,
-                        escaped_bits,
-                        ordered_escaped_bits,
-                        escaped.as_deref_mut(),
-                        param_vars,
-                    );
-                    c = child.get_next(ast);
-                }
-            }
-            Token::HOOK => {
-                Self::compute_gen_kill_ast_inner(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    conditional,
-                    local_var_indices,
-                    escaped_bits,
-                    ordered_escaped_bits,
-                    escaped.as_deref_mut(),
-                    param_vars,
-                );
-                Self::compute_gen_kill_ast_inner(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    true,
-                    local_var_indices,
-                    escaped_bits,
-                    ordered_escaped_bits,
-                    escaped.as_deref_mut(),
-                    param_vars,
-                );
-                Self::compute_gen_kill_ast_inner(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    r#gen,
-                    kill,
-                    true,
-                    local_var_indices,
-                    escaped_bits,
-                    ordered_escaped_bits,
-                    escaped,
-                    param_vars,
-                );
-            }
             Token::NAME => {
                 if n.get_string_ref(ast) == "arguments" {
                     for &(param_var, idx, ord_idx) in param_vars {
@@ -851,7 +754,7 @@ impl LiveVariablesAnalysis {
                             escaped_bits,
                         );
                     }
-                    Self::compute_gen_kill_ast_inner(
+                    Self::compute_gen_kill_of_child_ast_inner(
                         ast,
                         lhs.get_next(ast).unwrap(),
                         r#gen,
@@ -909,7 +812,7 @@ impl LiveVariablesAnalysis {
                     let mut child = n.get_first_child(ast);
                     while let Some(c) = child {
                         child = c.get_next(ast);
-                        Self::compute_gen_kill_ast_inner(
+                        Self::compute_gen_kill_of_child_ast_inner(
                             ast,
                             c,
                             r#gen,
@@ -925,6 +828,37 @@ impl LiveVariablesAnalysis {
                 }
             }
         }
+    }
+
+    /// Computes the GEN and KILL set of `child`, treating it as conditionally executed if its
+    /// parent may skip evaluating it, e.g. the right-hand side of `&&` or the default value in a
+    /// destructuring pattern.
+    // port: LiveVariablesAnalysis#computeGenKillOfChild
+    #[allow(clippy::too_many_arguments)]
+    fn compute_gen_kill_of_child_ast_inner(
+        ast: &Ast,
+        child: NodeId,
+        r#gen: &mut BitSet,
+        kill: &mut BitSet,
+        conditional: bool,
+        local_var_indices: &IndexMap<JsString, i32>,
+        escaped_bits: &mut BitSet,
+        ordered_escaped_bits: &mut BitSet,
+        escaped: Option<&mut IndexSet<VarId>>,
+        param_vars: &[(VarId, Option<i32>, Option<i32>)],
+    ) {
+        Self::compute_gen_kill_ast_inner(
+            ast,
+            child,
+            r#gen,
+            kill,
+            conditional || EvaluationOrder::is_conditional_child(ast, child),
+            local_var_indices,
+            escaped_bits,
+            ordered_escaped_bits,
+            escaped,
+            param_vars,
+        );
     }
     // port: LiveVariablesAnalysis#addToSetIfLocal
     #[inline]

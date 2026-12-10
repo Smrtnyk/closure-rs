@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/InlineProperties.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -1008,7 +1008,7 @@ fn is_constructor_without_type_registry(ast: &closure_rhino::node::Ast, fn_node:
         return false;
     }
     assert!(
-        fn_node.get_jstype(ast).is_none(),
+        !fn_node.has_jstype(ast),
         "NodeUtil#isConstructor: a node has a JSType but the compiler has no JSTypeRegistry"
     );
     let js_doc_info = NodeUtil::get_best_jsdoc_info(ast, fn_node);

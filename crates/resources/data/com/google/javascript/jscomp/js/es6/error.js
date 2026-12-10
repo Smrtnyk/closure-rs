@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 The closure-rs Authors.
+ * Copyright 2026 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,5 +14,8 @@
  * limitations under the License.
  */
 
-// Module index of the CLI stand-ins: stays while chrome_coding_convention.rs (unassigned) stays
-pub mod chrome_coding_convention;
+/**
+ * @fileoverview Brings in all ES Error polyfills.
+ * @suppress {uselessCode}
+ */
+'require es6/error/iserror';

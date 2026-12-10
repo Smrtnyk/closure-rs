@@ -9,6 +9,44 @@
    "fragment": "corpus/unit/rust_unit_tests/TranspileOnlyIntegrationTest.md",
    "category": "test-local-object",
    "note": "Classify round 1 batch 14: category changed from exception to test-local-object after reading the source: the IllegalStateException comes from the test's own AstValidator.validateScript call after compile() returned, not from the hooked call, so the 'exception' category (an exception thrown by the hooked call) does not describe it."
+  },
+  {
+   "method": "testDevModeEveryPass_es6ModuleNonePreservesModules",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 194-212 (1 record, api compile; v20261208). Asserts empty errors/warnings and toSource of the second script, covered by observed.errors, observed.warnings, observed.output."
+  },
+  {
+   "method": "testDevModeEveryPass_es6ModuleRelativizeImportPathsPreservesModules",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 215-233 (1 record, api compile; v20261208). Asserts empty errors/warnings and toSource of the second script, covered by observed.errors, observed.warnings, observed.output."
+  },
+  {
+   "method": "testDevModeEveryPass_es6ModuleToCommonJsWithClassExtends",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings"
+   ],
+   "note": "Source lines 182-191 (1 record, api compile; v20261208). Asserts empty errors and warnings, covered by observed.errors and observed.warnings."
+  },
+  {
+   "method": "testDevModeEveryPass_toCommonJsPreservesDynamicImportAndImportMeta",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings"
+   ],
+   "note": "Source lines 236-245 (1 record, api compile; v20261208). Asserts empty errors and warnings, covered by observed.errors and observed.warnings."
   }
  ]
 }

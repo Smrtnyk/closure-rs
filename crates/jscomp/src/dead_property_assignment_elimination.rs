@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/DeadPropertyAssignmentElimination.java.
 
 //! Port of `DeadPropertyAssignmentElimination.java`.
@@ -26,7 +26,8 @@
 //! - Functions with inner functions or non-static class field initializers are not processed.
 //! - All properties are read whenever entering a block node. Dead assignments within a block are
 //!   processed.
-//! - Hook nodes are not processed (it's assumed they read everything)
+//! - Conditionally executed expressions (see `EvaluationOrder::is_conditional_child`) and
+//!   optional chains are not processed (it's assumed they read everything)
 //! - Switch blocks are not processed (it's assumed they read everything)
 //! - Any reference to a property getter/setter is treated like a call that escapes all props.
 //! - If there's an Object.definePropert{y,ies} call where the object or property name is aliased
@@ -37,6 +38,7 @@ use crate::{
     accessor_summary::PropertyAccessKind,
     change_tracker::ChangeTracker,
     compiler_pass::CompilerPass,
+    evaluation_order::EvaluationOrder,
     function_vars::{callee_iife_function, lpt_char_runs, splittable_iife_body, unwrap_iife_call},
     node_util::NodeUtil,
     parallel_parse::ParallelAnalysisMode,
@@ -893,20 +895,6 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
         }
     }
 
-    // port: DeadPropertyAssignmentElimination.FindCandidateAssignmentTraversal#isConditionalExpression
-    fn is_conditional_expression(ast: &Ast, n: NodeId) -> bool {
-        matches!(
-            n.get_token(ast),
-            Token::AND
-                | Token::OR
-                | Token::HOOK
-                | Token::COALESCE
-                | Token::OPTCHAIN_CALL
-                | Token::OPTCHAIN_GETELEM
-                | Token::OPTCHAIN_GETPROP
-        )
-    }
-
     // port: DeadPropertyAssignmentElimination.FindCandidateAssignmentTraversal#visitAssignmentLhs
     fn visit_assignment_lhs(&mut self, ast: &Ast, lhs: NodeId) {
         let Some(property) = self.get_or_create_property(ast, lhs) else {
@@ -917,13 +905,6 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
             self.properties[property].mark_last_write_read();
             self.mark_children_read(property);
             return;
-        }
-
-        let assign_node = lhs.get_parent(ast).unwrap();
-
-        // If it's mutating assignment (+=, *=, etc.) then mark the last assignment read first.
-        if !assign_node.is_assign(ast) {
-            self.properties[property].mark_last_write_read();
         }
 
         // Reassignment of a qualified name prefix might change what child properties are
@@ -953,6 +934,12 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
 
     // port: DeadPropertyAssignmentElimination.FindCandidateAssignmentTraversal#visitNode
     fn visit_node(&mut self, ast: &Ast, n: NodeId, parent: Option<NodeId>) -> bool {
+        if EvaluationOrder::is_conditional_child(ast, n) {
+            // We don't know whether this subtree executes, so conservatively assume that it reads
+            // all properties and skip it so that none of its writes are recorded.
+            self.mark_all_props_read();
+            return false;
+        }
         match n.get_token(ast) {
             Token::GETPROP => {
                 // Handle potential getters/setters.
@@ -970,6 +957,13 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
                     // We'll handle this write in the visit() method
                     // We need to continue traversing, because there could be a function call
                     // child.
+                    if !parent.is_assign(ast) {
+                        // A compound assignment like `a.b += rhs` reads `a.b` before evaluating
+                        // `rhs`.
+                        if let Some(property) = self.get_or_create_property(ast, n) {
+                            self.properties[property].mark_last_write_read();
+                        }
+                    }
                     return true;
                 }
                 let property = self.get_or_create_property(ast, n);
@@ -1009,7 +1003,16 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
                 self.mark_all_props_read();
                 false
             }
+            Token::OPTCHAIN_GETPROP | Token::OPTCHAIN_GETELEM | Token::OPTCHAIN_CALL => {
+                // The property reads in an optional chain aren't tracked, so assume that it reads
+                // all properties. Its non-receiver children are also conditionally executed.
+                self.mark_all_props_read();
+                false
+            }
             Token::OBJECT_PATTERN => {
+                // TODO(b/586571469): Marking reads only in pre-order misses writes inside earlier
+                // computed keys/targets that are read by later keys in the same pattern, e.g.
+                // `({[(o.p = 2, 'p')]: y} = q); o.p = 4; return y;`.
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if c.is_string_key(ast) {
@@ -1030,13 +1033,7 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
                 self.visit_block(ast, n);
                 true
             }
-            _ => {
-                if Self::is_conditional_expression(ast, n) {
-                    self.mark_all_props_read();
-                    return false;
-                }
-                true
-            }
+            _ => true,
         }
     }
 
@@ -1053,10 +1050,13 @@ impl<'a> FindCandidateAssignmentTraversal<'a> {
         if !self.visit_node(ast, n, parent) {
             return;
         }
-        let mut child = n.get_first_child(ast);
+        // Writes must be recorded in evaluation order, e.g. the RHS of a destructuring assignment
+        // is evaluated before the pattern (mirrors
+        // `setObeyDestructuringAndDefaultValueExecutionOrder(true)`).
+        let mut child = EvaluationOrder::get_first_evaluated_child(ast, n);
         while let Some(c) = child {
             self.walk(ast, c, Some(n));
-            child = c.get_next(ast);
+            child = EvaluationOrder::get_next_evaluated_sibling(ast, c);
         }
         // Visit the LHS of an assignment in post-order
         if NodeUtil::is_assignment_op(ast, n) {
@@ -1176,10 +1176,6 @@ fn analyze_function_body_legacy(
                 LegacyProperty::mark_children_read(&mut self.properties, property);
                 return;
             }
-            let assign_node = lhs.get_parent(ast).unwrap();
-            if !assign_node.is_assign(ast) {
-                self.properties[property].mark_last_write_read();
-            }
             LegacyProperty::mark_children_read(&mut self.properties, property);
             check_argument!(lhs.is_qualified_name(ast));
             self.properties[property]
@@ -1199,6 +1195,10 @@ fn analyze_function_body_legacy(
             }
         }
         fn visit_node(&mut self, ast: &Ast, n: NodeId, parent: Option<NodeId>) -> bool {
+            if EvaluationOrder::is_conditional_child(ast, n) {
+                self.mark_all_props_read();
+                return false;
+            }
             match n.get_token(ast) {
                 Token::GETPROP => {
                     if self.is_skiplisted(n.get_string_ref(ast)) {
@@ -1209,6 +1209,11 @@ fn analyze_function_body_legacy(
                     if NodeUtil::is_assignment_op(ast, parent)
                         && parent.get_first_child(ast) == Some(n)
                     {
+                        if !parent.is_assign(ast)
+                            && let Some(property) = self.get_or_create_property(ast, n)
+                        {
+                            self.properties[property].mark_last_write_read();
+                        }
                         return true;
                     }
                     if let Some(property) = self.get_or_create_property(ast, n) {
@@ -1238,6 +1243,10 @@ fn analyze_function_body_legacy(
                     self.mark_all_props_read();
                     false
                 }
+                Token::OPTCHAIN_GETPROP | Token::OPTCHAIN_GETELEM | Token::OPTCHAIN_CALL => {
+                    self.mark_all_props_read();
+                    false
+                }
                 Token::OBJECT_PATTERN => {
                     let mut child = n.get_first_child(ast);
                     while let Some(c) = child {
@@ -1259,23 +1268,17 @@ fn analyze_function_body_legacy(
                     self.visit_block(ast, n);
                     true
                 }
-                _ => {
-                    if FindCandidateAssignmentTraversal::is_conditional_expression(ast, n) {
-                        self.mark_all_props_read();
-                        return false;
-                    }
-                    true
-                }
+                _ => true,
             }
         }
         fn walk(&mut self, ast: &Ast, n: NodeId, parent: Option<NodeId>) {
             if !self.visit_node(ast, n, parent) {
                 return;
             }
-            let mut child = n.get_first_child(ast);
+            let mut child = EvaluationOrder::get_first_evaluated_child(ast, n);
             while let Some(c) = child {
                 self.walk(ast, c, Some(n));
-                child = c.get_next(ast);
+                child = EvaluationOrder::get_next_evaluated_sibling(ast, c);
             }
             if NodeUtil::is_assignment_op(ast, n) {
                 self.visit_assignment_lhs(ast, n.get_first_child(ast).unwrap());

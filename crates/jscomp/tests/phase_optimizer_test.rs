@@ -13,11 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/PhaseOptimizerTest.java.
 
 use closure_jscomp::{
     Compiler,
+    abstract_compiler::LifeCycleStage,
     compiler_options::TracerMode,
     compiler_pass::CompilerPass,
     pass_factory::{PassFactory, PreconditionResult},
@@ -346,6 +347,57 @@ fn precondition_check_failure() {
         "Precondition for pass myPass failed: message"
     );
 }
+// port: PhaseOptimizerTest#testStatePreconditionCheckEvaluatedAfterPrecedingPasses
+#[test]
+fn test_state_precondition_check_evaluated_after_preceding_passes() {
+    let (mut compiler, mut optimizer, externs, root, script, runs) = setup();
+    let runs_for_set = runs.clone();
+    let set_normalized_pass = PassFactory::builder()
+        .set_name("setNormalized")
+        .set_internal_factory(Arc::new(move |_| {
+            let runs = runs_for_set.clone();
+            Box::new(move |c: &mut Compiler, _, _| {
+                runs.lock().unwrap().push("setNormalized".to_owned());
+                c.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+            })
+        }))
+        .build();
+    let require_normalized_pass = factory("requireNormalized", 0, true, script, &runs)
+        .to_builder()
+        .set_state_precondition_check(Arc::new(|c| PreconditionResult {
+            success: c.get_life_cycle_stage().is_normalized(),
+            message: Some("requires normalized AST".into()),
+        }))
+        .build();
+
+    // Fails fast when run before normalization.
+    optimizer.add_one_time_pass(require_normalized_pass.clone());
+    assert_eq!(
+        panic_message(|| optimizer.process(&mut compiler, externs, root)),
+        "State precondition for pass requireNormalized failed: requires normalized AST"
+    );
+    assert!(runs.lock().unwrap().is_empty());
+
+    // Succeeds when preceded by a pass that establishes the required compiler state.
+    let mut optimizer = PhaseOptimizer::new(
+        &compiler,
+        Some(Arc::new(Mutex::new(PerformanceTracker::new(
+            externs,
+            root,
+            TracerMode::TIMING_ONLY,
+        )))),
+    );
+    optimizer.add_one_time_pass(set_normalized_pass);
+    optimizer.add_one_time_pass(require_normalized_pass);
+    assert_passes(
+        &mut compiler,
+        &mut optimizer,
+        externs,
+        root,
+        &runs,
+        &["setNormalized", "requireNormalized"],
+    );
+}
 // port: PhaseOptimizerTest#sizeHeuristicDisabled_runsCodeRemovalLoopToFixpoint
 #[test]
 fn size_heuristic_disabled_runs_code_removal_loop_to_fixpoint() {
@@ -383,5 +435,212 @@ fn size_heuristic_disabled_runs_code_removal_loop_to_fixpoint() {
             pass_names::PEEPHOLE_OPTIMIZATIONS,
             pass_names::PEEPHOLE_OPTIMIZATIONS,
         ],
+    );
+}
+// port: PhaseOptimizerTest#createChangeReadingPassFactory
+fn create_change_reading_pass_factory(
+    name: &str,
+    changes_seen: &Arc<Mutex<Vec<Option<Vec<NodeId>>>>>,
+    is_one_time: bool,
+    runs: &Arc<Mutex<Vec<String>>>,
+) -> PassFactory {
+    let name = name.to_owned();
+    let changes_seen = changes_seen.clone();
+    let runs = runs.clone();
+    PassFactory::builder()
+        .set_name(name.clone())
+        .set_run_in_fixed_point_loop(!is_one_time)
+        .set_internal_factory(Arc::new(move |_| {
+            let name = name.clone();
+            let changes_seen = changes_seen.clone();
+            let runs = runs.clone();
+            Box::new(move |compiler: &mut Compiler, _, _| {
+                runs.lock().unwrap().push(name.clone());
+                let seen = compiler
+                    .get_change_tracker()
+                    .get_changed_scope_nodes_for_pass(&name);
+                changes_seen.lock().unwrap().push(seen);
+            })
+        }))
+        .build()
+}
+// port: PhaseOptimizerTest#createChangerCheckingPassFactory
+fn create_changer_checking_pass_factory(
+    name: &str,
+    forgotten_pass_name: &str,
+    changes_seen: &Arc<Mutex<Vec<Option<Vec<NodeId>>>>>,
+    script: NodeId,
+    runs: &Arc<Mutex<Vec<String>>>,
+) -> PassFactory {
+    let name = name.to_owned();
+    let forgotten_pass_name = forgotten_pass_name.to_owned();
+    let changes_seen = changes_seen.clone();
+    let runs = runs.clone();
+    PassFactory::builder()
+        .set_name(name.clone())
+        .set_internal_factory(Arc::new(move |_| {
+            let name = name.clone();
+            let forgotten_pass_name = forgotten_pass_name.clone();
+            let changes_seen = changes_seen.clone();
+            let runs = runs.clone();
+            Box::new(move |compiler: &mut Compiler, _, _| {
+                runs.lock().unwrap().push(name.clone());
+                compiler.report_change_to_enclosing_scope(script);
+                let seen = compiler
+                    .get_change_tracker()
+                    .get_changed_scope_nodes_for_pass(&forgotten_pass_name);
+                changes_seen.lock().unwrap().push(seen);
+            })
+        }))
+        .build()
+}
+// port: PhaseOptimizerTest#testForgetsChangesForPassThatDoesNotRunAgain
+#[test]
+fn test_forgets_changes_for_pass_that_does_not_run_again() {
+    let (mut compiler, mut optimizer, externs, root, script, runs) = setup();
+    let changes_seen = Arc::new(Mutex::new(Vec::new()));
+    optimizer.add_one_time_pass(create_change_reading_pass_factory(
+        "reader",
+        &changes_seen,
+        true,
+        &runs,
+    ));
+    optimizer.add_one_time_pass(create_changer_checking_pass_factory(
+        "changer",
+        "reader",
+        &changes_seen,
+        script,
+        &runs,
+    ));
+
+    assert_passes(
+        &mut compiler,
+        &mut optimizer,
+        externs,
+        root,
+        &runs,
+        &["reader", "changer"],
+    );
+
+    assert_eq!(*changes_seen.lock().unwrap(), vec![None, None]);
+}
+// port: PhaseOptimizerTest#testKeepsChangesForPassThatRunsAgainLater
+#[test]
+fn test_keeps_changes_for_pass_that_runs_again_later() {
+    let (mut compiler, mut optimizer, externs, root, script, runs) = setup();
+    let changes_seen = Arc::new(Mutex::new(Vec::new()));
+    optimizer.add_one_time_pass(create_change_reading_pass_factory(
+        "reader",
+        &changes_seen,
+        true,
+        &runs,
+    ));
+    optimizer.add_one_time_pass(factory("changer", 1, true, script, &runs));
+    optimizer.add_one_time_pass(create_change_reading_pass_factory(
+        "reader",
+        &changes_seen,
+        true,
+        &runs,
+    ));
+
+    assert_passes(
+        &mut compiler,
+        &mut optimizer,
+        externs,
+        root,
+        &runs,
+        &["reader", "changer", "reader"],
+    );
+
+    assert_eq!(
+        *changes_seen.lock().unwrap(),
+        vec![None, Some(vec![script])]
+    );
+}
+// port: PhaseOptimizerTest#testForgetsChangesForLoopedPassAfterItsLoop
+#[test]
+fn test_forgets_changes_for_looped_pass_after_its_loop() {
+    let (mut compiler, mut optimizer, externs, root, script, runs) = setup();
+    let changes_seen = Arc::new(Mutex::new(Vec::new()));
+    {
+        let lp = optimizer.add_fixed_point_loop();
+        lp.add_looped_pass(create_change_reading_pass_factory(
+            "reader",
+            &changes_seen,
+            false,
+            &runs,
+        ));
+        lp.add_looped_pass(factory("loopChanger", 1, false, script, &runs));
+    }
+    optimizer.add_one_time_pass(create_changer_checking_pass_factory(
+        "changer",
+        "reader",
+        &changes_seen,
+        script,
+        &runs,
+    ));
+
+    assert_passes(
+        &mut compiler,
+        &mut optimizer,
+        externs,
+        root,
+        &runs,
+        &["reader", "loopChanger", "loopChanger", "reader", "changer"],
+    );
+
+    // The loop still sees changes made during the loop, and "reader" is forgotten before
+    // "changer" runs.
+    assert_eq!(
+        *changes_seen.lock().unwrap(),
+        vec![None, Some(vec![script]), None]
+    );
+}
+// port: PhaseOptimizerTest#testKeepsChangesForLoopedPassThatRunsAgainInLaterLoop
+#[test]
+fn test_keeps_changes_for_looped_pass_that_runs_again_in_later_loop() {
+    let (mut compiler, mut optimizer, externs, root, script, runs) = setup();
+    let changes_seen = Arc::new(Mutex::new(Vec::new()));
+    {
+        let first_loop = optimizer.add_fixed_point_loop();
+        first_loop.add_looped_pass(create_change_reading_pass_factory(
+            "reader",
+            &changes_seen,
+            false,
+            &runs,
+        ));
+        first_loop.add_looped_pass(factory("loopChanger", 1, false, script, &runs));
+    }
+    optimizer.add_one_time_pass(factory("changer", 1, true, script, &runs));
+    {
+        let second_loop = optimizer.add_fixed_point_loop();
+        second_loop.add_looped_pass(create_change_reading_pass_factory(
+            "reader",
+            &changes_seen,
+            false,
+            &runs,
+        ));
+    }
+
+    assert_passes(
+        &mut compiler,
+        &mut optimizer,
+        externs,
+        root,
+        &runs,
+        &[
+            "reader",
+            "loopChanger",
+            "loopChanger",
+            "reader",
+            "changer",
+            "reader",
+        ],
+    );
+
+    // The second loop sees the change made between the loops, not null.
+    assert_eq!(
+        *changes_seen.lock().unwrap(),
+        vec![None, Some(vec![script]), Some(vec![script])]
     );
 }

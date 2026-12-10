@@ -1,8 +1,38 @@
 {
-  "source": "test/com/google/javascript/jscomp/InlineVariablesTest.java getProcessor (lines 46-50); field inlineLocalsOnly (line 32), reset in tearDown (lines 52-56)",
+  "source": "test/com/google/javascript/jscomp/InlineVariablesTest.java getProcessor (lines 48-61); fields inlineLocalsOnly (line 32) and runPureFunctionIdentifier (line 33), reset in tearDown (lines 63-68), v20261208",
   "cases": [
     {
-      "when": {"testFields.inlineLocalsOnly": true},
+      "when": {"testFields.inlineLocalsOnly": true, "testFields.runPureFunctionIdentifier": true},
+      "processor": {
+        "sequence": [
+          {"new": "com.google.javascript.jscomp.PureFunctionIdentifier$Driver", "args": [{"compiler": true}]},
+          {
+            "new": "com.google.javascript.jscomp.InlineVariables",
+            "args": [
+              {"compiler": true},
+              {"enum": "com.google.javascript.jscomp.InlineVariables$Mode", "name": "LOCALS_ONLY"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "when": {"testFields.inlineLocalsOnly": false, "testFields.runPureFunctionIdentifier": true},
+      "processor": {
+        "sequence": [
+          {"new": "com.google.javascript.jscomp.PureFunctionIdentifier$Driver", "args": [{"compiler": true}]},
+          {
+            "new": "com.google.javascript.jscomp.InlineVariables",
+            "args": [
+              {"compiler": true},
+              {"enum": "com.google.javascript.jscomp.InlineVariables$Mode", "name": "ALL"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "when": {"testFields.inlineLocalsOnly": true, "testFields.runPureFunctionIdentifier": false},
       "processor": {
         "new": "com.google.javascript.jscomp.InlineVariables",
         "args": [
@@ -12,7 +42,7 @@
       }
     },
     {
-      "when": {"testFields.inlineLocalsOnly": false},
+      "when": {"testFields.inlineLocalsOnly": false, "testFields.runPureFunctionIdentifier": false},
       "processor": {
         "new": "com.google.javascript.jscomp.InlineVariables",
         "args": [

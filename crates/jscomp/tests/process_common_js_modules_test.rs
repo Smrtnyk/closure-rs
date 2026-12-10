@@ -30,7 +30,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/ModulesTestUtils.java,
 //   test/com/google/javascript/jscomp/ProcessCommonJSModulesTest.java.
@@ -356,6 +356,126 @@ module.exports = function() {};
         r#"/** @const */ var module$test = {};
 var name$$module$test = module$other.default;
 /** @const */ module$test.default = function () {};
+"#,
+    );
+}
+
+// port: ProcessCommonJSModulesTest#testExportsDeclaredAsVarAndUsedWithComputedProperty
+#[test]
+fn test_exports_declared_as_var_and_used_with_computed_property() {
+    let (mut h, mut t) = ProcessCommonJSModulesTest::set_up();
+    // Previously crashed with a NullPointerException in NodeUtil.getRValueOfLValue.
+    t.test_modules(
+        &mut h,
+        "test.js",
+        r#"var exports = {};
+function itFails(name) {
+  exports[name] = 'anything';
+}
+module.exports = exports;
+"#,
+        r#"/** @const */ var module$test = {};
+/** @const */ module$test.default = {};
+function itFails$$module$test(name) {
+  module$test.default[name] = 'anything';
+}
+"#,
+    );
+}
+
+// port: ProcessCommonJSModulesTest#testExportsDeclaredAsVarAndPropertyAssignedFromLocalVar
+#[test]
+fn test_exports_declared_as_var_and_property_assigned_from_local_var() {
+    let (mut h, mut t) = ProcessCommonJSModulesTest::set_up();
+    t.test_modules(
+        &mut h,
+        "test.js",
+        r#"var exports = {};
+var x = 1;
+exports.foo = x;
+module.exports = exports;
+"#,
+        r#"/** @const */ var module$test = {};
+/** @const */ module$test.default = {};
+var x$$module$test = 1;
+module$test.default.foo = x$$module$test;
+"#,
+    );
+}
+
+// port: ProcessCommonJSModulesTest#testExportsDeclaredAsVarAndLocalVarStillUsedAfterPropertyAssignment
+#[test]
+fn test_exports_declared_as_var_and_local_var_still_used_after_property_assignment() {
+    let (mut h, mut t) = ProcessCommonJSModulesTest::set_up();
+    t.test_modules(
+        &mut h,
+        "test.js",
+        r#"var exports = {};
+var x = 1;
+exports.foo = x;
+console.log(x);
+module.exports = exports;
+"#,
+        r#"/** @const */ var module$test = {};
+/** @const */ module$test.default = {};
+var x$$module$test = 1;
+module$test.default.foo = x$$module$test;
+console.log(x$$module$test);
+"#,
+    );
+}
+
+// port: ProcessCommonJSModulesTest#testExportsDeclaredAsVarAndPropertyAssignedFromHoistedFunction
+#[test]
+fn test_exports_declared_as_var_and_property_assigned_from_hoisted_function() {
+    let (mut h, mut t) = ProcessCommonJSModulesTest::set_up();
+    t.test_modules(
+        &mut h,
+        "test.js",
+        r#"var exports = {};
+exports.foo = f;
+function f() {}
+module.exports = exports;
+"#,
+        r#"/** @const */ var module$test = {};
+/** @const */ module$test.default = {};
+module$test.default.foo = f$$module$test;
+function f$$module$test() {}
+"#,
+    );
+}
+
+// port: ProcessCommonJSModulesTest#testExportsDeclaredAsVarNotDirectlyExportedIsRenamed
+#[test]
+fn test_exports_declared_as_var_not_directly_exported_is_renamed() {
+    let (mut h, mut t) = ProcessCommonJSModulesTest::set_up();
+    t.test_modules(
+        &mut h,
+        "test.js",
+        r#"var exports = {};
+exports.foo = 1;
+module.exports = function() { return exports; };
+"#,
+        r#"/** @const */ var module$test = {};
+var exports$$module$test = {};
+exports$$module$test.foo = 1;
+/** @const */ module$test.default = function () { return exports$$module$test; };
+"#,
+    );
+}
+
+// port: ProcessCommonJSModulesTest#testUmdSelfInitializedExportsIsImplicitExports
+#[test]
+fn test_umd_self_initialized_exports_is_implicit_exports() {
+    let (mut h, mut t) = ProcessCommonJSModulesTest::set_up();
+    t.test_modules(
+        &mut h,
+        "test.js",
+        r#"var exports = exports;
+exports.foo = 1;
+"#,
+        r#"/** @const */ var module$test = {/** @const */ default: {}};
+module$test.default.foo = 1;
 "#,
     );
 }

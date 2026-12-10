@@ -41,7 +41,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AngularPass.java,
 //   src/com/google/javascript/jscomp/ChangeTracker.java,
 //   src/com/google/javascript/jscomp/ClosureCodeRemoval.java,
@@ -1483,7 +1483,7 @@ fn concretize_static_inheritance_for_inlining(
 ) -> Result<DslValue, Throwable> {
     let compiler = compiler(&args)?;
     let pass = closure_jscomp::concretize_static_inheritance_for_inlining::ConcretizeStaticInheritanceForInlining::new(
-        &compiler.borrow(),
+        &mut compiler.borrow_mut(),
     );
     Ok(DslValue::Pass(Rc::new(RefCell::new(Box::new(pass)))))
 }

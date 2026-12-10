@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/EvaluationOrderTest.java.
 
 //! Port of `EvaluationOrderTest.java`.
@@ -341,6 +341,81 @@ fn is_evaluated_before_sibling() {
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
             EvaluationOrder::is_evaluated_before_sibling(c, call, a)
+        }))
+        .is_err()
+    );
+}
+
+// port: EvaluationOrderTest#getFirstAndNextEvaluated_sourceOrder
+#[test]
+fn get_first_and_next_evaluated_source_order() {
+    let mut t = EvaluationOrderTest::set_up();
+    let call = t.parse_expr("f(a, b)");
+    let c = &t.compiler;
+    let f = call.get_first_child(c).unwrap();
+    assert_eq!(EvaluationOrder::get_first_evaluated_child(c, call), Some(f));
+    assert_eq!(
+        EvaluationOrder::get_next_evaluated_sibling(c, f),
+        f.get_next(c)
+    );
+    assert_eq!(
+        EvaluationOrder::get_next_evaluated_sibling(c, call.get_last_child(c).unwrap()),
+        None
+    );
+
+    let member_default = t.first_of("[o[k] = d] = arr;", Token::DEFAULT_VALUE);
+    let c = &t.compiler;
+    assert_eq!(
+        EvaluationOrder::get_first_evaluated_child(c, member_default),
+        member_default.get_first_child(c)
+    );
+    assert_eq!(
+        EvaluationOrder::get_next_evaluated_sibling(c, member_default.get_first_child(c).unwrap()),
+        member_default.get_last_child(c)
+    );
+    assert_eq!(
+        EvaluationOrder::get_next_evaluated_sibling(c, member_default.get_last_child(c).unwrap()),
+        None
+    );
+
+    let name = IR::name(&mut t.compiler, "x");
+    assert_eq!(
+        EvaluationOrder::get_first_evaluated_child(&t.compiler, name),
+        None
+    );
+}
+
+// port: EvaluationOrderTest#getFirstAndNextEvaluated_lastChildFirst
+#[test]
+fn get_first_and_next_evaluated_last_child_first() {
+    let mut t = EvaluationOrderTest::set_up();
+    let parents = [
+        t.first_of("[x] = rhs;", Token::ASSIGN),
+        t.first_of("const [x] = rhs;", Token::DESTRUCTURING_LHS),
+        t.first_of("[x = d] = arr;", Token::DEFAULT_VALUE),
+        t.first_of("[[x] = d] = arr;", Token::DEFAULT_VALUE),
+    ];
+    for parent in parents {
+        let c = &t.compiler;
+        assert_eq!(
+            EvaluationOrder::get_first_evaluated_child(c, parent),
+            parent.get_last_child(c)
+        );
+        assert_eq!(
+            EvaluationOrder::get_next_evaluated_sibling(c, parent.get_last_child(c).unwrap()),
+            parent.get_first_child(c)
+        );
+        assert_eq!(
+            EvaluationOrder::get_next_evaluated_sibling(c, parent.get_first_child(c).unwrap()),
+            None
+        );
+    }
+
+    let detached = IR::name(&mut t.compiler, "detached");
+    let c = &t.compiler;
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            EvaluationOrder::get_next_evaluated_sibling(c, detached)
         }))
         .is_err()
     );

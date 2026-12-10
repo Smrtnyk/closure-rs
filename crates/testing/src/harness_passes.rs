@@ -39,7 +39,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AccessorSummary.java,
 //   src/com/google/javascript/jscomp/ChangeVerifier.java,
 //   src/com/google/javascript/jscomp/Compiler.java,
@@ -603,7 +603,10 @@ pub fn to_source_across(
         .build(ast);
     let mut output = closure_jscomp::compiler::CodeBuilder::default();
     for license in tracker.emit_licenses() {
-        output.append("/*\n").append(license).append("*/\n");
+        output
+            .append("/*\n")
+            .append(Compiler::escape_license_text(&license))
+            .append("*/\n");
     }
     output.append(code);
     output.to_js_string()

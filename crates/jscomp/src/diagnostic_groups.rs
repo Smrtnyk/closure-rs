@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/DiagnosticGroups.java.
 
 #![allow(clippy::vec_init_then_push)] // Preserve Java statement order and borrowing branches.
@@ -575,6 +575,7 @@ static BUILTINS: LazyLock<Builtins> = LazyLock::new(|| {
     );
     types.push(&crate::closure_primitive_errors::INVALID_CLOSURE_CALL_SCOPE_ERROR);
     types.push(&crate::closure_primitive_errors::INVALID_GET_CALL_SCOPE);
+    types.push(&crate::check_closure_imports::DESTRUCTURING_DEFAULT_PROVIDE);
     let group = Arc::new(DiagnosticGroup::new_named(
         "closureDepMethodUsageChecks",
         &types,

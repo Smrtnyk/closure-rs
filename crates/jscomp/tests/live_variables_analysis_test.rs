@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/LiveVariablesAnalysisTest.java.
 
 #![allow(dead_code)]
@@ -601,14 +601,70 @@ fn test_complex_destructuring_pattern() {
         r###"x"###,
     );
 
-    assert_not_live_before_x(
+    // b/538153547: Nested assignments in default values are conditional and do not kill the
+    // variable.
+    assert_live_before_x(
         r###"var a, x, obj; a = 1; X: [x = (a = 2)] = obj; a();"###,
         r###"a"###,
     );
-    assert_not_live_before_x(
+    assert_live_before_x(
         r###"var a, x, obj; a = 1; X: ({x = (a = 2)} = obj); a();"###,
         r###"a"###,
     );
+    assert_live_before_x(
+        r###"var a, obj; a = 1; X: var [x = (a = 2)] = obj; a();"###,
+        r###"a"###,
+    );
+    assert_live_before_x(
+        r###"var a, obj; a = 1; X: var {x = (a = 2)} = obj; a();"###,
+        r###"a"###,
+    );
+    assert_live_before_x(
+        r###"var a, x, obj; a = 1; X: [[x] = (a = 2)] = obj; a();"###,
+        r###"a"###,
+    );
+    assert_live_before_x(
+        r###"var a, x, arr; a = 1; X: for ([x = (a = 2)] of arr); a();"###,
+        r###"a"###,
+    );
+
+    // The destructuring targets themselves are always assigned, even when they have a default.
+    assert_not_live_before_x(
+        r###"var a, obj; a = 1; X: [a = 2] = obj; a();"###,
+        r###"a"###,
+    );
+    assert_not_live_before_x(
+        r###"var a, obj; a = 1; X: ({a = 2} = obj); a();"###,
+        r###"a"###,
+    );
+    assert_not_live_before_x(r###"var obj; X: var [a = 2] = obj; a();"###, r###"a"###);
+}
+
+// port: LiveVariablesAnalysisTest#testLogicalAssignmentRhsIsConditional
+#[test]
+fn test_logical_assignment_rhs_is_conditional() {
+    assert_live_before_x(r###"var a, b; a = 1; X: b ||= (a = 2); a();"###, r###"a"###);
+    assert_live_before_x(r###"var a, b; a = 1; X: b &&= (a = 2); a();"###, r###"a"###);
+    assert_live_before_x(r###"var a, b; a = 1; X: b ??= (a = 2); a();"###, r###"a"###);
+}
+
+// port: LiveVariablesAnalysisTest#testShortCircuitAndHookAreConditional
+#[test]
+fn test_short_circuit_and_hook_are_conditional() {
+    assert_live_before_x(r###"var a, b; a = 1; X: b && (a = 2); a();"###, r###"a"###);
+    assert_live_before_x(r###"var a, b; a = 1; X: b || (a = 2); a();"###, r###"a"###);
+    assert_live_before_x(r###"var a, b; a = 1; X: b ?? (a = 2); a();"###, r###"a"###);
+    assert_live_before_x(
+        r###"var a, b; a = 1; X: b ? (a = 2) : (a = 3); a();"###,
+        r###"a"###,
+    );
+    assert_live_before_x(r###"var a, b; a = 1; X: b?.(a = 2); a();"###, r###"a"###);
+    assert_live_before_x(r###"var a, b; a = 1; X: b?.[a = 2]; a();"###, r###"a"###);
+    assert_not_live_before_x(
+        r###"var a, b; a = 1; X: (a = 2) ? b : b; a();"###,
+        r###"a"###,
+    );
+    assert_not_live_before_x(r###"var a, b; a = 1; X: (a = 2) || b; a();"###, r###"a"###);
 }
 
 // port: LiveVariablesAnalysisTest#testComplicatedDeclaration

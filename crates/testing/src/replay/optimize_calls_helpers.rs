@@ -30,7 +30,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/OptimizeCalls.java,
 //   src/com/google/javascript/jscomp/PureFunctionIdentifier.java,
 //   test/com/google/javascript/jscomp/OptimizeCallsTest.java.
@@ -317,40 +317,58 @@ fn reference_map_value(compiler: &AbstractCompiler, references: &ReferenceMap) -
 // port: UnitRecorder#dump (Scope: parent, depth, AbstractScope.vars/implicitVars/rootNode)
 fn scope_value(compiler: &AbstractCompiler, scope: ScopeId) -> DslValue {
     let var_ref = || object("com.google.javascript.jscomp.Var", vec![]);
-    let vars = DslValue::Map(
-        scope
-            .get_var_iterable(compiler)
-            .into_iter()
-            .map(|v| (DslValue::String(v.get_name(compiler)), var_ref()))
-            .collect(),
-    );
-    // AbstractScope#implicitVars starts as ImmutableMap.of() and becomes an EnumMap (ordinal
-    // order) when the first implicit variable is made.
-    let implicit: Vec<_> = [
+    // AbstractScope#vars uses compact storage: null (0), V (1), Object[2|4|8] (2..=8), or
+    // LinkedHashMap<String, V> (>8).
+    let declared_vars: Vec<_> = scope.get_var_iterable(compiler).into_iter().collect();
+    let vars = match declared_vars.len() {
+        0 => DslValue::Null,
+        1 => var_ref(),
+        n @ 2..=8 => {
+            let cap = n.next_power_of_two();
+            let mut items = Vec::with_capacity(cap);
+            for _ in 0..n {
+                items.push(var_ref());
+            }
+            items.resize(cap, DslValue::Null);
+            DslValue::Array {
+                component: "java.lang.Object".into(),
+                items,
+            }
+        }
+        _ => DslValue::Map(
+            declared_vars
+                .into_iter()
+                .map(|v| (DslValue::String(v.get_name(compiler)), var_ref()))
+                .collect(),
+        ),
+    };
+    // AbstractScope#implicitVars starts as null and becomes an Object[4] (ordinal order) when the
+    // first implicit variable is made.
+    let implicit_slots = [
         ImplicitVar::ARGUMENTS,
         ImplicitVar::EXPORTS,
         ImplicitVar::SUPER,
         ImplicitVar::THIS,
-    ]
-    .into_iter()
-    .filter(|&v| scope.has_own_implicit_slot(compiler, Some(v)))
-    .map(|v| {
-        (
-            DslValue::Enum {
-                class: "com.google.javascript.jscomp.AbstractScope$ImplicitVar".into(),
-                name: format!("{v:?}"),
-            },
-            var_ref(),
-        )
-    })
-    .collect();
-    let implicit_vars = DslValue::Typed {
-        class: if implicit.is_empty() {
-            "com.google.common.collect.RegularImmutableMap".into()
-        } else {
-            "java.util.EnumMap".into()
-        },
-        value: Box::new(DslValue::Map(implicit)),
+    ];
+    let has_any_implicit = implicit_slots
+        .iter()
+        .any(|&v| scope.has_own_implicit_slot(compiler, Some(v)));
+    let implicit_vars = if !has_any_implicit {
+        DslValue::Null
+    } else {
+        DslValue::Array {
+            component: "java.lang.Object".into(),
+            items: implicit_slots
+                .into_iter()
+                .map(|v| {
+                    if scope.has_own_implicit_slot(compiler, Some(v)) {
+                        var_ref()
+                    } else {
+                        DslValue::Null
+                    }
+                })
+                .collect(),
+        }
     };
     let parent = scope
         .get_parent(compiler)

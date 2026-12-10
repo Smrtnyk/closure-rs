@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/parsing/FeatureCollector.java.
 
 //! Port of com.google.javascript.jscomp.parsing.FeatureCollector.
@@ -179,6 +179,7 @@ impl FeatureCollector {
             }
             Token::COALESCE => self.add_script_feature(NULL_COALESCE_OP),
             Token::DYNAMIC_IMPORT => self.add_script_feature(DYNAMIC_IMPORT),
+            Token::IMPORT_META => self.add_script_feature(IMPORT_META),
             Token::ASSIGN_OR | Token::ASSIGN_AND => self.add_script_feature(LOGICAL_ASSIGNMENT),
             Token::ASSIGN_COALESCE => {
                 self.add_script_feature(NULL_COALESCE_OP);

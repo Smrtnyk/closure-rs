@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/GatherModuleMetadataTest.java.
 
 //! Port of GatherModuleMetadataTest. CompilerTestCase's test/testSame/testError are reproduced
@@ -674,6 +674,77 @@ fn test_common_js_module() {
     assert!(t.metadata_map().get_modules_by_goog_namespace().is_empty());
     let m = t.by_path("testcode");
     assert!(m.is_common_js());
+}
+
+// port: GatherModuleMetadataTest#testCommonJsModuleWithExportsDeclaredInOtherFile
+#[test]
+fn test_common_js_module_with_exports_declared_in_other_file() {
+    let mut t = GatherModuleMetadataTest::set_up();
+    assert!(
+        t.run_files(&[
+            ("a.js", "var exports = {}; exports.a = 1;"),
+            ("b.js", "exports.b = 2;"),
+        ])
+        .is_empty()
+    );
+    assert!(t.by_path("a.js").is_non_provide_script());
+    assert!(t.by_path("b.js").is_common_js());
+}
+
+// port: GatherModuleMetadataTest#testMultipleFilesWithDeclaredExportsAreNotCommonJs
+#[test]
+fn test_multiple_files_with_declared_exports_are_not_common_js() {
+    let mut t = GatherModuleMetadataTest::set_up();
+    assert!(
+        t.run_files(&[
+            ("a.js", "var exports = {}; exports.a = 1;"),
+            ("b.js", "var exports = {}; exports.b = 2;"),
+        ])
+        .is_empty()
+    );
+    assert!(t.by_path("a.js").is_non_provide_script());
+    assert!(t.by_path("b.js").is_non_provide_script());
+}
+
+// port: GatherModuleMetadataTest#testGoogProvideWithDeclaredExportsInMultipleFiles
+#[test]
+fn test_goog_provide_with_declared_exports_in_multiple_files() {
+    let mut t = GatherModuleMetadataTest::set_up();
+    assert!(
+        t.run_files(&[
+            ("a.js", "var exports = {}; exports.a = 1;"),
+            ("b.js", "var exports = {}; goog.provide('b');"),
+        ])
+        .is_empty()
+    );
+    assert!(t.by_path("a.js").is_non_provide_script());
+    assert!(t.by_path("b.js").is_goog_provide());
+}
+
+// port: GatherModuleMetadataTest#testUmdExportsAndDeclaredExportsAcrossFiles
+#[test]
+fn test_umd_exports_and_declared_exports_across_files() {
+    let mut t = GatherModuleMetadataTest::set_up();
+    assert!(
+        t.run_files(&[
+            ("a.js", "var exports = {}; exports.a = 1;"),
+            ("b.js", "var exports = exports; exports.b = 2;"),
+        ])
+        .is_empty()
+    );
+    assert!(t.by_path("a.js").is_non_provide_script());
+    assert!(t.by_path("b.js").is_common_js());
+
+    let mut t = GatherModuleMetadataTest::set_up();
+    assert!(
+        t.run_files(&[
+            ("a.js", "var exports = exports; exports.a = 1;"),
+            ("b.js", "var exports = {}; exports.b = 2;"),
+        ])
+        .is_empty()
+    );
+    assert!(t.by_path("a.js").is_common_js());
+    assert!(t.by_path("b.js").is_non_provide_script());
 }
 
 // port: GatherModuleMetadataTest#testDuplicateProvides

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/RewriteAsyncIteration.java.
 
 //! Port of `RewriteAsyncIteration.java`.
@@ -360,7 +360,7 @@ impl RewriteAsyncIteration {
             &self.namespace,
             self.async_generator_wrapper.as_ref(),
         );
-        let inner_function = af.create_empty_async_generator_wrapper_argument(compiler, None);
+        let inner_function = af.create_empty_async_generator_wrapper_argument(compiler);
 
         let inner_block = original_function.get_last_child(compiler).unwrap();
         inner_block.detach(compiler);

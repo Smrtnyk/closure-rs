@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/MakeDeclaredNamesUniqueTest.java.
 
 //! Port of the unit-corpus helper `MakeDeclaredNamesUniqueTest_Helpers.java`
@@ -36,7 +36,7 @@ use closure_rhino::node::NodeId;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 const HOLDER: &str = "com.google.javascript.jscomp.MakeDeclaredNamesUniqueTest_Helpers";
-const LOCAL_NAME_PREFIX: &str = "unique_";
+const DEFAULT_LOCAL_NAME_PREFIX: &str = "unique_";
 
 // port: MakeDeclaredNamesUniqueTest_Helpers#MakeDeclaredNamesUniqueTest_Helpers
 pub fn holder(_ctx: &mut Ctx, _args: Vec<DslValue>) -> Result<DslValue, Throwable> {
@@ -51,6 +51,14 @@ pub fn holder(_ctx: &mut Ctx, _args: Vec<DslValue>) -> Result<DslValue, Throwabl
         fields.insert(name.to_string(), DslValue::Bool(false));
         field_types.insert(name.to_string(), "boolean".to_string());
     }
+    fields.insert(
+        "localNamePrefix".to_string(),
+        DslValue::String(DEFAULT_LOCAL_NAME_PREFIX.into()),
+    );
+    field_types.insert(
+        "localNamePrefix".to_string(),
+        "java.lang.String".to_string(),
+    );
     Ok(DslValue::Object(Rc::new(RefCell::new(Object {
         class: HOLDER.into(),
         fields,
@@ -85,6 +93,14 @@ impl Processor {
             Some(DslValue::Bool(true))
         )
     }
+
+    // port: MakeDeclaredNamesUniqueTest_Helpers (localNamePrefix field read)
+    fn local_name_prefix(&self) -> String {
+        match self.outer.borrow().fields.get("localNamePrefix") {
+            Some(DslValue::String(s)) => s.to_string_lossy(),
+            _ => DEFAULT_LOCAL_NAME_PREFIX.to_string(),
+        }
+    }
 }
 
 impl CompilerPass for Processor {
@@ -100,10 +116,11 @@ impl CompilerPass for Processor {
                     Some(convention) => convention,
                     None => Arc::new(ClosureCodingConvention::new()),
                 };
+            let prefix = self.local_name_prefix();
             renamer = renamer.with_renamer(InlineRenamer::new(
                 convention,
                 compiler.get_unique_name_id_supplier(),
-                LOCAL_NAME_PREFIX,
+                &prefix,
                 self.field("removeConst"),
                 true,
                 None,

@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AbstractScope.java,
 //   src/com/google/javascript/jscomp/TypedScope.java,
 //   src/com/google/javascript/jscomp/TypedVar.java.
@@ -45,7 +45,7 @@ use closure_jstype::{
 };
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
-    check_state,
+    check_argument, check_state,
     java_lang::JavaHashCode,
     js_string::JsString,
     node::{Ast, NodeId},
@@ -817,6 +817,19 @@ impl AbstractScope for TypedScope {
         TypedScope::get_topmost_scope_of_eventual_declaration(self, compiler, name.clone())
     }
     fn declare_internal(self, compiler: &mut AbstractCompiler, name: JsString, var: TypedVar) {
+        let var_name = var.get_name(compiler);
+        check_argument!(
+            name == var_name,
+            "Var name mismatch: %s vs %s",
+            name,
+            var_name
+        );
+        check_state!(
+            self.has_own_slot(compiler, &name) || self.can_declare(compiler, &name),
+            "Illegal shadow: %s",
+            var.get_node(compiler)
+                .map_or_else(|| "null".to_owned(), |n| n.to_string(compiler))
+        );
         let dot = name.index_of_char(u16::from(b'.'));
         let arena = TypedScopeArena::write(compiler);
         let scope = &mut arena.scopes[self.index()];
@@ -831,9 +844,14 @@ impl AbstractScope for TypedScope {
             arena.watch.touched(replaced);
         }
     }
-    // port: AbstractScope#undeclareInteral
-    fn undeclare_interal(self, compiler: &mut AbstractCompiler, var: TypedVar) {
+    // port: AbstractScope#undeclare
+    fn undeclare(self, compiler: &mut AbstractCompiler, var: TypedVar) {
+        check_state!(var.get_scope(compiler) == self);
         let name = var.get_name(compiler);
+        let declared = self.scope_data(compiler).vars.get(&name).copied();
+        check_state!(declared.is_some_and(|declared| {
+            (&declared as &dyn crate::scoped_name::ScopedName).equals(compiler, Some(&var))
+        }));
         let arena = TypedScopeArena::write(compiler);
         if let Some(removed) = arena.scopes[self.index()]
             .abstract_scope
@@ -842,14 +860,6 @@ impl AbstractScope for TypedScope {
         {
             arena.watch.touched(removed);
         }
-    }
-    fn clear_vars_internal(self, compiler: &mut AbstractCompiler) {
-        TypedScopeArena::write(compiler).watch.bump();
-        let scope = self.data_mut(compiler);
-        scope.abstract_scope.vars.clear();
-        scope.abstract_scope.implicit_vars.clear();
-        scope.qualified_roots.clear();
-        scope.has_this_qualified = false;
     }
 }
 
@@ -891,9 +901,6 @@ impl TypedScope {
     pub fn undeclare(self, compiler: &mut AbstractCompiler, var: TypedVar) {
         <Self as AbstractScope>::undeclare(self, compiler, var);
     }
-    pub fn undeclare_interal(self, compiler: &mut AbstractCompiler, var: TypedVar) {
-        <Self as AbstractScope>::undeclare_interal(self, compiler, var);
-    }
     pub fn declare_internal(
         self,
         compiler: &mut AbstractCompiler,
@@ -901,9 +908,6 @@ impl TypedScope {
         var: TypedVar,
     ) {
         <Self as AbstractScope>::declare_internal(self, compiler, name.into(), var);
-    }
-    pub fn clear_vars_internal(self, compiler: &mut AbstractCompiler) {
-        <Self as AbstractScope>::clear_vars_internal(self, compiler);
     }
     scope_name_reader!(has_own_slot, bool);
     scope_name_reader!(has_slot, bool);

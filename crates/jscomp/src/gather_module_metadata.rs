@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/GatherModuleMetadata.java.
 
 //! Gathers metadata around modules that is useful for checking imports / requires and creates a
@@ -26,6 +26,7 @@ use crate::{
         self, DUPLICATE_MODULE, DUPLICATE_NAMESPACE, DUPLICATE_NAMESPACE_AND_MODULE,
     },
     closure_rewrite_module,
+    compiler_input::CompilerInput,
     compiler_pass::CompilerPass,
     deps::module_loader::{ModulePath, ResolutionMode},
     diagnostic_type::DiagnosticType,
@@ -34,7 +35,9 @@ use crate::{
     modules::module_metadata_map::{self, ModuleMetadata, ModuleMetadataMap, ModuleType},
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
-    process_common_js_modules::ProcessCommonJSModules,
+    process_common_js_modules::{self, ProcessCommonJSModules},
+    scope::ScopeId,
+    syntactic_scope_creator::{RedeclarationHandler, SyntacticScopeCreator},
     var::VarId,
 };
 use closure_parsing::parser::identifiers::Identifiers;
@@ -47,6 +50,8 @@ use closure_rhino::{
     qualified_name::QualifiedName,
     token::Token,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 // port: GatherModuleMetadata#MIXED_MODULE_TYPE
@@ -230,13 +235,46 @@ impl GatherModuleMetadata {
     }
 }
 
+struct RedeclaredGlobalExportsHandler {
+    redeclared_global_exports: Rc<RefCell<IndexMap<CompilerInput, NodeId>>>,
+}
+
+impl RedeclarationHandler for RedeclaredGlobalExportsHandler {
+    // port: GatherModuleMetadata#process (RedeclarationHandler)
+    fn on_redeclaration(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        s: ScopeId,
+        name: &JsString,
+        n: NodeId,
+        input: Option<CompilerInput>,
+    ) {
+        if s.is_global(compiler) && name == process_common_js_modules::EXPORTS {
+            self.redeclared_global_exports
+                .borrow_mut()
+                .entry(check_not_null!(input))
+                .or_insert(n);
+        }
+    }
+}
+
 impl CompilerPass for GatherModuleMetadata {
     // port: GatherModuleMetadata#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
-        let mut finder = Finder::new(self, compiler);
+        let mut finder = Finder::new(self, compiler, /* redeclared_global_exports= */ None);
         NodeTraversal::traverse(compiler, externs, &mut finder);
-        let mut finder = Finder::new(self, compiler);
-        NodeTraversal::traverse(compiler, root, &mut finder);
+        let redeclared_global_exports = Rc::new(RefCell::new(IndexMap::<_, _>::default()));
+        let mut scope_creator = SyntacticScopeCreator::new_with_redeclaration_handler(Box::new(
+            RedeclaredGlobalExportsHandler {
+                redeclared_global_exports: Rc::clone(&redeclared_global_exports),
+            },
+        ));
+        let mut finder = Finder::new(self, compiler, Some(redeclared_global_exports));
+        NodeTraversal::builder()
+            .set_compiler(compiler)
+            .set_callback(&mut finder)
+            .set_scope_creator(&mut scope_creator)
+            .traverse(root);
         compiler.set_module_metadata_map(Arc::new(ModuleMetadataMap::new(
             self.modules_by_path.clone(),
             self.modules_by_goog_namespace.clone(),
@@ -383,6 +421,9 @@ struct Finder<'a> {
     toggle_module_names: IndexSet<JsString>,
     /// `Set<Var>` (a LinkedHashSet, null allowed) under Var's ScopedName equality.
     toggle_modules: Vec<Option<VarId>>,
+    /// Global `exports` redeclarations in later scripts (since SyntacticScopeCreator keeps only the
+    /// first script's global Var in the shared ROOT scope).
+    redeclared_global_exports: Option<Rc<RefCell<IndexMap<CompilerInput, NodeId>>>>,
     /// Rust-only (performance divergence): see `top_level_only`.
     top_level_only: TopLevelMode,
 }
@@ -406,7 +447,12 @@ static TOP_LEVEL_MODE: LazyLock<TopLevelMode> =
     );
 
 impl<'a> Finder<'a> {
-    fn new(outer: &'a mut GatherModuleMetadata, compiler: &AbstractCompiler) -> Self {
+    // port: GatherModuleMetadata.Finder#Finder
+    fn new(
+        outer: &'a mut GatherModuleMetadata,
+        compiler: &AbstractCompiler,
+        redeclared_global_exports: Option<Rc<RefCell<IndexMap<CompilerInput, NodeId>>>>,
+    ) -> Self {
         // Rust-only (performance divergence): without CommonJS processing, a NAME `goog` (every
         // goog call and goog.loadModule, and so every toggle module, needs one) or a dynamic
         // import, the callbacks act only on scripts and on imports and exports, which sit at the
@@ -424,6 +470,7 @@ impl<'a> Finder<'a> {
             outer,
             toggle_module_names: IndexSet::<_>::default(),
             toggle_modules: Vec::new(),
+            redeclared_global_exports,
             top_level_only,
         }
     }
@@ -976,7 +1023,12 @@ impl Callback for Finder<'_> {
             // A common JS import (call to "require") does not force a module to be rewritten as
             // commonJS. Only an export statement.
             let resolution_mode = self.outer.module_resolution_mode;
-            if ProcessCommonJSModules::is_common_js_export(t, n, resolution_mode) {
+            if ProcessCommonJSModules::is_common_js_export_with_redeclared(
+                t,
+                n,
+                resolution_mode,
+                self.redeclared_global_exports.as_deref(),
+            ) {
                 self.current_module()
                     .module_type(ModuleType::COMMON_JS, t, n);
                 return;

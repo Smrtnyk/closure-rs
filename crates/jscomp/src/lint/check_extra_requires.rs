@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/lint/CheckExtraRequires.java.
 
@@ -64,22 +64,14 @@ pub struct CheckExtraRequires {
     /// usage that shadows an unused require in that file will cause the extra require warning to
     /// be missed.
     usages: IndexSet<JsString>,
-
-    /// This is only relevant for the standalone CheckExtraRequires run. This is used to restrict
-    /// the linter rule only for the modules listed in this set
-    requires_to_remove: Option<IndexSet<String>>,
 }
 
 impl CheckExtraRequires {
-    /// @param requiresToRemove providing a non-null set to this parameter will result in only
-    ///     removing the goog.requires that are in this set. If this is null, it will attempt to
-    ///     remove all the unnecessary requires.
     // port: CheckExtraRequires#CheckExtraRequires
-    pub fn new(_compiler: &AbstractCompiler, requires_to_remove: Option<IndexSet<String>>) -> Self {
+    pub fn new(_compiler: &AbstractCompiler) -> Self {
         Self {
             requires: IndexMap::<_, _>::default(),
             usages: IndexSet::<_>::default(),
-            requires_to_remove,
         }
     }
 
@@ -122,12 +114,7 @@ impl CheckExtraRequires {
     fn visit_script_node(&self, compiler: &mut AbstractCompiler) {
         // For every goog.require, check that there is a usage and warn if there is not.
         for (require, &call) in &self.requires {
-            if !self.usages.contains(require)
-                && self
-                    .requires_to_remove
-                    .as_ref()
-                    .is_none_or(|r| r.contains(&require.to_string_lossy()))
-            {
+            if !self.usages.contains(require) {
                 Self::report_extra_require_warning(compiler, call, require);
             }
         }

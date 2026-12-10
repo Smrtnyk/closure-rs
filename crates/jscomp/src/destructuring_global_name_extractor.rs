@@ -13,13 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/DestructuringGlobalNameExtractor.java.
 
 //! Port of `DestructuringGlobalNameExtractor.java`.
 
 use crate::{
     abstract_compiler::AbstractCompiler,
+    ast_factory::AstFactory,
     global_namespace::{AstChange, Ref, RefBasedAstChange},
     node_util::NodeUtil,
 };
@@ -62,6 +63,7 @@ impl DestructuringGlobalNameExtractor {
         );
         let original_rvalue = pattern.get_next(compiler).unwrap(); // e.g. `original`
         check_state!(original_rvalue.is_qualified_name(compiler)); // don't handle rvalues with side effects
+        let ast_factory = compiler.create_ast_factory();
 
         // Create a new assignment using the provided qualified name, e.g. `const y = new.name;`
         let lvalue_to_reassign = if string_key
@@ -82,6 +84,7 @@ impl DestructuringGlobalNameExtractor {
         }
         let rvalue = Self::make_new_rvalue_for_destructuring_key(
             compiler,
+            &ast_factory,
             string_key,
             new_name,
             new_nodes.as_deref_mut(),
@@ -93,10 +96,16 @@ impl DestructuringGlobalNameExtractor {
             // Remove the original item completely if the given string key doesn't have any
             // preceding string keys, /and/ it has succeeding string keys.
             let detached = lvalue_to_reassign.detach(compiler);
-            Self::replace_destructuring_assignment(compiler, pattern, detached, rvalue);
+            Self::replace_destructuring_assignment(
+                compiler,
+                &ast_factory,
+                pattern,
+                detached,
+                rvalue,
+            );
         } else {
             let detached = lvalue_to_reassign.detach(compiler);
-            Self::add_after(compiler, pattern, detached, rvalue);
+            Self::add_after(compiler, &ast_factory, pattern, detached, rvalue);
         }
 
         // Remove any lvalues in the pattern that are after the given stringKey, and put them in
@@ -120,7 +129,13 @@ impl DestructuringGlobalNameExtractor {
                 }
                 new_rvalue
             };
-            Self::add_after(compiler, lvalue_to_reassign, new_pattern, new_rvalue);
+            Self::add_after(
+                compiler,
+                &ast_factory,
+                lvalue_to_reassign,
+                new_pattern,
+                new_rvalue,
+            );
         }
 
         string_key.detach(compiler);
@@ -129,72 +144,86 @@ impl DestructuringGlobalNameExtractor {
 
     /// Adds the new assign or name declaration after the original assign or name declaration
     // port: DestructuringGlobalNameExtractor#addAfter
-    fn add_after(ast: &mut Ast, original_lvalue: NodeId, new_lvalue: NodeId, new_rvalue: NodeId) {
+    fn add_after(
+        compiler: &mut AbstractCompiler,
+        ast_factory: &AstFactory,
+        original_lvalue: NodeId,
+        new_lvalue: NodeId,
+        new_rvalue: NodeId,
+    ) {
         let mut new_lvalue = new_lvalue;
-        let parent = original_lvalue.get_parent(ast).unwrap();
-        if parent.is_assign(ast) {
+        let parent = original_lvalue.get_parent(compiler).unwrap();
+        if parent.is_assign(compiler) {
             // create `(<originalLvalue = ...>, <newLvalue = newRvalue>)`
-            let new_assign = IR::assign(ast, new_lvalue, new_rvalue).srcref(ast, parent);
-            let new_comma = ast.new_node_with_child(Token::COMMA, new_assign);
-            parent.replace_with(ast, new_comma);
-            new_comma.add_child_to_front(ast, parent);
+            let new_assign = ast_factory
+                .create_assign(compiler, new_lvalue, new_rvalue)
+                .srcref(compiler, parent);
+            let placeholder = IR::empty(compiler);
+            parent.replace_with(compiler, placeholder);
+            let new_comma = ast_factory
+                .create_comma(compiler, parent, new_assign)
+                .srcref(compiler, parent);
+            placeholder.replace_with(compiler, new_comma);
             return;
         }
         // This must have been in a var/let/const.
-        if new_lvalue.is_destructuring_pattern(ast) {
-            new_lvalue = ast
+        if new_lvalue.is_destructuring_pattern(compiler) {
+            new_lvalue = compiler
                 .new_node_with_children2(Token::DESTRUCTURING_LHS, new_lvalue, new_rvalue)
-                .srcref(ast, parent);
+                .srcref(compiler, parent);
         } else {
-            new_lvalue.add_child_to_back(ast, new_rvalue);
+            new_lvalue.add_child_to_back(compiler, new_rvalue);
         }
-        let declaration = if parent.is_destructuring_lhs(ast) {
-            original_lvalue.get_grandparent(ast).unwrap()
+        let declaration = if parent.is_destructuring_lhs(compiler) {
+            original_lvalue.get_grandparent(compiler).unwrap()
         } else {
             parent
         };
         check_state!(
-            NodeUtil::is_name_declaration(ast, Some(declaration)),
+            NodeUtil::is_name_declaration(compiler, Some(declaration)),
             "%s",
-            declaration.to_string(ast)
+            declaration.to_string(compiler)
         );
-        if NodeUtil::is_statement_parent(ast, declaration.get_parent(ast).unwrap()) {
+        if NodeUtil::is_statement_parent(compiler, declaration.get_parent(compiler).unwrap()) {
             // `const {} = originalRvalue; const newLvalue = newRvalue;`
             // create an entirely new statement
-            let token = declaration.get_token(ast);
-            let new_declaration = ast.new_node(token).srcref(ast, declaration);
-            new_declaration.add_child_to_back(ast, new_lvalue);
-            new_declaration.insert_after(ast, declaration);
+            let token = declaration.get_token(compiler);
+            let new_declaration = compiler.new_node(token).srcref(compiler, declaration);
+            new_declaration.add_child_to_back(compiler, new_lvalue);
+            new_declaration.insert_after(compiler, declaration);
         } else {
             // `const {} = originalRvalue, newLvalue = newRvalue;`
             // The Normalize pass tries to ensure name declarations are always in statement
             // blocks, but currently has not implemented normalization for `for (let x = 0; ...`
             // so we can't add a new statement
-            declaration.add_child_to_back(ast, new_lvalue);
+            declaration.add_child_to_back(compiler, new_lvalue);
         }
     }
 
     /// Replaces the given assignment or declaration with the new lvalue/rvalue
     // port: DestructuringGlobalNameExtractor#replaceDestructuringAssignment
     fn replace_destructuring_assignment(
-        ast: &mut Ast,
+        compiler: &mut AbstractCompiler,
+        ast_factory: &AstFactory,
         pattern: NodeId,
         new_lvalue: NodeId,
         new_rvalue: NodeId,
     ) {
-        let parent = pattern.get_parent(ast).unwrap();
-        if parent.is_assign(ast) {
-            let new_assign = IR::assign(ast, new_lvalue, new_rvalue).srcref(ast, parent);
-            parent.replace_with(ast, new_assign);
-        } else if new_lvalue.is_name(ast) {
-            check_state!(parent.is_destructuring_lhs(ast));
-            parent.replace_with(ast, new_lvalue);
-            new_lvalue.add_child_to_back(ast, new_rvalue);
+        let parent = pattern.get_parent(compiler).unwrap();
+        if parent.is_assign(compiler) {
+            let new_assign = ast_factory
+                .create_assign(compiler, new_lvalue, new_rvalue)
+                .srcref(compiler, parent);
+            parent.replace_with(compiler, new_assign);
+        } else if new_lvalue.is_name(compiler) {
+            check_state!(parent.is_destructuring_lhs(compiler));
+            parent.replace_with(compiler, new_lvalue);
+            new_lvalue.add_child_to_back(compiler, new_rvalue);
         } else {
-            pattern.get_next(ast).unwrap().detach(ast);
-            pattern.detach(ast);
-            parent.add_child_to_back(ast, new_lvalue);
-            parent.add_child_to_back(ast, new_rvalue);
+            pattern.get_next(compiler).unwrap().detach(compiler);
+            pattern.detach(compiler);
+            parent.add_child_to_back(compiler, new_lvalue);
+            parent.add_child_to_back(compiler, new_rvalue);
         }
     }
 
@@ -204,23 +233,27 @@ impl DestructuringGlobalNameExtractor {
     /// `void 0 === rvalue ? defaultValue : rvalue`
     // port: DestructuringGlobalNameExtractor#makeNewRvalueForDestructuringKey
     fn make_new_rvalue_for_destructuring_key(
-        ast: &mut Ast,
+        compiler: &mut AbstractCompiler,
+        ast_factory: &AstFactory,
         string_key: NodeId,
         rvalue: NodeId,
         new_nodes: Option<&mut IndexSet<AstChange>>,
         r#ref: Ref,
     ) -> NodeId {
         let mut rvalue = rvalue;
-        if string_key.get_only_child(ast).is_default_value(ast) {
+        if string_key
+            .get_only_child(compiler)
+            .is_default_value(compiler)
+        {
             let default_value = string_key
-                .get_first_child(ast)
+                .get_first_child(compiler)
                 .unwrap()
-                .get_second_child(ast)
+                .get_second_child(compiler)
                 .unwrap()
-                .detach(ast);
+                .detach(compiler);
             // Assume `rvalue` has no side effects since it's a qname, and we can create multiple
             // references to it. This ignores getters/setters.
-            let rvalue_for_sheq = rvalue.clone_tree(ast);
+            let rvalue_for_sheq = rvalue.clone_tree(compiler);
             if let Some(new_nodes) = new_nodes {
                 new_nodes.insert(AstChange::RefBasedAstChange(RefBasedAstChange::new(
                     r#ref,
@@ -228,9 +261,11 @@ impl DestructuringGlobalNameExtractor {
                 )));
             }
             // `void 0 === rvalue ? defaultValue : rvalue`
-            let undefined = NodeUtil::new_undefined_node(ast, Some(rvalue));
-            let sheq = IR::sheq(ast, undefined, rvalue_for_sheq);
-            rvalue = IR::hook(ast, sheq, default_value, rvalue).srcref_tree(ast, default_value);
+            let undefined = ast_factory.create_undefined_value(compiler);
+            let sheq = ast_factory.create_sheq(compiler, undefined, rvalue_for_sheq);
+            rvalue = ast_factory
+                .create_hook(compiler, sheq, default_value, rvalue)
+                .srcref_tree(compiler, default_value);
         }
         rvalue
     }

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/lint/CheckExtraRequiresTest.java.
 
 use super::support::LintTestCase;
@@ -27,7 +27,7 @@ use closure_jscomp::{
 // port: CheckExtraRequiresTest#getOptions
 // port: CheckExtraRequiresTest#getProcessor
 fn case() -> LintTestCase {
-    LintTestCase::new(|c| Box::new(CheckExtraRequires::new(c, None))).with_options(|options| {
+    LintTestCase::new(|c| Box::new(CheckExtraRequires::new(c))).with_options(|options| {
         options.set_warning_level(diagnostic_groups::EXTRA_REQUIRE.clone(), CheckLevel::ERROR);
         options.set_warning_level(diagnostic_groups::MODULE_LOAD.clone(), CheckLevel::OFF);
     })

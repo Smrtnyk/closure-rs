@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/Normalize.java.
 
 //! Port of `Normalize.java`.
@@ -472,7 +472,10 @@ impl Callback for PropagateConstantPropertyOverVars {
     // port: Normalize.PropagateConstantPropertyOverVars#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         // Note: Constant properties annotations are not propagated.
-        if !n.is_name(t) || n.get_string_ref(t).is_empty() {
+        if !n.is_name(t)
+            || n.get_string_ref(t).is_empty()
+            || NodeUtil::is_nonlocal_module_export_name(t, n)
+        {
             return;
         }
         if n.get_boolean_prop(t, Prop::IS_CONSTANT_NAME) {
@@ -596,7 +599,9 @@ impl NormalizeStatements {
 
         // Need to check that variables have not been renamed, to determine whether
         // coding conventions still apply.
-        if compiler.get_life_cycle_stage().is_normalized_obfuscated() {
+        if compiler.get_life_cycle_stage().is_normalized_obfuscated()
+            || NodeUtil::is_nonlocal_module_export_name(compiler, n)
+        {
             return;
         }
 
@@ -634,13 +639,25 @@ impl NormalizeStatements {
         }
     }
 
-    /// Splits ES6 export combined with a variable or function declaration.
+    /// Splits ES6 exports combined with variable, class, or function declarations.
+    // port: Normalize.NormalizeStatements#splitExportDeclarations
+    fn split_export_declarations(&self, compiler: &mut AbstractCompiler, module_body: NodeId) {
+        let mut c = module_body.get_first_child(compiler);
+        while let Some(cur) = c {
+            let next = cur.get_next(compiler);
+            if cur.is_export(compiler) {
+                self.split_export_declaration(compiler, cur);
+            }
+            c = next;
+        }
+    }
+
+    /// Splits an ES6 export combined with a variable, class, or function declaration.
     // port: Normalize.NormalizeStatements#splitExportDeclaration
     fn split_export_declaration(&self, compiler: &mut AbstractCompiler, n: NodeId) {
         if n.get_boolean_prop(compiler, Prop::EXPORT_DEFAULT) {
             return;
         }
-        let mut destructuring_lhs_nodes = Vec::new();
         let c = n.get_first_child(compiler).unwrap();
         if NodeUtil::is_declaration(compiler, c) {
             c.detach(compiler);
@@ -668,18 +685,8 @@ impl NormalizeStatements {
                     let new_declaration =
                         compiler.new_node_with_child(token, cur).srcref(compiler, n);
                     new_declaration.insert_before(compiler, n);
-                    if cur.is_destructuring_lhs(compiler) {
-                        // `export {a, b} = ...` changed to `var {a,b} = ...; export {a, b};`
-                        // Hence we must normalize the destructuring declaration.
-                        destructuring_lhs_nodes.push(cur);
-                    }
                     child = next;
                 }
-            }
-
-            // normalize the newly added destructuring var declarations
-            for destructuring_lhs_node in destructuring_lhs_nodes {
-                self.normalize_destructuring_lhs(compiler, destructuring_lhs_node);
             }
 
             let parent = n.get_parent(compiler).unwrap();
@@ -738,16 +745,17 @@ impl NormalizeStatements {
                 } else {
                     self.normalize_statement_block_children(compiler, n);
                 }
+                if n.is_module_body(compiler) {
+                    // Split combined export declarations before traversing the module body's
+                    // children so extracted declarations are visited and normalized (e.g.,
+                    // blockless arrow functions, while loops, and destructuring declarations).
+                    self.split_export_declarations(compiler, n);
+                }
             }
             Token::FUNCTION => {
                 self.normalize_blockless_function(compiler, n);
                 let body = n.get_last_child(compiler).unwrap();
                 self.move_named_functions(compiler, body);
-            }
-            Token::EXPORT => {
-                // Perform the split in pre-order traversal to accurately normalize destructuring
-                // declarations.
-                self.split_export_declaration(compiler, n);
             }
             Token::ASSIGN_BITOR
             | Token::ASSIGN_BITXOR
@@ -2205,6 +2213,7 @@ fn pre_scan_iife_header(
         if !n.is_name(ast)
             || n.get_string_ref(ast).is_empty()
             || n.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+            || NodeUtil::is_nonlocal_module_export_name(ast, n)
         {
             return;
         }
@@ -2319,7 +2328,10 @@ impl<'a> Pass2LocalWalker<'a> {
     #[inline]
     fn visit_name(&mut self, n: NodeId) {
         let name = n.get_string_ref(self.ast);
-        if name.is_empty() || n.get_boolean_prop(self.ast, Prop::IS_CONSTANT_NAME) {
+        if name.is_empty()
+            || n.get_boolean_prop(self.ast, Prop::IS_CONSTANT_NAME)
+            || NodeUtil::is_nonlocal_module_export_name(self.ast, n)
+        {
             return;
         }
         let should_be_constant = self.resolve_var_is_const(name)
@@ -4481,6 +4493,7 @@ impl<'a> Pass1PreScanner<'a> {
         let is_const_conv = is_name
             && !is_fn_expr_name
             && self.annotate_by_convention
+            && !NodeUtil::is_nonlocal_module_export_name(self.ast, n)
             && !n.get_boolean_prop(self.ast, Prop::IS_CONSTANT_NAME)
             && NodeUtil::is_constant_by_convention(self.ast, self.convention, n);
 

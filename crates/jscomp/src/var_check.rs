@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/VarCheck.java.
 
 //! Port of `VarCheck.java`.
@@ -133,11 +133,12 @@ const JSCOMP_CLOSURE_UNAWARE_CODE_SHADOW_HOST_NAME: &str = "$jscomp_wrap_closure
 /// List of symbols that must always be externed even if they are not referenced anywhere (yet).
 /// These are used by runtime libraries that might not be present when the first VarCheck runs.
 // port: VarCheck#REQUIRED_SYMBOLS
-pub static REQUIRED_SYMBOLS: [&str; 33] = [
+pub static REQUIRED_SYMBOLS: [&str; 37] = [
     // go/keep-sorted start
     "AggregateError",
     "Array",
     "Error",
+    "EvalError",
     "Float32Array",
     "Function",
     "Infinity",
@@ -158,7 +159,10 @@ pub static REQUIRED_SYMBOLS: [&str; 33] = [
     "String",
     "SuppressedError",
     "Symbol",
+    "SyntaxError",
     "TypeError",
+    "URIError",
+    "Uint8Array",
     "WeakMap",
     "global",
     "globalThis",
@@ -287,6 +291,18 @@ impl VarCheck {
             if NodeUtil::is_nonlocal_module_export_name(t, n) {
                 // e.g. "export {a as b}" or "import {b as a} from './foo.js'
                 // where b is defined in a module's export entries but not in any module scope.
+                return;
+            }
+
+            if self.validity_check
+                && n.get_string_ref(t) == "$jscomp"
+                && t.get_compiler()
+                    .get_options()
+                    .get_skip_non_transpilation_passes()
+            {
+                // In transpile-only mode, Compiler.initOptions forces RuntimeLibraryMode.NO_OP (no
+                // js/base.js injection), while transpilation passes still emit `$jscomp.*`
+                // references.
                 return;
             }
 

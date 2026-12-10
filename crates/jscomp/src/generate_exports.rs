@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/GenerateExports.java.
 
 //! Port of `GenerateExports.java`.
@@ -28,10 +28,11 @@ use crate::node_traversal::NodeTraversal;
 use crate::node_util::NodeUtil;
 use crate::syntactic_scope_creator::SyntacticScopeCreator;
 use closure_jstype::JSTypeNative;
+use closure_jstype::prelude::*;
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::ir::IR;
 use closure_rhino::js_string::JsString;
-use closure_rhino::node::NodeId;
+use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::static_source_file::StaticSourceFile;
 use closure_rhino::{check_argument, check_not_null};
 use std::sync::Arc;
@@ -236,13 +237,114 @@ impl GenerateExports {
             .concat(&JsString::from("."))
             .concat(&member_function.get_string(compiler));
         let property_name = member_function.get_string(compiler);
-        self.add_export_property_call(
+        let call = self.add_export_property_call(
             compiler,
             Some(owner_name.clone()),
             member_function,
             full_export,
             property_name,
         );
+
+        // This pass runs after type checking, so give the synthesized `Foo.prototype` and
+        // `Foo.prototype.method` nodes the types of the class they come from. Otherwise they end up
+        // without colors and are treated as possibly being of any type by later optimizations, e.g.
+        // `Foo.prototype.find` would be considered a possible use of the `Iterator.prototype.find`
+        // polyfill.
+        let class_node = member_function.get_grandparent(compiler).unwrap();
+        let class_type = class_node.get_jstype(compiler);
+        let ctor_type = closure_jstype::js_type::to_maybe_function_type(
+            compiler.get_type_registry(),
+            class_type,
+        );
+        let method_type = member_function
+            .get_first_child(compiler)
+            .unwrap()
+            .get_jstype(compiler);
+        let Some(ctor_type) = ctor_type else {
+            return;
+        };
+        if !ctor_type.has_instance_type(compiler.get_type_registry()) {
+            return;
+        }
+        let is_static = member_function.is_static_member(compiler);
+        let owner_type = if is_static {
+            ctor_type
+        } else {
+            let (registry, ast) = compiler.get_type_registry_and_ast();
+            ctor_type.get_prototype(registry, ast)
+        };
+        let class_l_value = NodeUtil::get_best_l_value(compiler, class_node);
+        let owner_node = call.get_second_child(compiler).unwrap();
+        let value_node = call.get_last_child(compiler).unwrap();
+        if is_static {
+            Self::copy_qname_types(compiler, class_l_value, owner_node);
+            let value_first = value_node.get_first_child(compiler).unwrap();
+            Self::copy_qname_types(compiler, class_l_value, value_first);
+            Self::set_qname_types(compiler, owner_node, &[Some(owner_type)]);
+            Self::set_qname_types(compiler, value_node, &[method_type, Some(owner_type)]);
+        } else {
+            let owner_first = owner_node.get_first_child(compiler).unwrap();
+            Self::copy_qname_types(compiler, class_l_value, owner_first);
+            let value_first_first = value_node.get_first_first_child(compiler).unwrap();
+            Self::copy_qname_types(compiler, class_l_value, value_first_first);
+            Self::set_qname_types(compiler, owner_node, &[Some(owner_type), Some(ctor_type)]);
+            Self::set_qname_types(
+                compiler,
+                value_node,
+                &[method_type, Some(owner_type), Some(ctor_type)],
+            );
+        }
+    }
+
+    /// Sets the given types on `qname` and its receivers, outermost first: e.g. for `a.b.c` the
+    /// types are applied to `a.b.c`, `a.b` and `a`, in that order, as far as given.
+    // port: GenerateExports#setQNameTypes
+    fn set_qname_types(ast: &mut Ast, qname: NodeId, types: &[Option<TypeId>]) {
+        let mut n = Some(qname);
+        for &type_ in types {
+            let node = check_not_null!(n);
+            if let Some(type_) = type_ {
+                node.set_jstype(ast, Some(type_));
+            }
+            n = if node.is_get_prop(ast) {
+                node.get_first_child(ast)
+            } else {
+                None
+            };
+        }
+    }
+
+    /// Copies the types of the type-checked qualified name `typedQName` onto the synthesized,
+    /// structurally identical qualified name `qname`.
+    // port: GenerateExports#copyQNameTypes
+    fn copy_qname_types(ast: &mut Ast, typed_qname: Option<NodeId>, qname: NodeId) {
+        let mut from = typed_qname;
+        let mut to = qname;
+        while let Some(from_node) = from
+            && (from_node.is_get_prop(ast) || from_node.is_name(ast))
+            && from_node.get_token(ast) == to.get_token(ast)
+            && from_node.get_string_ref(ast) == to.get_string_ref(ast)
+        {
+            if let Some(jstype) = from_node.get_jstype(ast) {
+                to.set_jstype(ast, Some(jstype));
+            }
+            if !to.is_get_prop(ast) {
+                return;
+            }
+            from = from_node.get_first_child(ast);
+            to = to.get_first_child(ast).unwrap();
+        }
+    }
+
+    /// Returns the type-checked qualified name that `context` defines, e.g. `a.prototype.b` for
+    /// an exported `a.prototype.b = ...;` assignment, or null if there is none.
+    // port: GenerateExports#getTypedExportedQName
+    fn get_typed_exported_qname(ast: &Ast, context: NodeId) -> Option<NodeId> {
+        if context.is_assign(ast) {
+            context.get_first_child(ast)
+        } else {
+            None
+        }
     }
 
     /// Emits a call to either goog.exportProperty or goog.exportSymbol.
@@ -294,19 +396,34 @@ impl GenerateExports {
             use_export_symbol = false;
         }
 
+        // This pass runs after type checking, so copy the types of the exported qualified name onto
+        // the synthesized references to it. Otherwise they end up without colors and are treated as
+        // possibly being of any type by later optimizations, e.g. `Foo.prototype.find` would be
+        // considered a possible use of the `Iterator.prototype.find` polyfill.
+        let typed_qname = Self::get_typed_exported_qname(compiler, context);
         if use_export_symbol {
-            self.add_export_symbol_call(compiler, export, context);
+            let call = self.add_export_symbol_call(compiler, export, context);
+            let last_child = call.get_last_child(compiler).unwrap();
+            Self::copy_qname_types(compiler, typed_qname, last_child);
         } else {
-            self.add_export_property_call(
+            let call = self.add_export_property_call(
                 compiler,
                 method_owner_name,
                 context,
                 export.clone(),
                 property_name.unwrap(),
             );
+            if let Some(typed_qname) = typed_qname {
+                let typed_first = typed_qname.get_first_child(compiler);
+                let second_child = call.get_second_child(compiler).unwrap();
+                Self::copy_qname_types(compiler, typed_first, second_child);
+            }
+            let last_child = call.get_last_child(compiler).unwrap();
+            Self::copy_qname_types(compiler, typed_qname, last_child);
         }
     }
 
+    /// Returns the synthesized `exportProperty(object, publicName, symbol)` call.
     // port: GenerateExports#addExportPropertyCall
     fn add_export_property_call(
         &self,
@@ -315,7 +432,7 @@ impl GenerateExports {
         context: NodeId,
         export: JsString,
         property_name: JsString,
-    ) {
+    ) -> NodeId {
         // JS output: exportProperty(object, publicName, symbol);
         let method_owner_name = check_not_null!(method_owner_name);
         let export_property_function = self.export_property_function.clone().unwrap();
@@ -339,15 +456,17 @@ impl GenerateExports {
         let expression = IR::expr_result(compiler, call).srcref_tree_if_missing(compiler, context);
 
         Self::add_statement(compiler, context, expression);
+        call
     }
 
+    /// Returns the synthesized `exportSymbol(publicPath, object)` call.
     // port: GenerateExports#addExportSymbolCall
     fn add_export_symbol_call(
         &mut self,
         compiler: &mut AbstractCompiler,
         export: &JsString,
         context: NodeId,
-    ) {
+    ) -> NodeId {
         // JS output: exportSymbol(publicPath, object);
         self.record_export_symbol(export);
 
@@ -366,6 +485,7 @@ impl GenerateExports {
         let expression = IR::expr_result(compiler, call).srcref_tree_if_missing(compiler, context);
 
         Self::add_statement(compiler, context, expression);
+        call
     }
 
     // port: GenerateExports#addStatement

@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/DeadAssignmentsElimination.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -34,6 +34,7 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::{DataFlowAnalysis, LinearFlowState},
+    evaluation_order::EvaluationOrder,
     graph::{adjacency_graph::AdjacencyGraph, graph_node::GraphNode},
     live_variables_analysis::{
         LiveVariableLattice, LiveVariablesAnalysis, MAX_VARIABLES_TO_ANALYZE, PreparedLiveness,
@@ -975,14 +976,16 @@ impl DeadAssignmentsElimination {
 
     /// Given a variable, node n in the tree and a sub-tree denoted by exprRoot as the root, this
     /// function returns true if there exists a read of that variable before a write to that
-    /// variable that is on the right side of n.
+    /// variable that is evaluated after n.
     ///
     /// For example, suppose the node is x = 1:
     ///
+    /// ```text
     /// y = 1, x = 1; // false, there is no reads at all.
-    /// y = 1, x = 1, print(x) // true, there is a read right of n.
-    /// y = 1, x = 1, x = 2, print(x) // false, there is a read right of n but
-    ///                               // it is after a write.
+    /// y = 1, x = 1, print(x) // true, there is a read after n.
+    /// y = 1, x = 1, x = 2, print(x) // false, there is a read after n but it is after a write.
+    /// [y = x] = (x = 1, obj) // true, the pattern is evaluated after the right-hand side.
+    /// ```
     // port: DeadAssignmentsElimination#isVariableStillLiveWithinExpression
     fn is_variable_still_live_within_expression_ast(
         ast: &Ast,
@@ -991,55 +994,27 @@ impl DeadAssignmentsElimination {
         variable: &JsString,
     ) -> bool {
         while n != expr_root {
-            let mut state = VariableLiveness::MAYBE_LIVE;
             let parent = n.get_parent(ast).unwrap();
-            match parent.get_token(ast) {
-                Token::OR
-                | Token::AND
-                | Token::COALESCE
-                | Token::OPTCHAIN_GETPROP
-                | Token::OPTCHAIN_GETELEM
-                | Token::OPTCHAIN_CALL => {
-                    // For short-circuiting and optional chaining operations, if the current node
-                    // is the first child, subsequent siblings (the RHS or arguments) are only
-                    // conditionally evaluated. Therefore, be conservative: a READ in subsequent
-                    // siblings means the variable might be read, but a KILL cannot be guaranteed
-                    // to occur.
-                    let mut sibling = n.get_next(ast);
-                    while let Some(s) = sibling {
-                        state = Self::is_variable_read_before_kill_ast(ast, s, variable);
-                        if state != VariableLiveness::MAYBE_LIVE {
-                            break;
-                        }
-                        sibling = s.get_next(ast);
-                    }
-                    if Some(n) == parent.get_first_child(ast) && state == VariableLiveness::KILL {
-                        state = VariableLiveness::MAYBE_LIVE;
-                    }
+            let state = if parent.is_hook(ast) {
+                // If the current node is the condition, check each following branch. Otherwise it
+                // is a conditional branch and the other branch can be ignored.
+                if Some(n) == parent.get_first_child(ast) {
+                    Self::check_hook_branch_read_before_kill_ast(
+                        ast,
+                        n.get_next(ast).unwrap(),
+                        parent.get_last_child(ast).unwrap(),
+                        variable,
+                    )
+                } else {
+                    VariableLiveness::MAYBE_LIVE
                 }
-                Token::HOOK => {
-                    // If current node is the condition, check each following
-                    // branch, otherwise it is a conditional branch and the
-                    // other branch can be ignored.
-                    if let Some(next) = n.get_next(ast)
-                        && let Some(next_next) = next.get_next(ast)
-                    {
-                        state = Self::check_hook_branch_read_before_kill_ast(
-                            ast, next, next_next, variable,
-                        );
-                    }
-                }
-                _ => {
-                    let mut sibling = n.get_next(ast);
-                    while let Some(s) = sibling {
-                        state = Self::is_variable_read_before_kill_ast(ast, s, variable);
-                        if state != VariableLiveness::MAYBE_LIVE {
-                            break;
-                        }
-                        sibling = s.get_next(ast);
-                    }
-                }
-            }
+            } else {
+                Self::is_variable_read_before_kill_in_siblings_ast(
+                    ast,
+                    EvaluationOrder::get_next_evaluated_sibling(ast, n),
+                    variable,
+                )
+            };
 
             // If we see a READ or KILL there is no need to continue.
             if state == VariableLiveness::READ {
@@ -1084,85 +1059,67 @@ impl DeadAssignmentsElimination {
             }
         }
 
-        match n.get_token(ast) {
-            Token::OR
-            | Token::AND
-            | Token::COALESCE
-            | Token::OPTCHAIN_GETPROP
-            | Token::OPTCHAIN_GETELEM => {
-                // Conditionals
-                let v1 = Self::is_variable_read_before_kill_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    variable,
-                );
-                let v2 = Self::is_variable_read_before_kill_ast(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    variable,
-                );
-                // With a AND/OR/COALESCE the first branch always runs, but the second is
-                // may not.
-                if v1 != VariableLiveness::MAYBE_LIVE {
-                    return v1;
-                } else if v2 == VariableLiveness::READ {
-                    return VariableLiveness::READ;
-                } else {
-                    return VariableLiveness::MAYBE_LIVE;
-                }
+        if n.is_hook(ast) {
+            let first = Self::is_variable_read_before_kill_ast(
+                ast,
+                n.get_first_child(ast).unwrap(),
+                variable,
+            );
+            if first != VariableLiveness::MAYBE_LIVE {
+                return first;
             }
-            Token::OPTCHAIN_CALL => {
-                let v1 = Self::is_variable_read_before_kill_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    variable,
-                );
-                if v1 != VariableLiveness::MAYBE_LIVE {
-                    return v1;
-                }
-                let mut c = n.get_second_child(ast);
-                while let Some(cur) = c {
-                    let state = Self::is_variable_read_before_kill_ast(ast, cur, variable);
-                    if state != VariableLiveness::MAYBE_LIVE {
-                        return if state == VariableLiveness::READ {
-                            VariableLiveness::READ
-                        } else {
-                            VariableLiveness::MAYBE_LIVE
-                        };
-                    }
-                    c = cur.get_next(ast);
-                }
-                return VariableLiveness::MAYBE_LIVE;
-            }
-            Token::HOOK => {
-                let first = Self::is_variable_read_before_kill_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    variable,
-                );
-                if first != VariableLiveness::MAYBE_LIVE {
-                    return first;
-                }
-                return Self::check_hook_branch_read_before_kill_ast(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    n.get_last_child(ast).unwrap(),
-                    variable,
-                );
-            }
-            _ => {
-                // Expressions are evaluated left-right, depth first.
-                let mut child = n.get_first_child(ast);
-                while let Some(cur) = child {
-                    let state = Self::is_variable_read_before_kill_ast(ast, cur, variable);
-                    if state != VariableLiveness::MAYBE_LIVE {
-                        return state;
-                    }
-                    child = cur.get_next(ast);
-                }
-            }
+            return Self::check_hook_branch_read_before_kill_ast(
+                ast,
+                n.get_second_child(ast).unwrap(),
+                n.get_last_child(ast).unwrap(),
+                variable,
+            );
         }
 
+        Self::is_variable_read_before_kill_in_siblings_ast(
+            ast,
+            EvaluationOrder::get_first_evaluated_child(ast, n),
+            variable,
+        )
+    }
+
+    /// Returns the liveness of the variable before evaluating `first` and all of the siblings
+    /// evaluated after it, in evaluation order.
+    ///
+    /// A KILL in a conditionally evaluated child (see `EvaluationOrder::is_conditional_child`)
+    /// might not happen, so it does not end the search. A later READ in an unconditionally
+    /// evaluated sibling still makes the variable live, e.g. a computed key in
+    /// `[{[x]: y} = (x = 1)] = arr`, which is evaluated even when the default value is not.
+    ///
+    /// The parent must not be a HOOK, whose arms are not both evaluated. For every other parent,
+    /// the conditional children are all evaluated or all skipped together (e.g. the arguments of
+    /// `f?.(x = 1, x)`), so a READ in a conditional child evaluated after a conditional KILL
+    /// always follows the KILL and is ignored.
+    // port: DeadAssignmentsElimination#isVariableReadBeforeKillInSiblings
+    fn is_variable_read_before_kill_in_siblings_ast(
+        ast: &Ast,
+        first: Option<NodeId>,
+        variable: &JsString,
+    ) -> VariableLiveness {
+        let mut killed_conditionally = false;
+        let mut child = first;
+        while let Some(cur) = child {
+            let is_conditional = EvaluationOrder::is_conditional_child(ast, cur);
+            if killed_conditionally && is_conditional {
+                child = EvaluationOrder::get_next_evaluated_sibling(ast, cur);
+                continue;
+            }
+            let state = Self::is_variable_read_before_kill_ast(ast, cur, variable);
+            if state == VariableLiveness::READ {
+                return state;
+            } else if state == VariableLiveness::KILL {
+                if !is_conditional {
+                    return state;
+                }
+                killed_conditionally = true;
+            }
+            child = EvaluationOrder::get_next_evaluated_sibling(ast, cur);
+        }
         VariableLiveness::MAYBE_LIVE
     }
 

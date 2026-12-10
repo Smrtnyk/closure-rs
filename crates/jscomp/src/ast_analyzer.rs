@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AstAnalyzer.java.
 
 //! Port of `AstAnalyzer.java`: logic for answering questions about portions of the AST.
@@ -354,12 +354,11 @@ impl AstAnalyzer {
 
         if self.use_types_for_local_optimization {
             // Rust-only: the color is inspected in place (performance divergence).
-            let color = n.get_color_ref(ast);
-            if let Some(color) = color {
-                return *color == *standard_colors::STRING;
+            if n.has_color(ast) {
+                return *n.get_color_ref(ast).unwrap() == *standard_colors::STRING;
             }
-            let type_ = n.get_jstype(ast);
-            if let Some(type_) = type_ {
+            if n.has_jstype(ast) {
+                let type_ = n.get_jstype(ast).unwrap();
                 let (type_registry, ast) = cx.get_type_registry_and_ast();
                 // Java dereferences the (nullable) typeRegistry field here.
                 let type_registry = type_registry.expect("NullPointerException: typeRegistry");

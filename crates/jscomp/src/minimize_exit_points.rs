@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/MinimizeExitPoints.java.
 
 //! Port of `MinimizeExitPoints.java`.
@@ -385,13 +385,13 @@ impl MinimizeExitPoints {
             return;
         }
 
-        // Ensure no block-scoped declarations are moved into an inner block.
-        if !Self::try_convert_all_block_scoped_following(compiler, if_node) {
-            return;
-        }
-
-        // Take case of the if nodes siblings, if any.
+        // Take care of the if node's siblings, if any.
         if if_node.get_next(compiler).is_some() {
+            // Ensure no block-scoped declarations are moved into an inner block.
+            if !Self::try_convert_all_block_scoped_following(compiler, if_node) {
+                return;
+            }
+
             // Move siblings of the if block into the opposite
             // logic block of the exit.
             let mut new_dest_block = IR::block(compiler).srcref(compiler, if_node);
@@ -476,7 +476,8 @@ impl MinimizeExitPoints {
     /// possible.
     ///
     /// See the unit tests for examples of why this is necessary before moving code into an inner
-    /// block, and why this is unsafe to do to declarations inside a loop.
+    /// block, and why this is unsafe for declarations inside a loop or for destructuring
+    /// declarations.
     ///
     /// Returns whether all block-scoped declarations have been converted.
     // port: MinimizeExitPoints#tryConvertAllBlockScopedFollowing
@@ -485,6 +486,12 @@ impl MinimizeExitPoints {
             // If in a loop, don't convert anything to a var. Return true only if there are no
             // let/consts.
             return !Self::has_block_scoped_vars_following(ast, start);
+        }
+        if Self::has_destructuring_block_scoped_vars_following(ast, start) {
+            // Converting a destructuring let/const to var in place violates Normalize's invariant
+            // that var destructuring declarations are split into stub var declarations and an
+            // assignment. Check before mutating any earlier sibling declarations.
+            return false;
         }
         let mut n = start.get_next(ast);
         while let Some(cur) = n {
@@ -503,6 +510,22 @@ impl MinimizeExitPoints {
         let mut n = start.get_next(ast);
         while let Some(cur) = n {
             if cur.is_let(ast) || cur.is_const(ast) {
+                return true;
+            }
+            n = cur.get_next(ast);
+        }
+        false
+    }
+
+    /// Detect any destructuring let/const declarations that are younger siblings of the given
+    /// starting point.
+    // port: MinimizeExitPoints#hasDestructuringBlockScopedVarsFollowing
+    fn has_destructuring_block_scoped_vars_following(ast: &Ast, start: NodeId) -> bool {
+        let mut n = start.get_next(ast);
+        while let Some(cur) = n {
+            if (cur.is_let(ast) || cur.is_const(ast))
+                && NodeUtil::is_destructuring_declaration(ast, cur)
+            {
                 return true;
             }
             n = cur.get_next(ast);

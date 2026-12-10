@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AstValidator.java.
 
 //! Port of `AstValidator.java`.
@@ -965,7 +965,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
     fn expect_some_type_information(&mut self, compiler: &mut C, n: NodeId) {
         match self.type_validation_mode {
             TypeInfoValidation::JSTYPE => {
-                if n.get_jstype(compiler).is_none() {
+                if !n.has_jstype(compiler) {
                     let statement = NodeUtil::get_enclosing_statement(compiler, n).unwrap();
                     let message = format!(
                         "Type information missing\n{}",
@@ -975,7 +975,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
                 }
             }
             TypeInfoValidation::COLOR => {
-                if n.get_color_ref(compiler).is_none() {
+                if !n.has_color(compiler) {
                     let statement = NodeUtil::get_enclosing_statement(compiler, n).unwrap();
                     let message = format!(
                         "Color information missing\n{}",

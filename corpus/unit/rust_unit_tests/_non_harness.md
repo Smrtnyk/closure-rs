@@ -75,6 +75,7 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.RandomNameGeneratorTest: A class for generating unique, randomized JavaScript variable/property names. [src com/google/javascript/jscomp/RandomNameGenerator.java]
 - com.google.javascript.jscomp.ReplacedStringsDecoderTest: A decoder for strings encoded by the ReplaceStrings JS compiler pass. [src com/google/javascript/jscomp/ReplacedStringsDecoder.java]
 - com.google.javascript.jscomp.RhinoErrorReporterTest: An error reporter for serializing Rhino errors into our error format. [src com/google/javascript/jscomp/RhinoErrorReporter.java]
+- com.google.javascript.jscomp.ScopeTest: Tests Scope and AbstractScope variable storage, declaration, undeclaration, and iteration. [test source]
 - com.google.javascript.jscomp.SemanticReverseAbstractInterpreterTest: inherits CompilerTypeTestCase but makes no hooked harness call; tests SemanticReverseAbstractInterpreter.getPreciserScopeKnowingConditionOutcome on hand-built condition Nodes and TypedScopes (JSType refinements). [test source]
 - com.google.javascript.jscomp.SortingErrorManagerTest: A customizable error manager that sorts all errors and warnings reported to it, and has customizable output through the ErrorReportGenerator interface. [src com/google/javascript/jscomp/SortingErrorManager.java]
 - com.google.javascript.jscomp.SourceFileTest: An abstract representation of a source file that provides access to language-neutral features. [src com/google/javascript/jscomp/SourceFile.java]

@@ -79,6 +79,7 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.RandomNameGeneratorTest: A class for generating unique, randomized JavaScript variable/property names. [src com/google/javascript/jscomp/RandomNameGenerator.java]
 - com.google.javascript.jscomp.ReplacedStringsDecoderTest: A decoder for strings encoded by the ReplaceStrings JS compiler pass. [src com/google/javascript/jscomp/ReplacedStringsDecoder.java]
 - com.google.javascript.jscomp.RhinoErrorReporterTest: An error reporter for serializing Rhino errors into our error format. [src com/google/javascript/jscomp/RhinoErrorReporter.java]
+- com.google.javascript.jscomp.ScopeTest: Tests Scope and AbstractScope variable storage, declaration, undeclaration, and iteration. [test source]
 - com.google.javascript.jscomp.SemanticReverseAbstractInterpreterTest: inherits CompilerTypeTestCase but makes no hooked harness call; tests SemanticReverseAbstractInterpreter.getPreciserScopeKnowingConditionOutcome on hand-built condition Nodes and TypedScopes (JSType refinements). [test source]
 - com.google.javascript.jscomp.SortingErrorManagerTest: A customizable error manager that sorts all errors and warnings reported to it, and has customizable output through the ErrorReportGenerator interface. [src com/google/javascript/jscomp/SortingErrorManager.java]
 - com.google.javascript.jscomp.SourceFileTest: An abstract representation of a source file that provides access to language-neutral features. [src com/google/javascript/jscomp/SourceFile.java]
@@ -185,8 +186,6 @@ Test class com.google.javascript.jscomp.integration.AdvancedOptimizationsIntegra
 - AdvancedOptimizationsIntegrationTest#testAngularPropertyNameRestrictions: with angularPass and ADVANCED, 250 `window.fooN=true` assignments compile without diagnostics and no renamed property starts with an Angular-reserved first character
 - AdvancedOptimizationsIntegrationTest#testSourceInfoForReferenceToImportedSymbol: after ADVANCED renaming across goog.modules, the reference to the imported foo (now `a`) keeps the usage script's source name, line 3 and charno 4
 - AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase: with ADVANCED and the inlining options, a @requireInlining function whose `.name` is read makes the fourth compile throw a RuntimeException ('Validity check failed for earlyInlineVariables') whose cause is an IllegalStateException whose own cause's message contains '@requireInlining node failed to be inlined'
-- AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_es2020_knownBug: with ADVANCED, ES2020 out and EVERY_PASS validity checks, a destructuring const/let after an early return makes the compile throw a RuntimeException ('Validity check failed for peepholeOptimizations') whose third-level cause's message contains 'Normalize constraints violated:\nVar destructuring declaration rewritten' (crates/testing/tests/advanced_optimizations_integration_test.rs: a panic carries no cause, so the port records the panics of the compile and checks the one three before the final panic)
-- AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_knownBug: the same with SIMPLE optimizations and no exports: 'Validity check failed for peepholeOptimizations' with the same third-level cause message
 
 ## AstValidatorTest (post-call assertions, gate 0.2 (a))
 
@@ -270,6 +269,7 @@ Methods of `com.google.javascript.jscomp.ClosureRewriteModuleTest` whose asserti
 
 - ClosureRewriteModuleTest#testTypeAndSourceInfoOfGoogRequireFromModule: after rewriting `const {Bar} = goog.require('mod.one'); new Bar();`, the `module$exports$mod$one.Bar` GETPROP has JSType reference name `mod.one.Bar` and the source position of `Bar` in `new Bar();` (line 3, char 4, length 3), shared by its NAME child
 - ClosureRewriteModuleTest#testTypeOfGoogRequireFromLegacyModule: after rewriting a goog.require of a declareLegacyNamespace module, the `mod.one.Bar` GETPROP in `new mod.one.Bar()` has JSType reference name `mod.one.Bar`
+- ClosureRewriteModuleTest#testGoogRequireDynamic_promiseAll_await_typeAndSourceInfoOfExports: after rewriting `const [{Foo}] = await Promise.all([goog.requireDynamic('a.b.c')]);`, the `module$exports$a$b$c` NAME has original name `a.b.c`, JSType `{Foo: (typeof a.b.c.Foo)}`, and source info equal to the `goog.importHandler_('sG5M4c')` call
 
 ## ClosureUnawareCodeIntegrationTest (post-call assertions, gate 0.2 (a))
 
@@ -422,12 +422,23 @@ The `_knownBug` methods (b/236744850) wrap the hooked call in `assertThrows(Asse
 Post-call assertions of IntegrationTest (kind `integration`, gate 0.2 (a)). Integration records carry no `postCall` snapshot. The first group asserts only on values the record holds in `observed` or `outcome` (replay compares those JSON-equal), but the postcall via schema has no entry for them. The second group asserts on compiler state that no record holds. Port each as a Rust integration test: compile the record's input with its options and assert the listed fact.
 
 - IntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses: the GETPROP callee in module$contents$a_Bar.prototype.foo has original qualified name 'Foo.method' and original name 'method' after Es6RewriteClasses (reads Node.getOriginalQualifiedName()/getOriginalName() of a GETPROP in the compiled AST (original-name properties of output AST nodes))
+- IntegrationTest#testInlineFunctionWithConstDestructuringInLoop_advancedEs2020: ADVANCED + ES2020 with destructuring const inlined into a loop throws RuntimeException ('Validity check failed for inlineFunctions') whose cause chain contains 'Should be const but not marked as const.'
+- IntegrationTest#testInlineFunctionWithConstInLoop_advancedEs2020: ADVANCED + ES2020 with block-scoped const inlined into a loop throws RuntimeException ('Validity check failed for inlineFunctions') whose cause chain contains 'Should be const but not marked as const.'
+- IntegrationTest#testInlineFunctionWithConstInLoop_simpleEs2020: SIMPLE + ES2020 with block-scoped const inlined into a loop throws RuntimeException ('Validity check failed for inlineFunctions') whose cause chain contains 'Should be const but not marked as const.'
 
 ## J2clPassTest (post-call assertions, gate 0.2 (a))
 
 Methods of `com.google.javascript.jscomp.J2clPassTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and diagnostics replay) and the post-call checks below are ported as Rust unit tests next to the pass.
 
 - J2clPassTest#testQualifiedInlines_markImplementor: after inlining FooInterface.$markImplementor(Foo) into a block, the NAME Foo inside the inlined GETPROP has the same color as the NAME Foo of the `var Foo` declaration
+
+## MakeDeclaredNamesUniqueTest (post-call assertions, gate 0.2 (a))
+
+Methods of `com.google.javascript.jscomp.MakeDeclaredNamesUniqueTest` whose post-call assertions inspect `Node.IS_CONSTANT_NAME` boolean properties on output AST nodes via `assertConstantNameFlag`. Ported in `crates/jscomp/tests/make_declared_names_unique_test.rs`.
+
+- MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsIsConstantNameOnVarAndLet: after const-removing rename of `var CONST`, `@const var c`, and `@const let d`, all three renamed NAME nodes have `IS_CONSTANT_NAME == false`
+- MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst: after const-removing rename of named class expressions and `@const` bindings, the renamed inner class names and `c$jscomp$unique_1` have `IS_CONSTANT_NAME == false`
+- MakeDeclaredNamesUniqueTest#testConstRemovingRenameRefBeforeDeclaration: after const-removing rename where `c` is referenced before `@const var c`, all occurrences of `c$jscomp$unique_1` have `IS_CONSTANT_NAME == false`
 
 ## ManageClosureUnawareCodeTest (post-call assertions, gate 0.2 (a))
 
@@ -443,14 +454,6 @@ Methods of `com.google.javascript.jscomp.ManageClosureUnawareCodeTest` that go t
 - ManageClosureUnawareCodeTest#testNoErrorsForConfusingNestedAnnotations: exactly one shadow AST, for the top-most `@closureUnaware` function only; the inner annotated function stays inside it without its `@closureUnaware` JSDoc and gets no nested shadow.
 - ManageClosureUnawareCodeTest#testAllowsSpecifyingAnnotationOnIIFE: one shadow AST, `$jscomp_sink_closure_unaware_impl(function() { window['foo'] = 5; })`, when the annotation is a JSDoc block on the parenthesized IIFE under a multi-line `@fileoverview @closureUnaware` comment.
 - ManageClosureUnawareCodeTest#testReparseWithInvalidJSDocTags: one shadow AST, `$jscomp_sink_closure_unaware_impl(function() { window['foo'] = 5; })`, without the invalid `@dependency` JSDoc of the original statement and without a parse error (checked by the JSDoc-including comparison).
-
-## MinimizeExitPointsTest (post-call assertions, gate 0.2 (a))
-
-Methods of `com.google.javascript.jscomp.MinimizeExitPointsTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and the thrown exception's class and message replay) and the post-call checks below are ported as Rust unit tests next to the pass (crates/jscomp/tests/minimize_exit_points_test.rs).
-
-The `_knownBug` method (b/589806379) wraps each hooked `test(js, expected)` call in `assertThrows(RuntimeException.class, ...)` and checks the exception's message and the class of its cause; a Rust panic carries no cause object, so the Rust port checks the message and that it is the internal-error wrapper `Compiler#throwInternalError` puts around the pass's exception.
-
-- MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug: folding an early exit before a destructuring let/const rewrites it to a `var` destructuring declaration, so the Normalize check throws; the RuntimeException's message contains `Normalize constraints violated:\nVar destructuring declaration rewritten` and its cause is an IllegalStateException
 
 ## NormalizeTest (post-call assertions, gate 0.2 (a))
 
@@ -688,6 +691,8 @@ Replay compares the serialized TypedAst in every record (`testFieldsAfter.consum
 - SerializeAndDeserializeAstTest#testVanillaFunctionDeclaration: nothing beyond the round trip: the method only calls the overridden testSame/test, so the rebuilt tree of its input must equal the expected code including JSDoc, with matching script feature sets and a valid AST; records [47]
 - SerializeAndDeserializeAstTest#testYieldAll: nothing beyond the round trip: the method only calls the overridden testSame/test, so the rebuilt tree of its input must equal the expected code including JSDoc, with matching script feature sets and a valid AST; records [19]
 - SerializeAndDeserializeAstTest#wellKnownSymbolsBecomeSymbol: the rebuilt Symbol.foobar GETPROP matches the qualified name and its getColor() isSameInstanceAs StandardColors.SYMBOL (lines 900-920); records [74]
+- SerializeAndDeserializeAstTest#serializesImportMetaFeature: the deserialized SCRIPT node for `export const u = import.meta;` carries Feature.IMPORT_META in its FEATURE_SET (lines 918-926)
+- SerializeAndDeserializeAstTest#shadowAsts_preservesContextStackForFollowingFeatures: after a `@closureUnaware` shadow AST, the deserialized main SCRIPT node's FEATURE_SET equals `BARE_MINIMUM.with(CONST_DECLARATIONS, SHORTHAND_OBJECT_PROPERTIES)` (lines 891-915)
 
 ## TranspileOnlyIntegrationTest (post-call assertions, gate 0.2 (a))
 

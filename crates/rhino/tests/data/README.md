@@ -2,16 +2,15 @@
 
 ## DToA samples
 
-`standard.tsv`, `modes.tsv`, `jdk.tsv` and `raw.tsv` hold 20,000 deterministic records from the
+`standard.tsv` and `jdk.tsv` hold 16,000 deterministic records from the
 pinned Java reference and the project JDK; Rust output was never used to create expectations.
-`tests/dtoa_golden.rs` runs them without Java.
+`tests/dtoa_golden.rs` runs them without Java. (`modes.tsv` and `raw.tsv` were removed when
+upstream commit `8c5756f` simplified Rhino `DToA` to shortest ECMAScript base-10 formatting.)
 
 | File | Lines | Java source |
 | --- | ---: | --- |
-| standard.tsv | 8,000 | full standard.tsv.gz: DToA.numberToString and Double.toString |
-| modes.tsv | 3,000 | full modes.tsv.gz: reflective JS_dtostr |
+| standard.tsv | 8,000 | DToA.numberToString and Double.toString |
 | jdk.tsv | 8,000 | full jdk.tsv.gz: Double.toString |
-| raw.tsv | 1,000 | full raw.tsv.gz: JS_dtoa modes -1..10, both bias settings |
 
 Standard/modes/raw use the exact `=`, `!`, `?` outcome encoding described in ../java/README.md.
 The decoder preserves every UTF-16 code unit, including lone surrogates, and checks exception
@@ -42,10 +41,8 @@ so repeated array-bounds exceptions retain exact messages. Neither DToA nor BigI
 SHA-256:
 
 ```
-8bd3b79fba82d5e8f11c37625ec3317996dd162b4364f5e3268e1a6fea4b31d1  standard.tsv
-9d07b3497a60e06abbf7b5e9b52d46f53984119de3cac47974648835ac91ac1c  modes.tsv
+b97fb16a5264ff7c6f85e54eb80a049cd49b6396f8ce91957ea78b7920b3c4ab  standard.tsv
 20c3182d6fb740c59bd77e4b822d4af32f29bd428f97a579312d72b5136436ff  jdk.tsv
-af2b303c48a4483a090b508f0d96fac0fae15421daa2c6c662eacdf3ca30d48f  raw.tsv
 ```
 
 ## Other JDK goldens

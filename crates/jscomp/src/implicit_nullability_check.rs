@@ -14,12 +14,26 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/ImplicitNullabilityCheck.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/NodeUtil.java.
 
 //! Port of ImplicitNullabilityCheck.java: warn about types in JSDoc that are implicitly nullable.
+//!
+//! This is a type-aware check that runs as part of the `analyzerChecks` diagnostic group.
+//! It resolves each JSDoc type name in the type registry to decide whether the name is already
+//! nullable (e.g. a class or interface name, which is nullable by default) or non-nullable (e.g.
+//! an enum or a typedef whose type is not nullable), and suggests adding a '?' or '!' that makes
+//! the existing meaning explicit without changing it. It was originally intended to support a
+//! large-scale change that would make all implicitly nullable types explicit before changing the
+//! default nullability of reference types.
+//!
+//! Compare with `crate::lint::check_nullability_modifiers::CheckNullabilityModifiers`, a purely
+//! syntactic lint check in the `lintChecks` group that runs without type information and
+//! enforces the style guide rule that reference types have an explicit '?' or '!' and primitive
+//! types do not have a redundant '!'. That check is faster and suggests the modifier most authors
+//! want (usually '!'), but its suggestions may change the meaning of the type.
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;

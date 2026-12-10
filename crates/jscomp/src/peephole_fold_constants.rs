@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/PeepholeFoldConstants.java.
 
 //! Port of `PeepholeFoldConstants.java`.
@@ -1122,9 +1122,9 @@ impl PeepholeFoldConstants {
             return true;
         }
         if self.should_use_types {
-            return n
-                .get_color_ref(compiler)
-                .is_some_and(|color| *color == *StandardColors::NUMBER);
+            return n.has_color(compiler)
+                && n.get_color_ref(compiler)
+                    .is_some_and(|color| *color == *StandardColors::NUMBER);
         }
         false
     }
@@ -1135,9 +1135,9 @@ impl PeepholeFoldConstants {
             return true;
         }
         if self.should_use_types {
-            return n
-                .get_color_ref(compiler)
-                .is_some_and(|color| *color == *StandardColors::BIGINT);
+            return n.has_color(compiler)
+                && n.get_color_ref(compiler)
+                    .is_some_and(|color| *color == *StandardColors::BIGINT);
         }
         false
     }
@@ -1570,9 +1570,9 @@ impl PeepholeFoldConstants {
             return true;
         }
         if self.should_use_types {
-            return n
-                .get_color_ref(compiler)
-                .is_some_and(|color| *color == *StandardColors::STRING);
+            return n.has_color(compiler)
+                && n.get_color_ref(compiler)
+                    .is_some_and(|color| *color == *StandardColors::STRING);
         }
         false
     }
@@ -1990,6 +1990,16 @@ impl PeepholeFoldConstants {
         {
             // Strict equality can only be true for values of the same type.
             if left_value_type != right_value_type {
+                if Self::is_big_int_and_assumed_number(
+                    peephole_optimization,
+                    compiler,
+                    left_value_type,
+                    left,
+                    right_value_type,
+                    right,
+                ) {
+                    return Tri::UNKNOWN;
+                }
                 return Tri::FALSE;
             }
             match left_value_type {
@@ -2067,6 +2077,34 @@ impl PeepholeFoldConstants {
             return Tri::FALSE;
         }
         Tri::UNKNOWN
+    }
+
+    /// Whether one operand is a BigInt and the other is only assumed to be a Number.
+    ///
+    /// `NodeUtil::get_known_value_type` reports NUMBER for arithmetic on operands of unknown type,
+    /// such as `-x` or `x * y`, but those operators produce a BigInt when their operands are
+    /// BigInts. Such an operand is only known to differ from a BigInt when its value is known.
+    // port: PeepholeFoldConstants#isBigIntAndAssumedNumber
+    fn is_big_int_and_assumed_number(
+        peephole_optimization: &dyn AbstractPeepholeOptimization,
+        compiler: &mut AbstractCompiler,
+        left_value_type: ValueType,
+        left: NodeId,
+        right_value_type: ValueType,
+        right: NodeId,
+    ) -> bool {
+        let number = if left_value_type == ValueType::BIGINT
+            && right_value_type == ValueType::NUMBER
+        {
+            right
+        } else if left_value_type == ValueType::NUMBER && right_value_type == ValueType::BIGINT {
+            left
+        } else {
+            return false;
+        };
+        peephole_optimization
+            .get_side_effect_free_number_value(compiler, number)
+            .is_none()
     }
 
     // port: PeepholeFoldConstants#evaluateComparison
@@ -2313,7 +2351,7 @@ impl PeepholeFoldConstants {
             check_state!(known_length != -1);
             let length_node = IR::number(compiler, f64::from(known_length));
             self.report_change_to_enclosing_scope(compiler, n);
-            n.replace_with(compiler, length_node);
+            NodeUtil::replace_with_and_repair_opt_chain(compiler, n, length_node);
 
             return length_node;
         }
@@ -2400,11 +2438,27 @@ impl PeepholeFoldConstants {
             Some(elem) if elem.is_empty(compiler) => {
                 NodeUtil::new_undefined_node(compiler, Some(elem))
             }
-            Some(elem) => elem.detach(compiler),
+            Some(elem) => {
+                // `[f][0]()` calls f with the array as its receiver, so the call can only be
+                // rewritten to `f()` when the element is a function that doesn't use its receiver.
+                if NodeUtil::is_invocation_target(compiler, n) {
+                    if !elem.is_function(compiler)
+                        || NodeUtil::references_own_receiver(compiler, elem)
+                    {
+                        return n;
+                    }
+                    n.get_parent(compiler).unwrap().put_boolean_prop(
+                        compiler,
+                        NodeId::FREE_CALL,
+                        true,
+                    );
+                }
+                elem.detach(compiler)
+            }
         };
 
         // Replace the entire GETELEM with the value
-        n.replace_with(compiler, elem);
+        NodeUtil::replace_with_and_repair_opt_chain(compiler, n, elem);
         self.report_change_to_enclosing_scope(compiler, elem);
         elem
     }
@@ -2510,7 +2564,7 @@ impl PeepholeFoldConstants {
         let value = left.get_string(compiler);
         if int_index < 0 || int_index >= value.length() as i32 {
             let undefined = NodeUtil::new_undefined_node(compiler, Some(left));
-            n.replace_with(compiler, undefined);
+            NodeUtil::replace_with_and_repair_opt_chain(compiler, n, undefined);
             self.report_change_to_enclosing_scope(compiler, undefined);
             return undefined;
         }
@@ -2529,7 +2583,7 @@ impl PeepholeFoldConstants {
         let elem = IR::string(compiler, JsString::from_units(vec![c]));
 
         // Replace the entire GETELEM with the value
-        n.replace_with(compiler, elem);
+        NodeUtil::replace_with_and_repair_opt_chain(compiler, n, elem);
         self.report_change_to_enclosing_scope(compiler, elem);
         elem
     }
@@ -2678,28 +2732,6 @@ impl PeepholeFoldConstants {
             value.detach(compiler);
         }
 
-        let parent = n.get_parent(compiler).unwrap();
-
-        if NodeUtil::is_opt_chain_node(compiler, parent)
-            && n.is_first_child_of(compiler, Some(parent))
-            && !parent.is_optional_chain_start(compiler)
-        {
-            // If the chain continues after `n`, simply doing `n.replaceWith(value)` below would
-            // leave the subsequent nodes in the current chain segment optional, with their start
-            // `n` replaced.
-            //
-            // So, we must ensure that all nodes in the chain's current segment are made
-            // non-optional.
-            //
-            // This can happen for e.g.
-            //
-            // - `({a() { return 1; }})?.a()` ---> `(function() { return 1; })()`. Here, parent
-            //   OPTCHAIN_CALL node must be converted to CALL.
-            // - `({a() { return 1; }})?.a().b.c?.d` ---> `(function() { return 1; })().b.c?.d`.
-            //   Here, all nodes upto `({a() { return 1; }})?.a().b.c` must become non-optional
-            let end_of_current_chain = NodeUtil::get_end_of_opt_chain_segment(compiler, parent);
-            NodeUtil::convert_to_non_optional_chain_segment(compiler, end_of_current_chain);
-        }
         if key_is_getter {
             value = IR::call(compiler, value, &[]);
             value.put_boolean_prop(compiler, NodeId::FREE_CALL, true);
@@ -2709,7 +2741,7 @@ impl PeepholeFoldConstants {
                 .put_boolean_prop(compiler, NodeId::FREE_CALL, true);
         }
 
-        n.replace_with(compiler, value);
+        NodeUtil::replace_with_and_repair_opt_chain(compiler, n, value);
         self.report_change_to_enclosing_scope(compiler, value);
         self.mark_functions_deleted(compiler, n);
         n

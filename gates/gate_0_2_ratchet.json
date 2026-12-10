@@ -4,8 +4,8 @@
    "AdvancedOptimizationsIntegrationTest#testAngularPropertyNameRestrictions@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testArrayValuesIsPolyfilledForEs2015Out@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testBug123583793@0": "post-call not captured",
-   "AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_es2020_knownBug@0": "post-call not captured",
-   "AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_knownBug@0": "post-call not captured",
+   "AdvancedOptimizationsIntegrationTest#testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill@0": "post-call not captured",
+   "AdvancedOptimizationsIntegrationTest#testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@1": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@2": "post-call not captured",
@@ -157,6 +157,7 @@
    "CheckConformanceTest#testAllCustomRulesRegistered@26": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@27": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@28": "post-call not captured",
+   "CheckConformanceTest#testAllCustomRulesRegistered@29": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@3": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@4": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@5": "post-call not captured",
@@ -197,6 +198,17 @@
    "ClosureExportTypeClassifierTest#mixedProvideAndEsExport_throwsIllegalArgumentException@0": "post-call not captured",
    "ClosureExportTypeClassifierTest#mixedProvideAndEsImport_throwsIllegalArgumentException@0": "post-call not captured",
    "ClosureIntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses@0": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalAwait@0": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalAwait@1": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@0": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@1": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@2": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@3": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@4": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@5": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@6": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@7": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_promiseAll_await_typeAndSourceInfoOfExports@0": "post-call not captured",
    "ClosureRewriteModuleTest#testTypeAndSourceInfoOfGoogRequireFromModule@0": "post-call not captured",
    "ClosureRewriteModuleTest#testTypeOfGoogRequireFromLegacyModule@0": "post-call not captured",
    "ClosureUnawareCodeIntegrationTest#testNoOptimizeClosureUnawareCode_collapsesSequentialComments@0": "post-call not captured",
@@ -324,6 +336,18 @@
    "GatherGetterAndSetterPropertiesTest#mergeExtersAndSrcs@0": "post-call not captured",
    "GatherGetterAndSetterPropertiesTest#mergeInExterns@0": "post-call not captured",
    "GatherGetterAndSetterPropertiesTest#mergeInSrcs@0": "post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignPropertySetsTypes@0": "post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignPropertySetsTypes@1": "post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignSymbolSetsTypes@0": "post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignSymbolSetsTypes@1": "post-call not captured",
+   "GenerateExportsTest#testExportEs6ClassMethodSetsTypes@0": "post-call not captured",
+   "GenerateExportsTest#testExportEs6InterfaceAndRecordMethodsSetTypes@0": "post-call not captured",
+   "GenerateExportsTest#testExportEs6InterfaceAndRecordMethodsSetTypes@1": "post-call not captured",
+   "GenerateExportsTest#testExportEs6StaticMethodSetsTypes@0": "post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@0": "post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@1": "post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@2": "post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@3": "post-call not captured",
    "InferJSDocInfoTest#testClassWithUnknownTypeDoesNotCrash@0": "post-call not captured",
    "InferJSDocInfoTest#testJSDocDoesNotPropagateBackwardFromInstancesToTypes@0": "post-call not captured",
    "InferJSDocInfoTest#testJSDocDoesNotPropagateFromStructuralTypesToClassProperties@0": "post-call not captured",
@@ -385,17 +409,22 @@
    "InlineFunctionsTest#test6671158@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct@0": "post-call not captured",
-   "InlineObjectLiteralsTest#testObject1_optChainContinues@0": "post-call not captured",
    "InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug@0": "post-call not captured",
    "IntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses@0": "post-call not captured",
    "IntegrationTest#testInferTypes@0": "post-call not captured",
    "IntegrationTest#testInferTypes@1": "post-call not captured",
+   "IntegrationTest#testInlineFunctionWithConstDestructuringInLoop_advancedEs2020@0": "post-call not captured",
+   "IntegrationTest#testInlineFunctionWithConstInLoop_advancedEs2020@0": "post-call not captured",
+   "IntegrationTest#testInlineFunctionWithConstInLoop_simpleEs2020@0": "post-call not captured",
    "IntegrationTest#testRenamePrefixNamespaceActivatesRewriteGlobalDeclarationsForTryCatchWrapping@0": "post-call not captured",
    "IntegrationTest#testRenamePrefixNamespaceActivatesRewriteGlobalDeclarationsForTryCatchWrapping@1": "post-call not captured",
    "IntegrationTest#testReplaceCssNames@0": "post-call not captured",
    "IntegrationTest#testTypeCheckAndInference@0": "post-call not captured",
    "IsolatePolyfillsTest#testOptChainNonCallContinuation@0": "post-call not captured",
    "J2clPassTest#testQualifiedInlines_markImplementor@0": "post-call not captured",
+   "MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsIsConstantNameOnVarAndLet@0": "post-call not captured",
+   "MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst@0": "post-call not captured",
+   "MakeDeclaredNamesUniqueTest#testConstRemovingRenameRefBeforeDeclaration@0": "post-call not captured",
    "ManageClosureUnawareCodeTest#testAllowsSpecifyingAnnotationOnIIFE@0": "post-call not captured",
    "ManageClosureUnawareCodeTest#testAllowsSpecifyingAnnotationOnIIFE@1": "post-call not captured",
    "ManageClosureUnawareCodeTest#testConditionalAndDebugSrcLoad@0": "post-call not captured",
@@ -419,33 +448,6 @@
    "ManageClosureUnawareCodeTest#testNoErrorsForConfusingNestedAnnotations@1": "post-call not captured",
    "ManageClosureUnawareCodeTest#testReparseWithInvalidJSDocTags@0": "post-call not captured",
    "ManageClosureUnawareCodeTest#testReparseWithInvalidJSDocTags@1": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@0": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@1": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@10": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@11": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@12": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@13": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@14": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@15": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@16": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@17": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@18": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@19": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@2": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@20": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@21": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@22": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@23": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@24": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@25": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@26": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@3": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@4": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@5": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@6": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@7": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@8": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@9": "post-call not captured",
    "NormalizeTest#testConstAnnotationPropagation@0": "post-call not captured",
    "NormalizeTest#testConstRHSPropagation2@0": "post-call not captured",
    "NormalizeTest#testConstRHSPropagation@0": "post-call not captured",
@@ -471,7 +473,6 @@
    "OptionalChainTypeCheckTest#testOptChainGetElemExpressions_nonNullObject@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForLiteralBackslash_andValidateChildren@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForSpecialChars_andValidateChildren@0": "post-call not captured",
-   "PeepholeFoldConstantsTest#testFoldOptChain_nonNullReceiver_chainContinues@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testInvertibleOperators@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testInvertibleOperators@1": "post-call not captured",
    "PeepholeFoldConstantsTest#testInvertibleOperators@2": "post-call not captured",
@@ -575,9 +576,11 @@
    "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithOriginalName@0": "descriptor-marked",
    "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithUTF16@0": "descriptor-marked",
    "SerializeAndDeserializeAstTest#serializesFileWithPreloadedCode@0": "post-call not captured",
+   "SerializeAndDeserializeAstTest#serializesImportMetaFeature@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#serializesZipEntries@0": "descriptor-marked",
    "SerializeAndDeserializeAstTest#setsSourceFileOfSyntheticCode@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#shadowAsts_featuresSetOnMainAstScript@0": "post-call not captured",
+   "SerializeAndDeserializeAstTest#shadowAsts_preservesContextStackForFollowingFeatures@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testArrowFunctionDeclaration@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testAsyncFunctionDeclaration@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testAsyncGeneratorFunctionDeclaration@0": "post-call not captured",
@@ -1059,6 +1062,8 @@
    "TypedScopeCreatorTest#testTypedef_notAllowedOnPrototypeProp@0": "post-call not captured",
    "TypedScopeCreatorTest#testTypedef_notAllowedOnThisProp@0": "post-call not captured",
    "TypedScopeCreatorTest#testTypesInExterns@0": "post-call not captured",
+   "ValidityCheckTest#testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck@0": "post-call not captured",
+   "ValidityCheckTest#testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck@1": "post-call not captured",
    "VarCheckTest#testJSCompiler_renamePropertySynthesizedExtern@0": "post-call not captured"
   },
   "postStateUnclassified": {
@@ -1067,6 +1072,8 @@
   "unclassifiedMethods": {
    "AdvancedOptimizationsIntegrationTest#testArrayValuesIsPolyfilledForEs2015Out": "no postcall entry",
    "AdvancedOptimizationsIntegrationTest#testBug123583793": "no postcall entry",
+   "AdvancedOptimizationsIntegrationTest#testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill": "explicit unclassified entry",
+   "AdvancedOptimizationsIntegrationTest#testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill": "explicit unclassified entry",
    "CheckConformanceTest#testAllCustomRulesRegistered": "no postcall entry",
    "ClosureUnawareCodeIntegrationTest#testTranspileClosureUnaware_transpilesClassInheritance": "classification claim does not hold",
    "ES2022IntegrationTest#privateClassMembers_nativeOutputWithAdvancedOptimizations_knownBug": "explicit unclassified entry",
@@ -1133,14 +1140,12 @@
    "InlineAndCollapsePropertiesTest#testStaticFieldOnClassInAliasedNamespace": "no postcall entry",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block": "no postcall entry",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct": "no postcall entry",
-   "InlineObjectLiteralsTest#testObject1_optChainContinues": "no postcall entry",
    "IntegrationTest#testInferTypes": "no postcall entry",
    "IntegrationTest#testRenamePrefixNamespaceActivatesRewriteGlobalDeclarationsForTryCatchWrapping": "no postcall entry",
    "IntegrationTest#testReplaceCssNames": "no postcall entry",
    "IntegrationTest#testTypeCheckAndInference": "no postcall entry",
    "IsolatePolyfillsTest#testOptChainNonCallContinuation": "no postcall entry",
    "OptimizeParametersTest#testInliningSideEffectfulArg_updatesInvocationSideEffects": "explicit unclassified entry",
-   "PeepholeFoldConstantsTest#testFoldOptChain_nonNullReceiver_chainContinues": "no postcall entry",
    "PeepholeFoldConstantsTest#testInvertibleOperators": "explicit unclassified entry",
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper": "no postcall entry",
    "PolymerPassFindExternsTest#testFindsPolymerElementRoot_inTypeSummary_ignoresModule": "classification claim does not hold",
@@ -1202,6 +1207,7 @@
    "TypedScopeCreatorTest#testStubsInExterns2": "explicit unclassified entry",
    "TypedScopeCreatorTest#testStubsInExterns3": "explicit unclassified entry",
    "TypedScopeCreatorTest#testStubsInExterns4": "explicit unclassified entry",
+   "ValidityCheckTest#testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck": "explicit unclassified entry",
    "VarCheckTest#testJSCompiler_renamePropertySynthesizedExtern": "no postcall entry"
   }
  },
@@ -1219,15 +1225,15 @@
     "rate": 0.0
    },
    "TypeCheck (unit: TypedScopeCreator, TypeInferencePass, TypeCheck)": {
-    "changeExpecting": 1662,
+    "changeExpecting": 1665,
     "failed": 79,
     "faults": [
      "below90"
     ],
     "kind": "pass",
-    "rate": 0.047533
+    "rate": 0.047447
    },
-   "{ClosureRewriteModule, Es6NormalizeClasses, Normalize, ScopedAliases, TypeCheck}": {
+   "{ClosureRewriteModule, Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize, ScopedAliases, TypeCheck}": {
     "changeExpecting": 24,
     "failed": 0,
     "faults": [
@@ -1245,7 +1251,7 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, Es6RewriteModules, InlineAndCollapseProperties, Normalize}": {
+   "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, Es6RewriteModules, InlineAndCollapseProperties, MakeDeclaredNamesUnique, Normalize}": {
     "changeExpecting": 7,
     "failed": 0,
     "faults": [
@@ -1254,7 +1260,7 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, Normalize, TypeCheck}": {
+   "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
     "changeExpecting": 6,
     "failed": 0,
     "faults": [
@@ -1263,7 +1269,7 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, Normalize}": {
+   "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, MakeDeclaredNamesUnique, Normalize}": {
     "changeExpecting": 161,
     "failed": 0,
     "faults": [
@@ -1272,7 +1278,7 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Es6NormalizeClasses, InlineAndCollapseProperties, Normalize, TypeCheck}": {
+   "{Es6NormalizeClasses, InlineAndCollapseProperties, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
     "changeExpecting": 39,
     "failed": 0,
     "faults": [
@@ -1281,7 +1287,7 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Es6NormalizeClasses, Normalize, TypeCheck}": {
+   "{Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
     "changeExpecting": 294,
     "failed": 0,
     "faults": [
@@ -1290,7 +1296,7 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Es6NormalizeClasses, Normalize}": {
+   "{Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize}": {
     "changeExpecting": 4,
     "failed": 3,
     "faults": [
@@ -1299,7 +1305,7 @@
     "kind": "group",
     "rate": 0.75
    },
-   "{Es6RewriteDestructuring, Normalize, TypeCheck, VarCheck}": {
+   "{Es6RewriteDestructuring, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
     "changeExpecting": 10,
     "failed": 0,
     "faults": [
@@ -1308,8 +1314,8 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Normalize, TypeCheck, VarCheck}": {
-    "changeExpecting": 1,
+   "{MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
+    "changeExpecting": 4,
     "failed": 0,
     "faults": [
      "below90"
@@ -1317,8 +1323,8 @@
     "kind": "group",
     "rate": 0.0
    },
-   "{Normalize, TypeCheck}": {
-    "changeExpecting": 3,
+   "{MakeDeclaredNamesUnique, Normalize}": {
+    "changeExpecting": 6,
     "failed": 0,
     "faults": [
      "below90"
@@ -1334,8 +1340,8 @@
    "AdvancedOptimizationsIntegrationTest#testAngularPropertyNameRestrictions@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testArrayValuesIsPolyfilledForEs2015Out@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testBug123583793@0": "post-call not captured",
-   "AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_es2020_knownBug@0": "post-call not captured",
-   "AdvancedOptimizationsIntegrationTest#testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_knownBug@0": "post-call not captured",
+   "AdvancedOptimizationsIntegrationTest#testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill@0": "post-call not captured",
+   "AdvancedOptimizationsIntegrationTest#testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@0": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@1": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@2": "post-call not captured",
@@ -1487,6 +1493,7 @@
    "CheckConformanceTest#testAllCustomRulesRegistered@26": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@27": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@28": "post-call not captured",
+   "CheckConformanceTest#testAllCustomRulesRegistered@29": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@3": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@4": "post-call not captured",
    "CheckConformanceTest#testAllCustomRulesRegistered@5": "post-call not captured",
@@ -1527,6 +1534,17 @@
    "ClosureExportTypeClassifierTest#mixedProvideAndEsExport_throwsIllegalArgumentException@0": "post-call not captured",
    "ClosureExportTypeClassifierTest#mixedProvideAndEsImport_throwsIllegalArgumentException@0": "post-call not captured",
    "ClosureIntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses@0": "post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalAwait@0": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalAwait@1": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@0": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@1": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@2": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@3": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@4": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@5": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@6": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_illegalThen@7": "recorder-level, placeholder, post-call not captured",
+   "ClosureRewriteModuleTest#testGoogRequireDynamic_promiseAll_await_typeAndSourceInfoOfExports@0": "post-call not captured",
    "ClosureRewriteModuleTest#testTypeAndSourceInfoOfGoogRequireFromModule@0": "post-call not captured",
    "ClosureRewriteModuleTest#testTypeOfGoogRequireFromLegacyModule@0": "post-call not captured",
    "ClosureUnawareCodeIntegrationTest#testNoOptimizeClosureUnawareCode_collapsesSequentialComments@0": "post-call not captured",
@@ -1655,6 +1673,18 @@
    "GatherGetterAndSetterPropertiesTest#mergeExtersAndSrcs@0": "post-call not captured",
    "GatherGetterAndSetterPropertiesTest#mergeInExterns@0": "post-call not captured",
    "GatherGetterAndSetterPropertiesTest#mergeInSrcs@0": "post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignPropertySetsTypes@0": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignPropertySetsTypes@1": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignSymbolSetsTypes@0": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs5AssignSymbolSetsTypes@1": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs6ClassMethodSetsTypes@0": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs6InterfaceAndRecordMethodsSetTypes@0": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs6InterfaceAndRecordMethodsSetTypes@1": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportEs6StaticMethodSetsTypes@0": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@0": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@1": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@2": "recorder-level, placeholder, post-call not captured",
+   "GenerateExportsTest#testExportNamespacedEs6ClassMethodsSetTypes@3": "recorder-level, placeholder, post-call not captured",
    "InferJSDocInfoTest#testClassWithUnknownTypeDoesNotCrash@0": "post-call not captured",
    "InferJSDocInfoTest#testJSDocDoesNotPropagateBackwardFromInstancesToTypes@0": "post-call not captured",
    "InferJSDocInfoTest#testJSDocDoesNotPropagateFromStructuralTypesToClassProperties@0": "post-call not captured",
@@ -1716,18 +1746,23 @@
    "InlineFunctionsTest#test6671158@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct@0": "post-call not captured",
-   "InlineObjectLiteralsTest#testObject1_optChainContinues@0": "post-call not captured",
    "InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug@0": "post-call not captured",
    "IntegrationTest#testAlwaysRunSafetyCheck@0": "recorder-level",
    "IntegrationTest#testGetOriginalQualifiedNameAfterEs6RewriteClasses@0": "post-call not captured",
    "IntegrationTest#testInferTypes@0": "post-call not captured",
    "IntegrationTest#testInferTypes@1": "post-call not captured",
+   "IntegrationTest#testInlineFunctionWithConstDestructuringInLoop_advancedEs2020@0": "post-call not captured",
+   "IntegrationTest#testInlineFunctionWithConstInLoop_advancedEs2020@0": "post-call not captured",
+   "IntegrationTest#testInlineFunctionWithConstInLoop_simpleEs2020@0": "post-call not captured",
    "IntegrationTest#testRenamePrefixNamespaceActivatesRewriteGlobalDeclarationsForTryCatchWrapping@0": "post-call not captured",
    "IntegrationTest#testRenamePrefixNamespaceActivatesRewriteGlobalDeclarationsForTryCatchWrapping@1": "post-call not captured",
    "IntegrationTest#testReplaceCssNames@0": "post-call not captured",
    "IntegrationTest#testTypeCheckAndInference@0": "post-call not captured",
    "IsolatePolyfillsTest#testOptChainNonCallContinuation@0": "post-call not captured",
    "J2clPassTest#testQualifiedInlines_markImplementor@0": "post-call not captured",
+   "MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsIsConstantNameOnVarAndLet@0": "post-call not captured",
+   "MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst@0": "post-call not captured",
+   "MakeDeclaredNamesUniqueTest#testConstRemovingRenameRefBeforeDeclaration@0": "post-call not captured",
    "ManageClosureUnawareCodeTest#testAllowsSpecifyingAnnotationOnIIFE@0": "post-call not captured",
    "ManageClosureUnawareCodeTest#testAllowsSpecifyingAnnotationOnIIFE@1": "post-call not captured",
    "ManageClosureUnawareCodeTest#testConditionalAndDebugSrcLoad@0": "post-call not captured",
@@ -1751,33 +1786,6 @@
    "ManageClosureUnawareCodeTest#testNoErrorsForConfusingNestedAnnotations@1": "post-call not captured",
    "ManageClosureUnawareCodeTest#testReparseWithInvalidJSDocTags@0": "post-call not captured",
    "ManageClosureUnawareCodeTest#testReparseWithInvalidJSDocTags@1": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@0": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@1": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@10": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@11": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@12": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@13": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@14": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@15": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@16": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@17": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@18": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@19": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@2": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@20": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@21": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@22": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@23": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@24": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@25": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@26": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@3": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@4": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@5": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@6": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@7": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@8": "post-call not captured",
-   "MinimizeExitPointsTest#testFoldDestructuringBlockScopedVariables_knownBug@9": "post-call not captured",
    "NormalizeTest#testConstAnnotationPropagation@0": "post-call not captured",
    "NormalizeTest#testConstRHSPropagation2@0": "post-call not captured",
    "NormalizeTest#testConstRHSPropagation@0": "post-call not captured",
@@ -1803,7 +1811,6 @@
    "OptionalChainTypeCheckTest#testOptChainGetElemExpressions_nonNullObject@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForLiteralBackslash_andValidateChildren@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testFoldAddTemplateLiterals_validateRawAndCookedStringForSpecialChars_andValidateChildren@0": "post-call not captured",
-   "PeepholeFoldConstantsTest#testFoldOptChain_nonNullReceiver_chainContinues@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testInvertibleOperators@0": "post-call not captured",
    "PeepholeFoldConstantsTest#testInvertibleOperators@1": "post-call not captured",
    "PeepholeFoldConstantsTest#testInvertibleOperators@2": "post-call not captured",
@@ -1908,9 +1915,11 @@
    "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithOriginalName@0": "descriptor-marked, post-call not captured",
    "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithUTF16@0": "descriptor-marked, post-call not captured",
    "SerializeAndDeserializeAstTest#serializesFileWithPreloadedCode@0": "post-call not captured",
+   "SerializeAndDeserializeAstTest#serializesImportMetaFeature@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#serializesZipEntries@0": "descriptor-marked, post-call not captured",
    "SerializeAndDeserializeAstTest#setsSourceFileOfSyntheticCode@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#shadowAsts_featuresSetOnMainAstScript@0": "post-call not captured",
+   "SerializeAndDeserializeAstTest#shadowAsts_preservesContextStackForFollowingFeatures@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testArrowFunctionDeclaration@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testAsyncFunctionDeclaration@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testAsyncGeneratorFunctionDeclaration@0": "post-call not captured",
@@ -2392,12 +2401,14 @@
    "TypedScopeCreatorTest#testTypedef_notAllowedOnPrototypeProp@0": "post-call not captured",
    "TypedScopeCreatorTest#testTypedef_notAllowedOnThisProp@0": "post-call not captured",
    "TypedScopeCreatorTest#testTypesInExterns@0": "post-call not captured",
+   "ValidityCheckTest#testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck@0": "post-call not captured",
+   "ValidityCheckTest#testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck@1": "post-call not captured",
    "VarCheckTest#testJSCompiler_renamePropertySynthesizedExtern@0": "post-call not captured"
   }
  },
  "methodKey": "Binary#method: the record class's binary simple name (Outer$Inner) and the test method without parameters",
  "recordKey": "Class#method@call: Class = record file stem under corpus/unit/records/, method and call = the record's fields; ~n is appended when n >= 1 earlier records of the file have the same method and call (the key scripts/unit_ratchet_rebase.py maps records by)",
- "reference": "v20261201",
+ "reference": "v20261208",
  "schema": "closure-rs/gate02-ratchet/1",
  "strictPassing": [
   "b",
@@ -2405,12 +2416,12 @@
  ],
  "summary": {
   "dFailingUnits": 13,
-  "excluded": 1059,
-  "excludedFraction": 0.040668,
+  "excluded": 1064,
+  "excludedFraction": 0.040452,
   "postStateUnclassified": 1,
-  "records": 26040,
-  "unclassifiedMethods": 138,
-  "unrepresentable": 1062,
-  "unrepresentableFraction": 0.040783
+  "records": 26303,
+  "unclassifiedMethods": 139,
+  "unrepresentable": 1067,
+  "unrepresentableFraction": 0.040566
  }
 }

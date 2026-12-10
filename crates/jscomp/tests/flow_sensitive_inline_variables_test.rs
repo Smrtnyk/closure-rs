@@ -29,7 +29,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/FlowSensitiveInlineVariablesTest.java.
 // Ported from closure-rs' own Java oracle tooling:
@@ -1433,6 +1433,76 @@ fn test_no_inline_on_class() {
 const x = class {};
 const y = x;
 }
+"#,
+    );
+}
+
+// port: FlowSensitiveInlineVariablesTest#testNoInlineOnClassInExtends
+#[test]
+fn test_no_inline_on_class_in_extends() {
+    let mut t = FlowSensitiveInlineVariablesTest::set_up();
+    t.no_inline(
+        r#"const Base = class {};
+class Sub extends Base {}
+"#,
+    );
+    t.no_inline(
+        r#"const Base = (0, class {});
+class Sub extends Base {}
+"#,
+    );
+    t.no_inline(
+        r#"const Base = /** @type {?} */ (class {});
+class Sub extends Base {}
+"#,
+    );
+}
+
+// port: FlowSensitiveInlineVariablesTest#testPureCallInExtends
+#[test]
+fn test_pure_call_in_extends() {
+    let mut t = FlowSensitiveInlineVariablesTest::set_up();
+    t.inline(
+        r#"const Base = (() => function() {})();
+class Sub extends Base {}
+"#,
+        r#"const Base = undefined;
+class Sub extends (() => function() {})() {}
+"#,
+    );
+    // TODO(b/581492887): FlowSensitiveInlineVariables stops recursion at FUNCTION in
+    // isRhsSafeToInline, so a pure IIFE returning a class literal is currently inlined
+    // directly into `extends`.
+    t.inline(
+        r#"const Base = (() => class {})();
+class Sub extends Base {}
+"#,
+        r#"const Base = undefined;
+class Sub extends (() => class {})() {}
+"#,
+    );
+    t.inline(
+        r#"const Base = (() => {
+  return class {};
+})();
+class Sub extends Base {}
+"#,
+        r#"const Base = undefined;
+class Sub extends (() => {
+  return class {};
+})() {}
+"#,
+    );
+    t.inline(
+        r#"const Base = (function() {
+  return class {};
+})();
+class Sub extends Base {}
+"#,
+        r#"const Base = undefined;
+class Sub extends (function() {
+  return class {};
+})() {}
 "#,
     );
 }

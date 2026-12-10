@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/rhino/jstype/FunctionTypeTest.java.
 
 use closure_jstype::{
@@ -43,6 +43,7 @@ use closure_jstype::{
     function_param_builder::FunctionParamBuilder,
     function_type::{FunctionType, FunctionTypeBuilder},
     js_type::JSType,
+    js_type_class::JSTypeClass,
     js_type_native::JSTypeNative,
     js_type_registry::JSTypeRegistry,
     named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
@@ -59,6 +60,7 @@ use closure_jstype::{
         map_based_scope::MapBasedScope,
         type_subject::TypeSubject,
     },
+    union_type::{UnionType, UnionTypeBuilder},
 };
 use closure_rhino::{ir::IR, js_string::JsString, node::Ast, token::Token};
 use std::sync::Arc;
@@ -875,4 +877,681 @@ fn test_arrow_resolve_preserves_named_templatized_param_for_template_type_replac
         .unwrap()
         .get_implicit_prototype(&mut reg, &ast);
     TypeSubject::assert_type(replaced_implicit_prototype).is_same_instance_as(base_ctor);
+}
+
+// port: FunctionTypeTest#testSetPrototypeBasedOnAnonymousObjectLiteralUsesObjectDirectly
+#[test]
+fn test_set_prototype_based_on_anonymous_object_literal_uses_object_directly() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+
+    let anim_ctor;
+    let anim2_ctor;
+    let bar_ctor;
+    let foo_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        anim_ctor = reg.create_constructor_type(
+            &ast,
+            Some("scope.Animation".into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        anim2_ctor = reg.create_constructor_type(
+            &ast,
+            Some("scope.Animation2".into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        bar_ctor =
+            reg.create_constructor_type(&ast, Some("Bar".into()), None, None, None, None, false);
+        foo_ctor =
+            reg.create_constructor_type(&ast, Some("Foo".into()), None, None, None, None, false);
+        closer.close(&mut reg, &ast);
+    }
+
+    // Anonymous object literal with own properties.
+    let obj_lit = reg.create_anonymous_object_type(&ast, None);
+    assert_eq!(obj_lit.get_type_class(&reg), JSTypeClass::PROTOTYPE_OBJECT);
+    assert!(obj_lit.is_anonymous(&reg));
+    let fn_ty = reg.get_native_type(JSTypeNative::FUNCTION_TYPE);
+    obj_lit.define_inferred_property(&mut reg, &ast, "_updatePromises", fn_ty, None);
+    obj_lit.define_inferred_property(&mut reg, &ast, "_arrangeChildren", fn_ty, None);
+
+    // Anonymous object literals have no reference name and are not function prototypes, so
+    // setPrototypeBasedOn uses them directly instead of wrapping.
+    anim_ctor.set_prototype_based_on(&mut reg, &ast, obj_lit);
+    let proto = anim_ctor.get_prototype(&mut reg, &ast);
+    TypeSubject::assert_type(proto).is_same_instance_as(obj_lit);
+
+    // Subsequent getPropertyType("prototype") preserves the object literal and its own properties.
+    let looked_up_proto = anim_ctor.get_property_type(&mut reg, &ast, "prototype");
+    TypeSubject::assert_type(looked_up_proto).is_same_instance_as(obj_lit);
+
+    // Adding a later property lands on the same prototype object alongside existing own properties.
+    let proto_obj = looked_up_proto.to_maybe_object_type(&reg);
+    assert!(proto_obj.is_some());
+    let proto_obj = proto_obj.unwrap();
+    proto_obj.define_inferred_property(&mut reg, &ast, "_register", fn_ty, None);
+    let own_names = proto_obj.get_own_property_names(&reg);
+    assert_eq!(own_names.len(), 3);
+    assert!(own_names.contains(&JsString::from("_arrangeChildren")));
+    assert!(own_names.contains(&JsString::from("_register")));
+    assert!(own_names.contains(&JsString::from("_updatePromises")));
+
+    // Also test via defineDeclaredProperty("prototype", objLit) (the F.prototype = {...} path).
+    let obj_lit2 = reg.create_anonymous_object_type(&ast, None);
+    obj_lit2.define_inferred_property(&mut reg, &ast, "foo", fn_ty, None);
+    assert!(anim2_ctor.define_declared_property(&mut reg, &ast, "prototype", obj_lit2, None));
+    let looked_up2 = anim2_ctor.get_property_type(&mut reg, &ast, "prototype");
+    TypeSubject::assert_type(looked_up2).is_same_instance_as(obj_lit2);
+    assert!(
+        looked_up2
+            .to_maybe_object_type(&reg)
+            .unwrap()
+            .get_own_property_names(&reg)
+            .contains(&JsString::from("foo"))
+    );
+
+    // Contrast: a named instance type (Foo.prototype = new Bar()) must still be wrapped.
+    let bar_inst = bar_ctor.get_instance_type(&reg).unwrap();
+    foo_ctor.set_prototype_based_on(&mut reg, &ast, bar_inst);
+    let foo_proto = foo_ctor.get_prototype(&mut reg, &ast);
+    TypeSubject::assert_type(foo_proto).is_not_same_instance_as(bar_inst);
+    TypeSubject::assert_type(foo_proto.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(bar_inst);
+}
+
+// port: FunctionTypeTest#testFunctionPrototypeDisplayNameAndChainedPrototypeAmbiguity
+#[test]
+fn test_function_prototype_display_name_and_chained_prototype_ambiguity() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let src_quadtree = {
+        let name = IR::name(&mut ast, "quadtree");
+        let params = IR::param_list(&mut ast, &[]);
+        let body = IR::block(&mut ast);
+        IR::function(&mut ast, name, params, body)
+    };
+    let src_transform = {
+        let name = IR::name(&mut ast, "Transform");
+        let params = IR::param_list(&mut ast, &[]);
+        let body = IR::block(&mut ast);
+        IR::function(&mut ast, name, params, body)
+    };
+    let src_transform1 = {
+        let name = IR::name(&mut ast, "transform$1");
+        let params = IR::param_list(&mut ast, &[]);
+        let body = IR::block(&mut ast);
+        IR::function(&mut ast, name, params, body)
+    };
+    let src_bar = {
+        let name = IR::name(&mut ast, "Bar");
+        let params = IR::param_list(&mut ast, &[]);
+        let body = IR::block(&mut ast);
+        IR::function(&mut ast, name, params, body)
+    };
+    let src_sub = {
+        let name = IR::name(&mut ast, "Sub");
+        let params = IR::param_list(&mut ast, &[]);
+        let body = IR::block(&mut ast);
+        IR::function(&mut ast, name, params, body)
+    };
+
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+    let fn_ty = reg.get_native_type(JSTypeNative::FUNCTION_TYPE);
+
+    let transform_fn;
+    let transform1_ctor;
+    let quadtree_fn;
+    let quadtree_ctor;
+    let bar_ctor;
+    let sub_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        transform_fn = FunctionTypeBuilder::new()
+            .with_name("Transform")
+            .with_source_node(Some(src_transform))
+            .build(&mut reg, &ast);
+        transform1_ctor = reg.create_constructor_type(
+            &ast,
+            Some("transform$1".into()),
+            Some(src_transform1),
+            None,
+            None,
+            None,
+            false,
+        );
+        quadtree_fn = FunctionTypeBuilder::new()
+            .with_name("Quadtree")
+            .build(&mut reg, &ast);
+        quadtree_ctor = reg.create_constructor_type(
+            &ast,
+            Some("quadtree".into()),
+            Some(src_quadtree),
+            None,
+            None,
+            None,
+            false,
+        );
+        bar_ctor = reg.create_constructor_type(
+            &ast,
+            Some("Bar".into()),
+            Some(src_bar),
+            None,
+            None,
+            None,
+            false,
+        );
+        sub_ctor = reg.create_constructor_type(
+            &ast,
+            Some("Sub".into()),
+            Some(src_sub),
+            None,
+            None,
+            None,
+            false,
+        );
+        closer.close(&mut reg, &ast);
+    }
+
+    // Case 1: Ordinary function Transform with anonymous object literal prototype
+    // (Transform.prototype = { scale: function() {} }), then constructor transform$1 with
+    // transform$1.prototype = Transform.prototype.
+    let anon_proto = reg.create_anonymous_object_type(&ast, None);
+    anon_proto.define_inferred_property(&mut reg, &ast, "scale", fn_ty, None);
+
+    assert!(transform_fn.define_declared_property(&mut reg, &ast, "prototype", anon_proto, None));
+    let transform_proto = transform_fn
+        .get_property_type(&mut reg, &ast, "prototype")
+        .to_maybe_object_type(&reg)
+        .unwrap();
+    TypeSubject::assert_type(transform_proto).is_same_instance_as(anon_proto);
+    assert!(transform_proto.is_function_prototype_type(&reg));
+    assert!(transform_proto.has_reference_name(&reg));
+    assert_eq!(
+        transform_proto.get_display_name(&reg).as_deref(),
+        Some("Transform.prototype")
+    );
+    assert_eq!(
+        transform_proto.get_reference_name(&reg),
+        Some(JsString::from("Transform.prototype"))
+    );
+    assert!(transform_proto.is_anonymous(&reg));
+
+    // Materialize transform$1's default prototype slot (implicit prototype = Object) before
+    // reassigning transform$1.prototype = Transform.prototype.
+    let object_ctor = reg.get_native_function_type(JSTypeNative::OBJECT_FUNCTION_TYPE);
+    let _unused_transform1_default_proto =
+        transform1_ctor.get_property_type(&mut reg, &ast, "prototype");
+    TypeSubject::assert_type(transform1_ctor.get_super_class_constructor(&mut reg, &ast))
+        .is_same_instance_as(object_ctor);
+
+    assert!(transform1_ctor.define_declared_property(
+        &mut reg,
+        &ast,
+        "prototype",
+        transform_proto,
+        None,
+    ));
+    let transform1_proto = transform1_ctor
+        .get_property_type(&mut reg, &ast, "prototype")
+        .to_maybe_object_type(&reg)
+        .unwrap();
+    TypeSubject::assert_type(transform1_proto).is_not_same_instance_as(transform_proto);
+    TypeSubject::assert_type(transform1_proto.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(transform_proto);
+    assert!(
+        transform1_ctor
+            .get_super_class_constructor(&mut reg, &ast)
+            .is_none()
+    );
+    assert!(transform1_ctor.is_ambiguous_constructor(&mut reg, &ast));
+
+    // Case 2: Ordinary function Quadtree with standard function prototype, then constructor
+    // quadtree with quadtree.prototype = Quadtree.prototype.
+    let quadtree_proto = quadtree_fn
+        .get_property_type(&mut reg, &ast, "prototype")
+        .to_maybe_object_type(&reg)
+        .unwrap();
+    assert!(quadtree_proto.is_function_prototype_type(&reg));
+    assert_eq!(
+        quadtree_proto.get_display_name(&reg).as_deref(),
+        Some("Quadtree.prototype")
+    );
+
+    let _unused_quadtree_default_proto =
+        quadtree_ctor.get_property_type(&mut reg, &ast, "prototype");
+    TypeSubject::assert_type(quadtree_ctor.get_super_class_constructor(&mut reg, &ast))
+        .is_same_instance_as(object_ctor);
+
+    assert!(quadtree_ctor.define_declared_property(
+        &mut reg,
+        &ast,
+        "prototype",
+        quadtree_proto,
+        None,
+    ));
+    assert!(
+        quadtree_ctor
+            .get_super_class_constructor(&mut reg, &ast)
+            .is_none()
+    );
+    assert!(quadtree_ctor.is_ambiguous_constructor(&mut reg, &ast));
+
+    // Case 3: Clearing owner function on an anonymous prototype clears its synthesized name.
+    transform_proto.set_owner_function(&mut reg, None);
+    assert!(!transform_proto.is_function_prototype_type(&reg));
+    assert!(transform_proto.get_reference_name(&reg).is_none());
+
+    // Contrast: normal Sub.prototype = new Bar() preserves Bar as superclass constructor and stays
+    // unambiguous.
+    let bar_inst = bar_ctor.get_instance_type(&reg).unwrap();
+    let _unused_sub_default_proto = sub_ctor.get_property_type(&mut reg, &ast, "prototype");
+    assert!(sub_ctor.define_declared_property(&mut reg, &ast, "prototype", bar_inst, None));
+    TypeSubject::assert_type(sub_ctor.get_super_class_constructor(&mut reg, &ast))
+        .is_same_instance_as(bar_ctor);
+    assert!(!sub_ctor.is_ambiguous_constructor(&mut reg, &ast));
+
+    // Case 4: Resetting implicit prototype on a function prototype updates constructor lookup.
+    let sub_proto = sub_ctor.get_property_type(&mut reg, &ast, "prototype");
+    let impl_proto = sub_proto.get_implicit_prototype(&mut reg, &ast).unwrap();
+    TypeSubject::assert_type(impl_proto.get_constructor(&reg)).is_same_instance_as(bar_ctor);
+    PrototypeObjectType::set_implicit_prototype(sub_proto, &mut reg, Some(quadtree_proto));
+    let impl_proto = sub_proto.get_implicit_prototype(&mut reg, &ast).unwrap();
+    assert!(impl_proto.get_constructor(&reg).is_none());
+    PrototypeObjectType::set_implicit_prototype(sub_proto, &mut reg, Some(bar_inst));
+    let impl_proto = sub_proto.get_implicit_prototype(&mut reg, &ast).unwrap();
+    TypeSubject::assert_type(impl_proto.get_constructor(&reg)).is_same_instance_as(bar_ctor);
+    PrototypeObjectType::set_implicit_prototype(sub_proto, &mut reg, None);
+    assert!(sub_proto.get_implicit_prototype(&mut reg, &ast).is_none());
+}
+
+// port: FunctionTypeTest#testAnonymousConstructorPrototypeAssignmentAfterGetPrototypeSetsNullPrototype
+#[test]
+fn test_anonymous_constructor_prototype_assignment_after_get_prototype_sets_null_prototype() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let event_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        event_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Event")
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+    let event_inst = event_ctor.get_instance_type(&reg).unwrap();
+    let event_proto = event_ctor.get_prototype(&mut reg, &ast);
+
+    // Anonymous constructor without a reference name (mirrors function(new:Event)).
+    let shim_ctor = FunctionTypeBuilder::new()
+        .for_constructor()
+        .with_type_of_this(event_inst)
+        .build(&mut reg, &ast);
+
+    // 1. Lazy .prototype access before assignment returns an unknown prototype.
+    let initial_proto = shim_ctor.get_prototype(&mut reg, &ast);
+    assert!(initial_proto.is_unknown_type(&mut reg, &ast));
+
+    // 2. Assigning shim.prototype = Event.prototype creates a non-unknown "null.prototype"
+    // inheriting from Event.prototype.
+    assert!(shim_ctor.define_declared_property(&mut reg, &ast, "prototype", event_proto, None));
+    let assigned_proto = shim_ctor.get_prototype(&mut reg, &ast);
+    assert!(!assigned_proto.is_unknown_type(&mut reg, &ast));
+    assert_eq!(
+        assigned_proto.get_reference_name(&reg),
+        Some(JsString::from("null.prototype"))
+    );
+    assert!(assigned_proto.is_function_prototype_type(&reg));
+    TypeSubject::assert_type(assigned_proto.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(event_proto);
+
+    // 3. Assigning .prototype through a resolved NamedType alias pointing to an anonymous
+    // constructor delegates to the underlying FunctionType.
+    let shim2;
+    let shim2_alias;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        shim2 = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_type_of_this(event_inst)
+            .build(&mut reg, &ast);
+        assert!(
+            shim2
+                .get_prototype(&mut reg, &ast)
+                .is_unknown_type(&mut reg, &ast)
+        );
+        shim2_alias =
+            reg.create_named_type(&ast, Some(empty_scope), "ShimCtorAlias", "ext.js", 1, 0);
+        assert!(reg.declare_type(&ast, None, "ShimCtorAlias", shim2));
+        closer.close(&mut reg, &ast);
+    }
+    assert!(shim2_alias.define_declared_property(&mut reg, &ast, "prototype", event_proto, None));
+    let assigned_proto2 = shim2.get_prototype(&mut reg, &ast);
+    assert!(!assigned_proto2.is_unknown_type(&mut reg, &ast));
+    assert_eq!(
+        assigned_proto2.get_reference_name(&reg),
+        Some(JsString::from("null.prototype"))
+    );
+    TypeSubject::assert_type(assigned_proto2.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(event_proto);
+}
+
+// port: FunctionTypeTest#testAnonymousConstructorSynthesizedInstanceHasUnknownPrototype
+#[test]
+fn test_anonymous_constructor_synthesized_instance_has_unknown_prototype() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+    let unk = reg.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
+
+    // 1. Closed resolver: anonymous constructor with synthesized InstanceObjectType resolves
+    // immediately with UNKNOWN_TYPE implicit prototype and materializes its prototype slot.
+    let ctor_closed = FunctionTypeBuilder::new()
+        .for_constructor()
+        .build(&mut reg, &ast);
+    let inst_closed = ctor_closed.get_instance_type(&reg).unwrap();
+    TypeSubject::assert_type(inst_closed.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(unk);
+    assert!(inst_closed.is_unknown_type(&mut reg, &ast));
+    assert!(
+        ctor_closed
+            .get_own_property_names(&reg)
+            .contains(&JsString::from("prototype"))
+    );
+
+    // 2. Open resolver -> close: matches scope resolution behavior.
+    let ctor_open;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        ctor_open = FunctionTypeBuilder::new()
+            .for_constructor()
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+    let inst_open = ctor_open.get_instance_type(&reg).unwrap();
+    TypeSubject::assert_type(inst_open.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(unk);
+    assert!(inst_open.is_unknown_type(&mut reg, &ast));
+    assert!(
+        ctor_open
+            .get_own_property_names(&reg)
+            .contains(&JsString::from("prototype"))
+    );
+}
+
+// port: FunctionTypeTest#testReplacingPrototypeDisassociatesOldPrototypeOwner
+#[test]
+fn test_replacing_prototype_disassociates_old_prototype_owner() {
+    let f = BaseJSTypeTestCase::new();
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(f.error_reporter.clone())),
+        Vec::new(),
+    );
+    let ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("DomEvent")
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    // 1. Default synthesized prototype initially owns DomEvent.prototype.
+    let default_proto = ctor
+        .get_property_type(&mut reg, &ast, "prototype")
+        .to_maybe_object_type(&reg)
+        .unwrap();
+    assert!(default_proto.is_function_prototype_type(&reg));
+    TypeSubject::assert_type(default_proto.get_owner_function(&reg)).is_same_instance_as(ctor);
+    assert_eq!(
+        default_proto.get_reference_name(&reg),
+        Some(JsString::from("DomEvent.prototype"))
+    );
+
+    // 2. First anonymous object literal becomes DomEvent.prototype, disassociating defaultProto.
+    let anon1 = reg.create_anonymous_object_type(&ast, None);
+    assert!(ctor.define_declared_property(&mut reg, &ast, "prototype", anon1, None));
+    assert!(!default_proto.is_function_prototype_type(&reg));
+    assert!(default_proto.get_owner_function(&reg).is_none());
+    assert_eq!(
+        default_proto.get_reference_name(&reg),
+        Some(JsString::from("DomEvent.prototype"))
+    );
+    assert!(anon1.is_function_prototype_type(&reg));
+    assert_eq!(
+        anon1.get_reference_name(&reg),
+        Some(JsString::from("DomEvent.prototype"))
+    );
+
+    // 3. Second anonymous object literal disassociates anon1 and clears its synthesized refName.
+    let anon2 = reg.create_anonymous_object_type(&ast, None);
+    assert!(ctor.define_declared_property(&mut reg, &ast, "prototype", anon2, None));
+    assert!(!anon1.is_function_prototype_type(&reg));
+    assert!(anon1.get_reference_name(&reg).is_none());
+    assert!(anon2.is_function_prototype_type(&reg));
+    assert_eq!(
+        anon2.get_reference_name(&reg),
+        Some(JsString::from("DomEvent.prototype"))
+    );
+
+    // 4. Named prototype ("Bar") set via setPrototype loses owner when replaced while preserving
+    // its explicit class name "Bar".
+    let named_proto = reg.create_object_type(&ast, "Bar", None);
+    assert!(ctor.set_prototype(&mut reg, &ast, Some(named_proto), None));
+    assert!(!anon2.is_function_prototype_type(&reg));
+    assert!(anon2.get_reference_name(&reg).is_none());
+    assert!(named_proto.is_function_prototype_type(&reg));
+    assert_eq!(
+        named_proto.get_reference_name(&reg),
+        Some(JsString::from("Bar"))
+    );
+
+    let anon3 = reg.create_anonymous_object_type(&ast, None);
+    assert!(ctor.define_declared_property(&mut reg, &ast, "prototype", anon3, None));
+    assert!(!named_proto.is_function_prototype_type(&reg));
+    assert_eq!(
+        named_proto.get_reference_name(&reg),
+        Some(JsString::from("Bar"))
+    );
+
+    // 5. Replacing with UNKNOWN_TYPE disassociates anon3.
+    let unk = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+    assert!(ctor.define_declared_property(&mut reg, &ast, "prototype", unk, None));
+    assert!(!anon3.is_function_prototype_type(&reg));
+    assert!(anon3.get_reference_name(&reg).is_none());
+}
+
+// port: FunctionTypeTest#testResolveResolvesFunctionImplicitPrototype
+#[test]
+fn test_resolve_resolves_function_implicit_prototype() {
+    let f = BaseJSTypeTestCase::new();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let class_node = ast.new_node(Token::CLASS);
+    let mut reg = JSTypeRegistry::new(&mut ast, Box::new(error_reporter.clone()), Vec::new());
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let fwd_hovercard;
+    let fwd_chart_behavior;
+    let fwd_placer;
+    let hovercard_ctor;
+    let qmark_ctor;
+    let sub_fn;
+    let hovercard_inst;
+    let cb_inst;
+    let placer_inst;
+    let super_base_inst;
+    let set_placer_ret;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        // 1. Forward reference to Hovercard queued before Hovercard itself.
+        fwd_hovercard = reg.create_named_type(
+            &ast,
+            Some(empty_scope.clone()),
+            "Hovercard",
+            "builder.js",
+            1,
+            0,
+        );
+
+        // 2. ES6 class Hovercard implementing ChartBehavior, with
+        // Hovercard.prototype.constructor = qmarkCtor (whose implicitPrototype is Hovercard ctor)
+        // and Hovercard.prototype.setPlacer(): (null|!Hovercard|!HovercardPlacer).
+        fwd_chart_behavior = reg.create_named_type(
+            &ast,
+            Some(empty_scope.clone()),
+            "ChartBehavior",
+            "hovercard.js",
+            1,
+            0,
+        );
+        fwd_placer = reg.create_named_type(
+            &ast,
+            Some(empty_scope.clone()),
+            "HovercardPlacer",
+            "hovercard.js",
+            2,
+            0,
+        );
+
+        hovercard_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Hovercard")
+            .with_source_node(Some(class_node))
+            .build(&mut reg, &ast);
+        hovercard_inst = hovercard_ctor.get_instance_type(&reg).unwrap();
+        reg.declare_type(&ast, None, "Hovercard", hovercard_inst);
+        hovercard_ctor.set_implemented_interfaces(&mut reg, &ast, vec![fwd_chart_behavior]);
+
+        qmark_ctor = hovercard_ctor.forget_parameter_and_return_types(&mut reg, &ast);
+        let hovercard_proto = hovercard_ctor.get_prototype(&mut reg, &ast);
+        assert!(hovercard_proto.define_declared_property(
+            &mut reg,
+            &ast,
+            "constructor",
+            qmark_ctor,
+            None,
+        ));
+
+        let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+        let mut ub = UnionTypeBuilder::new();
+        ub.add_alternate(&mut reg, &ast, null_type);
+        ub.add_alternate(&mut reg, &ast, hovercard_inst);
+        ub.add_alternate(&mut reg, &ast, fwd_placer);
+        set_placer_ret = ub.build(&mut reg, &ast);
+        let set_placer_fn = FunctionTypeBuilder::new()
+            .with_return_type(set_placer_ret)
+            .build(&mut reg, &ast);
+        assert!(hovercard_proto.define_declared_property(
+            &mut reg,
+            &ast,
+            "setPlacer",
+            set_placer_fn,
+            None,
+        ));
+
+        // 3. FunctionType with an unresolved NamedType implicitPrototype resolves to the target type.
+        let fwd_super_base =
+            reg.create_named_type(&ast, Some(empty_scope), "SuperBase", "sub.js", 1, 0);
+        sub_fn = FunctionTypeBuilder::new()
+            .with_name("subFn")
+            .build(&mut reg, &ast);
+        PrototypeObjectType::set_implicit_prototype(sub_fn, &mut reg, Some(fwd_super_base));
+        TypeSubject::assert_type(sub_fn.get_implicit_prototype(&mut reg, &ast))
+            .is_same_instance_as(fwd_super_base);
+        assert!(!fwd_super_base.is_resolved(&reg));
+
+        // 4. ChartBehavior, HovercardPlacer, and SuperBase declared after forward references.
+        let cb_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("ChartBehavior")
+            .build(&mut reg, &ast);
+        cb_inst = cb_ctor.get_instance_type(&reg).unwrap();
+        reg.declare_type(&ast, None, "ChartBehavior", cb_inst);
+
+        let placer_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("HovercardPlacer")
+            .build(&mut reg, &ast);
+        placer_inst = placer_ctor.get_instance_type(&reg).unwrap();
+        reg.declare_type(&ast, None, "HovercardPlacer", placer_inst);
+
+        let super_base_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("SuperBase")
+            .build(&mut reg, &ast);
+        super_base_inst = super_base_ctor.get_instance_type(&reg).unwrap();
+        reg.declare_type(&ast, None, "SuperBase", super_base_inst);
+        closer.close(&mut reg, &ast);
+    }
+
+    TypeSubject::assert_type(sub_fn.resolve_with_reporter(&mut reg, &ast, &mut error_reporter))
+        .is_same_instance_as(sub_fn);
+    TypeSubject::assert_type(sub_fn.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(super_base_inst);
+    TypeSubject::assert_type(qmark_ctor.get_implicit_prototype(&mut reg, &ast))
+        .is_same_instance_as(hovercard_ctor);
+    TypeSubject::assert_type(fwd_hovercard.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(hovercard_inst);
+    TypeSubject::assert_type(fwd_chart_behavior.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(cb_inst);
+    let impl_ifaces = hovercard_ctor.get_implemented_interfaces(&mut reg, &ast);
+    assert_eq!(impl_ifaces.len(), 1);
+    assert!(impl_ifaces[0].equals(&mut reg, &ast, cb_inst));
+
+    let resolved_ret = set_placer_ret.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    assert!(resolved_ret.is_union_type(&reg));
+    let alts = resolved_ret
+        .to_maybe_union_type(&reg)
+        .unwrap()
+        .get_alternates(&mut reg, &ast);
+    let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+    assert_eq!(alts.len(), 3);
+    assert!(alts.iter().any(|&t| t.equals(&mut reg, &ast, null_type)));
+    assert!(
+        alts.iter()
+            .any(|&t| t.equals(&mut reg, &ast, hovercard_inst))
+    );
+    assert!(alts.iter().any(|&t| t.equals(&mut reg, &ast, fwd_placer)));
+    TypeSubject::assert_type(fwd_placer.resolve_with_reporter(&mut reg, &ast, &mut error_reporter))
+        .is_same_instance_as(placer_inst);
 }

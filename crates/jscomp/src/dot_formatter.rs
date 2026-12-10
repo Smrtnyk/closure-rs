@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/DotFormatter.java.
 
 use crate::graph::{
@@ -209,12 +209,17 @@ impl<'a> DotFormatter<'a> {
         {
             self.builder.push_str(&Self::get_node_label(compiler, n));
         }
-        if let Some(ty) = n.get_jstype(compiler) {
+        if n.has_jstype(compiler) {
             self.builder.push_str(" : ");
             // type.toString(): the type belongs to the compiler's registry.
+            let ty = n.get_jstype(compiler).unwrap();
             let (registry, ast) = compiler.get_type_registry_field_and_ast();
             let registry = registry.expect("a node with a JSType has a type registry");
             self.builder.push_str(&ty.to_string(registry, ast));
+        } else if n.has_color(compiler) {
+            self.builder.push_str(" : ");
+            self.builder
+                .push_str(&n.get_color_ref(compiler).unwrap().to_string());
         }
         if self.print_annotations && self.cfg.is_some_and(|cfg| cfg.has_node(&Some(n))) {
             self.append_annotation(compiler, n);

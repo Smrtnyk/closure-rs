@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/FunctionToBlockMutatorTest.java.
 
 //! Port of `FunctionToBlockMutatorTest.java`.
@@ -32,7 +32,10 @@ use closure_jscomp::{
     validity_check::VerifyConstants,
 };
 use closure_rhino::{
-    check_state, js_string::JsString, node::NodeId, testing::node_subject::assert_node,
+    check_state,
+    js_string::JsString,
+    node::{NodeId, Prop},
+    testing::node_subject::assert_node,
 };
 use std::sync::Arc;
 
@@ -63,6 +66,20 @@ impl FunctionToBlockMutatorTest {
         fn_name: &str,
         result_name: Option<&str>,
     ) {
+        self.helper_mutate_with_validator(code, expected_result, fn_name, result_name, |_, _| {});
+    }
+
+    // port: FunctionToBlockMutatorTest#helperMutate(String,String,String,String,Consumer)
+    fn helper_mutate_with_validator<F>(
+        &self,
+        code: &str,
+        expected_result: &str,
+        fn_name: &str,
+        result_name: Option<&str>,
+        mut result_validator: F,
+    ) where
+        F: FnMut(&Compiler, NodeId) + 'static,
+    {
         let mut compiler = Compiler::new();
         compiler.init_compiler_options_if_testing();
         let mutator =
@@ -124,6 +141,7 @@ impl FunctionToBlockMutatorTest {
             validate_source_info(t.get_compiler(), result);
             // Rust-only: no usingSerializer(compiler::toSource) (it only formats a failure).
             assert_node(result).is_equal_to(t, expected);
+            result_validator(t.get_compiler(), result);
 
             n.replace_with(t, result);
             VerifyConstants::new(t.get_compiler(), false).process(t.get_compiler(), externs, js);
@@ -138,6 +156,57 @@ impl FunctionToBlockMutatorTest {
 
         let mut test = TestCallback::new(callname, Box::new(tester));
         NodeTraversal::traverse(&mut compiler, script, &mut test);
+    }
+
+    // TODO(b/589806200): Remove once FunctionToBlockMutator / MakeDeclaredNamesUnique preserve
+    // IS_CONSTANT_NAME on immutable bindings and rewritten const function declarations.
+    // port: FunctionToBlockMutatorTest#assertHelperMutateThrows
+    fn assert_helper_mutate_throws(
+        &self,
+        input: &str,
+        expected: &str,
+        fn_name: &str,
+        result_name: Option<&str>,
+        error: &str,
+    ) {
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.helper_mutate(input, expected, fn_name, result_name)
+        }))
+        .expect_err("expected RuntimeException");
+        let message = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains(error), "{message}");
+    }
+}
+
+// port: FunctionToBlockMutatorTest#assertConstantNameFlag
+fn assert_constant_name_flag(compiler: &Compiler, root: NodeId, name: &str, expected_const: bool) {
+    let mut matches = Vec::new();
+    collect_name_nodes(compiler, root, name, &mut matches);
+    assert!(
+        !matches.is_empty(),
+        "expected at least one match for {name}"
+    );
+    for match_node in matches {
+        assert_eq!(
+            match_node.get_boolean_prop(compiler, Prop::IS_CONSTANT_NAME),
+            expected_const
+        );
+    }
+}
+
+// port: FunctionToBlockMutatorTest#collectNameNodes
+fn collect_name_nodes(compiler: &Compiler, n: NodeId, name: &str, out: &mut Vec<NodeId>) {
+    if n.is_name(compiler) && n.get_string_ref(compiler) == name {
+        out.push(n);
+    }
+    let mut c = n.get_first_child(compiler);
+    while let Some(child) = c {
+        collect_name_nodes(compiler, child, name, out);
+        c = child.get_next(compiler);
     }
 }
 
@@ -430,6 +499,199 @@ fn test_mutate_call_in_loop_vars1() {
     // TODO(johnlenz): update this test to look for the const annotation.
     t.is_call_in_loop = true;
     t.helper_mutate(src, "{var B$jscomp$inline_1 = bar(); 1;}", "foo", None);
+}
+
+// port: FunctionToBlockMutatorTest#testMutateCallInLoopConst
+#[test]
+fn test_mutate_call_in_loop_const() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = true;
+    // TODO(b/589806200): Inlining `const` into a loop currently strips IS_CONSTANT_NAME.
+    t.assert_helper_mutate_throws(
+        r#"function foo(a) {
+  const v = bar(a);
+  return v;
+}
+for (let i = 0; i < 10; i++) {
+  foo(i);
+}
+"#,
+        "{const v$jscomp$inline_1 = bar(i); v$jscomp$inline_1;}",
+        "foo",
+        None,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: FunctionToBlockMutatorTest#testMutateCallInLoopConstDestructuring
+#[test]
+fn test_mutate_call_in_loop_const_destructuring() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = true;
+    // TODO(b/589806200): Inlining destructuring `const` into a loop currently strips
+    // IS_CONSTANT_NAME.
+    t.assert_helper_mutate_throws(
+        r#"function foo(obj) {
+  const {a, b} = obj;
+  return a + b;
+}
+for (let i = 0; i < 10; i++) {
+  foo(items[i]);
+}
+"#,
+        r#"{
+  const {a: a$jscomp$inline_1, b: b$jscomp$inline_2} = items[i];
+  a$jscomp$inline_1 + b$jscomp$inline_2;
+}
+"#,
+        "foo",
+        None,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: FunctionToBlockMutatorTest#testMutateCallInLoopNamedFunctionExpression
+#[test]
+fn test_mutate_call_in_loop_named_function_expression() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = true;
+    // TODO(b/589806200): Inlining a named function expression into a loop currently strips
+    // IS_CONSTANT_NAME from its self-binding.
+    t.assert_helper_mutate_throws(
+        r#"function foo() {
+  var f = function self() { return self; };
+  return f;
+}
+for (let i = 0; i < 10; i++) {
+  foo();
+}
+"#,
+        r#"{
+  var f$jscomp$inline_0 = function self$jscomp$inline_1() {
+    return self$jscomp$inline_1;
+  };
+  f$jscomp$inline_0;
+}
+"#,
+        "foo",
+        None,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: FunctionToBlockMutatorTest#testMutateCallInLoopForOfConst
+#[test]
+fn test_mutate_call_in_loop_for_of_const() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = true;
+    // TODO(b/589806200): Inlining `for (const ... of ...)` into a loop currently strips
+    // IS_CONSTANT_NAME.
+    t.assert_helper_mutate_throws(
+        r#"function foo(arr) {
+  let sum = 0;
+  for (const x of arr) {
+    sum += x;
+  }
+  return sum;
+}
+for (let i = 0; i < 10; i++) {
+  foo(items[i]);
+}
+"#,
+        r#"{
+  let sum$jscomp$inline_1 = 0;
+  for (const x$jscomp$inline_2 of items[i]) {
+    sum$jscomp$inline_1 = sum$jscomp$inline_1 + x$jscomp$inline_2;
+  }
+  sum$jscomp$inline_1;
+}
+"#,
+        "foo",
+        None,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: FunctionToBlockMutatorTest#testMutateConstFunctionDeclarationPreservesIsConstantName
+#[test]
+fn test_mutate_const_function_declaration_preserves_is_constant_name() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = false;
+    // TODO(b/589806200): rewriteFunctionDeclarations leaves IS_CONSTANT_NAME off the synthesized
+    // `var` name, causing inconsistent constness between declaration and reference.
+    t.assert_helper_mutate_throws(
+        r#"function foo() {
+  /** @const */
+  function g() {}
+  return g();
+}
+foo();
+"#,
+        r#"{
+  var g$jscomp$inline_0 = function() {};
+  g$jscomp$inline_0();
+}
+"#,
+        "foo",
+        None,
+        "The name g$jscomp$inline_0 is not consistently annotated as constant.",
+    );
+}
+
+// port: FunctionToBlockMutatorTest#testMutateCallInLoopFinalFunctionDeclaration
+#[test]
+fn test_mutate_call_in_loop_final_function_declaration() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = true;
+    // TODO(b/589806200): Inlining a `@final` function declaration into a loop currently strips
+    // IS_CONSTANT_NAME from both the declaration and its references.
+    t.helper_mutate_with_validator(
+        r#"function foo() {
+  /** @final */
+  function g() {}
+  return g();
+}
+for (let i = 0; i < 10; i++) {
+  foo();
+}
+"#,
+        r#"{
+  var g$jscomp$inline_0 = function() {};
+  g$jscomp$inline_0();
+}
+"#,
+        "foo",
+        None,
+        |compiler, result| assert_constant_name_flag(compiler, result, "g$jscomp$inline_0", false),
+    );
+}
+
+// port: FunctionToBlockMutatorTest#testMutateCallInLoopFinalVar
+#[test]
+fn test_mutate_call_in_loop_final_var() {
+    let mut t = FunctionToBlockMutatorTest::set_up();
+    t.is_call_in_loop = true;
+    // TODO(b/589806200): Inlining a `@final` var declaration into a loop currently strips
+    // IS_CONSTANT_NAME from both the declaration and its references.
+    t.helper_mutate_with_validator(
+        r#"function foo() {
+  /** @final */
+  var C = function() {};
+  return C;
+}
+for (let i = 0; i < 10; i++) {
+  foo();
+}
+"#,
+        r#"{
+  var C$jscomp$inline_0 = function() {};
+  C$jscomp$inline_0;
+}
+"#,
+        "foo",
+        None,
+        |compiler, result| assert_constant_name_flag(compiler, result, "C$jscomp$inline_0", false),
+    );
 }
 
 // port: FunctionToBlockMutatorTest#testMutateFunctionDefinition

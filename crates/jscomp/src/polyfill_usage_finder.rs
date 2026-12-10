@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/PolyfillUsageFinder.java.
 
 //! Detects all potential usages of polyfilled classes or methods. Port of
@@ -1202,7 +1202,11 @@ impl PolyfillUsageFinder {
         if self.registry.is_none() {
             return false;
         }
-        let Some(receiver_color) = get_prop_node.get_first_child(ast).unwrap().get_color(ast)
+        let receiver_node = get_prop_node.get_first_child(ast).unwrap();
+        let Some(receiver_color) = receiver_node
+            .has_color(ast)
+            .then(|| receiver_node.get_color(ast))
+            .flatten()
         else {
             return false;
         };
@@ -1775,14 +1779,15 @@ impl<'a> FastGuardedScanner<'a> {
         if !self.is_guarded(methods.guard_id) {
             let property_name = get_prop_node.get_string(ast);
             for polyfill in &methods.definitions {
+                let receiver_node = get_prop_node.get_first_child(ast).unwrap();
                 if self.disambiguate_properties
                     && polyfill.is_iterator_prototype
                     && let Some(registry) = self.registry
-                    && let Some(receiver_color) =
-                        get_prop_node.get_first_child(ast).unwrap().get_color(ast)
+                    && receiver_node.has_color(ast)
+                    && let Some(receiver_color) = receiver_node.get_color_ref(ast)
                     && is_disjoint_from_iterator_color_cached(
                         registry,
-                        &receiver_color,
+                        receiver_color,
                         &mut self.iterator_disjoint_cache,
                         &mut self.seen_colors,
                     )

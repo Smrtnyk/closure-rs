@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/ValidityCheck.java.
 
@@ -23,7 +23,7 @@
 //! port/var-checks completed the module around it.
 use crate::{
     abstract_compiler::AbstractCompiler,
-    ast_validator::AstValidator,
+    ast_validator::{AstValidator, TypeInfoValidation},
     code_change_handler::CodeChangeHandler,
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
@@ -52,24 +52,44 @@ pub static EXTERN_PROPERTIES_CHANGED: DiagnosticType = DiagnosticType::error(
 /// A compiler pass that verifies the structure of the AST conforms to a number of invariants.
 /// Because this can add a lot of overhead, we only run this in development mode.
 pub struct ValidityCheck {
-    ast_validator: AstValidator<'static>,
+    check_type_information: bool,
 }
 
 impl ValidityCheck {
-    // port: ValidityCheck#ValidityCheck
+    // port: ValidityCheck#ValidityCheck(AbstractCompiler)
     pub fn new(compiler: &AbstractCompiler) -> Self {
+        Self::new_with_type_information(compiler, /* checkTypeInformation= */ false)
+    }
+
+    // port: ValidityCheck#ValidityCheck(AbstractCompiler,boolean)
+    pub fn new_with_type_information(
+        _compiler: &AbstractCompiler,
+        check_type_information: bool,
+    ) -> Self {
         // Java also keeps compiler.getChangeTracker() in a field; the Rust pass reads it from the
         // compiler where it is used (DESIGN 6: a pass never stores the compiler).
         Self {
-            ast_validator: AstValidator::new(compiler),
+            check_type_information,
         }
     }
 
-    /// Check that the AST is structurally accurate.
+    /// Check that the AST is structurally accurate and satisfies active phase type/feature checks.
     // port: ValidityCheck#checkAst
     fn check_ast(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
-        self.ast_validator.validate_code_root(compiler, externs);
-        self.ast_validator.validate_code_root(compiler, root);
+        let mut ast_validator = AstValidator::new_with_script_features(
+            compiler,
+            /* validateScriptFeatures= */
+            !compiler.has_halting_errors() && !compiler.has_finished_transpilation(),
+        );
+        if self.check_type_information && !compiler.has_halting_errors() {
+            if compiler.has_optimization_colors() {
+                ast_validator.set_type_validation_mode(TypeInfoValidation::COLOR);
+            } else if compiler.has_type_checking_run() && compiler.has_js_type_registry() {
+                ast_validator.set_type_validation_mode(TypeInfoValidation::JSTYPE);
+            }
+        }
+        ast_validator.validate_code_root(compiler, externs);
+        ast_validator.validate_code_root(compiler, root);
     }
 
     // port: ValidityCheck#checkVars
@@ -200,7 +220,19 @@ impl Callback for VerifyConstants {
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         if n.is_name(t) {
             let name = n.get_string(t);
-            if n.get_string_ref(t).is_empty() {
+            if name.is_empty() || NodeUtil::is_nonlocal_module_export_name(t, n) {
+                return;
+            }
+            // In transpile-only mode, Compiler.initOptions forces RuntimeLibraryMode.NO_OP so
+            // `/** @const */ var $jscomp` from js/base.js is not injected. Pre-normalization passes
+            // (e.g. Es6RewriteModulesToCommonJsModules) emit `$jscomp` with IS_CONSTANT_NAME ==
+            // false while post-normalization AstFactory.createJscomp() sets IS_CONSTANT_NAME ==
+            // true.
+            if name == "$jscomp"
+                && t.get_compiler()
+                    .get_options()
+                    .get_skip_non_transpilation_passes()
+            {
                 return;
             }
 

@@ -25,7 +25,8 @@
           "useDefaultRenamer",
           "invert",
           "removeConst",
-          "assertOnChange"
+          "assertOnChange",
+          "localNamePrefix"
         ],
         "args": [
           {

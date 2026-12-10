@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/CodingConvention.java.
 
 // Preserve the Java nested condition flow.
@@ -414,16 +414,17 @@ impl AssertionFunctionLookup {
         reg: Option<&JSTypeRegistry>,
         callee: NodeId,
     ) -> Option<&AssertionFunctionSpec> {
-        if let Some(fn_type) = callee
-            .get_jstype(ast)
-            .and_then(|t| t.to_maybe_function_type(reg.expect("a JSType without a JSTypeRegistry")))
-        {
-            if let Some(primitive) = fn_type.get_closure_primitive(reg.unwrap()) {
-                if let Some(spec) = self
-                    .internal
-                    .get(&AssertionFunctionId::ClosurePrimitive(primitive))
-                {
-                    return Some(spec);
+        if callee.has_jstype(ast) {
+            if let Some(fn_type) = callee.get_jstype(ast).and_then(|t| {
+                t.to_maybe_function_type(reg.expect("a JSType without a JSTypeRegistry"))
+            }) {
+                if let Some(primitive) = fn_type.get_closure_primitive(reg.unwrap()) {
+                    if let Some(spec) = self
+                        .internal
+                        .get(&AssertionFunctionId::ClosurePrimitive(primitive))
+                    {
+                        return Some(spec);
+                    }
                 }
             }
         }

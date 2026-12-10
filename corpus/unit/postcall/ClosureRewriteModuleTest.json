@@ -17,6 +17,14 @@
    "fragment": "corpus/unit/rust_unit_tests/ClosureRewriteModuleTest.md",
    "category": "jstype",
    "note": "Source lines 4116-4151 (1 record)."
+  },
+  {
+   "method": "testGoogRequireDynamic_promiseAll_await_typeAndSourceInfoOfExports",
+   "status": "rust_unit_test",
+   "category": "jstype",
+   "reason": "after testGoogRequireDynamic() asserts on the module$exports$a$b$c NAME node in the second script: hasOriginalName('a.b.c'), hasJSTypeThat().toStringIsEqualTo('{Foo: (typeof a.b.c.Foo)}') (a JSType object attached to the node), and hasEqualSourceInfoTo(importHandlerCall); the AST comparison ignores JSTypes, originalName and source positions, and the record's postCall holds no node types or positions",
+   "fragment": "corpus/unit/rust_unit_tests/ClosureRewriteModuleTest.md",
+   "note": "Source lines 1967-1998 (1 record; v20261208)."
   }
  ]
 }

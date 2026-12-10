@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/CheckClosureImports.java.
 
 //! Port of `CheckClosureImports.java`: checks all goog.requires, goog.module.gets,
@@ -124,7 +124,7 @@ pub static ONE_CLOSURE_IMPORT_PER_DECLARATION: DiagnosticType = DiagnosticType::
 );
 
 // port: CheckClosureImports#DESTRUCTURING_DEFAULT_PROVIDE
-pub static DESTRUCTURING_DEFAULT_PROVIDE: DiagnosticType = DiagnosticType::disabled(
+pub static DESTRUCTURING_DEFAULT_PROVIDE: DiagnosticType = DiagnosticType::warning(
     "JSC_DESTRUCTURING_DEFAULT_PROVIDE",
     "Destructuring {0} should not be used on default-style namespace \"{1}\". Please import the namespace directly: const {2} = {0}(''{1}'');",
 );

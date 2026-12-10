@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AbstractCommandLineRunner.java,
 //   src/com/google/javascript/jscomp/CommandLineRunner.java.
 
@@ -181,8 +181,6 @@ pub struct Flags {
 
     pub polymer_version: Option<i32>,
 
-    pub chrome_pass: bool,
-
     pub j2cl_pass_mode: String,
 
     pub remove_j2c_l_asserts: bool,
@@ -340,7 +338,6 @@ impl Default for Flags {
             process_closure_primitives: true,
             angular_pass: false,
             polymer_version: None,
-            chrome_pass: false,
             j2cl_pass_mode: "AUTO".into(),
             remove_j2c_l_asserts: true,
             output_manifest: "".into(),
@@ -1227,20 +1224,6 @@ pub static OPTIONS: &[NamedOptionDef] = &[
         depends: &[],
         forbids: &[],
         handler: HandlerKind::Int,
-        multi_valued: false,
-    },
-    NamedOptionDef {
-        index: 59,
-        name: "--chrome_pass",
-        aliases: &[],
-        usage: "Enable Chrome-specific options for handling cr.* functions.",
-        meta_var: "",
-        hidden: true,
-        required: false,
-        help: false,
-        depends: &[],
-        forbids: &[],
-        handler: HandlerKind::ClosureBoolean,
         multi_valued: false,
     },
     NamedOptionDef {
@@ -2209,9 +2192,6 @@ impl Flags {
             58 => {
                 self.polymer_version = Some(value.into_int());
             }
-            59 => {
-                self.chrome_pass = value.into_bool();
-            }
             60 => {
                 self.j2cl_pass_mode = value.into_string();
             }
@@ -2427,7 +2407,6 @@ impl Flags {
             56 => Some(self.process_closure_primitives.to_string()),
             57 => Some(self.angular_pass.to_string()),
             58 => self.polymer_version.as_ref().map(ToString::to_string),
-            59 => Some(self.chrome_pass.to_string()),
             60 => Some(self.j2cl_pass_mode.to_string()),
             61 => Some(self.remove_j2c_l_asserts.to_string()),
             62 => Some(self.output_manifest.to_string()),
@@ -2491,7 +2470,6 @@ use crate::args4j::{
     cmd_line_parser::CmdLineParser,
     spi::{parameters::Parameters, setter::Setter},
 };
-use crate::stand_in::chrome_coding_convention::ChromeCodingConvention;
 use closure_jscomp::compiler::Compiler;
 use closure_jscomp::deps::module_loader::ModuleLoader;
 use closure_jscomp::transpile::base_transpiler::{
@@ -3159,8 +3137,6 @@ impl CommandLineRunner {
         }
         let convention: Arc<dyn CodingConvention> = if self.flags.third_party {
             CodingConventions::get_default()
-        } else if self.flags.chrome_pass {
-            Arc::new(ChromeCodingConvention::new())
         } else {
             Arc::new(ClosureCodingConvention::new())
         };
@@ -3980,7 +3956,6 @@ impl CommandLineRunner {
         options.set_closure_pass(flags.process_closure_primitives);
         options.set_angular_pass(flags.angular_pass);
         options.set_polymer_version(flags.polymer_version);
-        options.set_chrome_pass(flags.chrome_pass);
         if !flags.j2cl_pass_mode.is_empty() {
             if let Some(mode) = J2clPassMode::value_of(&flags.j2cl_pass_mode.to_ascii_uppercase()) {
                 options.set_j2cl_pass(mode);

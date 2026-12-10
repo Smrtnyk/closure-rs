@@ -46,8 +46,8 @@ Pairs: every case of `corpus/d2/cases.jsonl` (the final corpus) x
   on timeout the whole process group is killed;
 - the out_dir is created empty before the run and removed afterwards;
 - compared with `corpus-cache/d2/_golden/$REF_GOLDEN_TAG/<case>/<profile>.json` (`ref-<first 8
-  hex digits of the reference jar's sha256>`: `ref-241c57c4` for `v20261201`; the store of
-  every older reference, such as `ref-63bfd32d`, stays next to it; `run` prints the reference,
+  hex digits of the reference jar's sha256>`: `ref-2e586bbf` for `v20261208`; the store of
+  every older reference, such as `ref-241c57c4`, stays next to it; `run` prints the reference,
   `$CLOSURE_RS_REF` or the registry's default, and warns while the registry lists a newer one,
   as during a sync before `switch-default`), **byte for byte,
   no normalization**: exit code, stdout, stderr, the set of files in the out_dir and each

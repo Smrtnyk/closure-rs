@@ -39,6 +39,7 @@ BigUint64Array.prototype.toReversed es_next es5 es6/typedarray/toreversed
 BigUint64Array.prototype.toSorted es_next es5 es6/typedarray/tosorted
 BigUint64Array.prototype.with es_next es5 es6/typedarray/with
 DisposableStack es_next es5 es6/disposable_stack
+Error.isError es_next es3 es6/error/iserror
 Float32Array.prototype.at es_next es5 es6/typedarray/at
 Float32Array.prototype.copyWithin es6 es5 es6/typedarray/copywithin
 Float32Array.prototype.fill es6 es5 es6/typedarray/fill
@@ -96,6 +97,8 @@ Iterator.prototype.take es_next es3 es6/iterator/take
 Iterator.prototype.toArray es_next es3 es6/iterator/toarray
 Map es6 es3 es6/map
 Map.groupBy es_next es3 es6/map
+Map.prototype.getOrInsert es_next es3 es6/map_upsert
+Map.prototype.getOrInsertComputed es_next es3 es6/map_upsert
 Math.acosh es6 es3 es6/math/acosh
 Math.asinh es6 es3 es6/math/asinh
 Math.atanh es6 es3 es6/math/atanh
@@ -103,6 +106,7 @@ Math.cbrt es6 es3 es6/math/cbrt
 Math.clz32 es6 es3 es6/math/clz32
 Math.cosh es6 es3 es6/math/cosh
 Math.expm1 es6 es3 es6/math/expm1
+Math.f16round es_next es3 es6/math/f16round
 Math.fround es6 es3 es6/math/fround
 Math.hypot es6 es3 es6/math/hypot
 Math.imul es6 es3 es6/math/imul
@@ -111,6 +115,7 @@ Math.log1p es6 es3 es6/math/log1p
 Math.log2 es6 es3 es6/math/log2
 Math.sign es6 es3 es6/math/sign
 Math.sinh es6 es3 es6/math/sinh
+Math.sumPrecise es_next es3 es6/math/sumprecise
 Math.tanh es6 es3 es6/math/tanh
 Math.trunc es6 es3 es6/math/trunc
 Number.EPSILON es6 es3 es6/number/constants
@@ -152,6 +157,7 @@ Reflect.ownKeys es6 es5 es6/reflect/ownkeys
 Reflect.preventExtensions es6 es3 es6/reflect/preventextensions
 Reflect.set es6 es5 es6/reflect/set
 Reflect.setPrototypeOf es6 es5 es6/reflect/setprototypeof
+RegExp.escape es_next es3 es6/regexp/escape
 Set es6 es3 es6/set
 Set.prototype.difference es_next es6 es6/set_extensions
 Set.prototype.intersection es_next es6 es6/set_extensions
@@ -202,11 +208,17 @@ Uint32Array.prototype.findLastIndex es_next es5 es6/typedarray/findlastindex
 Uint32Array.prototype.toReversed es_next es5 es6/typedarray/toreversed
 Uint32Array.prototype.toSorted es_next es5 es6/typedarray/tosorted
 Uint32Array.prototype.with es_next es5 es6/typedarray/with
+Uint8Array.fromBase64 es_next es5 es6/typedarray/frombase64
+Uint8Array.fromHex es_next es5 es6/typedarray/fromhex
 Uint8Array.prototype.at es_next es5 es6/typedarray/at
 Uint8Array.prototype.copyWithin es6 es5 es6/typedarray/copywithin
 Uint8Array.prototype.fill es6 es5 es6/typedarray/fill
 Uint8Array.prototype.findLast es_next es5 es6/typedarray/findlast
 Uint8Array.prototype.findLastIndex es_next es5 es6/typedarray/findlastindex
+Uint8Array.prototype.setFromBase64 es_next es5 es6/typedarray/setfrombase64
+Uint8Array.prototype.setFromHex es_next es5 es6/typedarray/setfromhex
+Uint8Array.prototype.toBase64 es_next es5 es6/typedarray/tobase64
+Uint8Array.prototype.toHex es_next es5 es6/typedarray/tohex
 Uint8Array.prototype.toReversed es_next es5 es6/typedarray/toreversed
 Uint8Array.prototype.toSorted es_next es5 es6/typedarray/tosorted
 Uint8Array.prototype.with es_next es5 es6/typedarray/with
@@ -219,4 +231,6 @@ Uint8ClampedArray.prototype.toReversed es_next es5 es6/typedarray/toreversed
 Uint8ClampedArray.prototype.toSorted es_next es5 es6/typedarray/tosorted
 Uint8ClampedArray.prototype.with es_next es5 es6/typedarray/with
 WeakMap es6 es3 es6/weakmap
+WeakMap.prototype.getOrInsert es_next es3 es6/map_upsert
+WeakMap.prototype.getOrInsertComputed es_next es3 es6/map_upsert
 WeakSet es6 es3 es6/weakset

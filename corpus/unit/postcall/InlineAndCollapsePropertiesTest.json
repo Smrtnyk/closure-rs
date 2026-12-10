@@ -20,46 +20,6 @@
    "reason": "asserts source file name, line and column (lineno/charno) of the output AST nodes after collapsing; source positions are not recorded by any postCall key, test field or postcondition (no source map is generated in this test) and the AST comparison ignores them",
    "fragment": "corpus/unit/rust_unit_tests/InlineAndCollapsePropertiesTest.md",
    "category": "node-identity"
-  },
-  {
-   "method": "testCollapsedDeclarationsWithOptimizationColorsAndTypeValidation",
-   "status": "captured",
-   "via": [
-    "outcome"
-   ],
-   "note": "Source lines 4846-4904 (1 record, api testInternal; record 234; 89e9466). With enableTypeCheck, replaceTypesWithColors and enableTypeInfoValidation, assertThrows(IllegalStateException) around test(...) and then hasMessageThat().contains(\"Color information missing\"): the record's outcome is that exception (class java.lang.IllegalStateException, assertion false, the AstValidator message), which replay compares status, class and message exactly."
-  },
-  {
-   "method": "testDestructuringWithOptimizationColorsAndTypeValidation",
-   "status": "captured",
-   "via": [
-    "outcome"
-   ],
-   "note": "Source lines 4727-4770 (1 record, api testInternal; record 207; 89e9466). With enableTypeCheck, replaceTypesWithColors and enableTypeInfoValidation, assertThrows(IllegalStateException) around test(...) and then hasMessageThat().contains(\"Color information missing\"): the record's outcome is that exception (class java.lang.IllegalStateException, assertion false, the AstValidator message), which replay compares status, class and message exactly."
-  },
-  {
-   "method": "testInlineAliasNullificationWithOptimizationColorsAndTypeValidation",
-   "status": "captured",
-   "via": [
-    "outcome"
-   ],
-   "note": "Source lines 4804-4844 (1 record, api testInternal; record 55; 89e9466). With enableTypeCheck, replaceTypesWithColors and enableTypeInfoValidation, assertThrows(IllegalStateException) around test(...) and then hasMessageThat().contains(\"Color information missing\"): the record's outcome is that exception (class java.lang.IllegalStateException, assertion false, the AstValidator message), which replay compares status, class and message exactly."
-  },
-  {
-   "method": "testMoveDeclarationIntoHigherChunkWithOptimizationColorsAndTypeValidation",
-   "status": "captured",
-   "via": [
-    "outcome"
-   ],
-   "note": "Source lines 4906-4948 (1 record, api testInternal; record 250; 89e9466). With enableTypeCheck, replaceTypesWithColors and enableTypeInfoValidation, assertThrows(IllegalStateException) around test(...) and then hasMessageThat().contains(\"Color information missing\"): the record's outcome is that exception (class java.lang.IllegalStateException, assertion false, the AstValidator message), which replay compares status, class and message exactly."
-  },
-  {
-   "method": "testSimpleDestructuringAliasMultiKeyGetPropWithOptimizationColorsAndTypeValidation",
-   "status": "captured",
-   "via": [
-    "outcome"
-   ],
-   "note": "Source lines 4772-4802 (1 record, api testInternal; record 53; 89e9466). With enableTypeCheck, replaceTypesWithColors and enableTypeInfoValidation, assertThrows(IllegalStateException) around test(...) and then hasMessageThat().contains(\"Color information missing\"): the record's outcome is that exception (class java.lang.IllegalStateException, assertion false, the AstValidator message), which replay compares status, class and message exactly."
   }
  ]
 }

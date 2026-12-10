@@ -38,7 +38,7 @@
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayDsl.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayMain.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/CompilerOptions.java,
 //   src/com/google/javascript/jscomp/JSError.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
@@ -577,30 +577,30 @@ fn dsl_evaluation_order_class_map_and_field_assignment() {
 #[test]
 fn real_tsv_distinguishes_unported_signatures_from_resolution_errors() {
     let registry = Registry::load(&corpus::corpus_unit_dir()).unwrap();
-    // ChromePass is not ported (out of scope, docs/PORTING.md §2); AliasStrings,
+    // PolymerPass is not ported (out of scope, docs/PORTING.md §2); AliasStrings,
     // the earlier example, is ported.
     let resolution = registry
         .resolve(
-            "ChromePassTest",
-            "com.google.javascript.jscomp.ChromePass",
+            "PolymerPassTest",
+            "com.google.javascript.jscomp.PolymerPass",
             1,
         )
         .unwrap();
     assert!(
         resolution
             .signature
-            .starts_with("com.google.javascript.jscomp.ChromePass#<init>(")
+            .starts_with("com.google.javascript.jscomp.PolymerPass#<init>(")
     );
     let mut ctx = Ctx::new(
-        "ChromePassTest".into(),
+        "PolymerPassTest".into(),
         object([]),
         IndexMap::<_, _>::default(),
         registry,
     );
     let e =
-        expression(r#"{"new":"com.google.javascript.jscomp.ChromePass","args":[{"null":true}]}"#);
+        expression(r#"{"new":"com.google.javascript.jscomp.PolymerPass","args":[{"null":true}]}"#);
     assert!(
-        matches!(eval(&e,&mut ctx),Err(Throwable::Unported(s)) if s.contains("ChromePass#<init>"))
+        matches!(eval(&e,&mut ctx),Err(Throwable::Unported(s)) if s.contains("PolymerPass#<init>"))
     );
     assert!(matches!(
         eval(&expression(r#"{"new":"missing"}"#), &mut ctx),
@@ -918,13 +918,13 @@ fn convenience_helpers_preserve_file_names_extern_copying_and_postorder() {
         CompilerTestCase::minimal_externs().unwrap().as_units(),
         golden.get("minimal").unwrap().as_js_string().unwrap().0
     );
-    // VAR_CHECK_EXTERNS: one `var <symbol>;` line per VarCheck.REQUIRED_SYMBOLS entry (33, in
+    // VAR_CHECK_EXTERNS: one `var <symbol>;` line per VarCheck.REQUIRED_SYMBOLS entry (37, in
     // keep-sorted order, var-checks).
     let var_check_externs = CompilerTestCase::var_check_externs()
         .unwrap()
         .to_string_lossy();
     assert!(var_check_externs.starts_with("var AggregateError;\nvar Array;\nvar Error;\n"));
-    assert_eq!(var_check_externs.lines().count(), 33);
+    assert_eq!(var_check_externs.lines().count(), 37);
     assert!(
         var_check_externs
             .lines()

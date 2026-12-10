@@ -19,10 +19,10 @@ It is a faithful port, not a redesign: the Java code is ported as it is, the out
 identical, and the port does not "improve" the optimizer or its output. A difference from the Java
 compiler at the pinned commit is a porting defect.
 
-**Reference:** `github.com/google/closure-compiler` release `v20261201`, commit
-`89e9466d93386dd30793ecafb547fef221d09b0e` (2026-12-01), the release published on npm as
-`google-closure-compiler@20261201.0.0` (registry tag `v20261201` in `scripts/references.tsv`).
-`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261201` (gitignored);
+**Reference:** `github.com/google/closure-compiler` release `v20261208`, commit
+`ab8910a1643ac88c196a9f63e5a3ee0974eff610` (2026-12-08), the release published on npm as
+`google-closure-compiler@20261208.0.0` (registry tag `v20261208` in `scripts/references.tsv`).
+`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261208` (gitignored);
 `oracle/REFERENCE.md` describes how the reference jar is built. The pin moves only when the port
 is synced with upstream (§9), and only to an upstream release that is published on npm.
 
@@ -44,7 +44,7 @@ libraries are data, reused verbatim (`crates/resources`).
 - `ant/`
 - `debugger`
 - flags whose usage text says "DO NOT USE" or "experimental"
-- J2CL-, Polymer- and Chrome-specific passes
+- J2CL- and Polymer-specific passes
 
 A new exclusion is added to this list (and to `scope/gen_flags.py`), and only code reachable from
 fewer than 0.5% of the D2 corpus runs (§4.4) may be excluded. The CLI refuses the flags and inputs
@@ -53,16 +53,15 @@ that would run excluded code (§2.1).
 ### 2.1 Out-of-scope features are refused
 
 The `out` rows of `scope/flags.txt` configure code that is not ported: the instrumentation pass,
-the Polymer, Chrome and J2CL passes, `ChromeCodingConvention` and the TypedAST output. Compiling
+the Polymer and J2CL passes, and the TypedAST output. Compiling
 with them would crash or silently differ from Java, so closure-rs stops instead. The refusal is
 reported like the Java compiler's own flag errors (a `FlagUsageException`): one line per refused
 feature on stderr, `closure-rs does not support <flag>: <feature> is not part of the port.`,
 nothing on stdout, no output files, exit code 255.
 
-- `--instrument_for_coverage_option` other than NONE, `--chrome_pass` (also with
-  `--third_party`) and `--typed_ast_output_file` with any value (Java serializes for the empty
-  name too) are refused after the options are created, so the Java compiler's own flag errors
-  (`--instrument_mapping_report` without PRODUCTION, PRODUCTION without
+- `--instrument_for_coverage_option` other than NONE and `--typed_ast_output_file` with any value
+  (Java serializes for the empty name too) are refused after the options are created, so the Java
+  compiler's own flag errors (`--instrument_mapping_report` without PRODUCTION, PRODUCTION without
   `--instrument_mapping_report`, an unknown `--j2cl_pass` value) come first and stay identical.
 - `--polymer_version` with any value is refused before the options are created (so before the
   Java compiler's own errors there): Java rejects a version other than 1 and 2 while creating
@@ -352,11 +351,11 @@ checkout it is run from (a branch for the sync, also a git worktree):
 
 ```sh
 python3 scripts/upstream_sync.py --list                    # the steps
-python3 scripts/upstream_sync.py v20261201 --dry-run       # what each step would do
-mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261201 \
+python3 scripts/upstream_sync.py v20261208 --dry-run       # what each step would do
+mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261208 \
   > build/logs/upstream-sync.log 2>&1 &                     # the whole sync, detached
-python3 scripts/upstream_sync.py v20261201 --from unit-record   # resume at a step
-python3 scripts/upstream_sync.py v20261201 --only flags,license-headers
+python3 scripts/upstream_sync.py v20261208 --from unit-record   # resume at a step
+python3 scripts/upstream_sync.py v20261208 --only flags,license-headers
 ```
 
 Every step first checks whether its result is already there and then only says so, so the command

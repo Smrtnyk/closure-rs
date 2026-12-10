@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AbstractScope.java,
 //   src/com/google/javascript/jscomp/AbstractVar.java, src/com/google/javascript/jscomp/Scope.java.
 
@@ -812,9 +812,6 @@ impl ScopeId {
     pub fn undeclare(self, compiler: &mut AbstractCompiler, var: VarId) {
         <Self as AbstractScope>::undeclare(self, compiler, var);
     }
-    pub fn undeclare_interal(self, compiler: &mut AbstractCompiler, var: VarId) {
-        <Self as AbstractScope>::undeclare_interal(self, compiler, var);
-    }
     pub fn declare_internal(
         self,
         compiler: &mut AbstractCompiler,
@@ -822,9 +819,6 @@ impl ScopeId {
         var: VarId,
     ) {
         <Self as AbstractScope>::declare_internal(self, compiler, name.into(), var);
-    }
-    pub fn clear_vars_internal(self, compiler: &mut AbstractCompiler) {
-        <Self as AbstractScope>::clear_vars_internal(self, compiler);
     }
     pub fn has_own_implicit_slot(
         self,

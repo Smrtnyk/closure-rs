@@ -34,7 +34,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/ClosureUnawarePhaseOptimizerTest.java,
 //   test/com/google/javascript/jscomp/MultiPassTest.java,
 //   test/com/google/javascript/jscomp/ProcessClosureProvidesAndRequiresTest.java,
@@ -53,8 +53,8 @@
 //! these Java classes make is a corpus unit record; each test below replays one class's records
 //! through the Rust CompilerTestCase port (the unit_replay runner) and requires the Java outcome
 //! for every record. One test per class, so that the test runner replays the classes in
-//! parallel. Only the 3 IntegrationTest records that reach out-of-scope passes (ChromePass,
-//! J2clPass) stay unported, and they must stay exactly that.
+//! parallel. Only the 1 IntegrationTest record that reaches an out-of-scope pass (J2clPass)
+//! stays unported, and it must stay exactly that.
 use closure_testing::corpus_counts::assert_record_count;
 use closure_testing::{
     corpus,
@@ -86,20 +86,10 @@ fn replay(class: &str) -> Vec<RecordResult> {
 }
 
 /// Records that reach an unported out-of-scope pass, with that pass.
-const OUT_OF_SCOPE: [(&str, &str); 3] = [
-    (
-        "IntegrationTest#testChromePass_noTranspile#0",
-        "com.google.javascript.jscomp.ChromePass",
-    ),
-    (
-        "IntegrationTest#testChromePass_transpile#0",
-        "com.google.javascript.jscomp.ChromePass",
-    ),
-    (
-        "IntegrationTest#testPreservesCastInformation#0",
-        "com.google.javascript.jscomp.J2clPass",
-    ),
-];
+const OUT_OF_SCOPE: [(&str, &str); 1] = [(
+    "IntegrationTest#testPreservesCastInformation#0",
+    "com.google.javascript.jscomp.J2clPass",
+)];
 
 /// Asserts that `class` has its records of tests/data/record_counts.tsv and that every one
 /// passes, except the out-of-scope records of `OUT_OF_SCOPE`, which must be unported by exactly

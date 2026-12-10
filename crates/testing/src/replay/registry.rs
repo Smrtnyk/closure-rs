@@ -32,7 +32,7 @@
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayDsl.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayMain.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java.
 
 //! Exact Java signatures resolved while the Java corpus replay ran. No Rust overload guesses.
@@ -360,7 +360,7 @@ impl Registry {
                 v::validity_check_test_helpers,
             );
             out.register(
-                "com.google.javascript.jscomp.ValidityCheckTest_Helpers$GetProcessor#<init>(com.google.javascript.jscomp.ValidityCheckTest_Helpers,com.google.javascript.jscomp.Compiler,java.lang.String)",
+                "com.google.javascript.jscomp.ValidityCheckTest_Helpers$GetProcessor#<init>(com.google.javascript.jscomp.ValidityCheckTest_Helpers,com.google.javascript.jscomp.Compiler,java.lang.String,boolean)",
                 v::validity_check_get_processor,
             );
             out.register(

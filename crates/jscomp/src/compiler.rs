@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/Compiler.java.
 
 #![allow(
@@ -123,6 +123,7 @@ pub struct Compiler {
     css_names: Option<closure_rhino::fast_hash::IndexSet<String>>,
     id_generator_map: Option<String>,
     transpiled_files: bool,
+    transpilation_finished: bool,
     /// Rust-only: classes of the unported pass factories that execution omitted
     /// (PassListBuilder#build filters them), in the order they were omitted.
     omitted_unported_passes: Vec<&'static str>,
@@ -318,6 +319,7 @@ impl Compiler {
             css_names: None,
             id_generator_map: None,
             transpiled_files: false,
+            transpilation_finished: false,
             omitted_unported_passes: Vec::new(),
             input_path_by_webpack_id: IndexMap::<_, _>::default(),
             exported_names: closure_rhino::fast_hash::IndexSet::<_>::default(),
@@ -2039,8 +2041,14 @@ impl Compiler {
             let list = self.get_pass_config().get_whitespace_only_passes();
             let passes = self.build_pass_list(&list);
             for factory in passes {
+                factory.validate_preconditions(self.get_options());
+                factory.validate_state_preconditions(self);
                 let mut pass = factory.create(self);
                 self.process(pass.as_mut());
+                if self.get_options().get_dev_mode() == crate::compiler_options::DevMode::EVERY_PASS
+                {
+                    self.run_validity_check();
+                }
             }
         }));
         self.stop_tracer(tracer, "runWhitespaceOnlyPasses");
@@ -2075,10 +2083,16 @@ impl Compiler {
                 if self.has_errors() {
                     return;
                 }
+                factory.validate_preconditions(self.get_options());
+                factory.validate_state_preconditions(self);
                 self.before_pass(factory.get_name());
                 let mut pass = factory.create(self);
                 self.process(pass.as_mut());
                 self.after_pass(factory.get_name());
+                if self.get_options().get_dev_mode() == crate::compiler_options::DevMode::EVERY_PASS
+                {
+                    self.run_validity_check();
+                }
             }
         }));
         self.stop_tracer(tracer, "runTranspileOnlyPasses");
@@ -2175,6 +2189,10 @@ impl Compiler {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for pass in passes {
                 self.process(&mut *pass.lock().unwrap());
+                if self.get_options().get_dev_mode() == crate::compiler_options::DevMode::EVERY_PASS
+                {
+                    self.run_validity_check();
+                }
             }
         }));
         self.stop_tracer(tracer, "runCustomPasses");
@@ -2204,6 +2222,11 @@ impl Compiler {
             return;
         }
         let factories = self.get_optimization_passes_to_run_in_current_segment(segment, factories);
+        if segment == crate::compiler_options::SegmentOfCompilationToRun::OPTIMIZATIONS_SECOND_HALF
+        {
+            // Transpilation already ran during OPTIMIZATIONS_FIRST_HALF before state was saved.
+            self.mark_transpilation_finished();
+        }
         self.mark_transpiled_files();
         let mut optimizer = self.create_phase_optimizer();
         optimizer.consume(factories);
@@ -2217,6 +2240,8 @@ impl Compiler {
     }
     // port: Compiler#performFinalizations
     pub fn perform_finalizations(&mut self) {
+        // Stage 3 finalizations always run after Stage 2 transpilation has completed.
+        self.mark_transpilation_finished();
         let list = self.get_pass_config().get_finalizations();
         let factories = self.build_pass_list(&list);
         if factories.is_empty() {
@@ -2727,7 +2752,9 @@ impl Compiler {
                 tracker.track_licenses_for_node(&self.ast, node);
             }
             for license in tracker.emit_licenses() {
-                cb.append("/*\n").append(license).append("*/\n");
+                cb.append("/*\n")
+                    .append(Self::escape_license_text(&license))
+                    .append("*/\n");
             }
             let code = source;
             if code.is_empty() {
@@ -2803,7 +2830,9 @@ impl Compiler {
                 compiler.to_source_and_mappings(root, input_seq_num == 0, tracker);
             let code = source_and_mappings.source;
             for license in tracker.emit_licenses() {
-                cb.append("/*\n").append(license).append("*/\n");
+                cb.append("/*\n")
+                    .append(Self::escape_license_text(&license))
+                    .append("*/\n");
             }
             if code.is_empty() {
                 return;
@@ -2846,10 +2875,46 @@ impl Compiler {
             .source;
         let mut sb = CodeBuilder::default();
         for license in crate::code_printer::LicenseTracker::emit_licenses(&tracker) {
-            sb.append("/*\n").append(license).append("*/\n");
+            sb.append("/*\n")
+                .append(Self::escape_license_text(&license))
+                .append("*/\n");
         }
         sb.append(code);
         sb.to_js_string()
+    }
+    /// Breaks `</script`, `</style` and `<!--` in license text into `<\/script`, `<\/style` and
+    /// `<\!--`, the same sequences CodeGenerator breaks in string literals, so a preserved license
+    /// comment can't close or change the parsing of an enclosing script element when the output is
+    /// inlined in HTML.
+    // port: Compiler#escapeLicenseText
+    pub fn escape_license_text(
+        license: &closure_rhino::js_string::JsString,
+    ) -> closure_rhino::js_string::JsString {
+        let units = license.as_units();
+        if !units.contains(&(b'<' as u16)) {
+            return license.clone();
+        }
+        fn starts_with_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
+            haystack.len() >= needle.len()
+                && haystack
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(&u, &b)| u < 128 && (u as u8).eq_ignore_ascii_case(&b))
+        }
+        let mut out = Vec::with_capacity(units.len() + 4);
+        for (i, &u) in units.iter().enumerate() {
+            out.push(u);
+            if u == b'<' as u16 {
+                let rest = &units[i + 1..];
+                if starts_with_ascii_ignore_case(rest, b"/script")
+                    || starts_with_ascii_ignore_case(rest, b"/style")
+                    || rest.starts_with(&[b'!' as u16, b'-' as u16, b'-' as u16])
+                {
+                    out.push(b'\\' as u16);
+                }
+            }
+        }
+        closure_rhino::js_string::JsString::from_units(out)
     }
     // port: Compiler#toSourceAndMappings
     fn to_source_and_mappings(
@@ -2948,7 +3013,9 @@ impl Compiler {
                     tracker.track_licenses_for_node(&compiler.ast, node);
                 }
                 for license in tracker.emit_licenses() {
-                    cb.append("/*\n").append(license).append("*/\n");
+                    cb.append("/*\n")
+                        .append(Self::escape_license_text(&license))
+                        .append("*/\n");
                 }
                 let code = source_and_mappings.source;
                 if !code.is_empty() {
@@ -4591,7 +4658,9 @@ impl Compiler {
                         let sam = compiler.to_source_and_mappings(root, seq == 0, &mut tracker);
                         for license in crate::code_printer::LicenseTracker::emit_licenses(&tracker)
                         {
-                            cb.append("/*\n").append(license).append("*/\n");
+                            cb.append("/*\n")
+                                .append(Self::escape_license_text(&license))
+                                .append("*/\n");
                         }
                         let code = sam.source;
                         if code.is_empty() {
@@ -5671,6 +5740,14 @@ impl Compiler {
     pub fn get_transpiled_files(&self) -> bool {
         self.transpiled_files
     }
+    // port: Compiler#hasFinishedTranspilation
+    pub fn has_finished_transpilation(&self) -> bool {
+        self.transpilation_finished
+    }
+    // port: Compiler#markTranspilationFinished
+    pub fn mark_transpilation_finished(&mut self) {
+        self.transpilation_finished = true;
+    }
     // port: Compiler#setTranspiledFiles
     pub fn set_transpiled_files(&mut self, value: bool) {
         self.transpiled_files = value;
@@ -6352,20 +6429,18 @@ impl Compiler {
     pub fn create_ast_factory(&mut self) -> crate::ast_factory::AstFactory {
         let stage = self.stage;
         let runtime_js_lib_manager = self.runtime_js_lib_manager.clone();
-        if self.has_type_checking_run() {
-            if self.has_optimization_colors() {
-                crate::ast_factory::AstFactory::create_factory_with_colors(
-                    stage,
-                    Arc::clone(self.get_color_registry()),
-                    runtime_js_lib_manager,
-                )
-            } else {
-                crate::ast_factory::AstFactory::create_factory_with_types(
-                    stage,
-                    self.get_type_registry(),
-                    runtime_js_lib_manager,
-                )
-            }
+        if self.has_optimization_colors() {
+            crate::ast_factory::AstFactory::create_factory_with_colors(
+                stage,
+                Arc::clone(self.get_color_registry()),
+                runtime_js_lib_manager,
+            )
+        } else if self.has_type_checking_run() {
+            crate::ast_factory::AstFactory::create_factory_with_types(
+                stage,
+                self.get_type_registry(),
+                runtime_js_lib_manager,
+            )
         } else {
             crate::ast_factory::AstFactory::create_factory_without_types(
                 stage,
@@ -6513,6 +6588,31 @@ impl Compiler {
                 next,
                 "Cannot remove synthetic code input until modules are rewritten",
             );
+            let synthetic_features =
+                crate::node_util::NodeUtil::get_feature_set_of_script(self, ast_root);
+            if let Some(synthetic_features) = synthetic_features {
+                let next_features =
+                    crate::node_util::NodeUtil::get_feature_set_of_script(self, next);
+                match next_features {
+                    None => {
+                        next.set_feature_set(
+                            self,
+                            Some(closure_rhino::node::ObjectProp::Opaque(Arc::new(
+                                synthetic_features,
+                            ))),
+                        );
+                    }
+                    Some(next_features) if !next_features.contains(synthetic_features) => {
+                        next.set_feature_set(
+                            self,
+                            Some(closure_rhino::node::ObjectProp::Opaque(Arc::new(
+                                next_features.union(synthetic_features),
+                            ))),
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let children: Vec<_> = ast_root.children(self).collect();
             for child in children.into_iter().rev() {
                 child.detach(self);

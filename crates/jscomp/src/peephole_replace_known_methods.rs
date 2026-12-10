@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/PeepholeReplaceKnownMethods.java.
 
 //! Port of `PeepholeReplaceKnownMethods.java`.
@@ -597,9 +597,10 @@ impl PeepholeReplaceKnownMethods {
         if self.use_types
             && let Some(first_arg) = first_arg
             && (is_string_literal
-                || string_node
-                    .get_color_ref(compiler)
-                    .is_some_and(|c| *c == *standard_colors::STRING))
+                || (string_node.has_color(compiler)
+                    && string_node
+                        .get_color_ref(compiler)
+                        .is_some_and(|c| *c == *standard_colors::STRING)))
             && subtree.has_x_children(compiler, 3)
         {
             let maybe_start = self.get_side_effect_free_number_value(compiler, first_arg);
@@ -1459,7 +1460,12 @@ impl PeepholeReplaceKnownMethods {
         if let Some(arg2) = arg2 {
             let maybe_length = self.get_side_effect_free_number_value(compiler, arg2);
             if let Some(maybe_length) = maybe_length {
-                length = maybe_length as i32;
+                // An undefined length means "to the end of the string", the same as omitting it.
+                length = if NodeUtil::is_undefined(compiler, arg2) {
+                    string_length.wrapping_sub(start)
+                } else {
+                    maybe_length as i32
+                };
             } else {
                 return n;
             }
@@ -1520,7 +1526,12 @@ impl PeepholeReplaceKnownMethods {
         if let Some(arg2) = arg2 {
             let maybe_end = self.get_side_effect_free_number_value(compiler, arg2);
             if let Some(maybe_end) = maybe_end {
-                end = maybe_end as i32;
+                // An undefined end means "to the end of the string", the same as omitting it.
+                end = if NodeUtil::is_undefined(compiler, arg2) {
+                    string_length
+                } else {
+                    maybe_end as i32
+                };
             } else {
                 return n;
             }

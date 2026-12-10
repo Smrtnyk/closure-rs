@@ -436,6 +436,38 @@
     "postCall.compiler.tsExportTypes"
    ],
    "note": "Four hooked testError calls, each followed by metadataMap().getTsExportType of a.b or m (DEFAULT): postCall.compiler.tsExportTypes holds {a.b: DEFAULT} or {m: DEFAULT} in the four records."
+  },
+  {
+   "method": "testCommonJsModuleWithExportsDeclaredInOtherFile",
+   "status": "captured",
+   "via": [
+    "postCall.compiler.moduleMetadataByPath"
+   ],
+   "note": "v20261208: asserts metadataMap().getModulesByPath() (a.js isNonProvideScript and b.js isCommonJs); captured by postCall.compiler.moduleMetadataByPath."
+  },
+  {
+   "method": "testGoogProvideWithDeclaredExportsInMultipleFiles",
+   "status": "captured",
+   "via": [
+    "postCall.compiler.moduleMetadataByPath"
+   ],
+   "note": "v20261208: asserts metadataMap().getModulesByPath() (a.js isNonProvideScript and b.js isGoogProvide); captured by postCall.compiler.moduleMetadataByPath."
+  },
+  {
+   "method": "testMultipleFilesWithDeclaredExportsAreNotCommonJs",
+   "status": "captured",
+   "via": [
+    "postCall.compiler.moduleMetadataByPath"
+   ],
+   "note": "v20261208: asserts metadataMap().getModulesByPath() (a.js and b.js are both isNonProvideScript); captured by postCall.compiler.moduleMetadataByPath."
+  },
+  {
+   "method": "testUmdExportsAndDeclaredExportsAcrossFiles",
+   "status": "captured",
+   "via": [
+    "postCall.compiler.moduleMetadataByPath"
+   ],
+   "note": "v20261208: asserts metadataMap().getModulesByPath() (a.js/b.js swap isNonProvideScript vs isCommonJs across two testSame calls); captured by postCall.compiler.moduleMetadataByPath."
   }
  ],
  "note": "Batch 6 (classify round 1). 40 methods captured via postCall.compiler.moduleMetadataByPath (28 assert only on getModulesByPath(); 12 also on getModulesByGoogNamespace() for records without nested modules, see their notes), 7 rust_unit_test (nested goog.loadModule modules, not in the snapshot)."

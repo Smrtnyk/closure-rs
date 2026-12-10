@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/ChangeTracker.java,
 //   test/com/google/javascript/jscomp/ChangeTrackerTest.java.
 
@@ -133,6 +133,11 @@ impl ChangeTracker {
         let changed_scope_nodes = self.change_timeline.get_since(pass_name);
         self.change_timeline.mark(pass_name);
         changed_scope_nodes
+    }
+
+    // port: ChangeTracker#forgetPass
+    pub fn forget_pass(&mut self, pass_name: &str) {
+        self.change_timeline.unmark(pass_name);
     }
 
     // port: ChangeTracker#getChangeStamp

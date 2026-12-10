@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/ExpressionDecomposer.java.
 
 //! Port of `ExpressionDecomposer.java`.
@@ -1418,14 +1418,14 @@ impl ExpressionDecomposer {
                 // side-effects, and are unaffected by the side-effects, if any, of the call in
                 // question.
                 // NOTE: The siblings are not always evaluated in AST order, e.g. `[a] = rhs`.
-                let mut n = Self::get_first_evaluated_child(compiler, parent);
+                let mut n = EvaluationOrder::get_first_evaluated_child(compiler, parent);
                 while n != Some(child) {
                     let cur = n.expect("NullPointerException");
                     if self.is_expression_tree_unsafe(compiler, cur, seen_side_effects) {
                         seen_side_effects = true;
                         requires_decomposition = true;
                     }
-                    n = Self::get_next_evaluated_sibling(compiler, cur);
+                    n = EvaluationOrder::get_next_evaluated_sibling(compiler, cur);
                 }
 
                 let first = parent.get_first_child(compiler);
@@ -1472,31 +1472,6 @@ impl ExpressionDecomposer {
         }
         let pattern_parent = pattern.get_parent(compiler).expect("NullPointerException");
         pattern_parent.is_assign(compiler) || pattern_parent.is_destructuring_lhs(compiler)
-    }
-
-    /// Returns the child of `parent` that is evaluated first.
-    // port: ExpressionDecomposer#getFirstEvaluatedChild
-    fn get_first_evaluated_child(compiler: &AbstractCompiler, parent: NodeId) -> Option<NodeId> {
-        if EvaluationOrder::evaluates_last_child_first(compiler, parent) {
-            parent.get_last_child(compiler)
-        } else {
-            parent.get_first_child(compiler)
-        }
-    }
-
-    /// Returns the sibling of `n` that is evaluated immediately after it, if any.
-    // port: ExpressionDecomposer#getNextEvaluatedSibling
-    fn get_next_evaluated_sibling(compiler: &AbstractCompiler, n: NodeId) -> Option<NodeId> {
-        let parent = n.get_parent(compiler).expect("NullPointerException");
-        if EvaluationOrder::evaluates_last_child_first(compiler, parent) {
-            // These parents always have exactly two children.
-            return if parent.get_last_child(compiler) == Some(n) {
-                parent.get_first_child(compiler)
-            } else {
-                None
-            };
-        }
-        n.get_next(compiler)
     }
 
     /// It is always safe to inline "foo()" for expressions such as "a = b = c = foo();" As the

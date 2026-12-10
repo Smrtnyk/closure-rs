@@ -1,5 +1,6 @@
 /*
  * Copyright 2020 The Closure Compiler Authors.
+ * Copyright 2021 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,8 +27,9 @@
  * or implied. See the License for the specific language governing permissions and limitations under
  * the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
-//   src/com/google/javascript/jscomp/serialization/JSTypeColorIdHasher.java.
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+//   src/com/google/javascript/jscomp/serialization/JSTypeColorIdHasher.java,
+//   test/com/google/javascript/jscomp/serialization/JSTypeColorIdHasherTest.java.
 // Ported from Guava 33.4.6-jre (https://github.com/google/guava):
 //   com/google/common/hash/AbstractHasher.java,
 //   com/google/common/hash/AbstractNonStreamingHashFunction.java,
@@ -414,12 +416,19 @@ impl JSTypeColorIdHasher {
                 id
             }
         } else {
+            let is_function_type = cls == JSTypeClass::FUNCTION;
             let mut scratch = self.scratch_bytes.borrow_mut();
             let mut hasher = Hasher::new(&mut scratch);
             if has_instance {
                 hasher.put_int(Marker::HAS_INSTANCE_TYPE);
             }
             closure_jstype::object_type::for_each_own_property_name(r#type, registry, |prop| {
+                if is_function_type && prop == "prototype" {
+                    // FunctionType lazily materializes its "prototype" slot on first
+                    // getPrototype() call, so exclude it to keep ColorIds independent of prior
+                    // prototype reads.
+                    return;
+                }
                 hasher.put_string_utf8(prop);
             });
             ColorId::from_unsigned(hasher.hash_as_long())
@@ -450,7 +459,8 @@ impl JSTypeColorIdHasher {
         let mut scratch = self.scratch_bytes.borrow_mut();
         let mut hasher = Hasher::new(&mut scratch);
 
-        if r#type.is_function_type(registry) {
+        let is_function_type = r#type.is_function_type(registry);
+        if is_function_type {
             let fn_type = r#type.to_maybe_function_type(registry).unwrap();
             if fn_type.has_instance_type(registry) {
                 hasher.put_int(Marker::HAS_INSTANCE_TYPE);
@@ -461,6 +471,12 @@ impl JSTypeColorIdHasher {
             Self::put_reference_name_type(&mut hasher, registry, r#type, &name);
         } else {
             closure_jstype::object_type::for_each_own_property_name(r#type, registry, |name| {
+                if is_function_type && name == "prototype" {
+                    // FunctionType lazily materializes its "prototype" slot on first
+                    // getPrototype() call, so exclude it to keep ColorIds independent of prior
+                    // prototype reads.
+                    return;
+                }
                 Self::put_utf8(&mut hasher, name);
             });
         }
@@ -516,5 +532,68 @@ impl JSTypeColorIdHasher {
     // port: JSTypeColorIdHasher#putUtf8
     fn put_utf8(hasher: &mut Hasher<'_>, s: &JsString) {
         hasher.put_string_utf8(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use closure_rhino::error_reporter::AlwaysThrowsErrorReporter;
+
+    // port: JSTypeColorIdHasherTest#haveSameIds_functionTypeBeforeAndAfterGetPrototype
+    #[test]
+    fn have_same_ids_function_type_before_and_after_get_prototype() {
+        let mut ast = Ast::new();
+        let mut registry = JSTypeRegistry::new(
+            &mut ast,
+            Box::new(AlwaysThrowsErrorReporter),
+            std::iter::empty(),
+        );
+        let hasher = JSTypeColorIdHasher::new(&registry);
+        let void_type = registry.get_native_type(JSTypeNative::VOID_TYPE);
+        let fn_without_prototype = registry.create_function_type(&ast, void_type, &[]);
+        let fn_with_prototype = registry.create_function_type(&ast, void_type, &[]);
+        let _unused_prototype = fn_with_prototype.get_prototype(&mut registry, &ast);
+
+        let id_without_prototype =
+            hasher.hash_object_type(&mut registry, &ast, fn_without_prototype);
+        let id_with_prototype = hasher.hash_object_type(&mut registry, &ast, fn_with_prototype);
+
+        assert!(
+            !fn_without_prototype
+                .get_own_property_names(&registry)
+                .contains(&JsString::from("prototype"))
+        );
+        assert!(
+            fn_with_prototype
+                .get_own_property_names(&registry)
+                .contains(&JsString::from("prototype"))
+        );
+        assert_eq!(id_with_prototype, id_without_prototype);
+    }
+
+    // port: JSTypeColorIdHasherTest#haveDifferentIds_functionTypesWithDifferentOwnPropertiesAfterGetPrototype
+    #[test]
+    fn have_different_ids_function_types_with_different_own_properties_after_get_prototype() {
+        let mut ast = Ast::new();
+        let mut registry = JSTypeRegistry::new(
+            &mut ast,
+            Box::new(AlwaysThrowsErrorReporter),
+            std::iter::empty(),
+        );
+        let hasher = JSTypeColorIdHasher::new(&registry);
+        let void_type = registry.get_native_type(JSTypeNative::VOID_TYPE);
+        let number_type = registry.get_native_type(JSTypeNative::NUMBER_TYPE);
+        let string_type = registry.get_native_type(JSTypeNative::STRING_TYPE);
+        let plain_fn = registry.create_function_type(&ast, void_type, &[]);
+        let fn_with_prop = registry.create_function_type(&ast, number_type, &[]);
+        fn_with_prop.define_declared_property(&mut registry, &ast, "extra", string_type, None);
+        let _unused_plain_prototype = plain_fn.get_prototype(&mut registry, &ast);
+        let _unused_prop_prototype = fn_with_prop.get_prototype(&mut registry, &ast);
+
+        let plain_id = hasher.hash_object_type(&mut registry, &ast, plain_fn);
+        let prop_id = hasher.hash_object_type(&mut registry, &ast, fn_with_prop);
+
+        assert_ne!(prop_id, plain_id);
     }
 }

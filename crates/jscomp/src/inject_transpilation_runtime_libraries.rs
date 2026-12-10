@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/InjectTranspilationRuntimeLibraries.java.
 
 //! Injects JS library code that may be needed by the transpiled form of the input source code.
@@ -47,6 +47,7 @@ use std::{
 pub struct InjectTranspilationRuntimeLibraries {
     runtime_libs: Arc<Mutex<RuntimeJsLibManager>>,
     injected_class_extends_libraries: bool,
+    injected_global_for_proto_field: bool,
     should_instrument_async_context: bool,
 }
 
@@ -65,6 +66,7 @@ impl InjectTranspilationRuntimeLibraries {
         Self {
             runtime_libs: compiler.get_runtime_js_lib_manager(),
             injected_class_extends_libraries: false,
+            injected_global_for_proto_field: false,
             should_instrument_async_context,
         }
     }
@@ -186,6 +188,61 @@ impl InjectTranspilationRuntimeLibraries {
             self.injected_class_extends_libraries = true;
         }
     }
+
+    // port: InjectTranspilationRuntimeLibraries#checkForClassProtoField
+    fn check_for_class_proto_field_visit(
+        injected_global_for_proto_field: &Cell<bool>,
+        ast: &Ast,
+        n: NodeId,
+        transpile_public_class_fields: bool,
+    ) {
+        if injected_global_for_proto_field.get() {
+            return;
+        }
+        // Match Es6NormalizeClasses.createObjectDotDefineProperty(), which only emits
+        // `$jscomp.global.Object.defineProperty` when rewriting a "__proto__" class field.
+        let needs_define_property = (n.is_member_field_def(ast)
+            && n.get_string_ref(ast) == "__proto__"
+            && (transpile_public_class_fields || (n.is_static_member(ast) && n.has_children(ast))))
+            || (n.is_computed_field_def(ast)
+                && NodeUtil::get_string_value(ast, n.get_first_child(ast).unwrap())
+                    .is_some_and(|s| s == "__proto__")
+                && (transpile_public_class_fields
+                    || (n.is_static_member(ast) && n.has_two_children(ast))));
+        if needs_define_property {
+            injected_global_for_proto_field.set(true);
+        }
+    }
+
+    // port: InjectTranspilationRuntimeLibraries#checkForClassProtoField
+    fn check_for_class_proto_fields(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        transpile_public_class_fields: bool,
+    ) {
+        if self.injected_global_for_proto_field {
+            return;
+        }
+        let injected = Cell::new(self.injected_global_for_proto_field);
+        NodeUtil::visit_post_order_with_predicate(
+            compiler,
+            root,
+            &mut |ast: &mut Ast, n: NodeId| {
+                Self::check_for_class_proto_field_visit(
+                    &injected,
+                    ast,
+                    n,
+                    transpile_public_class_fields,
+                );
+            },
+            &|_, _| !injected.get(),
+        );
+        if injected.get() {
+            self.inject_lib_for_field(compiler, "$jscomp.global");
+            self.injected_global_for_proto_field = true;
+        }
+    }
 }
 
 impl CompilerPass for InjectTranspilationRuntimeLibraries {
@@ -253,6 +310,10 @@ impl CompilerPass for InjectTranspilationRuntimeLibraries {
 
         if must_be_compiled_away.contains(Feature::CLASS_GETTER_SETTER) {
             self.inject_lib_for_field(compiler, "$jscomp.global");
+        } else if used.contains(Feature::PUBLIC_CLASS_FIELDS) {
+            let transpile_public_class_fields =
+                must_be_compiled_away.contains(Feature::PUBLIC_CLASS_FIELDS);
+            self.check_for_class_proto_fields(compiler, root, transpile_public_class_fields);
         }
 
         if must_be_compiled_away.contains(Feature::GENERATORS) {

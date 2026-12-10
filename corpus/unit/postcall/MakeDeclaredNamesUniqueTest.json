@@ -9,6 +9,102 @@
    "via": [
     "outcome"
    ]
+  },
+  {
+   "method": "testConstRemovingRenameDoesNotMutateRhsVarDeclarationConstJsDoc",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenameMixedVarAndConstShadowing",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesConstDeclaration",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesConstDestructuring",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesConstantByConventionReplacement",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesDefineAndDescAnnotations",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesFinalAnnotation",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesFinalRefBeforeDeclaration",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesNamedFunctionExpression",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertConstRemovingRenameThrows asserts the message of the RuntimeException thrown by test(); replay compares the record outcome status, class and message exactly."
+  },
+  {
+   "method": "testConstRemovingRenameClearsIsConstantNameOnVarAndLet",
+   "status": "rust_unit_test",
+   "category": "node-identity",
+   "reason": "after test() walks getLastCompiler().getJsRoot() via assertConstantNameFlag() to assert Node.IS_CONSTANT_NAME boolean properties on renamed output AST NAME nodes; AST equivalence ignores Node.IS_CONSTANT_NAME and no postCall key captures per-node boolean properties. Ported in crates/jscomp/tests/make_declared_names_unique_test.rs.",
+   "fragment": "corpus/unit/rust_unit_tests/MakeDeclaredNamesUniqueTest.md",
+   "note": "Source lines 686-706 (1 record; fba1732, v20261208)."
+  },
+  {
+   "method": "testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst",
+   "status": "rust_unit_test",
+   "category": "node-identity",
+   "reason": "after test() walks getLastCompiler().getJsRoot() via assertConstantNameFlag() to assert Node.IS_CONSTANT_NAME boolean properties on renamed output AST NAME nodes; AST equivalence ignores Node.IS_CONSTANT_NAME and no postCall key captures per-node boolean properties. Ported in crates/jscomp/tests/make_declared_names_unique_test.rs.",
+   "fragment": "corpus/unit/rust_unit_tests/MakeDeclaredNamesUniqueTest.md",
+   "note": "Source lines 1001-1033 (1 record; fba1732, v20261208)."
+  },
+  {
+   "method": "testConstRemovingRenameRefBeforeDeclaration",
+   "status": "rust_unit_test",
+   "category": "node-identity",
+   "reason": "after test() walks getLastCompiler().getJsRoot() via assertConstantNameFlag() to assert Node.IS_CONSTANT_NAME boolean properties on renamed output AST NAME nodes; AST equivalence ignores Node.IS_CONSTANT_NAME and no postCall key captures per-node boolean properties. Ported in crates/jscomp/tests/make_declared_names_unique_test.rs.",
+   "fragment": "corpus/unit/rust_unit_tests/MakeDeclaredNamesUniqueTest.md",
+   "note": "Source lines 858-872 (1 record; fba1732, v20261208)."
   }
  ]
 }

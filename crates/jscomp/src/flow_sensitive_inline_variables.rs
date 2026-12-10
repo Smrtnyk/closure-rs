@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/AbstractScope.java,
 //   src/com/google/javascript/jscomp/FlowSensitiveInlineVariables.java.
 
@@ -299,7 +299,7 @@ fn call_receiver_has_uncolored_jstype(ast: &Ast, call_node: NodeId) -> bool {
     if callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast) {
         callee
             .get_first_child(ast)
-            .is_some_and(|r| r.get_color_ref(ast).is_none() && r.get_jstype(ast).is_some())
+            .is_some_and(|r| r.has_jstype(ast))
     } else {
         false
     }
@@ -307,7 +307,7 @@ fn call_receiver_has_uncolored_jstype(ast: &Ast, call_node: NodeId) -> bool {
 
 /// Rust-only: returns whether any node in `root`'s subtree has an uncolored `JSType`.
 fn subtree_has_uncolored_jstype(ast: &Ast, root: NodeId) -> bool {
-    if root.get_color_ref(ast).is_none() && root.get_jstype(ast).is_some() {
+    if root.has_jstype(ast) {
         return true;
     }
     let mut child = root.get_first_child(ast);

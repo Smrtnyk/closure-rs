@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/rhino/jstype/JSTypeRegistryTest.java.
 
 use closure_jstype::{
@@ -49,6 +49,8 @@ use closure_jstype::{
     js_type_resolver::JSTypeResolver,
     named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
     object_type::ObjectType,
+    property::PropertyKey,
+    prototype_object_type::PrototypeObjectType,
     record_type_builder::RecordTypeBuilder,
     simple_slot::SimpleSlot,
     static_typed_ref::StaticTypedRef,
@@ -69,6 +71,7 @@ use closure_rhino::{
     js_string::JsString,
     jsdoc_info::JSDocInfo,
     node::{Ast, NodeId},
+    outcome::Outcome,
     testing::test_error_reporter::TestErrorReporter,
     token::Token,
 };
@@ -2955,6 +2958,648 @@ fn test_crtp_self_referential_template_type_map_does_not_stack_overflow() {
     TypeSubject::assert_type(resolved).is_equal_to(&mut reg, &ast, num_js);
     let resolved = cut_num_map.get_resolved_template_type(&mut reg, &ast, key_t_comp);
     assert!(resolved.is_named_type(&reg));
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testDefineInferredStaticPropertyOnFunctionJoinsAndPreservesDeclared
+#[test]
+fn test_define_inferred_static_property_on_function_joins_and_preserves_declared() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+    let arr_type = reg.get_native_type(JSTypeNative::ARRAY_TYPE);
+    let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+
+    let ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        ctor = FunctionTypeBuilder::new()
+            .with_name("Gesture")
+            .for_constructor()
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    // Repeated inferred static property assignments join via getLeastSupertype.
+    ctor.define_inferred_property(&mut reg, &ast, "onMouseMoveWrapper_", null_type, None);
+    ctor.define_inferred_property(&mut reg, &ast, "onMouseMoveWrapper_", arr_type, None);
+
+    let joined = ctor.find_property_type(&mut reg, &ast, "onMouseMoveWrapper_");
+    assert!(joined.is_some());
+    assert_eq!(joined.unwrap().to_string(&mut reg, &ast), "(Array|null)");
+    assert!(ctor.is_property_type_inferred(&mut reg, &ast, "onMouseMoveWrapper_"));
+
+    // Declared static property must not be overwritten by a subsequent inferred assignment.
+    assert!(ctor.define_declared_property(&mut reg, &ast, "declStatic", num_type, None));
+    ctor.define_inferred_property(&mut reg, &ast, "declStatic", str_type, None);
+    let decl = ctor.find_property_type(&mut reg, &ast, "declStatic");
+    TypeSubject::assert_type(decl).is_same_instance_as(num_type);
+    assert!(ctor.is_property_type_declared(&mut reg, &ast, "declStatic"));
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testTemplateTypeReplacerConstructorThisRestrictsNullableObject
+#[test]
+fn test_template_type_replacer_constructor_this_restricts_nullable_object() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let unknown_type = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+    let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+
+    let item_inst;
+    let other_inst;
+    let ctor_tpl;
+    let tpl_t;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let item_ctor = FunctionTypeBuilder::new()
+            .with_name("ToolboxItem")
+            .for_constructor()
+            .build(&mut reg, &ast);
+        item_inst = item_ctor.get_instance_type(&reg).unwrap();
+
+        let other_ctor = FunctionTypeBuilder::new()
+            .with_name("OtherItem")
+            .for_constructor()
+            .build(&mut reg, &ast);
+        other_inst = other_ctor.get_instance_type(&reg).unwrap();
+
+        tpl_t = reg.create_template_type(&ast, "T");
+        let params = reg.create_parameters_with_var_args(&[unknown_type]);
+        ctor_tpl = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_type_of_this(tpl_t)
+            .with_parameters(params)
+            .with_return_type(unknown_type)
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+
+    // Binding T -> (ToolboxItem|null) strips null on constructor typeOfThis.
+    let nullable_item = reg.create_nullable_type(&ast, item_inst);
+    let mut bindings1 = IndexMap::default();
+    bindings1.insert(tpl_t, Some(nullable_item));
+    let mut replacer1 = TemplateTypeReplacer::for_inference(&mut reg, &ast, &bindings1);
+    let rebuilt = ctor_tpl.visit(&mut reg, &ast, &mut replacer1);
+    assert!(replacer1.has_made_replacement());
+    let rebuilt_fn = rebuilt.to_maybe_function_type(&reg);
+    assert!(rebuilt_fn.is_some());
+    let rebuilt_fn = rebuilt_fn.unwrap();
+    TypeSubject::assert_type(rebuilt_fn.get_type_of_this(&reg)).is_same_instance_as(item_inst);
+    TypeSubject::assert_type(rebuilt_fn.get_instance_type(&reg)).is_same_instance_as(item_inst);
+    assert_eq!(
+        rebuilt_fn.to_string(&mut reg, &ast),
+        "function(new:ToolboxItem, ...?): ?"
+    );
+
+    // Binding T -> (ToolboxItem|OtherItem|null) restricts to a union (non-ObjectType), leaving
+    // typeOfThis untouched.
+    let union_nullable = reg.create_union_type(&ast, &[item_inst, other_inst, null_type]);
+    let mut bindings2 = IndexMap::default();
+    bindings2.insert(tpl_t, Some(union_nullable));
+    let mut replacer2 = TemplateTypeReplacer::for_inference(&mut reg, &ast, &bindings2);
+    let rebuilt_union = ctor_tpl.visit(&mut reg, &ast, &mut replacer2);
+    assert!(replacer2.has_made_replacement());
+    let rebuilt_union_fn = rebuilt_union.to_maybe_function_type(&reg);
+    assert!(rebuilt_union_fn.is_some());
+    let rebuilt_union_fn = rebuilt_union_fn.unwrap();
+    TypeSubject::assert_type(rebuilt_union_fn.get_type_of_this(&reg)).is_equal_to(
+        &mut reg,
+        &ast,
+        union_nullable,
+    );
+
+    // Binding T -> null preserves null as typeOfThis.
+    let mut bindings3 = IndexMap::default();
+    bindings3.insert(tpl_t, Some(null_type));
+    let mut replacer3 = TemplateTypeReplacer::for_inference(&mut reg, &ast, &bindings3);
+    let rebuilt_null = ctor_tpl.visit(&mut reg, &ast, &mut replacer3);
+    assert!(replacer3.has_made_replacement());
+    let rebuilt_null_fn = rebuilt_null.to_maybe_function_type(&reg);
+    assert!(rebuilt_null_fn.is_some());
+    let rebuilt_null_fn = rebuilt_null_fn.unwrap();
+    TypeSubject::assert_type(rebuilt_null_fn.get_type_of_this(&reg)).is_same_instance_as(null_type);
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testGetCtorImplementedInterfacesEmptyOnFunctionTypeConstructor
+#[test]
+fn test_get_ctor_implemented_interfaces_empty_on_function_type_constructor() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+
+    let base_iface_ctor;
+    let sub_iface_ctor;
+    let impl_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        base_iface_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("IBase")
+            .build(&mut reg, &ast);
+        sub_iface_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("ISub")
+            .build(&mut reg, &ast);
+        impl_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("BootstrapImpl")
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+    let base_iface_inst = base_iface_ctor.get_instance_type(&reg).unwrap();
+    let sub_iface_inst = sub_iface_ctor.get_instance_type(&reg).unwrap();
+    let sub_iface_proto = sub_iface_ctor.get_prototype(&mut reg, &ast);
+    sub_iface_ctor.set_extended_interfaces(&mut reg, &ast, vec![base_iface_inst]);
+
+    let impl_inst = impl_ctor.get_instance_type(&reg).unwrap();
+    let impl_proto = impl_ctor.get_prototype(&mut reg, &ast);
+    impl_ctor.set_implemented_interfaces(&mut reg, &ast, vec![base_iface_inst]);
+
+    // Constructor/interface FunctionTypes themselves do not expose instance @implements/@extends
+    // interfaces, and typeof Ctor / typeof ISub are not subtypes of IBase.
+    assert!(
+        impl_ctor
+            .get_ctor_implemented_interfaces(&mut reg, &ast)
+            .is_empty()
+    );
+    assert!(
+        sub_iface_ctor
+            .get_ctor_extended_interfaces(&mut reg, &ast)
+            .is_empty()
+    );
+    TypeSubject::assert_type(impl_ctor).is_not_subtype_of(&mut reg, &ast, base_iface_inst);
+    TypeSubject::assert_type(sub_iface_ctor).is_not_subtype_of(&mut reg, &ast, base_iface_inst);
+
+    // Instance and prototype objects retain constructor interfaces and instances remain subtypes.
+    let impl_inst_ifaces = impl_inst.get_ctor_implemented_interfaces(&mut reg, &ast);
+    assert_eq!(impl_inst_ifaces.len(), 1);
+    assert!(impl_inst_ifaces[0].equals(&mut reg, &ast, base_iface_inst));
+    let impl_proto_ifaces = impl_proto.get_ctor_implemented_interfaces(&mut reg, &ast);
+    assert_eq!(impl_proto_ifaces.len(), 1);
+    assert!(impl_proto_ifaces[0].equals(&mut reg, &ast, base_iface_inst));
+    let sub_inst_ifaces = sub_iface_inst.get_ctor_extended_interfaces(&mut reg, &ast);
+    assert_eq!(sub_inst_ifaces.len(), 1);
+    assert!(sub_inst_ifaces[0].equals(&mut reg, &ast, base_iface_inst));
+    let sub_proto_ifaces = sub_iface_proto.get_ctor_extended_interfaces(&mut reg, &ast);
+    assert_eq!(sub_proto_ifaces.len(), 1);
+    assert!(sub_proto_ifaces[0].equals(&mut reg, &ast, base_iface_inst));
+    TypeSubject::assert_type(impl_inst).is_subtype_of(&mut reg, &ast, base_iface_inst);
+    TypeSubject::assert_type(sub_iface_inst).is_subtype_of(&mut reg, &ast, base_iface_inst);
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testGetTypeWithLocationNoneScopeLeavesClosureNamespaceUnresolved
+#[test]
+fn test_get_type_with_location_none_scope_leaves_closure_namespace_unresolved() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut error_reporter = SharedTestErrorReporter(reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(&mut ast, Box::new(error_reporter.clone()), Vec::new());
+
+    let msg_ctor;
+    let global_bar_ctor;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        msg_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("Message")
+            .build(&mut reg, &ast);
+        global_bar_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("GlobalBar")
+            .build(&mut reg, &ast);
+        closer.close(&mut reg, &ast);
+    }
+    let msg_inst = msg_ctor.get_instance_type(&reg).unwrap();
+
+    // Register a non-legacy goog.module('jspb') exporting Message.
+    let exports_obj = reg.create_anonymous_object_type(&ast, None);
+    assert!(exports_obj.define_declared_property(&mut reg, &ast, "Message", msg_ctor, None));
+    reg.register_non_legacy_closure_namespace("jspb", None, exports_obj);
+
+    // Also declare a global type as a positive control when scope is null.
+    let global_bar_inst = global_bar_ctor.get_instance_type(&reg).unwrap();
+    assert!(reg.declare_type(&ast, None, "GlobalBar", global_bar_inst));
+
+    // 1. Null scope: jspb.Message is not in the global name table, so getType returns a NamedType
+    // with null resolutionScope that stays unresolved.
+    let none_scope_type =
+        reg.get_type_with_location(&ast, None, "jspb.Message", "conformance.js", 1, 0);
+    let resolved_none = none_scope_type.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(resolved_none).is_same_instance_as(none_scope_type);
+    assert!(resolved_none.is_named_type(&reg));
+    assert!(resolved_none.is_unknown_type(&mut reg, &ast));
+
+    // 2. Non-null scope resolves jspb.Message via the Closure namespace to Message instance type.
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+    let some_scope_type =
+        reg.get_type_with_location(&ast, Some(empty_scope), "jspb.Message", "use.js", 1, 0);
+    TypeSubject::assert_type(some_scope_type.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(msg_inst);
+
+    // 3. Globally declared types still resolve directly with a null scope.
+    let global_bar_type =
+        reg.get_type_with_location(&ast, None, "GlobalBar", "conformance.js", 2, 0);
+    TypeSubject::assert_type(global_bar_type).is_same_instance_as(global_bar_inst);
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testRestrictByNotNullOrUndefinedUnwrapsSingletonUnion
+#[test]
+fn test_restrict_by_not_null_or_undefined_unwraps_singleton_union() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+    let fn_type = reg.get_native_type(JSTypeNative::FUNCTION_TYPE);
+    let no_type = reg.get_native_type(JSTypeNative::NO_TYPE);
+    let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+
+    // Produce degenerate singleton UnionType([Function]) and UnionType([None]) instances by
+    // resolving forward-referenced alternates that collapse to a single member in place.
+    let singleton_fn_union;
+    let singleton_no_type_union;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let named_fn_a =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "FnA", "a.js", 1, 0);
+        let named_fn_b =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "FnB", "a.js", 2, 0);
+        singleton_fn_union = reg.create_union_type(&ast, &[named_fn_a, named_fn_b]);
+
+        let named_no_a =
+            reg.create_named_type(&ast, Some(empty_scope.clone()), "NoA", "a.js", 3, 0);
+        let named_no_b = reg.create_named_type(&ast, Some(empty_scope), "NoB", "a.js", 4, 0);
+        singleton_no_type_union = reg.create_union_type(&ast, &[named_no_a, named_no_b]);
+
+        let params_num = reg.create_parameters(&[num_type]);
+        let fn_a = FunctionTypeBuilder::new()
+            .with_parameters(params_num)
+            .build(&mut reg, &ast);
+        let params_str = reg.create_parameters(&[str_type]);
+        let fn_b = FunctionTypeBuilder::new()
+            .with_parameters(params_str)
+            .build(&mut reg, &ast);
+        reg.declare_type(&ast, None, "FnA", fn_a);
+        reg.declare_type(&ast, None, "FnB", fn_b);
+
+        reg.declare_type(&ast, None, "NoA", no_type);
+        reg.declare_type(&ast, None, "NoB", no_type);
+        closer.close(&mut reg, &ast);
+    }
+
+    assert!(singleton_fn_union.is_union_type(&reg));
+    let fn_alts = singleton_fn_union
+        .to_maybe_union_type(&reg)
+        .unwrap()
+        .get_alternates(&mut reg, &ast);
+    assert_eq!(fn_alts.len(), 1);
+    assert!(fn_alts[0].equals(&mut reg, &ast, fn_type));
+    for restricted in [
+        singleton_fn_union.restrict_by_not_null_or_undefined(&mut reg, &ast),
+        singleton_fn_union.restrict_by_not_undefined(&mut reg, &ast),
+        singleton_fn_union.restrict_by_not_null(&mut reg, &ast),
+    ] {
+        assert!(!restricted.is_union_type(&reg));
+        TypeSubject::assert_type(restricted).is_same_instance_as(fn_type);
+    }
+
+    assert!(singleton_no_type_union.is_union_type(&reg));
+    let no_alts = singleton_no_type_union
+        .to_maybe_union_type(&reg)
+        .unwrap()
+        .get_alternates(&mut reg, &ast);
+    assert_eq!(no_alts.len(), 1);
+    assert!(no_alts[0].equals(&mut reg, &ast, no_type));
+    for restricted in [
+        singleton_no_type_union.restrict_by_not_null_or_undefined(&mut reg, &ast),
+        singleton_no_type_union.restrict_by_not_undefined(&mut reg, &ast),
+        singleton_no_type_union.restrict_by_not_null(&mut reg, &ast),
+    ] {
+        assert!(!restricted.is_union_type(&reg));
+        TypeSubject::assert_type(restricted).is_same_instance_as(no_type);
+    }
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testRecordTypePropertyDefinitionsRegisterOnSentinel
+#[test]
+fn test_record_type_property_definitions_register_on_sentinel() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let obj_type = reg.get_native_type(JSTypeNative::OBJECT_TYPE);
+
+    let mut rec_builder = RecordTypeBuilder::new();
+    rec_builder.add_property("declaredProp", num_type, None);
+    let rec_a = rec_builder.build(&mut reg, &ast).to_maybe_object_type(&reg);
+    assert!(rec_a.is_some());
+    let rec_a = rec_a.unwrap();
+
+    assert_eq!(
+        reg.can_property_be_defined(&ast, obj_type, "inferredProp"),
+        PropDefinitionKind::UNKNOWN
+    );
+    assert_eq!(
+        reg.can_property_be_defined(&ast, obj_type, "declaredExtra"),
+        PropDefinitionKind::UNKNOWN
+    );
+
+    // 1. Inferred property write on frozen RecordType does not mutate own properties, but registers
+    // on the sentinel type so canPropertyBeDefined(Object, ...) returns LOOSE.
+    rec_a.define_inferred_property(&mut reg, &ast, "inferredProp", num_type, None);
+    assert!(!rec_a.has_own_property(&mut reg, &ast, "inferredProp"));
+    assert_eq!(
+        reg.can_property_be_defined(&ast, obj_type, "inferredProp"),
+        PropDefinitionKind::LOOSE
+    );
+
+    // 2. Declared property write on frozen RecordType returns false without mutating own
+    // properties, while still registering on the sentinel type.
+    assert!(!rec_a.define_declared_property(&mut reg, &ast, "declaredExtra", str_type, None));
+    assert!(!rec_a.has_own_property(&mut reg, &ast, "declaredExtra"));
+    assert_eq!(
+        reg.can_property_be_defined(&ast, obj_type, "declaredExtra"),
+        PropDefinitionKind::LOOSE
+    );
+
+    // 3. Inferred write to an already-declared property on a RecordType does not mutate or widen
+    // its declared property type, and unrelated unregistered names remain UNKNOWN.
+    rec_a.define_inferred_property(&mut reg, &ast, "declaredProp", str_type, None);
+    TypeSubject::assert_type(rec_a.get_property_type(&mut reg, &ast, "declaredProp"))
+        .is_same_instance_as(num_type);
+    assert_eq!(
+        reg.can_property_be_defined(&ast, obj_type, "neverRegistered"),
+        PropDefinitionKind::UNKNOWN
+    );
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testMatchConstraintInfersRecordPropertyOnAnonymousFunctionType
+#[test]
+fn test_match_constraint_infers_record_property_on_anonymous_function_type() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let mut rec_builder = RecordTypeBuilder::new();
+    rec_builder.add_property("type", str_type, None);
+    let rec = rec_builder.build(&mut reg, &ast);
+
+    // 1. Anonymous function inside a union matched against itself gains inferred record property.
+    let anon_fn = FunctionTypeBuilder::new().build(&mut reg, &ast);
+    let union = reg.create_union_type(&ast, &[anon_fn, rec]);
+    union.match_constraint(&mut reg, &ast, union);
+
+    assert!(anon_fn.has_own_property(&mut reg, &ast, "type"));
+    assert_eq!(
+        anon_fn
+            .get_property_type(&mut reg, &ast, "type")
+            .to_string(&mut reg, &ast),
+        "(string|undefined)"
+    );
+
+    // 2. Direct matchConstraint on an anonymous FunctionType also defines the inferred property.
+    let anon_fn2 = FunctionTypeBuilder::new().build(&mut reg, &ast);
+    anon_fn2.match_constraint(&mut reg, &ast, rec);
+    assert!(anon_fn2.has_own_property(&mut reg, &ast, "type"));
+    assert_eq!(
+        anon_fn2
+            .get_property_type(&mut reg, &ast, "type")
+            .to_string(&mut reg, &ast),
+        "(string|undefined)"
+    );
+
+    // 3. Negative control: named FunctionType has a reference name and must not be mutated.
+    let named_fn = FunctionTypeBuilder::new()
+        .with_name("NamedHandler")
+        .build(&mut reg, &ast);
+    named_fn.match_constraint(&mut reg, &ast, rec);
+    assert!(!named_fn.has_own_property(&mut reg, &ast, "type"));
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testRecordExtendingFunctionDoesNotInheritPrototypeSlot
+#[test]
+fn test_record_extending_function_does_not_inherit_prototype_slot() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let fn_ctor = reg.get_native_function_type(JSTypeNative::FUNCTION_FUNCTION_TYPE);
+    let _unused_fn_proto = fn_ctor.get_prototype(&mut reg, &ast);
+    let fn_inst = reg.get_native_object_type(JSTypeNative::FUNCTION_TYPE);
+
+    let iface_inst;
+    let child_obj;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let iface_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("PatchedFn")
+            .build(&mut reg, &ast);
+        iface_ctor.set_implicit_match(&mut reg, true);
+        iface_ctor.set_extended_interfaces(&mut reg, &ast, vec![fn_inst]);
+        iface_inst = iface_ctor.get_instance_type(&reg).unwrap();
+
+        child_obj = reg.create_anonymous_object_type(&ast, None);
+        PrototypeObjectType::set_implicit_prototype(child_obj, &mut reg, Some(fn_ctor));
+        closer.close(&mut reg, &ast);
+    }
+
+    let proto_key = PropertyKey::String(JsString::from("prototype"));
+    let unk = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+
+    // Direct FunctionType keeps "prototype" visibility via getSlot (outside PropertyMap).
+    assert!(
+        fn_ctor
+            .get_slot(&mut reg, &ast, proto_key.clone())
+            .is_some()
+    );
+    assert!(
+        fn_ctor
+            .find_closest_definition(&mut reg, &ast, proto_key.clone())
+            .is_none()
+    );
+    assert!(fn_ctor.has_property(&mut reg, &ast, proto_key.clone()));
+    assert!(fn_ctor.has_property(&mut reg, &ast, "prototype"));
+    assert!(
+        fn_ctor
+            .find_property_type(&mut reg, &ast, "prototype")
+            .is_some()
+    );
+
+    // Neither secondary extended interfaces nor primary prototype ancestors inherit prototypeSlot.
+    for obj in [iface_inst, child_obj] {
+        assert!(obj.get_slot(&mut reg, &ast, proto_key.clone()).is_none());
+        assert!(
+            obj.find_closest_definition(&mut reg, &ast, proto_key.clone())
+                .is_none()
+        );
+        assert!(
+            obj.get_closest_defining_type(&mut reg, &ast, "prototype")
+                .is_none()
+        );
+        assert!(!obj.has_property(&mut reg, &ast, proto_key.clone()));
+        assert!(
+            obj.find_property_type(&mut reg, &ast, proto_key.clone())
+                .is_none()
+        );
+        TypeSubject::assert_type(obj.get_property_type(&mut reg, &ast, proto_key.clone()))
+            .is_same_instance_as(unk);
+        assert!(!obj.has_property(&mut reg, &ast, "prototype"));
+        assert!(
+            obj.find_property_type(&mut reg, &ast, "prototype")
+                .is_none()
+        );
+    }
+    reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testLeastSupertypeEqualUnionsPreservesLeftUnion
+#[test]
+fn test_least_supertype_equal_unions_preserves_left_union() {
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let unk_type = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+    let bool_type = reg.get_native_type(JSTypeNative::BOOLEAN_TYPE);
+
+    let named;
+    let u_named;
+    let u_unk;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        named = reg.create_named_type(&ast, None, "ns.Node", "t.js", 1, 0);
+        u_named = reg.create_union_type(&ast, &[void_type, named]);
+        u_unk = reg.create_union_type(&ast, &[unk_type, void_type]);
+        closer.close(&mut reg, &ast);
+    }
+
+    assert!(named.is_resolved(&reg));
+    assert!(named.is_unknown_type(&mut reg, &ast));
+    assert!(!named.is_no_resolved_type(&reg));
+    assert_eq!(
+        named.get_possible_to_boolean_outcomes(&reg),
+        BooleanLiteralSet::TRUE
+    );
+    TypeSubject::assert_type(u_named).is_equal_to(&mut reg, &ast, u_unk);
+
+    // createUnionType collapses [uNamed, uUnk] to a union containing UnknownType.
+    let built_union = reg.create_union_type(&ast, &[u_named, u_unk]);
+    let built_alts = built_union
+        .to_maybe_union_type(&reg)
+        .unwrap()
+        .get_alternates(&mut reg, &ast);
+    assert!(
+        built_alts
+            .iter()
+            .any(|&t| t.equals(&mut reg, &ast, unk_type))
+    );
+
+    // getLeastSupertype on equal unions preserves the left operand (thisType).
+    let joined_lr = u_named.get_least_supertype(&mut reg, &ast, u_unk);
+    TypeSubject::assert_type(joined_lr).is_same_instance_as(u_named);
+
+    // Restricting joinedLr by Outcome.FALSE drops NamedType (ToBoolean == TRUE), leaving
+    // undefined, so joining with boolean produces (boolean|undefined).
+    let falsy_left = joined_lr.get_restricted_type_given_outcome(&mut reg, &ast, Outcome::FALSE);
+    TypeSubject::assert_type(falsy_left).is_same_instance_as(void_type);
+    let and_type = falsy_left.get_least_supertype(&mut reg, &ast, bool_type);
+    let and_alts = and_type
+        .to_maybe_union_type(&reg)
+        .unwrap()
+        .get_alternates(&mut reg, &ast);
+    assert_eq!(and_alts.len(), 2);
+    assert!(
+        (and_alts[0].equals(&mut reg, &ast, void_type)
+            && and_alts[1].equals(&mut reg, &ast, bool_type))
+            || (and_alts[0].equals(&mut reg, &ast, bool_type)
+                && and_alts[1].equals(&mut reg, &ast, void_type))
+    );
+
+    // Reversed order preserves uUnk (thisType).
+    TypeSubject::assert_type(u_unk.get_least_supertype(&mut reg, &ast, u_named))
+        .is_same_instance_as(u_unk);
+
+    // Non-union equal unknown pair (unresolved NamedType vs UnknownType) behaves identically.
+    TypeSubject::assert_type(reg.create_union_type(&ast, &[named, unk_type]))
+        .is_same_instance_as(unk_type);
+    TypeSubject::assert_type(named.get_least_supertype(&mut reg, &ast, unk_type))
+        .is_same_instance_as(named);
+    TypeSubject::assert_type(unk_type.get_least_supertype(&mut reg, &ast, named))
+        .is_same_instance_as(unk_type);
     reporter
         .lock()
         .unwrap()

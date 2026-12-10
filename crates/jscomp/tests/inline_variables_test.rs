@@ -29,7 +29,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/InlineVariablesTest.java.
 // Ported from closure-rs' own Java oracle tooling:
@@ -40,11 +40,13 @@
 //! disableCompareJsDoc) and getProcessor (InlineVariables in Mode ALL, or LOCALS_ONLY when
 //! `inline_locals_only` is set).
 use closure_jscomp::{
+    abstract_compiler::AbstractCompiler,
     compiler_pass::CompilerPass,
     inline_variables::{InlineVariables, Mode},
+    pure_function_identifier::Driver,
 };
 use closure_rhino::fast_hash::IndexMap;
-use closure_rhino::js_string::JsString;
+use closure_rhino::{js_string::JsString, node::NodeId};
 use closure_testing::{
     compiler_test_case::{CompilerTestCase, CompilerTestCaseHooks, TestPart},
     replay::{
@@ -60,6 +62,7 @@ use std::{cell::RefCell, rc::Rc};
 struct InlineVariablesTest {
     ctx: Ctx,
     inline_locals_only: bool,
+    run_pure_function_identifier: bool,
     /// Rust-only: how often the pass runs on one compiler (Java's tests run it once).
     num_repetitions: i32,
 }
@@ -67,11 +70,20 @@ struct InlineVariablesTest {
 impl CompilerTestCaseHooks for InlineVariablesTest {
     // port: InlineVariablesTest#getProcessor
     fn get_processor(&mut self, _compiler: CompilerHandle) -> Result<DslValue, Throwable> {
-        pass(Box::new(InlineVariables::new(if self.inline_locals_only {
+        let mode = if self.inline_locals_only {
             Mode::LOCALS_ONLY
         } else {
             Mode::ALL
-        })))
+        };
+        if !self.run_pure_function_identifier {
+            return pass(Box::new(InlineVariables::new(mode)));
+        }
+        pass(Box::new(
+            move |compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId| {
+                Driver::new().process(compiler, externs, root);
+                InlineVariables::new(mode).process(compiler, externs, root);
+            },
+        ))
     }
 
     // port: ReplayDsl.Ctx#Ctx (native test context)
@@ -106,6 +118,7 @@ impl InlineVariablesTest {
             hooks: InlineVariablesTest {
                 ctx: ctx("InlineVariablesTest"),
                 inline_locals_only: false,
+                run_pure_function_identifier: false,
                 num_repetitions: 1,
             },
         }
@@ -3135,6 +3148,129 @@ doSomething();
 use(C);
 "#,
     );
+}
+
+// port: InlineVariablesTest#testClassExpressionInExtends_notInlined
+#[test]
+fn test_class_expression_in_extends_not_inlined() {
+    let mut t = InlineVariablesTest::set_up();
+    t.test_same(
+        r#"const Base = class {};
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = (0, class {});
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = /** @type {?} */ (class {});
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = class {};
+class Sub extends (0, Base) {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = class {};
+class Sub extends /** @type {?} */ (Base) {}
+"#,
+    );
+}
+
+// port: InlineVariablesTest#testClassExpressionInExtends_aliasChain
+#[test]
+fn test_class_expression_in_extends_alias_chain() {
+    let mut t = InlineVariablesTest::set_up();
+    // `Base` is inlined into `Alias` (same BasicBlock), while `Alias` is not inlined into
+    // `extends` (currently blocked by BasicBlock; must remain blocked by class-in-extends guard
+    // after BasicBlock changes).
+    t.test(
+        r#"const Base = class {};
+const Alias = Base;
+class Sub extends Alias {}
+"#,
+        r#"const Alias = class {};
+class Sub extends Alias {}
+"#,
+    );
+    // When `Base` has multiple reads and is not inlined into `Alias`, `reanalyzeAfterAliasedVar`
+    // inlines the `NAME` alias `Alias` -> `Base`, which remains a safe name reference in `extends`.
+    t.test(
+        r#"const Base = class {};
+use(Base);
+const Alias = Base;
+class Sub extends Alias {}
+"#,
+        r#"const Base = class {};
+use(Base);
+class Sub extends Base {}
+"#,
+    );
+}
+
+// port: InlineVariablesTest#testPureIifeReturningClassInExtends_notInlined
+#[test]
+fn test_pure_iife_returning_class_in_extends_not_inlined() {
+    let mut t = InlineVariablesTest::set_up();
+    t.hooks.run_pure_function_identifier = true;
+    // Pattern emitted by Es6NormalizeClasses for `class Sub extends class Base {} {}`.
+    // Currently blocked by BasicBlock; must remain blocked after BasicBlock changes.
+    t.test_same(
+        r#"const Base = (() => class {})();
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = (() => {
+  return class {
+    constructor() {}
+  };
+})();
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = /** @type {?} */ ((() => class {})());
+class Sub extends Base {}
+"#,
+    );
+}
+
+// port: InlineVariablesTest#testNonClassInExtends_currentlyBlockedByBasicBlock
+#[test]
+fn test_non_class_in_extends_currently_blocked_by_basic_block() {
+    let mut t = InlineVariablesTest::set_up();
+    // Non-class superclasses (FUNCTION, conditional, MapBase-style valueOf() call, pure CALL) are
+    // currently blocked from inlining into `extends` by BasicBlock.isBlockBoundary; once BasicBlock
+    // allows crossing into `extends`, non-class expressions should inline into `extends`.
+    t.test_same(
+        r#"const Base = function() {};
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = cond ? A : B;
+class Sub extends Base {}
+"#,
+    );
+    t.test_same(
+        r#"const Base = ({valueOf: () => A}).valueOf();
+class Sub extends Base {}
+"#,
+    );
+    t.hooks.run_pure_function_identifier = true;
+    t.test_same_parts(vec![
+        externs("/** @nosideeffects */ function makeBase() {}"),
+        srcs(
+            r#"const Base = (() => makeBase())();
+class Sub extends Base {}
+"#,
+        ),
+    ]);
 }
 
 /// `LanguageMode.<name>` as the harness's option value.

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/TranspilationPasses.java.
 
 #![allow(clippy::needless_return)] // Preserve Java statement order and borrowing branches.
@@ -516,13 +516,18 @@ impl TranspilationPasses {
             features_to_mark_removed =
                 features_to_mark_removed.with_features(&[Feature::NUMERIC_SEPARATOR]);
         }
-        if options.get_chunk_output_type() != ChunkOutputType::ES_MODULES {
-            features_to_mark_removed = features_to_mark_removed.with_features(&[Feature::MODULES]);
-            features_to_mark_removed =
-                features_to_mark_removed.with_features(&[Feature::IMPORT_META]);
-            features_to_mark_removed =
-                features_to_mark_removed.with_features(&[Feature::DYNAMIC_IMPORT]);
-        }
+        // Default output mode of JSCompiler is a script, unless chunkOutputType is set to
+        // `ES_MODULES` where each output chunk is an ES module, or transpile-only mode preserves
+        // ES module features.
+        let module_features_to_remove = FeatureSet::BARE_MINIMUM
+            .with_features(&[
+                Feature::MODULES,
+                Feature::IMPORT_META,
+                Feature::DYNAMIC_IMPORT,
+            ])
+            .without(Self::get_preserved_es_module_features(options));
+        features_to_mark_removed =
+            features_to_mark_removed.with_feature_set(module_features_to_remove);
         if options.needs_transpilation_from(FeatureSet::BARE_MINIMUM.with_features(&[
             Feature::BINARY_LITERALS,
             Feature::OCTAL_LITERALS,
@@ -610,23 +615,56 @@ impl TranspilationPasses {
         }
     }
     // port: TranspilationPasses#postTranspileCheckUnsupportedFeaturesRemoved
-    pub fn post_transpile_check_unsupported_features_removed(compiler: &crate::AbstractCompiler) {
+    pub fn post_transpile_check_unsupported_features_removed(
+        compiler: &mut crate::AbstractCompiler,
+    ) {
+        // Per-SCRIPT FeatureSet tracking is only required up through transpilation;
+        // post-transpilation optimization passes may move or inline code across scripts without
+        // updating SCRIPT FeatureSets.
+        compiler.mark_transpilation_finished();
         let output_features = compiler.get_options().get_output_feature_set();
         let mut current_features = compiler.get_allowable_features();
-        if compiler.get_options().get_chunk_output_type()
-            == crate::compiler_options::ChunkOutputType::ES_MODULES
-        {
-            current_features = current_features
-                .without(Feature::MODULES)
-                .without(Feature::IMPORT_META)
-                .without(Feature::DYNAMIC_IMPORT);
-        }
+        // features modules, importMeta and Dynamic module import may exist in the output even
+        // though unsupported
+        current_features = current_features.without(Self::get_preserved_es_module_features(
+            compiler.get_options(),
+        ));
         if output_features.get_features().is_empty() {
             return;
         }
         if !output_features.contains(current_features) {
             let diff = current_features.without(output_features);
             panic!("Unsupported feature(s) leaked to output code:{}", diff);
+        }
+    }
+    // port: TranspilationPasses#getPreservedEsModuleFeatures
+    fn get_preserved_es_module_features(options: &CompilerOptions) -> FeatureSet {
+        use crate::compiler_options::Es6ModuleTranspilation;
+        if options.get_chunk_output_type() == ChunkOutputType::ES_MODULES {
+            return FeatureSet::BARE_MINIMUM.with_features(&[
+                Feature::MODULES,
+                Feature::IMPORT_META,
+                Feature::DYNAMIC_IMPORT,
+            ]);
+        }
+        if !options.get_skip_non_transpilation_passes() {
+            return FeatureSet::BARE_MINIMUM;
+        }
+        // Transpile-only mode omits forbidDynamicImportUsage / rewriteDynamicImport, so dynamic
+        // import nodes remain in the AST regardless of Es6ModuleTranspilation.
+        match options.get_es6_module_transpilation() {
+            Es6ModuleTranspilation::NONE | Es6ModuleTranspilation::RELATIVIZE_IMPORT_PATHS => {
+                FeatureSet::BARE_MINIMUM.with_features(&[
+                    Feature::MODULES,
+                    Feature::IMPORT_META,
+                    Feature::DYNAMIC_IMPORT,
+                ])
+            }
+            Es6ModuleTranspilation::TO_COMMON_JS_LIKE_MODULES => FeatureSet::BARE_MINIMUM
+                .with_features(&[Feature::IMPORT_META, Feature::DYNAMIC_IMPORT]),
+            Es6ModuleTranspilation::COMPILE => {
+                FeatureSet::BARE_MINIMUM.with_features(&[Feature::DYNAMIC_IMPORT])
+            }
         }
     }
 }

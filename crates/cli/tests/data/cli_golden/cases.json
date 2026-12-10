@@ -1893,35 +1893,6 @@
   },
   {
     "argv": [
-      "--chrome_pass",
-      "false",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
-      "--chrome_pass=false",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
-      "--chrome_pass",
-      "strange.js",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
       "--j2cl_pass",
       "value",
       "--help"
@@ -3873,7 +3844,7 @@
     ],
     "exit_code": 1,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "75f1b069f7d94e8b0219.stderr"
+    "stderr": "29e3df741d93b7e409f6.stderr"
   },
   {
     "argv": [
@@ -4026,7 +3997,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "73b516f0b0e222dbcc53.stderr"
+    "stderr": "882d59e453dd3e2cc4b0.stderr"
   },
   {
     "argv": [
@@ -4035,7 +4006,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "9da21dea6b8a612ec39a.stderr"
+    "stderr": "5cae0a5565a7824359d5.stderr"
   },
   {
     "argv": [
@@ -4044,7 +4015,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "5861d2d4a01507f54898.stderr"
+    "stderr": "65296fa14ea05c4cfae0.stderr"
   },
   {
     "argv": [
@@ -4053,7 +4024,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "2f831e43add3e3350aca.stderr"
+    "stderr": "060dcebc0f133974be69.stderr"
   },
   {
     "argv": [
@@ -4062,7 +4033,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "a2151064edfd25180b6a.stderr"
+    "stderr": "fc3f1a3fe5af08aeeee6.stderr"
   },
   {
     "argv": [
@@ -4071,7 +4042,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "9dd3b149f20c13e48dfe.stderr"
+    "stderr": "cdb22621af06730b5888.stderr"
   },
   {
     "argv": [
@@ -4080,7 +4051,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "d120cff4e1629d48934f.stderr"
+    "stderr": "ad4d106f01b7346f47a8.stderr"
   },
   {
     "argv": [
@@ -4221,7 +4192,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "73b516f0b0e222dbcc53.stderr"
+    "stderr": "882d59e453dd3e2cc4b0.stderr"
   },
   {
     "argv": [

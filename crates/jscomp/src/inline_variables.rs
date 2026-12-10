@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/InlineVariables.java.
 
 //! Port of `InlineVariables.java`.
@@ -1506,9 +1506,7 @@ impl InliningBehavior {
         compiler.report_change_to_enclosing_scope(to_remove);
 
         // Help type-based optimizations by propagating more specific types from type assertions
-        if to_remove.get_color_ref(compiler).is_some()
-            && to_remove.is_color_from_type_cast(compiler)
-        {
+        if to_remove.has_color(compiler) && to_remove.is_color_from_type_cast(compiler) {
             let color = to_remove.get_color(compiler);
             to_insert.set_color(compiler, color);
             to_insert.set_color_from_type_cast(compiler);

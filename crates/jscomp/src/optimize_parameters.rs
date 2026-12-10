@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/OptimizeParameters.java.
 
 use crate::{
@@ -1376,8 +1376,7 @@ impl OptimizeParameters {
         ) && let Some(callee) = n.get_first_child(ast)
             && (callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast))
             && let Some(recv) = callee.get_first_child(ast)
-            && recv.get_color_ref(ast).is_none()
-            && recv.get_jstype(ast).is_some()
+            && recv.has_jstype(ast)
         {
             return true;
         }

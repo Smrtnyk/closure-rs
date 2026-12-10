@@ -33,7 +33,7 @@
 // Ported from closure-rs' own Java oracle tooling:
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayDsl.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/Es6RewriteArrowFunction.java,
 //   src/com/google/javascript/jscomp/InjectTranspilationRuntimeLibraries.java,
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,

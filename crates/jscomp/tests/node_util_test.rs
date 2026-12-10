@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/NodeUtilTest.java.
 
 use closure_jscomp::{
@@ -419,6 +419,51 @@ mod convert_to_non_opt_chain_tests {
         assert!(outer_get_prop.is_get_prop(&ast));
         assert!(middle_get_prop.is_get_prop(&ast));
         assert!(inner_get_prop.is_opt_chain_get_prop(&ast));
+    }
+
+    // port: NodeUtilTest.ConvertToNonOptChainTests#replaceWithAndRepairOptChain_demotesCurrentSegmentOnly
+    #[test]
+    fn replace_with_and_repair_opt_chain_demotes_current_segment_only() {
+        // `expr?.prop1.prop2[0]()?.prop3` -> replace `expr?.prop1` with `3`:
+        // `(3).prop2[0]()?.prop3`
+        let mut ast = Ast::new();
+        let expr = IR::name(&mut ast, "expr");
+        let start = IR::start_opt_chain_getprop(&mut ast, expr, "prop1");
+        let get_prop2 = IR::continue_opt_chain_getprop(&mut ast, start, "prop2");
+        let zero = IR::number(&mut ast, 0.0);
+        let get_elem = IR::continue_opt_chain_getelem(&mut ast, get_prop2, zero);
+        let call = IR::continue_opt_chain_call(&mut ast, get_elem, &[]);
+        let next_segment = IR::start_opt_chain_getprop(&mut ast, call, "prop3");
+
+        let three = IR::number(&mut ast, 3.0);
+        NodeUtil::replace_with_and_repair_opt_chain(&mut ast, start, three);
+
+        assert!(get_prop2.is_get_prop(&ast));
+        assert!(get_elem.is_get_elem(&ast));
+        assert!(call.is_call(&ast));
+        assert!(next_segment.is_opt_chain_get_prop(&ast));
+        assert!(next_segment.is_optional_chain_start(&ast));
+        assert!(get_prop2.get_first_child(&ast).unwrap().is_number(&ast));
+    }
+
+    // port: NodeUtilTest.ConvertToNonOptChainTests#replaceWithAndRepairOptChain_preservesOptChainInReplacement
+    #[test]
+    fn replace_with_and_repair_opt_chain_preserves_opt_chain_in_replacement() {
+        // `[a?.b]?.[0].c` -> `(a?.b).c`
+        let mut ast = Ast::new();
+        let a = IR::name(&mut ast, "a");
+        let inner_opt_chain = IR::start_opt_chain_getprop(&mut ast, a, "b");
+        let array = IR::arraylit(&mut ast, &[inner_opt_chain]);
+        let zero = IR::number(&mut ast, 0.0);
+        let outer_start = IR::start_opt_chain_getelem(&mut ast, array, zero);
+        let outer_cont = IR::continue_opt_chain_getprop(&mut ast, outer_start, "c");
+
+        inner_opt_chain.detach(&mut ast);
+        NodeUtil::replace_with_and_repair_opt_chain(&mut ast, outer_start, inner_opt_chain);
+
+        assert!(outer_cont.is_get_prop(&ast));
+        assert!(inner_opt_chain.is_opt_chain_get_prop(&ast));
+        assert!(inner_opt_chain.is_optional_chain_start(&ast));
     }
 
     // port: NodeUtilTest.ConvertToNonOptChainTests#isChainConverted

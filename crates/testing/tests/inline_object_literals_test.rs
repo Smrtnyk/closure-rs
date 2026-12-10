@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/InlineObjectLiteralsTest.java.
 
 //! Port of InlineObjectLiteralsTest (CompilerTestCase over the crates/testing port).
@@ -1203,14 +1203,36 @@ fn test_issue546730364() {
 #[test]
 fn test_object1_opt_chain_continues() {
     let mut t = Test::new();
-    // TODO(b/571220152): inlining an opt-chain segment start orphans the continuation
-    let root = assert_throws_message(|| {
-        t.test_same("function local(){var a = {x:x(), y:y()}; f(a?.x.toString(), a?.y);}")
-    });
-    assert!(
-        root.contains("Start of optional chain node OPTCHAIN_GETPROP is not marked as the start"),
-        "{root}"
+    t.test_local(
+        "var a = {x:x(), y:y()}; f(a?.x.toString(), a?.y);",
+        concat!(
+            "var JSCompiler_object_inline_x_0 = x();\n",
+            "var JSCompiler_object_inline_y_1 = y();\n",
+            "f(JSCompiler_object_inline_x_0.toString(), JSCompiler_object_inline_y_1);\n"
+        ),
     );
+}
+
+// port: InlineObjectLiteralsTest#testObject_optChainContinues_multiSegmentAndReassigned
+#[test]
+fn test_object_opt_chain_continues_multi_segment_and_reassigned() {
+    let mut t = Test::new();
+    t.test_local(
+        "var a = {x: x()}; f(a?.x.b[0]()?.c); a = {x: z()}; f(a?.x.toString());",
+        concat!(
+            "var JSCompiler_object_inline_x_0 = x();\n",
+            "f(JSCompiler_object_inline_x_0.b[0]()?.c);\n",
+            "JSCompiler_object_inline_x_0 = z(), true;\n",
+            "f(JSCompiler_object_inline_x_0.toString());\n"
+        ),
+    );
+}
+
+// port: InlineObjectLiteralsTest#testObject_optChainContinues_conditionallyInitializedNotInlined
+#[test]
+fn test_object_opt_chain_continues_conditionally_initialized_not_inlined() {
+    let mut t = Test::new();
+    t.test_same_local("let a; if (cond) { a = {x: {y: 1}}; } f(a?.x.y);");
 }
 
 // port: InlineObjectLiteralsTest#testClassField_perIterationLetCapture

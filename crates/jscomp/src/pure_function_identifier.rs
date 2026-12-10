@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/PureFunctionIdentifier.java.
 
 //! Port of `PureFunctionIdentifier.java`: computes function purity and annotates invocation nodes
@@ -1242,7 +1242,7 @@ impl PureFunctionIdentifier {
                     && (first_child.is_get_prop(ast) || first_child.is_opt_chain_get_prop(ast))
                 {
                     let receiver = first_child.get_first_child(ast).unwrap();
-                    if receiver.get_color_ref(ast).is_none() && receiver.get_jstype(ast).is_some() {
+                    if receiver.has_jstype(ast) {
                         return Err(());
                     }
                 }
@@ -4587,7 +4587,7 @@ impl<'a> PfiWorker<'a> {
                 && (callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast))
             {
                 let receiver = callee.get_first_child(ast).unwrap();
-                if receiver.get_color_ref(ast).is_none() && receiver.get_jstype(ast).is_some() {
+                if receiver.has_jstype(ast) {
                     return Err(());
                 }
             }

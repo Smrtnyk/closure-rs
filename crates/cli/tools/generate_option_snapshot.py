@@ -49,7 +49,6 @@ impl ValueForSetup for DefineValue {fn setup_json(&self)->Value{match self{Self:
 pub fn coding_convention_class_name(value:&dyn CodingConvention)-> &'static str {
  let debug=format!("{value:?}");
  if debug.starts_with("ClosureCodingConvention"){"ClosureCodingConvention"}
- else if debug.starts_with("ChromeCodingConvention"){"ChromeCodingConvention"}
  else {"DefaultCodingConvention"}
 }
 impl ValueForSetup for dyn CodingConvention + Send + Sync {fn setup_json(&self)->Value{json!(coding_convention_class_name(self))}}

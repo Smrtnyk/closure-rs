@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/CompilerTestCase.java,
 //   test/com/google/javascript/jscomp/PeepholeRemoveDeadCodeTest.java.
 
@@ -2175,4 +2175,16 @@ fn test_unused_class_with_static_field_side_effects_this_and_super() {
         "(class extends Object { static x = super.toString(); });",
         "",
     );
+}
+
+// port: PeepholeRemoveDeadCodeTest#testRemoveUnreachableOptionalChainingContinuation
+#[test]
+fn test_remove_unreachable_optional_chaining_continuation() {
+    let mut t = PeepholeRemoveDeadCodeTest::new();
+    t.fold("x = (null)?.a.b;", "x = void 0;");
+    t.fold("x = (void 0)?.a.b.c();", "x = void 0;");
+    t.fold("x = (null)?.a(1 + 2).b;", "x = void 0;");
+    t.fold("x = (void f())?.a.b;", "x = void f();");
+    t.fold("x = (void f())?.a.b?.c.d;", "x = void f();");
+    t.fold("x = ((null)?.a).b;", "x = (void 0).b;");
 }

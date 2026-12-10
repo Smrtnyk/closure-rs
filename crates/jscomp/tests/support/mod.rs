@@ -1094,7 +1094,6 @@ pub fn options_fields(options: &CompilerOptions) -> Value {
         ),
         ("angularPass", options.get_angular_pass().record()),
         ("polymerPass", options.is_polymer_pass_enabled().record()),
-        ("chromePass", options.is_chrome_pass_enabled().record()),
         ("j2clPassMode", options.get_j2cl_pass().record()),
         (
             "j2clMinifierEnabled",
@@ -1216,10 +1215,6 @@ pub fn options_fields(options: &CompilerOptions) -> Value {
         (
             "assumeForwardDeclaredForMissingTypes",
             options.assume_forward_declared_for_missing_types().record(),
-        ),
-        (
-            "unusedImportsToRemove",
-            options.get_unused_imports_to_remove().record(),
         ),
         (
             "preserveTypeAnnotations",
