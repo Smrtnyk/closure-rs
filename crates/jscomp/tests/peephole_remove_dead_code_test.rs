@@ -2176,3 +2176,15 @@ fn test_unused_class_with_static_field_side_effects_this_and_super() {
         "",
     );
 }
+
+// port: PeepholeRemoveDeadCodeTest#testRemoveUnreachableOptionalChainingContinuation
+#[test]
+fn test_remove_unreachable_optional_chaining_continuation() {
+    let mut t = PeepholeRemoveDeadCodeTest::new();
+    t.fold("x = (null)?.a.b;", "x = void 0;");
+    t.fold("x = (void 0)?.a.b.c();", "x = void 0;");
+    t.fold("x = (null)?.a(1 + 2).b;", "x = void 0;");
+    t.fold("x = (void f())?.a.b;", "x = void f();");
+    t.fold("x = (void f())?.a.b?.c.d;", "x = void f();");
+    t.fold("x = ((null)?.a).b;", "x = (void 0).b;");
+}

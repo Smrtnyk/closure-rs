@@ -40,15 +40,29 @@ use closure_jscomp::{
     node_traversal::NodeTraversal,
     source_file::SourceFile,
 };
-use closure_rhino::{node::NodeId, testing::node_subject::assert_node};
-use std::sync::Arc;
+use closure_rhino::{
+    fast_hash::IndexMap,
+    js_string::JsString,
+    node::{NodeId, Prop},
+    testing::node_subject::assert_node,
+};
+use closure_testing::{
+    compiler_test_case::{CompilerTestCase, CompilerTestCaseHooks},
+    replay::{
+        registry::Registry,
+        replay_dsl::{CompilerHandle, Ctx, DslValue},
+        replay_values::object,
+    },
+    throwable::Throwable,
+};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 // port: CompilerTestCase#GENERATED_SRC_NAME
 const GENERATED_SRC_NAME: &str = "testcode";
 // port: CompilerTestCase#GENERATED_EXTERNS_NAME
 const GENERATED_EXTERNS_NAME: &str = "externs";
-// port: MakeDeclaredNamesUniqueTest#LOCAL_NAME_PREFIX
-const LOCAL_NAME_PREFIX: &str = "unique_";
+// port: MakeDeclaredNamesUniqueTest#DEFAULT_LOCAL_NAME_PREFIX
+const DEFAULT_LOCAL_NAME_PREFIX: &str = "unique_";
 
 /// CompilerTestCase's `Sources` / `Expected` / `Externs`. Java picks the one-String overload
 /// (`srcs(String)`: one file named `<name>`) for a single argument and the varargs overload
@@ -127,6 +141,7 @@ struct RenamingPass {
     use_default_renamer: bool,
     remove_const: bool,
     assert_on_change: bool,
+    local_name_prefix: String,
 }
 
 impl CompilerPass for RenamingPass {
@@ -144,7 +159,7 @@ impl CompilerPass for RenamingPass {
             renamer = renamer.with_renamer(InlineRenamer::new(
                 convention,
                 compiler.get_unique_name_id_supplier(),
-                LOCAL_NAME_PREFIX,
+                self.local_name_prefix.as_str(),
                 self.remove_const,
                 true,
                 None,
@@ -152,6 +167,53 @@ impl CompilerPass for RenamingPass {
         }
         let mut pass = renamer.build();
         NodeTraversal::traverse_roots(compiler, &mut pass, externs, root);
+    }
+}
+
+struct HarnessHooks {
+    ctx: Ctx,
+    use_default_renamer: bool,
+    invert: bool,
+    remove_const: bool,
+    assert_on_change: bool,
+    local_name_prefix: String,
+}
+
+impl CompilerTestCaseHooks for HarnessHooks {
+    // port: MakeDeclaredNamesUniqueTest#getProcessor
+    fn get_processor(&mut self, compiler: CompilerHandle) -> Result<DslValue, Throwable> {
+        let pass: Box<dyn CompilerPass> = if !self.invert {
+            Box::new(RenamingPass {
+                use_default_renamer: self.use_default_renamer,
+                remove_const: self.remove_const,
+                assert_on_change: self.assert_on_change,
+                local_name_prefix: self.local_name_prefix.clone(),
+            })
+        } else {
+            let mut compiler = compiler.borrow_mut();
+            MakeDeclaredNamesUnique::get_contextual_rename_inverter(&mut compiler)
+        };
+        Ok(DslValue::Pass(Rc::new(RefCell::new(pass))))
+    }
+
+    // port: MakeDeclaredNamesUniqueTest#getOptions
+    fn get_options(
+        &mut self,
+        harness: &mut CompilerTestCase,
+    ) -> Result<CompilerOptions, Throwable> {
+        let mut options =
+            harness.get_options_with_coding_convention(|| self.get_coding_convention())?;
+        options.set_warning_level(diagnostic_groups::MODULE_LOAD.clone(), CheckLevel::OFF);
+        Ok(options)
+    }
+
+    // port: CompilerTestCase#getName
+    fn get_name(&self) -> String {
+        "MakeDeclaredNamesUniqueTest".into()
+    }
+
+    fn ctx(&mut self) -> &mut Ctx {
+        &mut self.ctx
     }
 }
 
@@ -167,6 +229,10 @@ struct Fixture {
     remove_const: bool,
     // whether to throw an exception on any names newly made unique.
     assert_on_change: bool,
+    local_name_prefix: String,
+    normalize_enabled: bool,
+    multistage_compilation: bool,
+    last_compiler: RefCell<Option<CompilerHandle>>,
 }
 
 impl Fixture {
@@ -177,7 +243,30 @@ impl Fixture {
             invert: false,
             use_default_renamer: false,
             assert_on_change: false,
+            local_name_prefix: DEFAULT_LOCAL_NAME_PREFIX.into(),
+            normalize_enabled: false,
+            multistage_compilation: true,
+            last_compiler: RefCell::new(None),
         }
+    }
+
+    // port: CompilerTestCase#enableNormalize
+    fn enable_normalize(&mut self) {
+        self.normalize_enabled = true;
+        self.multistage_compilation = true;
+    }
+
+    // port: CompilerTestCase#disableMultistageCompilation
+    fn disable_multistage_compilation(&mut self) {
+        self.multistage_compilation = false;
+    }
+
+    // port: CompilerTestCase#getLastCompiler
+    fn get_last_compiler(&self) -> CompilerHandle {
+        self.last_compiler
+            .borrow()
+            .clone()
+            .expect("no last compiler")
     }
 
     // port: MakeDeclaredNamesUniqueTest#getProcessor
@@ -187,6 +276,7 @@ impl Fixture {
                 use_default_renamer: self.use_default_renamer,
                 remove_const: self.remove_const,
                 assert_on_change: self.assert_on_change,
+                local_name_prefix: self.local_name_prefix.clone(),
             })
         } else {
             MakeDeclaredNamesUnique::get_contextual_rename_inverter(compiler)
@@ -237,8 +327,77 @@ impl Fixture {
         compiler
     }
 
+    fn test_with_harness_result(
+        &self,
+        js: impl Into<JsString>,
+        expected: impl Into<JsString>,
+    ) -> Result<(), Throwable> {
+        let mut harness = CompilerTestCase::new("");
+        harness.set_up();
+        if self.normalize_enabled {
+            harness.enable_normalize()?;
+        }
+        if !self.multistage_compilation {
+            harness.disable_multistage_compilation()?;
+        }
+        let mut hooks = HarnessHooks {
+            ctx: Ctx::new(
+                "MakeDeclaredNamesUniqueTest".into(),
+                object([]),
+                IndexMap::<_, _>::default(),
+                Registry::from_tsv("descriptor\tlookup\tdeclaringClass\tsignature\twidened\n")
+                    .unwrap(),
+            ),
+            use_default_renamer: self.use_default_renamer,
+            invert: self.invert,
+            remove_const: self.remove_const,
+            assert_on_change: self.assert_on_change,
+            local_name_prefix: self.local_name_prefix.clone(),
+        };
+        let result = harness.test_strings(&mut hooks, js, expected);
+        *self.last_compiler.borrow_mut() = harness.get_last_compiler();
+        result
+    }
+
+    // TODO(b/589806200): Remove once MakeDeclaredNamesUnique preserves IS_CONSTANT_NAME for
+    // immutable bindings.
+    // port: MakeDeclaredNamesUniqueTest#assertConstRemovingRenameThrows
+    fn assert_const_removing_rename_throws(
+        &self,
+        input: &str,
+        expected: &str,
+        expected_error: &str,
+    ) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.test_with_harness_result(input, expected)
+        }));
+        let message = match result {
+            Ok(Ok(())) => panic!("expected a RuntimeException"),
+            Ok(Err(Throwable::Exception { message, .. })) => message.unwrap_or_default(),
+            Ok(Err(other)) => panic!("expected a RuntimeException, got {other}"),
+            Err(payload) => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        assert!(message.contains(expected_error), "{message}");
+    }
+
     // port: CompilerTestCase#testInternal (processor run, no diagnostics, output comparison)
     fn test_internal(&self, externs: &[Arc<SourceFile>], inputs: impl Code, expected: impl Code) {
+        if self.normalize_enabled {
+            let input_files = inputs.files(GENERATED_SRC_NAME);
+            let expected_files = expected.files(GENERATED_SRC_NAME);
+            assert_eq!(input_files.len(), 1);
+            assert_eq!(expected_files.len(), 1);
+            self.test_with_harness_result(
+                input_files[0].get_code().unwrap(),
+                expected_files[0].get_code().unwrap(),
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"));
+            return;
+        }
         let mut compiler = self.parse(externs, &inputs.files(GENERATED_SRC_NAME));
         let externs_root = compiler.get_externs_root().unwrap();
         let main_root = compiler.get_js_root().unwrap();
@@ -1013,6 +1172,369 @@ fn test_const_removing_rename_also_removes_annotation() {
     );
 }
 
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsIsConstantNameOnVarAndLet
+#[test]
+fn test_const_removing_rename_clears_is_constant_name_on_var_and_let() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    t.test(
+        r#"var CONST = 3;
+/** @const */ var c = CONST;
+/** @const */ let d = c;
+use(d);
+"#,
+        r#"var CONST$jscomp$unique_0 = 3;
+/** blank */ var c$jscomp$unique_1 = CONST$jscomp$unique_0;
+/** blank */ let d$jscomp$unique_2 = c$jscomp$unique_1;
+use(d$jscomp$unique_2);
+"#,
+    );
+    let last_compiler = t.get_last_compiler();
+    let compiler = last_compiler.borrow();
+    let js_root = compiler.get_js_root().unwrap();
+    assert_constant_name_flag(&compiler, js_root, "CONST$jscomp$unique_0", false);
+    assert_constant_name_flag(&compiler, js_root, "c$jscomp$unique_1", false);
+    assert_constant_name_flag(&compiler, js_root, "d$jscomp$unique_2", false);
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesConstDeclaration
+#[test]
+fn test_const_removing_rename_preserves_const_declaration() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips `@const` and IS_CONSTANT_NAME
+    // from `const` declarations.
+    t.assert_const_removing_rename_throws(
+        r#"const c = 3;
+/** @const */ const d = c;
+var b = d;
+"#,
+        r#"const c$jscomp$unique_0 = 3;
+/** blank */ const d$jscomp$unique_1 = c$jscomp$unique_0;
+var b$jscomp$unique_2 = d$jscomp$unique_1;
+"#,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesConstDestructuring
+#[test]
+fn test_const_removing_rename_preserves_const_destructuring() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips IS_CONSTANT_NAME from
+    // destructuring `const` declarations.
+    t.assert_const_removing_rename_throws(
+        r#"const {a, b} = obj;
+var x = a + b;
+"#,
+        r#"const {a: a$jscomp$unique_0, b: b$jscomp$unique_1} = obj;
+var x$jscomp$unique_2 = a$jscomp$unique_0 + b$jscomp$unique_1;
+"#,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedFunctionExpression
+#[test]
+fn test_const_removing_rename_preserves_named_function_expression() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips IS_CONSTANT_NAME from named
+    // function expression self-bindings.
+    t.assert_const_removing_rename_throws(
+        "/** @const */ var f = function self() { return self; };",
+        r#"/** blank */
+var f$jscomp$unique_0 = function self$jscomp$unique_1() {
+  return self$jscomp$unique_1;
+};
+"#,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesFinalAnnotation
+#[test]
+fn test_const_removing_rename_preserves_final_annotation() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // JSDocSerializer strips @final during multistage TypedAST serialization.
+    t.disable_multistage_compilation();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips IS_CONSTANT_NAME from `@final`
+    // declarations.
+    t.assert_const_removing_rename_throws(
+        r#"/** @final */ var a = 1;
+/** @const @final */ var b = a;
+use(b);
+"#,
+        r#"/** @final */ var a$jscomp$unique_0 = 1;
+/** @final */ var b$jscomp$unique_1 = a$jscomp$unique_0;
+use(b$jscomp$unique_1);
+"#,
+        "The name a$jscomp$unique_0 is not annotated as constant.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesFinalRefBeforeDeclaration
+#[test]
+fn test_const_removing_rename_preserves_final_ref_before_declaration() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // JSDocSerializer strips @final during multistage TypedAST serialization.
+    t.disable_multistage_compilation();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips IS_CONSTANT_NAME from `@final`
+    // references visited before the declaration.
+    t.assert_const_removing_rename_throws(
+        r#"var f = () => c;
+/** @final */ var c = 3;
+"#,
+        r#"var f$jscomp$unique_0 = () => { return c$jscomp$unique_1; };
+/** @final */ var c$jscomp$unique_1 = 3;
+"#,
+        "The name c$jscomp$unique_1 is not annotated as constant.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesDefineAndDescAnnotations
+#[test]
+fn test_const_removing_rename_preserves_define_and_desc_annotations() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // JSDocSerializer replaces @define type expressions with a placeholder during multistage
+    // TypedAST serialization.
+    t.disable_multistage_compilation();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips IS_CONSTANT_NAME from
+    // `@define`/`@desc` declarations.
+    t.assert_const_removing_rename_throws(
+        r#"/** @define {boolean} */ var FLAG = false;
+/** @desc greeting */ var MSG_HI = goog.getMsg('hi');
+/** @const @desc greeting2 */ var MSG_BYE = goog.getMsg('bye');
+use(FLAG, MSG_HI, MSG_BYE);
+"#,
+        r#"/** @define {boolean} */ var FLAG$jscomp$unique_0 = false;
+/** @desc greeting */ var MSG_HI$jscomp$unique_1 = goog.getMsg('hi');
+/** @desc greeting2 */ var MSG_BYE$jscomp$unique_2 = goog.getMsg('bye');
+use(FLAG$jscomp$unique_0, MSG_HI$jscomp$unique_1, MSG_BYE$jscomp$unique_2);
+"#,
+        "The name FLAG$jscomp$unique_0 is not annotated as constant.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesConstantByConventionReplacement
+#[test]
+fn test_const_removing_rename_preserves_constant_by_convention_replacement() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.local_name_prefix = "CONST_".into();
+    t.enable_normalize();
+    // TODO(b/589806200): MakeDeclaredNamesUnique currently strips IS_CONSTANT_NAME even when the
+    // replacement name itself is constant by CodingConvention.
+    t.assert_const_removing_rename_throws(
+        r#"/** @const */ var MY_VAL = 1;
+use(MY_VAL);
+"#,
+        r#"/** blank */ var MY_VAL$jscomp$CONST_0 = 1;
+use(MY_VAL$jscomp$CONST_0);
+"#,
+        "The name MY_VAL$jscomp$CONST_0 is not annotated as constant.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenameRefBeforeDeclaration
+#[test]
+fn test_const_removing_rename_ref_before_declaration() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    t.test(
+        r#"var f = () => c;
+/** @const */ var c = 3;
+"#,
+        r#"var f$jscomp$unique_0 = () => { return c$jscomp$unique_1; };
+/** blank */ var c$jscomp$unique_1 = 3;
+"#,
+    );
+    let last_compiler = t.get_last_compiler();
+    let compiler = last_compiler.borrow();
+    let js_root = compiler.get_js_root().unwrap();
+    assert_constant_name_flag(&compiler, js_root, "c$jscomp$unique_1", false);
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsSecondaryConstAnnotations
+#[test]
+fn test_const_removing_rename_clears_secondary_const_annotations() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.test(
+        r#"function f() {
+  var a = 1;
+  /** @const */ var a = 2;
+  /** @const */ a = 3;
+  var g = 1;
+  /** @const */ function g() {}
+  return a + g();
+}
+"#,
+        r#"function f$jscomp$unique_0() {
+  var a$jscomp$unique_1 = 1;
+  /** blank */ var a$jscomp$unique_1 = 2;
+  /** blank */ a$jscomp$unique_1 = 3;
+  var g$jscomp$unique_2 = 1;
+  /** blank */ function g$jscomp$unique_2() {}
+  return a$jscomp$unique_1 + g$jscomp$unique_2();
+}
+"#,
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenameDoesNotMutateOuterConstJsDoc
+#[test]
+fn test_const_removing_rename_does_not_mutate_outer_const_js_doc() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    // TODO(b/589806200): NodeUtil.getBestJSDocInfoNode climbs past inner assignments and currently
+    // strips unrelated outer `@const` annotations.
+    t.test(
+        r#"function f(cond) {
+  var x = 1;
+  /** @const */
+  outerGlobal = x;
+  /** @const */
+  outerChained = x = 2;
+  /** @const */
+  obj.prop = (x = 3);
+  /** @const */
+  outerTernary = cond ? (x = 4) : 5;
+  var objLit = { /** @const */ prop: (x = 6) };
+  /** @const */
+  const y = (x = 7);
+  /** @const @final */
+  var z = (x = 8);
+  return [objLit, y, z];
+}
+"#,
+        r#"function f$jscomp$unique_0(cond$jscomp$unique_1) {
+  var x$jscomp$unique_2 = 1;
+  /** blank */
+  outerGlobal = x$jscomp$unique_2;
+  /** blank */
+  outerChained = x$jscomp$unique_2 = 2;
+  /** blank */
+  obj.prop = (x$jscomp$unique_2 = 3);
+  /** blank */
+  outerTernary = cond$jscomp$unique_1 ? (x$jscomp$unique_2 = 4) : 5;
+  var objLit$jscomp$unique_3 = { /** blank */ prop: (x$jscomp$unique_2 = 6) };
+  /** blank */
+  const y$jscomp$unique_4 = (x$jscomp$unique_2 = 7);
+  /** @final */
+  var z$jscomp$unique_5 = (x$jscomp$unique_2 = 8);
+  return [objLit$jscomp$unique_3, y$jscomp$unique_4, z$jscomp$unique_5];
+}
+"#,
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenameDoesNotMutateRhsVarDeclarationConstJsDoc
+#[test]
+fn test_const_removing_rename_does_not_mutate_rhs_var_declaration_const_js_doc() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // JSDocSerializer strips @final during multistage TypedAST serialization.
+    t.disable_multistage_compilation();
+    // TODO(b/589806200): Currently strips `@const` and IS_CONSTANT_NAME from `@const @final var y`.
+    t.assert_const_removing_rename_throws(
+        r#"function f() {
+  var x = 1;
+  /** @const @final */ var y = x;
+  return y;
+}
+"#,
+        r#"function f$jscomp$unique_0() {
+  var x$jscomp$unique_1 = 1;
+  /** @final */ var y$jscomp$unique_2 = x$jscomp$unique_1;
+  return y$jscomp$unique_2;
+}
+"#,
+        "The name y$jscomp$unique_2 is not annotated as constant.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenameMixedVarAndConstShadowing
+#[test]
+fn test_const_removing_rename_mixed_var_and_const_shadowing() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // TODO(b/589806200): Currently strips IS_CONSTANT_NAME from the inner `const x`.
+    t.assert_const_removing_rename_throws(
+        r#"function f() {
+  /** @const */ var x = 1;
+  {
+    const x = 2;
+    use(x);
+  }
+  use(x);
+}
+"#,
+        r#"function f$jscomp$unique_0() {
+  /** blank */ var x$jscomp$unique_1 = 1;
+  {
+    const x$jscomp$unique_2 = 2;
+    use(x$jscomp$unique_2);
+  }
+  use(x$jscomp$unique_1);
+}
+"#,
+        "Should be const but not marked as const.",
+    );
+}
+
+// port: MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst
+#[test]
+fn test_const_removing_rename_preserves_named_class_expression_and_outer_const() {
+    let mut t = Fixture::new();
+    t.remove_const = true;
+    t.enable_normalize();
+    // TODO(b/589806200): Currently strips outer `@const` on `outerGlobal` and IS_CONSTANT_NAME on
+    // named class expression self-bindings.
+    t.test(
+        r#"function f() {
+  /** @const */
+  outerGlobal = class Inner { static self() { return Inner; } };
+  /** @const */
+  var c = class Inner2 { static self() { return Inner2; } };
+  return c;
+}
+"#,
+        r#"function f$jscomp$unique_0() {
+  /** blank */
+  outerGlobal = class Inner$jscomp$unique_2 {
+    static self() { return Inner$jscomp$unique_2; }
+  };
+  /** blank */
+  var c$jscomp$unique_1 = class Inner2$jscomp$unique_3 {
+    static self() { return Inner2$jscomp$unique_3; }
+  };
+  return c$jscomp$unique_1;
+}
+"#,
+    );
+    let last_compiler = t.get_last_compiler();
+    let compiler = last_compiler.borrow();
+    let js_root = compiler.get_js_root().unwrap();
+    assert_constant_name_flag(&compiler, js_root, "Inner$jscomp$unique_2", false);
+    assert_constant_name_flag(&compiler, js_root, "c$jscomp$unique_1", false);
+    assert_constant_name_flag(&compiler, js_root, "Inner2$jscomp$unique_3", false);
+}
+
 // port: MakeDeclaredNamesUniqueTest#testRestParamWithoutContext
 #[test]
 fn test_rest_param_without_context() {
@@ -1749,4 +2271,32 @@ fn assert_on_change_no_exception_if_nothing_changes() {
     t.assert_on_change = true;
 
     t.test_same("const x = 1; function foo() { const y = 2; }");
+}
+
+// port: MakeDeclaredNamesUniqueTest#assertConstantNameFlag
+fn assert_constant_name_flag(compiler: &Compiler, root: NodeId, name: &str, expected_const: bool) {
+    let mut matches = Vec::new();
+    collect_name_nodes(compiler, root, name, &mut matches);
+    assert!(
+        !matches.is_empty(),
+        "expected at least one match for {name}"
+    );
+    for match_node in matches {
+        assert_eq!(
+            match_node.get_boolean_prop(compiler, Prop::IS_CONSTANT_NAME),
+            expected_const
+        );
+    }
+}
+
+// port: MakeDeclaredNamesUniqueTest#collectNameNodes
+fn collect_name_nodes(compiler: &Compiler, n: NodeId, name: &str, out: &mut Vec<NodeId>) {
+    if n.is_name(compiler) && n.get_string_ref(compiler) == name {
+        out.push(n);
+    }
+    let mut c = n.get_first_child(compiler);
+    while let Some(child) = c {
+        collect_name_nodes(compiler, child, name, out);
+        c = child.get_next(compiler);
+    }
 }

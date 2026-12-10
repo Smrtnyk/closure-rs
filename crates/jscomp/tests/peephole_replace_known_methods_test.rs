@@ -732,6 +732,20 @@ fn test_fold_string_substr() {
     t.fold_same("x = 'abcde'.substr(2, 4294967296)");
     t.fold_same("x = 'abcde'.substr(Infinity, Infinity)");
 
+    // an undefined length means "to the end of the string", the same as omitting it
+    t.fold("x = 'abcde'.substr(1, undefined)", "x = 'bcde'");
+    t.fold("x = 'abcde'.substr(0, void 0)", "x = 'abcde'");
+    t.fold("x = 'abcde'.substr(undefined, undefined)", "x = 'abcde'");
+    t.fold_same("x = 'abcde'.substr(1, void f())");
+    t.fold_same("x = 'abcde'.substr(1, undefined, 3)");
+
+    // null is not undefined: it still converts to a length of 0
+    t.fold("x = 'abcde'.substr(1, null)", "x = ''");
+
+    // an out-of-range start is still left alone when the length is undefined
+    t.fold_same("x = 'abcde'.substr(-1, undefined)");
+    t.fold_same("x = 'abcde'.substr(10, undefined)");
+
     // Template strings
     t.fold_same("x = `abcdef`.substr(0,2)");
     t.fold_same("x = `abc ${xyz} def`.substr(0,2)");
@@ -811,6 +825,21 @@ fn test_fold_string_substring() {
     t.fold_same("x = 'abcde'.substring(1, 2, 3)");
     t.fold_same("x = 'abcde'.substring(2, 0)");
     t.fold_same("x = 'a'.substring(0, 2)");
+
+    // an undefined end means "to the end of the string", the same as omitting it
+    t.fold("x = 'abcde'.substring(0, undefined)", "x = 'abcde'");
+    t.fold("x = 'abcde'.substring(2, void 0)", "x = 'cde'");
+    t.fold("x = 'abcde'.substring(undefined, undefined)", "x = 'abcde'");
+    t.fold_same("x = 'abcde'.substring(2, void f())");
+    t.fold_same("x = 'abcde'.substring(0, undefined, 3)");
+
+    // null is not undefined: it still converts to an end of 0
+    t.fold("x = 'abcde'.substring(0, null)", "x = ''");
+
+    // an out-of-range start is still left alone when the end is undefined
+    t.fold_same("x = 'abcde'.substring(-1, undefined)");
+    t.fold_same("x = 'abcde'.substring(10, undefined)");
+
     // Template strings
     t.fold_same("x = `abcdef`.substring(0,2)");
     t.fold_same("x = `abcdef ${abc}`.substring(0,2)");
@@ -829,6 +858,21 @@ fn test_fold_string_slice() {
     t.fold_same("x = 'abcde'.slice(1, 2, 3)");
     t.fold_same("x = 'abcde'.slice(2, 0)");
     t.fold_same("x = 'a'.slice(0, 2)");
+
+    // an undefined end means "to the end of the string", the same as omitting it
+    t.fold("x = 'abcde'.slice(0, undefined)", "x = 'abcde'");
+    t.fold("x = 'abcde'.slice(2, void 0)", "x = 'cde'");
+    t.fold("x = 'abcde'.slice(undefined, undefined)", "x = 'abcde'");
+    t.fold_same("x = 'abcde'.slice(2, void f())");
+    t.fold_same("x = 'abcde'.slice(0, undefined, 3)");
+
+    // null is not undefined: it still converts to an end of 0
+    t.fold("x = 'abcde'.slice(0, null)", "x = ''");
+
+    // an out-of-range start is still left alone when the end is undefined
+    t.fold_same("x = 'abcde'.slice(-1, undefined)");
+    t.fold_same("x = 'abcde'.slice(10, undefined)");
+
     // Template strings
     t.fold_same("x = `abcdef`.slice(0,2)");
     t.fold_same("x = `abcdef ${abc}`.slice(0,2)");
@@ -1430,11 +1474,27 @@ fn test_replace_with_char_at() {
     t.fold_same_string_typed("''.substring(i, i + 1)");
 }
 
+// port: PeepholeReplaceKnownMethodsTest#testReplaceWithCharAt_withJSTypes
+#[test]
+fn test_replace_with_char_at_with_js_types() {
+    let mut t = PeepholeReplaceKnownMethodsTest::new();
+    t.harness.enable_type_check().unwrap();
+    // enableNormalize() in setUp() implicitly enables multistage compilation, which converts
+    // JSTypes to Colors; disable it here so stringNode.hasColor() is tested on Stage 1 JSTypes.
+    t.harness.disable_multistage_compilation().unwrap();
+
+    t.fold_same_string_typed("a.substring(0, 1)");
+    t.fold_same_string_typed("a.slice(0, 1)");
+    t.fold_same_string_typed("a.substr(0, 1)");
+    t.fold("'abc'.substring(+0, 1)", "'abc'.charAt(+0)");
+}
+
 // port: PeepholeReplaceKnownMethodsTest#testFoldConcatChaining
 #[test]
 fn test_fold_concat_chaining() {
     let mut t = PeepholeReplaceKnownMethodsTest::new();
     t.harness.enable_type_check().unwrap();
+    t.harness.replace_types_with_colors().unwrap();
     t.fold(
         "[1,2].concat(1).concat(2,['abc']).concat('abc')",
         "[1,2].concat(1,2,['abc'],'abc')",
@@ -1463,6 +1523,9 @@ fn test_fold_concat_chaining() {
 fn test_remove_array_literal_from_front_of_concat() {
     let mut t = PeepholeReplaceKnownMethodsTest::new();
     t.harness.enable_type_check().unwrap();
+    // Keep Stage 1 JSTypes on the AST (without multistage Color conversion from enableNormalize())
+    // so tryFoldKnownStringMethods exercises the stringNode.hasColor() guard on JSType nodes.
+    t.harness.disable_multistage_compilation().unwrap();
     t.fold("[].concat([1,2,3],1)", "[1,2,3].concat(1)");
     t.fold_same("[1,2,3].concat(returnArrayType())");
     // Call method with the same name as Array.prototype.concat

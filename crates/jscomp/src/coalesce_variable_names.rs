@@ -41,6 +41,7 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::DataFlowAnalysis,
+    evaluation_order::EvaluationOrder,
     function_vars::{
         CollectedVars, FunctionVar, FunctionVars, IIFE_SPLIT_MAX_DEPTH, IIFE_SPLIT_MIN_CHARS,
         callee_iife_function, lpt_indices, splittable_iife_body, unwrap_iife_call,
@@ -62,7 +63,6 @@ use closure_parsing::parser::feature_set::FeatureSet;
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_not_null, check_state,
-    ir::IR,
     js_string::JsString,
     node::{Ast, NodeId},
     token::Token,
@@ -1056,7 +1056,10 @@ impl CoalesceVariableNames {
                     .get_first_first_child(compiler)
                     .unwrap()
                     .detach(compiler);
-                let assign = IR::assign(compiler, pattern, rvalue).srcref(compiler, var);
+                let assign = self
+                    .ast_factory
+                    .create_assign(compiler, pattern, rvalue)
+                    .srcref(compiler, var);
                 let expr = NodeUtil::new_expr(compiler, assign);
                 var.replace_with(compiler, expr);
             }
@@ -1075,7 +1078,10 @@ impl CoalesceVariableNames {
                 // convert `let x = 0;` to `x = 0;`
                 let value = name.remove_first_child(compiler).unwrap();
                 name.detach(compiler);
-                let mut assign = IR::assign(compiler, name, value).srcref(compiler, name);
+                let mut assign = self
+                    .ast_factory
+                    .create_assign(compiler, name, value)
+                    .srcref(compiler, name);
 
                 // We don't need to wrapped it with EXPR node if it is within a FOR.
                 if !parent.is_vanilla_for(compiler) {
@@ -1088,7 +1094,10 @@ impl CoalesceVariableNames {
                     .ast_factory
                     .create_undefined_value(compiler)
                     .srcref_tree(compiler, name);
-                let mut assign = IR::assign(compiler, name, undefined_value).srcref(compiler, name);
+                let mut assign = self
+                    .ast_factory
+                    .create_assign(compiler, name, undefined_value)
+                    .srcref(compiler, name);
                 if !parent.is_vanilla_for(compiler) {
                     assign = NodeUtil::new_expr(compiler, assign);
                 }
@@ -2458,25 +2467,12 @@ struct LiveRangeChecker<'a> {
 impl LiveRangeChecker<'_> {
     // port: CoalesceVariableNames.LiveRangeChecker#check
     fn check(&mut self, compiler: &Ast, n: NodeId) {
-        // For most AST nodes, traverse the subtree in postorder because that's how the
-        // expressions are evaluated.
+        // Traverse the subtree in postorder, visiting children in the order they are evaluated.
         if n == self.root || !ControlFlowGraph::is_entering_new_cfg_node(compiler, n) {
-            if (n.is_destructuring_lhs(compiler) && n.has_two_children(compiler))
-                || (n.is_assign(compiler)
-                    && n.get_first_child(compiler)
-                        .unwrap()
-                        .is_destructuring_pattern(compiler))
-                || n.is_default_value(compiler)
-            {
-                // Evaluate the rhs of a destructuring assignment/declaration before the lhs.
-                self.check(compiler, n.get_second_child(compiler).unwrap());
-                self.check(compiler, n.get_first_child(compiler).unwrap());
-            } else {
-                let mut c = n.get_first_child(compiler);
-                while let Some(cur) = c {
-                    self.check(compiler, cur);
-                    c = cur.get_next(compiler);
-                }
+            let mut c = EvaluationOrder::get_first_evaluated_child(compiler, n);
+            while let Some(cur) = c {
+                self.check(compiler, cur);
+                c = EvaluationOrder::get_next_evaluated_sibling(compiler, cur);
             }
             if Self::should_visit(compiler, n) {
                 self.visit(compiler, n, n.get_parent(compiler).unwrap());

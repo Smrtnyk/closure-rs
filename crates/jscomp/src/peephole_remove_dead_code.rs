@@ -1964,7 +1964,11 @@ impl PeepholeRemoveDeadCode {
         compiler: &mut AbstractCompiler,
         optional_chain: NodeId,
     ) -> NodeId {
-        let callee = optional_chain.get_first_child(compiler).unwrap();
+        if !NodeUtil::is_end_of_opt_chain_segment(compiler, optional_chain) {
+            return optional_chain;
+        }
+        let chain_start = NodeUtil::get_start_of_opt_chain_segment(compiler, optional_chain);
+        let callee = chain_start.get_first_child(compiler).unwrap();
         if !NodeUtil::is_null_or_undefined(compiler, callee) {
             return optional_chain;
         }
