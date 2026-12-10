@@ -23,6 +23,8 @@ use crate::{
 use std::sync::Arc;
 pub type Condition = Arc<dyn Fn(&CompilerOptions) -> bool + Send + Sync>;
 pub type PreconditionCheck = Arc<dyn Fn(&CompilerOptions) -> PreconditionResult + Send + Sync>;
+pub type StatePreconditionCheck =
+    Arc<dyn Fn(&AbstractCompiler) -> PreconditionResult + Send + Sync>;
 pub type InternalFactory =
     Arc<dyn Fn(&mut AbstractCompiler) -> Box<dyn CompilerPass> + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +44,7 @@ pub struct PassFactory {
     name: String,
     condition: Condition,
     precondition_check: PreconditionCheck,
+    state_precondition_check: StatePreconditionCheck,
     run_in_fixed_point_loop: bool,
     internal_factory: InternalFactory,
     unported: Option<&'static str>,
@@ -59,6 +62,10 @@ impl PassFactory {
     pub fn get_precondition_check(&self) -> &PreconditionCheck {
         &self.precondition_check
     }
+    // port: PassFactory#getStatePreconditionCheck
+    pub fn get_state_precondition_check(&self) -> &StatePreconditionCheck {
+        &self.state_precondition_check
+    }
     // port: PassFactory#isRunInFixedPointLoop
     pub fn is_run_in_fixed_point_loop(&self) -> bool {
         self.run_in_fixed_point_loop
@@ -73,6 +80,7 @@ impl PassFactory {
             name: Some(self.name.clone()),
             condition: self.condition.clone(),
             precondition_check: self.precondition_check.clone(),
+            state_precondition_check: self.state_precondition_check.clone(),
             run_in_fixed_point_loop: self.run_in_fixed_point_loop,
             internal_factory: Some(self.internal_factory.clone()),
             unported: self.unported,
@@ -84,6 +92,7 @@ impl PassFactory {
             name: None,
             condition: Arc::new(|_| true),
             precondition_check: Arc::new(|_| PreconditionResult::SUCCESS),
+            state_precondition_check: Arc::new(|_| PreconditionResult::SUCCESS),
             run_in_fixed_point_loop: false,
             internal_factory: None,
             unported: None,
@@ -95,6 +104,16 @@ impl PassFactory {
         assert!(
             can_run.success,
             "Precondition for pass {} failed: {}",
+            self.name,
+            can_run.message.as_deref().unwrap_or("null")
+        );
+    }
+    // port: PassFactory#validateStatePreconditions
+    pub fn validate_state_preconditions(&self, compiler: &AbstractCompiler) {
+        let can_run = (self.state_precondition_check)(compiler);
+        assert!(
+            can_run.success,
+            "State precondition for pass {} failed: {}",
             self.name,
             can_run.message.as_deref().unwrap_or("null")
         );
@@ -129,6 +148,10 @@ impl PartialEq for PassFactory {
             && self.run_in_fixed_point_loop == other.run_in_fixed_point_loop
             && Arc::ptr_eq(&self.condition, &other.condition)
             && Arc::ptr_eq(&self.precondition_check, &other.precondition_check)
+            && Arc::ptr_eq(
+                &self.state_precondition_check,
+                &other.state_precondition_check,
+            )
             && Arc::ptr_eq(&self.internal_factory, &other.internal_factory)
     }
 }
@@ -146,6 +169,7 @@ pub struct Builder {
     name: Option<String>,
     condition: Condition,
     precondition_check: PreconditionCheck,
+    state_precondition_check: StatePreconditionCheck,
     run_in_fixed_point_loop: bool,
     internal_factory: Option<InternalFactory>,
     unported: Option<&'static str>,
@@ -171,6 +195,11 @@ impl Builder {
         self.precondition_check = check;
         self
     }
+    // port: PassFactory.Builder#setStatePreconditionCheck
+    pub fn set_state_precondition_check(mut self, check: StatePreconditionCheck) -> Self {
+        self.state_precondition_check = check;
+        self
+    }
     // port: PassFactory.Builder#setInternalFactory
     pub fn set_internal_factory(mut self, factory: InternalFactory) -> Self {
         self.internal_factory = Some(factory);
@@ -188,6 +217,7 @@ impl Builder {
             name: self.name.expect("Missing required properties: name"),
             condition: self.condition,
             precondition_check: self.precondition_check,
+            state_precondition_check: self.state_precondition_check,
             run_in_fixed_point_loop: self.run_in_fixed_point_loop,
             internal_factory: self
                 .internal_factory

@@ -57,12 +57,6 @@ pub fn refuse_flags(flags: &Flags) -> Result<(), FlagUsageException> {
             "code coverage instrumentation is",
         ));
     }
-    if flags.chrome_pass {
-        messages.push(unsupported(
-            "--chrome_pass",
-            "the Chrome coding convention and passes are",
-        ));
-    }
     // Java turns serialization on for any value, the empty string included.
     if flags.typed_ast_output_file.is_some() {
         messages.push(unsupported(

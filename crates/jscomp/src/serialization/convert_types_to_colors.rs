@@ -472,7 +472,7 @@ impl RemoveTypes {
         }
         fn assert_clean(ast: &Ast, n: NodeId) {
             assert!(
-                n.get_jstype(ast).is_none(),
+                !n.has_jstype(ast),
                 "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: leftover jstype on {n:?}"
             );
             assert!(
@@ -669,16 +669,24 @@ impl RemoveTypesAndApplyColors {
             self.traverse_verified(ast, c, ref_lookup);
             child = next;
         }
-        let orig_type = n.get_jstype(ast);
+        let orig_type = if n.has_jstype(ast) {
+            n.get_jstype(ast)
+        } else {
+            None
+        };
         let orig_type_before_cast = n.get_jstype_before_cast(ast);
         let orig_jsdoc = n.get_jsdoc_info(ast);
-        let orig_color = n.get_color(ast);
+        let orig_color = if n.has_color(ast) {
+            n.get_color(ast)
+        } else {
+            None
+        };
         let was_cast = n.is_color_from_type_cast(ast);
 
         self.visit_fast(ast, n);
 
         assert!(
-            n.get_jstype(ast).is_none(),
+            !n.has_jstype(ast),
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: jstype not cleared on {n:?}"
         );
         assert!(

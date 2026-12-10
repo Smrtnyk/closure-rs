@@ -298,11 +298,14 @@ impl CodingConvention for DefaultCodingConvention {
         n: NodeId,
     ) -> bool {
         if NodeUtil::is_expr_call(ast, n) {
-            let fn_type = n
-                .get_first_first_child(ast)
-                .unwrap()
-                .get_jstype(ast)
-                .and_then(|t| t.to_maybe_function_type(reg));
+            let callee = n.get_first_first_child(ast).unwrap();
+            let fn_type = if callee.has_jstype(ast) {
+                callee
+                    .get_jstype(ast)
+                    .and_then(|t| t.to_maybe_function_type(reg))
+            } else {
+                None
+            };
             return fn_type.is_some_and(|f| {
                 f.get_closure_primitive(reg) == Some(ClosurePrimitive::ASSERTS_FAIL)
             });
@@ -436,16 +439,18 @@ impl CodingConvention for DefaultCodingConvention {
         }
         if call_target.is_get_prop(ast) && call_target.get_string_ref(ast) == "bind" {
             let maybe_fn = call_target.get_first_child(ast).unwrap();
-            let maybe_fn_type = maybe_fn.get_jstype(ast);
+            let maybe_fn_type = if check_types && maybe_fn.has_jstype(ast) {
+                maybe_fn.get_jstype(ast)
+            } else {
+                None
+            };
             let mut fn_type = None;
-            if check_types {
-                if let Some(t) = maybe_fn_type {
-                    // Rust-only: a JSType on a node implies the registry that created it.
-                    let reg = reg.expect("a node JSType implies its JSTypeRegistry");
-                    fn_type = t
-                        .restrict_by_not_null_or_undefined(reg, ast)
-                        .to_maybe_function_type(reg);
-                }
+            if let Some(t) = maybe_fn_type {
+                // Rust-only: a JSType on a node implies the registry that created it.
+                let reg = reg.expect("a node JSType implies its JSTypeRegistry");
+                fn_type = t
+                    .restrict_by_not_null_or_undefined(reg, ast)
+                    .to_maybe_function_type(reg);
             }
             if fn_type.is_some() || maybe_fn.is_function(ast) {
                 let this_value = call_target.get_next(ast);

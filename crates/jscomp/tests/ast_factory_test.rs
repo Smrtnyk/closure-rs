@@ -1186,6 +1186,44 @@ fn test_create_getter_def() {
     assert_eq!(return_node.get_only_child(c), value_node);
 }
 
+// port: AstFactoryTest#testCreateGetterDef_colors
+#[test]
+fn test_create_getter_def_colors() {
+    let mut t = AstFactoryTest::set_up();
+    let ast_factory = t.create_test_ast_factory_with_colors();
+
+    let value_node = ast_factory.create_string(&mut t.compiler, "value");
+    let getter_node = ast_factory.create_getter_def(&mut t.compiler, "name", value_node);
+
+    let c = &t.compiler;
+    assert_eq!(getter_node.get_token(c), Token::GETTER_DEF);
+    assert_eq!(getter_node.get_string(c), "name");
+    assert_eq!(getter_node.get_child_count(c), 1);
+    let getter_function_node = getter_node.get_only_child(c);
+    assert!(getter_function_node.is_function(c));
+    assert_eq!(getter_function_node.get_child_count(c), 3);
+    assert_eq!(
+        getter_function_node.get_color(c),
+        Some(standard_colors::TOP_OBJECT.clone())
+    );
+    // The first child is an empty string representing that the function has no name
+    let first = getter_function_node.get_first_child(c).unwrap();
+    assert!(first.is_name(c));
+    assert_eq!(first.get_string(c), "");
+    assert_eq!(
+        first.get_color(c),
+        Some(standard_colors::TOP_OBJECT.clone())
+    );
+    // the second child is the parameter list, which should be empty.
+    let second = getter_function_node.get_second_child(c).unwrap();
+    assert!(second.is_param_list(c));
+    assert!(!second.has_children(c));
+    let getter_function_body = getter_function_node.get_last_child(c).unwrap();
+    let return_node = getter_function_body.get_only_child(c);
+    assert_eq!(return_node.get_token(c), Token::RETURN);
+    assert_eq!(return_node.get_only_child(c), value_node);
+}
+
 // port: AstFactoryTest#testCreateGetElem_colors
 #[test]
 fn test_create_get_elem_colors() {
@@ -2277,6 +2315,151 @@ fn test_create_jscomp_iterator_close_call_succeeds() {
     );
     assert_eq!(result.get_second_child(&t.compiler), Some(iter));
     assert_eq!(result.get_last_child(&t.compiler), Some(iter_result));
+}
+
+// port: AstFactoryTest#testStage2RuntimeHelpersRejectJSTypeMode
+#[test]
+fn test_stage2_runtime_helpers_reject_jstype_mode() {
+    let mut t = AstFactoryTest::set_up();
+    let jstype_factory = t.create_test_ast_factory();
+    let expr = IR::name(&mut t.compiler, "arr");
+    let empty_scope = MapBasedStaticScope(MapBasedScope::empty_scope());
+
+    assert_throws_illegal_state(|| {
+        jstype_factory.create_jscomp_make_iterator_call(&mut t.compiler, expr, &empty_scope);
+    });
+    assert_throws_illegal_state(|| {
+        jstype_factory.create_jscomp_array_from_iterator_call(&mut t.compiler, expr, &empty_scope);
+    });
+    assert_throws_illegal_state(|| {
+        jstype_factory.create_jscomp_array_from_iterable_call(&mut t.compiler, expr, &empty_scope);
+    });
+    assert_throws_illegal_state(|| {
+        jstype_factory.create_jscomp_make_async_iterator_call(&mut t.compiler, expr, &empty_scope);
+    });
+    assert_throws_illegal_state(|| {
+        jstype_factory.create_empty_async_generator_wrapper_argument(&mut t.compiler, None);
+    });
+    assert_throws_illegal_state(|| {
+        jstype_factory.create_jscomp_async_execute_promise_generator_function_call(
+            &mut t.compiler,
+            &empty_scope,
+            expr,
+        );
+    });
+}
+
+// port: AstFactoryTest#testStage2RuntimeHelpersSupportColorMode
+#[test]
+fn test_stage2_runtime_helpers_support_color_mode() {
+    let mut t = AstFactoryTest::set_up();
+    let root = t.parse_and_add_colors(
+        "var $jscomp = {};\n\
+         $jscomp.makeIterator = function(x) { return x; };\n\
+         $jscomp.arrayFromIterator = function(x) { return []; };\n\
+         $jscomp.arrayFromIterable = function(x) { return []; };\n\
+         $jscomp.makeAsyncIterator = function(x) { return x; };\n\
+         $jscomp.asyncExecutePromiseGeneratorFunction = function(x) { return Promise.resolve(x); };\n",
+    );
+    assert!(root.is_root(&t.compiler));
+    let color_factory = t.create_test_ast_factory_with_colors();
+    let scope = TranspilationNamespace::get(&mut t.compiler);
+    {
+        let mut mgr = t.runtime_js_lib_manager.lock().unwrap();
+        mgr.inject_lib_for_field(&mut t.compiler, "$jscomp.makeIterator");
+        mgr.inject_lib_for_field(&mut t.compiler, "$jscomp.arrayFromIterator");
+        mgr.inject_lib_for_field(&mut t.compiler, "$jscomp.arrayFromIterable");
+        mgr.inject_lib_for_field(&mut t.compiler, "$jscomp.makeAsyncIterator");
+        mgr.inject_lib_for_field(
+            &mut t.compiler,
+            "$jscomp.asyncExecutePromiseGeneratorFunction",
+        );
+    }
+
+    let n1 = color_factory.create_number(&mut t.compiler, 1.0);
+    let make_iter = color_factory.create_jscomp_make_iterator_call(&mut t.compiler, n1, &scope);
+    assert_eq!(
+        make_iter.get_color(&t.compiler),
+        Some(
+            t.compiler
+                .get_color_registry()
+                .get(standard_colors::ITERATOR_ID)
+        )
+    );
+
+    let n2 = color_factory.create_number(&mut t.compiler, 2.0);
+    let from_iter =
+        color_factory.create_jscomp_array_from_iterator_call(&mut t.compiler, n2, &scope);
+    assert_eq!(
+        from_iter.get_color(&t.compiler),
+        Some(
+            t.compiler
+                .get_color_registry()
+                .get(standard_colors::ARRAY_ID)
+        )
+    );
+
+    let n3 = color_factory.create_number(&mut t.compiler, 3.0);
+    let from_iterable =
+        color_factory.create_jscomp_array_from_iterable_call(&mut t.compiler, n3, &scope);
+    assert_eq!(
+        from_iterable.get_color(&t.compiler),
+        Some(
+            t.compiler
+                .get_color_registry()
+                .get(standard_colors::ARRAY_ID)
+        )
+    );
+
+    let n4 = color_factory.create_number(&mut t.compiler, 4.0);
+    let async_iter =
+        color_factory.create_jscomp_make_async_iterator_call(&mut t.compiler, n4, &scope);
+    assert_eq!(
+        async_iter.get_color(&t.compiler),
+        Some(
+            t.compiler
+                .get_color_registry()
+                .get(standard_colors::ASYNC_ITERATOR_ITERABLE_ID)
+        )
+    );
+
+    let empty_gen =
+        color_factory.create_empty_async_generator_wrapper_argument(&mut t.compiler, None);
+    assert_eq!(
+        empty_gen.get_color(&t.compiler),
+        Some(standard_colors::TOP_OBJECT.clone())
+    );
+
+    let async_exec = color_factory.create_jscomp_async_execute_promise_generator_function_call(
+        &mut t.compiler,
+        &scope,
+        empty_gen,
+    );
+    assert_eq!(
+        async_exec.get_color(&t.compiler),
+        Some(
+            t.compiler
+                .get_color_registry()
+                .get(standard_colors::PROMISE_ID)
+        )
+    );
+}
+
+// port: AstFactoryTest#testCompilerCreateAstFactoryChecksOptimizationColorsBeforeTypeChecking
+#[test]
+fn test_compiler_create_ast_factory_checks_optimization_colors_before_type_checking() {
+    let mut t = AstFactoryTest::set_up();
+    assert!(t.parse_and_add_colors("var x = 1;").is_root(&t.compiler));
+    t.compiler.set_type_checking_has_run(false);
+    assert!(!t.compiler.has_type_checking_run());
+    assert!(t.compiler.has_optimization_colors());
+
+    let factory = t.compiler.create_ast_factory();
+    let num = factory.create_number(&mut t.compiler, 42.0);
+    assert_eq!(
+        num.get_color(&t.compiler),
+        Some(standard_colors::NUMBER.clone())
+    );
 }
 
 /// `classNode.getJSTypeRequired().assertFunctionType().getInstanceType()`

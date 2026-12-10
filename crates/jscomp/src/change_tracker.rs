@@ -135,6 +135,11 @@ impl ChangeTracker {
         changed_scope_nodes
     }
 
+    // port: ChangeTracker#forgetPass
+    pub fn forget_pass(&mut self, pass_name: &str) {
+        self.change_timeline.unmark(pass_name);
+    }
+
     // port: ChangeTracker#getChangeStamp
     pub fn get_change_stamp(&self) -> i32 {
         self.change_stamp.load(Ordering::Relaxed)

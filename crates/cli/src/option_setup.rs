@@ -116,8 +116,6 @@ pub fn coding_convention_class_name(value: &dyn CodingConvention) -> &'static st
     let debug = format!("{value:?}");
     if debug.starts_with("ClosureCodingConvention") {
         "ClosureCodingConvention"
-    } else if debug.starts_with("ChromeCodingConvention") {
-        "ChromeCodingConvention"
     } else {
         "DefaultCodingConvention"
     }
@@ -549,10 +547,6 @@ pub fn options_fields(
                 "polymerPass".into(),
                 options.is_polymer_pass_enabled().setup_json(),
             ),
-            (
-                "chromePass".into(),
-                options.is_chrome_pass_enabled().setup_json(),
-            ),
             ("j2clPassMode".into(), options.get_j2cl_pass().setup_json()),
             (
                 "j2clMinifierEnabled".into(),
@@ -689,10 +683,6 @@ pub fn options_fields(
                 options
                     .assume_forward_declared_for_missing_types()
                     .setup_json(),
-            ),
-            (
-                "unusedImportsToRemove".into(),
-                options.get_unused_imports_to_remove().setup_json(),
             ),
             (
                 "preserveTypeAnnotations".into(),

@@ -3362,7 +3362,7 @@ impl NodeId {
                     }
                 }
                 Prop::COLOR_FROM_CAST => {
-                    if self.get_color(ast).is_none() {
+                    if !self.has_color(ast) {
                         consumer("COLOR_FROM_CAST with no Color".into());
                     }
                 }
@@ -3968,10 +3968,7 @@ impl NodeId {
     }
     // port: Node#setColorFromTypeCast
     pub fn set_color_from_type_cast(self, ast: &mut Ast) {
-        check_state!(
-            self.get_color(ast).is_some(),
-            "Only use on nodes with colors present"
-        );
+        check_state!(self.has_color(ast), "Only use on nodes with colors present");
         self.put_boolean_prop(ast, Prop::COLOR_FROM_CAST, true);
     }
     // port: Node#isColorFromTypeCast
@@ -5684,11 +5681,27 @@ impl NodeId {
         }
         self
     }
+    // port: Node#hasJSType
+    pub fn has_jstype(self, ast: &Ast) -> bool {
+        matches!(ast.node_type_slot(self), Some(NodeType::JSType(_)))
+    }
+    // port: Node#hasColor
+    pub fn has_color(self, ast: &Ast) -> bool {
+        matches!(ast.node_type_slot(self), Some(NodeType::Color(_)))
+    }
     // port: Node#getJSType
     pub fn get_jstype(self, ast: &Ast) -> Option<TypeId> {
         match ast.node_type_slot(self) {
+            None => None,
             Some(NodeType::JSType(t)) => Some(t),
-            _ => None,
+            Some(NodeType::Color(_)) => {
+                check_state!(
+                    false,
+                    "Cannot call getJSType() on a node with optimization Color: %s",
+                    self.to_string_with_options(ast, true, false, false)
+                );
+                unreachable!()
+            }
         }
     }
     // port: Node#getJSTypeRequired
@@ -5723,8 +5736,16 @@ impl NodeId {
     #[inline]
     pub fn get_color_ref(self, ast: &Ast) -> Option<&Color> {
         match ast.node_type(self) {
+            None => None,
             Some(NodeTypeRef::Color(c)) => Some(c),
-            _ => None,
+            Some(NodeTypeRef::JSType(_)) => {
+                check_state!(
+                    false,
+                    "Cannot call getColor() on a node with JSType: %s",
+                    self.to_string_with_options(ast, true, false, false)
+                );
+                unreachable!()
+            }
         }
     }
     // port: Node#setColor

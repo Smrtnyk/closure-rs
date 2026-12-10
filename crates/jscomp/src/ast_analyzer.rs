@@ -354,12 +354,11 @@ impl AstAnalyzer {
 
         if self.use_types_for_local_optimization {
             // Rust-only: the color is inspected in place (performance divergence).
-            let color = n.get_color_ref(ast);
-            if let Some(color) = color {
-                return *color == *standard_colors::STRING;
+            if n.has_color(ast) {
+                return *n.get_color_ref(ast).unwrap() == *standard_colors::STRING;
             }
-            let type_ = n.get_jstype(ast);
-            if let Some(type_) = type_ {
+            if n.has_jstype(ast) {
+                let type_ = n.get_jstype(ast).unwrap();
                 let (type_registry, ast) = cx.get_type_registry_and_ast();
                 // Java dereferences the (nullable) typeRegistry field here.
                 let type_registry = type_registry.expect("NullPointerException: typeRegistry");

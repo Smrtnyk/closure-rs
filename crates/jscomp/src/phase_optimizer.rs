@@ -177,6 +177,27 @@ impl PhaseOptimizer {
     fn has_halting_errors(&self, compiler: &AbstractCompiler) -> bool {
         compiler.has_halting_errors()
     }
+    // port: PhaseOptimizer#getPassNamesToForgetAfter
+    fn get_pass_names_to_forget_after(passes: &[ScheduledPass]) -> Vec<Vec<String>> {
+        let mut names_to_forget_after = Vec::with_capacity(passes.len());
+        let mut names_run_later = IndexSet::<String>::default();
+        // Walk backwards, so that a name is only forgotten after its last entry.
+        for pass in passes.iter().rev() {
+            let named_passes: &[NamedPass] = match pass {
+                ScheduledPass::Named(named_pass) => std::slice::from_ref(named_pass),
+                ScheduledPass::Loop(loop_pass) => &loop_pass.my_passes,
+            };
+            let mut names_to_forget = Vec::new();
+            for named_pass in named_passes {
+                if names_run_later.insert(named_pass.name.clone()) {
+                    names_to_forget.push(named_pass.name.clone());
+                }
+            }
+            names_to_forget_after.push(names_to_forget);
+        }
+        names_to_forget_after.reverse();
+        names_to_forget_after
+    }
     // port: PhaseOptimizer#hasScopeChanged
     pub fn has_scope_changed(&self, compiler: &AbstractCompiler, n: NodeId) -> bool {
         if !self.in_loop {
@@ -191,11 +212,12 @@ impl CompilerPass for PhaseOptimizer {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         // The list is temporarily moved so nested passes can borrow optimizer bookkeeping.
         let mut passes = std::mem::take(&mut self.passes);
+        let pass_names_to_forget_after = Self::get_pass_names_to_forget_after(&passes);
         let previous_state = compiler
             .phase_optimizer
             .replace(self.scope_change_state.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            for pass in &mut passes {
+            for (i, pass) in passes.iter_mut().enumerate() {
                 if Platform::is_thread_interrupted() {
                     panic!("java.lang.InterruptedException");
                 }
@@ -205,6 +227,11 @@ impl CompilerPass for PhaseOptimizer {
                 }
                 if self.has_halting_errors(compiler) {
                     return;
+                }
+                // Passes that will not run again in this optimizer no longer need the changes
+                // recorded since their last run.
+                for name in &pass_names_to_forget_after[i] {
+                    compiler.get_change_tracker().forget_pass(name);
                 }
             }
         }));
@@ -232,6 +259,7 @@ impl NamedPass {
         root: NodeId,
     ) {
         self.factory.validate_preconditions(compiler.get_options());
+        self.factory.validate_state_preconditions(compiler);
         if optimizer.validity_check.is_some() {
             optimizer.change_verifier =
                 Some(ChangeVerifier::new(compiler).snapshot(compiler, optimizer.js_root.unwrap()));

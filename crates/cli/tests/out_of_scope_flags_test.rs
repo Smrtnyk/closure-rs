@@ -77,10 +77,6 @@ fn activating_flags_are_refused() {
         )
     };
     let polymer = refused("--polymer_version", "the Polymer passes are");
-    let chrome = refused(
-        "--chrome_pass",
-        "the Chrome coding convention and passes are",
-    );
     let typed_ast = refused("--typed_ast_output_file", "writing TypedAST files is");
     let cases: Vec<(Vec<&str>, String)> = vec![
         (
@@ -118,9 +114,6 @@ fn activating_flags_are_refused() {
             vec!["--polymer_version=3", "--compilation_level=BUNDLE"],
             polymer.clone(),
         ),
-        (vec!["--chrome_pass"], chrome.clone()),
-        (vec!["--chrome_pass=true"], chrome.clone()),
-        (vec!["--chrome_pass", "--third_party"], chrome.clone()),
         (
             vec!["--typed_ast_output_file=out.typedast"],
             typed_ast.clone(),
@@ -130,17 +123,12 @@ fn activating_flags_are_refused() {
         (
             vec![
                 "--instrument_for_coverage_option=LINE",
-                "--chrome_pass",
                 "--typed_ast_output_file=x",
             ],
-            format!("{}{chrome}{typed_ast}", instrumentation("LINE")),
+            format!("{}{typed_ast}", instrumentation("LINE")),
         ),
         (
-            vec![
-                "--polymer_version=1",
-                "--chrome_pass",
-                "--typed_ast_output_file=x",
-            ],
+            vec!["--polymer_version=1", "--typed_ast_output_file=x"],
             polymer.clone(),
         ),
     ];
@@ -198,7 +186,6 @@ fn inactive_values_compile_as_in_java() {
         &["--instrument_mapping_report="],
         &["--production_instrumentation_array_name="],
         &["--production_instrumentation_array_name=arr"],
-        &["--chrome_pass=false"],
         &["--j2cl_pass=OFF"],
         &["--j2cl_pass=AUTO"],
         &["--j2cl_pass="],

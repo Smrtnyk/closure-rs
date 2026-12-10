@@ -1412,6 +1412,30 @@ fn test_multiple_identical_important_comments() {
     );
 }
 
+// port: CompilerTest#testLicenseBreaksHtmlScriptSequences
+#[test]
+fn test_license_breaks_html_script_sequences() {
+    // A license must not be able to end the script element when the output is inlined in HTML.
+    let js = concat!(
+        "/** @license a </script><script>alert(1)</script> b </STYLE> c <!-- d <e> */",
+        " console.log(0);"
+    );
+    let license = " a <\\/script><script>alert(1)<\\/script> b <\\/STYLE> c <\\!-- d <e> ";
+    test_comment_output(js, &format!("/*\n{license}*/\nconsole.log(0);"));
+
+    let mut c = compiler();
+    c.compile(
+        &[],
+        &[file("testcode", js), file("stdexterns", CONSOLE_EXTERNS)],
+        advanced(),
+    );
+    let script = c.get_js_root().unwrap().get_first_child(&c).unwrap();
+    assert_eq!(
+        c.to_source_for_node(script),
+        format!("/*\n{license}*/\nconsole.log(0)")
+    );
+}
+
 // port: CompilerTest#testLicenseInTree
 #[test]
 fn test_license_in_tree() {
@@ -3803,4 +3827,192 @@ fn js_type_registry_state_unchanged_by_check_without_type_checking() {
         compiler.get_js_type_registry_state(),
         JsTypeRegistryState::UNINITIALIZED
     );
+}
+
+// port: CompilerTest#createUnrecordedLetInjectorPass
+fn create_unrecorded_let_injector_pass() -> closure_jscomp::pass_factory::PassFactory {
+    use closure_jscomp::pass_factory::PassFactory;
+    use closure_rhino::ir::IR;
+    PassFactory::builder()
+        .set_name("injectUnrecordedLet")
+        .set_internal_factory(Arc::new(|_| {
+            Box::new(|compiler: &mut Compiler, _externs: NodeId, root: NodeId| {
+                let script = root.get_first_child(compiler).unwrap();
+                let name = IR::name(compiler, "y");
+                let num = IR::number(compiler, 2.0);
+                let let_node =
+                    IR::let_with_value(compiler, name, num).srcref_tree(compiler, script);
+                script.add_child_to_back(compiler, let_node);
+                compiler.report_change_to_enclosing_scope(script);
+            })
+        }))
+        .build()
+}
+
+struct OverridePassConfig {
+    delegate: closure_jscomp::default_pass_config::DefaultPassConfig,
+    options: CompilerOptions,
+    whitespace_passes: Option<Vec<closure_jscomp::pass_factory::PassFactory>>,
+    transpile_passes: Option<Vec<closure_jscomp::pass_factory::PassFactory>>,
+}
+
+impl closure_jscomp::pass_config::PassConfig for OverridePassConfig {
+    fn get_options(&self) -> &CompilerOptions {
+        &self.options
+    }
+    fn as_pass_config(&self) -> &dyn closure_jscomp::pass_config::PassConfig {
+        self
+    }
+    fn get_delegate(&self) -> Option<&dyn closure_jscomp::pass_config::PassConfig> {
+        Some(&self.delegate)
+    }
+    fn get_whitespace_only_passes(&self) -> closure_jscomp::pass_list_builder::PassListBuilder {
+        if let Some(factories) = &self.whitespace_passes {
+            let mut passes =
+                closure_jscomp::pass_list_builder::PassListBuilder::new(self.options.clone());
+            for factory in factories {
+                passes.maybe_add(factory.clone());
+            }
+            passes
+        } else {
+            self.delegate.get_whitespace_only_passes()
+        }
+    }
+    fn get_transpile_only_passes(&self) -> closure_jscomp::pass_list_builder::PassListBuilder {
+        if let Some(factories) = &self.transpile_passes {
+            let mut passes =
+                closure_jscomp::pass_list_builder::PassListBuilder::new(self.options.clone());
+            for factory in factories {
+                passes.maybe_add(factory.clone());
+            }
+            passes
+        } else {
+            self.delegate.get_transpile_only_passes()
+        }
+    }
+    fn get_checks(&self) -> closure_jscomp::pass_list_builder::PassListBuilder {
+        self.delegate.get_checks()
+    }
+    fn get_optimizations(&self) -> closure_jscomp::pass_list_builder::PassListBuilder {
+        self.delegate.get_optimizations()
+    }
+    fn get_finalizations(&self) -> closure_jscomp::pass_list_builder::PassListBuilder {
+        self.delegate.get_finalizations()
+    }
+}
+
+// port: CompilerTest#testWhitespaceOnlyPassesRunsValidityCheckUnderDevModeEveryPass
+#[test]
+fn test_whitespace_only_passes_runs_validity_check_under_dev_mode_every_pass() {
+    use closure_jscomp::{compiler_options::DevMode, default_pass_config::DefaultPassConfig};
+    for dev_mode in [DevMode::OFF, DevMode::EVERY_PASS] {
+        let mut options = CompilerOptions::new();
+        options.set_dev_mode(dev_mode);
+        let mut c = Compiler::new();
+        c.set_pass_config(Box::new(OverridePassConfig {
+            delegate: DefaultPassConfig::new(options.clone()),
+            options: options.clone(),
+            whitespace_passes: Some(vec![create_unrecorded_let_injector_pass()]),
+            transpile_passes: None,
+        }));
+        c.init(
+            &[file("externs.js", "")],
+            &[file("input.js", "var x = 1;")],
+            options,
+        );
+        c.parse();
+
+        if dev_mode == DevMode::OFF {
+            c.whitespace_only_passes();
+        } else {
+            let msg = panic_message(|| c.whitespace_only_passes());
+            assert!(
+                msg.contains("SCRIPT node should be marked as containing feature let declaration"),
+                "{msg}"
+            );
+        }
+    }
+}
+
+// port: CompilerTest#testTranspileAndDontCheckRunsValidityCheckUnderDevModeEveryPass
+#[test]
+fn test_transpile_and_dont_check_runs_validity_check_under_dev_mode_every_pass() {
+    use closure_jscomp::{compiler_options::DevMode, default_pass_config::DefaultPassConfig};
+    for dev_mode in [DevMode::OFF, DevMode::EVERY_PASS] {
+        let mut options = CompilerOptions::new();
+        options.set_skip_non_transpilation_passes(true);
+        options.set_dev_mode(dev_mode);
+        let mut c = Compiler::new();
+        c.set_pass_config(Box::new(OverridePassConfig {
+            delegate: DefaultPassConfig::new(options.clone()),
+            options: options.clone(),
+            whitespace_passes: None,
+            transpile_passes: Some(vec![create_unrecorded_let_injector_pass()]),
+        }));
+        c.init(
+            &[file("externs.js", "")],
+            &[file("input.js", "var x = 1;")],
+            options,
+        );
+        c.parse();
+
+        if dev_mode == DevMode::OFF {
+            c.transpile_and_dont_check();
+        } else {
+            let msg = panic_message(|| c.transpile_and_dont_check());
+            assert!(
+                msg.contains("SCRIPT node should be marked as containing feature let declaration"),
+                "{msg}"
+            );
+        }
+    }
+}
+
+// port: CompilerTest#testRunCustomPassesRunsValidityCheckUnderDevModeEveryPass
+#[test]
+fn test_run_custom_passes_runs_validity_check_under_dev_mode_every_pass() {
+    use closure_jscomp::{
+        compiler_options::DevMode, custom_pass_execution_time::CustomPassExecutionTime,
+        default_pass_config::DefaultPassConfig,
+    };
+    use closure_rhino::ir::IR;
+    for dev_mode in [DevMode::OFF, DevMode::EVERY_PASS] {
+        let mut options = CompilerOptions::new();
+        CompilationLevel::WHITESPACE_ONLY.set_options_for_compilation_level(&mut options);
+        options.set_dev_mode(dev_mode);
+        options.add_custom_pass(
+            CustomPassExecutionTime::BEFORE_CHECKS,
+            Arc::new(Mutex::new(
+                |compiler: &mut Compiler, _externs: NodeId, root: NodeId| {
+                    let script = root.get_first_child(compiler).unwrap();
+                    let name = IR::name(compiler, "y");
+                    let num = IR::number(compiler, 2.0);
+                    let let_node =
+                        IR::let_with_value(compiler, name, num).srcref_tree(compiler, script);
+                    script.add_child_to_back(compiler, let_node);
+                },
+            )),
+        );
+        let mut c = Compiler::new();
+        c.set_pass_config(Box::new(OverridePassConfig {
+            delegate: DefaultPassConfig::new(options.clone()),
+            options: options.clone(),
+            whitespace_passes: Some(Vec::new()),
+            transpile_passes: None,
+        }));
+        let externs = file("externs.js", "");
+        let input = file("input.js", "var x = 1;");
+
+        if dev_mode == DevMode::OFF {
+            c.compile_single(externs, input, options);
+        } else {
+            let msg = panic_message(|| {
+                c.compile_single(externs, input, options);
+            });
+            assert!(
+                msg.contains("SCRIPT node should be marked as containing feature let declaration"),
+                "{msg}"
+            );
+        }
+    }
 }

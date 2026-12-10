@@ -575,6 +575,7 @@ static BUILTINS: LazyLock<Builtins> = LazyLock::new(|| {
     );
     types.push(&crate::closure_primitive_errors::INVALID_CLOSURE_CALL_SCOPE_ERROR);
     types.push(&crate::closure_primitive_errors::INVALID_GET_CALL_SCOPE);
+    types.push(&crate::check_closure_imports::DESTRUCTURING_DEFAULT_PROVIDE);
     let group = Arc::new(DiagnosticGroup::new_named(
         "closureDepMethodUsageChecks",
         &types,

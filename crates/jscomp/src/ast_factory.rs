@@ -58,7 +58,6 @@ use crate::{
 use closure_jstype::{
     JSTypeRegistry, TypeId, function_type::FunctionType, js_type::JSType,
     js_type_native::JSTypeNative, object_type, object_type::ObjectType,
-    template_type_replacer::TemplateTypeReplacer,
 };
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::{
@@ -864,11 +863,7 @@ impl AstFactory {
         variable_name: impl Into<JsString>,
         value: NodeId,
     ) -> NodeId {
-        let type_ = {
-            let ast = cx.get_type_registry_and_ast_mut().1;
-            Self::type_jstype_and_color(value.get_jstype(ast), value.get_color(ast))
-        };
-        let name_node = self.create_constant_name(cx, variable_name, type_);
+        let name_node = self.create_constant_name(cx, variable_name, Self::type_node(value));
         IR::const_node(cx.get_type_registry_and_ast_mut().1, name_node, value)
     }
 
@@ -1651,8 +1646,7 @@ impl AstFactory {
     ) -> NodeId {
         let ast = cx.get_type_registry_and_ast_mut().1;
         let result = IR::string_key_with_value(ast, key, value);
-        let type_ = Self::type_jstype_and_color(value.get_jstype(ast), value.get_color(ast));
-        self.set_js_type_or_color(cx, type_, result);
+        self.set_js_type_or_color(cx, Self::type_node(value), result);
         result
     }
 
@@ -1665,8 +1659,7 @@ impl AstFactory {
     ) -> NodeId {
         let ast = cx.get_type_registry_and_ast_mut().1;
         let result = IR::computed_prop(ast, key, value);
-        let type_ = Self::type_jstype_and_color(value.get_jstype(ast), value.get_color(ast));
-        self.set_js_type_or_color(cx, type_, result);
+        self.set_js_type_or_color(cx, Self::type_node(value), result);
         result
     }
 
@@ -1678,7 +1671,11 @@ impl AstFactory {
         name: impl Into<JsString>,
         value: NodeId,
     ) -> NodeId {
-        let return_type = value.get_jstype(cx.get_type_registry_and_ast_mut().1);
+        let return_type = if self.is_adding_types() {
+            value.get_jstype(cx.get_type_registry_and_ast_mut().1)
+        } else {
+            None
+        };
         // Name is stored on the GETTER_DEF node. The function has no name.
         let return_node = self.create_return(cx, value);
         let body = IR::block_with_child(cx.get_type_registry_and_ast_mut().1, return_node);
@@ -1718,8 +1715,7 @@ impl AstFactory {
     ) -> NodeId {
         let ast = cx.get_type_registry_and_ast_mut().1;
         let result = IR::comma(ast, left, right);
-        let type_ = Self::type_jstype_and_color(right.get_jstype(ast), right.get_color(ast));
-        self.set_js_type_or_color(cx, type_, result);
+        self.set_js_type_or_color(cx, Self::type_node(right), result);
         result
     }
 
@@ -2477,28 +2473,6 @@ impl AstFactory {
             .get_js_lib_field(field_name)
     }
 
-    /// Rust-only: the JSTYPE branch shared by the `$jscomp` iterator helpers: fills the template
-    /// type of `callee`'s function type with `template_type` and returns its return type.
-    // port: AstFactory#createJSCompMakeIteratorCall (JSTYPE branch)
-    fn replace_callee_template_and_get_return_type<C: AstFactoryContext + ?Sized>(
-        &self,
-        cx: &mut C,
-        callee: NodeId,
-        template_type: TypeId,
-    ) -> Type {
-        let (registry, ast) = cx.get_type_registry_and_ast_mut();
-        let registry = registry.expect("NullPointerException: registry");
-        let callee_type = callee
-            .get_jstype(ast)
-            .expect("NullPointerException: getJSType()");
-        let replaced = Self::replace_template(registry, ast, callee_type, &[template_type]);
-        callee.set_jstype(ast, Some(replaced));
-        let return_type = replaced
-            .assert_function_type(registry, ast)
-            .get_return_type(registry);
-        Self::type_jstype(Some(return_type))
-    }
-
     /// Given an iterable like `rhs` in
     ///
     /// ```js
@@ -2517,41 +2491,21 @@ impl AstFactory {
         C: AstFactoryContext + ?Sized,
         S: AstFactoryStaticScope<C> + ?Sized,
     {
+        check_state!(
+            self.type_mode != TypeMode::JSTYPE,
+            "Stage-2 runtime helper createJSCompMakeIteratorCall requires Color or untyped AstFactory mode"
+        );
         let make_iterator = self.get_js_lib_field("$jscomp.makeIterator");
         let make_iterator_name = self.create_qname_for_field(cx, scope, make_iterator.as_ref());
-        let type_ = match self.type_mode {
-            TypeMode::JSTYPE => {
-                // Since createCall (currently) doesn't handle templated functions, fill in the
-                // template types
-                // of makeIteratorName manually.
-                // e.g get `number` from `Iterable<number>`
-                let iterable_type = {
-                    let (registry, ast) = cx.get_type_registry_and_ast_mut();
-                    let registry = registry.expect("NullPointerException: registry");
-                    let key = registry.get_iterable_value_template();
-                    iterable
-                        .get_jstype(ast)
-                        .expect("NullPointerException: getJSType()")
-                        .get_template_type_map(registry)
-                        .get_resolved_template_type(registry, ast, key)
-                };
-                // e.g. replace
-                //   function(Iterable<T>): Iterator<T>
-                // with
-                //   function(Iterable<number>): Iterator<number>
-                self.replace_callee_template_and_get_return_type(
-                    cx,
-                    make_iterator_name,
-                    iterable_type,
-                )
-            }
-            TypeMode::COLOR => Self::type_(
+        let type_ = if self.type_mode == TypeMode::COLOR {
+            Self::type_(
                 self.color_registry
                     .as_ref()
                     .expect("NullPointerException: colorRegistry")
                     .get(standard_colors::ITERATOR_ID),
-            ),
-            TypeMode::NONE => Self::no_type_information(),
+            )
+        } else {
+            Self::no_type_information()
         };
         let call = self.create_call(cx, make_iterator_name, type_, &[iterable]);
         call.put_boolean_prop(cx.get_type_registry_and_ast_mut().1, Prop::FREE_CALL, true);
@@ -2601,41 +2555,23 @@ impl AstFactory {
         C: AstFactoryContext + ?Sized,
         S: AstFactoryStaticScope<C> + ?Sized,
     {
+        check_state!(
+            self.type_mode != TypeMode::JSTYPE,
+            "Stage-2 runtime helper createJscompArrayFromIteratorCall requires Color or untyped AstFactory mode"
+        );
         let array_from_iterator = self.get_js_lib_field("$jscomp.arrayFromIterator");
         let make_iterator_name =
             self.create_qname_for_field(cx, scope, array_from_iterator.as_ref());
-        let result_type = match self.type_mode {
-            TypeMode::JSTYPE => {
-                // Since createCall (currently) doesn't handle templated functions, fill in the
-                // template types of makeIteratorName manually.
-                let iterable_type = {
-                    let (registry, ast) = cx.get_type_registry_and_ast_mut();
-                    let registry = registry.expect("NullPointerException: registry");
-                    let key = registry.get_iterator_value_template();
-                    iterator
-                        .get_jstype(ast)
-                        .expect("NullPointerException: getJSType()")
-                        .get_template_type_map(registry)
-                        .get_resolved_template_type(registry, ast, key)
-                };
-                // e.g. replace
-                //   function(Iterator<T>): Array<T>
-                // with
-                //   function(Iterator<number>): Array<number>
-                self.replace_callee_template_and_get_return_type(
-                    cx,
-                    make_iterator_name,
-                    iterable_type,
-                )
-            }
-            // colors don't include generics, so just set the return type to Array.
-            TypeMode::COLOR => Self::type_(
+        // colors don't include generics, so just set the return type to Array.
+        let result_type = if self.type_mode == TypeMode::COLOR {
+            Self::type_(
                 self.color_registry
                     .as_ref()
                     .expect("NullPointerException: colorRegistry")
                     .get(standard_colors::ARRAY_ID),
-            ),
-            TypeMode::NONE => Self::no_type_information(),
+            )
+        } else {
+            Self::no_type_information()
         };
         let call = self.create_call(cx, make_iterator_name, result_type, &[iterator]);
         call.put_boolean_prop(cx.get_type_registry_and_ast_mut().1, Prop::FREE_CALL, true);
@@ -2660,41 +2596,23 @@ impl AstFactory {
         C: AstFactoryContext + ?Sized,
         S: AstFactoryStaticScope<C> + ?Sized,
     {
+        check_state!(
+            self.type_mode != TypeMode::JSTYPE,
+            "Stage-2 runtime helper createJscompArrayFromIterableCall requires Color or untyped AstFactory mode"
+        );
         let array_from_iterable = self.get_js_lib_field("$jscomp.arrayFromIterable");
         let make_iterable_name =
             self.create_qname_for_field(cx, scope, array_from_iterable.as_ref());
-        let result_type = match self.type_mode {
-            TypeMode::JSTYPE => {
-                // Since createCall (currently) doesn't handle templated functions, fill in the
-                // template types of makeIteratorName manually.
-                let iterable_type = {
-                    let (registry, ast) = cx.get_type_registry_and_ast_mut();
-                    let registry = registry.expect("NullPointerException: registry");
-                    let key = registry.get_iterable_value_template();
-                    iterable
-                        .get_jstype(ast)
-                        .expect("NullPointerException: getJSType()")
-                        .get_template_type_map(registry)
-                        .get_resolved_template_type(registry, ast, key)
-                };
-                // e.g. replace
-                //   function(Iterable<T>): Array<T>
-                // with
-                //   function(Iterable<number>): Array<number>
-                self.replace_callee_template_and_get_return_type(
-                    cx,
-                    make_iterable_name,
-                    iterable_type,
-                )
-            }
-            // colors don't include generics, so just set the return type to Array.
-            TypeMode::COLOR => Self::type_(
+        // colors don't include generics, so just set the return type to Array.
+        let result_type = if self.type_mode == TypeMode::COLOR {
+            Self::type_(
                 self.color_registry
                     .as_ref()
                     .expect("NullPointerException: colorRegistry")
                     .get(standard_colors::ARRAY_ID),
-            ),
-            TypeMode::NONE => Self::no_type_information(),
+            )
+        } else {
+            Self::no_type_information()
         };
         let call = self.create_call(cx, make_iterable_name, result_type, &[iterable]);
         call.put_boolean_prop(cx.get_type_registry_and_ast_mut().1, Prop::FREE_CALL, true);
@@ -2719,126 +2637,47 @@ impl AstFactory {
         C: AstFactoryContext + ?Sized,
         S: AstFactoryStaticScope<C> + ?Sized,
     {
+        check_state!(
+            self.type_mode != TypeMode::JSTYPE,
+            "Stage-2 runtime helper createJSCompMakeAsyncIteratorCall requires Color or untyped AstFactory mode"
+        );
         let make_async_iterator = self.get_js_lib_field("$jscomp.makeAsyncIterator");
         let make_iterator_async_name =
             self.create_qname_for_field(cx, scope, make_async_iterator.as_ref());
-        let result_type = match self.type_mode {
-            TypeMode::JSTYPE => {
-                // Since createCall (currently) doesn't handle templated functions, fill in the
-                // template types of makeIteratorName manually.
-                // e.g get `number` from `AsyncIterable<number>`
-                let async_iterable_type = {
-                    let (registry, ast) = cx.get_type_registry_and_ast_mut();
-                    let registry = registry.expect("NullPointerException: registry");
-                    let iterable_type = iterable
-                        .get_jstype(ast)
-                        .expect("NullPointerException: getJSType()");
-                    crate::js_iterables::JsIterables::maybe_box_iterable_or_async_iterable(
-                        iterable_type,
-                        registry,
-                        ast,
-                    )
-                    .or_else(
-                        self.unknown_type
-                            .expect("NullPointerException: unknownType"),
-                    )
-                };
-                // e.g. replace
-                //   function(AsyncIterable<T>): AsyncIterator<T>
-                // with
-                //   function(AsyncIterable<number>): AsyncIterator<number>
-                self.replace_callee_template_and_get_return_type(
-                    cx,
-                    make_iterator_async_name,
-                    async_iterable_type,
-                )
-            }
-            TypeMode::COLOR => Self::type_(
+        let result_type = if self.type_mode == TypeMode::COLOR {
+            Self::type_(
                 self.color_registry
                     .as_ref()
                     .expect("NullPointerException: colorRegistry")
                     .get(standard_colors::ASYNC_ITERATOR_ITERABLE_ID),
-            ),
-            TypeMode::NONE => Self::no_type_information(),
+            )
+        } else {
+            Self::no_type_information()
         };
         let call = self.create_call(cx, make_iterator_async_name, result_type, &[iterable]);
         call.put_boolean_prop(cx.get_type_registry_and_ast_mut().1, Prop::FREE_CALL, true);
         call
     }
 
-    // port: AstFactory#replaceTemplate
-    fn replace_template(
-        registry: &mut JSTypeRegistry,
-        ast: &Ast,
-        templated_type: TypeId,
-        template_types: &[TypeId],
-    ) -> TypeId {
-        let template_keys = templated_type
-            .get_template_type_map(registry)
-            .get_template_keys()
-            .to_vec();
-        let type_map = registry.get_empty_template_type_map().copy_with_extension(
-            registry,
-            ast,
-            &template_keys,
-            template_types,
-        );
-        let mut replacer = TemplateTypeReplacer::for_partial_replacement(type_map);
-        templated_type.visit(registry, ast, &mut replacer)
-    }
-
     /// Creates an empty generator function with the correct return type to be an argument to
     /// `$jscomp.AsyncGeneratorWrapper`.
-    ///
-    /// - `asyncGeneratorWrapperType`: the instantiated type of
-    ///   `$jscomp.AsyncGeneratorWrapper`, e.g. `$jscomp.AsyncGeneratorWrapper<number>`. Only used
-    ///   when adding JSTypes.
     // port: AstFactory#createEmptyAsyncGeneratorWrapperArgument
+    // TODO(post-merge): drop unused `_async_generator_wrapper_type` parameter once `rewrite_async_iteration.rs` is updated.
     pub fn create_empty_async_generator_wrapper_argument<C: AstFactoryContext + ?Sized>(
         &self,
         cx: &mut C,
-        async_generator_wrapper_type: Option<TypeId>,
+        _async_generator_wrapper_type: Option<TypeId>,
     ) -> NodeId {
-        let mut generator_type = Self::no_type_information();
-
-        if self.is_adding_types() {
-            let (registry, ast) = cx.get_type_registry_and_ast_mut();
-            let registry = registry.expect("NullPointerException: registry");
-            let async_generator_wrapper_type =
-                async_generator_wrapper_type.expect("NullPointerException");
-            if async_generator_wrapper_type.is_unknown_type(registry, ast) {
-                // Not injecting libraries?
-                let generator = Self::get_native_type(Some(registry), JSTypeNative::GENERATOR_TYPE);
-                let unknown_type = self
-                    .unknown_type
-                    .expect("NullPointerException: unknownType");
-                let return_type = Self::replace_template(registry, ast, generator, &[unknown_type]);
-                generator_type =
-                    Self::type_jstype(Some(registry.create_function_type(ast, return_type, &[])));
-            } else {
-                // Generator<$jscomp.AsyncGeneratorWrapper$ActionRecord<number>>
-                let parameters = async_generator_wrapper_type
-                    .to_maybe_function_type(registry)
-                    .expect("NullPointerException: toMaybeFunctionType()")
-                    .get_parameters(registry);
-                // Iterables.getOnlyElement
-                check_argument!(
-                    parameters.len() == 1,
-                    "expected one element but was: %s",
-                    parameters.len()
-                );
-                let inner_function_return_type = parameters[0].get_jstype();
-                generator_type = Self::type_jstype(Some(registry.create_function_type(
-                    ast,
-                    inner_function_return_type,
-                    &[],
-                )));
-            }
-        } else if self.is_adding_colors() {
-            // colors don't model function types, so it's fine to fallback to the top object.
-            generator_type = Self::type_(standard_colors::TOP_OBJECT.clone());
-        }
-
+        check_state!(
+            self.type_mode != TypeMode::JSTYPE,
+            "Stage-2 runtime helper createEmptyAsyncGeneratorWrapperArgument requires Color or untyped AstFactory mode"
+        );
+        // colors don't model function types, so fallback to the top object when adding colors.
+        let generator_type = if self.is_adding_colors() {
+            Self::type_(standard_colors::TOP_OBJECT.clone())
+        } else {
+            Self::no_type_information()
+        };
         self.create_empty_generator_function(cx, generator_type)
     }
 
@@ -2855,32 +2694,22 @@ impl AstFactory {
         C: AstFactoryContext + ?Sized,
         S: AstFactoryStaticScope<C> + ?Sized,
     {
+        check_state!(
+            self.type_mode != TypeMode::JSTYPE,
+            "Stage-2 runtime helper createJscompAsyncExecutePromiseGeneratorFunctionCall requires Color or untyped AstFactory mode"
+        );
         let method = self.get_js_lib_field("$jscomp.asyncExecutePromiseGeneratorFunction");
         let jscomp_dot_async_execute_promise_generator_function =
             self.create_qname_for_field(cx, scope, method.as_ref());
-        let result_type = match self.type_mode {
-            TypeMode::JSTYPE => {
-                // TODO(bradfordcsmith): Maybe update the type to be more specific
-                // Currently this method expects `function(): !Generator<?>` and returns
-                // `Promise<?>`. Since we propagate type information only if type checking has
-                // already run, these unknowns probably don't matter, but we should be able to be
-                // more specific with the return type at least.
-                let (registry, ast) = cx.get_type_registry_and_ast_mut();
-                let registry = registry.expect("NullPointerException: registry");
-                let return_type = jscomp_dot_async_execute_promise_generator_function
-                    .get_jstype(ast)
-                    .expect("NullPointerException: getJSType()")
-                    .assert_function_type(registry, ast)
-                    .get_return_type(registry);
-                Self::type_jstype(Some(return_type))
-            }
-            TypeMode::COLOR => Self::type_(
+        let result_type = if self.type_mode == TypeMode::COLOR {
+            Self::type_(
                 self.color_registry
                     .as_ref()
                     .expect("NullPointerException: colorRegistry")
                     .get(standard_colors::PROMISE_ID),
-            ),
-            TypeMode::NONE => Self::type_jstype(self.unknown_type),
+            )
+        } else {
+            Self::no_type_information()
         };
         let call = self.create_call(
             cx,

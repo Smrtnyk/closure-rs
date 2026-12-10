@@ -135,3 +135,25 @@ fn test_construct_with_attached_node_clones_root() {
     assert!(expr.get_root().get_parent(&ast).is_none());
     assert_eq!(child.get_parent(&ast), Some(parent));
 }
+
+// port: JSTypeExpressionTest#testGetRecordPropertyNamesPreservesOrder
+#[test]
+fn test_get_record_property_names_preserves_order() {
+    let mut ast = Ast::new();
+    let lb = ast.new_node(Token::LB);
+    let p1 = ast.new_string_with_token(Token::STRING_KEY, "sectionName");
+    let p2 = ast.new_string_with_token(Token::STRING_KEY, "keyboardShortcuts");
+    let p3 = ast.new_string_with_token(Token::STRING_KEY, "sectionName");
+    lb.add_child_to_back(&mut ast, p1);
+    lb.add_child_to_back(&mut ast, p2);
+    lb.add_child_to_back(&mut ast, p3);
+    let expr = JSTypeExpression::new(lb, "source.js");
+    let names: Vec<_> = expr.get_record_property_names(&ast).into_iter().collect();
+    assert_eq!(
+        names,
+        vec![
+            JsString::from("sectionName"),
+            JsString::from("keyboardShortcuts"),
+        ]
+    );
+}

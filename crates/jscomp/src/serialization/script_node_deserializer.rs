@@ -657,6 +657,7 @@ impl Runner<'_> {
                 .clone_props_from(ast, closure_unaware_subtree_template_node);
 
             n.set_closure_unaware_shadow(ast, Some(shadow_root));
+            context_stack.pop();
             return n;
         }
         let children = ast_node.get_child_count();

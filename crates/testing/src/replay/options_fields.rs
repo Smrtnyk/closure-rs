@@ -434,9 +434,6 @@ pub fn set_field(
         "polymerPass" => {
             *options.replay_fields_mut().polymer_pass = OptionValue::decode_value(&decoded)?
         }
-        "chromePass" => {
-            *options.replay_fields_mut().chrome_pass = OptionValue::decode_value(&decoded)?
-        }
         "j2clPassMode" => {
             *options.replay_fields_mut().j2cl_pass_mode = OptionValue::decode_value(&decoded)?
         }
@@ -579,10 +576,6 @@ pub fn set_field(
             *options
                 .replay_fields_mut()
                 .assume_forward_declared_for_missing_types = OptionValue::decode_value(&decoded)?
-        }
-        "unusedImportsToRemove" => {
-            *options.replay_fields_mut().unused_imports_to_remove =
-                OptionValue::decode_value(&decoded)?
         }
         "preserveTypeAnnotations" => {
             *options.replay_fields_mut().preserve_type_annotations =
@@ -1121,7 +1114,6 @@ pub fn get_field(options: &CompilerOptions, name: &str) -> Result<JsonValue, Thr
             .encode_value()?,
         "angularPass" => options.replay_fields().angular_pass.encode_value()?,
         "polymerPass" => options.replay_fields().polymer_pass.encode_value()?,
-        "chromePass" => options.replay_fields().chrome_pass.encode_value()?,
         "j2clPassMode" => options.replay_fields().j2cl_pass_mode.encode_value()?,
         "j2clMinifierEnabled" => options
             .replay_fields()
@@ -1223,10 +1215,6 @@ pub fn get_field(options: &CompilerOptions, name: &str) -> Result<JsonValue, Thr
         "assumeForwardDeclaredForMissingTypes" => options
             .replay_fields()
             .assume_forward_declared_for_missing_types
-            .encode_value()?,
-        "unusedImportsToRemove" => options
-            .replay_fields()
-            .unused_imports_to_remove
             .encode_value()?,
         "preserveTypeAnnotations" => options
             .replay_fields()

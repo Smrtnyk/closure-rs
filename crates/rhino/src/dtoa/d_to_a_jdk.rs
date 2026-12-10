@@ -345,11 +345,9 @@ mod tests {
             check_multiply(1_073_741_824, 1_073_741_825),
             Err(DToAError::BigIntegerOverflow)
         );
-        // The pinned estimate is k=650014105 for this low-word subnormal. pow
-        // fits, but S.shiftLeft exceeds MAX_BIT_LENGTH; no giant power is allocated.
         assert_eq!(
             number_to_string(f64::from_bits(0x0000000042e886ef)),
-            Err(DToAError::BigIntegerOverflow)
+            Ok("5.546060544e-315".encode_utf16().collect())
         );
         // pow(650000000) fits; the following S.shiftLeft(s2) exceeds checkRange.
         assert_eq!(

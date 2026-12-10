@@ -1515,7 +1515,8 @@ impl NodeUtil {
         use crate::colors::standard_colors as StandardColors;
         if use_type {
             // Rust-only: the color is inspected in place (performance divergence).
-            if let Some(color) = n.get_color_ref(ast) {
+            if n.has_color(ast) {
+                let color = n.get_color_ref(ast).unwrap();
                 if *color == *StandardColors::STRING {
                     return true;
                 } else if *color == *StandardColors::NUMBER
@@ -1525,8 +1526,8 @@ impl NodeUtil {
                 {
                     return false;
                 }
-            }
-            if let Some(r#type) = n.get_jstype(ast) {
+            } else if n.has_jstype(ast) {
+                let r#type = n.get_jstype(ast).unwrap();
                 let types = types.expect("a node carries a JSType but no JSTypeRegistry was given");
                 if r#type.is_string_value_type(types) {
                     return true;
@@ -1883,6 +1884,31 @@ impl NodeUtil {
             n.set_is_optional_chain_start(ast, false);
             n.set_token(ast, Self::get_non_opt_chain_token(n.get_token(ast)));
         }
+    }
+    /// Replaces `n` with `replacement`, first converting any continuation of `n`'s
+    /// optional-chain segment into non-optional operations when `n` starts that segment.
+    ///
+    /// Use this when replacing an optional-chain start whose receiver is known to be non-nullish
+    /// (so its `?.` never short-circuits), e.g. `[1, 2, 3]?.length.toString()` ->
+    /// `(3).toString()`.
+    // port: NodeUtil#replaceWithAndRepairOptChain
+    pub fn replace_with_and_repair_opt_chain(ast: &mut Ast, n: NodeId, replacement: NodeId) {
+        check_argument!(
+            !Self::is_opt_chain_node(ast, n) || n.is_optional_chain_start(ast),
+            "%s",
+            n.to_string(ast)
+        );
+        let parent = n.get_parent(ast);
+        if n.is_optional_chain_start(ast)
+            && let Some(parent) = parent
+            && Self::is_opt_chain_node(ast, parent)
+            && n.is_first_child_of(ast, Some(parent))
+            && !parent.is_optional_chain_start(ast)
+        {
+            let end = Self::get_end_of_opt_chain_segment(ast, parent);
+            Self::convert_to_non_optional_chain_segment_down_to(ast, end, n);
+        }
+        n.replace_with(ast, replacement);
     }
     // port: NodeUtil#getNonOptChainToken
     pub fn get_non_opt_chain_token(opt_chain_token: Token) -> Token {
@@ -5043,9 +5069,17 @@ impl NodeUtil {
         if !fn_node.is_function(ast) {
             return false;
         }
-        let type_ = fn_node.get_jstype(ast);
+        let type_ = if fn_node.has_jstype(ast) {
+            fn_node.get_jstype(ast)
+        } else {
+            None
+        };
         let js_doc_info = Self::get_best_jsdoc_info(ast, fn_node);
-        let color = fn_node.get_color(ast);
+        let color = if fn_node.has_color(ast) {
+            fn_node.get_color_ref(ast)
+        } else {
+            None
+        };
         type_.is_some_and(|type_| type_.is_constructor(types))
             || js_doc_info.is_some_and(|info| info.is_constructor())
             || color.is_some_and(|color| color.is_constructor())

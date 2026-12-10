@@ -186,7 +186,6 @@ pub struct DefaultPassConfig {
     pub gather_extern_properties_check: PassFactory,
     pub gather_extern_properties_optimize: PassFactory,
     pub polymer_pass: PassFactory,
-    pub chrome_pass: PassFactory,
     pub j2cl_constant_hoister_pass: PassFactory,
     pub j2cl_clinit_pass: PassFactory,
     pub j2cl_property_inliner_pass: PassFactory,
@@ -273,15 +272,10 @@ impl DefaultPassConfig {
             .build();
         let extra_requires = PassFactory::builder()
             .set_name("checkExtraRequires")
-            // Java reads `options` (the compiler's options) when the factory runs.
+            // TODO(post-merge): drop `None` arg once CheckExtraRequires::new takes 1 argument.
             .set_internal_factory(Arc::new(|compiler| {
-                let requires_to_remove = compiler
-                    .get_options()
-                    .get_unused_imports_to_remove()
-                    .clone();
                 Box::new(crate::lint::check_extra_requires::CheckExtraRequires::new(
-                    compiler,
-                    requires_to_remove,
+                    compiler, None,
                 ))
             }))
             .build();
@@ -1071,12 +1065,8 @@ impl DefaultPassConfig {
             .build();
         let disambiguate_properties = PassFactory::builder()
             .set_name(pass_names::DISAMBIGUATE_PROPERTIES)
-            .set_precondition_check(Arc::new(|options| PreconditionResult {
-                success: options.get_assume_properties_are_statically_analyzable(),
-                message: Some(
-                    "requires assumePropertiesAreStaticallyAnalyzable to be enabled".into(),
-                ),
-            }))
+            .set_precondition_check(Arc::new(Self::require_properties_are_statically_analyzable))
+            .set_state_precondition_check(Arc::new(Self::require_optimization_colors))
             .set_internal_factory(Arc::new(|compiler| {
                 let properties_that_must_disambiguate = compiler
                     .get_options()
@@ -1244,6 +1234,7 @@ impl DefaultPassConfig {
             .set_internal_factory(Arc::new(|compiler| {
                 Box::new(crate::inline_properties::InlineProperties::new(compiler))
             }))
+            .set_state_precondition_check(Arc::new(Self::require_optimization_colors))
             .build();
         let isolate_polyfills = PassFactory::builder()
             .set_name("IsolatePolyfills")
@@ -1439,12 +1430,8 @@ impl DefaultPassConfig {
             .build();
         let ambiguate_properties = PassFactory::builder()
             .set_name(pass_names::AMBIGUATE_PROPERTIES)
-            .set_precondition_check(Arc::new(|options| PreconditionResult {
-                success: options.get_assume_properties_are_statically_analyzable(),
-                message: Some(
-                    "requires assumePropertiesAreStaticallyAnalyzable to be enabled".into(),
-                ),
-            }))
+            .set_precondition_check(Arc::new(Self::require_properties_are_statically_analyzable))
+            .set_state_precondition_check(Arc::new(Self::require_optimization_colors))
             .set_internal_factory(Arc::new(|compiler| {
                 let extern_properties =
                     closure_rhino::check_not_null!(compiler.get_extern_properties())
@@ -1601,11 +1588,6 @@ impl DefaultPassConfig {
             .set_name("polymerPass")
             // unported: PolymerPass (Polymer is out of scope per docs/PORTING.md §2)
             .set_unported_internal_factory("PolymerPass")
-            .build();
-        let chrome_pass = PassFactory::builder()
-            .set_name("chromePass")
-            // unported: ChromePass (Chrome-specific, out of scope per docs/PORTING.md §2)
-            .set_unported_internal_factory("ChromePass")
             .build();
         let j2cl_constant_hoister_pass = PassFactory::builder()
             .set_name("j2clConstantHoisterPass")
@@ -2003,7 +1985,6 @@ impl DefaultPassConfig {
             gather_extern_properties_check,
             gather_extern_properties_optimize,
             polymer_pass,
-            chrome_pass,
             j2cl_constant_hoister_pass,
             j2cl_clinit_pass,
             j2cl_property_inliner_pass,
@@ -2227,6 +2208,18 @@ impl DefaultPassConfig {
             message: Some("requires assumePropertiesAreStaticallyAnalyzable to be enabled".into()),
         }
     }
+    // port: DefaultPassConfig#requireOptimizationColors
+    pub fn require_optimization_colors(
+        compiler: &crate::abstract_compiler::AbstractCompiler,
+    ) -> PreconditionResult {
+        PreconditionResult {
+            success: compiler.has_optimization_colors(),
+            message: Some(
+                "requires optimization colors (ConvertTypesToColors or deserialized TypedAST)"
+                    .into(),
+            ),
+        }
+    }
     // port: DefaultPassConfig#getAdditionalReplacements
     pub fn get_additional_replacements(
         ast: &mut Ast,
@@ -2382,9 +2375,6 @@ impl DefaultPassConfig {
         checks.maybe_add(self.create_module_map_pass.clone());
         if options.get_process_common_js_modules() {
             checks.maybe_add(self.rewrite_common_js_modules.clone());
-        }
-        if options.is_chrome_pass_enabled() {
-            checks.maybe_add(self.chrome_pass.clone());
         }
         checks.maybe_add(self.check_js_doc_and_es6_modules.clone());
         checks.maybe_add(self.check_type_import_code_references.clone());
@@ -3013,21 +3003,11 @@ impl DefaultPassConfig {
     // port: DefaultPassConfig#assertValidOrderForChecks
     pub fn assert_valid_order_for_checks(&self, checks: &mut PassListBuilder) {
         checks.assert_pass_order(&self.declared_global_externs_on_window.clone(), &self.check_vars.clone(), "declaredGlobalExternsOnWindow must happen before VarCheck, which adds synthetic externs");
-        checks.assert_pass_order(
-            &self.chrome_pass.clone(),
-            &self.check_js_doc_and_es6_modules.clone(),
-            "The ChromePass must run before after JsDoc and Es6 module checking.",
-        );
         checks.assert_pass_order(&self.closure_rewrite_module.clone(), &self.process_defines_check.clone(), "Must rewrite goog.module before processing @define's, so that @defines in modules work.");
         checks.assert_pass_order(
             &self.closure_primitives.clone(),
             &self.polymer_pass.clone(),
             "The Polymer pass must run after goog.provide processing.",
-        );
-        checks.assert_pass_order(
-            &self.chrome_pass.clone(),
-            &self.polymer_pass.clone(),
-            "The Polymer pass must run after ChromePass processing.",
         );
         checks.assert_pass_order(
             &self.polymer_pass.clone(),

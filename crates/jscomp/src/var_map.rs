@@ -85,6 +85,7 @@ impl<V> VarMap<V> {
         }
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Inline(entries) => entries[0].is_none(),
@@ -183,6 +184,7 @@ impl<V> VarMap<V> {
         Self::Map(map)
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         *self = Self::default();
     }

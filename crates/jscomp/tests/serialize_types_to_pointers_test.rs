@@ -256,9 +256,9 @@ Foo.prototype.andMe;
     );
 }
 
-// port: SerializeTypesToPointersTest#serializesBackInferredAnonymousConstructorWithPrototypePropertyUuid
+// port: SerializeTypesToPointersTest#serializesBackInferredAnonymousConstructorIgnoringPrototypePropertyUuid
 #[test]
-fn serializes_back_inferred_anonymous_constructor_with_prototype_property_uuid() {
+fn serializes_back_inferred_anonymous_constructor_ignoring_prototype_property_uuid() {
     let mut t = SerializeTypesToPointersTest::set_up();
     let src = t.parse_and_typecheck_files(&["/** @param {(undefined|function(new:?))=} ctor */
 function takeCtor(ctor) {}
@@ -269,15 +269,14 @@ takeCtor(() => {});
     serializer.gather_types_on_ast(&mut t.compiler, src);
 
     // JSTypeColorIdHasher hashes anonymous ObjectTypes using FarmHash64 over
-    // Marker.HAS_INSTANCE_TYPE plus each own property name. Because "prototype" is not referenced
-    // in the AST, it is omitted from ObjectTypeProto.ownProperties, so verifying the hashed
-    // ColorId UUID distinguishes a back-inferred constructor that materialized "prototype"
-    // (HAS_INSTANCE_TYPE + "prototype") from one that did not (HAS_INSTANCE_TYPE alone).
-    let expected_uuid: [u8; 8] = [0xfb, 0x97, 0x71, 0x18, 0xaa, 0x32, 0x68, 0x22];
-    let missing_prototype_uuid: [u8; 8] = [0xce, 0x4a, 0x16, 0x5a, 0xdb, 0x92, 0xfe, 0x1d];
+    // Marker.HAS_INSTANCE_TYPE plus each own property name, excluding the lazily materialized
+    // "prototype" property on FunctionTypes. Even if back-inference materializes "prototype", the
+    // ColorId UUID must hash HAS_INSTANCE_TYPE alone rather than HAS_INSTANCE_TYPE + "prototype".
+    let expected_uuid: [u8; 8] = [0xce, 0x4a, 0x16, 0x5a, 0xdb, 0x92, 0xfe, 0x1d];
+    let with_prototype_uuid: [u8; 8] = [0xfb, 0x97, 0x71, 0x18, 0xaa, 0x32, 0x68, 0x22];
 
-    let mut has_ctor_with_prototype_uuid = false;
-    let mut has_missing_prototype_uuid = false;
+    let mut has_expected_ctor_uuid = false;
+    let mut has_with_prototype_uuid = false;
     for type_proto in serializer.get_type_pool().unwrap().get_type_list() {
         if !type_proto.has_object() {
             continue;
@@ -285,14 +284,14 @@ takeCtor(() => {});
         let obj = type_proto.get_object();
         let uuid = obj.get_uuid();
         if obj.get_instance_type_count() > 0 && uuid == expected_uuid {
-            has_ctor_with_prototype_uuid = true;
+            has_expected_ctor_uuid = true;
         }
-        if uuid == missing_prototype_uuid {
-            has_missing_prototype_uuid = true;
+        if uuid == with_prototype_uuid {
+            has_with_prototype_uuid = true;
         }
     }
-    assert!(has_ctor_with_prototype_uuid);
-    assert!(!has_missing_prototype_uuid);
+    assert!(has_expected_ctor_uuid);
+    assert!(!has_with_prototype_uuid);
 }
 
 #[test]

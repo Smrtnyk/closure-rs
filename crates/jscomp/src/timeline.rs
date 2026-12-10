@@ -73,26 +73,34 @@ enum EventValue<T> {
     Value(T),
 }
 
-/// Java Event identities are indices into a never-shrinking list.
+/// Java Event identities are indices into a slot list (sentinel is always index 0).
 pub struct Timeline<T> {
     events_by_time: IndexMap<Time, usize>,
     events_by_value: IndexMap<T, usize>,
     head_event: usize,
     events: Vec<Event<T>>,
+    free_slots: Vec<usize>,
 }
 
 impl<T: Clone + Eq + Hash> Timeline<T> {
+    const SENTINEL: usize = 0;
+
     pub fn new() -> Self {
         Self {
             events_by_time: IndexMap::<_, _>::default(),
             events_by_value: IndexMap::<_, _>::default(),
-            head_event: 0,
+            head_event: Self::SENTINEL,
             events: vec![Event::new(EventValue::Time(Time::new("-beginning-")))],
+            free_slots: Vec::new(),
         }
     }
 
     // port: Timeline#add
     pub fn add(&mut self, value: T) {
+        // No getSince() call can return values added before the first mark(), so don't keep them.
+        if self.events_by_time.is_empty() {
+            return;
+        }
         self.add_event(EventValue::Value(value));
     }
 
@@ -102,22 +110,62 @@ impl<T: Clone + Eq + Hash> Timeline<T> {
         // can swap in the last entry without shifting every later value.
         let event = self.events_by_value.swap_remove(value);
         if let Some(event) = event {
-            let next_event = self.events[event].next_event;
-            let previous_event = self.events[event].previous_event;
-            if let Some(next_event) = next_event {
-                self.events[next_event].previous_event = previous_event;
-            } else {
-                self.head_event = previous_event.expect("");
-            }
-            self.events[previous_event.expect("")].next_event = next_event;
-            self.events[event].next_event = None;
-            self.events[event].previous_event = None;
+            self.unlink(event);
+            self.free_slots.push(event);
         }
     }
 
     // port: Timeline#mark
     pub fn mark(&mut self, time_name: &str) {
         self.add_event(EventValue::Time(Time::new(time_name)));
+        self.prune_unobservable_values();
+    }
+
+    /// Removes the named marker. Until the next mark(time_name), get_since(time_name) returns
+    /// None. Also drops any values that no remaining marker can return.
+    // port: Timeline#unmark
+    pub fn unmark(&mut self, time_name: &str) {
+        let Some(event) = self.events_by_time.swap_remove(&Time::new(time_name)) else {
+            return;
+        };
+        self.unlink(event);
+        self.free_slots.push(event);
+        self.prune_unobservable_values();
+    }
+
+    /// Unlinks the given event, which must currently be in the list.
+    // port: Timeline#unlink
+    fn unlink(&mut self, event: usize) {
+        let next_event = self.events[event].next_event;
+        let previous_event = self.events[event].previous_event;
+        if let Some(next_event) = next_event {
+            self.events[next_event].previous_event = previous_event;
+        } else {
+            self.head_event = previous_event.expect("");
+        }
+        self.events[previous_event.expect("")].next_event = next_event;
+        self.events[event].next_event = None;
+        self.events[event].previous_event = None;
+    }
+
+    /// Drops values older than the oldest marker. No get_since() call can return them.
+    // port: Timeline#pruneUnobservableValues
+    fn prune_unobservable_values(&mut self) {
+        while let Some(oldest) = self.events[Self::SENTINEL].next_event {
+            let value = match &self.events[oldest].value {
+                EventValue::Time(_) => break,
+                EventValue::Value(value) => value.clone(),
+            };
+            self.events_by_value.swap_remove(&value);
+            self.unlink(oldest);
+            self.free_slots.push(oldest);
+        }
+    }
+
+    /// Returns the number of value events currently retained.
+    // port: Timeline#getRetainedValueCount
+    pub fn get_retained_value_count(&self) -> usize {
+        self.events_by_value.len()
     }
 
     // port: Timeline#getSince
@@ -144,15 +192,18 @@ impl<T: Clone + Eq + Hash> Timeline<T> {
             return;
         }
         let event = if let Some(event) = event {
-            let previous_event = self.events[event].previous_event.expect("");
-            let next_event = self.events[event].next_event.expect("");
-            self.events[previous_event].next_event = Some(next_event);
-            self.events[next_event].previous_event = Some(previous_event);
-            self.events[event].next_event = None;
+            self.unlink(event);
             event
         } else {
-            let event = self.events.len();
-            match &value {
+            let event = if let Some(slot) = self.free_slots.pop() {
+                self.events[slot] = Event::new(value);
+                slot
+            } else {
+                let slot = self.events.len();
+                self.events.push(Event::new(value));
+                slot
+            };
+            match &self.events[event].value {
                 EventValue::Time(time) => {
                     self.events_by_time.insert(time.clone(), event);
                 }
@@ -160,7 +211,6 @@ impl<T: Clone + Eq + Hash> Timeline<T> {
                     self.events_by_value.insert(value.clone(), event);
                 }
             }
-            self.events.push(Event::new(value));
             event
         };
         self.events[event].previous_event = Some(self.head_event);
@@ -340,6 +390,139 @@ mod tests {
             Some(vec![ATE_GREEN_EGGS, ATE_HAM])
         );
         assert_eq!(timeline.get_since("Thursday"), Some(vec![ATE_HAM]));
+    }
+    // port: TimelineTest#testAddBeforeFirstMark_isNotRetained
+    #[test]
+    fn test_add_before_first_mark_is_not_retained() {
+        let mut timeline = Timeline::new();
+        timeline.add(ATE_GREEN_EGGS);
+
+        assert_eq!(timeline.get_retained_value_count(), 0);
+        timeline.mark("Monday");
+        assert_eq!(timeline.get_since("Monday"), Some(Vec::new()));
+    }
+    // port: TimelineTest#testMark_prunesValuesOlderThanOldestMark
+    #[test]
+    fn test_mark_prunes_values_older_than_oldest_mark() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+        timeline.add(ATE_HAM);
+
+        // The only mark is now newer than both values, so both are pruned.
+        timeline.mark("Monday");
+
+        assert_eq!(timeline.get_retained_value_count(), 0);
+        assert_eq!(timeline.get_since("Monday"), Some(Vec::new()));
+    }
+    // port: TimelineTest#testMark_keepsValuesNewerThanAnotherMark
+    #[test]
+    fn test_mark_keeps_values_newer_than_another_mark() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+        timeline.mark("Thursday");
+        timeline.add(ATE_HAM);
+
+        // Thursday is now the oldest mark. Only values older than it are pruned.
+        timeline.mark("Monday");
+
+        assert_eq!(timeline.get_retained_value_count(), 1);
+        assert_eq!(timeline.get_since("Thursday"), Some(vec![ATE_HAM]));
+        assert_eq!(timeline.get_since("Monday"), Some(Vec::new()));
+    }
+    // port: TimelineTest#testAddAfterPrune_isReturnedAgain
+    #[test]
+    fn test_add_after_prune_is_returned_again() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+        timeline.mark("Monday");
+
+        timeline.add(ATE_GREEN_EGGS);
+
+        assert_eq!(timeline.get_since("Monday"), Some(vec![ATE_GREEN_EGGS]));
+    }
+    // port: TimelineTest#testRemoveAfterPrune_isNoOp
+    #[test]
+    fn test_remove_after_prune_is_no_op() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+        timeline.mark("Monday");
+        timeline.add(ATE_HAM);
+
+        timeline.remove(&ATE_GREEN_EGGS);
+
+        assert_eq!(timeline.get_since("Monday"), Some(vec![ATE_HAM]));
+    }
+    // port: TimelineTest#testUnmark_getSinceReturnsNull
+    #[test]
+    fn test_unmark_get_since_returns_null() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+
+        timeline.unmark("Monday");
+
+        assert_eq!(timeline.get_since("Monday"), None);
+    }
+    // port: TimelineTest#testUnmark_unknownTime_isNoOp
+    #[test]
+    fn test_unmark_unknown_time_is_no_op() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+
+        timeline.unmark("Tuesday");
+
+        assert_eq!(timeline.get_since("Monday"), Some(vec![ATE_GREEN_EGGS]));
+    }
+    // port: TimelineTest#testUnmark_oldestTime_prunesValuesOnlyItCouldObserve
+    #[test]
+    fn test_unmark_oldest_time_prunes_values_only_it_could_observe() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+        timeline.mark("Tuesday");
+        timeline.add(ATE_HAM);
+
+        timeline.unmark("Monday");
+
+        assert_eq!(timeline.get_retained_value_count(), 1);
+        assert_eq!(timeline.get_since("Tuesday"), Some(vec![ATE_HAM]));
+    }
+    // port: TimelineTest#testUnmark_newestTime_keepsOlderValues
+    #[test]
+    fn test_unmark_newest_time_keeps_older_values() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+        timeline.mark("Tuesday");
+
+        timeline.unmark("Tuesday");
+        timeline.add(ATE_HAM);
+
+        assert_eq!(timeline.get_retained_value_count(), 2);
+        assert_eq!(
+            timeline.get_since("Monday"),
+            Some(vec![ATE_GREEN_EGGS, ATE_HAM])
+        );
+    }
+    // port: TimelineTest#testUnmark_lastTime_dropsAllValues
+    #[test]
+    fn test_unmark_last_time_drops_all_values() {
+        let mut timeline = Timeline::new();
+        timeline.mark("Monday");
+        timeline.add(ATE_GREEN_EGGS);
+
+        timeline.unmark("Monday");
+        timeline.add(ATE_HAM);
+
+        assert_eq!(timeline.get_retained_value_count(), 0);
+        timeline.mark("Monday");
+        timeline.add(ATE_HASHBROWNS);
+        assert_eq!(timeline.get_since("Monday"), Some(vec![ATE_HASHBROWNS]));
     }
     // port: TimelineTest#testChangeTrackerDeletedFunctionRemovedFromTimeline
     #[test]

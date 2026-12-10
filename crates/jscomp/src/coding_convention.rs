@@ -414,16 +414,17 @@ impl AssertionFunctionLookup {
         reg: Option<&JSTypeRegistry>,
         callee: NodeId,
     ) -> Option<&AssertionFunctionSpec> {
-        if let Some(fn_type) = callee
-            .get_jstype(ast)
-            .and_then(|t| t.to_maybe_function_type(reg.expect("a JSType without a JSTypeRegistry")))
-        {
-            if let Some(primitive) = fn_type.get_closure_primitive(reg.unwrap()) {
-                if let Some(spec) = self
-                    .internal
-                    .get(&AssertionFunctionId::ClosurePrimitive(primitive))
-                {
-                    return Some(spec);
+        if callee.has_jstype(ast) {
+            if let Some(fn_type) = callee.get_jstype(ast).and_then(|t| {
+                t.to_maybe_function_type(reg.expect("a JSType without a JSTypeRegistry"))
+            }) {
+                if let Some(primitive) = fn_type.get_closure_primitive(reg.unwrap()) {
+                    if let Some(spec) = self
+                        .internal
+                        .get(&AssertionFunctionId::ClosurePrimitive(primitive))
+                    {
+                        return Some(spec);
+                    }
                 }
             }
         }

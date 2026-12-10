@@ -719,14 +719,14 @@ fn test_make_with_node_on_missing_on_disk_source_file_does_not_panic() {
     );
     let err = JSError::make(&ast, node, &DIAG, &["Reflect.setPrototypeOf"]);
     assert_eq!(
-        err.get_source_name(),
+        err.source_name(),
         Some(
             "third_party/java_src/jscomp/java/com/google/javascript/jscomp/js/es6/util/construct.js"
         )
     );
     assert_eq!(err.get_line_number(), 57);
-    assert_eq!(err.get_charno(), 25);
-    assert_eq!(err.get_length(), 7);
+    assert_eq!(err.charno(), 25);
+    assert_eq!(err.length(), 7);
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || err.get_node_source_offset(&ast)

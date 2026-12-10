@@ -1008,7 +1008,7 @@ fn is_constructor_without_type_registry(ast: &closure_rhino::node::Ast, fn_node:
         return false;
     }
     assert!(
-        fn_node.get_jstype(ast).is_none(),
+        !fn_node.has_jstype(ast),
         "NodeUtil#isConstructor: a node has a JSType but the compiler has no JSTypeRegistry"
     );
     let js_doc_info = NodeUtil::get_best_jsdoc_info(ast, fn_node);

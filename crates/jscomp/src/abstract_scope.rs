@@ -135,29 +135,29 @@ pub trait AbstractScope: Copy + Eq {
     // port: AbstractScope#undeclare
     fn undeclare(self, compiler: &mut AbstractCompiler, var: Self::Var) {
         check_state!(var.get_scope(compiler) == Some(self));
-        let declared = check_not_null!(
-            self.scope_data(compiler)
-                .vars
-                .get(&var.get_name(compiler))
-                .copied()
+        let name = var.get_name(compiler);
+        let declared = self.scope_data(compiler).vars.get(&name).copied();
+        check_state!(
+            declared
+                .is_some_and(|declared| (&declared as &dyn ScopedName).equals(compiler, Some(&var)))
         );
-        check_state!((&declared as &dyn ScopedName).equals(compiler, Some(&var)));
-        self.undeclare_interal(compiler, var);
+        self.note_mutation(compiler);
+        self.scope_data_mut(compiler).vars.shift_remove(&name);
     }
 
     /// Rust-only (performance divergence): called before a declaration is added to or removed from
     /// this scope (see `SyntacticScopeCache`).
     fn note_mutation(self, _compiler: &mut AbstractCompiler) {}
 
-    // port: AbstractScope#undeclareInteral
-    fn undeclare_interal(self, compiler: &mut AbstractCompiler, var: Self::Var) {
-        self.note_mutation(compiler);
-        let name = var.get_name(compiler);
-        self.scope_data_mut(compiler).vars.shift_remove(&name);
-    }
-
     // port: AbstractScope#declareInternal
     fn declare_internal(self, compiler: &mut AbstractCompiler, name: JsString, var: Self::Var) {
+        let var_name = var.get_name(compiler);
+        check_argument!(
+            name == var_name,
+            "Var name mismatch: %s vs %s",
+            name,
+            var_name
+        );
         check_state!(
             self.has_own_slot(compiler, &name) || self.can_declare(compiler, &name),
             "Illegal shadow: %s",
@@ -166,14 +166,6 @@ pub trait AbstractScope: Copy + Eq {
         );
         self.note_mutation(compiler);
         self.scope_data_mut(compiler).vars.insert(name, var);
-    }
-
-    // port: AbstractScope#clearVarsInternal
-    fn clear_vars_internal(self, compiler: &mut AbstractCompiler) {
-        self.note_mutation(compiler);
-        if !self.scope_data(compiler).vars.is_empty() {
-            self.scope_data_mut(compiler).vars.clear();
-        }
     }
 
     // port: AbstractScope#hasOwnImplicitSlot
@@ -298,7 +290,7 @@ pub trait AbstractScope: Copy + Eq {
 
     // port: AbstractScope#getAllSymbols
     fn get_all_symbols(self, compiler: &AbstractCompiler) -> Vec<Self::Var> {
-        self.scope_data(compiler).vars.values().copied().collect()
+        self.get_var_iterable(compiler)
     }
 
     // port: AbstractScope#getVarCount

@@ -414,12 +414,19 @@ impl JSTypeColorIdHasher {
                 id
             }
         } else {
+            let is_function_type = cls == JSTypeClass::FUNCTION;
             let mut scratch = self.scratch_bytes.borrow_mut();
             let mut hasher = Hasher::new(&mut scratch);
             if has_instance {
                 hasher.put_int(Marker::HAS_INSTANCE_TYPE);
             }
             closure_jstype::object_type::for_each_own_property_name(r#type, registry, |prop| {
+                if is_function_type && prop == "prototype" {
+                    // FunctionType lazily materializes its "prototype" slot on first
+                    // getPrototype() call, so exclude it to keep ColorIds independent of prior
+                    // prototype reads.
+                    return;
+                }
                 hasher.put_string_utf8(prop);
             });
             ColorId::from_unsigned(hasher.hash_as_long())
@@ -450,7 +457,8 @@ impl JSTypeColorIdHasher {
         let mut scratch = self.scratch_bytes.borrow_mut();
         let mut hasher = Hasher::new(&mut scratch);
 
-        if r#type.is_function_type(registry) {
+        let is_function_type = r#type.is_function_type(registry);
+        if is_function_type {
             let fn_type = r#type.to_maybe_function_type(registry).unwrap();
             if fn_type.has_instance_type(registry) {
                 hasher.put_int(Marker::HAS_INSTANCE_TYPE);
@@ -461,6 +469,12 @@ impl JSTypeColorIdHasher {
             Self::put_reference_name_type(&mut hasher, registry, r#type, &name);
         } else {
             closure_jstype::object_type::for_each_own_property_name(r#type, registry, |name| {
+                if is_function_type && name == "prototype" {
+                    // FunctionType lazily materializes its "prototype" slot on first
+                    // getPrototype() call, so exclude it to keep ColorIds independent of prior
+                    // prototype reads.
+                    return;
+                }
                 Self::put_utf8(&mut hasher, name);
             });
         }

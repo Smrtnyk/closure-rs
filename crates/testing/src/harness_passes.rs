@@ -603,7 +603,10 @@ pub fn to_source_across(
         .build(ast);
     let mut output = closure_jscomp::compiler::CodeBuilder::default();
     for license in tracker.emit_licenses() {
-        output.append("/*\n").append(license).append("*/\n");
+        output
+            .append("/*\n")
+            .append(Compiler::escape_license_text(&license))
+            .append("*/\n");
     }
     output.append(code);
     output.to_js_string()

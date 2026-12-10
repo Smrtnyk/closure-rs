@@ -179,6 +179,7 @@ impl FeatureCollector {
             }
             Token::COALESCE => self.add_script_feature(NULL_COALESCE_OP),
             Token::DYNAMIC_IMPORT => self.add_script_feature(DYNAMIC_IMPORT),
+            Token::IMPORT_META => self.add_script_feature(IMPORT_META),
             Token::ASSIGN_OR | Token::ASSIGN_AND => self.add_script_feature(LOGICAL_ASSIGNMENT),
             Token::ASSIGN_COALESCE => {
                 self.add_script_feature(NULL_COALESCE_OP);

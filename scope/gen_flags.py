@@ -13,7 +13,7 @@ Scope rules (docs/PORTING.md §2, applied in this order; the first match decides
   1. usage text says "DO NOT USE" (case-insensitive)            -> out
   2. usage text says "experimental" (case-insensitive)          -> out
   3. the flag belongs to an out-of-scope area: refactoring, lint, instrumentation, ant, debugger,
-     J2CL, Polymer, Chrome. Membership is decided by AREA_RULES below: a regular expression over
+     J2CL, Polymer. Membership is decided by AREA_RULES below: a regular expression over
      the flag name (and aliases), each with the evidence that ties it to the area (the package or
      the pass it configures). A rule that matches no flag is still listed in the header, with
      its match count, so a missing exclusion is visible.
@@ -55,8 +55,6 @@ AREA_RULES = [
      "configures the J2CL passes (J2clPass, J2clAssertRemovalPass, ...)"),
     ("Polymer", r"polymer",
      "configures the Polymer passes (PolymerPass and friends)"),
-    ("Chrome", r"chrome",
-     "configures the Chrome-specific passes (ChromePass)"),
 ]
 
 COLUMNS = ["scope", "flag", "aliases", "type", "default", "hidden", "category", "reason", "usage"]

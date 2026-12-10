@@ -2435,7 +2435,7 @@ impl<'a, 'b> LeafSim<'a, 'b> {
 }
 
 fn subtree_has_uncolored_jstype(ast: &Ast, root: NodeId) -> bool {
-    if root.get_color_ref(ast).is_none() && root.get_jstype(ast).is_some() {
+    if root.has_jstype(ast) {
         return true;
     }
     let mut child = root.get_first_child(ast);

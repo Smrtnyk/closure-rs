@@ -195,7 +195,6 @@ pub struct CompilerOptions {
     preserve_closure_primitives: bool,
     angular_pass: bool,
     polymer_pass: bool,
-    chrome_pass: bool,
     j2cl_pass_mode: J2clPassMode,
     j2cl_minifier_enabled: bool,
     j2cl_minifier_pruning_manifest: Option<String>,
@@ -235,7 +234,6 @@ pub struct CompilerOptions {
     force_library_injection: Vec<String>,
     runtime_library_mode: RuntimeLibraryMode,
     assume_forward_declared_for_missing_types: bool,
-    unused_imports_to_remove: Option<IndexSet<String>>,
     preserve_type_annotations: bool,
     gents_mode: bool,
     pretty_print: bool,
@@ -1200,7 +1198,6 @@ impl CompilerOptions {
             preserve_closure_primitives,
             angular_pass,
             polymer_pass,
-            chrome_pass: false,
             j2cl_pass_mode,
             j2cl_minifier_enabled,
             j2cl_minifier_pruning_manifest,
@@ -1240,7 +1237,6 @@ impl CompilerOptions {
             force_library_injection,
             runtime_library_mode,
             assume_forward_declared_for_missing_types,
-            unused_imports_to_remove: None,
             preserve_type_annotations,
             gents_mode,
             pretty_print,
@@ -2054,14 +2050,6 @@ impl CompilerOptions {
     // port: CompilerOptions#isPolymerPassEnabled
     pub fn is_polymer_pass_enabled(&self) -> bool {
         self.polymer_pass
-    }
-    // port: CompilerOptions#setChromePass
-    pub fn set_chrome_pass(&mut self, chrome_pass: bool) {
-        self.chrome_pass = chrome_pass;
-    }
-    // port: CompilerOptions#isChromePassEnabled
-    pub fn is_chrome_pass_enabled(&self) -> bool {
-        self.chrome_pass
     }
     // port: CompilerOptions#setJ2clPass
     pub fn set_j2cl_pass(&mut self, j2cl_pass_mode: J2clPassMode) {
@@ -3280,17 +3268,6 @@ impl CompilerOptions {
     pub fn get_runtime_library_mode(&self) -> RuntimeLibraryMode {
         self.runtime_library_mode
     }
-    // port: CompilerOptions#setUnusedImportsToRemove
-    pub fn set_unused_imports_to_remove(
-        &mut self,
-        unused_imports_to_remove: Option<IndexSet<String>>,
-    ) {
-        self.unused_imports_to_remove = unused_imports_to_remove;
-    }
-    // port: CompilerOptions#getUnusedImportsToRemove
-    pub fn get_unused_imports_to_remove(&self) -> &Option<IndexSet<String>> {
-        &self.unused_imports_to_remove
-    }
     // port: CompilerOptions#setInstrumentForCoverageOption
     pub fn set_instrument_for_coverage_option(
         &mut self,
@@ -4220,17 +4197,6 @@ impl fmt::Display for CompilerOptions {
         entries.push(format!("trustedStrings={displayed}"));
         let displayed = self.tweak_processing.to_string();
         entries.push(format!("tweakProcessing={displayed}"));
-        if let Some(value) = &self.unused_imports_to_remove {
-            let displayed = format!(
-                "[{}]",
-                value
-                    .iter()
-                    .map(|value| value.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            entries.push(format!("unusedImportsToRemove={displayed}"));
-        }
         let displayed = self.use_types_for_local_optimization.to_string();
         entries.push(format!("useTypesForLocalOptimization={displayed}"));
         let displayed = self.variable_renaming.to_string();
@@ -4492,7 +4458,6 @@ replay_compiler_options_fields!(
     preserve_closure_primitives: bool,
     angular_pass: bool,
     polymer_pass: bool,
-    chrome_pass: bool,
     j2cl_pass_mode: J2clPassMode,
     j2cl_minifier_enabled: bool,
     j2cl_minifier_pruning_manifest: Option<String>,
@@ -4532,7 +4497,6 @@ replay_compiler_options_fields!(
     force_library_injection: Vec<String>,
     runtime_library_mode: RuntimeLibraryMode,
     assume_forward_declared_for_missing_types: bool,
-    unused_imports_to_remove: Option<IndexSet<String>>,
     preserve_type_annotations: bool,
     gents_mode: bool,
     pretty_print: bool,

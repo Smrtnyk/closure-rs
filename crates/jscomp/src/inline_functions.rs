@@ -4794,7 +4794,7 @@ impl crate::ast_analyzer::AstAnalyzerContext for ReadOnlyAst<'_> {
 }
 
 fn subtree_has_uncolored_jstype(ast: &Ast, n: NodeId) -> bool {
-    if n.get_color_ref(ast).is_none() && n.get_jstype(ast).is_some() {
+    if n.has_jstype(ast) {
         return true;
     }
     let mut c = n.get_first_child(ast);

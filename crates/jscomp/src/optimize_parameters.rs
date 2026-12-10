@@ -1376,8 +1376,7 @@ impl OptimizeParameters {
         ) && let Some(callee) = n.get_first_child(ast)
             && (callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast))
             && let Some(recv) = callee.get_first_child(ast)
-            && recv.get_color_ref(ast).is_none()
-            && recv.get_jstype(ast).is_some()
+            && recv.has_jstype(ast)
         {
             return true;
         }

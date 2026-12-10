@@ -45,6 +45,7 @@ use closure_rhino::{
     jscomp_colors::standard_colors as sc,
     jscomp_serialization::node_property::NodeProperty,
     jsdoc_info::{JSDocInfo, Visibility},
+    jstype::TypeId,
     node::{
         Ast, JsDocComparison, NodeId, ObjectProp, RecursionMode, SideEffectComparison,
         SideEffectFlags, TypeComparison,
@@ -1768,4 +1769,49 @@ fn test_object_valued_props() {
     assert!(eval_node.get_boolean_prop(&ast, NodeId::DIRECT_EVAL));
     eval_node.remove_direct_eval_prop(&mut ast);
     assert!(!eval_node.get_boolean_prop(&ast, NodeId::DIRECT_EVAL));
+}
+
+// port: NodeTest#testGetJSTypeAndGetColorRejectWrongPhaseAnnotations
+#[test]
+fn test_get_jstype_and_get_color_reject_wrong_phase_annotations() {
+    let mut ast = Ast::new();
+
+    let untyped = IR::name(&mut ast, "x");
+    assert!(!untyped.has_jstype(&ast));
+    assert!(!untyped.has_color(&ast));
+    assert_eq!(untyped.get_jstype(&ast), None);
+    assert_eq!(untyped.get_color(&ast), None);
+
+    let string_type = TypeId(1);
+    let typed = IR::name(&mut ast, "typed").set_jstype(&mut ast, Some(string_type));
+    assert!(typed.has_jstype(&ast));
+    assert!(!typed.has_color(&ast));
+    assert_eq!(typed.get_jstype(&ast), Some(string_type));
+    let get_color_error = catch_unwind(AssertUnwindSafe(|| typed.get_color(&ast)))
+        .expect_err("expected IllegalStateException");
+    let get_color_msg = get_color_error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| get_color_error.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        get_color_msg.contains("Cannot call getColor() on a node with JSType"),
+        "unexpected panic: {get_color_msg}"
+    );
+
+    let colored = IR::name(&mut ast, "colored").set_color(&mut ast, Some(sc::STRING.clone()));
+    assert!(colored.has_color(&ast));
+    assert!(!colored.has_jstype(&ast));
+    assert_eq!(colored.get_color(&ast), Some(sc::STRING.clone()));
+    let get_jstype_error = catch_unwind(AssertUnwindSafe(|| colored.get_jstype(&ast)))
+        .expect_err("expected IllegalStateException");
+    let get_jstype_msg = get_jstype_error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| get_jstype_error.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        get_jstype_msg.contains("Cannot call getJSType() on a node with optimization Color"),
+        "unexpected panic: {get_jstype_msg}"
+    );
 }
