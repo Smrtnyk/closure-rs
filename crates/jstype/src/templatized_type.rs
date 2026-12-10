@@ -64,7 +64,7 @@ pub(crate) struct TemplatizedTypeData {
 }
 
 // port: TemplatizedType#TemplatizedType
-pub(crate) fn create(
+pub fn create(
     reg: &mut JSTypeRegistry,
     ast: &Ast,
     object_type: TypeId,

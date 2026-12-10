@@ -553,3 +553,27 @@ fn structural_subtyping_accounts_for_symbol_props() {
         f.base.object_type,
     );
 }
+
+// port: SymbolTypeTest#testKnownSymbolUnionCastToSymbol
+#[test]
+fn test_known_symbol_union_cast_to_symbol() {
+    let mut f = Fixture::set_up();
+    let sym_iter = closure_jstype::known_symbol_type::KnownSymbolType::new(
+        &mut f.base.reg,
+        &f.base.ast,
+        "Symbol.iterator",
+    );
+    assert!(sym_iter.is_known_symbol_value_type(&f.base.reg));
+
+    let union = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[sym_iter, f.base.boolean_type]);
+    TypeSubject::assert_type(sym_iter).is_subtype_of(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.symbol_type,
+    );
+    assert!(sym_iter.can_cast_to(&mut f.base.reg, &f.base.ast, f.base.symbol_type));
+    assert!(union.can_cast_to(&mut f.base.reg, &f.base.ast, f.base.symbol_type));
+}

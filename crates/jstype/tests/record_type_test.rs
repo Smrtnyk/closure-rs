@@ -41,6 +41,7 @@
 use closure_jstype::{
     function_type::FunctionTypeBuilder,
     js_type::Nullability,
+    js_type_registry::PropDefinitionKind,
     prelude::*,
     record_type_builder::RecordTypeBuilder,
     testing::{
@@ -402,4 +403,34 @@ fn test_equality_only_compares_own_properties() {
     let _expr7 = record_b.get_property_type(&mut f.base.reg, &f.base.ast, "toString");
     TypeSubject::assert_type(_expr6).is_equal_to(&mut f.base.reg, &f.base.ast, _expr7);
     TypeSubject::assert_type(record_a).is_not_equal_to(&mut f.base.reg, &f.base.ast, record_b);
+}
+
+// port: RecordTypeTest#testFrozenRecordTypeDefineDeclaredPropertyRegistersOnRegistry
+#[test]
+fn test_frozen_record_type_define_declared_property_registers_on_registry() {
+    let mut f = Fixture::set_up();
+    let mut builder = RecordTypeBuilder::new();
+    builder.add_property("a", f.base.number_type, None);
+    let rec = builder.build(&mut f.base.reg, &f.base.ast);
+
+    assert_eq!(
+        f.base
+            .reg
+            .can_property_be_defined(&f.base.ast, f.base.object_type, "extra"),
+        PropDefinitionKind::UNKNOWN
+    );
+    assert!(!rec.define_declared_property(
+        &mut f.base.reg,
+        &f.base.ast,
+        "extra",
+        f.base.number_type,
+        None,
+    ));
+    assert!(!rec.has_own_property(&mut f.base.reg, &f.base.ast, "extra"));
+    assert_eq!(
+        f.base
+            .reg
+            .can_property_be_defined(&f.base.ast, f.base.object_type, "extra"),
+        PropDefinitionKind::LOOSE
+    );
 }

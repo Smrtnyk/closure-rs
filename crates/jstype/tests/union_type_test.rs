@@ -1136,3 +1136,281 @@ fn test_union_resolve_preserves_original_alternate_identities() {
         BooleanLiteralSet::BOTH
     );
 }
+
+// port: UnionTypeTest#testUnionInterningPreservesAlternateOrderAcrossTwoHopMethodCalls
+#[test]
+fn test_union_interning_preserves_alternate_order_across_two_hop_method_calls() {
+    let mut f = Fixture::set_up();
+    let imm_a;
+    let mut_a;
+    let imm_b;
+    let mut_b;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        let imm_b_ctor = FunctionTypeBuilder::new()
+            .with_name("ImmB")
+            .for_constructor()
+            .build(&mut f.base.reg, &f.base.ast);
+        let mut_b_ctor = FunctionTypeBuilder::new()
+            .with_name("MutB")
+            .for_constructor()
+            .build(&mut f.base.reg, &f.base.ast);
+        let imm_a_ctor = FunctionTypeBuilder::new()
+            .with_name("ImmA")
+            .for_constructor()
+            .build(&mut f.base.reg, &f.base.ast);
+        let mut_a_ctor = FunctionTypeBuilder::new()
+            .with_name("MutA")
+            .for_constructor()
+            .build(&mut f.base.reg, &f.base.ast);
+
+        imm_b = imm_b_ctor.get_instance_type(&f.base.reg).unwrap();
+        mut_b = mut_b_ctor.get_instance_type(&f.base.reg).unwrap();
+        imm_a = imm_a_ctor.get_instance_type(&f.base.reg).unwrap();
+        mut_a = mut_a_ctor.get_instance_type(&f.base.reg).unwrap();
+
+        let ret_imm_b = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[imm_b, f.base.void_type]);
+        let ret_mut_b = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[mut_b, f.base.void_type]);
+        let empty_params = f.base.reg.create_parameters(&[]);
+        let fn_imm_b = FunctionTypeBuilder::new()
+            .with_type_of_this(imm_a)
+            .with_parameters(empty_params.clone())
+            .with_return_type(ret_imm_b)
+            .build(&mut f.base.reg, &f.base.ast);
+        let fn_mut_b = FunctionTypeBuilder::new()
+            .with_type_of_this(mut_a)
+            .with_parameters(empty_params)
+            .with_return_type(ret_mut_b)
+            .build(&mut f.base.reg, &f.base.ast);
+
+        let imm_a_proto = imm_a_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+        assert!(imm_a_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "getB",
+            fn_imm_b,
+            None,
+        ));
+        let mut_a_proto = mut_a_ctor.get_prototype(&mut f.base.reg, &f.base.ast);
+        assert!(mut_a_proto.define_declared_property(
+            &mut f.base.reg,
+            &f.base.ast,
+            "getB",
+            fn_mut_b,
+            None,
+        ));
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    let assert_order = |reg: &mut closure_jstype::js_type_registry::JSTypeRegistry,
+                        ast: &Ast,
+                        alts: &[TypeId],
+                        expected: &[TypeId]| {
+        assert_eq!(alts.len(), expected.len());
+        for (&a, &e) in alts.iter().zip(expected.iter()) {
+            assert!(a.equals(reg, ast, e));
+        }
+    };
+
+    // Seed 2-alt and 3-alt unions with both alternate orders.
+    let u2_imm_first = f.base.reg.create_union_type(&f.base.ast, &[imm_b, mut_b]);
+    let u2_mut_first = f.base.reg.create_union_type(&f.base.ast, &[mut_b, imm_b]);
+    let alts = u2_imm_first
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(&mut f.base.reg, &f.base.ast, &alts, &[imm_b, mut_b]);
+    let alts = u2_mut_first
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(&mut f.base.reg, &f.base.ast, &alts, &[mut_b, imm_b]);
+
+    let u3_imm_first = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[imm_b, f.base.void_type, mut_b]);
+    let u3_mut_first = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[mut_b, f.base.void_type, imm_b]);
+    let alts = u3_imm_first
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(
+        &mut f.base.reg,
+        &f.base.ast,
+        &alts,
+        &[imm_b, f.base.void_type, mut_b],
+    );
+    let alts = u3_mut_first
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(
+        &mut f.base.reg,
+        &f.base.ast,
+        &alts,
+        &[mut_b, f.base.void_type, imm_b],
+    );
+
+    // Looking up getB on (ImmA|MutA) flips return alternates to [MutB, void, ImmB];
+    // looking up getB on (MutA|ImmA) flips return alternates to [ImmB, void, MutB].
+    let recv_imm_first = f.base.reg.create_union_type(&f.base.ast, &[imm_a, mut_a]);
+    let fn_from_imm_first = recv_imm_first.find_property_type(&mut f.base.reg, &f.base.ast, "getB");
+    assert!(fn_from_imm_first.is_some());
+    let alts = fn_from_imm_first
+        .unwrap()
+        .to_maybe_function_type(&f.base.reg)
+        .unwrap()
+        .get_return_type(&f.base.reg)
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(
+        &mut f.base.reg,
+        &f.base.ast,
+        &alts,
+        &[mut_b, f.base.void_type, imm_b],
+    );
+
+    let recv_mut_first = f.base.reg.create_union_type(&f.base.ast, &[mut_a, imm_a]);
+    let fn_from_mut_first = recv_mut_first.find_property_type(&mut f.base.reg, &f.base.ast, "getB");
+    assert!(fn_from_mut_first.is_some());
+    let alts = fn_from_mut_first
+        .unwrap()
+        .to_maybe_function_type(&f.base.reg)
+        .unwrap()
+        .get_return_type(&f.base.reg)
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(
+        &mut f.base.reg,
+        &f.base.ast,
+        &alts,
+        &[imm_b, f.base.void_type, mut_b],
+    );
+
+    // Exercise BuiltinTypeInterner order sensitivity with internable scalar alternates: opposite
+    // insertion orders produce distinct interned unions preserving alternate order, while repeated
+    // lookups reuse the cached union instance.
+    let num_str = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.number_type, f.base.string_type]);
+    let str_num = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.string_type, f.base.number_type]);
+    TypeSubject::assert_type(num_str).is_not_same_instance_as(str_num);
+    let num_str_2 = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.number_type, f.base.string_type]);
+    let str_num_2 = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.string_type, f.base.number_type]);
+    TypeSubject::assert_type(num_str_2).is_same_instance_as(num_str);
+    TypeSubject::assert_type(str_num_2).is_same_instance_as(str_num);
+    let alts = num_str
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(
+        &mut f.base.reg,
+        &f.base.ast,
+        &alts,
+        &[f.base.number_type, f.base.string_type],
+    );
+    let alts = str_num
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_order(
+        &mut f.base.reg,
+        &f.base.ast,
+        &alts,
+        &[f.base.string_type, f.base.number_type],
+    );
+}
+
+// port: UnionTypeTest#testLeastSupertypeEqualUnionsWithUnresolvedNamedTypePreservesThis
+#[test]
+fn test_least_supertype_equal_unions_with_unresolved_named_type_preserves_this() {
+    let mut f = Fixture::set_up();
+    let named;
+    let u_named;
+    let u_unk;
+    {
+        let mut closer = f.base.reg.get_resolver().open_for_definition();
+        named = f
+            .base
+            .reg
+            .create_named_type(&f.base.ast, None, "tsickle_ts.Node", "t.js", 1, 0);
+        u_named = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[f.base.void_type, named])
+            .to_maybe_union_type(&f.base.reg)
+            .unwrap();
+        u_unk = f
+            .base
+            .reg
+            .create_union_type(&f.base.ast, &[f.base.unknown_type, f.base.void_type])
+            .to_maybe_union_type(&f.base.reg)
+            .unwrap();
+        closer.close(&mut f.base.reg, &f.base.ast);
+    }
+
+    // UnionType.getLeastSupertype returns `this` when `this.equals(that)`.
+    // Correspondence.from(JSCompObjects::identical): a TypeId names one instance.
+    let joined = u_named.get_least_supertype(&mut f.base.reg, &f.base.ast, u_unk);
+    TypeSubject::assert_type(joined).is_same_instance_as(u_named);
+    let joined_alts = joined
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert!(joined_alts.contains(&named));
+    assert!(joined_alts.contains(&f.base.void_type));
+    assert!(!joined_alts.contains(&f.base.unknown_type));
+
+    let joined_rev = u_unk.get_least_supertype(&mut f.base.reg, &f.base.ast, u_named);
+    TypeSubject::assert_type(joined_rev).is_same_instance_as(u_unk);
+    let joined_rev_alts = joined_rev
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert!(joined_rev_alts.contains(&f.base.unknown_type));
+    assert!(joined_rev_alts.contains(&f.base.void_type));
+
+    let u_str_num = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.string_type, f.base.number_type])
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap();
+    let u_num_str = f
+        .base
+        .reg
+        .create_union_type(&f.base.ast, &[f.base.number_type, f.base.string_type])
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap();
+    let joined_ordered = u_str_num.get_least_supertype(&mut f.base.reg, &f.base.ast, u_num_str);
+    TypeSubject::assert_type(joined_ordered).is_same_instance_as(u_str_num);
+    let alts = joined_ordered
+        .to_maybe_union_type(&f.base.reg)
+        .unwrap()
+        .get_alternates(&mut f.base.reg, &f.base.ast);
+    assert_eq!(alts.len(), 2);
+    assert!(alts[0].equals(&mut f.base.reg, &f.base.ast, f.base.string_type));
+    assert!(alts[1].equals(&mut f.base.reg, &f.base.ast, f.base.number_type));
+}

@@ -40,6 +40,7 @@
 
 use closure_jstype::{
     TypeId,
+    enum_type::{EnumType, EnumTypeBuilder},
     function_type::{FunctionType, FunctionTypeBuilder},
     js_type::JSType,
     js_type_native::JSTypeNative,
@@ -47,7 +48,8 @@ use closure_jstype::{
     named_type::{NamedType, NamedTypeBuilder, ResolutionKind},
     no_resolved_type,
     object_type::ObjectType,
-    proxy_object_type::ProxyObjectType,
+    prototype_object_type::PrototypeObjectTypeBuilder,
+    proxy_object_type::{self, ProxyObjectType},
     static_typed_scope::StaticTypedScope,
     templatized_type::TemplatizedType,
     testing::{
@@ -56,7 +58,7 @@ use closure_jstype::{
         type_subject::TypeSubject,
     },
 };
-use closure_rhino::{js_string::JsString, node::Ast};
+use closure_rhino::{js_string::JsString, jsdoc_info::JSDocInfo, node::Ast};
 use std::sync::Arc;
 
 // port: TemplatizedTypeTest#createCustomTemplatizedType
@@ -825,4 +827,201 @@ fn test_has_any_template_types_and_find_property_type() {
     ));
     let late_prop = has_next_num.find_property_type(&mut f.reg, &f.ast, "lateProp");
     TypeSubject::assert_type(late_prop).is_equal_to(&mut f.reg, &f.ast, f.string_type);
+}
+
+// port: TemplatizedTypeTest#testTemplatizedPrototypeIsNotNominalAndEquality
+#[test]
+fn test_templatized_prototype_is_not_nominal_and_equality() {
+    let mut f = BaseJSTypeTestCase::new();
+    let key_t = f.reg.create_template_type(&f.ast, "T");
+    let foo_ctor;
+    let foo_inst;
+    let foo_proto;
+    let standalone_proto;
+    {
+        let mut closer = f.reg.get_resolver().open_for_definition();
+        foo_ctor = f.reg.create_constructor_type(
+            &f.ast,
+            Some("Foo".into()),
+            None,
+            None,
+            None,
+            Some(vec![key_t]),
+            false,
+        );
+        foo_inst = foo_ctor.get_instance_type(&f.reg).unwrap();
+        let foo_inst_tmap = foo_inst.get_template_type_map(&f.reg);
+        foo_proto = PrototypeObjectTypeBuilder::new()
+            .set_name("Foo.prototype")
+            .set_template_type_map(foo_inst_tmap)
+            .set_template_param_count(1)
+            .build(&mut f.reg, &f.ast);
+        foo_ctor.set_prototype(&mut f.reg, &f.ast, Some(foo_proto), None);
+
+        let tmap = f.reg.get_empty_template_type_map().copy_with_extension(
+            &mut f.reg,
+            &f.ast,
+            &[key_t],
+            &[],
+        );
+        standalone_proto = PrototypeObjectTypeBuilder::new()
+            .set_name("Foo.prototype")
+            .set_template_type_map(tmap)
+            .set_template_param_count(1)
+            .build(&mut f.reg, &f.ast);
+        closer.close(&mut f.reg, &f.ast);
+    }
+
+    let foo_num = f
+        .reg
+        .create_templatized_type(&f.ast, foo_inst, &[f.number_type]);
+    assert!(foo_num.is_nominal_type(&f.reg));
+
+    let foo_proto_num = f
+        .reg
+        .create_templatized_type(&f.ast, foo_proto, &[f.number_type]);
+    let foo_proto_str = f
+        .reg
+        .create_templatized_type(&f.ast, foo_proto, &[f.string_type]);
+    assert!(!foo_proto_num.is_nominal_type(&f.reg));
+    TypeSubject::assert_type(foo_proto_num).is_equal_to(&mut f.reg, &f.ast, foo_proto_num);
+    TypeSubject::assert_type(foo_proto_num).is_not_equal_to(&mut f.reg, &f.ast, foo_proto_str);
+
+    // A named PrototypeObjectType without an owner constructor must also remain non-nominal when
+    // templatized.
+    assert!(!standalone_proto.is_nominal_type(&f.reg));
+    let tp_num1 = closure_jstype::templatized_type::create(
+        &mut f.reg,
+        &f.ast,
+        standalone_proto,
+        &[f.number_type],
+    );
+    let tp_num2 = closure_jstype::templatized_type::create(
+        &mut f.reg,
+        &f.ast,
+        standalone_proto,
+        &[f.number_type],
+    );
+    let tp_str = closure_jstype::templatized_type::create(
+        &mut f.reg,
+        &f.ast,
+        standalone_proto,
+        &[f.string_type],
+    );
+    TypeSubject::assert_type(tp_num1).is_not_same_instance_as(tp_num2);
+    assert!(!tp_num1.is_nominal_type(&f.reg));
+    TypeSubject::assert_type(tp_num1).is_equal_to(&mut f.reg, &f.ast, tp_num1);
+    TypeSubject::assert_type(tp_num1).is_not_equal_to(&mut f.reg, &f.ast, tp_str);
+    // Distinct non-nominal TemplatizedType wrappers on a PrototypeObjectType compare unequal
+    // because EqualityChecker unwraps the left wrapper to standaloneProto ([T -> ?] != [T ->
+    // number]).
+    TypeSubject::assert_type(tp_num1).is_not_equal_to(&mut f.reg, &f.ast, tp_num2);
+}
+
+// port: TemplatizedTypeTest#testPropertyAndJsDocForwardingForTemplatizedProxyReferents
+#[test]
+fn test_property_and_js_doc_forwarding_for_templatized_proxy_referents() {
+    let mut f = BaseJSTypeTestCase::new();
+
+    // 1. Unbound TemplateType referent (T with UnknownType bound): defining a property is a no-op.
+    let unbound_tpl = f.reg.create_template_type(&f.ast, "T");
+    let tmpl_of_unbound = f.reg.create_templatized_type(&f.ast, unbound_tpl, &[]);
+    assert!(tmpl_of_unbound.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "prop",
+        f.string_type,
+        None,
+    ));
+    assert!(!tmpl_of_unbound.has_own_property(&mut f.reg, &f.ast, "prop"));
+
+    // 2. Concrete-object-bounded TemplateType (U extends BaseObj): exposes existing properties and
+    // JSDoc from BaseObj and forwards new property definitions to BaseObj without clobbering.
+    let base_obj = f.reg.create_anonymous_object_type(&f.ast, None);
+    base_obj.define_declared_property(&mut f.reg, &f.ast, "existing", f.number_type, None);
+    let mut doc_builder = JSDocInfo::builder();
+    doc_builder.record_deprecated();
+    base_obj.set_jsdoc_info(&mut f.reg, doc_builder.build());
+
+    let bounded_tpl = f.reg.create_template_type_with_bound(&f.ast, "U", base_obj);
+    let tmpl_of_bounded = f.reg.create_templatized_type(&f.ast, bounded_tpl, &[]);
+    assert!(tmpl_of_bounded.has_own_property(&mut f.reg, &f.ast, "existing"));
+    let bounded_doc = tmpl_of_bounded.get_jsdoc_info(&f.reg);
+    assert!(bounded_doc.is_some());
+    assert!(bounded_doc.unwrap().is_deprecated());
+    assert!(tmpl_of_bounded.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "added",
+        f.string_type,
+        None,
+    ));
+    assert!(base_obj.has_own_property(&mut f.reg, &f.ast, "existing"));
+    assert!(base_obj.has_own_property(&mut f.reg, &f.ast, "added"));
+    assert!(base_obj.get_jsdoc_info(&f.reg).unwrap().is_deprecated());
+
+    // 3. Non-object (Union) bounded TemplateType (V extends (string|number)): property definition
+    // is a silent no-op (referencedObjType == null).
+    let union_bound = f
+        .reg
+        .create_union_type(&f.ast, &[f.string_type, f.number_type]);
+    let union_tpl = f
+        .reg
+        .create_template_type_with_bound(&f.ast, "V", union_bound);
+    let tmpl_of_union = f.reg.create_templatized_type(&f.ast, union_tpl, &[]);
+    assert!(tmpl_of_union.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "ignored",
+        f.number_type,
+        None,
+    ));
+    assert!(!tmpl_of_union.has_own_property(&mut f.reg, &f.ast, "ignored"));
+
+    // 4. Nested TemplatizedType -> TemplatizedType -> concrete ObjectType forwards mutations.
+    let inner_tmpl = f.reg.create_templatized_type(&f.ast, base_obj, &[]);
+    let outer_tmpl = f.reg.create_templatized_type(&f.ast, inner_tmpl, &[]);
+    assert!(outer_tmpl.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "nestedProp",
+        f.number_type,
+        None,
+    ));
+    assert!(base_obj.has_own_property(&mut f.reg, &f.ast, "nestedProp"));
+
+    // 5. ProxyObjectType referent forwards mutations to its underlying ObjectType.
+    let proxy = proxy_object_type::create(&mut f.reg, &f.ast, base_obj, None);
+    let tmpl_of_proxy = f.reg.create_templatized_type(&f.ast, proxy, &[]);
+    assert!(tmpl_of_proxy.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "proxyProp",
+        f.string_type,
+        None,
+    ));
+    assert!(base_obj.has_own_property(&mut f.reg, &f.ast, "proxyProp"));
+
+    // 6. EnumElementType referent: property definition is a no-op and JSDoc forwards to the enum
+    // element type.
+    let enum_type = EnumTypeBuilder::new()
+        .set_name("MyEnum")
+        .set_element_type(f.number_type)
+        .build(&mut f.reg, &f.ast);
+    let elem_type = enum_type.get_elements_type(&f.reg);
+    let tmpl_of_enum_elem = f.reg.create_templatized_type(&f.ast, elem_type, &[]);
+    assert!(tmpl_of_enum_elem.define_declared_property(
+        &mut f.reg,
+        &f.ast,
+        "ignoredElemProp",
+        f.number_type,
+        None,
+    ));
+    assert!(!elem_type.has_own_property(&mut f.reg, &f.ast, "ignoredElemProp"));
+    let mut elem_doc_builder = JSDocInfo::builder();
+    elem_doc_builder.record_deprecated();
+    tmpl_of_enum_elem.set_jsdoc_info(&mut f.reg, elem_doc_builder.build());
+    let elem_doc = elem_type.get_jsdoc_info(&f.reg);
+    assert!(elem_doc.is_some());
+    assert!(elem_doc.unwrap().is_deprecated());
 }
