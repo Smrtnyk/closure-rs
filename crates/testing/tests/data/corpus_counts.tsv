@@ -1,24 +1,24 @@
 # The counts the tests pin (closure_testing::corpus_counts), from the corpus read with Python's json
 # module. Written by scripts/unit_corpus_counts.py; do not edit, run it after the corpus changes.
 name	count
-record_files	436
-records	26040
-recorded_files	256
-kind.compiler_test_case	22503
-kind.integration	803
+record_files	435
+records	26303
+recorded_files	254
+kind.compiler_test_case	22759
+kind.integration	810
 kind.type_check	2734
 api.TypeTestBuilder.run	2689
-api.compile	62
+api.compile	69
 api.parseAndTypeCheckWithScope	45
 api.test	613
 api.testExternChanges	104
-api.testInternal	22399
+api.testInternal	22655
 api.testNoWarnings	30
 api.testParseError	4
 api.test_warning	86
 api.test_warnings	8
-expected_pipeline	22503
-descriptors	256
+expected_pipeline	22759
+descriptors	254
 descriptor_cases	385
 descriptor_cases.compilerSetup	5
 descriptor_cases.options	2
@@ -29,7 +29,7 @@ descriptor_cases.testFieldsAfterAlso	33
 descriptor_cases.testFieldsAfterSkip	3
 descriptor_cases.testFieldsAfterUnchecked	1
 descriptor_cases.when	385
-options_fields	206
+options_fields	204
 options_configs	317
 options_configs.dependency	192
 lone_surrogates.PeepholeReplaceKnownMethodsTest	8

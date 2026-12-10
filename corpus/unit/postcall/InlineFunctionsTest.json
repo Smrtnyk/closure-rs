@@ -1,0 +1,46 @@
+{
+ "v": 1,
+ "class": "com.google.javascript.jscomp.InlineFunctionsTest",
+ "methods": [
+  {
+   "method": "testInlineFunctionWithConstDestructuringInLoop",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertInlineThrows wraps test() in assertThrows(RuntimeException.class, ...) and checks hasMessageThat().contains('Should be const but not marked as const.'); captured by the record outcome (status, class and message compared exactly)."
+  },
+  {
+   "method": "testInlineFunctionWithConstInLoop",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertInlineThrows wraps test() in assertThrows(RuntimeException.class, ...) and checks hasMessageThat().contains('Should be const but not marked as const.'); captured by the record outcome (status, class and message compared exactly)."
+  },
+  {
+   "method": "testInlineFunctionWithConstShadowingVarInLoop",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertInlineThrows wraps test() in assertThrows(RuntimeException.class, ...) and checks hasMessageThat().contains('Should be const but not marked as const.'); captured by the record outcome (status, class and message compared exactly)."
+  },
+  {
+   "method": "testInlineFunctionWithFinalVarInLoop",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertInlineThrows wraps test() in assertThrows(RuntimeException.class, ...) and checks hasMessageThat().contains('The name C$jscomp$inline_0 is not annotated as constant.'); captured by the record outcome (status, class and message compared exactly)."
+  },
+  {
+   "method": "testInlineFunctionWithForOfConstInLoop",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208 (fba1732): assertInlineThrows wraps test() in assertThrows(RuntimeException.class, ...) and checks hasMessageThat().contains('Should be const but not marked as const.'); captured by the record outcome (status, class and message compared exactly)."
+  }
+ ]
+}

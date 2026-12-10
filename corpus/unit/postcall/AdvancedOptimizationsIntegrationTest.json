@@ -92,26 +92,24 @@
    "fragment": "corpus/unit/rust_unit_tests/AdvancedOptimizationsIntegrationTest.md"
   },
   {
-   "method": "testDestructuringAfterEarlyReturn_es2020_knownBug",
-   "status": "rust_unit_test",
-   "category": "exception",
-   "reason": "with ADVANCED optimizations, ES2020 out and the extra console externs, assertThrows(RuntimeException.class, () -> compile(...)) and then asserts hasMessageThat().contains('Validity check failed for peepholeOptimizations') and hasCauseThat().hasCauseThat().hasCauseThat().hasMessageThat().contains('Normalize constraints violated:\\nVar destructuring declaration rewritten'). The record keeps only the top-level exception class and message ('Validity check failed for peepholeOptimizations'), not Throwable.getCause(); the message three causes down is part of the Java exception chain, as in testRequireAndEncourageInlining_complexCase. Integration records carry no postCall snapshot, so there is no postCall.pass.* key to name. The Rust port (crates/testing/tests/advanced_optimizations_integration_test.rs) records the panics of the compile and checks the message of the one three before the final panic.",
-   "fragment": "corpus/unit/rust_unit_tests/AdvancedOptimizationsIntegrationTest.md",
-   "note": "Source lines 3714-3754 (1 record, api compile; b/589806379 knownBug, new in v20261130)."
+   "method": "testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill",
+   "status": "unclassified",
+   "pending": "compiler.injectedLibraries snapshot on kind=integration records: after compile() with RuntimeLibraryMode.RECORD_ONLY, asserts lastCompiler.getRuntimeJsLibManager().getInjectedLibraries() containsNoneOf('es6/iterator/find', 'es6/iterator/some') (neutral list of library path strings; errors and toSource are already in observed.errors/observed.output). Rust unit test also exists in crates/testing/tests/advanced_optimizations_integration_test.rs.",
+   "note": "Source lines 1221-1248 (1 record, api compile; issue #4401 / v20261208)."
   },
   {
-   "method": "testDestructuringAfterEarlyReturn_simpleOptimizations_es2020_knownBug",
-   "status": "rust_unit_test",
-   "category": "exception",
-   "reason": "with SIMPLE optimizations, ES2020 out and the extra console externs, assertThrows(RuntimeException.class, () -> compile(...)) and then asserts hasMessageThat().contains('Validity check failed for peepholeOptimizations') and hasCauseThat().hasCauseThat().hasCauseThat().hasMessageThat().contains('Normalize constraints violated:\\nVar destructuring declaration rewritten'). The record keeps only the top-level exception class and message ('Validity check failed for peepholeOptimizations'), not Throwable.getCause(); the message three causes down is part of the Java exception chain, as in testRequireAndEncourageInlining_complexCase. Integration records carry no postCall snapshot, so there is no postCall.pass.* key to name. The Rust port (crates/testing/tests/advanced_optimizations_integration_test.rs) records the panics of the compile and checks the message of the one three before the final panic.",
-   "fragment": "corpus/unit/rust_unit_tests/AdvancedOptimizationsIntegrationTest.md",
-   "note": "Source lines 3756-3794 (1 record, api compile; b/589806379 knownBug, new in v20261130)."
+   "method": "testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill",
+   "status": "unclassified",
+   "pending": "compiler.injectedLibraries snapshot on kind=integration records: after compile() with RuntimeLibraryMode.RECORD_ONLY, asserts lastCompiler.getRuntimeJsLibManager().getInjectedLibraries() containsNoneOf('es6/iterator/find', 'es6/iterator/some') (neutral list of library path strings; errors and toSource are already in observed.errors/observed.output). Rust unit test also exists in crates/testing/tests/advanced_optimizations_integration_test.rs.",
+   "note": "Source lines 1189-1217 (1 record, api compile; issue #4401 / v20261208)."
   }
  ],
  "pendingNeutralKey": {
   "methods": [
    "testArrayValuesIsPolyfilledForEs2015Out",
-   "testBug123583793"
+   "testBug123583793",
+   "testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill",
+   "testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill"
   ],
   "key": "compiler.injectedLibraries (FORMAT.md \"Post-call snapshot\") for integration records",
   "note": "both assert lastCompiler.getRuntimeJsLibManager().getInjectedLibraries() (a list of strings: containsExactly es6/array/values in testArrayValuesIsPolyfilledForEs2015Out) after the call; neutral, so never a Rust unit test. compiler.injectedLibraries exists since v7 for compiler_test_case records only; these records are kind=integration and carry no postCall, so the methods stay unclassified (harness request: post-call snapshot for integration records). Not read by the gate."

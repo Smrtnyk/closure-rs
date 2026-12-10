@@ -218,6 +218,30 @@
     "observed.output"
    ],
    "note": "Source lines 6822-6865 (1 record, api compile). After compile: compiler.getErrors() and getWarnings() are empty and compiler.toSource() equals the expected WHITESPACE_ONLY output: observed.errors, observed.warnings and observed.output, which replay compares JSON-equal."
+  },
+  {
+   "method": "testInlineFunctionWithConstDestructuringInLoop_advancedEs2020",
+   "status": "rust_unit_test",
+   "category": "exception",
+   "reason": "assertInlineConstLoopThrows wraps compile() in assertThrows(RuntimeException.class, ...) and asserts hasCauseThat().hasCauseThat().hasMessageThat().contains('Should be const but not marked as const.'); the record keeps only the top-level thrown exception class and message ('Validity check failed for inlineFunctions'), not Throwable.getCause() two levels down in the Java exception chain. Ported in crates/testing/tests/integration_test.rs.",
+   "fragment": "corpus/unit/rust_unit_tests/IntegrationTest.md",
+   "note": "Source lines 2379-2411 (1 record, api compile; b/589806200, v20261208)."
+  },
+  {
+   "method": "testInlineFunctionWithConstInLoop_advancedEs2020",
+   "status": "rust_unit_test",
+   "category": "exception",
+   "reason": "assertInlineConstLoopThrows wraps compile() in assertThrows(RuntimeException.class, ...) and asserts hasCauseThat().hasCauseThat().hasMessageThat().contains('Should be const but not marked as const.'); the record keeps only the top-level thrown exception class and message ('Validity check failed for inlineFunctions'), not Throwable.getCause() two levels down in the Java exception chain. Ported in crates/testing/tests/integration_test.rs.",
+   "fragment": "corpus/unit/rust_unit_tests/IntegrationTest.md",
+   "note": "Source lines 2309-2341 (1 record, api compile; b/589806200, v20261208)."
+  },
+  {
+   "method": "testInlineFunctionWithConstInLoop_simpleEs2020",
+   "status": "rust_unit_test",
+   "category": "exception",
+   "reason": "assertInlineConstLoopThrows wraps compile() in assertThrows(RuntimeException.class, ...) and asserts hasCauseThat().hasCauseThat().hasMessageThat().contains('Should be const but not marked as const.'); the record keeps only the top-level thrown exception class and message ('Validity check failed for inlineFunctions'), not Throwable.getCause() two levels down in the Java exception chain. Ported in crates/testing/tests/integration_test.rs.",
+   "fragment": "corpus/unit/rust_unit_tests/IntegrationTest.md",
+   "note": "Source lines 2344-2376 (1 record, api compile; b/589806200, v20261208)."
   }
  ],
  "note": "Classify round 2 batch 5 (v7 records). 19 flagged methods: 14 captured (observed.errors/warnings/output or outcome, which replay compares for integration records), 1 rust_unit_test (Node original-name properties of the output AST), 4 unclassified. The 4 assert neutral values on state no integration record holds: the v7 recording (harness round 2) writes postCall only for compiler_test_case records, so kind=integration records have no postCall snapshot (see pendingNeutralKey).",

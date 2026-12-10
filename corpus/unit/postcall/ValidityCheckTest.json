@@ -25,6 +25,52 @@
    "via": [
     "outcome"
    ]
+  },
+  {
+   "method": "testMissingColorFailsWhenOptimizationColorsActive",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208: asserts exception message contains 'Color information missing' on the exception thrown by testSame(); replay compares outcome status, class and message exactly."
+  },
+  {
+   "method": "testMissingJSTypeFailsBeforeColors",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208: asserts exception message contains 'Type information missing' on the exception thrown by testSame(); replay compares outcome status, class and message exactly."
+  },
+  {
+   "method": "testMissingScriptFeatureForAstNodeFails",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208: asserts exception message contains 'SCRIPT node should be marked as containing feature let declaration' on the exception thrown by testSame(); replay compares outcome status, class and message exactly."
+  },
+  {
+   "method": "testPostTranspilationStillChecksCompilerAllowableFeatures",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208: asserts exception message contains 'AST should not contain let declaration' on the exception thrown by testSame(); replay compares outcome status, class and message exactly."
+  },
+  {
+   "method": "testSkipNonTranspilationPassesAllowsUndeclaredJscompInVarCheck",
+   "status": "unclassified",
+   "pending": "per-record outcome claim: record 6 (testSame('$jscomp;')) has outcome status normal while record 7 (assertThrows(RuntimeException, () -> testSame('undeclaredVar;'))) asserts the exception message; gate 0.2's via=['outcome'] requires every record of the method to throw. Already ported in crates/testing/tests/validity_check_test.rs.",
+   "note": "v20261208: record 7 asserts exception message contains 'Unexpected variable undeclaredVar' (compared exactly by replay)."
+  },
+  {
+   "method": "testUnallowableScriptFeatureFails",
+   "status": "captured",
+   "via": [
+    "outcome"
+   ],
+   "note": "v20261208: asserts exception message contains 'SCRIPT node contains these unallowable features' on the exception thrown by testSame(); replay compares outcome status, class and message exactly."
   }
  ]
 }

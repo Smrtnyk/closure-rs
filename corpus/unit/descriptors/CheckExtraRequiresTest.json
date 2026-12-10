@@ -1,11 +1,11 @@
 {
-  "source": "test/com/google/javascript/jscomp/lint/CheckExtraRequiresTest.java getProcessor (lines 48-51), bb8c8e7. getOptions (lines 40-46: EXTRA_REQUIRE at ERROR, MODULE_LOAD OFF) is captured by the record's options.",
+  "source": "test/com/google/javascript/jscomp/lint/CheckExtraRequiresTest.java getProcessor (lines 48-51), v20261208. getOptions (lines 40-46: EXTRA_REQUIRE at ERROR, MODULE_LOAD OFF) is captured by the record's options.",
   "cases": [
     {
       "when": {},
       "processor": {
         "new": "com.google.javascript.jscomp.lint.CheckExtraRequires",
-        "args": [{"compiler": true}, {"null": true}]
+        "args": [{"compiler": true}]
       }
     }
   ],

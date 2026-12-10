@@ -2319,7 +2319,6 @@
     "preserveClosurePrimitives": false,
     "angularPass": false,
     "polymerPass": false,
-    "chromePass": false,
     "j2clPassMode": {
       "enum": "com.google.javascript.jscomp.CompilerOptions$J2clPassMode",
       "name": "AUTO"
@@ -2406,7 +2405,6 @@
       "name": "INJECT"
     },
     "assumeForwardDeclaredForMissingTypes": false,
-    "unusedImportsToRemove": null,
     "preserveTypeAnnotations": false,
     "gentsMode": false,
     "prettyPrint": false,
@@ -2653,7 +2651,6 @@
     "preserveClosurePrimitives": "boolean",
     "angularPass": "boolean",
     "polymerPass": "boolean",
-    "chromePass": "boolean",
     "j2clPassMode": "com.google.javascript.jscomp.CompilerOptions$J2clPassMode",
     "j2clMinifierEnabled": "boolean",
     "j2clMinifierPruningManifest": "java.lang.String",
@@ -2693,7 +2690,6 @@
     "forceLibraryInjection": "com.google.common.collect.ImmutableList<java.lang.String>",
     "runtimeLibraryMode": "com.google.javascript.jscomp.js.RuntimeJsLibManager$RuntimeLibraryMode",
     "assumeForwardDeclaredForMissingTypes": "boolean",
-    "unusedImportsToRemove": "com.google.common.collect.ImmutableSet<java.lang.String>",
     "preserveTypeAnnotations": "boolean",
     "gentsMode": "boolean",
     "prettyPrint": "boolean",
