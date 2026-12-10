@@ -34,6 +34,7 @@ use crate::{
     error_manager::ErrorManager,
     global_namespace::GlobalNamespace,
     js_error::JSError,
+    modules::module_metadata_map::{ModuleMetadata, ModuleMetadataMap},
     node_traversal::NodeTraversal,
     node_util::NodeUtil,
     scope::ScopeId,
@@ -56,6 +57,7 @@ use closure_rhino::{
     qualified_name::QualifiedName,
     token::Token,
 };
+use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 
 // port: ConformanceRules#ALL_TS_ALLOWLIST
@@ -2105,6 +2107,479 @@ impl AbstractRuleImpl for BanForOf {
     }
 }
 
+/// Bans async iteration over `ReadableStream` (via `for await...of`, `stream.values()`, or
+/// `stream[Symbol.asyncIterator]()`) unless the current file transitively requires one of the
+/// dependencies configured in `value`.
+///
+/// Each `value` entry may be a Closure namespace (such as a `goog.module` or `goog.provide` ID)
+/// or a module path. When `value` is empty, `ReadableStream` async iteration is banned
+/// unconditionally.
+///
+/// Bare property reads without invocation or `call`/`apply`/`bind` (such as
+/// `typeof stream.values === 'function'`) are intentionally allowed to permit feature detection.
+/// In per-library typechecking against `.i.js` summaries, transitive requires are visible only
+/// when preserved in those summaries (such as unaliased `goog.require` inside a `goog.module` or
+/// static ES6 `import`). `goog.loadModule` bundles are not resolved per nested module.
+// port: ConformanceRules.BanReadableStreamAsyncIteration
+pub struct BanReadableStreamAsyncIteration {
+    base: AbstractRule,
+    required_dependencies: IndexSet<String>,
+    readable_stream_type: Option<TypeId>,
+    has_required_dependency_by_source: IndexMap<String, bool>,
+}
+
+// port: ConformanceRules.BanReadableStreamAsyncIteration#FUNCTION_INVOKE_PROPS
+const BAN_READABLE_STREAM_FUNCTION_INVOKE_PROPS: [&str; 3] = ["call", "apply", "bind"];
+// port: ConformanceRules.BanReadableStreamAsyncIteration#GLOBAL_OBJECTS
+const BAN_READABLE_STREAM_GLOBAL_OBJECTS: [&str; 3] = ["globalThis", "window", "self"];
+
+impl BanReadableStreamAsyncIteration {
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#BanReadableStreamAsyncIteration
+    pub fn new(
+        compiler: &mut AbstractCompiler,
+        requirement: &Requirement,
+    ) -> Result<Self, InvalidRequirementSpec> {
+        let base = AbstractRule::new(compiler, requirement)?;
+        let required_dependencies: IndexSet<String> =
+            requirement.get_value_list().iter().cloned().collect();
+        let (registry, ast) = compiler.get_type_registry_and_ast();
+        let readable_stream_type = registry.get_global_type(ast, "ReadableStream");
+        Ok(Self {
+            base,
+            required_dependencies,
+            readable_stream_type,
+            has_required_dependency_by_source: IndexMap::<_, _>::default(),
+        })
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#IS_CANDIDATE_NODE
+    pub(crate) fn is_candidate_node(ast: &Ast, n: NodeId) -> bool {
+        match n.get_token(ast) {
+            Token::FOR_AWAIT_OF => true,
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                n.get_string_ref(ast) == "values"
+                    && Self::is_invocation_or_function_method_access(ast, n)
+            }
+            Token::GETELEM | Token::OPTCHAIN_GETELEM => {
+                let second = n.get_second_child(ast).unwrap();
+                (Self::is_symbol_async_iterator(ast, second)
+                    || Self::is_string_literal_values(ast, second))
+                    && Self::is_invocation_or_function_method_access(ast, n)
+            }
+            _ => false,
+        }
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#isInvocationOrFunctionMethodAccess
+    fn is_invocation_or_function_method_access(ast: &Ast, n: NodeId) -> bool {
+        let parent = n.get_parent(ast);
+        if !n.is_first_child_of(ast, parent) {
+            return false;
+        }
+        let parent = parent.unwrap();
+        if parent.is_call(ast) || parent.is_opt_chain_call(ast) || parent.is_new(ast) {
+            return true;
+        }
+        (parent.is_get_prop(ast) || parent.is_opt_chain_get_prop(ast))
+            && BAN_READABLE_STREAM_FUNCTION_INVOKE_PROPS
+                .iter()
+                .any(|&prop| parent.get_string_ref(ast) == prop)
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#isStringLiteralValues
+    fn is_string_literal_values(ast: &Ast, n: NodeId) -> bool {
+        n.is_string_lit(ast) && n.get_string_ref(ast) == "values"
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#isSymbolAsyncIterator
+    fn is_symbol_async_iterator(ast: &Ast, n: NodeId) -> bool {
+        if (!n.is_get_prop(ast) && !n.is_opt_chain_get_prop(ast))
+            || n.get_string_ref(ast) != "asyncIterator"
+        {
+            return false;
+        }
+        let symbol_node = n.get_first_child(ast).unwrap();
+        if symbol_node.is_name(ast) && symbol_node.get_string_ref(ast) == "Symbol" {
+            return true;
+        }
+        (symbol_node.is_get_prop(ast) || symbol_node.is_opt_chain_get_prop(ast))
+            && symbol_node.get_string_ref(ast) == "Symbol"
+            && symbol_node.get_first_child(ast).unwrap().is_name(ast)
+            && BAN_READABLE_STREAM_GLOBAL_OBJECTS.iter().any(|&g| {
+                symbol_node
+                    .get_first_child(ast)
+                    .unwrap()
+                    .get_string_ref(ast)
+                    == g
+            })
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#matchesReadableStreamType
+    fn matches_readable_stream_type(
+        &self,
+        registry: &mut closure_jstype::JSTypeRegistry,
+        ast: &Ast,
+        type_: Option<TypeId>,
+        mut seen_templates: Option<&mut IndexSet<TypeId>>,
+    ) -> bool {
+        let Some(type_) = type_ else {
+            return false;
+        };
+        let restricted = type_.restrict_by_not_null_or_undefined(registry, ast);
+        if restricted.is_empty_type(registry)
+            || restricted.is_unknown_type(registry, ast)
+            || restricted.is_all_type(registry)
+        {
+            return false;
+        }
+        if restricted.is_union_type(registry) {
+            let members = restricted
+                .get_union_members(registry, ast)
+                .expect("NullPointerException");
+            for &member in members.iter() {
+                if self.matches_single_readable_stream_type(
+                    registry,
+                    ast,
+                    member,
+                    seen_templates.as_deref_mut(),
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.matches_single_readable_stream_type(registry, ast, restricted, seen_templates)
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#matchesSingleReadableStreamType
+    fn matches_single_readable_stream_type(
+        &self,
+        registry: &mut closure_jstype::JSTypeRegistry,
+        ast: &Ast,
+        mut member: TypeId,
+        seen_templates: Option<&mut IndexSet<TypeId>>,
+    ) -> bool {
+        if member.is_empty_type(registry)
+            || member.is_unknown_type(registry, ast)
+            || member.is_all_type(registry)
+            || member.is_null_type(registry)
+            || member.is_void_type(registry)
+        {
+            return false;
+        }
+        if member.is_template_type(registry) {
+            let Some(template_type) = member.to_maybe_template_type(registry) else {
+                return false;
+            };
+            let bound = template_type.get_bound(registry);
+            return match seen_templates {
+                Some(seen) => {
+                    if !seen.insert(template_type) {
+                        return false;
+                    }
+                    self.matches_readable_stream_type(registry, ast, Some(bound), Some(seen))
+                }
+                None => {
+                    let mut local_seen = IndexSet::<_>::default();
+                    local_seen.insert(template_type);
+                    self.matches_readable_stream_type(
+                        registry,
+                        ast,
+                        Some(bound),
+                        Some(&mut local_seen),
+                    )
+                }
+            };
+        }
+        if let Some(obj) = member.to_maybe_object_type(registry) {
+            if obj.is_function_prototype_type(registry) {
+                if let Some(owner_fun) = obj.get_owner_function(registry)
+                    && owner_fun.is_constructor(registry)
+                {
+                    member = owner_fun.get_instance_type(registry).unwrap();
+                }
+            } else if obj.is_templatized_type(registry) {
+                member = obj.get_raw_type(registry);
+            }
+        }
+        if member.is_empty_type(registry)
+            || member.is_unknown_type(registry, ast)
+            || member.is_all_type(registry)
+            || member.is_template_type(registry)
+        {
+            return false;
+        }
+        member.is_subtype_of(registry, ast, self.readable_stream_type.unwrap())
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#hasRequiredDependency
+    fn has_required_dependency(&mut self, t: &mut NodeTraversal<'_>) -> bool {
+        if self.required_dependencies.is_empty() {
+            return false;
+        }
+        let source_name = t.get_source_name();
+        if let Some(ref source_name) = source_name
+            && let Some(&cached) = self.has_required_dependency_by_source.get(source_name)
+        {
+            return cached;
+        }
+        let result = self.compute_has_required_dependency(t);
+        if let Some(source_name) = source_name {
+            self.has_required_dependency_by_source
+                .insert(source_name, result);
+        }
+        result
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#computeHasRequiredDependency
+    fn compute_has_required_dependency(&self, t: &mut NodeTraversal<'_>) -> bool {
+        if let Some(metadata_map) = t.get_compiler().get_module_metadata_map().cloned()
+            && let Some(start) = Self::find_module_metadata(t, &metadata_map)
+        {
+            return self.has_transitive_module_dependency(t.get_compiler(), start, &metadata_map);
+        }
+        let input = t.get_input().cloned();
+        input.is_some_and(|input| self.input_directly_matches_or_requires(t.get_compiler(), &input))
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#findModuleMetadata
+    fn find_module_metadata(
+        t: &mut NodeTraversal<'_>,
+        metadata_map: &ModuleMetadataMap,
+    ) -> Option<Arc<ModuleMetadata>> {
+        if let Some(input) = t.get_input().cloned() {
+            let path = input.get_path(t.get_compiler());
+            if let Some(by_input_path) =
+                Self::find_module_metadata_by_path(metadata_map, &path.to_string())
+            {
+                return Some(by_input_path);
+            }
+        }
+        let source_name = t.get_source_name()?;
+        Self::find_module_metadata_by_path(metadata_map, &source_name)
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#findModuleMetadataByPath
+    fn find_module_metadata_by_path(
+        metadata_map: &ModuleMetadataMap,
+        path: &str,
+    ) -> Option<Arc<ModuleMetadata>> {
+        let modules_by_path = metadata_map.get_modules_by_path();
+        if let Some(direct) = modules_by_path.get(path) {
+            return Some(Arc::clone(direct));
+        }
+        if let Some(without_slash) = path.strip_prefix('/')
+            && let Some(found) = modules_by_path.get(without_slash)
+        {
+            return Some(Arc::clone(found));
+        }
+        if path.ends_with(".js.i.js") {
+            let base_js = &path[..path.len() - ".i.js".len()];
+            if let Some(by_base_js) = modules_by_path.get(base_js) {
+                return Some(Arc::clone(by_base_js));
+            }
+            if let Some(without_slash) = base_js.strip_prefix('/') {
+                return modules_by_path.get(without_slash).cloned();
+            }
+        }
+        None
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#hasTransitiveModuleDependency
+    fn has_transitive_module_dependency(
+        &self,
+        compiler: &AbstractCompiler,
+        start: Arc<ModuleMetadata>,
+        metadata_map: &ModuleMetadataMap,
+    ) -> bool {
+        let module_map = compiler.get_module_map();
+        let mut queue: VecDeque<Arc<ModuleMetadata>> = VecDeque::new();
+        let mut visited: IndexSet<usize> = IndexSet::<_>::default();
+        visited.insert(Arc::as_ptr(&start) as usize);
+        queue.push_back(start);
+
+        while let Some(current) = queue.pop_front() {
+            if self.module_matches_required_dependency(compiler, &current) {
+                return true;
+            }
+            for req_ns in current.strongly_required_goog_namespaces().iter() {
+                let req_ns_str = req_ns.to_string();
+                if self.required_dependencies.contains(&req_ns_str) {
+                    return true;
+                }
+                if let Some(dep) = metadata_map.get_modules_by_goog_namespace().get(req_ns)
+                    && visited.insert(Arc::as_ptr(dep) as usize)
+                {
+                    queue.push_back(Arc::clone(dep));
+                }
+            }
+            for es6_import in current.es6_import_specifiers().element_set() {
+                let es6_import_str = es6_import.to_string();
+                if self.path_matches_required_dependency(compiler, &es6_import_str) {
+                    return true;
+                }
+                if let Some(ns) = es6_import_str.strip_prefix("goog:") {
+                    if self.required_dependencies.contains(ns) {
+                        return true;
+                    }
+                    let ns_js = JsString::from(ns);
+                    if let Some(dep) = metadata_map.get_modules_by_goog_namespace().get(&ns_js)
+                        && visited.insert(Arc::as_ptr(dep) as usize)
+                    {
+                        queue.push_back(Arc::clone(dep));
+                    }
+                    continue;
+                }
+                if let Some(path) = current.path() {
+                    let resolved = path
+                        .resolve_js_module_silently(&es6_import_str)
+                        .unwrap_or_else(|| path.resolve_module_as_path(&es6_import_str));
+                    let resolved_path = resolved.to_string();
+                    if self.path_matches_required_dependency(compiler, &resolved_path) {
+                        return true;
+                    }
+                    let mut dep: Option<Arc<ModuleMetadata>> = None;
+                    if let Some(module_map) = module_map
+                        && let Some(resolved_module) = module_map.get_module_by_path(&resolved)
+                    {
+                        dep = Some(Arc::clone(resolved_module.metadata()));
+                    }
+                    if dep.is_none() {
+                        dep = Self::find_module_metadata_by_path(metadata_map, &resolved_path);
+                    }
+                    if let Some(dep) = dep
+                        && visited.insert(Arc::as_ptr(&dep) as usize)
+                    {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#moduleMatchesRequiredDependency
+    fn module_matches_required_dependency(
+        &self,
+        compiler: &AbstractCompiler,
+        module: &ModuleMetadata,
+    ) -> bool {
+        for ns in module.goog_namespaces().iter() {
+            if self.required_dependencies.contains(&ns.to_string()) {
+                return true;
+            }
+        }
+        module
+            .path()
+            .is_some_and(|p| self.path_matches_required_dependency(compiler, &p.to_string()))
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#pathMatchesRequiredDependency
+    fn path_matches_required_dependency(&self, compiler: &AbstractCompiler, path: &str) -> bool {
+        if self.matches_normalized_path(path) {
+            return true;
+        }
+        if let Some(path_regex) = compiler
+            .get_options()
+            .get_conformance_remove_regex_from_path()
+        {
+            let stripped = path_regex.matcher(path).replace_first("");
+            if stripped != path && self.matches_normalized_path(&stripped) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#matchesNormalizedPath
+    fn matches_normalized_path(&self, path: &str) -> bool {
+        if self.required_dependencies.contains(path) {
+            return true;
+        }
+        let without_leading_slash = path.strip_prefix('/').unwrap_or(path);
+        if without_leading_slash != path
+            && self.required_dependencies.contains(without_leading_slash)
+        {
+            return true;
+        }
+        if without_leading_slash.ends_with(".js.i.js") {
+            let as_js = &without_leading_slash[..without_leading_slash.len() - ".i.js".len()];
+            if self.required_dependencies.contains(as_js) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#inputDirectlyMatchesOrRequires
+    fn input_directly_matches_or_requires(
+        &self,
+        compiler: &mut AbstractCompiler,
+        input: &CompilerInput,
+    ) -> bool {
+        if self.path_matches_required_dependency(compiler, input.get_name()) {
+            return true;
+        }
+        for provide in input.get_provides(compiler) {
+            if self.required_dependencies.contains(&provide) {
+                return true;
+            }
+        }
+        for require in input.get_requires(compiler) {
+            if self.required_dependencies.contains(require.get_symbol())
+                || self.path_matches_required_dependency(compiler, require.get_raw_text())
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl AbstractRuleImpl for BanReadableStreamAsyncIteration {
+    fn base(&self) -> &AbstractRule {
+        &self.base
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#getPrecondition
+    fn get_precondition(&self) -> Precondition {
+        Precondition::BanReadableStreamAsyncIterationIsCandidateNode
+    }
+
+    // port: ConformanceRules.BanReadableStreamAsyncIteration#checkConformance
+    fn check_conformance(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) -> ConformanceResult {
+        let Some(readable_stream_type) = self.readable_stream_type else {
+            return ConformanceResult::conformance();
+        };
+        {
+            let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
+            if readable_stream_type.is_unknown_type(registry, ast)
+                || readable_stream_type.is_empty_type(registry)
+            {
+                return ConformanceResult::conformance();
+            }
+        }
+
+        let target = if n.is_for_await_of(t) {
+            n.get_second_child(t).unwrap()
+        } else {
+            n.get_first_child(t).unwrap()
+        };
+        let target_type = target.get_jstype(t);
+        {
+            let (registry, ast) = t.get_compiler().get_type_registry_and_ast();
+            if !self.matches_readable_stream_type(registry, ast, target_type, None) {
+                return ConformanceResult::conformance();
+            }
+        }
+
+        if self.has_required_dependency(t) {
+            return ConformanceResult::conformance();
+        }
+        ConformanceResult::violation()
+    }
+}
+
 /// Require "use strict" rule
 // port: ConformanceRules.RequireUseStrict
 pub struct RequireUseStrict {
@@ -3998,6 +4473,9 @@ impl CustomRuleProxy {
             }
             "com.google.javascript.jscomp.ConformanceRules$BanForOf" => {
                 custom_rule_factory!(BanForOf)
+            }
+            "com.google.javascript.jscomp.ConformanceRules$BanReadableStreamAsyncIteration" => {
+                custom_rule_factory!(BanReadableStreamAsyncIteration)
             }
             "com.google.javascript.jscomp.ConformanceRules$RequireUseStrict" => {
                 custom_rule_factory!(RequireUseStrict)

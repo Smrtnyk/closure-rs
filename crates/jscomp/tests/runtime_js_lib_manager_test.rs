@@ -26,8 +26,10 @@
 use closure_jscomp::{
     Compiler,
     js::runtime_js_lib_manager::{ResourceProvider, RuntimeJsLibManager, RuntimeLibraryMode},
+    node_util::NodeUtil,
     source_file::SourceFile,
 };
+use closure_parsing::parser::feature_set::Feature;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     ir::IR,
@@ -518,4 +520,50 @@ fn extern_field_names_mode_noinject_lib_for_field_then_assert_injected_fails() {
         field.assert_injected();
     });
     assert_eq!(message, "Field $jscomp.inherits is not injected");
+}
+
+// port: RuntimeJsLibManagerTest#injectMode_propagatesFeatureSetWhenTargetScriptFeatureSetInitiallyNull
+#[test]
+fn inject_mode_propagates_feature_set_when_target_script_feature_set_initially_null() {
+    let mut compiler = Compiler::new();
+    let script = IR::script(&mut compiler);
+    assert!(script.get_feature_set(&compiler).is_none());
+    let mut manager = create(
+        RuntimeLibraryMode::INJECT,
+        &[("lib", "const x = `tpl-${/a/g}`;")],
+        Some(script),
+    );
+
+    manager.ensure_library_injected(&mut compiler, "lib", /* force= */ false);
+
+    let features = NodeUtil::get_feature_set_of_script(&compiler, script);
+    assert!(features.is_some());
+    let features = features.unwrap();
+    assert!(features.has(Feature::CONST_DECLARATIONS));
+    assert!(features.has(Feature::TEMPLATE_LITERALS));
+    assert!(features.has(Feature::REGEXP_SYNTAX));
+}
+
+// port: RuntimeJsLibManagerTest#injectMode_unionsFeatureSetWhenTargetScriptAlreadyHasFeatures
+#[test]
+fn inject_mode_unions_feature_set_when_target_script_already_has_features() {
+    let mut compiler = Compiler::new();
+    let script = js(&mut compiler, "class Existing {}");
+    assert!(
+        NodeUtil::get_feature_set_of_script(&compiler, script)
+            .unwrap()
+            .has(Feature::CLASSES)
+    );
+    let mut manager = create(
+        RuntimeLibraryMode::INJECT,
+        &[("lib", "const x = `tpl`;")],
+        Some(script),
+    );
+
+    manager.ensure_library_injected(&mut compiler, "lib", /* force= */ false);
+
+    let features = NodeUtil::get_feature_set_of_script(&compiler, script).unwrap();
+    assert!(features.has(Feature::CLASSES));
+    assert!(features.has(Feature::CONST_DECLARATIONS));
+    assert!(features.has(Feature::TEMPLATE_LITERALS));
 }

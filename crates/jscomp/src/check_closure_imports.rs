@@ -124,7 +124,7 @@ pub static ONE_CLOSURE_IMPORT_PER_DECLARATION: DiagnosticType = DiagnosticType::
 );
 
 // port: CheckClosureImports#DESTRUCTURING_DEFAULT_PROVIDE
-pub static DESTRUCTURING_DEFAULT_PROVIDE: DiagnosticType = DiagnosticType::disabled(
+pub static DESTRUCTURING_DEFAULT_PROVIDE: DiagnosticType = DiagnosticType::warning(
     "JSC_DESTRUCTURING_DEFAULT_PROVIDE",
     "Destructuring {0} should not be used on default-style namespace \"{1}\". Please import the namespace directly: const {2} = {0}(''{1}'');",
 );

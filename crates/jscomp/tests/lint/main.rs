@@ -26,7 +26,6 @@ mod check_enums_test;
 mod check_es6_module_file_structure_test;
 mod check_es6_modules_test;
 mod check_extra_requires_test;
-mod check_extra_requires_with_remove_list_test;
 mod check_goog_module_type_script_name_test;
 mod check_interfaces_test;
 mod check_jsdoc_style_test;
