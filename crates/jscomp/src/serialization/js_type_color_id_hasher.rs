@@ -1,5 +1,6 @@
 /*
  * Copyright 2020 The Closure Compiler Authors.
+ * Copyright 2021 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,8 +27,9 @@
  * or implied. See the License for the specific language governing permissions and limitations under
  * the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
-//   src/com/google/javascript/jscomp/serialization/JSTypeColorIdHasher.java.
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+//   src/com/google/javascript/jscomp/serialization/JSTypeColorIdHasher.java,
+//   test/com/google/javascript/jscomp/serialization/JSTypeColorIdHasherTest.java.
 // Ported from Guava 33.4.6-jre (https://github.com/google/guava):
 //   com/google/common/hash/AbstractHasher.java,
 //   com/google/common/hash/AbstractNonStreamingHashFunction.java,

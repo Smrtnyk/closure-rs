@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 /*
- * Copyright 2008 The Closure Compiler Authors.
  * Copyright 2019 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,8 +31,7 @@
 // Ported from closure-rs' own Java oracle tooling:
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayDsl.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 89e9466:
-//   src/com/google/javascript/jscomp/lint/CheckExtraRequires.java,
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   test/com/google/javascript/jscomp/lint/CheckProvidesSortedTest.java,
 //   test/com/google/javascript/jscomp/lint/CheckRequiresSortedTest.java.
 
