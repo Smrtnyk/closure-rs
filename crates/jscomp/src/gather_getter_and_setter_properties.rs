@@ -34,15 +34,87 @@ use crate::{
     parallel_parse::parallel_thread_count_for_chars,
     platform::Platform,
     source_file::bundled_script::BundledScript,
+    syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
 };
-use closure_rhino::fast_hash::IndexMap;
+use closure_rhino::fast_hash::{IndexMap, LookupMap};
 use closure_rhino::{
     check_state,
     js_string::JsString,
     node::{Ast, NodeId, SnapshotUse},
     token::Token,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// Rust-only (performance divergence): controls whole-root and per-script caching in
+/// `GatherGetterAndSetterProperties` (`CLOSURE_RS_GATHER_ACCESSORS_CACHE=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessorCacheMode {
+    On,
+    Off,
+    Verify,
+}
+
+static ACCESSOR_CACHE_MODE: LazyLock<AccessorCacheMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_GATHER_ACCESSORS_CACHE").as_deref() {
+            Ok("off") => AccessorCacheMode::Off,
+            Ok("verify") => AccessorCacheMode::Verify,
+            _ => AccessorCacheMode::On,
+        },
+    );
+
+type AccessorEntry = (JsString, PropertyAccessKind);
+type AccessorList = Box<[AccessorEntry]>;
+type StampedAccessors = (DeepFunctionStamp, AccessorList);
+type CachedNodeAccessors = (NodeId, DeepFunctionStamp, AccessorList);
+
+/// Rust-only (performance divergence): compiler-owned per-script and whole-root cache of
+/// getter/setter property definitions, keyed by `SyntacticScopeCache` structural stamps so
+/// repeated `GatherGetterAndSetterProperties::update` calls skip unchanged scripts and no-op
+/// refreshes in O(1). Late post-optimization passes (`LifeCycleStage::NORMALIZED_OBFUSCATED`,
+/// such as `RenameProperties` and ADVANCED `ConvertToDottedProperties`, or post-`Denormalize`
+/// `LifeCycleStage::RAW` after `NORMALIZED`, such as SIMPLE `ConvertToDottedProperties`) bypass
+/// `SyntacticScopeCache` and run `gather_direct` directly so they never pay to drain hundreds of
+/// thousands of late property/variable-rename mutations that no later scope-cached pass will read.
+#[derive(Default)]
+pub(crate) struct GetterSetterCache {
+    resets: u32,
+    saw_normalized: bool,
+    last_root: Option<(
+        NodeId,
+        DeepFunctionStamp,
+        IndexMap<JsString, PropertyAccessKind>,
+    )>,
+    last_summary: Option<(NodeId, DeepFunctionStamp, Arc<AccessorSummary>)>,
+    per_script: LookupMap<NodeId, StampedAccessors>,
+}
+
+impl GetterSetterCache {
+    fn sync_resets(&mut self, resets: u32) {
+        if self.resets != resets {
+            self.resets = resets;
+            self.last_root = None;
+            self.last_summary = None;
+            self.per_script.clear();
+        }
+    }
+
+    #[inline]
+    fn should_bypass_scope_cache(
+        &mut self,
+        stage: crate::abstract_compiler::LifeCycleStage,
+    ) -> bool {
+        if stage.is_normalized_obfuscated() {
+            self.saw_normalized = true;
+            return true;
+        }
+        if stage.is_normalized() {
+            self.saw_normalized = true;
+            return false;
+        }
+        self.saw_normalized && stage == crate::abstract_compiler::LifeCycleStage::RAW
+    }
+}
 
 /// Finds all getters and setters in the compilation (Java `CompilerPass`).
 pub struct GatherGetterAndSetterProperties;
@@ -58,22 +130,67 @@ impl GatherGetterAndSetterProperties {
         // Java scans the live externs and sources anew, including for callers that provided
         // different roots or changed a descriptor between optimizer passes.
         check_state!(externs.get_parent(compiler) == root.get_parent(compiler));
-        let accessor_summary = if compiler
+        if !compiler
             .get_options()
             .get_assume_properties_are_statically_analyzable()
         {
-            let parent = externs.get_parent(compiler).unwrap();
-            AccessorSummary::create(Self::gather(compiler, parent))
-        } else {
-            AccessorSummary::create_assuming_always_getter_and_setter()
-        };
+            compiler.set_accessor_summary(Arc::new(
+                AccessorSummary::create_assuming_always_getter_and_setter(),
+            ));
+            return;
+        }
+        let parent = externs.get_parent(compiler).unwrap();
+        let quick_mode = quick_pass_fast_mode();
+        let cache_mode = *ACCESSOR_CACHE_MODE;
+        let can_cache = quick_mode == QuickPassFastMode::On
+            && cache_mode == AccessorCacheMode::On
+            && compiler
+                .get_options()
+                .get_synthetic_block_start_marker()
+                .is_none();
+        if can_cache {
+            let stage = compiler.get_life_cycle_stage();
+            if compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .should_bypass_scope_cache(stage)
+            {
+                let accessor_summary =
+                    AccessorSummary::create(Self::gather_direct(&compiler.ast, parent));
+                compiler.set_accessor_summary(Arc::new(accessor_summary));
+                return;
+            }
+            let root_stamp = SyntacticScopeCache::deep_function_stamp(compiler, parent);
+            let resets = SyntacticScopeCache::change_clock(compiler).2;
+            let cache = &mut compiler.remove_unused_code_cache.getter_setter_cache;
+            cache.sync_resets(resets);
+            if let Some((cached_root, cached_stamp, ref cached_summary)) = cache.last_summary
+                && cached_root == parent
+                && cached_stamp.structural_eq(root_stamp)
+            {
+                let summary = Arc::clone(cached_summary);
+                compiler.set_accessor_summary(summary);
+                return;
+            }
+            let props = Self::gather_cached(compiler, parent, root_stamp, resets);
+            let summary = Arc::new(AccessorSummary::create(props));
+            compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .last_summary = Some((parent, root_stamp, Arc::clone(&summary)));
+            compiler.set_accessor_summary(summary);
+            return;
+        }
+        let accessor_summary = AccessorSummary::create(Self::gather(compiler, parent));
         compiler.set_accessor_summary(Arc::new(accessor_summary));
     }
 
     /// Rust-only (performance divergence): updates the `AccessorSummary` using JS-root accessors
     /// already collected by `ConvertToDottedProperties` during its own walk of `root` (when zero
     /// `COMPUTED_PROP` or `Object.{defineProperty,defineProperties,create}` `GETELEM` nodes
-    /// changed), scanning only `externs` (skipping unchanged bundled extern prefixes in O(1)).
+    /// changed), scanning only `externs` directly (bundled extern prefixes are skipped in O(1) via
+    /// `BundledScript`, and bypassing `SyntacticScopeCache` avoids draining late `RenameVars` /
+    /// `Denormalize` mutations from `root`).
     pub(crate) fn update_with_precomputed_js(
         compiler: &mut AbstractCompiler,
         externs: NodeId,
@@ -103,13 +220,26 @@ impl GatherGetterAndSetterProperties {
             NodeTraversal::traverse(compiler, root, &mut gather_callback);
             return gather_callback.properties;
         }
-        let properties = Self::gather_direct(&compiler.ast, root);
-        if mode == QuickPassFastMode::Verify {
+        let cache_mode = *ACCESSOR_CACHE_MODE;
+        let stage = compiler.get_life_cycle_stage();
+        let properties = if cache_mode == AccessorCacheMode::Off
+            || compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .should_bypass_scope_cache(stage)
+        {
+            Self::gather_direct(&compiler.ast, root)
+        } else {
+            let root_stamp = SyntacticScopeCache::deep_function_stamp(compiler, root);
+            let resets = SyntacticScopeCache::change_clock(compiler).2;
+            Self::gather_cached(compiler, root, root_stamp, resets)
+        };
+        if mode == QuickPassFastMode::Verify || cache_mode == AccessorCacheMode::Verify {
             let mut legacy = GatherCallback::default();
             NodeTraversal::traverse(compiler, root, &mut legacy);
             assert!(
                 properties.iter().eq(legacy.properties.iter()),
-                "CLOSURE_RS_QUICK_PASSES_FAST=verify: GatherGetterAndSetterProperties mismatch"
+                "GatherGetterAndSetterProperties verify mismatch"
             );
         }
         properties
@@ -137,9 +267,19 @@ impl GatherGetterAndSetterProperties {
         n: NodeId,
         emit: &mut impl FnMut(JsString, PropertyAccessKind),
     ) {
-        if let Some(getprop) = n.get_first_child(ast)
-            && getprop.is_get_prop(ast)
-        {
+        if let Some(first_child) = n.get_first_child(ast) {
+            Self::collect_accessors_from_call_with_callee(ast, n, first_child, emit);
+        }
+    }
+
+    #[inline]
+    fn collect_accessors_from_call_with_callee(
+        ast: &Ast,
+        n: NodeId,
+        getprop: NodeId,
+        emit: &mut impl FnMut(JsString, PropertyAccessKind),
+    ) {
+        if getprop.is_get_prop(ast) {
             let units = getprop.get_string_ref(ast).as_units();
             if matches!(units.first().copied(), Some(0x64 /* d */ | 0x63 /* c */)) {
                 if NodeUtil::is_object_define_property_definition(ast, n) {
@@ -229,31 +369,33 @@ impl GatherGetterAndSetterProperties {
     }
 
     fn walk_subtree(ast: &Ast, n: NodeId, out: &mut Vec<(JsString, PropertyAccessKind)>) {
-        let tok = n.get_token(ast);
-        if tok == Token::SCRIPT {
-            if Platform::is_thread_interrupted() {
-                panic!("java.lang.InterruptedException");
+        if let Some(first_child) = n.get_first_child(ast) {
+            if ast.has_seen_token(Token::CLASS_MEMBERS) {
+                Self::walk_nonleaf_inner::<true>(ast, n, first_child, out);
+            } else {
+                Self::walk_nonleaf_inner::<false>(ast, n, first_child, out);
             }
-            // All embedded bundled browser externs are statically verified (and tested in
-            // `bundled_externs_have_no_getters_or_setters`) to contain zero `GETTER_DEF`,
-            // `SETTER_DEF`, or `Object.{defineProperty,defineProperties,create}` calls, so an
-            // unchanged bundled extern prefix contributes zero entries.
-            if let Some((_facts, suffix)) =
-                ast.parsed_script_record::<BundledScript>(n, SnapshotUse::SyntaxAndNames)
-            {
-                let mut child = suffix;
-                while let Some(c) = child {
-                    let next = c.get_next(ast);
-                    Self::walk_subtree(ast, c, out);
-                    child = next;
-                }
-                return;
+        } else {
+            let tok = n.get_token(ast);
+            if tok == Token::GETTER_DEF {
+                out.push((n.get_string(ast), PropertyAccessKind::GETTER_ONLY));
+            } else if tok == Token::SETTER_DEF {
+                out.push((n.get_string(ast), PropertyAccessKind::SETTER_ONLY));
             }
         }
-        if tok == Token::CLASS_MEMBERS {
+    }
+
+    fn walk_nonleaf_inner<const HAS_CLASS_MEMBERS: bool>(
+        ast: &Ast,
+        n: NodeId,
+        first_child: NodeId,
+        out: &mut Vec<(JsString, PropertyAccessKind)>,
+    ) {
+        let tok = n.get_token(ast);
+        if HAS_CLASS_MEMBERS && tok == Token::CLASS_MEMBERS {
             // Exact `NodeTraversal::handle_class_members` order: computed keys first, then
             // member values and other members.
-            let mut child = n.get_first_child(ast);
+            let mut child = Some(first_child);
             while let Some(c) = child {
                 let next = c.get_next(ast);
                 if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
@@ -261,7 +403,7 @@ impl GatherGetterAndSetterProperties {
                 }
                 child = next;
             }
-            let mut child = n.get_first_child(ast);
+            let mut child = Some(first_child);
             while let Some(c) = child {
                 let next = c.get_next(ast);
                 match c.get_token(ast) {
@@ -279,16 +421,29 @@ impl GatherGetterAndSetterProperties {
             }
             return;
         }
-        let mut child = n.get_first_child(ast);
+        let mut child = Some(first_child);
         while let Some(c) = child {
             let next = c.get_next(ast);
-            Self::walk_subtree(ast, c, out);
+            if let Some(gc) = c.get_first_child(ast) {
+                Self::walk_nonleaf_inner::<HAS_CLASS_MEMBERS>(ast, c, gc, out);
+            } else {
+                let ctok = c.get_token(ast);
+                if ctok == Token::GETTER_DEF {
+                    out.push((c.get_string(ast), PropertyAccessKind::GETTER_ONLY));
+                } else if ctok == Token::SETTER_DEF {
+                    out.push((c.get_string(ast), PropertyAccessKind::SETTER_ONLY));
+                }
+            }
             child = next;
         }
         match tok {
             Token::GETTER_DEF => out.push((n.get_string(ast), PropertyAccessKind::GETTER_ONLY)),
             Token::SETTER_DEF => out.push((n.get_string(ast), PropertyAccessKind::SETTER_ONLY)),
-            Token::CALL => Self::collect_accessors_from_call(ast, n, &mut |k, v| out.push((k, v))),
+            Token::CALL => {
+                Self::collect_accessors_from_call_with_callee(ast, n, first_child, &mut |k, v| {
+                    out.push((k, v))
+                })
+            }
             _ => {}
         }
     }
@@ -427,6 +582,273 @@ impl GatherGetterAndSetterProperties {
         for (name, kind) in entries {
             Self::merge_entry(&mut properties, name, kind);
         }
+        properties
+    }
+
+    /// Rust-only (performance divergence): change-stamp-cached `gather` that skips the entire
+    /// tree when `root`'s deep structural stamp is unchanged and otherwise re-walks only scripts
+    /// whose own deep structural stamp changed since the previous scan.
+    fn gather_cached(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        root_stamp: DeepFunctionStamp,
+        resets: u32,
+    ) -> IndexMap<JsString, PropertyAccessKind> {
+        {
+            let cache = &mut compiler.remove_unused_code_cache.getter_setter_cache;
+            cache.sync_resets(resets);
+            if let Some((cached_root, cached_stamp, ref cached_props)) = cache.last_root
+                && cached_root == root
+                && cached_stamp.structural_eq(root_stamp)
+            {
+                return cached_props.clone();
+            }
+        }
+
+        let mut live_scripts = Vec::new();
+        let mut walk_chars = 0usize;
+        Self::collect_live_scripts(&compiler.ast, root, &mut live_scripts, &mut walk_chars);
+        let mut properties = IndexMap::<JsString, PropertyAccessKind>::default();
+        if live_scripts.is_empty() {
+            compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .last_root = Some((root, root_stamp, properties.clone()));
+            return properties;
+        }
+
+        // Partition `live_scripts` into unchanged cached scripts vs scripts/nodes to walk.
+        struct MissUnit {
+            live_idx: usize,
+            node: NodeId,
+            suffix: Option<NodeId>,
+            chars: usize,
+            cacheable_stamp: Option<DeepFunctionStamp>,
+        }
+        let mut misses: Vec<MissUnit> = Vec::new();
+        let mut miss_chars = 0usize;
+        {
+            let ast = &compiler.ast;
+            let scope_cache = &compiler.syntactic_scope_cache;
+            let per_script = &compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .per_script;
+            for (live_idx, &(node, suffix, ch)) in live_scripts.iter().enumerate() {
+                if node.is_script(ast) && suffix.is_none() {
+                    let stamp = scope_cache.recorded_deep_stamp(node);
+                    if per_script
+                        .get(&node)
+                        .is_some_and(|&(cached_stamp, _)| cached_stamp.structural_eq(stamp))
+                    {
+                        continue;
+                    }
+                    miss_chars = miss_chars.saturating_add(ch);
+                    misses.push(MissUnit {
+                        live_idx,
+                        node,
+                        suffix: None,
+                        chars: ch,
+                        cacheable_stamp: Some(stamp),
+                    });
+                } else {
+                    miss_chars = miss_chars.saturating_add(ch);
+                    misses.push(MissUnit {
+                        live_idx,
+                        node,
+                        suffix,
+                        chars: ch,
+                        cacheable_stamp: None,
+                    });
+                }
+            }
+        }
+
+        let mut ephemeral: LookupMap<usize, Vec<(JsString, PropertyAccessKind)>> =
+            LookupMap::default();
+        if !misses.is_empty() {
+            if miss_chars < 500_000 {
+                let mut raw = Vec::new();
+                let mut dedup: IndexMap<JsString, PropertyAccessKind> = IndexMap::default();
+                let mut newly_cached: Vec<CachedNodeAccessors> = Vec::new();
+                {
+                    let ast = &compiler.ast;
+                    for miss in misses {
+                        raw.clear();
+                        if let Some(first_new) = miss.suffix {
+                            let mut c = Some(first_new);
+                            while let Some(s) = c {
+                                Self::walk_subtree(ast, s, &mut raw);
+                                c = s.get_next(ast);
+                            }
+                        } else {
+                            Self::walk_subtree(ast, miss.node, &mut raw);
+                        }
+                        if let Some(stamp) = miss.cacheable_stamp {
+                            if raw.is_empty() {
+                                newly_cached.push((miss.node, stamp, Box::default()));
+                            } else {
+                                dedup.clear();
+                                for (name, kind) in raw.drain(..) {
+                                    Self::merge_entry(&mut dedup, name, kind);
+                                }
+                                let boxed: AccessorList = dedup.drain(..).collect();
+                                newly_cached.push((miss.node, stamp, boxed));
+                            }
+                        } else if !raw.is_empty() {
+                            ephemeral.insert(miss.live_idx, std::mem::take(&mut raw));
+                        }
+                    }
+                }
+                let gs_cache = &mut compiler.remove_unused_code_cache.getter_setter_cache;
+                for (node, stamp, boxed) in newly_cached {
+                    gs_cache.per_script.insert(node, (stamp, boxed));
+                }
+            } else {
+                let ast = &compiler.ast;
+                let miss_count = misses.len();
+                let mut walk_items = Vec::with_capacity(miss_count);
+                let mut item_miss_idx: Vec<usize> = Vec::with_capacity(miss_count);
+                for (miss_idx, miss) in misses.iter().enumerate() {
+                    if let Some(first_new) = miss.suffix {
+                        let mut c = Some(first_new);
+                        while let Some(s) = c {
+                            push_split_stmt_postorder(
+                                ast,
+                                s,
+                                true,
+                                Some(miss.node),
+                                0,
+                                &mut walk_items,
+                            );
+                            c = s.get_next(ast);
+                        }
+                    } else if miss.node.is_script(ast)
+                        && (miss_count < 32
+                            || (miss.chars >= 64_000 && miss.chars.saturating_mul(8) >= miss_chars))
+                    {
+                        match miss.node.get_first_child(ast) {
+                            Some(body) if body.is_module_body(ast) => {
+                                let mut c = body.get_first_child(ast);
+                                while let Some(s) = c {
+                                    push_split_stmt_postorder(
+                                        ast,
+                                        s,
+                                        false,
+                                        Some(miss.node),
+                                        0,
+                                        &mut walk_items,
+                                    );
+                                    c = s.get_next(ast);
+                                }
+                            }
+                            _ => {
+                                let mut c = miss.node.get_first_child(ast);
+                                while let Some(s) = c {
+                                    push_split_stmt_postorder(
+                                        ast,
+                                        s,
+                                        true,
+                                        Some(miss.node),
+                                        0,
+                                        &mut walk_items,
+                                    );
+                                    c = s.get_next(ast);
+                                }
+                            }
+                        }
+                    } else {
+                        walk_items.push(PostOrderWalkItem {
+                            node: miss.node,
+                            descend: true,
+                            in_global_hoist: true,
+                            script: miss.node.is_script(ast).then_some(miss.node),
+                            chars: miss.chars,
+                        });
+                    }
+                    item_miss_idx.resize(walk_items.len(), miss_idx);
+                }
+                let mut order: Vec<usize> = (0..walk_items.len()).collect();
+                order.sort_unstable_by_key(|&i| std::cmp::Reverse(walk_items[i].chars));
+                let threads =
+                    parallel_thread_count_for_chars(order.len(), 4, miss_chars, 250_000, 8);
+                let raw_per_item = crate::parallel_parse::run_scoped_indexed(
+                    "closure-accessors",
+                    threads,
+                    &order,
+                    |_, &orig_idx| -> Option<(usize, usize, Vec<AccessorEntry>)> {
+                        let item = &walk_items[orig_idx];
+                        let mut out = Vec::new();
+                        if item.descend {
+                            Self::walk_subtree(ast, item.node, &mut out);
+                        } else {
+                            Self::collect_accessors_from_node(ast, item.node, &mut |k, v| {
+                                out.push((k, v));
+                            });
+                        }
+                        if out.is_empty() {
+                            None
+                        } else {
+                            Some((orig_idx, item_miss_idx[orig_idx], out))
+                        }
+                    },
+                );
+                let mut ordered: Vec<(usize, usize, Vec<AccessorEntry>)> = Vec::new();
+                for bucket in raw_per_item {
+                    for (_, entry) in bucket {
+                        ordered.push(entry);
+                    }
+                }
+                ordered.sort_unstable_by_key(|(orig_idx, _, _)| *orig_idx);
+                let mut miss_dedup: Vec<IndexMap<JsString, PropertyAccessKind>> =
+                    (0..miss_count).map(|_| IndexMap::default()).collect();
+                for (_, miss_idx, chunk) in ordered {
+                    let map = &mut miss_dedup[miss_idx];
+                    for (name, kind) in chunk {
+                        Self::merge_entry(map, name, kind);
+                    }
+                }
+                let gs_cache = &mut compiler.remove_unused_code_cache.getter_setter_cache;
+                for (miss, mut map) in misses.into_iter().zip(miss_dedup) {
+                    if let Some(stamp) = miss.cacheable_stamp {
+                        let boxed: AccessorList = if map.is_empty() {
+                            Box::default()
+                        } else {
+                            map.drain(..).collect()
+                        };
+                        gs_cache.per_script.insert(miss.node, (stamp, boxed));
+                    } else if !map.is_empty() {
+                        ephemeral.insert(miss.live_idx, map.drain(..).collect());
+                    }
+                }
+            }
+        }
+
+        {
+            let ast = &compiler.ast;
+            let per_script = &compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .per_script;
+            for (live_idx, &(node, suffix, _)) in live_scripts.iter().enumerate() {
+                if node.is_script(ast) && suffix.is_none() {
+                    if let Some((_, entries)) = per_script.get(&node) {
+                        for (name, kind) in entries {
+                            Self::merge_entry(&mut properties, name.clone(), *kind);
+                        }
+                    }
+                } else if let Some(entries) = ephemeral.get(&live_idx) {
+                    for (name, kind) in entries {
+                        Self::merge_entry(&mut properties, name.clone(), *kind);
+                    }
+                }
+            }
+        }
+
+        compiler
+            .remove_unused_code_cache
+            .getter_setter_cache
+            .last_root = Some((root, root_stamp, properties.clone()));
         properties
     }
 }
