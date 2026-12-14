@@ -57,6 +57,7 @@ use crate::node_util::NodeUtil;
 use crate::reference::Reference;
 use crate::scope::ScopeId;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
+use crate::var::VarId;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
@@ -84,9 +85,19 @@ pub(super) struct PreScreenedLeaf {
     body_stamp: u32,
     sites: Arc<FunctionBodySites>,
     bindings: Box<[Binding]>,
+    /// Declared locals and their recorded constant-var flags at screening time.
+    screened_decls: Box<[(NodeId, bool)]>,
     /// Precomputed `FreeSites` for the common case where every `Binding::Free` spelling resolves
     /// in the enclosing scope.
     all_resolved_free: FreeSites,
+}
+
+/// Rust-only (performance divergence): constant-var flag predicate read by `leaf_screen`.
+#[inline]
+pub(super) fn is_decl_constant(ast: &Ast, declaration: NodeId) -> bool {
+    declaration.is_declared_constant_var(ast)
+        || declaration.is_inferred_constant_var(ast)
+        || declaration.get_boolean_prop(ast, NodeId::IS_CONSTANT_NAME)
 }
 
 pub(super) fn seeds_enabled() -> bool {
@@ -141,18 +152,30 @@ enum Binding {
     Free,
 }
 
+/// Rust-only (performance divergence): reusable per-thread scratch buffers for
+/// `leaf_screen::screen`, avoiding per-function `vec![Vec::new(); bindings.len()]` heap traffic.
+#[derive(Default)]
+struct ScreenScratch {
+    slot_to_local: Vec<u32>,
+    local_decls: Vec<NodeId>,
+    refs: Vec<Vec<(NodeId, u32)>>,
+    blocks: Vec<u32>,
+}
+
 /// The binding of each spelling of the body of the leaf function `fn_node` (see `may_screen`)
 /// whose body has the sites `sites`, when the scope exits of InlineVariables in it change nothing
 /// and look up no variable (see the module comment); `None` when that is not shown. `normalized`:
 /// whether every declared name is unique, so that a spelling declared in a nested scope names one
-/// variable.
+/// variable. Also returns the `(declaration_node, is_constant)` list for flag-only cache survival.
+type ScreenedDecls = Box<[(NodeId, bool)]>;
+
 fn screen(
     ast: &Ast,
     fn_node: NodeId,
     sites: &FunctionBodySites,
     normalized: bool,
     kind: LeafScreen,
-) -> Option<Vec<Binding>> {
+) -> Option<(Vec<Binding>, ScreenedDecls)> {
     if sites.has_delegates
         || (sites.declares_in_nested_scopes && (sites.nested_names_escape || !normalized))
     {
@@ -190,6 +213,7 @@ fn screen(
     // The declarations, in the order of the sites (the order `ScopeScanner` declares them in, as
     // no statement of such a body declares inside another). A `let` or `const` of a nested scope
     // is the only variable of its spelling in a normalized tree.
+    let mut declared_count = 0usize;
     for site in &sites.sites {
         if let SiteKind::Reference(name, slot) = site.decode()
             && bindings[slot as usize] == Binding::Free
@@ -199,58 +223,113 @@ fn screen(
             )
         {
             bindings[slot as usize] = Binding::Declared(name);
+            declared_count += 1;
         }
     }
 
+    if declared_count == 0 || matches!(kind, LeafScreen::FreeReferencesOnly | LeafScreen::None) {
+        return Some((bindings, Box::new([])));
+    }
+
+    thread_local! {
+        static SCRATCH: std::cell::Cell<Option<ScreenScratch>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let mut scratch = SCRATCH.take().unwrap_or_default();
+    scratch.slot_to_local.clear();
+    scratch.slot_to_local.resize(bindings.len(), u32::MAX);
+    scratch.local_decls.clear();
+    for (slot, &binding) in bindings.iter().enumerate() {
+        if let Binding::Declared(decl) = binding {
+            let local_idx = scratch.local_decls.len();
+            scratch.slot_to_local[slot] = local_idx as u32;
+            scratch.local_decls.push(decl);
+        }
+    }
+    if scratch.refs.len() < declared_count {
+        scratch.refs.resize_with(declared_count, Vec::new);
+    }
+    for v in &mut scratch.refs[..declared_count] {
+        v.clear();
+    }
+    scratch.blocks.clear();
+    scratch.blocks.push(0);
+
     // The references of each declared variable with their basic blocks (by entry into a block,
     // the body's being 0).
-    let mut refs: Vec<Vec<(NodeId, u32)>> = vec![Vec::new(); bindings.len()];
-    let mut blocks: Vec<u32> = vec![0];
-    let mut entered_blocks = 0;
+    let mut entered_blocks = 0u32;
+    let mut ok = true;
     for site in &sites.sites {
         match site.decode() {
             SiteKind::Reference(name, slot) => {
-                if matches!(bindings[slot as usize], Binding::Declared(_)) {
-                    refs[slot as usize].push((name, *blocks.last().expect("the body's block")));
+                let local_idx = scratch.slot_to_local[slot as usize];
+                if local_idx != u32::MAX {
+                    scratch.refs[local_idx as usize]
+                        .push((name, *scratch.blocks.last().expect("the body's block")));
                 }
             }
             SiteKind::EnterBlock(_) => {
                 entered_blocks += 1;
-                blocks.push(entered_blocks);
+                scratch.blocks.push(entered_blocks);
             }
             SiteKind::ExitBlock(_) => {
-                blocks.pop();
+                scratch.blocks.pop();
             }
-            SiteKind::EnterEmptyScope(_)
+            SiteKind::EnterEmptyScope(_, _)
             | SiteKind::ExitEmptyScope
             | SiteKind::EnterScope(_)
             | SiteKind::ExitScope => {}
-            SiteKind::Delegate(_) => return None,
-        }
-    }
-    // Every declared variable must be refused.
-    match kind {
-        LeafScreen::InlineVariables => {
-            for (binding, refs) in bindings.iter().zip(&refs) {
-                if let Binding::Declared(declaration) = *binding
-                    && !is_refused(ast, declaration, refs)?
-                {
-                    return None;
-                }
+            SiteKind::Delegate(_) => {
+                ok = false;
+                break;
             }
         }
-        LeafScreen::InlineVariablesConstantsOnly => {
-            for (binding, refs) in bindings.iter().zip(&refs) {
-                if let Binding::Declared(declaration) = *binding
-                    && !is_refused_constants_only(ast, declaration, refs)?
-                {
-                    return None;
+    }
+
+    let mut screened_decls: Vec<(NodeId, bool)> = Vec::new();
+    if ok {
+        screened_decls.reserve(declared_count);
+        match kind {
+            LeafScreen::InlineVariables => {
+                for (i, &declaration) in scratch.local_decls.iter().enumerate() {
+                    let is_const = is_decl_constant(ast, declaration);
+                    match is_refused(ast, is_const, &scratch.refs[i]) {
+                        Some(true) => screened_decls.push((declaration, is_const)),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
             }
+            LeafScreen::InlineVariablesConstantsOnly => {
+                for (i, &declaration) in scratch.local_decls.iter().enumerate() {
+                    let is_const = is_decl_constant(ast, declaration);
+                    match is_refused_constants_only(ast, is_const, &scratch.refs[i]) {
+                        Some(true) => screened_decls.push((declaration, is_const)),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            LeafScreen::FreeReferencesOnly | LeafScreen::None => {}
         }
-        LeafScreen::FreeReferencesOnly | LeafScreen::None => {}
     }
-    Some(bindings)
+
+    for v in &mut scratch.refs[..declared_count] {
+        v.clear();
+    }
+    if scratch.refs.len() > 64 {
+        scratch.refs.truncate(64);
+    }
+    SCRATCH.set(Some(scratch));
+
+    if !ok {
+        return None;
+    }
+    Some((bindings, screened_decls.into_boxed_slice()))
 }
 
 /// The free references the frame of the screened leaf function `fn_node` notes (`clean_subtree`):
@@ -297,7 +376,7 @@ fn free_sites(
             SiteKind::ExitBlock(_) => {
                 stack.pop();
             }
-            SiteKind::EnterEmptyScope(_)
+            SiteKind::EnterEmptyScope(_, _)
             | SiteKind::ExitEmptyScope
             | SiteKind::EnterScope(_)
             | SiteKind::ExitScope => {}
@@ -321,14 +400,7 @@ fn free_sites(
 
 /// Rust-only (performance divergence): whether `StandardVarExpert#analyze` in
 /// `Mode::CONSTANTS_ONLY` refuses `declaration` without inlining or alias lookup.
-fn is_refused_constants_only(
-    ast: &Ast,
-    declaration: NodeId,
-    refs: &[(NodeId, u32)],
-) -> Option<bool> {
-    let is_constant = declaration.is_declared_constant_var(ast)
-        || declaration.is_inferred_constant_var(ast)
-        || declaration.get_boolean_prop(ast, NodeId::IS_CONSTANT_NAME);
+fn is_refused_constants_only(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)]) -> Option<bool> {
     if !is_constant {
         return Some(true);
     }
@@ -345,12 +417,8 @@ fn is_refused_constants_only(
 /// references, in the order the collector adds them and each with its basic block, are `refs`,
 /// without an alias lookup and before any check that may inline it (`None` for a shape the
 /// analysis would reject with an exception, left to the traversal).
-fn is_refused(ast: &Ast, declaration: NodeId, refs: &[(NodeId, u32)]) -> Option<bool> {
+fn is_refused(ast: &Ast, is_constant: bool, refs: &[(NodeId, u32)]) -> Option<bool> {
     let node = |i: usize| refs[i].0;
-    // `Var#isDeclaredOrInferredConst`.
-    let is_constant = declaration.is_declared_constant_var(ast)
-        || declaration.is_inferred_constant_var(ast)
-        || declaration.get_boolean_prop(ast, NodeId::IS_CONSTANT_NAME);
     let initialization = if is_constant {
         (0..refs.len()).find(|&i| {
             Reference::is_initializing_declaration_node(ast, node(i))
@@ -371,11 +439,9 @@ fn is_refused(ast: &Ast, declaration: NodeId, refs: &[(NodeId, u32)]) -> Option<
         return Some(false);
     }
     // `analyzeWithInitialValue`.
-    if refs.len() > 1 && all_references_are_valid(ast, refs, initialization)? {
-        let never_assigned = refs.iter().all(|&(r, _)| {
-            !Reference::is_lvalue_node(ast, r)
-                && !Reference::is_initializing_declaration_node(ast, r)
-        });
+    if refs.len() > 1
+        && let Some(never_assigned) = all_references_are_valid(ast, refs, initialization)?
+    {
         let (Some(initialization), Some(value)) = (initialization, init_value) else {
             return Some(false);
         };
@@ -426,17 +492,31 @@ fn is_initializing_assignment_at(ast: &Ast, refs: &[(NodeId, u32)], index: usize
 }
 
 /// `StandardVarExpert#allReferencesAreValid` over the NAMEs of the references.
+/// Returns `None` for a shape Java rejects with an exception, `Some(None)` if references are
+/// invalid, or `Some(Some(never_assigned))` if valid.
 fn all_references_are_valid(
     ast: &Ast,
     refs: &[(NodeId, u32)],
     initialization: Option<usize>,
-) -> Option<bool> {
+) -> Option<Option<bool>> {
     let node = |i: usize| refs[i].0;
     let declaration = node(0);
     let parent = declaration.get_parent(ast)?;
     let has_valid_declaration = (NodeUtil::is_name_declaration(ast, Some(parent))
         && !NodeUtil::is_loop_structure(ast, parent.get_parent(ast)?))
         || NodeUtil::is_function_declaration(ast, parent);
+    if !has_valid_declaration {
+        // Still validate Java's check_state on a non-declaration initialization.
+        if let Some(i) = initialization
+            && !Reference::is_declaration_node(ast, node(i))
+        {
+            let p = node(i).get_parent(ast)?;
+            if !p.is_assign(ast) || p.get_first_child(ast) != Some(node(i)) {
+                return None;
+            }
+        }
+        return Some(None);
+    }
     let has_valid_initialization = match initialization {
         None => false,
         Some(i) if Reference::is_declaration_node(ast, node(i)) => {
@@ -452,17 +532,23 @@ fn all_references_are_valid(
             true
         }
     };
-    let never_assigned = refs.iter().all(|&(r, _)| {
-        !Reference::is_lvalue_node(ast, r) && !Reference::is_initializing_declaration_node(ast, r)
-    });
-    if has_valid_declaration && (has_valid_initialization || never_assigned) {
-        return Some(refs.iter().enumerate().all(|(i, &(r, _))| {
+    let never_assigned = if has_valid_initialization {
+        false
+    } else {
+        refs.iter().all(|&(r, _)| {
+            !Reference::is_lvalue_node(ast, r)
+                && !Reference::is_initializing_declaration_node(ast, r)
+        })
+    };
+    if has_valid_initialization || never_assigned {
+        let valid = refs.iter().enumerate().all(|(i, &(r, _))| {
             i == 0
                 || Some(i) == initialization
                 || (!Reference::is_declaration_node(ast, r) && !Reference::is_lvalue_node(ast, r))
-        }));
+        });
+        return Some(valid.then_some(never_assigned));
     }
-    Some(false)
+    Some(None)
 }
 
 /// `CLOSURE_RS_CLEAN_SEEDS=off`: no leaf function is screened (`screen_and_keep`); the kept clean
@@ -483,94 +569,132 @@ pub(super) fn precompute(
     if !may_screen(ast, fn_node) {
         return None;
     }
-    let bindings = screen(ast, fn_node, &sites, normalized, kind)?;
+    let (bindings, screened_decls) = screen(ast, fn_node, &sites, normalized, kind)?;
     let all_free_resolved: Vec<bool> = bindings.iter().map(|b| *b == Binding::Free).collect();
     let all_resolved_free = free_sites(ast, fn_node, &sites, &bindings, &all_free_resolved)?;
     Some(PreScreenedLeaf {
         body_stamp,
         sites,
         bindings: bindings.into_boxed_slice(),
+        screened_decls,
         all_resolved_free,
     })
 }
 
 /// Rust-only (performance divergence): finishes keeping a worker-precomputed `PreScreenedLeaf`
-/// once the traversal reaches `fn_node` with `enclosing` scope.
+/// once the traversal reaches `fn_node` with `enclosing` scope. Returns the stored
+/// `Arc<FreeSites>` and populates `resolved_vars` with the resolved `VarId` for each entry in
+/// `FreeSites::first_names` so the caller skips redundant cache lookup and name resolution.
 pub(super) fn keep_precomputed(
     compiler: &mut AbstractCompiler,
     cache: CacheOf,
     fn_node: NodeId,
     enclosing: ScopeId,
     pre: PreScreenedLeaf,
-) -> bool {
+    resolved_vars: &mut Vec<VarId>,
+) -> Option<Arc<FreeSites>> {
     let body = fn_node.get_last_child(compiler).expect("function body");
     if SyntacticScopeCache::subtree_stamp(compiler, body) != pre.body_stamp {
-        return false;
+        return None;
     }
+    let fn_deep_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node);
+    resolved_vars.clear();
+    // Fast path (99.9% of screened functions): resolve only the deduplicated free spellings in
+    // `all_resolved_free.first_names`, skipping all `Param`/`Declared` entries in `pre.bindings`.
     let mut all_resolved = true;
-    let mut resolves: Vec<bool> = Vec::new();
-    for (idx, (&binding, &name)) in pre.bindings.iter().zip(&pre.sites.first_names).enumerate() {
-        if binding == Binding::Free {
-            let resolved = enclosing.get_var_of_node(compiler, name).is_some();
-            if !resolved && all_resolved {
+    for &name in &pre.all_resolved_free.first_names {
+        match enclosing.get_var_of_node(compiler, name) {
+            Some(var) => resolved_vars.push(var),
+            None => {
                 all_resolved = false;
-                resolves = pre.bindings.iter().map(|b| *b == Binding::Free).collect();
-                resolves[idx] = false;
-            } else if !all_resolved {
-                resolves[idx] = resolved;
+                break;
             }
         }
     }
     let free = if all_resolved {
         pre.all_resolved_free
     } else {
-        match free_sites(compiler, fn_node, &pre.sites, &pre.bindings, &resolves) {
-            Some(free) => free,
-            None => return false,
+        resolved_vars.clear();
+        let mut resolves = vec![false; pre.bindings.len()];
+        for (idx, (&binding, &name)) in pre.bindings.iter().zip(&pre.sites.first_names).enumerate()
+        {
+            if binding == Binding::Free
+                && let Some(var) = enclosing.get_var_of_node(compiler, name)
+            {
+                resolved_vars.push(var);
+                resolves[idx] = true;
+            }
         }
+        free_sites(compiler, fn_node, &pre.sites, &pre.bindings, &resolves)?
     };
-    CleanSubtreeCache::keep_screened(compiler, cache, fn_node, free);
-    true
+    debug_assert_eq!(resolved_vars.len(), free.first_names.len());
+    Some(CleanSubtreeCache::keep_screened_with_stamp(
+        compiler,
+        cache,
+        fn_node,
+        fn_deep_stamp,
+        free,
+        pre.screened_decls,
+    ))
 }
 
 /// Screens `fn_node`, which the traversal is about to enter with `enclosing` the scope around it
 /// and does not keep as clean and unchanged in `cache`, and keeps it as clean when the screen finds
-/// it so (see the module comment). Returns whether it did. The screen reads the function's subtree
-/// as it is now, and which of its free spellings resolve in `enclosing`, as its traversal would.
+/// it so (see the module comment). Returns the stored `Arc<FreeSites>` and fills `resolved_vars`
+/// with the resolved `VarId`s of `FreeSites::first_names`.
 pub(super) fn screen_and_keep(
     compiler: &mut AbstractCompiler,
     cache: CacheOf,
     fn_node: NodeId,
     enclosing: ScopeId,
     kind: LeafScreen,
-) -> bool {
-    if !*SEEDS || !may_screen(compiler, fn_node) {
-        return false;
+    resolved_vars: &mut Vec<VarId>,
+) -> Option<Arc<FreeSites>> {
+    if !*SEEDS {
+        return None;
     }
+    if !may_screen(compiler, fn_node) {
+        CleanSubtreeCache::keep_screened_negative(compiler, cache, fn_node);
+        return None;
+    }
+    resolved_vars.clear();
     let body = fn_node.get_last_child(compiler).expect("function body");
-    let free = if body.has_children(compiler) {
+    let (free, screened_decls) = if body.has_children(compiler) {
         // The traversal of the body asks for the same sites.
         let Some(sites) = FunctionReferenceCache::sites(compiler, body) else {
-            return false;
+            CleanSubtreeCache::keep_screened_negative(compiler, cache, fn_node);
+            return None;
         };
         let normalized = compiler.get_life_cycle_stage().is_normalized();
-        let Some(bindings) = screen(compiler, fn_node, &sites, normalized, kind) else {
-            return false;
+        let Some((bindings, screened_decls)) = screen(compiler, fn_node, &sites, normalized, kind)
+        else {
+            CleanSubtreeCache::keep_screened_negative(compiler, cache, fn_node);
+            return None;
         };
-        let resolves: Vec<bool> = bindings
-            .iter()
-            .zip(&sites.first_names)
-            .map(|(binding, &name)| {
-                *binding == Binding::Free && enclosing.get_var_of_node(compiler, name).is_some()
-            })
-            .collect();
-        match free_sites(compiler, fn_node, &sites, &bindings, &resolves) {
-            Some(free) => free,
-            None => return false,
+        let mut resolves = Vec::with_capacity(bindings.len());
+        for (&binding, &name) in bindings.iter().zip(&sites.first_names) {
+            if binding == Binding::Free {
+                if let Some(var) = enclosing.get_var_of_node(compiler, name) {
+                    resolved_vars.push(var);
+                    resolves.push(true);
+                } else {
+                    resolves.push(false);
+                }
+            } else {
+                resolves.push(false);
+            }
         }
+        let free = free_sites(compiler, fn_node, &sites, &bindings, &resolves)?;
+        debug_assert_eq!(resolved_vars.len(), free.first_names.len());
+        (free, screened_decls)
     } else {
-        FreeSites::default()
+        (FreeSites::default(), Vec::new().into_boxed_slice())
     };
-    CleanSubtreeCache::keep_screened(compiler, cache, fn_node, free);
-    true
+    Some(CleanSubtreeCache::keep_screened(
+        compiler,
+        cache,
+        fn_node,
+        free,
+        screened_decls,
+    ))
 }

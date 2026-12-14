@@ -18,7 +18,6 @@
 
 //! Port of `BasicBlock.java`.
 
-use crate::evaluation_order::EvaluationOrder;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
 use std::rc::Rc;
@@ -47,56 +46,61 @@ pub struct BasicBlock {
 }
 
 impl BasicBlock {
+    /// Rust-only (performance divergence): boundary classification of a parent token's children,
+    /// mirroring `BasicBlock::is_block_boundary` and `EvaluationOrder::is_conditional_child`:
+    /// `0` = no child is a boundary (other than `Token::CASE`), `1` = every child is a boundary,
+    /// `2` = every child except the first is a boundary.
+    pub(crate) const PARENT_BOUNDARY_NONE: u8 = 0;
+    pub(crate) const PARENT_BOUNDARY_ALL: u8 = 1;
+    pub(crate) const PARENT_BOUNDARY_NON_FIRST: u8 = 2;
+
+    #[inline(always)]
+    pub(crate) const fn parent_boundary_mode(parent_token: Token) -> u8 {
+        match parent_token {
+            Token::DO
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::TRY
+            | Token::WHILE
+            | Token::WITH
+            | Token::SWITCH_BODY
+            | Token::CLASS => Self::PARENT_BOUNDARY_ALL,
+            Token::IF
+            | Token::LABEL
+            | Token::CASE
+            | Token::AND
+            | Token::OR
+            | Token::COALESCE
+            | Token::ASSIGN_AND
+            | Token::ASSIGN_OR
+            | Token::ASSIGN_COALESCE
+            | Token::HOOK
+            | Token::OPTCHAIN_GETPROP
+            | Token::OPTCHAIN_GETELEM
+            | Token::OPTCHAIN_CALL
+            | Token::DEFAULT_VALUE => Self::PARENT_BOUNDARY_NON_FIRST,
+            _ => Self::PARENT_BOUNDARY_NONE,
+        }
+    }
+
     /// Returns true if `n` marks the start of a new basic block under `parent`.
     // port: BasicBlock#isBlockBoundary
+    #[inline]
     pub fn is_block_boundary(ast: &Ast, n: NodeId, parent: Option<NodeId>) -> bool {
+        // Rust-only (performance divergence): fold `EvaluationOrder::is_conditional_child` into a
+        // single match on `parent`'s token so `parent` and its token are read once instead of twice.
         if let Some(parent) = parent {
-            match parent.get_token(ast) {
-                Token::DO
-                | Token::FOR
-                | Token::FOR_IN
-                | Token::FOR_OF
-                | Token::FOR_AWAIT_OF
-                | Token::TRY
-                | Token::WHILE
-                | Token::WITH
-                | Token::SWITCH_BODY => {
-                    // NOTE: TRY has up to 3 child blocks:
-                    // TRY
-                    //   BLOCK
-                    //   BLOCK
-                    //     CATCH
-                    //   BLOCK
-                    // Note that there is an explicit CATCH token but no explicit
-                    // FINALLY token. For simplicity, we consider each BLOCK
-                    // a separate basic BLOCK.
-                    return true;
-                }
-                Token::CLASS => {
-                    // The name and `extends` clause are evaluated unconditionally, but every
-                    // child of a class is still treated as a separate block. Passes like
-                    // InlineVariables only inline within a single basic block, and rely on this
-                    // to avoid inlining declarations into an `extends` clause (e.g. undoing
-                    // Es6RewriteClassExtendsExpressions).
-                    return true;
-                }
-                Token::IF | Token::LABEL => {
-                    // The if condition or label name is not a boundary, but the corresponding
-                    // block is.
-                    return Some(n) != parent.get_first_child(ast);
-                }
-                Token::CASE => {
-                    // The case body is a boundary: it can be entered by fallthrough from an earlier
-                    // case without evaluating this case's test expression. See
-                    // provablyExecutesBefore.
+            match Self::parent_boundary_mode(parent.get_token(ast)) {
+                Self::PARENT_BOUNDARY_ALL => return true,
+                Self::PARENT_BOUNDARY_NON_FIRST => {
+                    // The if condition, label name, case test, LHS of short-circuit/nullish ops,
+                    // hook condition, optchain receiver, or default-value target is not a boundary;
+                    // subsequent children are.
                     return Some(n) != parent.get_first_child(ast);
                 }
                 _ => {}
-            }
-            if EvaluationOrder::is_conditional_child(ast, n) {
-                // e.g. the right-hand side of `&&`, either arm of `?:`, or a destructuring
-                // default value.
-                return true;
             }
         }
 
@@ -105,6 +109,7 @@ impl BasicBlock {
 
     /// Rust-only (performance divergence): whether `root` begins a loop basic block, shared by
     /// `BasicBlock::new` and `ReferenceCollector`'s `InferConsts` leaf fast path.
+    #[inline]
     pub(crate) fn is_loop_root(ast: &Ast, root: NodeId) -> bool {
         root.get_parent(ast).is_some_and(|parent| {
             matches!(
@@ -124,11 +129,21 @@ impl BasicBlock {
     /// `parent`: The containing block. `root`: The root node of the block.
     // port: BasicBlock#BasicBlock
     pub fn new(ast: &Ast, parent: Option<Rc<BasicBlock>>, root: NodeId) -> Rc<BasicBlock> {
-        let is_function = root.is_function(ast);
-        let is_loop = Self::is_loop_root(ast, root);
-        let is_case_body = root
-            .get_parent(ast)
-            .is_some_and(|p| p.is_case(ast) && root.is_block(ast));
+        let root_token = root.get_token(ast);
+        let is_function = root_token == Token::FUNCTION;
+        let (is_loop, is_case_body) = match root.get_parent(ast) {
+            Some(p) => match p.get_token(ast) {
+                Token::DO
+                | Token::WHILE
+                | Token::FOR
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::FOR_IN => (true, false),
+                Token::CASE => (false, root_token == Token::BLOCK),
+                _ => (false, false),
+            },
+            None => (false, false),
+        };
         Rc::new(BasicBlock {
             parent,
             root,
