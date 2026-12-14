@@ -323,13 +323,12 @@ impl<N: Clone + Eq + Hash, E: Clone + PartialEq> Graph<N, E> for LinkedDirectedG
     }
     // port: LinkedDirectedGraph#createNode
     fn create_node(&mut self, value: N) -> DiGraphNode {
-        if let Some(&node) = self.nodes.get(&value) {
-            return node;
-        }
-        let node = DiGraphNode(self.node_arena.len());
-        self.node_arena.push(LinkedDiGraphNode::new(value.clone()));
-        self.nodes.insert(value, node);
-        node
+        let node_arena = &mut self.node_arena;
+        *self.nodes.entry(value).or_insert_with_key(|k| {
+            let node = DiGraphNode(node_arena.len());
+            node_arena.push(LinkedDiGraphNode::new(k.clone()));
+            node
+        })
     }
     // port: LinkedDirectedGraph#getEdges()
     fn get_edges(&self) -> Vec<DiGraphEdge> {

@@ -43,10 +43,14 @@
 use crate::{
     abstract_compiler::{AbstractCompiler, LifeCycleStage},
     ast_factory::AstFactory,
+    change_tracker::ChangeTracker,
     coding_convention::CodingConvention,
     compiler_input::CompilerInput,
     compiler_pass::CompilerPass,
-    make_declared_names_unique::{FlatContextualRenamer, MakeDeclaredNamesUnique},
+    make_declared_names_unique::{
+        ContextualRenamer, FlatContextualRenamer, MakeDeclaredNamesUnique,
+        contains_jscomp_separator,
+    },
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
     parallel_parse::{
@@ -2976,6 +2980,7 @@ struct Pass1UnitPlan {
     const_marks: Vec<NodeId>,
     structural_ops: Vec<Pass1StructuralOp>,
     had_direct_walk: bool,
+    has_separator_name: bool,
 }
 
 struct IifePass1Header {
@@ -2986,6 +2991,7 @@ struct IifePass1Header {
     needs_move_named_fns: bool,
     fn_decls: Vec<JsString>,
     body_decls: Vec<JsString>,
+    has_separator_name: bool,
     /// Visible local names inside `iife_body`: `0..fn_decls.len()` are `fn_scope`,
     /// `fn_decls.len()..` are `body_scope` (which shadows non-param `fn_name`).
     name_to_iife_slot: LookupMap<JsString, u32>,
@@ -4217,12 +4223,19 @@ fn build_iife_pass1_header(
         None,
     );
 
+    let mut has_separator_name = false;
     let mut name_to_iife_slot = LookupMap::with_capacity(fn_decls.len() + body_decls.len());
     for (idx, name) in fn_decls.iter().enumerate() {
+        if contains_jscomp_separator(name) {
+            has_separator_name = true;
+        }
         name_to_iife_slot.insert(name.clone(), idx as u32);
     }
     let fn_len = fn_decls.len();
     for (idx, name) in body_decls.iter().enumerate() {
+        if contains_jscomp_separator(name) {
+            has_separator_name = true;
+        }
         name_to_iife_slot.insert(name.clone(), (fn_len + idx) as u32);
     }
 
@@ -4260,6 +4273,7 @@ fn build_iife_pass1_header(
             needs_move_named_fns,
             fn_decls,
             body_decls,
+            has_separator_name,
             name_to_iife_slot,
             last_unit_idx: 0,
         },
@@ -4334,6 +4348,9 @@ impl<'a> Pass1PreScanner<'a> {
             decl_len,
         });
         for name in decls {
+            if contains_jscomp_separator(name) {
+                self.plan.has_separator_name = true;
+            }
             let slot_id = self.plan.decls.len() as u32;
             self.plan.decls.push(name.clone());
             let prev = self.local_slots.insert(name.clone(), slot_id);
@@ -4370,6 +4387,9 @@ impl<'a> Pass1PreScanner<'a> {
                 .events
                 .push(Pass1PlanEvent::DirectWalkStmt { stmt, parent });
             self.plan.had_direct_walk = true;
+            if !self.plan.has_separator_name && subtree_contains_jscomp_separator(self.ast, stmt) {
+                self.plan.has_separator_name = true;
+            }
         }
     }
 
@@ -5128,6 +5148,7 @@ impl Normalize {
             &headers,
             &units,
             plans,
+            threads,
         );
     }
 
@@ -5300,110 +5321,246 @@ impl Normalize {
                         &units,
                         threads,
                     );
-                    let mut active_iife: Option<(usize, Vec<Option<JsString>>)> = None;
-                    for (u_idx, (unit, plan_opt)) in units.iter().zip(plans.iter()).enumerate() {
-                        match *unit {
-                            Pass1WorkUnit::DirectScript { .. } => {
-                                all_prescanned = false;
-                                break;
-                            }
-                            Pass1WorkUnit::PostClearTrailingComma { .. } => {}
-                            Pass1WorkUnit::PostVisitGlobalName { node } => {
-                                if annotate_by_convention
-                                    && !node.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
-                                    && NodeUtil::is_constant_by_convention(ast, convention, node)
-                                {
-                                    sim_const_marks.insert(node);
-                                }
-                            }
-                            Pass1WorkUnit::IifeBodySlice { header_idx, .. } => {
-                                if active_iife.as_ref().is_none_or(|(h, _)| *h != header_idx) {
-                                    let h = &headers[header_idx];
-                                    let mut repls =
-                                        Vec::with_capacity(h.fn_decls.len() + h.body_decls.len());
-                                    sim_renamer
-                                        .enter_scope_names_collecting(&h.fn_decls, &mut repls);
-                                    // Simulate fn_name & plain params of IIFE.
-                                    if !h.fn_name.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME) {
-                                        sim_const_marks.insert(h.fn_name);
-                                    }
-                                    if !h.fn_name.get_string_ref(ast).is_empty()
-                                        && let Some(new_name) = sim_renamer
-                                            .get_replacement_name_ref(h.fn_name.get_string_ref(ast))
+                    let can_fast_alloc = !sim_renamer.has_separator_name()
+                        && !headers.iter().any(|h| h.has_separator_name)
+                        && !units
+                            .iter()
+                            .any(|u| matches!(u, Pass1WorkUnit::DirectScript { .. }))
+                        && !plans
+                            .iter()
+                            .flatten()
+                            .any(|p| p.had_direct_walk || p.has_separator_name);
+                    if can_fast_alloc {
+                        let (iife_allocs, unit_slot_offsets, all_local_slots, gen_strings) =
+                            allocate_pass1_names_no_sep(
+                                None,
+                                &mut sim_renamer,
+                                &headers,
+                                &units,
+                                &plans,
+                                threads,
+                            );
+                        let mut active_iife: Option<usize> = None;
+                        for (u_idx, (unit, plan_opt)) in units.iter().zip(plans.iter()).enumerate()
+                        {
+                            match *unit {
+                                Pass1WorkUnit::DirectScript { .. } => unreachable!(),
+                                Pass1WorkUnit::PostClearTrailingComma { .. } => {}
+                                Pass1WorkUnit::PostVisitGlobalName { node } => {
+                                    if annotate_by_convention
+                                        && !node.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+                                        && NodeUtil::is_constant_by_convention(
+                                            ast, convention, node,
+                                        )
                                     {
-                                        sim_renames.insert(h.fn_name, new_name.clone());
+                                        sim_const_marks.insert(node);
                                     }
-                                    let mut p = h.params.get_first_child(ast);
-                                    while let Some(param) = p {
-                                        let renamed = sim_renamer
-                                            .get_replacement_name_ref(param.get_string_ref(ast))
-                                            .cloned();
-                                        if let Some(new_name) = &renamed {
-                                            sim_renames.insert(param, new_name.clone());
-                                        }
-                                        if annotate_by_convention
-                                            && !param.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+                                }
+                                Pass1WorkUnit::IifeBodySlice { header_idx, .. } => {
+                                    if active_iife != Some(header_idx) {
+                                        let h = &headers[header_idx];
+                                        let (fn_map, _) = iife_allocs[header_idx].as_ref().unwrap();
+                                        if !h.fn_name.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
                                         {
-                                            let is_const = match &renamed {
-                                                Some(s) => convention.is_constant(s),
-                                                None => NodeUtil::is_constant_by_convention(
-                                                    ast, convention, param,
-                                                ),
-                                            };
-                                            if is_const {
-                                                sim_const_marks.insert(param);
-                                            }
+                                            sim_const_marks.insert(h.fn_name);
                                         }
-                                        p = param.get_next(ast);
+                                        if !h.fn_name.get_string_ref(ast).is_empty()
+                                            && let Some(&gen_idx) =
+                                                fn_map.get(h.fn_name.get_string_ref(ast))
+                                            && gen_idx != u32::MAX
+                                        {
+                                            sim_renames.insert(
+                                                h.fn_name,
+                                                gen_strings[gen_idx as usize].clone(),
+                                            );
+                                        }
+                                        let mut p = h.params.get_first_child(ast);
+                                        while let Some(param) = p {
+                                            let renamed = fn_map
+                                                .get(param.get_string_ref(ast))
+                                                .copied()
+                                                .filter(|&g| g != u32::MAX)
+                                                .map(|g| &gen_strings[g as usize]);
+                                            if let Some(new_name) = renamed {
+                                                sim_renames.insert(param, new_name.clone());
+                                            }
+                                            if annotate_by_convention
+                                                && !param
+                                                    .get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+                                            {
+                                                let is_const = match renamed {
+                                                    Some(s) => convention.is_constant(s),
+                                                    None => NodeUtil::is_constant_by_convention(
+                                                        ast, convention, param,
+                                                    ),
+                                                };
+                                                if is_const {
+                                                    sim_const_marks.insert(param);
+                                                }
+                                            }
+                                            p = param.get_next(ast);
+                                        }
+                                        active_iife = Some(header_idx);
                                     }
-                                    sim_renamer
-                                        .enter_scope_names_collecting(&h.body_decls, &mut repls);
-                                    active_iife = Some((header_idx, repls));
+                                    if let Some(plan) = plan_opt {
+                                        let off = unit_slot_offsets[u_idx];
+                                        let local_ids =
+                                            &all_local_slots[off..off + plan.decls.len()];
+                                        let iife_ids = &iife_allocs[header_idx].as_ref().unwrap().1;
+                                        simulate_plan_apply_prealloc(
+                                            ast,
+                                            convention,
+                                            annotate_by_convention,
+                                            plan,
+                                            local_ids,
+                                            Some(iife_ids),
+                                            &gen_strings,
+                                            &mut sim_renames,
+                                            &mut sim_const_marks,
+                                        );
+                                    }
+                                    if headers[header_idx].last_unit_idx == u_idx {
+                                        active_iife = None;
+                                    }
                                 }
-                                let Some(plan) = plan_opt else {
-                                    continue;
-                                };
-                                if plan.had_direct_walk {
-                                    all_prescanned = false;
-                                    break;
-                                }
-                                let iife_repls = &active_iife.as_ref().unwrap().1;
-                                simulate_plan_apply(
-                                    ast,
-                                    convention,
-                                    annotate_by_convention,
-                                    plan,
-                                    Some(iife_repls),
-                                    &mut sim_renamer,
-                                    &mut sim_renames,
-                                    &mut sim_const_marks,
-                                );
-                                if headers[header_idx].last_unit_idx == u_idx {
-                                    sim_renamer.exit_local_scope();
-                                    sim_renamer.exit_local_scope();
-                                    active_iife = None;
+                                Pass1WorkUnit::WholeScript { .. }
+                                | Pass1WorkUnit::ScriptStmtSlice { .. }
+                                | Pass1WorkUnit::SingleNode { .. } => {
+                                    if let Some(plan) = plan_opt {
+                                        let off = unit_slot_offsets[u_idx];
+                                        let local_ids =
+                                            &all_local_slots[off..off + plan.decls.len()];
+                                        simulate_plan_apply_prealloc(
+                                            ast,
+                                            convention,
+                                            annotate_by_convention,
+                                            plan,
+                                            local_ids,
+                                            None,
+                                            &gen_strings,
+                                            &mut sim_renames,
+                                            &mut sim_const_marks,
+                                        );
+                                    }
                                 }
                             }
-                            Pass1WorkUnit::WholeScript { .. }
-                            | Pass1WorkUnit::ScriptStmtSlice { .. }
-                            | Pass1WorkUnit::SingleNode { .. } => {
-                                let Some(plan) = plan_opt else {
-                                    continue;
-                                };
-                                if plan.had_direct_walk {
+                        }
+                    } else {
+                        let mut active_iife: Option<(usize, Vec<Option<JsString>>)> = None;
+                        for (u_idx, (unit, plan_opt)) in units.iter().zip(plans.iter()).enumerate()
+                        {
+                            match *unit {
+                                Pass1WorkUnit::DirectScript { .. } => {
                                     all_prescanned = false;
                                     break;
                                 }
-                                simulate_plan_apply(
-                                    ast,
-                                    convention,
-                                    annotate_by_convention,
-                                    plan,
-                                    None,
-                                    &mut sim_renamer,
-                                    &mut sim_renames,
-                                    &mut sim_const_marks,
-                                );
+                                Pass1WorkUnit::PostClearTrailingComma { .. } => {}
+                                Pass1WorkUnit::PostVisitGlobalName { node } => {
+                                    if annotate_by_convention
+                                        && !node.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+                                        && NodeUtil::is_constant_by_convention(
+                                            ast, convention, node,
+                                        )
+                                    {
+                                        sim_const_marks.insert(node);
+                                    }
+                                }
+                                Pass1WorkUnit::IifeBodySlice { header_idx, .. } => {
+                                    if active_iife.as_ref().is_none_or(|(h, _)| *h != header_idx) {
+                                        let h = &headers[header_idx];
+                                        let mut repls = Vec::with_capacity(
+                                            h.fn_decls.len() + h.body_decls.len(),
+                                        );
+                                        sim_renamer
+                                            .enter_scope_names_collecting(&h.fn_decls, &mut repls);
+                                        // Simulate fn_name & plain params of IIFE.
+                                        if !h.fn_name.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+                                        {
+                                            sim_const_marks.insert(h.fn_name);
+                                        }
+                                        if !h.fn_name.get_string_ref(ast).is_empty()
+                                            && let Some(new_name) = sim_renamer
+                                                .get_replacement_name_ref(
+                                                    h.fn_name.get_string_ref(ast),
+                                                )
+                                        {
+                                            sim_renames.insert(h.fn_name, new_name.clone());
+                                        }
+                                        let mut p = h.params.get_first_child(ast);
+                                        while let Some(param) = p {
+                                            let renamed = sim_renamer
+                                                .get_replacement_name_ref(param.get_string_ref(ast))
+                                                .cloned();
+                                            if let Some(new_name) = &renamed {
+                                                sim_renames.insert(param, new_name.clone());
+                                            }
+                                            if annotate_by_convention
+                                                && !param
+                                                    .get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
+                                            {
+                                                let is_const = match &renamed {
+                                                    Some(s) => convention.is_constant(s),
+                                                    None => NodeUtil::is_constant_by_convention(
+                                                        ast, convention, param,
+                                                    ),
+                                                };
+                                                if is_const {
+                                                    sim_const_marks.insert(param);
+                                                }
+                                            }
+                                            p = param.get_next(ast);
+                                        }
+                                        sim_renamer.enter_scope_names_collecting(
+                                            &h.body_decls,
+                                            &mut repls,
+                                        );
+                                        active_iife = Some((header_idx, repls));
+                                    }
+                                    let Some(plan) = plan_opt else {
+                                        continue;
+                                    };
+                                    if plan.had_direct_walk {
+                                        all_prescanned = false;
+                                        break;
+                                    }
+                                    let iife_repls = &active_iife.as_ref().unwrap().1;
+                                    simulate_plan_apply(
+                                        ast,
+                                        convention,
+                                        annotate_by_convention,
+                                        plan,
+                                        Some(iife_repls),
+                                        &mut sim_renamer,
+                                        &mut sim_renames,
+                                        &mut sim_const_marks,
+                                    );
+                                    if headers[header_idx].last_unit_idx == u_idx {
+                                        sim_renamer.exit_local_scope();
+                                        sim_renamer.exit_local_scope();
+                                        active_iife = None;
+                                    }
+                                }
+                                Pass1WorkUnit::WholeScript { .. }
+                                | Pass1WorkUnit::ScriptStmtSlice { .. }
+                                | Pass1WorkUnit::SingleNode { .. } => {
+                                    let Some(plan) = plan_opt else {
+                                        continue;
+                                    };
+                                    if plan.had_direct_walk {
+                                        all_prescanned = false;
+                                        break;
+                                    }
+                                    simulate_plan_apply(
+                                        ast,
+                                        convention,
+                                        annotate_by_convention,
+                                        plan,
+                                        None,
+                                        &mut sim_renamer,
+                                        &mut sim_renames,
+                                        &mut sim_const_marks,
+                                    );
+                                }
                             }
                         }
                     }
@@ -5570,6 +5727,9 @@ fn run_pass1_prescan_workers(
                         .events
                         .push(Pass1PlanEvent::DirectWalkStmt { stmt: node, parent });
                     scanner.plan.had_direct_walk = true;
+                    if subtree_contains_jscomp_separator(ast, node) {
+                        scanner.plan.has_separator_name = true;
+                    }
                 }
                 Some(scanner.plan)
             }
@@ -5744,7 +5904,15 @@ fn apply_pass1_plan(
     }
 
     // 5. Apply structural normalizations in recorded order.
-    for op in &plan.structural_ops {
+    apply_pass1_structural_ops(compiler, norm, &plan.structural_ops);
+}
+
+fn apply_pass1_structural_ops(
+    compiler: &mut AbstractCompiler,
+    norm: &NormalizeStatements,
+    structural_ops: &[Pass1StructuralOp],
+) {
+    for op in structural_ops {
         match *op {
             Pass1StructuralOp::NormalizeBlocklessFn(fn_node) => {
                 norm.normalize_blockless_function(compiler, fn_node);
@@ -5802,6 +5970,294 @@ fn apply_pass1_plan(
     }
 }
 
+fn subtree_contains_jscomp_separator(ast: &Ast, n: NodeId) -> bool {
+    if matches!(n.get_token(ast), Token::NAME | Token::IMPORT_STAR)
+        && contains_jscomp_separator(n.get_string_ref(ast))
+    {
+        return true;
+    }
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        if subtree_contains_jscomp_separator(ast, c) {
+            return true;
+        }
+        child = c.get_next(ast);
+    }
+    false
+}
+
+/// Rust-only (performance divergence): two-phase counter assignment + parallel `<name>$jscomp$<id>`
+/// formatting/interning when NO reserved or declared name in the compilation contains `"$jscomp$"`.
+/// Phase 1 assigns exact pre-order counters without bloating `FlatContextualRenamer::name_usage`
+/// with generated strings (interleaving any rare non-IIFE `DirectWalkStmt` at its exact position);
+/// Phase 2 formats and interns the unique strings across worker threads.
+type IifeNoSepAllocs = Vec<Option<(LookupMap<JsString, u32>, Vec<u32>)>>;
+
+struct DirectWalkCtx<'a> {
+    compiler: &'a mut AbstractCompiler,
+    norm: &'a NormalizeStatements,
+    annotate_by_convention: bool,
+    may_contain_synthetic_blocks: bool,
+}
+
+fn allocate_pass1_names_no_sep(
+    mut direct_ctx: Option<DirectWalkCtx<'_>>,
+    renamer: &mut FlatContextualRenamer,
+    headers: &[Arc<IifePass1Header>],
+    units: &[Pass1WorkUnit],
+    plans: &[Option<Pass1UnitPlan>],
+    threads: usize,
+) -> (IifeNoSepAllocs, Vec<usize>, Vec<u32>, Vec<JsString>) {
+    renamer.set_no_separator_mode(true);
+    let total_plan_decls: usize = plans.iter().flatten().map(|p| p.decls.len()).sum();
+    let mut pending_gen: Vec<(JsString, i32)> = Vec::with_capacity(total_plan_decls);
+    let mut iife_allocs: IifeNoSepAllocs = (0..headers.len()).map(|_| None).collect();
+    let mut unit_slot_offsets: Vec<usize> = vec![0; units.len()];
+    let mut all_local_slots: Vec<u32> = Vec::with_capacity(total_plan_decls);
+
+    for (u_idx, unit) in units.iter().enumerate() {
+        if let Pass1WorkUnit::IifeBodySlice { header_idx, .. } = *unit
+            && iife_allocs[header_idx].is_none()
+        {
+            let h = &headers[header_idx];
+            let mut repl_ids = Vec::with_capacity(h.fn_decls.len() + h.body_decls.len());
+            let mut fn_seen: LookupMap<JsString, u32> = LookupMap::with_capacity(h.fn_decls.len());
+            for name in &h.fn_decls {
+                if *name == MakeDeclaredNamesUnique::ARGUMENTS || fn_seen.contains_key(name) {
+                    repl_ids.push(u32::MAX);
+                    continue;
+                }
+                let id = renamer.allocate_unique_id_no_sep(name);
+                let gen_idx = if id == 0 {
+                    u32::MAX
+                } else {
+                    let idx = pending_gen.len() as u32;
+                    pending_gen.push((name.clone(), id));
+                    idx
+                };
+                fn_seen.insert(name.clone(), gen_idx);
+                repl_ids.push(gen_idx);
+            }
+            let mut body_seen: LookupSet<&JsString> = LookupSet::with_capacity(h.body_decls.len());
+            for name in &h.body_decls {
+                if *name == MakeDeclaredNamesUnique::ARGUMENTS || !body_seen.insert(name) {
+                    repl_ids.push(u32::MAX);
+                    continue;
+                }
+                let id = renamer.allocate_unique_id_no_sep(name);
+                let gen_idx = if id == 0 {
+                    u32::MAX
+                } else {
+                    let idx = pending_gen.len() as u32;
+                    pending_gen.push((name.clone(), id));
+                    idx
+                };
+                repl_ids.push(gen_idx);
+            }
+            iife_allocs[header_idx] = Some((fn_seen, repl_ids));
+        }
+        if let Some(plan) = &plans[u_idx] {
+            unit_slot_offsets[u_idx] = all_local_slots.len();
+            if !plan.had_direct_walk {
+                for name in &plan.decls {
+                    let id = renamer.allocate_unique_id_no_sep(name);
+                    if id == 0 {
+                        all_local_slots.push(u32::MAX);
+                    } else {
+                        let idx = pending_gen.len() as u32;
+                        pending_gen.push((name.clone(), id));
+                        all_local_slots.push(idx);
+                    }
+                }
+            } else {
+                let script = match *unit {
+                    Pass1WorkUnit::WholeScript { script }
+                    | Pass1WorkUnit::ScriptStmtSlice { script, .. }
+                    | Pass1WorkUnit::SingleNode { script, .. } => script,
+                    _ => unreachable!("had_direct_walk only allowed on non-IIFE units"),
+                };
+                for &ev in &plan.events {
+                    match ev {
+                        Pass1PlanEvent::ScopeAlloc {
+                            decl_start,
+                            decl_len,
+                        } => {
+                            let s = decl_start as usize;
+                            let e = s + decl_len as usize;
+                            for name in &plan.decls[s..e] {
+                                let id = renamer.allocate_unique_id_no_sep(name);
+                                if id == 0 {
+                                    all_local_slots.push(u32::MAX);
+                                } else {
+                                    let idx = pending_gen.len() as u32;
+                                    pending_gen.push((name.clone(), id));
+                                    all_local_slots.push(idx);
+                                }
+                            }
+                        }
+                        Pass1PlanEvent::DirectWalkStmt { stmt, parent } => {
+                            let ctx = direct_ctx
+                                .as_mut()
+                                .expect("DirectWalkStmt requires DirectWalkCtx");
+                            let mut walker = Pass1DirectWalker::new(
+                                ctx.norm,
+                                renamer,
+                                ctx.annotate_by_convention,
+                                ctx.may_contain_synthetic_blocks,
+                            );
+                            walker.current_script = Some(script);
+                            walker.current_change_scope = Some(script);
+                            if NodeUtil::is_statement_block(ctx.compiler, parent) {
+                                walker.walk_single_block_stmt(ctx.compiler, parent, stmt);
+                            } else {
+                                walker.walk_node(ctx.compiler, stmt, Some(parent));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    renamer.set_no_separator_mode(false);
+
+    let gen_strings: Vec<JsString> = if threads >= 2 && pending_gen.len() >= 1024 {
+        let chunk_size = (pending_gen.len() / (threads * 4)).max(256);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < pending_gen.len() {
+            let end = (pos + chunk_size).min(pending_gen.len());
+            ranges.push((pos, end));
+            pos = end;
+        }
+        let pending_ref = &pending_gen;
+        let batches =
+            run_scoped_indexed("normalize-pass1-names", threads, &ranges, |_, &(s, e)| {
+                let mut out = Vec::with_capacity(e - s);
+                for (name, id) in &pending_ref[s..e] {
+                    out.push(ContextualRenamer::get_unique_name(name, *id));
+                }
+                Some(out)
+            });
+        let mut per_chunk: Vec<Option<Vec<JsString>>> = vec![None; ranges.len()];
+        for batch in batches {
+            for (idx, chunk) in batch {
+                per_chunk[idx] = Some(chunk);
+            }
+        }
+        let mut out = Vec::with_capacity(pending_gen.len());
+        for chunk in per_chunk.into_iter().flatten() {
+            out.extend(chunk);
+        }
+        out
+    } else {
+        pending_gen
+            .iter()
+            .map(|(name, id)| ContextualRenamer::get_unique_name(name, *id))
+            .collect()
+    };
+
+    (iife_allocs, unit_slot_offsets, all_local_slots, gen_strings)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pass1_plan_prealloc(
+    compiler: &mut AbstractCompiler,
+    norm: &NormalizeStatements,
+    plan: Pass1UnitPlan,
+    local_gen_ids: &[u32],
+    iife_gen_ids: Option<&[u32]>,
+    gen_strings: &[JsString],
+    changed_scopes: &mut LookupSet<NodeId>,
+) {
+    let mut last_cs: Option<NodeId> = None;
+    let mut report_cs = |compiler: &mut AbstractCompiler, cs: NodeId| {
+        if last_cs != Some(cs) {
+            last_cs = Some(cs);
+            if changed_scopes.insert(cs) {
+                compiler.report_change_to_change_scope(cs);
+            }
+        }
+    };
+
+    for &(slot_id, sr) in &plan.local_refs {
+        let gen_idx = local_gen_ids[slot_id as usize];
+        if gen_idx != u32::MAX {
+            sr.node
+                .set_string(compiler, gen_strings[gen_idx as usize].clone());
+            report_cs(compiler, sr.change_scope);
+            if sr.is_fn_decl_name
+                && let Some(parent) = sr.node.get_parent(compiler)
+            {
+                if let Some(cs) = ChangeTracker::get_enclosing_change_scope_root(
+                    &compiler.ast,
+                    parent.get_parent(&compiler.ast),
+                ) {
+                    report_cs(compiler, cs);
+                } else {
+                    compiler.report_change_to_enclosing_scope(parent);
+                }
+            }
+            if sr.is_const_conv {
+                let shared: &AbstractCompiler = compiler;
+                if NodeUtil::is_constant_by_convention(
+                    shared,
+                    shared.get_coding_convention(),
+                    sr.node,
+                ) {
+                    sr.node
+                        .put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+                }
+            }
+        } else if sr.is_const_conv {
+            sr.node
+                .put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+        }
+    }
+
+    if let Some(iife_gen_ids) = iife_gen_ids {
+        for &ir in &plan.iife_refs {
+            let gen_idx = iife_gen_ids[ir.iife_slot as usize];
+            if gen_idx != u32::MAX {
+                ir.node
+                    .set_string(compiler, gen_strings[gen_idx as usize].clone());
+                report_cs(compiler, ir.change_scope);
+                if ir.is_fn_decl_name
+                    && let Some(parent) = ir.node.get_parent(compiler)
+                {
+                    if let Some(cs) = ChangeTracker::get_enclosing_change_scope_root(
+                        &compiler.ast,
+                        parent.get_parent(&compiler.ast),
+                    ) {
+                        report_cs(compiler, cs);
+                    } else {
+                        compiler.report_change_to_enclosing_scope(parent);
+                    }
+                }
+                if ir.is_const_conv {
+                    let shared: &AbstractCompiler = compiler;
+                    if NodeUtil::is_constant_by_convention(
+                        shared,
+                        shared.get_coding_convention(),
+                        ir.node,
+                    ) {
+                        ir.node
+                            .put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+                    }
+                }
+            } else if ir.is_const_conv {
+                ir.node
+                    .put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+            }
+        }
+    }
+
+    for &n in &plan.const_marks {
+        n.put_boolean_prop(compiler, Prop::IS_CONSTANT_NAME, true);
+    }
+
+    apply_pass1_structural_ops(compiler, norm, &plan.structural_ops);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replay_pass1_plans(
     compiler: &mut AbstractCompiler,
@@ -5812,7 +6268,127 @@ fn replay_pass1_plans(
     headers: &[Arc<IifePass1Header>],
     units: &[Pass1WorkUnit],
     mut plans: Vec<Option<Pass1UnitPlan>>,
+    threads: usize,
 ) {
+    let can_fast_alloc = !renamer.has_separator_name()
+        && !headers.iter().any(|h| h.has_separator_name)
+        && !units
+            .iter()
+            .any(|u| matches!(u, Pass1WorkUnit::DirectScript { .. }))
+        && !plans.iter().flatten().any(|p| p.has_separator_name)
+        && !units.iter().enumerate().any(|(u_idx, u)| {
+            matches!(u, Pass1WorkUnit::IifeBodySlice { .. })
+                && plans[u_idx].as_ref().is_some_and(|p| p.had_direct_walk)
+        });
+    if can_fast_alloc {
+        let (iife_allocs, unit_slot_offsets, all_local_slots, gen_strings) =
+            allocate_pass1_names_no_sep(
+                Some(DirectWalkCtx {
+                    compiler,
+                    norm,
+                    annotate_by_convention,
+                    may_contain_synthetic_blocks,
+                }),
+                renamer,
+                headers,
+                units,
+                &plans,
+                threads,
+            );
+        let mut changed_scopes: LookupSet<NodeId> = LookupSet::default();
+        let mut active_iife: Option<usize> = None;
+        for (u_idx, unit) in units.iter().enumerate() {
+            match *unit {
+                Pass1WorkUnit::DirectScript { .. } => unreachable!(),
+                Pass1WorkUnit::PostClearTrailingComma { node } => {
+                    node.set_trailing_comma(compiler, false);
+                }
+                Pass1WorkUnit::PostVisitGlobalName { node } => {
+                    if annotate_by_convention {
+                        norm.annotate_constants_by_convention(compiler, node);
+                    }
+                }
+                Pass1WorkUnit::IifeBodySlice { header_idx, .. } => {
+                    if active_iife != Some(header_idx) {
+                        let h = &headers[header_idx];
+                        if h.needs_move_named_fns {
+                            norm.move_named_functions(compiler, h.body);
+                        }
+                        let (fn_map, _) = iife_allocs[header_idx].as_ref().unwrap();
+                        if !h.fn_name.get_string_ref(compiler).is_empty()
+                            && let Some(&gen_idx) = fn_map.get(h.fn_name.get_string_ref(compiler))
+                            && gen_idx != u32::MAX
+                        {
+                            h.fn_name
+                                .set_string(compiler, gen_strings[gen_idx as usize].clone());
+                            if changed_scopes.insert(h.fn_node) {
+                                compiler.report_change_to_change_scope(h.fn_node);
+                            }
+                        }
+                        if annotate_by_convention {
+                            norm.annotate_constants_by_convention(compiler, h.fn_name);
+                        }
+                        norm.annotate_function_expression_name_as_constant(compiler, h.fn_name);
+                        let mut p = h.params.get_first_child(compiler);
+                        while let Some(param) = p {
+                            if let Some(&gen_idx) = fn_map.get(param.get_string_ref(compiler))
+                                && gen_idx != u32::MAX
+                            {
+                                param.set_string(compiler, gen_strings[gen_idx as usize].clone());
+                                if changed_scopes.insert(h.fn_node) {
+                                    compiler.report_change_to_change_scope(h.fn_node);
+                                }
+                            }
+                            if annotate_by_convention {
+                                norm.annotate_constants_by_convention(compiler, param);
+                            }
+                            p = param.get_next(compiler);
+                        }
+                        if h.params.has_trailing_comma(compiler) {
+                            h.params.set_trailing_comma(compiler, false);
+                        }
+                        active_iife = Some(header_idx);
+                    }
+                    if let Some(plan) = plans[u_idx].take() {
+                        let off = unit_slot_offsets[u_idx];
+                        let local_ids = &all_local_slots[off..off + plan.decls.len()];
+                        let iife_ids = &iife_allocs[header_idx].as_ref().unwrap().1;
+                        apply_pass1_plan_prealloc(
+                            compiler,
+                            norm,
+                            plan,
+                            local_ids,
+                            Some(iife_ids),
+                            &gen_strings,
+                            &mut changed_scopes,
+                        );
+                    }
+                    if headers[header_idx].last_unit_idx == u_idx {
+                        active_iife = None;
+                    }
+                }
+                Pass1WorkUnit::WholeScript { .. }
+                | Pass1WorkUnit::ScriptStmtSlice { .. }
+                | Pass1WorkUnit::SingleNode { .. } => {
+                    if let Some(plan) = plans[u_idx].take() {
+                        let off = unit_slot_offsets[u_idx];
+                        let local_ids = &all_local_slots[off..off + plan.decls.len()];
+                        apply_pass1_plan_prealloc(
+                            compiler,
+                            norm,
+                            plan,
+                            local_ids,
+                            None,
+                            &gen_strings,
+                            &mut changed_scopes,
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     let mut local_repls: Vec<Option<JsString>> = Vec::new();
     let mut changed_scopes: LookupSet<NodeId> = LookupSet::default();
     let mut active_iife: Option<(usize, Vec<Option<JsString>>)> = None;
@@ -6057,6 +6633,51 @@ fn simulate_plan_apply(
     if let Some(iife_repls) = iife_repls {
         for &ir in &plan.iife_refs {
             if let Some(new_name) = &iife_repls[ir.iife_slot as usize] {
+                sim_renames.insert(ir.node, new_name.clone());
+                if ir.is_const_conv && annotate_by_convention && convention.is_constant(new_name) {
+                    sim_const_marks.insert(ir.node);
+                }
+            } else if ir.is_const_conv {
+                sim_const_marks.insert(ir.node);
+            }
+        }
+    }
+    for &n in &plan.const_marks {
+        if !n.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME) {
+            sim_const_marks.insert(n);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simulate_plan_apply_prealloc(
+    ast: &Ast,
+    convention: &dyn CodingConvention,
+    annotate_by_convention: bool,
+    plan: &Pass1UnitPlan,
+    local_gen_ids: &[u32],
+    iife_gen_ids: Option<&[u32]>,
+    gen_strings: &[JsString],
+    sim_renames: &mut LookupMap<NodeId, JsString>,
+    sim_const_marks: &mut IndexSet<NodeId>,
+) {
+    for &(slot_id, sr) in &plan.local_refs {
+        let gen_idx = local_gen_ids[slot_id as usize];
+        if gen_idx != u32::MAX {
+            let new_name = &gen_strings[gen_idx as usize];
+            sim_renames.insert(sr.node, new_name.clone());
+            if sr.is_const_conv && annotate_by_convention && convention.is_constant(new_name) {
+                sim_const_marks.insert(sr.node);
+            }
+        } else if sr.is_const_conv {
+            sim_const_marks.insert(sr.node);
+        }
+    }
+    if let Some(iife_gen_ids) = iife_gen_ids {
+        for &ir in &plan.iife_refs {
+            let gen_idx = iife_gen_ids[ir.iife_slot as usize];
+            if gen_idx != u32::MAX {
+                let new_name = &gen_strings[gen_idx as usize];
                 sim_renames.insert(ir.node, new_name.clone());
                 if ir.is_const_conv && annotate_by_convention && convention.is_constant(new_name) {
                     sim_const_marks.insert(ir.node);

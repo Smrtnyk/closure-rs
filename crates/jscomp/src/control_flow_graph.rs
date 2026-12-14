@@ -221,6 +221,157 @@ impl ControlFlowGraph<NodeId> {
         )
     }
 
+    /// Rust-only (performance divergence): invokes `f(child)` for each direct child of `parent`
+    /// that does not start a new CFG node (`!Self::is_entering_new_cfg_node(ast, child)`),
+    /// dispatching once on `parent`'s token instead of re-reading `child.get_parent()` and its
+    /// token for every child.
+    #[inline]
+    pub(crate) fn for_each_same_cfg_child(
+        ast: &closure_rhino::node::Ast,
+        parent: NodeId,
+        mut f: impl FnMut(NodeId),
+    ) {
+        match parent.get_token(ast) {
+            token if Self::children_start_new_cfg_nodes(token) => {}
+            Token::FUNCTION | Token::FOR => {
+                if let Some(second) = parent.get_second_child(ast) {
+                    f(second);
+                }
+            }
+            Token::WHILE
+            | Token::IF
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::CASE
+            | Token::CATCH
+            | Token::WITH => {
+                if let Some(first) = parent.get_first_child(ast) {
+                    f(first);
+                }
+            }
+            Token::DO => {
+                if let Some(last) = parent.get_last_child(ast) {
+                    f(last);
+                }
+            }
+            _ => {
+                let mut c = parent.get_first_child(ast);
+                while let Some(child) = c {
+                    f(child);
+                    c = child.get_next(ast);
+                }
+            }
+        }
+    }
+
+    /// Rust-only (performance divergence): short-circuiting version of `for_each_same_cfg_child`.
+    #[inline]
+    pub(crate) fn any_same_cfg_child(
+        ast: &closure_rhino::node::Ast,
+        parent: NodeId,
+        mut f: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        match parent.get_token(ast) {
+            token if Self::children_start_new_cfg_nodes(token) => false,
+            Token::FUNCTION | Token::FOR => parent.get_second_child(ast).is_some_and(f),
+            Token::WHILE
+            | Token::IF
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::CASE
+            | Token::CATCH
+            | Token::WITH => parent.get_first_child(ast).is_some_and(f),
+            Token::DO => parent.get_last_child(ast).is_some_and(f),
+            _ => {
+                let mut c = parent.get_first_child(ast);
+                while let Some(child) = c {
+                    if f(child) {
+                        return true;
+                    }
+                    c = child.get_next(ast);
+                }
+                false
+            }
+        }
+    }
+
+    /// Rust-only (performance divergence): fallible short-circuiting version of
+    /// `for_each_same_cfg_child`.
+    #[inline]
+    pub(crate) fn try_any_same_cfg_child(
+        ast: &closure_rhino::node::Ast,
+        parent: NodeId,
+        mut f: impl FnMut(NodeId) -> Option<bool>,
+    ) -> Option<bool> {
+        match parent.get_token(ast) {
+            token if Self::children_start_new_cfg_nodes(token) => Some(false),
+            Token::FUNCTION | Token::FOR => match parent.get_second_child(ast) {
+                Some(second) => f(second),
+                None => Some(false),
+            },
+            Token::WHILE
+            | Token::IF
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::CASE
+            | Token::CATCH
+            | Token::WITH => match parent.get_first_child(ast) {
+                Some(first) => f(first),
+                None => Some(false),
+            },
+            Token::DO => match parent.get_last_child(ast) {
+                Some(last) => f(last),
+                None => Some(false),
+            },
+            _ => {
+                let mut c = parent.get_first_child(ast);
+                while let Some(child) = c {
+                    if f(child)? {
+                        return Some(true);
+                    }
+                    c = child.get_next(ast);
+                }
+                Some(false)
+            }
+        }
+    }
+
+    /// Rust-only (performance divergence): reverse-child short-circuiting search over direct
+    /// children of `parent` that do not start a new CFG node.
+    #[inline]
+    pub(crate) fn find_same_cfg_child_rev<T>(
+        ast: &closure_rhino::node::Ast,
+        parent: NodeId,
+        mut f: impl FnMut(NodeId) -> Option<T>,
+    ) -> Option<T> {
+        match parent.get_token(ast) {
+            token if Self::children_start_new_cfg_nodes(token) => None,
+            Token::FUNCTION | Token::FOR => parent.get_second_child(ast).and_then(f),
+            Token::WHILE
+            | Token::IF
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::CASE
+            | Token::CATCH
+            | Token::WITH => parent.get_first_child(ast).and_then(f),
+            Token::DO => parent.get_last_child(ast).and_then(f),
+            _ => {
+                let mut c = parent.get_last_child(ast);
+                while let Some(child) = c {
+                    if let Some(found) = f(child) {
+                        return Some(found);
+                    }
+                    c = child.get_previous(ast);
+                }
+                None
+            }
+        }
+    }
+
     // port: ControlFlowGraph#isEnteringNewCfgNode
     pub fn is_entering_new_cfg_node(compiler: &closure_rhino::node::Ast, n: NodeId) -> bool {
         let parent = n.get_parent(compiler).unwrap();

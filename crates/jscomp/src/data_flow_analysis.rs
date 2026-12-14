@@ -30,7 +30,12 @@ use crate::{
 };
 use closure_rhino::check_state;
 use closure_rhino::fast_hash::IndexSet;
-use std::{collections::VecDeque, fmt, hash::Hash};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
+    fmt,
+    hash::Hash,
+};
 
 pub const MAX_STEPS_PER_NODE: i32 = 20000;
 /// Rust-only: Java's `Object#equals` on lattice elements, as DataFlowAnalysis#flow uses it
@@ -85,8 +90,7 @@ impl<N: Clone + Eq + Hash> DataFlowAnalysisState<N> {
         if is_branched {
             check_state!(is_forward);
         }
-        let mut work_queue = UniqueQueue::new(cfg.get_optional_node_comparator(is_forward));
-        work_queue.seen_nodes.resize(cfg.get_node_count(), false);
+        let work_queue = UniqueQueue::for_cfg(&cfg, is_forward);
         Self {
             cfg,
             work_queue,
@@ -162,18 +166,14 @@ impl DataFlowAnalysisState<closure_rhino::node::NodeId> {
         L: Clone + PartialEq + crate::graph::annotation::Annotation,
     {
         self.indexed = None;
-        self.work_queue.clear();
         let implicit_return = self.cfg.get_implicit_return();
         let entry_node = self.cfg.get_entry();
         let node_count = self.cfg.get_node_count();
         let mut nodes = Vec::with_capacity(node_count);
-        for node in self.cfg.get_nodes() {
-            debug_assert_eq!(node.0, nodes.len());
+        for _ in 0..node_count {
             nodes.push(LinearFlowState::new(create_initial(), create_initial()));
-            if node != implicit_return {
-                self.work_queue.add(node);
-            }
         }
+        self.work_queue.init_all_except(node_count, implicit_return);
         let join_for_node = |cfg: &ControlFlowGraph<closure_rhino::node::NodeId>,
                              nodes: &mut [LinearFlowState<L>],
                              node: DiGraphNode,
@@ -417,26 +417,32 @@ pub trait DataFlowAnalysis<
     }
     fn initialize_flows(&mut self, indexed: bool) {
         self.state_mut().indexed = None;
-        self.state_mut().work_queue.clear();
+        let node_count = self.get_cfg().get_node_count();
+        let implicit_return = self.get_cfg().get_implicit_return();
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         if indexed {
-            nodes.reserve_exact(self.get_cfg().get_node_count());
-        }
-        for node in self.get_cfg().get_nodes() {
-            let state = LinearFlowState::new(
-                self.create_initial_estimate_lattice(),
-                self.create_initial_estimate_lattice(),
-            );
-            if indexed {
-                // LinkedDirectedGraph assigns consecutive IDs in getNodes() order.
-                debug_assert_eq!(node.0, nodes.len());
-                nodes.push(state);
-            } else {
-                node.set_annotation(self.get_cfg_mut(), Some(Box::new(state)));
+            nodes.reserve_exact(node_count);
+            for _ in 0..node_count {
+                nodes.push(LinearFlowState::new(
+                    self.create_initial_estimate_lattice(),
+                    self.create_initial_estimate_lattice(),
+                ));
             }
-            if node != self.get_cfg().get_implicit_return() {
-                self.state_mut().work_queue.add(node);
+            self.state_mut()
+                .work_queue
+                .init_all_except(node_count, implicit_return);
+        } else {
+            self.state_mut().work_queue.clear();
+            for node in self.get_cfg().get_nodes() {
+                let state = LinearFlowState::new(
+                    self.create_initial_estimate_lattice(),
+                    self.create_initial_estimate_lattice(),
+                );
+                node.set_annotation(self.get_cfg_mut(), Some(Box::new(state)));
+                if node != implicit_return {
+                    self.state_mut().work_queue.add(node);
+                }
             }
         }
         if self.is_branched() {
@@ -602,12 +608,30 @@ impl<L: fmt::Display> fmt::Display for LinearFlowState<L> {
         write!(f, "IN: {} OUT: {}", self.input, self.output)
     }
 }
+/// Rust-only (performance divergence): backing queue for `UniqueQueue`. AST CFGs assign a
+/// strictly unique integer priority to every node, so a direct binary heap over `(priority, id)`
+/// preserves Java's exact dequeue order in O(log N) without `Box<dyn Fn>` indirect calls or
+/// O(N) `VecDeque::insert` shifts.
+enum UniqueQueueStorage {
+    ForwardHeap {
+        priorities: Vec<i32>,
+        heap: BinaryHeap<Reverse<(i32, usize)>>,
+    },
+    BackwardHeap {
+        priorities: Vec<i32>,
+        heap: BinaryHeap<(i32, usize)>,
+    },
+    Custom {
+        queue: VecDeque<DiGraphNode>,
+        priority: Option<NodeComparator>,
+    },
+}
+
 pub struct UniqueQueue {
     // Graph node IDs are dense. The set also supports standalone queues and nodes added later.
     seen_nodes: Vec<bool>,
     seen_set: IndexSet<DiGraphNode>,
-    queue: VecDeque<DiGraphNode>,
-    priority: Option<NodeComparator>,
+    storage: UniqueQueueStorage,
 }
 impl UniqueQueue {
     // port: DataFlowAnalysis.UniqueQueue#UniqueQueue
@@ -615,17 +639,106 @@ impl UniqueQueue {
         Self {
             seen_nodes: vec![],
             seen_set: IndexSet::<_>::default(),
-            queue: VecDeque::new(),
-            priority,
+            storage: UniqueQueueStorage::Custom {
+                queue: VecDeque::new(),
+                priority,
+            },
+        }
+    }
+    /// Rust-only (performance divergence): constructs a `UniqueQueue` tailored to `cfg`, using a
+    /// direct binary heap over the CFG's dense node priorities when `cfg.ast_comparator` is set.
+    pub(crate) fn for_cfg<N: Clone + Eq + Hash>(
+        cfg: &ControlFlowGraph<N>,
+        is_forward: bool,
+    ) -> Self {
+        let node_count = cfg.get_node_count();
+        let storage = if cfg.ast_comparator {
+            let priorities: Vec<i32> = (0..node_count)
+                .map(|i| cfg.node_priority(DiGraphNode(i)))
+                .collect();
+            if is_forward {
+                UniqueQueueStorage::ForwardHeap {
+                    priorities,
+                    heap: BinaryHeap::new(),
+                }
+            } else {
+                UniqueQueueStorage::BackwardHeap {
+                    priorities,
+                    heap: BinaryHeap::new(),
+                }
+            }
+        } else {
+            UniqueQueueStorage::Custom {
+                queue: VecDeque::with_capacity(node_count),
+                priority: cfg.get_optional_node_comparator(is_forward),
+            }
+        };
+        Self {
+            seen_nodes: vec![false; node_count],
+            seen_set: IndexSet::<_>::default(),
+            storage,
+        }
+    }
+    /// Rust-only (performance divergence): resets the queue to contain all nodes `0..node_count`
+    /// except `skip` using O(N) heapify for heap-backed queues.
+    pub(crate) fn init_all_except(&mut self, node_count: usize, skip: DiGraphNode) {
+        self.seen_set.clear();
+        if self.seen_nodes.len() < node_count {
+            self.seen_nodes.resize(node_count, false);
+        }
+        match &mut self.storage {
+            UniqueQueueStorage::ForwardHeap { priorities, heap } => {
+                self.seen_nodes[..node_count].fill(true);
+                if skip.0 < node_count {
+                    self.seen_nodes[skip.0] = false;
+                }
+                let mut items = Vec::with_capacity(node_count.saturating_sub(1));
+                for (id, &prio) in priorities.iter().enumerate().take(node_count) {
+                    if id != skip.0 {
+                        items.push(Reverse((prio, id)));
+                    }
+                }
+                *heap = BinaryHeap::from(items);
+            }
+            UniqueQueueStorage::BackwardHeap { priorities, heap } => {
+                self.seen_nodes[..node_count].fill(true);
+                if skip.0 < node_count {
+                    self.seen_nodes[skip.0] = false;
+                }
+                let mut items = Vec::with_capacity(node_count.saturating_sub(1));
+                for (id, &prio) in priorities.iter().enumerate().take(node_count) {
+                    if id != skip.0 {
+                        items.push((prio, id));
+                    }
+                }
+                *heap = BinaryHeap::from(items);
+            }
+            UniqueQueueStorage::Custom { .. } => {
+                self.clear();
+                for id in 0..node_count {
+                    let node = DiGraphNode(id);
+                    if node != skip {
+                        self.add(node);
+                    }
+                }
+            }
         }
     }
     // port: DataFlowAnalysis.UniqueQueue#isEmpty
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        match &self.storage {
+            UniqueQueueStorage::ForwardHeap { heap, .. } => heap.is_empty(),
+            UniqueQueueStorage::BackwardHeap { heap, .. } => heap.is_empty(),
+            UniqueQueueStorage::Custom { queue, .. } => queue.is_empty(),
+        }
     }
     // port: DataFlowAnalysis.UniqueQueue#removeFirst
     pub fn remove_first(&mut self) -> DiGraphNode {
-        let t = self.queue.pop_front().unwrap();
+        let t = match &mut self.storage {
+            UniqueQueueStorage::ForwardHeap { heap, .. } => DiGraphNode(heap.pop().unwrap().0.1),
+            UniqueQueueStorage::BackwardHeap { heap, .. } => DiGraphNode(heap.pop().unwrap().1),
+            UniqueQueueStorage::Custom { queue, .. } => queue.pop_front().unwrap(),
+        };
         if let Some(seen) = self.seen_nodes.get_mut(t.0) {
             *seen = false;
         } else {
@@ -641,14 +754,21 @@ impl UniqueQueue {
             self.seen_set.insert(t)
         };
         if added {
-            if let Some(compare) = &self.priority {
-                // Priorities are unique per CFG node (CFA assigns ++priorityCounter). Java uses
-                // a PriorityQueue; the queue here is kept sorted, so the first element greater
-                // than `t` is found by binary search (same position as a linear scan).
-                let position = self.queue.partition_point(|&x| !compare(t, x).is_lt());
-                self.queue.insert(position, t);
-            } else {
-                self.queue.push_back(t);
+            match &mut self.storage {
+                UniqueQueueStorage::ForwardHeap { priorities, heap } => {
+                    heap.push(Reverse((priorities[t.0], t.0)));
+                }
+                UniqueQueueStorage::BackwardHeap { priorities, heap } => {
+                    heap.push((priorities[t.0], t.0));
+                }
+                UniqueQueueStorage::Custom { queue, priority } => {
+                    if let Some(compare) = priority {
+                        let position = queue.partition_point(|&x| !compare(t, x).is_lt());
+                        queue.insert(position, t);
+                    } else {
+                        queue.push_back(t);
+                    }
+                }
             }
         }
     }
@@ -656,7 +776,11 @@ impl UniqueQueue {
     pub fn clear(&mut self) {
         self.seen_nodes.fill(false);
         self.seen_set.clear();
-        self.queue.clear();
+        match &mut self.storage {
+            UniqueQueueStorage::ForwardHeap { heap, .. } => heap.clear(),
+            UniqueQueueStorage::BackwardHeap { heap, .. } => heap.clear(),
+            UniqueQueueStorage::Custom { queue, .. } => queue.clear(),
+        }
     }
 }
 // port: DataFlowAnalysis#computeEscaped

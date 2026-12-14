@@ -35,7 +35,7 @@ use crate::{
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::{DataFlowAnalysis, LinearFlowState},
     evaluation_order::EvaluationOrder,
-    graph::{adjacency_graph::AdjacencyGraph, graph_node::GraphNode},
+    graph::{adjacency_graph::AdjacencyGraph, di_graph::DiGraphNode, graph_node::GraphNode},
     live_variables_analysis::{
         LiveVariableLattice, LiveVariablesAnalysis, MAX_VARIABLES_TO_ANALYZE, PreparedLiveness,
     },
@@ -267,35 +267,52 @@ impl DeadAssignmentsElimination {
         n: NodeId,
         out: &mut Vec<(NodeId, NodeId)>,
     ) -> (bool, bool) {
-        if n.is_function(ast) {
-            let fn_name = n.get_first_child(ast).unwrap();
-            let params = fn_name.get_next(ast).unwrap();
-            let body = params.get_next(ast).unwrap();
-            // Default parameter expressions can contain nested leaf functions; they are visited
-            // before `body` enters its function-block scope.
-            Self::collect_leaf_candidates(ast, change_cutoff, params, out);
-            let (body_has_fn, body_has_assign) =
-                Self::collect_leaf_candidates(ast, change_cutoff, body, out);
-            if body.is_block(ast)
-                && !body_has_fn
-                && body_has_assign
-                && change_cutoff.is_none_or(|cutoff| n.get_change_time(ast) > cutoff)
-            {
-                out.push((n, body));
+        fn walk(
+            ast: &closure_rhino::node::Ast,
+            change_cutoff: Option<i32>,
+            n: NodeId,
+            need_assign: bool,
+            out: &mut Vec<(NodeId, NodeId)>,
+        ) -> (bool, bool) {
+            let token = n.get_token(ast);
+            if token == Token::FUNCTION {
+                let fn_name = n.get_first_child(ast).unwrap();
+                let params = fn_name.get_next(ast).unwrap();
+                let body = params.get_next(ast).unwrap();
+                // Default parameter expressions can contain nested leaf functions; they are visited
+                // before `body` enters its function-block scope.
+                walk(ast, change_cutoff, params, false, out);
+                let is_block = body.is_block(ast);
+                let (body_has_fn, body_has_assign) = walk(ast, change_cutoff, body, is_block, out);
+                if is_block
+                    && !body_has_fn
+                    && body_has_assign
+                    && change_cutoff.is_none_or(|cutoff| n.get_change_time(ast) > cutoff)
+                {
+                    out.push((n, body));
+                }
+                return (true, false);
             }
-            return (true, false);
+            let mut has_fn = false;
+            let mut has_assign =
+                need_assign && DeadAssignmentsElimination::is_removable_assign_ast(ast, n);
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                let (cf, ca) = walk(
+                    ast,
+                    change_cutoff,
+                    c,
+                    need_assign && !has_fn && !has_assign,
+                    out,
+                );
+                has_fn |= cf;
+                has_assign |= ca;
+                child = next;
+            }
+            (has_fn, has_assign)
         }
-        let mut has_fn = false;
-        let mut has_assign = Self::is_removable_assign_ast(ast, n);
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            let next = c.get_next(ast);
-            let (cf, ca) = Self::collect_leaf_candidates(ast, change_cutoff, c, out);
-            has_fn |= cf;
-            has_assign |= ca;
-            child = next;
-        }
-        (has_fn, has_assign)
+        walk(ast, change_cutoff, n, false, out)
     }
 
     /// Rust-only (performance divergence): `collect_leaf_candidates` without the change cutoff,
@@ -306,30 +323,46 @@ impl DeadAssignmentsElimination {
         out: &mut Vec<(NodeId, NodeId)>,
         functions: &mut Vec<NodeId>,
     ) -> (bool, bool) {
-        if n.is_function(ast) {
-            functions.push(n);
-            let fn_name = n.get_first_child(ast).unwrap();
-            let params = fn_name.get_next(ast).unwrap();
-            let body = params.get_next(ast).unwrap();
-            Self::collect_unit_leaves(ast, params, out, functions);
-            let (body_has_fn, body_has_assign) =
-                Self::collect_unit_leaves(ast, body, out, functions);
-            if body.is_block(ast) && !body_has_fn && body_has_assign {
-                out.push((n, body));
+        fn walk(
+            ast: &closure_rhino::node::Ast,
+            n: NodeId,
+            need_assign: bool,
+            out: &mut Vec<(NodeId, NodeId)>,
+            functions: &mut Vec<NodeId>,
+        ) -> (bool, bool) {
+            if n.is_function(ast) {
+                functions.push(n);
+                let fn_name = n.get_first_child(ast).unwrap();
+                let params = fn_name.get_next(ast).unwrap();
+                let body = params.get_next(ast).unwrap();
+                walk(ast, params, false, out, functions);
+                let is_block = body.is_block(ast);
+                let (body_has_fn, body_has_assign) = walk(ast, body, is_block, out, functions);
+                if is_block && !body_has_fn && body_has_assign {
+                    out.push((n, body));
+                }
+                return (true, false);
             }
-            return (true, false);
+            let mut has_fn = false;
+            let mut has_assign =
+                need_assign && DeadAssignmentsElimination::is_removable_assign_ast(ast, n);
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                let next = c.get_next(ast);
+                let (cf, ca) = walk(
+                    ast,
+                    c,
+                    need_assign && !has_fn && !has_assign,
+                    out,
+                    functions,
+                );
+                has_fn |= cf;
+                has_assign |= ca;
+                child = next;
+            }
+            (has_fn, has_assign)
         }
-        let mut has_fn = false;
-        let mut has_assign = Self::is_removable_assign_ast(ast, n);
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            let next = c.get_next(ast);
-            let (cf, ca) = Self::collect_unit_leaves(ast, c, out, functions);
-            has_fn |= cf;
-            has_assign |= ca;
-            child = next;
-        }
-        (has_fn, has_assign)
+        walk(ast, n, false, out, functions)
     }
 
     /// Rust-only (performance divergence): returns whether `block` contains any nested `FUNCTION`
@@ -630,11 +663,6 @@ impl DeadAssignmentsElimination {
             Some(CollectedVars::NoMerge) | None => return DaePlan::NeedsSerial,
         };
         let escaped = vars.escaped(convention);
-        let Some(prepared) =
-            PreparedLiveness::from_function_vars(ast, fn_node, &vars, &escaped, true)
-        else {
-            return DaePlan::NeedsSerial;
-        };
         let cfg = ControlFlowAnalysis::compute_cfg_readonly(
             ast,
             can_continue_after_errors,
@@ -642,8 +670,12 @@ impl DeadAssignmentsElimination {
             false,
             true,
         );
-        let borrowed = prepared.run_borrowed(ast, cfg, false);
-        Self::collect_exact_dead_removals(ast, &prepared, &borrowed)
+        let Some(borrowed) =
+            PreparedLiveness::run_for_function_vars(ast, fn_node, &vars, &escaped, cfg, false)
+        else {
+            return DaePlan::NeedsSerial;
+        };
+        Self::collect_exact_dead_removals(ast, &vars, &borrowed)
     }
 
     fn apply_dead_removal(compiler: &mut AbstractCompiler, removal: DeadRemoval) {
@@ -1148,22 +1180,28 @@ impl DeadAssignmentsElimination {
     /// worker threads before dropping `BorrowedLiveness` on the same worker thread.
     fn collect_exact_dead_removals(
         ast: &Ast,
-        prepared: &PreparedLiveness,
+        vars: &FunctionVars,
         liveness: &crate::live_variables_analysis::BorrowedLiveness,
     ) -> DaePlan {
+        let mut name_bits = 0u64;
+        for name in vars.all.keys() {
+            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn collect_in_expr(
             ast: &Ast,
             n: NodeId,
+            parent: NodeId,
             expr_root: NodeId,
-            state: &LinearFlowState<LiveVariableLattice>,
-            prepared: &PreparedLiveness,
+            cfg_node: DiGraphNode,
+            vars: &FunctionVars,
+            name_bits: u64,
             liveness: &crate::live_variables_analysis::BorrowedLiveness,
             inside_assign_or_decl: bool,
             cfg_node_targets: &mut usize,
             out: &mut Vec<DeadRemoval>,
         ) -> Result<(), ()> {
-            let parent = n.get_parent(ast).unwrap();
             let is_decl = NodeUtil::is_name_declaration(ast, Some(parent));
             if NodeUtil::is_assignment_op(ast, n) || n.is_inc(ast) || n.is_dec(ast) || is_decl {
                 if parent.is_const(ast) {
@@ -1176,12 +1214,15 @@ impl DeadAssignmentsElimination {
                 };
                 let rhs = NodeUtil::get_r_value_of_l_value(ast, lhs);
                 if let Some(r) = rhs {
+                    let r_parent = if is_decl { lhs } else { n };
                     collect_in_expr(
                         ast,
                         r,
+                        r_parent,
                         expr_root,
-                        state,
-                        prepared,
+                        cfg_node,
+                        vars,
+                        name_bits,
                         liveness,
                         true,
                         cfg_node_targets,
@@ -1192,9 +1233,11 @@ impl DeadAssignmentsElimination {
                     collect_in_expr(
                         ast,
                         next,
+                        parent,
                         expr_root,
-                        state,
-                        prepared,
+                        cfg_node,
+                        vars,
+                        name_bits,
                         liveness,
                         true,
                         cfg_node_targets,
@@ -1210,11 +1253,14 @@ impl DeadAssignmentsElimination {
                     return Ok(());
                 }
                 let name = lhs.get_string_ref(ast);
-                if !prepared.all_vars().contains_key(name) {
+                if (name_bits & (1u64 << (name.hash_code() as u32 & 63))) == 0 {
                     return Ok(());
                 }
-                let index = prepared.var_index(name);
-                if liveness.ordered_escaped_bits().get(index) {
+                let Some(&idx) = vars.all.get(name) else {
+                    return Ok(());
+                };
+                let index = idx as i32;
+                if liveness.is_ordered_escaped(index) {
                     return Ok(());
                 }
                 let kind = if let Some(r) = rhs
@@ -1223,8 +1269,8 @@ impl DeadAssignmentsElimination {
                     && n.is_assign(ast)
                 {
                     Some(DeadRemovalKind::IdentityAssign)
-                } else if state.get_out().is_live(index)
-                    || (state.get_in().is_live(index)
+                } else if liveness.is_live_out(cfg_node, index)
+                    || (liveness.is_live_in(cfg_node, index)
                         && DeadAssignmentsElimination::is_variable_still_live_within_expression_ast(
                             ast, n, expr_root, name,
                         ))
@@ -1260,33 +1306,39 @@ impl DeadAssignmentsElimination {
                 }
                 return Ok(());
             }
-            let mut c = n.get_first_child(ast);
-            while let Some(cur) = c {
-                if !ControlFlowGraph::is_entering_new_cfg_node(ast, cur) {
-                    collect_in_expr(
-                        ast,
-                        cur,
-                        expr_root,
-                        state,
-                        prepared,
-                        liveness,
-                        inside_assign_or_decl,
-                        cfg_node_targets,
-                        out,
-                    )?;
+            let mut err = false;
+            ControlFlowGraph::any_same_cfg_child(ast, n, |cur| {
+                if collect_in_expr(
+                    ast,
+                    cur,
+                    n,
+                    expr_root,
+                    cfg_node,
+                    vars,
+                    name_bits,
+                    liveness,
+                    inside_assign_or_decl,
+                    cfg_node_targets,
+                    out,
+                )
+                .is_err()
+                {
+                    err = true;
+                    true
+                } else {
+                    false
                 }
-                c = cur.get_next(ast);
-            }
-            Ok(())
+            });
+            if err { Err(()) } else { Ok(()) }
         }
 
         let cfg = liveness.cfg();
         let mut removals = Vec::new();
-        for cfg_node in cfg.get_nodes() {
+        for id in 0..cfg.get_node_count() {
+            let cfg_node = DiGraphNode(id);
             let Some(n) = *cfg_node.get_value(cfg) else {
                 continue;
             };
-            let state = liveness.flow_state(cfg_node);
             let target = match n.get_token(ast) {
                 Token::IF | Token::WHILE | Token::DO => {
                     NodeUtil::get_condition_expression(ast, n).unwrap()
@@ -1307,13 +1359,18 @@ impl DeadAssignmentsElimination {
                 }
                 _ => n,
             };
+            let Some(target_parent) = target.get_parent(ast) else {
+                continue;
+            };
             let mut cfg_node_targets = 0usize;
             if collect_in_expr(
                 ast,
                 target,
+                target_parent,
                 target,
-                state,
-                prepared,
+                cfg_node,
+                vars,
+                name_bits,
                 liveness,
                 false,
                 &mut cfg_node_targets,

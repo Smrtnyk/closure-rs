@@ -17,12 +17,15 @@
 //   src/com/google/javascript/jscomp/graph/CheckPathsBetweenNodes.java.
 
 use super::{
+    adjacency_graph::AdjacencyGraph,
     annotatable::Annotatable,
     annotation::Annotation,
     di_graph::{DiGraph, DiGraphEdge, DiGraphNode},
+    graph::Graph,
     graph_node::GraphNode,
 };
-use std::{any::Any, marker::PhantomData};
+use crate::control_flow_graph::{Branch, ControlFlowGraph};
+use std::{any::Any, hash::Hash, marker::PhantomData};
 macro_rules! sentinel {
     ($name:ident,$java_class:literal) => {
         pub struct $name;
@@ -227,6 +230,144 @@ impl<N, E, NP, EP> CheckPathsBetweenNodes<N, E, NP, EP> {
             e.set_annotation(graph, Some(Box::new(VisitedEdge)));
             let next = e.get_destination(graph);
             if self.check_some_paths_without_back_edges(graph, next, b) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl<T: Clone + Eq + Hash, NP, EP> CheckPathsBetweenNodes<Option<T>, Branch, NP, EP> {
+    /// Rust-only (performance divergence): read-only `all_paths_satisfy_predicate` on
+    /// `ControlFlowGraph` using local byte state arrays instead of pushing/popping boxed
+    /// graph annotations and cloning out-edge vectors on every DFS node.
+    pub(crate) fn all_paths_satisfy_predicate_cfg(&self, graph: &ControlFlowGraph<T>) -> bool
+    where
+        NP: Fn(&Option<T>) -> bool,
+        EP: Fn(&ControlFlowGraph<T>, DiGraphEdge) -> bool,
+    {
+        let mut node_color = vec![0u8; graph.get_node_count()];
+        let mut edge_state = vec![0u8; graph.graph.edge_arena_len()];
+        self.discover_back_edges_cfg(graph, self.start, &mut node_color, &mut edge_state);
+        self.check_all_paths_without_back_edges_cfg(graph, self.start, self.end, &mut edge_state)
+    }
+
+    /// Rust-only (performance divergence): read-only `some_paths_satisfy_predicate` on
+    /// `ControlFlowGraph` using local byte state arrays instead of pushing/popping boxed
+    /// graph annotations and cloning out-edge vectors on every DFS node.
+    pub(crate) fn some_paths_satisfy_predicate_cfg(&self, graph: &ControlFlowGraph<T>) -> bool
+    where
+        NP: Fn(&Option<T>) -> bool,
+        EP: Fn(&ControlFlowGraph<T>, DiGraphEdge) -> bool,
+    {
+        let mut node_color = vec![0u8; graph.get_node_count()];
+        let mut edge_state = vec![0u8; graph.graph.edge_arena_len()];
+        self.discover_back_edges_cfg(graph, self.start, &mut node_color, &mut edge_state);
+        self.check_some_paths_without_back_edges_cfg(graph, self.start, self.end, &mut edge_state)
+    }
+
+    fn discover_back_edges_cfg(
+        &self,
+        graph: &ControlFlowGraph<T>,
+        u: DiGraphNode,
+        node_color: &mut [u8],
+        edge_state: &mut [u8],
+    ) where
+        EP: Fn(&ControlFlowGraph<T>, DiGraphEdge) -> bool,
+    {
+        const WHITE: u8 = 0;
+        const GRAY: u8 = 1;
+        const BLACK: u8 = 2;
+        const BACK_EDGE: u8 = 1;
+        node_color[u.0] = GRAY;
+        for &e in graph.node_out_edges(u) {
+            if !(self.edge_predicate)(graph, e) {
+                continue;
+            }
+            let v = graph.edge_node_b(e);
+            match node_color[v.0] {
+                WHITE => self.discover_back_edges_cfg(graph, v, node_color, edge_state),
+                GRAY => edge_state[e.0] = BACK_EDGE,
+                _ => {}
+            }
+        }
+        node_color[u.0] = BLACK;
+    }
+
+    fn check_all_paths_without_back_edges_cfg(
+        &self,
+        graph: &ControlFlowGraph<T>,
+        a: DiGraphNode,
+        b: DiGraphNode,
+        edge_state: &mut [u8],
+    ) -> bool
+    where
+        NP: Fn(&Option<T>) -> bool,
+        EP: Fn(&ControlFlowGraph<T>, DiGraphEdge) -> bool,
+    {
+        const BACK_EDGE: u8 = 1;
+        const VISITED_EDGE: u8 = 2;
+        if (self.node_predicate)(graph.node_value(a))
+            && (self.inclusive || (a != self.start && a != self.end))
+        {
+            return true;
+        }
+        if a == b {
+            return false;
+        }
+        for &e in graph.node_out_edges(a) {
+            if edge_state[e.0] == VISITED_EDGE {
+                continue;
+            }
+            if !(self.edge_predicate)(graph, e) {
+                continue;
+            }
+            if edge_state[e.0] == BACK_EDGE {
+                continue;
+            }
+            edge_state[e.0] = VISITED_EDGE;
+            let next = graph.edge_node_b(e);
+            if !self.check_all_paths_without_back_edges_cfg(graph, next, b, edge_state) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_some_paths_without_back_edges_cfg(
+        &self,
+        graph: &ControlFlowGraph<T>,
+        a: DiGraphNode,
+        b: DiGraphNode,
+        edge_state: &mut [u8],
+    ) -> bool
+    where
+        NP: Fn(&Option<T>) -> bool,
+        EP: Fn(&ControlFlowGraph<T>, DiGraphEdge) -> bool,
+    {
+        const BACK_EDGE: u8 = 1;
+        const VISITED_EDGE: u8 = 2;
+        if (self.node_predicate)(graph.node_value(a))
+            && (self.inclusive || (a != self.start && a != self.end))
+        {
+            return true;
+        }
+        if a == b {
+            return false;
+        }
+        for &e in graph.node_out_edges(a) {
+            if edge_state[e.0] == VISITED_EDGE {
+                continue;
+            }
+            if !(self.edge_predicate)(graph, e) {
+                continue;
+            }
+            if edge_state[e.0] == BACK_EDGE {
+                continue;
+            }
+            edge_state[e.0] = VISITED_EDGE;
+            let next = graph.edge_node_b(e);
+            if self.check_some_paths_without_back_edges_cfg(graph, next, b, edge_state) {
                 return true;
             }
         }
