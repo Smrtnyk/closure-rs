@@ -42,7 +42,7 @@ use closure_rhino::{
     check_argument, check_state,
     js_string::JsString,
     jscomp_colors::standard_colors,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SideEffectFlags},
     token::Token,
 };
 use std::sync::Arc;
@@ -87,29 +87,90 @@ impl AstAnalyzerContext for TypedAstAnalyzerContext<'_> {
     }
 }
 
-/// The set of builtin constructors that don't have side effects.
-///
-/// TODO(bradfordcsmith): If all of these are annotated `sideefectfree`, can we drop this list?
-const CONSTRUCTORS_WITHOUT_SIDE_EFFECTS: [&str; 6] = [
-    "Array",
-    "Date",
-    "Error",
-    "Object",
-    "RegExp",
-    "XMLHttpRequest",
-];
+#[inline]
+fn is_builtin_function_without_side_effects(name: &JsString) -> bool {
+    let u = name.as_units();
+    if u.is_empty() {
+        return false;
+    }
+    match u[0] as u8 {
+        b'A' => *name == "Array",
+        b'B' => *name == "BigInt" || *name == "Boolean",
+        b'E' => *name == "Error",
+        b'N' => *name == "Number",
+        b'O' => *name == "Object",
+        b'R' => *name == "RegExp",
+        b'S' => *name == "String" || *name == "Symbol",
+        _ => false,
+    }
+}
 
-// A list of built-in object creation or primitive type cast functions that
-// can also be called as constructors but lack side-effects.
-// TODO(johnlenz): consider adding an extern annotation for this.
-const BUILTIN_FUNCTIONS_WITHOUT_SIDEEFFECTS: [&str; 9] = [
-    "Object", "Array", "String", "Number", "BigInt", "Boolean", "RegExp", "Error", "Symbol",
-];
-const REGEXP_METHODS: [&str; 2] = ["test", "exec"];
-const STRING_REGEXP_METHODS: [&str; 4] = ["match", "replace", "search", "split"];
+#[inline]
+fn is_constructor_without_side_effects(name: &JsString) -> bool {
+    let u = name.as_units();
+    if u.is_empty() {
+        return false;
+    }
+    match u[0] as u8 {
+        b'A' => *name == "Array",
+        b'D' => *name == "Date",
+        b'E' => *name == "Error",
+        b'O' => *name == "Object",
+        b'R' => *name == "RegExp",
+        b'X' => *name == "XMLHttpRequest",
+        _ => false,
+    }
+}
 
-fn contains(set: &[&str], name: &JsString) -> bool {
-    set.iter().any(|s| name == *s)
+#[inline]
+fn is_regexp_method(method: &JsString) -> bool {
+    let u = method.as_units();
+    u.len() == 4 && (*method == "test" || *method == "exec")
+}
+
+#[inline]
+fn is_string_regexp_method(method: &JsString) -> bool {
+    let u = method.as_units();
+    if u.is_empty() {
+        return false;
+    }
+    match u[0] as u8 {
+        b'm' => *method == "match",
+        b'r' => *method == "replace",
+        b's' => *method == "search" || *method == "split",
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_pure_math_method(method: &JsString) -> bool {
+    let u = method.as_units();
+    if u.is_empty() {
+        return false;
+    }
+    match u[0] as u8 {
+        b'a' => {
+            *method == "abs"
+                || *method == "acos"
+                || *method == "acosh"
+                || *method == "asin"
+                || *method == "asinh"
+                || *method == "atan"
+                || *method == "atanh"
+                || *method == "atan2"
+        }
+        b'c' => *method == "cbrt" || *method == "ceil" || *method == "cos" || *method == "cosh",
+        b'e' => *method == "exp" || *method == "expm1",
+        b'f' => *method == "floor",
+        b'h' => *method == "hypot",
+        b'l' => *method == "log" || *method == "log10" || *method == "log1p" || *method == "log2",
+        b'm' => *method == "max" || *method == "min",
+        b'p' => *method == "pow",
+        b'r' => *method == "round",
+        b's' => *method == "sign" || *method == "sin" || *method == "sinh" || *method == "sqrt",
+        b't' => *method == "tan" || *method == "tanh" || *method == "trunc",
+        _ => false,
+    }
 }
 
 /// Logic for answering questions about portions of the AST.
@@ -250,11 +311,15 @@ impl AstAnalyzer {
             call_node.to_string(ast)
         );
 
-        if call_node.is_no_side_effects_call(ast) {
+        // Rust-only (performance divergence): read `SIDE_EFFECT_FLAGS` once instead of up to
+        // three separate property lookups (`is_no_side_effects_call`,
+        // `is_only_modifies_arguments_call`, `is_only_modifies_this_call`).
+        let se_flags = call_node.get_side_effect_flags(ast);
+        if se_flags == SideEffectFlags::NO_SIDE_EFFECTS {
             return false;
         }
 
-        if call_node.is_only_modifies_arguments_call(ast)
+        if (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS) == SideEffectFlags::NO_SIDE_EFFECTS
             && NodeUtil::all_args_unescaped_local(ast, call_node)
         {
             return false;
@@ -264,78 +329,72 @@ impl AstAnalyzer {
 
         // Built-in functions with no side effects.
         if callee.is_name(ast) {
-            let name = callee.get_string(ast);
             if self.assume_known_builtins_are_pure
-                && contains(&BUILTIN_FUNCTIONS_WITHOUT_SIDEEFFECTS, &name)
+                && is_builtin_function_without_side_effects(callee.get_string_ref(ast))
             {
                 return false;
             }
         } else if callee.is_get_prop(ast) || callee.is_opt_chain_get_prop(ast) {
-            let method = callee.get_string(ast);
-            if self.assume_known_builtins_are_pure
-                && (if method == "valueOf" {
+            let receiver = callee.get_first_child(ast).unwrap();
+            if self.assume_known_builtins_are_pure {
+                let method = callee.get_string_ref(ast);
+                if if *method == "valueOf" {
                     call_node.has_one_child(ast)
                 } else {
-                    method == "toString"
+                    *method == "toString"
                         && (call_node.has_one_child(ast) || call_node.has_two_children(ast))
-                })
-            {
-                return false;
-            }
-
-            if call_node.is_only_modifies_this_call(ast)
-                && NodeUtil::evaluates_to_local_value(ast, callee.get_first_child(ast).unwrap())
-            {
-                return false;
-            }
-
-            // Many common Math functions have no side-effects.
-            // TODO(nicksantos): This is a terrible terrible hack, until
-            // I create a definitionProvider that understands namespacing.
-            if self.assume_known_builtins_are_pure
-                && callee.get_first_child(ast).unwrap().is_name(ast)
-                && callee.is_qualified_name(ast)
-                && callee.get_first_child(ast).unwrap().get_string_ref(ast) == "Math"
-            {
-                match method.to_string_lossy().as_str() {
-                    "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "atan2"
-                    | "cbrt" | "ceil" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "hypot"
-                    | "log" | "log10" | "log1p" | "log2" | "max" | "min" | "pow" | "round"
-                    | "sign" | "sin" | "sinh" | "sqrt" | "tan" | "tanh" | "trunc" => {
-                        return false;
-                    }
-                    "random" => {
-                        // no parameters
-                        return !call_node.has_one_child(ast);
-                    }
-                    _ => {
-                        // Unknown Math.* function, so fall out of this switch statement.
-                    }
+                } {
+                    return false;
                 }
             }
 
-            if !self.has_regexp_global_references && self.assume_known_builtins_are_pure {
-                let receiver = callee.get_first_child(ast).unwrap();
-                if receiver.is_reg_exp(ast) && contains(&REGEXP_METHODS, &method) {
-                    return false;
-                } else if self.is_typed_as_string(cx, receiver) {
-                    let ast = cx.get_ast();
-                    // Unlike regexs, string methods don't need to be hosted on a string literal
-                    // to avoid leaking mutating global state changes, it is just necessary that
-                    // the regex object can't be referenced.
-                    let param = callee.get_next(ast);
-                    if let Some(param) = param {
-                        if param.is_string_lit(ast) {
-                            if contains(&STRING_REGEXP_METHODS, &method) {
+            if (se_flags & !SideEffectFlags::MUTATES_THIS) == SideEffectFlags::NO_SIDE_EFFECTS
+                && NodeUtil::evaluates_to_local_value(ast, receiver)
+            {
+                return false;
+            }
+
+            if self.assume_known_builtins_are_pure {
+                let method = callee.get_string_ref(ast);
+                // Many common Math functions have no side-effects.
+                // TODO(nicksantos): This is a terrible terrible hack, until
+                // I create a definitionProvider that understands namespacing.
+                if receiver.is_name(ast)
+                    && callee.is_qualified_name(ast)
+                    && receiver.get_string_ref(ast) == "Math"
+                {
+                    if is_pure_math_method(method) {
+                        return false;
+                    }
+                    if *method == "random" {
+                        // no parameters
+                        return !call_node.has_one_child(ast);
+                    }
+                }
+
+                if !self.has_regexp_global_references {
+                    if receiver.is_reg_exp(ast) && is_regexp_method(method) {
+                        return false;
+                    }
+                    // Rust-only (performance divergence): pre-check method name and parameter
+                    // token before calling `is_typed_as_string`, avoiding type/color checks on
+                    // ordinary method calls and avoiding cloning `method`.
+                    let is_replace = *method == "replace";
+                    if (is_replace || is_string_regexp_method(method))
+                        && let Some(param) = callee.get_next(ast)
+                    {
+                        let param_is_str = param.is_string_lit(ast);
+                        let param_is_re = !param_is_str && param.is_reg_exp(ast);
+                        if (param_is_str || param_is_re) && self.is_typed_as_string(cx, receiver) {
+                            let ast = cx.get_ast();
+                            if param_is_str {
                                 return false;
                             }
-                        } else if param.is_reg_exp(ast) {
-                            if method == "replace" {
+                            if is_replace {
                                 // Assume anything but a string constant has side-effects
                                 return !param.get_next(ast).unwrap().is_string_lit(ast);
-                            } else if contains(&STRING_REGEXP_METHODS, &method) {
-                                return false;
                             }
+                            return false;
                         }
                     }
                 }
@@ -383,7 +442,6 @@ impl AstAnalyzer {
         check_for_new_objects: bool,
     ) -> bool {
         let ast = cx.get_ast();
-        let parent = n.get_parent(ast);
         // Rather than id which ops may have side effects, id the ones
         // that we know to be safe
         match n.get_token(ast) {
@@ -403,10 +461,37 @@ impl AstAnalyzer {
             | Token::CONST
             | Token::EXPORT
             // import() expressions have side effects
-            | Token::DYNAMIC_IMPORT => true,
+            | Token::DYNAMIC_IMPORT
+            // Rust-only (performance divergence): common always-side-effectful tokens handled
+            // directly in the jump table instead of falling through to `_`.
+            | Token::INC
+            | Token::DEC
+            | Token::DELPROP
+            | Token::RETURN
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::FOR
+            | Token::WHILE
+            | Token::DO
+            | Token::WITH
+            | Token::LABEL
+            | Token::DEBUGGER => true,
 
-            // The super keyword is a noop on its own.
-            Token::SUPER => false,
+            // The super keyword is a noop on its own; childless literals and member defs have no
+            // side effects either (Rust-only: skip `check_for_change_state_in_children` on leaves).
+            Token::SUPER
+            | Token::NUMBER
+            | Token::BIGINT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::STRINGLIT
+            | Token::EMPTY
+            | Token::TEMPLATELIT_STRING
+            | Token::GETTER_DEF
+            | Token::SETTER_DEF
+            | Token::MEMBER_FUNCTION_DEF => false,
 
             Token::OBJECTLIT | Token::ARRAYLIT | Token::REGEXP => {
                 check_for_new_objects
@@ -434,13 +519,8 @@ impl AstAnalyzer {
                 check_for_new_objects || NodeUtil::is_function_declaration(ast, n)
             }
 
-            Token::GETTER_DEF | Token::SETTER_DEF | Token::MEMBER_FUNCTION_DEF => {
-                // simply defining a member function, getter, or setter has no side effects
-                false
-            }
-
             Token::COMPUTED_PROP => {
-                let parent = parent.unwrap();
+                let parent = n.get_parent(ast).unwrap();
                 match parent.get_token(ast) {
                     Token::CLASS_MEMBERS => {
                         // This is a computed method.
@@ -522,69 +602,98 @@ impl AstAnalyzer {
             // a default doesn't itself create a side-effect. Therefore, we prefer to defer the
             // decision.
             | Token::DEFAULT_VALUE
-            | Token::NUMBER
-            | Token::BIGINT
             | Token::OR
             | Token::COALESCE
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::STRINGLIT
             | Token::SWITCH
             | Token::TEMPLATELIT_SUB
             | Token::TRY
-            | Token::EMPTY
             | Token::TEMPLATELIT
-            | Token::TEMPLATELIT_STRING => {
+            // Since we can't see what property is accessed we cannot tell whether
+            // obj[someProp]/obj?.[someProp] will trigger a getter or setter, and thus could have
+            // side effects. We will assume it does not.
+            | Token::GETELEM
+            | Token::OPTCHAIN_GETELEM
+            // Simple operators (`NodeUtil::is_simple_operator_type`), dispatched in one jump table.
+            | Token::ADD
+            | Token::BITAND
+            | Token::BITNOT
+            | Token::BITOR
+            | Token::BITXOR
+            | Token::COMMA
+            | Token::DIV
+            | Token::EQ
+            | Token::EXPONENT
+            | Token::GE
+            | Token::GT
+            | Token::IN
+            | Token::INSTANCEOF
+            | Token::LE
+            | Token::LSH
+            | Token::LT
+            | Token::MOD
+            | Token::MUL
+            | Token::NE
+            | Token::NOT
+            | Token::RSH
+            | Token::SHEQ
+            | Token::SHNE
+            | Token::SUB
+            | Token::TYPEOF
+            | Token::VOID
+            | Token::POS
+            | Token::NEG
+            | Token::URSH => {
                 self.check_for_change_state_in_children(cx, n, check_for_new_objects)
             }
 
             Token::STRING_KEY => {
-                let parent = parent.unwrap();
+                let parent = n.get_parent(ast).unwrap();
                 if parent.is_object_pattern(ast) {
                     // This STRING_KEY names a property being read from.
                     // Assumption: GETELEM (via a COMPUTED_PROP) never triggers a getter or setter.
-                    if self.get_property_kind(&n.get_string(ast)).has_getter() {
-                        return true;
-                    } else if parent.get_last_child(ast).unwrap().is_object_rest(ast) {
-                        // Due to language syntax, only the last child can be an OBJECT_REST.
-                        // `({ thisKey: target, ...rest} = something())`
-                        // The presence of `thisKey` affects what properties get put into `rest`.
+                    if (!self.assume_getters_are_pure
+                        && self.get_property_kind(n.get_string_ref(ast)).has_getter())
+                        || parent.get_last_child(ast).unwrap().is_object_rest(ast)
+                    {
                         return true;
                     }
                 }
                 self.check_for_change_state_in_children(cx, n, check_for_new_objects)
             }
 
-            // Since we can't see what property is accessed we cannot tell whether
-            // obj[someProp]/obj?.[someProp] will
-            // trigger a getter or setter, and thus could have side effects.
-            // We will assume it does not. This introduces some risk of code breakage, but the code
-            // size cost of assuming all GETELEM/OPTCHAIN_GETELEM nodes have side effects is
-            // completely unacceptable.
-            Token::GETELEM | Token::OPTCHAIN_GETELEM => {
-                self.check_for_change_state_in_children(cx, n, check_for_new_objects)
-            }
-
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
                 // TODO(b/135640150): Use the parent nodes to determine whether this is a get or set.
-                self.get_property_kind(&n.get_string(ast)).has_getter_or_setter()
+                (!self.assume_getters_are_pure
+                    && self
+                        .get_property_kind(n.get_string_ref(ast))
+                        .has_getter_or_setter())
                     || self.check_for_change_state_in_children(cx, n, check_for_new_objects)
             }
-            _ => {
-                if NodeUtil::is_simple_operator(ast, n) {
-                    return self.check_for_change_state_in_children(cx, n, check_for_new_objects);
-                }
-                if NodeUtil::is_assignment_op(ast, n) {
-                    return self.check_assignment_for_change_state(cx, n, check_for_new_objects);
-                }
-                true
+
+            Token::ASSIGN
+            | Token::ASSIGN_BITOR
+            | Token::ASSIGN_BITXOR
+            | Token::ASSIGN_BITAND
+            | Token::ASSIGN_LSH
+            | Token::ASSIGN_RSH
+            | Token::ASSIGN_URSH
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::ASSIGN_MUL
+            | Token::ASSIGN_EXPONENT
+            | Token::ASSIGN_DIV
+            | Token::ASSIGN_MOD
+            | Token::ASSIGN_OR
+            | Token::ASSIGN_AND
+            | Token::ASSIGN_COALESCE => {
+                self.check_assignment_for_change_state(cx, n, check_for_new_objects)
             }
+            _ => true,
         }
     }
 
     // port: AstAnalyzer#checkForChangeStateInChildren
+    #[inline]
     fn check_for_change_state_in_children<C: AstAnalyzerContext + ?Sized>(
         &self,
         cx: &mut C,
@@ -609,49 +718,50 @@ impl AstAnalyzer {
         assign_op: NodeId,
         check_for_new_objects: bool,
     ) -> bool {
-        let assign_target = assign_op.get_first_child(cx.get_ast()).unwrap();
+        let ast = cx.get_ast();
+        let assign_target = assign_op.get_first_child(ast).unwrap();
 
-        if assign_target.is_name(cx.get_ast()) {
+        if assign_target.is_name(ast) {
             return true;
         }
 
-        let assign_value = assign_op.get_last_child(cx.get_ast()).unwrap();
         // Assignments will have side effects if
         // a) The RHS has side effects, or
         // b) The LHS has side effects, or
         // c) A name on the LHS will exist beyond the life of this statement.
-        if self.check_for_state_change_helper(cx, assign_target, check_for_new_objects)
-            || self.check_for_state_change_helper(cx, assign_value, check_for_new_objects)
-        {
-            return true;
-        }
-
-        let ast = cx.get_ast();
-        if !NodeUtil::is_normal_get(ast, assign_target) {
+        // Rust-only (performance divergence): check (c) first so non-local targets like
+        // `this.p = expr` or `obj.p = expr` return `true` in O(1) without walking `assign_value`.
+        let target_escapes = if !NodeUtil::is_normal_get(ast, assign_target) {
             // TODO(johnlenz): remove this code and make this an exception. This
             // is here only for legacy reasons, the AST is not valid but
             // preserve existing behavior.
-            return !NodeUtil::is_literal_value(ast, assign_target, true);
-        }
-        // If the object being assigned to is a local object, don't
-        // consider this a side-effect as it can't be referenced
-        // elsewhere.  Don't do this recursively as the property might
-        // be an alias of another object, unlike a literal below.
-        let mut current = assign_target.get_first_child(ast).unwrap();
-        if NodeUtil::evaluates_to_local_value(ast, current) {
-            return false;
+            !NodeUtil::is_literal_value(ast, assign_target, true)
+        } else {
+            // If the object being assigned to is a local object, don't
+            // consider this a side-effect as it can't be referenced
+            // elsewhere. Don't do this recursively as the property might
+            // be an alias of another object, unlike a literal below.
+            let mut current = assign_target.get_first_child(ast).unwrap();
+            if NodeUtil::evaluates_to_local_value(ast, current) {
+                false
+            } else {
+                // A literal value as defined by "isLiteralValue" is guaranteed
+                // not to be an alias, or any components which are aliases of
+                // other objects. If the root object is a literal don't consider
+                // this a side-effect.
+                while NodeUtil::is_normal_get(ast, current) {
+                    current = current.get_first_child(ast).unwrap();
+                }
+                !NodeUtil::is_literal_value(ast, current, true)
+            }
+        };
+        if target_escapes {
+            return true;
         }
 
-        // A literal value as defined by "isLiteralValue" is guaranteed
-        // not to be an alias, or any components which are aliases of
-        // other objects.
-        // If the root object is a literal don't consider this a
-        // side-effect.
-        while NodeUtil::is_normal_get(ast, current) {
-            current = current.get_first_child(ast).unwrap();
-        }
-
-        !NodeUtil::is_literal_value(ast, current, true)
+        let assign_value = assign_op.get_last_child(ast).unwrap();
+        self.check_for_state_change_helper(cx, assign_target, check_for_new_objects)
+            || self.check_for_state_change_helper(cx, assign_value, check_for_new_objects)
     }
 
     /// Do calls to this constructor have side effects?
@@ -663,7 +773,8 @@ impl AstAnalyzer {
             new_node.get_token(ast)
         );
 
-        if new_node.is_no_side_effects_call(ast) {
+        let se_flags = new_node.get_side_effect_flags(ast);
+        if se_flags == SideEffectFlags::NO_SIDE_EFFECTS {
             return false;
         }
 
@@ -672,19 +783,16 @@ impl AstAnalyzer {
         // the calling scope.
         // TODO(bradfordcsmith): It would be good to rename allArgsUnescapedLocal() to something
         // that makes this clearer.
-        if new_node.is_only_modifies_arguments_call(ast)
+        if (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS) == SideEffectFlags::NO_SIDE_EFFECTS
             && NodeUtil::all_args_unescaped_local(ast, new_node)
         {
             return false;
         }
 
         let name_node = new_node.get_first_child(ast).unwrap();
-        !name_node.is_name(ast)
-            || !self.assume_known_builtins_are_pure
-            || !contains(
-                &CONSTRUCTORS_WITHOUT_SIDE_EFFECTS,
-                &name_node.get_string(ast),
-            )
+        !self.assume_known_builtins_are_pure
+            || !name_node.is_name(ast)
+            || !is_constructor_without_side_effects(name_node.get_string_ref(ast))
     }
 
     /// Returns true if the current node's type implies side effects.
@@ -698,22 +806,36 @@ impl AstAnalyzer {
         n: NodeId,
     ) -> bool {
         let ast = cx.get_ast();
-        if NodeUtil::is_assignment_op(ast, n) {
-            return true;
-        }
-
         match n.get_token(ast) {
-            Token::DELPROP
+            Token::ASSIGN
+            | Token::ASSIGN_BITOR
+            | Token::ASSIGN_BITXOR
+            | Token::ASSIGN_BITAND
+            | Token::ASSIGN_LSH
+            | Token::ASSIGN_RSH
+            | Token::ASSIGN_URSH
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::ASSIGN_MUL
+            | Token::ASSIGN_EXPONENT
+            | Token::ASSIGN_DIV
+            | Token::ASSIGN_MOD
+            | Token::ASSIGN_OR
+            | Token::ASSIGN_AND
+            | Token::ASSIGN_COALESCE
+            | Token::DELPROP
             | Token::DEC
             | Token::INC
             | Token::YIELD
             | Token::THROW
             | Token::AWAIT
-            | Token::DYNAMIC_IMPORT => true,
-            Token::FOR_IN // assigns to a loop LHS
+            | Token::DYNAMIC_IMPORT
+            | Token::FOR_IN // assigns to a loop LHS
             | Token::FOR_OF // assigns to a loop LHS, runs an iterator
             | Token::FOR_AWAIT_OF // assigns to a loop LHS, runs an iterator, async operations
-            => true,
+            // A destructuring declaration statement or assignment. Technically these might contain
+            // no lvalues but that case is rare enough to be ignored.
+            | Token::DESTRUCTURING_LHS => true,
             Token::OPTCHAIN_CALL | Token::CALL | Token::TAGGED_TEMPLATELIT => {
                 self.function_call_has_side_effects(cx, n)
             }
@@ -722,21 +844,20 @@ impl AstAnalyzer {
             // A variable definition that assigns a value.
             // TODO(b/129564961): Consider EXPORT declarations.
             Token::NAME => n.has_children(ast),
-            // A destructuring declaration statement or assignment. Technically these might contain
-            // no lvalues but that case is rare enough to be ignored.
-            Token::DESTRUCTURING_LHS => true,
 
             // Object-rest and object-spread may trigger a getter.
             Token::OBJECT_REST | Token::OBJECT_SPREAD => !self.assume_getters_are_pure,
             Token::ITER_REST | Token::ITER_SPREAD => NodeUtil::iterates_impure_iterable(ast, n),
             Token::STRING_KEY => {
-                if n.get_parent(ast).unwrap().is_object_pattern(ast) {
-                    return self.get_property_kind(&n.get_string(ast)).has_getter();
-                }
-                false
+                !self.assume_getters_are_pure
+                    && n.get_parent(ast).unwrap().is_object_pattern(ast)
+                    && self.get_property_kind(n.get_string_ref(ast)).has_getter()
             }
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                self.get_property_kind(&n.get_string(ast)).has_getter_or_setter()
+                !self.assume_getters_are_pure
+                    && self
+                        .get_property_kind(n.get_string_ref(ast))
+                        .has_getter_or_setter()
             }
             _ => false,
         }

@@ -33,14 +33,14 @@ use crate::{
         run_scoped_indexed,
     },
     platform::Platform,
-    syntactic_scope_cache::SyntacticScopeCache,
+    syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
 };
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
 use closure_rhino::{
     fast_hash::LookupMap,
     js_string::JsString,
     jscomp_base::Tri,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SideEffectFlags},
     token::Token,
 };
 use std::{
@@ -166,6 +166,7 @@ impl CompilerPass for PeepholeOptimizationsPass {
             let mut walker = PeepWalker {
                 candidates: self.candidates.as_deref(),
                 peephole_optimizations: &mut self.peephole_optimizations,
+                normalized: compiler.get_life_cycle_stage().is_normalized(),
                 has_pending_features: false,
                 last_script: None,
                 last_node: None,
@@ -174,9 +175,9 @@ impl CompilerPass for PeepholeOptimizationsPass {
             let result = catch_unwind(AssertUnwindSafe(|| match &changed_scope_nodes {
                 None => {
                     if walker.fixpoint.active {
-                        walker.traverse_full::<true>(compiler, root, None, false);
+                        walker.traverse_full::<true>(compiler, root, None, false, false);
                     } else {
-                        walker.traverse_full::<false>(compiler, root, None, false);
+                        walker.traverse_full::<false>(compiler, root, None, false, false);
                     }
                     walker.flush_features(compiler, None);
                 }
@@ -185,11 +186,11 @@ impl CompilerPass for PeepholeOptimizationsPass {
                         let script = find_enclosing_script(compiler, scope_node);
                         if walker.fixpoint.active {
                             walker.traverse_scope_root::<true>(
-                                compiler, scope_node, scope_node, script, false,
+                                compiler, scope_node, scope_node, script, false, false,
                             );
                         } else {
                             walker.traverse_scope_root::<false>(
-                                compiler, scope_node, scope_node, script, false,
+                                compiler, scope_node, scope_node, script, false, false,
                             );
                         }
                         walker.flush_features(compiler, script);
@@ -250,6 +251,10 @@ struct CandidateRules {
     expr_result_comma: u16,
     var_always: u16,
     var_destructuring: u16,
+    return_always: u16,
+    return_min_cond: u16,
+    throw_always: u16,
+    throw_min_cond: u16,
 }
 
 impl CandidateRules {
@@ -279,6 +284,10 @@ impl CandidateRules {
             expr_result_comma: 0,
             var_always: 0,
             var_destructuring: 0,
+            return_always: 0,
+            return_min_cond: 0,
+            throw_always: 0,
+            throw_min_cond: 0,
         });
         for (index, optimization) in optimizations.iter().enumerate() {
             let bit = 1 << index;
@@ -327,6 +336,14 @@ impl CandidateRules {
                                 CLASS_REMOVE_DEAD_CODE => rules.var_destructuring |= bit,
                                 _ => rules.var_always |= bit,
                             },
+                            Token::RETURN => match class_name {
+                                CLASS_MINIMIZE_CONDITIONS => rules.return_min_cond |= bit,
+                                _ => rules.return_always |= bit,
+                            },
+                            Token::THROW => match class_name {
+                                CLASS_MINIMIZE_CONDITIONS => rules.throw_min_cond |= bit,
+                                _ => rules.throw_always |= bit,
+                            },
                             _ => {}
                         }
                     }
@@ -340,6 +357,8 @@ impl CandidateRules {
                     rules.assign_always |= bit;
                     rules.expr_result_always |= bit;
                     rules.var_always |= bit;
+                    rules.return_always |= bit;
+                    rules.throw_always |= bit;
                 }
             }
         }
@@ -353,11 +372,12 @@ impl CandidateRules {
     }
 
     #[inline]
-    fn mask_for_node(&self, ast: &Ast, n: NodeId, token: Token) -> u16 {
+    fn mask_for_node(&self, ast: &Ast, n: NodeId, token: Token, normalized: bool) -> u16 {
         match token {
             Token::NAME => {
                 let mut mask = self.name_always;
-                if self.name_undefined != 0
+                if normalized
+                    && self.name_undefined != 0
                     && n.string_payload(ast).is_some_and(|s| s == "undefined")
                 {
                     mask |= self.name_undefined;
@@ -366,12 +386,13 @@ impl CandidateRules {
             }
             Token::GETPROP => {
                 let mut mask = self.getprop_always;
-                if (self.getprop_window | self.getprop_literal) != 0
+                let check_window = normalized && self.getprop_window != 0;
+                if (check_window || self.getprop_literal != 0)
                     && let Some(left) = n.get_first_child(ast)
                 {
                     match left.get_token(ast) {
                         Token::NAME
-                            if self.getprop_window != 0
+                            if check_window
                                 && left.string_payload(ast).is_some_and(|s| s == "window") =>
                         {
                             mask |= self.getprop_window;
@@ -438,7 +459,8 @@ impl CandidateRules {
                     && let Some(left) = n.get_first_child(ast)
                     && let Some(right) = left.get_next(ast)
                 {
-                    if self.assign_fold_late != 0 && is_foldable_assign_rhs(right.get_token(ast)) {
+                    if self.assign_fold_late != 0 && is_foldable_assign_candidate(ast, left, right)
+                    {
                         mask |= self.assign_fold_late;
                     }
                     if self.assign_remove_dead != 0 && is_dead_assign_candidate(ast, left, right) {
@@ -463,6 +485,20 @@ impl CandidateRules {
                         .is_some_and(|c| c.is_destructuring_lhs(ast))
                 {
                     mask |= self.var_destructuring;
+                }
+                mask
+            }
+            Token::RETURN => {
+                let mut mask = self.return_always;
+                if self.return_min_cond != 0 && (normalized || !n.has_children(ast)) {
+                    mask |= self.return_min_cond;
+                }
+                mask
+            }
+            Token::THROW => {
+                let mut mask = self.throw_always;
+                if self.throw_min_cond != 0 && normalized {
+                    mask |= self.throw_min_cond;
                 }
                 mask
             }
@@ -500,6 +536,26 @@ static FIXPOINT_STATS: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("CLOSURE_RS_PEEPHOLE_FIXPOINT_STATS").is_ok_and(|value| value != "0")
 });
 
+/// Rust-only (performance divergence): `CLOSURE_RS_PEEPHOLE_FN_BODY_SKIP=off` disables recording
+/// and skipping whole `FUNCTION` body `BLOCK`s in `PeepholeFixpoint` and parallel prescreening;
+/// `=verify` takes the same decisions as the default and verifies every skipped function body
+/// changes nothing when traversed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnBodySkipMode {
+    Off,
+    On,
+    Verify,
+}
+
+static FN_BODY_SKIP_MODE: LazyLock<FnBodySkipMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_PEEPHOLE_FN_BODY_SKIP").as_deref() {
+            Ok("off") => FnBodySkipMode::Off,
+            Ok("verify") => FnBodySkipMode::Verify,
+            _ => FnBodySkipMode::On,
+        },
+    );
+
 /// Rust-only (performance divergence): Java traverses every changed function again in each round
 /// of the pass's fixed point loop and in each run of the pass, although most of its statements are
 /// as they were when the last traversal changed nothing in them. A traversal records each
@@ -531,6 +587,10 @@ pub(crate) struct PeepholeFixpoint {
     /// path of `peephole_normalized_reads`, plus `MARK_REVISIT` when the statement itself has a
     /// token of `fixpoint_context_tokens` (no node below it has).
     marks: StatementTable<u32>,
+    /// Rust-only (performance divergence): `DeepFunctionStamp` captured when a clean `FUNCTION`
+    /// body `BLOCK` was marked, allowing parallel prescreen workers to verify in O(1) that an
+    /// already-marked function body is still unchanged without re-scanning its statements.
+    fn_body_stamps: LookupMap<NodeId, DeepFunctionStamp>,
     clocks: Vec<FixpointClock>,
     contexts: Vec<FixpointContext>,
 }
@@ -875,9 +935,18 @@ impl FixpointRules {
     }
 }
 
-/// The state at the start of the visit of a statement: change stamp, errors reported, sensitive
-/// tokens met, `peephole_normalized_reads`, late-only triggers met.
-type FixpointBefore = (i32, u64, u64, u64, u64);
+/// The state at the start of the visit of a statement (or function body `BLOCK`): change stamp,
+/// errors reported, sensitive tokens met, nested functions met, `peephole_normalized_reads`,
+/// late-only triggers met.
+#[derive(Clone, Copy)]
+struct FixpointBefore {
+    change_stamp: i32,
+    reports_made: u64,
+    sensitive_met: u64,
+    nested_fn_met: u64,
+    normalized_reads: u64,
+    late_triggers_met: u64,
+}
 
 /// What a traversal does with a node, for `PeepholeFixpoint`.
 #[derive(Clone, Copy)]
@@ -911,11 +980,19 @@ struct FixpointRun {
     sensitive: [u8; 256],
     script_features: Vec<Feature>,
     verify: bool,
+    /// Rust-only (performance divergence): whether clean `FUNCTION` body `BLOCK`s are recorded
+    /// and skipped in `PeepholeFixpoint` and parallel prescreening.
+    fn_body_skip: bool,
+    /// `CLOSURE_RS_PEEPHOLE_FN_BODY_SKIP=verify`: traverse skipped function bodies and panic if
+    /// any change occurs.
+    verify_fn_body: bool,
     /// Above zero while a skipped statement is traversed for `verify`: nothing is decided or
     /// recorded then.
     verifying: u32,
     /// How many tokens of `sensitive` the traversal met.
     sensitive_met: u64,
+    /// How many nested `Token::FUNCTION` scopes the traversal met.
+    nested_fn_met: u64,
     /// How many `late`-only triggers the traversal met (used when `track_late_clean` is true).
     late_triggers_met: u64,
     /// A script and its `features`, while known.
@@ -939,8 +1016,11 @@ impl Default for FixpointRun {
             sensitive: [0; 256],
             script_features: Vec::new(),
             verify: false,
+            fn_body_skip: false,
+            verify_fn_body: false,
             verifying: 0,
             sensitive_met: 0,
+            nested_fn_met: 0,
             late_triggers_met: 0,
             features_of: None,
             checked: 0,
@@ -966,7 +1046,9 @@ impl FixpointRun {
         compiler.statement_side_effects.begin(
             analyzer,
             resets,
-            *FIXPOINT_MODE == FixpointMode::Verify || *PRESCREEN_MODE == PrescreenMode::Verify,
+            *FIXPOINT_MODE == FixpointMode::Verify
+                || *PRESCREEN_MODE == PrescreenMode::Verify
+                || *FN_BODY_SKIP_MODE == FnBodySkipMode::Verify,
         );
         let options = compiler.get_options();
         let context = FixpointContext {
@@ -1017,8 +1099,11 @@ impl FixpointRun {
             sensitive: rules.sensitive,
             script_features: rules.script_features.clone(),
             verify: *FIXPOINT_MODE == FixpointMode::Verify,
+            fn_body_skip: *FN_BODY_SKIP_MODE != FnBodySkipMode::Off,
+            verify_fn_body: *FN_BODY_SKIP_MODE == FnBodySkipMode::Verify,
             verifying: 0,
             sensitive_met: 0,
+            nested_fn_met: 0,
             late_triggers_met: 0,
             features_of: None,
             checked: 0,
@@ -1081,6 +1166,7 @@ impl FixpointRun {
 
     /// `PeepWalker::traverse_scope_root` reaches the node `n` with `token`.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn enter(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -1088,6 +1174,7 @@ impl FixpointRun {
         token: Token,
         script: Option<NodeId>,
         in_block: bool,
+        is_fn_body: bool,
         pending_features: bool,
     ) -> FixpointEntry {
         if !in_block || self.verifying != 0 {
@@ -1097,7 +1184,7 @@ impl FixpointRun {
         if !pending_features && self.holds(compiler, n, script) {
             self.skipped += 1;
             let mark = self.mark(n);
-            let revisit = mark & MARK_REVISIT != 0;
+            let revisit = !is_fn_body && mark & MARK_REVISIT != 0;
             if revisit {
                 // For the statement around this one.
                 self.note_token(token);
@@ -1107,7 +1194,7 @@ impl FixpointRun {
                 // late-clean either.
                 self.late_triggers_met += 1;
             }
-            if !self.verify {
+            if !self.verify && !(is_fn_body && self.verify_fn_body) {
                 return if revisit {
                     FixpointEntry::Revisit
                 } else {
@@ -1127,25 +1214,31 @@ impl FixpointRun {
     #[inline]
     fn note_token(&mut self, token: Token) {
         self.sensitive_met += u64::from(self.sensitive[token as usize & 0xff]);
+        self.nested_fn_met += u64::from(token == Token::FUNCTION);
     }
 
     #[inline]
     fn note_node(&mut self, ast: &Ast, n: NodeId, token: Token) {
         self.sensitive_met += u64::from(self.sensitive[token as usize & 0xff]);
-        if self.track_late_clean && node_has_late_only_trigger(ast, n, token) {
+        self.nested_fn_met += u64::from(token == Token::FUNCTION);
+        if self.track_late_clean
+            && LATE_TRIGGER_TOKEN_TABLE[token as usize & 0xff] != 0
+            && node_has_late_only_trigger(ast, n, token)
+        {
             self.late_triggers_met += 1;
         }
     }
 
     #[inline]
     fn before(&self, compiler: &mut AbstractCompiler) -> FixpointBefore {
-        (
-            compiler.get_change_tracker().get_change_stamp(),
-            compiler.reports_made(),
-            self.sensitive_met,
-            compiler.peephole_normalized_reads,
-            self.late_triggers_met,
-        )
+        FixpointBefore {
+            change_stamp: compiler.get_change_tracker().get_change_stamp(),
+            reports_made: compiler.reports_made(),
+            sensitive_met: self.sensitive_met,
+            nested_fn_met: self.nested_fn_met,
+            normalized_reads: compiler.peephole_normalized_reads,
+            late_triggers_met: self.late_triggers_met,
+        }
     }
 
     /// Of the features of `script` the optimizations read, which it has (bit `i` for
@@ -1214,7 +1307,7 @@ impl FixpointRun {
             )
     }
 
-    /// Records whether the visit of the statement `n` changed nothing.
+    /// Records whether the visit of the statement (or function body `BLOCK`) `n` changed nothing.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn record(
@@ -1226,6 +1319,7 @@ impl FixpointRun {
         transferable: bool,
         revisit: bool,
         late_clean: bool,
+        is_fn_body: bool,
     ) {
         let mark = if unchanged {
             self.recorded += 1;
@@ -1240,6 +1334,10 @@ impl FixpointRun {
             };
             if self.records.clocks.last() != Some(&clock) {
                 self.records.clocks.push(clock);
+            }
+            if is_fn_body {
+                let stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(n);
+                self.records.fn_body_stamps.insert(n, stamp);
             }
             self.records.clocks.len() as u32
                 | if transferable { MARK_TRANSFERABLE } else { 0 }
@@ -1268,15 +1366,19 @@ impl FixpointRun {
             n,
             (clock.round, clock.flag_round, self.resets),
         );
-        if after.0 != before.0 || after.1 != before.1 || pending_features || !tree_unchanged {
+        if after.change_stamp != before.change_stamp
+            || after.reports_made != before.reports_made
+            || pending_features
+            || !tree_unchanged
+        {
             panic!(
                 "CLOSURE_RS_PEEPHOLE_FIXPOINT=verify: a skipped statement changed when traversed: \
                  change stamp {} -> {}, errors reported {} -> {}, features pending {}, tree \
                  unchanged since the record {}, statement {}",
-                before.0,
-                after.0,
-                before.1,
-                after.1,
+                before.change_stamp,
+                after.change_stamp,
+                before.reports_made,
+                after.reports_made,
                 pending_features,
                 tree_unchanged,
                 n.to_string_tree(compiler)
@@ -1320,6 +1422,7 @@ fn is_scope_exit_token(token: Token) -> bool {
 struct PeepWalker<'a> {
     candidates: Option<&'a CandidateRules>,
     peephole_optimizations: &'a mut [Box<dyn AbstractPeepholeOptimization>],
+    normalized: bool,
     has_pending_features: bool,
     last_script: Option<NodeId>,
     last_node: Option<NodeId>,
@@ -1328,14 +1431,15 @@ struct PeepWalker<'a> {
 
 impl PeepWalker<'_> {
     /// `FIX`: whether the traversal keeps `PeepholeFixpoint` records (`self.fixpoint.active`);
-    /// `in_block` then says whether the parent of `n` is a BLOCK, SCRIPT or MODULE_BODY, so that
-    /// `n` is a statement.
+    /// `in_block` then says whether `n` is a statement (parent is a BLOCK, SCRIPT or MODULE_BODY)
+    /// or a `FUNCTION` body `BLOCK` (`is_fn_body == true`).
     fn traverse_full<const FIX: bool>(
         &mut self,
         compiler: &mut AbstractCompiler,
         n: NodeId,
         current_script: Option<NodeId>,
         in_block: bool,
+        is_fn_body: bool,
     ) {
         let token = n.get_token(compiler);
         let script = if token == Token::SCRIPT {
@@ -1351,9 +1455,15 @@ impl PeepWalker<'_> {
         let entry = if FIX {
             if self.fixpoint.can_skip_full {
                 let pending_features = self.has_pending_features;
-                let entry =
-                    self.fixpoint
-                        .enter(compiler, n, token, script, in_block, pending_features);
+                let entry = self.fixpoint.enter(
+                    compiler,
+                    n,
+                    token,
+                    script,
+                    in_block,
+                    is_fn_body,
+                    pending_features,
+                );
                 match entry {
                     FixpointEntry::Skip => return,
                     FixpointEntry::Revisit => {
@@ -1371,10 +1481,18 @@ impl PeepWalker<'_> {
             FixpointEntry::Plain
         };
         let child_in_block = FIX && is_statement_container(token);
+        let is_fn = FIX && token == Token::FUNCTION && self.fixpoint.fn_body_skip;
         let mut child = n.get_first_child(compiler);
         while let Some(c) = child {
             let next = c.get_next(compiler);
-            self.traverse_full::<FIX>(compiler, c, script, child_in_block);
+            let child_fn_body = is_fn && next.is_none() && c.is_block(compiler);
+            self.traverse_full::<FIX>(
+                compiler,
+                c,
+                script,
+                child_in_block || child_fn_body,
+                child_fn_body,
+            );
             child = next;
         }
         if self.has_pending_features && is_scope_exit_token(token) {
@@ -1382,6 +1500,7 @@ impl PeepWalker<'_> {
         }
         if FIX
             && let FixpointEntry::Verify(before, mark) = entry
+            && !is_fn_body
             && mark & MARK_REVISIT != 0
         {
             let pending_features = self.has_pending_features;
@@ -1397,12 +1516,12 @@ impl PeepWalker<'_> {
             match entry {
                 FixpointEntry::Plain | FixpointEntry::Skip | FixpointEntry::Revisit => {}
                 FixpointEntry::Record(before) => {
-                    self.fixpoint_record(compiler, n, token, script, before)
+                    self.fixpoint_record(compiler, n, token, script, before, is_fn_body)
                 }
                 FixpointEntry::Verify(before, mark) => {
                     self.fixpoint.verifying -= 1;
                     compiler.statement_side_effects.set_suspended(false);
-                    if mark & MARK_REVISIT == 0 {
+                    if is_fn_body || mark & MARK_REVISIT == 0 {
                         let pending_features = self.has_pending_features;
                         self.fixpoint
                             .verify_unchanged(compiler, n, mark, before, pending_features);
@@ -1415,7 +1534,7 @@ impl PeepWalker<'_> {
         }
     }
 
-    /// `FIX` and `in_block` as for `traverse_full`.
+    /// `FIX`, `in_block`, and `is_fn_body` as for `traverse_full`.
     fn traverse_scope_root<const FIX: bool>(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -1423,6 +1542,7 @@ impl PeepWalker<'_> {
         n: NodeId,
         current_script: Option<NodeId>,
         in_block: bool,
+        is_fn_body: bool,
     ) {
         let token = n.get_token(compiler);
         // `ChangeTracker::is_change_scope_root` of the token read once.
@@ -1444,13 +1564,20 @@ impl PeepWalker<'_> {
         } else {
             current_script
         };
-        // Rust-only (performance divergence): skip a statement whose last visit with this pass's
-        // optimizations changed nothing and which has not changed since (`PeepholeFixpoint`).
+        // Rust-only (performance divergence): skip a statement (or function body `BLOCK`) whose
+        // last visit with this pass's optimizations changed nothing and which has not changed
+        // since (`PeepholeFixpoint`).
         let entry = if FIX {
             let pending_features = self.has_pending_features;
-            let entry = self
-                .fixpoint
-                .enter(compiler, n, token, script, in_block, pending_features);
+            let entry = self.fixpoint.enter(
+                compiler,
+                n,
+                token,
+                script,
+                in_block,
+                is_fn_body,
+                pending_features,
+            );
             match entry {
                 FixpointEntry::Skip => return,
                 FixpointEntry::Revisit => {
@@ -1465,10 +1592,19 @@ impl PeepWalker<'_> {
             FixpointEntry::Plain
         };
         let child_in_block = FIX && is_statement_container(token);
+        let is_fn = FIX && token == Token::FUNCTION && self.fixpoint.fn_body_skip;
         let mut child = n.get_first_child(compiler);
         while let Some(c) = child {
             let next = c.get_next(compiler);
-            self.traverse_scope_root::<FIX>(compiler, scope_node, c, script, child_in_block);
+            let child_fn_body = is_fn && next.is_none() && c.is_block(compiler);
+            self.traverse_scope_root::<FIX>(
+                compiler,
+                scope_node,
+                c,
+                script,
+                child_in_block || child_fn_body,
+                child_fn_body,
+            );
             child = next;
         }
         if self.has_pending_features && is_scope_exit_token(token) {
@@ -1476,6 +1612,7 @@ impl PeepWalker<'_> {
         }
         if FIX
             && let FixpointEntry::Verify(before, mark) = entry
+            && !is_fn_body
             && mark & MARK_REVISIT != 0
         {
             // `verify` of a statement whose own visit is done again: what is below it must
@@ -1493,12 +1630,12 @@ impl PeepWalker<'_> {
             match entry {
                 FixpointEntry::Plain | FixpointEntry::Skip | FixpointEntry::Revisit => {}
                 FixpointEntry::Record(before) => {
-                    self.fixpoint_record(compiler, n, token, script, before)
+                    self.fixpoint_record(compiler, n, token, script, before, is_fn_body)
                 }
                 FixpointEntry::Verify(before, mark) => {
                     self.fixpoint.verifying -= 1;
                     compiler.statement_side_effects.set_suspended(false);
-                    if mark & MARK_REVISIT == 0 {
+                    if is_fn_body || mark & MARK_REVISIT == 0 {
                         let pending_features = self.has_pending_features;
                         self.fixpoint
                             .verify_unchanged(compiler, n, mark, before, pending_features);
@@ -1508,7 +1645,8 @@ impl PeepWalker<'_> {
         }
     }
 
-    /// Records whether the visit of the statement `n` that began at `before` changed nothing.
+    /// Records whether the visit of the statement (or function body `BLOCK`) `n` that began at
+    /// `before` changed nothing.
     #[inline]
     fn fixpoint_record(
         &mut self,
@@ -1517,24 +1655,42 @@ impl PeepWalker<'_> {
         token: Token,
         script: Option<NodeId>,
         before: FixpointBefore,
+        is_fn_body: bool,
     ) {
         let pending_features = self.has_pending_features;
         let fixpoint = &mut self.fixpoint;
         let now = fixpoint.before(compiler);
-        // Context tokens met: none, or only the statement's own (`token`, met first).
-        let own = u64::from(fixpoint.sensitive[token as usize & 0xff]);
-        let met = now.2 - before.2;
-        let unchanged =
-            !pending_features && now.0 == before.0 && now.1 == before.1 && (met == 0 || met == own);
-        let late_clean = fixpoint.track_late_clean && now.4 == before.4;
+        let (unchanged, revisit) = if is_fn_body {
+            // Rust-only (performance divergence): every audited `fixpoint_context_tokens`
+            // (RETURN/THROW/LABEL/SWITCH/LET/CONST) only reads up to the enclosing FUNCTION,
+            // never outside a function body BLOCK. Only a nested FUNCTION creates an inner
+            // change scope whose edits `body`'s change stamp does not cover.
+            let ok = !pending_features
+                && now.change_stamp == before.change_stamp
+                && now.reports_made == before.reports_made
+                && now.nested_fn_met == before.nested_fn_met;
+            (ok, false)
+        } else {
+            // Context tokens met: none, or only the statement's own (`token`, met first).
+            let own = u64::from(fixpoint.sensitive[token as usize & 0xff]);
+            let met = now.sensitive_met - before.sensitive_met;
+            let ok = !pending_features
+                && now.change_stamp == before.change_stamp
+                && now.reports_made == before.reports_made
+                && (met == 0 || met == own);
+            (ok, met != 0)
+        };
+        let late_clean =
+            fixpoint.track_late_clean && now.late_triggers_met == before.late_triggers_met;
         fixpoint.record(
             compiler,
             n,
             script,
             unchanged,
-            now.3 == before.3,
-            met != 0,
+            now.normalized_reads == before.normalized_reads,
+            revisit,
             late_clean,
+            is_fn_body,
         );
     }
 
@@ -1549,7 +1705,8 @@ impl PeepWalker<'_> {
         let mut current_node = n;
         let mut next = 0;
         if let Some(rules) = self.candidates {
-            let mut candidates = rules.mask_for_node(compiler, current_node, initial_token);
+            let mut candidates =
+                rules.mask_for_node(compiler, current_node, initial_token, self.normalized);
             if candidates == 0 {
                 return;
             }
@@ -1557,6 +1714,7 @@ impl PeepWalker<'_> {
             self.last_node = Some(n);
             loop {
                 let i = candidates.trailing_zeros() as usize;
+                let stamp_before = compiler.get_change_tracker().get_change_stamp();
                 let optim = &mut self.peephole_optimizations[i];
                 let result = optim.optimize_subtree(compiler, current_node);
                 if rules.adds_features & (1 << i) != 0 && optim.has_new_features() {
@@ -1565,16 +1723,29 @@ impl PeepWalker<'_> {
                 let Some(result) = result else {
                     return;
                 };
-                current_node = result;
                 next = i + 1;
                 if next >= self.peephole_optimizations.len() {
                     return;
                 }
                 let remaining = (u16::MAX << i) << 1;
+                // Rust-only (performance divergence): when the optimization made no change and
+                // returned the same node, reuse the already-computed candidate mask instead of
+                // calling `token_if_present` and `mask_for_node` again.
+                if result == current_node
+                    && compiler.get_change_tracker().get_change_stamp() == stamp_before
+                {
+                    candidates &= remaining;
+                    if candidates == 0 {
+                        return;
+                    }
+                    continue;
+                }
+                current_node = result;
                 let Some(token) = current_node.token_if_present(compiler) else {
                     break;
                 };
-                candidates = rules.mask_for_node(compiler, current_node, token) & remaining;
+                candidates =
+                    rules.mask_for_node(compiler, current_node, token, self.normalized) & remaining;
                 if candidates == 0 {
                     return;
                 }
@@ -1782,7 +1953,24 @@ fn is_statement_fusion_block_candidate(ast: &Ast, block: NodeId) -> bool {
     let Some(first) = block.get_first_child(ast) else {
         return false;
     };
-    first.is_expr_result(ast) && first.get_next(ast).is_some()
+    let Some(last) = block.get_last_child(ast) else {
+        return false;
+    };
+    if first == last || !first.is_expr_result(ast) {
+        return false;
+    }
+    matches!(
+        last.get_token(ast),
+        Token::IF
+            | Token::THROW
+            | Token::SWITCH
+            | Token::EXPR_RESULT
+            | Token::FOR_IN
+            | Token::LABEL
+            | Token::BLOCK
+            | Token::RETURN
+            | Token::FOR
+    )
 }
 
 #[inline]
@@ -1940,19 +2128,359 @@ struct CleanStmt {
     revisit: bool,
     transferable: bool,
     late_clean: bool,
+    is_fn_body: bool,
+}
+
+const TF_SENSITIVE: u8 = 1 << 0;
+const TF_MAY_CHANGE: u8 = 1 << 1;
+const TF_LATE_TRIGGER: u8 = 1 << 2;
+const TF_STMT_CONTAINER: u8 = 1 << 3;
+const TF_NESTED_SCOPE: u8 = 1 << 4;
+const TF_MAY_HOLD_STMT: u8 = 1 << 5;
+
+const LATE_TRIGGER_TOKEN_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[Token::TRUE as usize] = 1;
+    table[Token::FALSE as usize] = 1;
+    table[Token::ASSIGN as usize] = 1;
+    table[Token::BLOCK as usize] = 1;
+    table[Token::IF as usize] = 1;
+    table[Token::FOR as usize] = 1;
+    table[Token::ARRAYLIT as usize] = 1;
+    table[Token::AND as usize] = 1;
+    table[Token::OR as usize] = 1;
+    table[Token::COALESCE as usize] = 1;
+    table[Token::BITOR as usize] = 1;
+    table[Token::BITXOR as usize] = 1;
+    table[Token::BITAND as usize] = 1;
+    table[Token::MUL as usize] = 1;
+    table[Token::CALL as usize] = 1;
+    table
+};
+
+/// Rust-only (performance divergence): precomputes per-token prescreen flags for `(rules,
+/// normalized, track_late_clean)` so `prescreen_expr_or_subnode` skips `node_may_change` and
+/// `node_has_late_only_trigger` via a single 256-byte table lookup.
+fn build_prescreen_token_flags(
+    rules: u16,
+    normalized: bool,
+    track_late_clean: bool,
+    sensitive: &[u8; 256],
+) -> [u8; 256] {
+    let mut flags = [TF_MAY_CHANGE; 256];
+    let clear = |flags: &mut [u8; 256], tokens: &[Token]| {
+        for &t in tokens {
+            flags[t as usize] &= !TF_MAY_CHANGE;
+        }
+    };
+    clear(
+        &mut flags,
+        &[
+            Token::NUMBER,
+            Token::STRINGLIT,
+            Token::NULL,
+            Token::THIS,
+            Token::SUPER,
+            Token::BIGINT,
+            Token::REGEXP,
+            Token::STRING_KEY,
+            Token::PARAM_LIST,
+            Token::LABEL_NAME,
+            Token::BREAK,
+            Token::CONTINUE,
+            Token::EMPTY,
+            Token::DEBUGGER,
+            Token::CATCH,
+            Token::CASE,
+            Token::DEFAULT_CASE,
+            Token::SWITCH_BODY,
+            Token::CLASS,
+            Token::CLASS_MEMBERS,
+            Token::MEMBER_FUNCTION_DEF,
+            Token::GETTER_DEF,
+            Token::SETTER_DEF,
+            Token::MEMBER_FIELD_DEF,
+            Token::COMPUTED_FIELD_DEF,
+            Token::COMPUTED_PROP,
+            Token::AWAIT,
+            Token::YIELD,
+            Token::IN,
+            Token::DELPROP,
+            Token::INC,
+            Token::DEC,
+            Token::OBJECT_REST,
+            Token::OBJECT_SPREAD,
+            Token::ITER_REST,
+            Token::TEMPLATELIT_STRING,
+            Token::TEMPLATELIT_SUB,
+            Token::TAGGED_TEMPLATELIT,
+            Token::DYNAMIC_IMPORT,
+            Token::IMPORT,
+            Token::IMPORT_SPECS,
+            Token::IMPORT_SPEC,
+            Token::IMPORT_STAR,
+            Token::EXPORT,
+            Token::EXPORT_SPECS,
+            Token::EXPORT_SPEC,
+        ],
+    );
+    if !((rules & RULES_SUBSTITUTE_ALT) != 0 && normalized) {
+        flags[Token::NAME as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & (RULES_SUBSTITUTE_ALT | RULES_FOLD_CONSTANTS)) == 0 {
+        flags[Token::GETPROP as usize] &= !TF_MAY_CHANGE;
+        flags[Token::TEMPLATELIT as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & (RULES_FOLD_CONSTANTS | RULE_REPLACE_KNOWN_METHODS | RULES_SUBSTITUTE_ALT)) == 0 {
+        flags[Token::CALL as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & RULES_FOLD_CONSTANTS) == 0 && !((rules & RULES_SUBSTITUTE_ALT) != 0 && normalized) {
+        flags[Token::NEW as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & RULE_SUBSTITUTE_ALT_LATE) == 0 {
+        clear(&mut flags, &[Token::TRUE, Token::FALSE]);
+    }
+    if (rules & (RULE_REMOVE_DEAD_CODE | RULE_FOLD_CONSTANTS_LATE)) == 0 {
+        flags[Token::ASSIGN as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & (RULES_SUBSTITUTE_ALT | RULES_FOLD_CONSTANTS)) == 0 {
+        flags[Token::ASSIGN_SUB as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & RULE_FOLD_CONSTANTS_EARLY) == 0 {
+        clear(&mut flags, &[Token::ASSIGN_ADD, Token::ASSIGN_EXPONENT]);
+    }
+    if (rules & RULES_FOLD_CONSTANTS) == 0 {
+        clear(
+            &mut flags,
+            &[
+                Token::ASSIGN_BITOR,
+                Token::ASSIGN_BITXOR,
+                Token::ASSIGN_BITAND,
+                Token::ASSIGN_LSH,
+                Token::ASSIGN_RSH,
+                Token::ASSIGN_URSH,
+                Token::ASSIGN_MUL,
+                Token::ASSIGN_DIV,
+                Token::ASSIGN_MOD,
+                Token::GETELEM,
+                Token::VOID,
+                Token::TYPEOF,
+                Token::OBJECTLIT,
+                Token::POS,
+                Token::NEG,
+                Token::BITNOT,
+                Token::EQ,
+                Token::NE,
+                Token::SHEQ,
+                Token::SHNE,
+                Token::LT,
+                Token::GT,
+                Token::LE,
+                Token::GE,
+                Token::ADD,
+                Token::SUB,
+                Token::DIV,
+                Token::MOD,
+                Token::EXPONENT,
+                Token::LSH,
+                Token::RSH,
+                Token::URSH,
+                Token::ITER_SPREAD,
+                Token::INSTANCEOF,
+            ],
+        );
+    }
+    if (rules & (RULES_FOLD_CONSTANTS | RULE_SUBSTITUTE_ALT_LATE)) == 0 {
+        clear(
+            &mut flags,
+            &[
+                Token::ARRAYLIT,
+                Token::MUL,
+                Token::BITAND,
+                Token::BITOR,
+                Token::BITXOR,
+                Token::AND,
+                Token::OR,
+                Token::COALESCE,
+            ],
+        );
+    }
+    if (rules & (RULES_FOLD_CONSTANTS | RULE_MINIMIZE_CONDITIONS)) == 0 {
+        flags[Token::NOT as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & (RULE_REMOVE_DEAD_CODE | RULE_MINIMIZE_CONDITIONS | RULE_SUBSTITUTE_ALT_EARLY)) == 0
+    {
+        flags[Token::EXPR_RESULT as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & RULE_REMOVE_DEAD_CODE) == 0 {
+        clear(
+            &mut flags,
+            &[
+                Token::VAR,
+                Token::TRY,
+                Token::ARRAY_PATTERN,
+                Token::OBJECT_PATTERN,
+                Token::DEFAULT_VALUE,
+                Token::COMMA,
+            ],
+        );
+    }
+    if (rules & (RULE_OPTIMIZE_LET_CONST | RULE_REMOVE_DEAD_CODE)) == 0 {
+        clear(&mut flags, &[Token::LET, Token::CONST]);
+    }
+    if (rules & (RULE_MINIMIZE_CONDITIONS | RULES_SUBSTITUTE_ALT)) == 0 {
+        flags[Token::RETURN as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & RULE_MINIMIZE_CONDITIONS) == 0 || !normalized {
+        flags[Token::THROW as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & (RULE_REMOVE_DEAD_CODE | RULE_MINIMIZE_CONDITIONS)) == 0 {
+        clear(&mut flags, &[Token::IF, Token::HOOK]);
+    }
+    if (rules & (RULE_REMOVE_DEAD_CODE | RULE_MINIMIZE_CONDITIONS | RULE_MINIMIZE_EXIT_POINTS)) == 0
+    {
+        clear(&mut flags, &[Token::FOR, Token::DO]);
+    }
+    if (rules & (RULE_MINIMIZE_CONDITIONS | RULE_MINIMIZE_EXIT_POINTS)) == 0 {
+        flags[Token::WHILE as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules & RULE_MINIMIZE_EXIT_POINTS) == 0 {
+        clear(
+            &mut flags,
+            &[Token::FOR_IN, Token::FOR_OF, Token::FOR_AWAIT_OF],
+        );
+    }
+    if (rules & (RULE_REMOVE_DEAD_CODE | RULE_MINIMIZE_EXIT_POINTS)) == 0 {
+        clear(&mut flags, &[Token::SWITCH, Token::LABEL]);
+    }
+    if (rules & (RULE_REMOVE_DEAD_CODE | RULES_FOLD_CONSTANTS)) == 0 {
+        clear(
+            &mut flags,
+            &[
+                Token::OPTCHAIN_CALL,
+                Token::OPTCHAIN_GETPROP,
+                Token::OPTCHAIN_GETELEM,
+            ],
+        );
+    }
+    if (rules
+        & (RULE_MINIMIZE_EXIT_POINTS
+            | RULE_REMOVE_DEAD_CODE
+            | RULE_STATEMENT_FUSION
+            | RULE_MINIMIZE_CONDITIONS
+            | RULE_COLLECT_PROP_ASSIGNS
+            | RULE_EXPLOIT_ASSIGNS))
+        == 0
+    {
+        flags[Token::BLOCK as usize] &= !TF_MAY_CHANGE;
+    }
+    if (rules
+        & (RULE_REMOVE_DEAD_CODE
+            | RULE_COLLECT_PROP_ASSIGNS
+            | RULE_MINIMIZE_EXIT_POINTS
+            | RULE_EXPLOIT_ASSIGNS))
+        == 0
+    {
+        clear(&mut flags, &[Token::SCRIPT, Token::MODULE_BODY]);
+    }
+
+    for i in 0..256 {
+        if sensitive[i] != 0 {
+            flags[i] |= TF_SENSITIVE;
+        }
+        if track_late_clean && LATE_TRIGGER_TOKEN_TABLE[i] != 0 {
+            flags[i] |= TF_LATE_TRIGGER;
+        }
+    }
+    for &t in &[Token::BLOCK, Token::SCRIPT, Token::MODULE_BODY] {
+        flags[t as usize] |= TF_STMT_CONTAINER;
+    }
+    for &t in &[Token::FUNCTION, Token::SCRIPT] {
+        flags[t as usize] |= TF_NESTED_SCOPE;
+    }
+    for &t in &[
+        Token::ROOT,
+        Token::SCRIPT,
+        Token::MODULE_BODY,
+        Token::BLOCK,
+        Token::IF,
+        Token::FOR,
+        Token::WHILE,
+        Token::DO,
+        Token::FOR_IN,
+        Token::FOR_OF,
+        Token::FOR_AWAIT_OF,
+        Token::SWITCH,
+        Token::SWITCH_BODY,
+        Token::CASE,
+        Token::DEFAULT_CASE,
+        Token::TRY,
+        Token::CATCH,
+        Token::LABEL,
+        Token::WITH,
+        Token::CLASS,
+        Token::CLASS_MEMBERS,
+    ] {
+        flags[t as usize] |= TF_MAY_HOLD_STMT;
+    }
+    flags
 }
 
 struct PrescreenCtx<'a> {
     ast: &'a Ast,
+    scope_cache: &'a SyntacticScopeCache,
     rules: u16,
     normalized: bool,
     track_late_clean: bool,
-    sensitive: [u8; 256],
+    fn_body_skip: bool,
+    token_flags: [u8; 256],
     has_script_features: bool,
     script_features: &'a LookupMap<NodeId, u32>,
-    /// On Round 2 (`round_idx == 1`), non-zero top-level marks already hold from Round 1 (unless
-    /// invalidated by an edit to a sibling), so workers skip re-scanning those statements.
+    /// On Round 2 (`skip_marked_top_level`), top-level statements with non-zero marks already hold
+    /// from Round 1, so workers skip re-scanning those statements.
+    skip_marked_top_level: bool,
+    /// Existing `PeepholeFixpoint` state (when `!force_verify` and marks may already hold from
+    /// an earlier round or donor context) so workers skip re-scanning unchanged function bodies
+    /// that `FixpointRun::holds()` will already accept.
     existing_marks: Option<&'a StatementTable<u32>>,
+    fn_body_stamps: &'a LookupMap<NodeId, DeepFunctionStamp>,
+    clocks: &'a [FixpointClock],
+    donors: &'a [DonorMode],
+    context: u32,
+}
+
+impl PrescreenCtx<'_> {
+    /// Rust-only (performance divergence): read-only check guaranteeing `FixpointRun::holds()`
+    /// will accept `body` in the current traversal (valid because `FixpointRun::start` already
+    /// drained pending changes and `fn_body_stamps` captured `recorded_deep_stamp` at record time).
+    #[inline]
+    fn existing_valid_fn_body(&self, body: NodeId, features: u32) -> bool {
+        let Some(marks) = self.existing_marks else {
+            return false;
+        };
+        let mark = marks.get(body);
+        if mark == 0 || (mark & MARK_REVISIT) != 0 {
+            return false;
+        }
+        let clock = self.clocks[(mark & MARK_CLOCK) as usize - 1];
+        let context_ok = clock.context == self.context
+            || match self.donors[clock.context as usize] {
+                DonorMode::All => true,
+                DonorMode::TransferableOnly => mark & MARK_TRANSFERABLE != 0,
+                DonorMode::LateCleanOnly => mark & MARK_LATE_CLEAN != 0,
+                DonorMode::LateCleanTransferableOnly => {
+                    (mark & (MARK_TRANSFERABLE | MARK_LATE_CLEAN))
+                        == (MARK_TRANSFERABLE | MARK_LATE_CLEAN)
+                }
+                DonorMode::None => false,
+            };
+        if !context_ok || (self.has_script_features && clock.features != features) {
+            return false;
+        }
+        self.fn_body_stamps
+            .get(&body)
+            .is_some_and(|&saved| self.scope_cache.recorded_deep_stamp(body) == saved)
+    }
 }
 
 impl FixpointRun {
@@ -1977,8 +2505,9 @@ impl FixpointRun {
             // Let the normal traversal fire MinimizeExitPoints's normalization precondition check.
             return;
         }
+        let force_verify = mode == PrescreenMode::Verify || self.verify_fn_body;
         if let Some(nodes) = changed_scope_nodes {
-            let min_scopes = if mode == PrescreenMode::Verify {
+            let min_scopes = if force_verify {
                 1
             } else {
                 PRESCREEN_MIN_CHANGED_SCOPES
@@ -2033,7 +2562,7 @@ impl FixpointRun {
             return;
         }
 
-        let threads = if mode == PrescreenMode::Verify {
+        let threads = if force_verify {
             parallel_thread_count(units.len(), 2, 8).max(1)
         } else {
             if units.len() < 4 {
@@ -2053,16 +2582,30 @@ impl FixpointRun {
             t
         };
 
+        let token_flags = build_prescreen_token_flags(
+            prescreen.flags,
+            normalized,
+            self.track_late_clean,
+            &self.sensitive,
+        );
+        let scope_cache: &SyntacticScopeCache = &compiler.syntactic_scope_cache;
+        let can_reuse_marks = !force_verify && (skip_marked_top_level || self.can_skip_full);
         let ctx = PrescreenCtx {
             ast,
+            scope_cache,
             rules: prescreen.flags,
             normalized,
             track_late_clean: self.track_late_clean,
-            sensitive: self.sensitive,
+            fn_body_skip: self.fn_body_skip,
+            token_flags,
             has_script_features,
             script_features: &script_features_map,
-            existing_marks: (skip_marked_top_level && mode != PrescreenMode::Verify)
-                .then_some(&self.records.marks),
+            skip_marked_top_level: skip_marked_top_level && !force_verify,
+            existing_marks: can_reuse_marks.then_some(&self.records.marks),
+            fn_body_stamps: &self.records.fn_body_stamps,
+            clocks: &self.records.clocks,
+            donors: &self.donors,
+            context: self.context,
         };
         let scope_slice = changed_scope_nodes.unwrap_or(&[]);
         let batches = run_scoped_indexed("peephole-prescreen", threads, &units, |_, unit| {
@@ -2093,7 +2636,9 @@ impl FixpointRun {
                     while rem > 0
                         && let Some(stmt) = cur
                     {
-                        if !ctx.existing_marks.is_some_and(|marks| marks.get(stmt) != 0) {
+                        if !(ctx.skip_marked_top_level
+                            && ctx.existing_marks.is_some_and(|marks| marks.get(stmt) != 0))
+                        {
                             prescreen_statement::<true>(&ctx, stmt, features, &mut out);
                         }
                         cur = stmt.get_next(ctx.ast);
@@ -2117,13 +2662,17 @@ impl FixpointRun {
         });
 
         let (round, flag_round, _) = SyntacticScopeCache::change_clock(compiler);
+        let mut last_features = u32::MAX;
+        let mut last_clock_idx = 0u32;
         let mut clock_for_features: [(u32, u32); 4] = [(u32::MAX, 0); 4];
         let mut cached_clocks = 0usize;
         let mut total_prescreened = 0u64;
         for worker_results in batches {
             for (_, stmts) in worker_results {
                 for item in stmts {
-                    let clock_idx = {
+                    let clock_idx = if item.features == last_features {
+                        last_clock_idx
+                    } else {
                         let mut found = 0u32;
                         for &(f, idx) in &clock_for_features[..cached_clocks] {
                             if f == item.features {
@@ -2131,7 +2680,7 @@ impl FixpointRun {
                                 break;
                             }
                         }
-                        if found != 0 {
+                        let idx = if found != 0 {
                             found
                         } else {
                             let clock = FixpointClock {
@@ -2152,7 +2701,10 @@ impl FixpointRun {
                                 cached_clocks += 1;
                             }
                             idx
-                        }
+                        };
+                        last_features = item.features;
+                        last_clock_idx = idx;
+                        idx
                     };
                     let mark = clock_idx
                         | if item.transferable {
@@ -2163,6 +2715,12 @@ impl FixpointRun {
                         | if item.revisit { MARK_REVISIT } else { 0 }
                         | if item.late_clean { MARK_LATE_CLEAN } else { 0 };
                     self.records.marks.set(item.stmt, mark);
+                    if item.is_fn_body {
+                        let stamp = compiler
+                            .syntactic_scope_cache
+                            .recorded_deep_stamp(item.stmt);
+                        self.records.fn_body_stamps.insert(item.stmt, stamp);
+                    }
                     total_prescreened += 1;
                 }
             }
@@ -2222,16 +2780,25 @@ fn callee_iife_function(ast: &Ast, callee: NodeId) -> Option<NodeId> {
     }
 }
 
-fn is_large_fn_body(ast: &Ast, f: NodeId) -> Option<NodeId> {
+fn is_large_fn_body(ast: &Ast, f: NodeId, nested: bool) -> Option<NodeId> {
     if !f.is_function(ast) {
+        return None;
+    }
+    let len = f.get_length(ast);
+    if len >= LARGE_IIFE_SPLIT_CHARS as i32 {
+        return f
+            .get_last_child(ast)
+            .filter(|b| b.is_block(ast) && b.has_children(ast));
+    }
+    // Rust-only (performance divergence): inside an already-split IIFE body (`nested == true`),
+    // only split nested wrappers >= 16 KB instead of walking 64 statements of tens of thousands
+    // of methods serially on the main thread.
+    if nested || (len > 0 && len < 2_048) {
         return None;
     }
     let body = f.get_last_child(ast).filter(|b| b.is_block(ast))?;
     if !body.has_children(ast) {
         return None;
-    }
-    if (f.get_length(ast).max(0) as usize) >= LARGE_IIFE_SPLIT_CHARS {
-        return Some(body);
     }
     let mut count = 0usize;
     let mut cur = body.get_first_child(ast);
@@ -2248,10 +2815,10 @@ fn is_large_fn_body(ast: &Ast, f: NodeId) -> Option<NodeId> {
 /// Collects body `BLOCK`s of large IIFEs / UMD factories / top-level functions inside `stmt` so
 /// `push_statement_chunks` can split them (including nested large IIFEs) across parallel workers.
 /// Returns `true` iff `stmt` contains at least one large function body and was split.
-fn collect_large_iife_bodies(ast: &Ast, stmt: NodeId, out: &mut Vec<NodeId>) -> bool {
+fn collect_large_iife_bodies(ast: &Ast, stmt: NodeId, nested: bool, out: &mut Vec<NodeId>) -> bool {
     let expr = match stmt.get_token(ast) {
         Token::FUNCTION => {
-            if let Some(body) = is_large_fn_body(ast, stmt) {
+            if let Some(body) = is_large_fn_body(ast, stmt, nested) {
                 out.push(body);
                 return true;
             }
@@ -2280,7 +2847,7 @@ fn collect_large_iife_bodies(ast: &Ast, stmt: NodeId, out: &mut Vec<NodeId>) -> 
 
     let expr = unwrap_iife_expr(ast, expr);
     if expr.is_function(ast) {
-        if let Some(body) = is_large_fn_body(ast, expr) {
+        if let Some(body) = is_large_fn_body(ast, expr, nested) {
             out.push(body);
             return true;
         }
@@ -2293,11 +2860,11 @@ fn collect_large_iife_bodies(ast: &Ast, stmt: NodeId, out: &mut Vec<NodeId>) -> 
         return false;
     };
     let callee_fn = callee_iife_function(ast, callee);
-    let mut has_large = callee_fn.is_some_and(|f| is_large_fn_body(ast, f).is_some());
+    let mut has_large = callee_fn.is_some_and(|f| is_large_fn_body(ast, f, nested).is_some());
     if !has_large {
         let mut arg = callee.get_next(ast);
         while let Some(a) = arg {
-            if a.is_function(ast) && is_large_fn_body(ast, a).is_some() {
+            if a.is_function(ast) && is_large_fn_body(ast, a, nested).is_some() {
                 has_large = true;
                 break;
             }
@@ -2359,17 +2926,21 @@ fn push_statement_chunks(
     };
 
     let mut cur = container.get_first_child(ast);
+    let nested = depth > 0;
     while let Some(node) = cur {
         let next = node.get_next(ast);
         if full && depth < 8 {
-            split_bodies.clear();
-            if collect_large_iife_bodies(ast, node, &mut split_bodies) {
-                flush(&mut chunk_first, &mut chunk_count, units);
-                for &body in &split_bodies {
-                    push_statement_chunks(ast, body, features, true, depth + 1, units);
+            let len = node.get_length(ast);
+            if !nested || len <= 0 || len >= LARGE_IIFE_SPLIT_CHARS as i32 {
+                split_bodies.clear();
+                if collect_large_iife_bodies(ast, node, nested, &mut split_bodies) {
+                    flush(&mut chunk_first, &mut chunk_count, units);
+                    for &body in &split_bodies {
+                        push_statement_chunks(ast, body, features, true, depth + 1, units);
+                    }
+                    cur = next;
+                    continue;
                 }
-                cur = next;
-                continue;
             }
         }
         if chunk_first.is_none() {
@@ -2433,6 +3004,10 @@ fn collect_scope_prescreen_units(
             None
         };
         let is_large = body.is_some_and(|b| {
+            let len = scope_node.get_length(ast);
+            if scope_node.is_function(ast) && len > 0 && len < 2_048 {
+                return false;
+            }
             let mut count = 0usize;
             let mut c = b.get_first_child(ast);
             while let Some(n) = c {
@@ -2481,28 +3056,116 @@ fn prescreen_scope_root(
     features: u32,
     out: &mut Vec<CleanStmt>,
 ) {
-    let container = match scope_node.get_token(ctx.ast) {
-        Token::FUNCTION => match scope_node.get_last_child(ctx.ast) {
-            Some(body) if body.is_block(ctx.ast) => body,
-            _ => return,
-        },
-        t if is_statement_container(t) => scope_node,
-        _ => return,
-    };
-    let mut cur = container.get_first_child(ctx.ast);
-    while let Some(stmt) = cur {
-        if !ctx.existing_marks.is_some_and(|marks| marks.get(stmt) != 0) {
-            prescreen_statement::<true>(ctx, stmt, features, out);
+    match scope_node.get_token(ctx.ast) {
+        Token::FUNCTION => {
+            let Some(body) = scope_node
+                .get_last_child(ctx.ast)
+                .filter(|b| b.is_block(ctx.ast))
+            else {
+                return;
+            };
+            if ctx.fn_body_skip && !ctx.skip_marked_top_level {
+                prescreen_function_body::<true>(ctx, body, features, out);
+                return;
+            }
+            let mut cur = body.get_first_child(ctx.ast);
+            while let Some(stmt) = cur {
+                if !(ctx.skip_marked_top_level
+                    && ctx.existing_marks.is_some_and(|marks| marks.get(stmt) != 0))
+                {
+                    prescreen_statement::<true>(ctx, stmt, features, out);
+                }
+                cur = stmt.get_next(ctx.ast);
+            }
         }
+        t if is_statement_container(t) => {
+            let mut cur = scope_node.get_first_child(ctx.ast);
+            while let Some(stmt) = cur {
+                if !(ctx.skip_marked_top_level
+                    && ctx.existing_marks.is_some_and(|marks| marks.get(stmt) != 0))
+                {
+                    prescreen_statement::<true>(ctx, stmt, features, out);
+                }
+                cur = stmt.get_next(ctx.ast);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rust-only (performance divergence): prescreens a `FUNCTION` body `BLOCK` and records a
+/// `CleanStmt` for `body` itself when it contains no nested `FUNCTION`, every child statement is
+/// clean, and `body` itself triggers no block-level optimization (`node_may_change`).
+fn prescreen_function_body<const STOP_AT_NESTED_SCOPE: bool>(
+    ctx: &PrescreenCtx<'_>,
+    body: NodeId,
+    features: u32,
+    out: &mut Vec<CleanStmt>,
+) {
+    if ctx.fn_body_skip && ctx.existing_valid_fn_body(body, features) {
+        return;
+    }
+    let start_len = out.len();
+    let mut clean_below = true;
+    let mut nested_fn_below = false;
+    let mut late_clean = true;
+    let mut cur = body.get_first_child(ctx.ast);
+    while let Some(stmt) = cur {
+        let status = prescreen_statement::<STOP_AT_NESTED_SCOPE>(ctx, stmt, features, out);
+        clean_below &= status.clean;
+        nested_fn_below |= status.has_nested_fn;
+        late_clean &= status.late_clean;
         cur = stmt.get_next(ctx.ast);
+    }
+    if ctx.fn_body_skip
+        && !nested_fn_below
+        && clean_below
+        && !node_may_change(ctx, body, Token::BLOCK)
+    {
+        // Truncate redundant inner statement marks: `body` itself will be skipped in O(1) on
+        // the main thread, avoiding unnecessary per-statement merge writes.
+        out.truncate(start_len);
+        out.push(CleanStmt {
+            stmt: body,
+            features,
+            revisit: false,
+            transferable: true,
+            late_clean: ctx.track_late_clean && late_clean,
+            is_fn_body: true,
+        });
+    }
+}
+
+/// Prescreens a `Token::FUNCTION` node during a full traversal (`STOP_AT_NESTED_SCOPE == false`):
+/// walks `NAME`/`PARAM_LIST` (in case a default parameter holds a nested function) and prescreens
+/// its body `BLOCK` via `prescreen_function_body`.
+fn prescreen_function_node(
+    ctx: &PrescreenCtx<'_>,
+    fn_node: NodeId,
+    features: u32,
+    out: &mut Vec<CleanStmt>,
+) {
+    let mut child = fn_node.get_first_child(ctx.ast);
+    while let Some(c) = child {
+        let next = c.get_next(ctx.ast);
+        if next.is_none() && c.is_block(ctx.ast) {
+            prescreen_function_body::<false>(ctx, c, features, out);
+        } else if c.has_children(ctx.ast) {
+            prescreen_expr_or_subnode::<false>(ctx, c, features, out);
+        }
+        child = next;
     }
 }
 
 #[derive(Clone, Copy)]
 struct SubtreeStatus {
+    /// True iff no node in this subtree may trigger an AST change, diagnostic, or script feature.
     clean: bool,
+    /// True iff this subtree contains any `fixpoint_context_tokens` or `FUNCTION`.
     sensitive: bool,
-    transferable: bool,
+    /// True iff this subtree contains a nested `FUNCTION` or `SCRIPT` change scope.
+    has_nested_fn: bool,
+    /// True iff this subtree contains no `late`-only peephole triggers.
     late_clean: bool,
 }
 
@@ -2513,24 +3176,37 @@ fn prescreen_statement<const STOP_AT_NESTED_SCOPE: bool>(
     out: &mut Vec<CleanStmt>,
 ) -> SubtreeStatus {
     let token = stmt.get_token(ctx.ast);
-    if STOP_AT_NESTED_SCOPE && matches!(token, Token::FUNCTION | Token::SCRIPT) {
+    let flags = ctx.token_flags[token as usize & 0xff];
+    if (flags & TF_NESTED_SCOPE) != 0 {
+        if !STOP_AT_NESTED_SCOPE && token == Token::FUNCTION {
+            prescreen_function_node(ctx, stmt, features, out);
+        }
         return SubtreeStatus {
             clean: false,
             sensitive: true,
-            transferable: false,
+            has_nested_fn: true,
             late_clean: false,
         };
     }
-    let self_sensitive = ctx.sensitive[token as usize & 0xff] != 0;
-    let child_in_block = is_statement_container(token);
+    let self_sensitive = (flags & TF_SENSITIVE) != 0;
+    let child_in_block = (flags & TF_STMT_CONTAINER) != 0;
 
     let mut clean_below = true;
     let mut sensitive_below = false;
-    let mut transferable = true;
-    let mut late_clean = !ctx.track_late_clean || !node_has_late_only_trigger(ctx.ast, stmt, token);
+    let mut nested_fn_below = false;
+    let mut late_clean =
+        (flags & TF_LATE_TRIGGER) == 0 || !node_has_late_only_trigger(ctx.ast, stmt, token);
 
     let mut child = stmt.get_first_child(ctx.ast);
     while let Some(c) = child {
+        let next = c.get_next(ctx.ast);
+        if !child_in_block && !c.has_children(ctx.ast) {
+            let c_flags = ctx.token_flags[c.get_token(ctx.ast) as usize & 0xff];
+            if (c_flags & (TF_SENSITIVE | TF_MAY_CHANGE | TF_LATE_TRIGGER | TF_NESTED_SCOPE)) == 0 {
+                child = next;
+                continue;
+            }
+        }
         let status = if child_in_block {
             prescreen_statement::<STOP_AT_NESTED_SCOPE>(ctx, c, features, out)
         } else {
@@ -2538,46 +3214,61 @@ fn prescreen_statement<const STOP_AT_NESTED_SCOPE: bool>(
         };
         clean_below &= status.clean;
         sensitive_below |= status.sensitive;
-        transferable &= status.transferable;
+        nested_fn_below |= status.has_nested_fn;
         late_clean &= status.late_clean;
-        child = c.get_next(ctx.ast);
+        child = next;
     }
 
-    if !sensitive_below && clean_below {
-        if self_sensitive {
-            // Every node below `stmt` is clean and non-sensitive; `MARK_REVISIT` skips traversing
-            // the children and still visits `stmt` itself on the main thread. Keep inner statement
-            // marks so later `traverse_scope_root` rounds (e.g. inside functions or after sibling
-            // edits) still skip unchanged inner statements.
-            out.push(CleanStmt {
-                stmt,
-                features,
-                revisit: true,
-                transferable,
-                late_clean: ctx.track_late_clean && late_clean,
-            });
+    if clean_below {
+        if !sensitive_below {
+            if self_sensitive {
+                // Every node below `stmt` is clean and non-sensitive; `MARK_REVISIT` skips
+                // traversing the children and still visits `stmt` itself on the main thread.
+                out.push(CleanStmt {
+                    stmt,
+                    features,
+                    revisit: true,
+                    transferable: true,
+                    late_clean: ctx.track_late_clean && late_clean,
+                    is_fn_body: false,
+                });
+                let self_clean = ctx.fn_body_skip
+                    && ((flags & TF_MAY_CHANGE) == 0 || !node_may_change(ctx, stmt, token));
+                return SubtreeStatus {
+                    clean: self_clean,
+                    sensitive: true,
+                    has_nested_fn: false,
+                    late_clean,
+                };
+            }
+            let self_may_change = (flags & TF_MAY_CHANGE) != 0 && node_may_change(ctx, stmt, token);
+            if !self_may_change {
+                // Keep inner statement marks so later rounds/passes skip unchanged statements even
+                // if a sibling inside this compound statement is later edited.
+                out.push(CleanStmt {
+                    stmt,
+                    features,
+                    revisit: false,
+                    transferable: true,
+                    late_clean: ctx.track_late_clean && late_clean,
+                    is_fn_body: false,
+                });
+                return SubtreeStatus {
+                    clean: true,
+                    sensitive: false,
+                    has_nested_fn: false,
+                    late_clean,
+                };
+            }
+        } else if ctx.fn_body_skip && !nested_fn_below {
+            // `sensitive_below` blocks marking `stmt` itself, but an enclosing function body
+            // `BLOCK` seals intra-function context tokens (RETURN/THROW/LABEL/SWITCH/LET/CONST),
+            // so propagate `clean` up to `prescreen_function_body`.
+            let self_clean = (flags & TF_MAY_CHANGE) == 0 || !node_may_change(ctx, stmt, token);
             return SubtreeStatus {
-                clean: false,
+                clean: self_clean,
                 sensitive: true,
-                transferable,
-                late_clean,
-            };
-        }
-        let self_may_change = node_may_change(ctx, stmt, token);
-        if !self_may_change {
-            // Keep inner statement marks so later rounds/passes skip unchanged statements even if
-            // a sibling inside this compound statement is later edited.
-            out.push(CleanStmt {
-                stmt,
-                features,
-                revisit: false,
-                transferable,
-                late_clean: ctx.track_late_clean && late_clean,
-            });
-            return SubtreeStatus {
-                clean: true,
-                sensitive: false,
-                transferable,
+                has_nested_fn: false,
                 late_clean,
             };
         }
@@ -2586,7 +3277,7 @@ fn prescreen_statement<const STOP_AT_NESTED_SCOPE: bool>(
     SubtreeStatus {
         clean: false,
         sensitive: self_sensitive || sensitive_below,
-        transferable,
+        has_nested_fn: nested_fn_below,
         late_clean,
     }
 }
@@ -2598,41 +3289,99 @@ fn prescreen_expr_or_subnode<const STOP_AT_NESTED_SCOPE: bool>(
     out: &mut Vec<CleanStmt>,
 ) -> SubtreeStatus {
     let token = n.get_token(ctx.ast);
-    if STOP_AT_NESTED_SCOPE && matches!(token, Token::FUNCTION | Token::SCRIPT) {
+    let flags = ctx.token_flags[token as usize & 0xff];
+    if (flags & TF_NESTED_SCOPE) != 0 {
+        if !STOP_AT_NESTED_SCOPE && token == Token::FUNCTION {
+            prescreen_function_node(ctx, n, features, out);
+        }
         return SubtreeStatus {
             clean: false,
             sensitive: true,
-            transferable: false,
+            has_nested_fn: true,
             late_clean: false,
         };
     }
-    let self_sensitive = ctx.sensitive[token as usize & 0xff] != 0;
-    let child_in_block = is_statement_container(token);
 
+    let first_child = n.get_first_child(ctx.ast);
+    if first_child.is_none() {
+        if (flags & (TF_SENSITIVE | TF_MAY_CHANGE | TF_LATE_TRIGGER)) == 0 {
+            return SubtreeStatus {
+                clean: true,
+                sensitive: false,
+                has_nested_fn: false,
+                late_clean: true,
+            };
+        }
+        let sensitive = (flags & TF_SENSITIVE) != 0;
+        let late_clean =
+            (flags & TF_LATE_TRIGGER) == 0 || !node_has_late_only_trigger(ctx.ast, n, token);
+        let clean = (flags & TF_MAY_CHANGE) == 0 || !node_may_change(ctx, n, token);
+        return SubtreeStatus {
+            clean,
+            sensitive,
+            has_nested_fn: false,
+            late_clean,
+        };
+    }
+
+    let self_sensitive = (flags & TF_SENSITIVE) != 0;
+    let can_abort = STOP_AT_NESTED_SCOPE && (flags & TF_MAY_HOLD_STMT) == 0;
+    if can_abort
+        && (self_sensitive || ((flags & TF_MAY_CHANGE) != 0 && node_may_change(ctx, n, token)))
+    {
+        return SubtreeStatus {
+            clean: false,
+            sensitive: true,
+            has_nested_fn: true,
+            late_clean: false,
+        };
+    }
+
+    let child_in_block = (flags & TF_STMT_CONTAINER) != 0;
     let mut clean_below = true;
     let mut sensitive = self_sensitive;
-    let mut transferable = true;
-    let mut late_clean = !ctx.track_late_clean || !node_has_late_only_trigger(ctx.ast, n, token);
+    let mut has_nested_fn = false;
+    let mut late_clean =
+        (flags & TF_LATE_TRIGGER) == 0 || !node_has_late_only_trigger(ctx.ast, n, token);
 
-    let mut child = n.get_first_child(ctx.ast);
+    let mut child = first_child;
     while let Some(c) = child {
+        let next = c.get_next(ctx.ast);
+        if !child_in_block && !c.has_children(ctx.ast) {
+            let c_flags = ctx.token_flags[c.get_token(ctx.ast) as usize & 0xff];
+            if (c_flags & (TF_SENSITIVE | TF_MAY_CHANGE | TF_LATE_TRIGGER | TF_NESTED_SCOPE)) == 0 {
+                child = next;
+                continue;
+            }
+        }
         let status = if child_in_block {
             prescreen_statement::<STOP_AT_NESTED_SCOPE>(ctx, c, features, out)
         } else {
             prescreen_expr_or_subnode::<STOP_AT_NESTED_SCOPE>(ctx, c, features, out)
         };
+        if can_abort && (!status.clean || status.sensitive) {
+            return SubtreeStatus {
+                clean: false,
+                sensitive: true,
+                has_nested_fn: true,
+                late_clean: false,
+            };
+        }
         clean_below &= status.clean;
         sensitive |= status.sensitive;
-        transferable &= status.transferable;
+        has_nested_fn |= status.has_nested_fn;
         late_clean &= status.late_clean;
-        child = c.get_next(ctx.ast);
+        child = next;
     }
 
-    let clean = !sensitive && clean_below && !node_may_change(ctx, n, token);
+    let clean = !has_nested_fn
+        && (!sensitive || ctx.fn_body_skip)
+        && clean_below
+        && (can_abort || (flags & TF_MAY_CHANGE) == 0 || !node_may_change(ctx, n, token));
     SubtreeStatus {
         clean,
         sensitive,
-        transferable,
+        has_nested_fn,
         late_clean,
     }
 }
@@ -2662,16 +3411,16 @@ fn is_opaque_expr(ast: &Ast, n: NodeId) -> bool {
     }
 }
 
+/// `Ast::new_number` / `NodeId::set_double` enforce `!x.is_nan()` and `JSCompDoubles::is_positive(x)`
+/// on every `Token::NUMBER` node, so checking `is_number` avoids a `HashMap` lookup in `get_double`.
 #[inline]
 fn is_non_nan_number(ast: &Ast, n: NodeId) -> bool {
-    n.is_number(ast) && !n.get_double(ast).is_nan()
+    n.is_number(ast)
 }
 
 #[inline]
 fn is_neg_non_nan_number(ast: &Ast, n: NodeId) -> bool {
-    n.is_neg(ast)
-        && n.get_first_child(ast)
-            .is_some_and(|c| c.is_number(ast) && !c.get_double(ast).is_nan())
+    n.is_neg(ast) && n.get_first_child(ast).is_some_and(|c| c.is_number(ast))
 }
 
 /// Returns `true` iff `n` is `-k` with finite `k > 0.0`, so `NodeUtil::number_node(-k)` builds an
@@ -2689,23 +3438,26 @@ fn is_neg_positive_finite_number(ast: &Ast, n: NodeId) -> bool {
 
 #[inline]
 fn is_const_number_no_convert(ast: &Ast, n: NodeId) -> bool {
-    is_non_nan_number(ast, n) || is_neg_positive_finite_number(ast, n)
+    n.is_number(ast) || is_neg_positive_finite_number(ast, n)
 }
 
 #[inline]
 fn is_non_zero_const_number(ast: &Ast, n: NodeId) -> bool {
-    (n.is_number(ast) && {
-        let v = n.get_double(ast);
-        v != 0.0 && !v.is_nan()
-    }) || is_neg_positive_finite_number(ast, n)
+    (n.is_number(ast) && n.get_double(ast) != 0.0) || is_neg_positive_finite_number(ast, n)
 }
 
 #[inline]
 fn is_non_one_const_number(ast: &Ast, n: NodeId) -> bool {
-    (n.is_number(ast) && {
-        let v = n.get_double(ast);
-        v != 1.0 && !v.is_nan()
-    }) || is_neg_positive_finite_number(ast, n)
+    (n.is_number(ast) && n.get_double(ast) != 1.0) || is_neg_positive_finite_number(ast, n)
+}
+
+/// Returns `true` iff `n` is an opaque expression whose `PeepholeFoldConstants::is_numeric` is
+/// guaranteed `false` regardless of `PeepholeFoldConstants::should_use_types`, so `0`/`1`
+/// algebraic identities (`x + 0`, `x - 0`, `x * 1`, `x / 1`) cannot fire and `NodeId::get_double`
+/// need not be queried on the constant operand.
+#[inline]
+fn is_non_numeric_opaque_expr(ast: &Ast, n: NodeId) -> bool {
+    is_opaque_expr(ast, n) && !n.has_color(ast)
 }
 
 /// Returns `true` iff `n` is a non-constant numeric/bitwise operator expression with
@@ -2741,8 +3493,7 @@ fn is_arith_operand_unknown(ast: &Ast, n: NodeId) -> bool {
 #[inline]
 fn is_non_nan_primitive(ast: &Ast, n: NodeId) -> bool {
     match n.get_token(ast) {
-        Token::NUMBER => !n.get_double(ast).is_nan(),
-        Token::STRINGLIT | Token::NULL | Token::TRUE | Token::FALSE => true,
+        Token::NUMBER | Token::STRINGLIT | Token::NULL | Token::TRUE | Token::FALSE => true,
         Token::VOID => n
             .get_first_child(ast)
             .is_some_and(|c| c.is_number(ast) && c.get_double(ast) == 0.0),
@@ -2765,32 +3516,47 @@ fn assign_definitely_has_side_effects(ast: &Ast, n: NodeId) -> bool {
     let Some(target) = n.get_first_child(ast) else {
         return false;
     };
-    if target.is_name(ast) {
-        return true;
-    }
-    if !NodeUtil::is_normal_get(ast, target) {
-        return false;
-    }
-    let mut cur = target.get_first_child(ast);
-    while let Some(c) = cur {
-        if NodeUtil::is_normal_get(ast, c) {
-            cur = c.get_first_child(ast);
-        } else {
-            return c.is_this(ast)
-                || (c.is_name(ast) && !NodeUtil::is_immutable_value(ast, c))
-                || (c.is_call(ast) && call_definitely_has_side_effects(ast, c));
+    match target.get_token(ast) {
+        Token::NAME => true,
+        Token::GETPROP | Token::GETELEM => {
+            let mut cur = target.get_first_child(ast);
+            while let Some(c) = cur {
+                match c.get_token(ast) {
+                    Token::THIS => return true,
+                    Token::NAME => {
+                        return c.string_payload(ast).is_some_and(|s| {
+                            let first = s.as_units().first().copied().unwrap_or(0) as u8;
+                            match first {
+                                b'u' => *s != "undefined",
+                                b'N' => *s != "NaN",
+                                b'I' => *s != "Infinity",
+                                _ => true,
+                            }
+                        });
+                    }
+                    Token::CALL => return call_definitely_has_side_effects(ast, c),
+                    Token::GETPROP | Token::GETELEM => cur = c.get_first_child(ast),
+                    _ => return false,
+                }
+            }
+            false
         }
+        _ => false,
     }
-    false
 }
 
 /// Pure `&Ast` conservative check guaranteeing `AstAnalyzer::function_call_has_side_effects == true`.
 #[inline]
 fn call_definitely_has_side_effects(ast: &Ast, call: NodeId) -> bool {
-    if call.is_no_side_effects_call(ast) {
+    // Rust-only (performance divergence): read `SIDE_EFFECT_FLAGS` once instead of up to three
+    // separate property lookups.
+    let se_flags = call.get_side_effect_flags(ast);
+    if se_flags == SideEffectFlags::NO_SIDE_EFFECTS {
         return false;
     }
-    if call.is_only_modifies_arguments_call(ast) && NodeUtil::all_args_unescaped_local(ast, call) {
+    if (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS) == SideEffectFlags::NO_SIDE_EFFECTS
+        && NodeUtil::all_args_unescaped_local(ast, call)
+    {
         return false;
     }
     let Some(callee) = call.get_first_child(ast) else {
@@ -2815,21 +3581,25 @@ fn call_definitely_has_side_effects(ast: &Ast, call: NodeId) -> bool {
             let Some(method) = callee.string_payload(ast) else {
                 return false;
             };
-            if *method == "valueOf"
+            if matches!(
+                method.as_units().first().copied().unwrap_or(0) as u8,
+                b'e' | b'm' | b'r' | b's' | b't' | b'v'
+            ) && (*method == "valueOf"
                 || *method == "toString"
                 || *method == "test"
                 || *method == "exec"
                 || *method == "match"
                 || *method == "replace"
                 || *method == "search"
-                || *method == "split"
+                || *method == "split")
             {
                 return false;
             }
             let Some(recv) = callee.get_first_child(ast) else {
                 return false;
             };
-            if call.is_only_modifies_this_call(ast) && NodeUtil::evaluates_to_local_value(ast, recv)
+            if (se_flags & !SideEffectFlags::MUTATES_THIS) == SideEffectFlags::NO_SIDE_EFFECTS
+                && NodeUtil::evaluates_to_local_value(ast, recv)
             {
                 return false;
             }
@@ -2842,10 +3612,11 @@ fn call_definitely_has_side_effects(ast: &Ast, call: NodeId) -> bool {
 /// Pure `&Ast` conservative check guaranteeing `AstAnalyzer::constructor_call_has_side_effects == true`.
 #[inline]
 fn new_definitely_has_side_effects(ast: &Ast, new_node: NodeId) -> bool {
-    if new_node.is_no_side_effects_call(ast) {
+    let se_flags = new_node.get_side_effect_flags(ast);
+    if se_flags == SideEffectFlags::NO_SIDE_EFFECTS {
         return false;
     }
-    if new_node.is_only_modifies_arguments_call(ast)
+    if (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS) == SideEffectFlags::NO_SIDE_EFFECTS
         && NodeUtil::all_args_unescaped_local(ast, new_node)
     {
         return false;
@@ -3251,7 +4022,12 @@ fn is_safe_expr_result_for_min_cond(ast: &Ast, expr: NodeId, depth: u8, rdc_acti
                     .get_first_child(ast)
                     .is_some_and(|inner| is_clean_non_complementable_condition_leaf(ast, inner))
             {
-                is_definitely_side_effectful_leaf(ast, rhs)
+                if is_definitely_side_effectful_leaf(ast, rhs) {
+                    return true;
+                }
+                matches!(rhs.get_token(ast), Token::COMMA | Token::HOOK)
+                    && (rdc_active || is_fixed_point_unused_expr(ast, rhs, 4, false))
+                    && is_safe_expr_result_for_min_cond(ast, rhs, depth - 1, rdc_active)
             } else {
                 false
             }
@@ -3628,43 +4404,139 @@ fn block_has_exploit_assign(ast: &Ast, cur: NodeId, next: NodeId) -> bool {
     if !NodeUtil::is_expr_assign(ast, cur) {
         return false;
     }
-    if matches!(
-        next.get_token(ast),
-        Token::FOR
-            | Token::FOR_IN
-            | Token::FOR_OF
-            | Token::FOR_AWAIT_OF
-            | Token::WHILE
-            | Token::DO
-            | Token::SWITCH
-            | Token::TRY
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::THROW
-            | Token::BLOCK
-            | Token::FUNCTION
-            | Token::CLASS
-            | Token::LABEL
-            | Token::EMPTY
-            | Token::DEBUGGER
-    ) {
+    // Walk the exact left spine of `next` that `ExploitAssigns::collapse_assign_equal_to` walks.
+    let mut target = next;
+    loop {
+        match target.get_token(ast) {
+            Token::AND
+            | Token::OR
+            | Token::HOOK
+            | Token::IF
+            | Token::RETURN
+            | Token::EXPR_RESULT
+            | Token::COALESCE => {
+                let Some(c) = target.get_first_child(ast) else {
+                    return false;
+                };
+                target = c;
+            }
+            Token::CONST | Token::LET | Token::VAR => {
+                let Some(first) = target.get_first_child(ast) else {
+                    return false;
+                };
+                let Some(init) = first.get_first_child(ast) else {
+                    return false;
+                };
+                target = init;
+            }
+            Token::OPTCHAIN_GETPROP => return false,
+            Token::GETPROP | Token::NAME => break,
+            Token::ASSIGN => {
+                let Some(ls) = target.get_first_child(ast) else {
+                    return false;
+                };
+                if ls.is_name(ast)
+                    || (ls.is_get_prop(ast)
+                        && ls.get_first_child(ast).is_some_and(|c| c.is_this(ast)))
+                {
+                    let Some(rs) = ls.get_next(ast) else {
+                        return false;
+                    };
+                    target = rs;
+                } else {
+                    return false;
+                }
+            }
+            _ => {
+                if NodeUtil::is_immutable_value(ast, target) {
+                    break;
+                }
+                return false;
+            }
+        }
+    }
+    let target_tok = target.get_token(ast);
+    let target_is_name_or_prop = matches!(target_tok, Token::NAME | Token::GETPROP);
+    let matches_target = |value: NodeId| -> bool {
+        if target_is_name_or_prop {
+            target_tok == value.get_token(ast)
+                && target.string_payload(ast) == value.string_payload(ast)
+                && (target_tok == Token::NAME
+                    || (target.is_qualified_name(ast)
+                        && value.is_qualified_name(ast)
+                        && target.matches_qualified_name_node(ast, value)))
+        } else {
+            target.is_equivalent_to(ast, value)
+        }
+    };
+    let Some(mut assign) = cur.get_first_child(ast) else {
+        return true;
+    };
+    loop {
+        let Some(lhs) = assign.get_first_child(ast) else {
+            return true;
+        };
+        let Some(rhs) = lhs.get_next(ast) else {
+            return true;
+        };
+        if lhs.is_destructuring_pattern(ast) {
+            return false;
+        }
+        if is_exploit_assign_collapsible_value(ast, lhs, true) && matches_target(lhs) {
+            return true;
+        }
+        if is_exploit_assign_collapsible_value(ast, rhs, false) && matches_target(rhs) {
+            return true;
+        }
+        if rhs.is_assign(ast) {
+            assign = rhs;
+        } else {
+            return false;
+        }
+    }
+}
+
+/// Conservative check guaranteeing `PeepholeMinimizeConditions` is a no-op on a value-bearing
+/// `RETURN` or `THROW` node `n` inside a normalized function body `BLOCK`.
+#[inline]
+fn is_safe_normalized_exit_in_fn_body(ast: &Ast, n: NodeId) -> bool {
+    if n.get_next(ast).is_some() {
         return false;
     }
-    let Some(assign) = cur.get_first_child(ast) else {
-        return true;
+    let Some(parent) = n.get_parent(ast) else {
+        return false;
     };
-    let Some(lhs) = assign.get_first_child(ast) else {
-        return true;
-    };
-    let Some(rhs) = lhs.get_next(ast) else {
-        return true;
-    };
-    if lhs.is_destructuring_pattern(ast) {
+    if !parent.is_block(ast) {
         return false;
     }
-    rhs.is_assign(ast)
-        || is_exploit_assign_collapsible_value(ast, lhs, true)
-        || is_exploit_assign_collapsible_value(ast, rhs, false)
+    let Some(gp) = parent.get_parent(ast) else {
+        return false;
+    };
+    if gp.is_function(ast) {
+        return true;
+    }
+    if gp.is_if(ast)
+        && gp.get_parent(ast).is_some_and(|fn_body| {
+            fn_body.is_block(ast) && fn_body.get_parent(ast).is_some_and(|f| f.is_function(ast))
+        })
+    {
+        return match gp.get_next(ast) {
+            None => true,
+            Some(nx) => matches!(
+                nx.get_token(ast),
+                Token::EXPR_RESULT
+                    | Token::VAR
+                    | Token::LET
+                    | Token::CONST
+                    | Token::IF
+                    | Token::WHILE
+                    | Token::SWITCH
+                    | Token::TRY
+                    | Token::BLOCK
+            ),
+        };
+    }
+    false
 }
 
 #[inline]
@@ -4020,20 +4892,31 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
         }
 
         Token::RETURN => {
-            if (rules & RULE_MINIMIZE_CONDITIONS) != 0 {
-                return true;
-            }
             if (rules & RULES_SUBSTITUTE_ALT) != 0
                 && let Some(first) = n.get_first_child(ast)
-            {
-                return first.is_void(ast)
+                && (first.is_void(ast)
                     || (first.is_name(ast)
-                        && first.string_payload(ast).is_some_and(|s| *s == "undefined"));
+                        && first.string_payload(ast).is_some_and(|s| *s == "undefined")))
+            {
+                return true;
+            }
+            if (rules & RULE_MINIMIZE_CONDITIONS) != 0 {
+                if !n.has_children(ast) {
+                    return true;
+                }
+                if !ctx.normalized {
+                    return false;
+                }
+                return !is_safe_normalized_exit_in_fn_body(ast, n);
             }
             false
         }
 
-        Token::THROW => (rules & RULE_MINIMIZE_CONDITIONS) != 0,
+        Token::THROW => {
+            (rules & RULE_MINIMIZE_CONDITIONS) != 0
+                && ctx.normalized
+                && !is_safe_normalized_exit_in_fn_body(ast, n)
+        }
 
         Token::GETELEM => {
             (rules & RULES_FOLD_CONSTANTS) != 0
@@ -4180,6 +5063,16 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
             {
                 return false;
             }
+            let is_opaque_typeof = |x: NodeId| {
+                x.is_type_of(ast)
+                    && x.get_first_child(ast)
+                        .is_some_and(|inner| is_opaque_expr(ast, inner))
+            };
+            if (is_opaque_typeof(left) && (right.is_string_lit(ast) || r_op))
+                || (is_opaque_typeof(right) && (left.is_string_lit(ast) || l_op))
+            {
+                return false;
+            }
             let l_num_unk = is_non_const_arith_expr(ast, left);
             let r_num_unk = is_non_const_arith_expr(ast, right);
             let is_num_prim =
@@ -4226,6 +5119,11 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
             ) else {
                 return true;
             };
+            if (is_non_numeric_opaque_expr(ast, left) && right.is_number(ast))
+                || (is_non_numeric_opaque_expr(ast, right) && left.is_number(ast))
+            {
+                return false;
+            }
             let l_unk = is_opaque_expr(ast, left) || is_non_const_arith_expr(ast, left);
             let r_unk = is_opaque_expr(ast, right) || is_non_const_arith_expr(ast, right);
             if l_unk && r_unk {
@@ -4273,6 +5171,11 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
             ) else {
                 return true;
             };
+            if (is_non_numeric_opaque_expr(ast, left) && right.is_number(ast))
+                || (is_non_numeric_opaque_expr(ast, right) && left.is_number(ast))
+            {
+                return false;
+            }
             let l_unk = is_arith_operand_unknown(ast, left);
             let r_unk = is_arith_operand_unknown(ast, right);
             !((l_unk && (r_unk || is_non_zero_const_number(ast, right)))
@@ -4294,6 +5197,11 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
             {
                 return true;
             }
+            if (is_non_numeric_opaque_expr(ast, left) && right.is_number(ast))
+                || (is_non_numeric_opaque_expr(ast, right) && left.is_number(ast))
+            {
+                return false;
+            }
             let l_unk = is_arith_operand_unknown(ast, left);
             let r_unk = is_arith_operand_unknown(ast, right);
             !((l_unk && (r_unk || is_non_one_const_number(ast, right)))
@@ -4310,6 +5218,11 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
             ) else {
                 return true;
             };
+            if (is_non_numeric_opaque_expr(ast, left) && right.is_number(ast))
+                || (is_non_numeric_opaque_expr(ast, right) && left.is_number(ast))
+            {
+                return false;
+            }
             let l_unk = is_arith_operand_unknown(ast, left);
             let r_unk = is_arith_operand_unknown(ast, right);
             !((l_unk && (r_unk || is_non_one_const_number(ast, right)))
@@ -4388,7 +5301,10 @@ fn node_may_change(ctx: &PrescreenCtx<'_>, n: NodeId, token: Token) -> bool {
             let parent = n.get_parent(ast);
             if (rules & RULE_MINIMIZE_EXIT_POINTS) != 0 && parent.is_none_or(|p| p.is_function(ast))
             {
-                return true;
+                let mut budget = 64u32;
+                if stmt_may_have_unlabeled_exit(ast, n, Token::RETURN, &mut budget) {
+                    return true;
+                }
             }
             if (rules & RULE_REMOVE_DEAD_CODE) != 0 && !n.is_synthetic_block(ast) {
                 let Some(parent) = parent else {

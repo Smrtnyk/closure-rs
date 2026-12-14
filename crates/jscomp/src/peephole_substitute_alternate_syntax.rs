@@ -90,7 +90,7 @@ impl PeepholeSubstituteAlternateSyntax {
 
             // Since normalization has run we know we're referring to the global window.
             if name_node.get_string_ref(compiler) == "window"
-                && set_contains(BUILTIN_EXTERNS, &node.get_string(compiler))
+                && set_contains(BUILTIN_EXTERNS, node.get_string_ref(compiler))
             {
                 let node_string = node.get_string(compiler);
                 let new_name_node = IR::name(compiler, node_string);
@@ -186,8 +186,8 @@ impl PeepholeSubstituteAlternateSyntax {
         let Some(call_target) = call_target.filter(|t| t.is_name(compiler)) else {
             return n;
         };
-        let target_name = call_target.get_string(compiler);
-        if target_name == "Boolean" {
+        let target_name = call_target.get_string_ref(compiler);
+        if *target_name == "Boolean" {
             // Fold Boolean(a) to !!a
             // http://www.ecma-international.org/ecma-262/6.0/index.html#sec-boolean-constructor-boolean-value
             // and
@@ -208,7 +208,7 @@ impl PeepholeSubstituteAlternateSyntax {
                 n.replace_with(compiler, replacement);
                 self.report_change_to_enclosing_scope(compiler, replacement);
             }
-        } else if target_name == "String" {
+        } else if *target_name == "String" {
             // Fold String(a) to '' + (a) on immutable literals,
             // which allows further optimizations
             //
@@ -385,12 +385,9 @@ impl PeepholeSubstituteAlternateSyntax {
                         self.report_change_to_enclosing_scope(compiler, n);
                     }
                 }
-                Token::NAME => {
-                    let name = result.get_string(compiler);
-                    if name == "undefined" {
-                        n.remove_first_child(compiler);
-                        self.report_change_to_enclosing_scope(compiler, n);
-                    }
+                Token::NAME if result.get_string_ref(compiler) == "undefined" => {
+                    n.remove_first_child(compiler);
+                    self.report_change_to_enclosing_scope(compiler, n);
                 }
                 _ => {}
             }
@@ -422,11 +419,14 @@ impl PeepholeSubstituteAlternateSyntax {
         if self.is_ast_normalized(compiler)
             && n.get_first_child(compiler).unwrap().is_name(compiler)
         {
-            let class_name = n.get_first_child(compiler).unwrap().get_string(compiler);
-            if set_contains(STANDARD_OBJECT_CONSTRUCTORS, &class_name) {
+            let class_name = n
+                .get_first_child(compiler)
+                .unwrap()
+                .get_string_ref(compiler);
+            if set_contains(STANDARD_OBJECT_CONSTRUCTORS, class_name) {
                 return true;
             }
-            if class_name == "RegExp" {
+            if *class_name == "RegExp" {
                 // Fold "new RegExp()" to "RegExp()", but only if the argument is a string.
                 // See issue 1260.
                 match n.get_second_child(compiler) {
@@ -455,14 +455,14 @@ impl PeepholeSubstituteAlternateSyntax {
         // and not a user-defined constructor with the same name.
 
         if self.is_ast_normalized(compiler) && constructor_name_node.is_name(compiler) {
-            let class_name = constructor_name_node.get_string(compiler);
+            let class_name = constructor_name_node.get_string_ref(compiler);
 
             let constructor_has_args = constructor_name_node.get_next(compiler).is_some();
 
-            if class_name == "Object" && !constructor_has_args {
+            if *class_name == "Object" && !constructor_has_args {
                 // "Object()" --> "{}"
                 new_literal_node = Some(IR::objectlit(compiler, &[]));
-            } else if class_name == "Array" {
+            } else if *class_name == "Array" {
                 // "Array(arg0, arg1, ...)" --> "[arg0, arg1, ...]"
                 let arg0 = constructor_name_node.get_next(compiler);
                 let action = Self::is_safe_to_fold_array_constructor(compiler, arg0);

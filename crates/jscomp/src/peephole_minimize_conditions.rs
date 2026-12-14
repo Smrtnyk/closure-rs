@@ -40,6 +40,323 @@ use closure_rhino::{
     node::{Ast, NodeId},
     token::Token,
 };
+use std::sync::LazyLock;
+
+/// Rust-only (performance divergence): `CLOSURE_RS_MIN_COND_FAST=off` disables the zero-allocation
+/// stack cost check before `MinimizedCondition::from_condition_node`; `=verify` runs both and
+/// asserts they agree on every fast-path skip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MinCondFastMode {
+    Off,
+    On,
+    Verify,
+}
+
+static MIN_COND_FAST_MODE: LazyLock<MinCondFastMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_MIN_COND_FAST").as_deref() {
+            Ok("off") => MinCondFastMode::Off,
+            Ok("verify") => MinCondFastMode::Verify,
+            _ => MinCondFastMode::On,
+        },
+    );
+
+/// Rust-only (performance divergence): allocation-free mirror of `MinimizedCondition`'s
+/// `MeasuredNode` cost computation, used to reject already-minimal conditions on the stack before
+/// constructing heap-allocated `Rc<[MeasuredNode]>` trees.
+#[derive(Clone, Copy)]
+struct CostNode {
+    token: Token,
+    len: i32,
+    changed: bool,
+    /// Inner child token/length when `token == Token::NOT` (for `without_not`).
+    unnot_token: Token,
+    unnot_len: i32,
+}
+
+impl CostNode {
+    #[inline]
+    fn for_node(ast: &Ast, n: NodeId) -> Self {
+        Self {
+            token: n.get_token(ast),
+            len: 0,
+            changed: false,
+            unnot_token: Token::EMPTY,
+            unnot_len: 0,
+        }
+    }
+
+    #[inline]
+    fn add_not(self) -> Self {
+        let extra = if NodeUtil::precedence(self.token) < NodeUtil::precedence(Token::NOT) {
+            2
+        } else {
+            0
+        };
+        Self {
+            token: Token::NOT,
+            len: self.len.wrapping_add(1 + extra),
+            changed: true,
+            unnot_token: self.token,
+            unnot_len: self.len,
+        }
+    }
+
+    #[inline]
+    fn negate(self) -> Option<Self> {
+        let updated = match self.token {
+            Token::EQ => Token::NE,
+            Token::NE => Token::EQ,
+            Token::SHEQ => Token::SHNE,
+            Token::SHNE => Token::SHEQ,
+            Token::NOT => {
+                // If stripping `NOT` exposes another `NOT` (rare `!!x`), fall back to the full
+                // `MinimizedCondition` tree builder rather than tracking arbitrary nesting.
+                if self.unnot_token == Token::EMPTY || self.unnot_token == Token::NOT {
+                    return None;
+                }
+                return Some(Self {
+                    token: self.unnot_token,
+                    len: self.unnot_len,
+                    changed: true,
+                    unnot_token: Token::EMPTY,
+                    unnot_len: 0,
+                });
+            }
+            _ => return Some(self.add_not()),
+        };
+        Some(Self {
+            token: updated,
+            len: self.len,
+            changed: true,
+            unnot_token: Token::EMPTY,
+            unnot_len: 0,
+        })
+    }
+
+    #[inline]
+    fn add_node_1(parent_tok: Token, child: Self) -> Self {
+        let mut cost = child.len;
+        if parent_tok == Token::NOT {
+            cost = cost.wrapping_add(1);
+        }
+        if NodeUtil::precedence(child.token) < NodeUtil::precedence(parent_tok) {
+            cost = cost.wrapping_add(2);
+        }
+        Self {
+            token: parent_tok,
+            len: cost,
+            changed: child.changed,
+            unnot_token: child.token,
+            unnot_len: child.len,
+        }
+    }
+
+    #[inline]
+    fn add_node_2(parent_tok: Token, left: Self, right: Self) -> Self {
+        let p_prec = NodeUtil::precedence(parent_tok);
+        let mut cost = left.len.wrapping_add(right.len);
+        if NodeUtil::precedence(left.token) < p_prec {
+            cost = cost.wrapping_add(2);
+        }
+        if NodeUtil::precedence(right.token) < p_prec {
+            cost = cost.wrapping_add(2);
+        }
+        Self {
+            token: parent_tok,
+            len: cost,
+            changed: left.changed || right.changed,
+            unnot_token: Token::EMPTY,
+            unnot_len: 0,
+        }
+    }
+
+    #[inline]
+    fn add_node_3(parent_tok: Token, a: Self, b: Self, c: Self) -> Self {
+        let p_prec = NodeUtil::precedence(parent_tok);
+        let mut cost = a.len.wrapping_add(b.len).wrapping_add(c.len);
+        if NodeUtil::precedence(a.token) < p_prec {
+            cost = cost.wrapping_add(2);
+        }
+        if NodeUtil::precedence(b.token) < p_prec {
+            cost = cost.wrapping_add(2);
+        }
+        if NodeUtil::precedence(c.token) < p_prec {
+            cost = cost.wrapping_add(2);
+        }
+        Self {
+            token: parent_tok,
+            len: cost,
+            changed: a.changed || b.changed || c.changed,
+            unnot_token: Token::EMPTY,
+            unnot_len: 0,
+        }
+    }
+
+    #[inline]
+    fn pick_best(a: Self, b: Self) -> Self {
+        if a.len == b.len {
+            if b.changed { a } else { b }
+        } else if a.len < b.len {
+            a
+        } else {
+            b
+        }
+    }
+}
+
+/// Computes `(positive, negative)` costs matching `MinimizedCondition::compute_minimized_condition`
+/// without heap allocation, or returns `None` when a nested double-`NOT` requires the full builder.
+fn compute_condition_cost(ast: &Ast, n: NodeId) -> Option<(CostNode, CostNode)> {
+    let token = n.get_token(ast);
+    match token {
+        Token::NOT => {
+            let first = n.get_first_child(ast).unwrap();
+            let (sub_pos, sub_neg) = compute_condition_cost(ast, first)?;
+            let positive = CostNode::pick_best(CostNode::add_node_1(Token::NOT, sub_pos), sub_neg);
+            let mut negative = CostNode::pick_best(sub_neg.negate()?, sub_pos);
+            negative.changed = true;
+            Some((positive, negative))
+        }
+        Token::AND | Token::OR => {
+            let comp = if token == Token::AND {
+                Token::OR
+            } else {
+                Token::AND
+            };
+            let first = n.get_first_child(ast).unwrap();
+            let last = n.get_last_child(ast).unwrap();
+            let (l_pos, l_neg) = compute_condition_cost(ast, first)?;
+            let (r_pos, r_neg) = compute_condition_cost(ast, last)?;
+            let positive = CostNode::pick_best(
+                CostNode::add_node_2(token, l_pos, r_pos),
+                CostNode::add_node_2(comp, l_neg, r_neg).negate()?,
+            );
+            let mut comp_neg = CostNode::add_node_2(comp, l_neg, r_neg);
+            comp_neg.changed = true;
+            let mut negative = CostNode::pick_best(
+                CostNode::add_node_2(token, l_pos, r_pos).negate()?,
+                comp_neg,
+            );
+            negative.changed = true;
+            Some((positive, negative))
+        }
+        Token::HOOK => {
+            let cond = n.get_first_child(ast).unwrap();
+            let then_node = cond.get_next(ast).unwrap();
+            let else_node = then_node.get_next(ast).unwrap();
+            let (t_pos, t_neg) = compute_condition_cost(ast, then_node)?;
+            let (e_pos, e_neg) = compute_condition_cost(ast, else_node)?;
+            let c_leaf = CostNode::for_node(ast, cond);
+            let positive = CostNode::add_node_3(Token::HOOK, c_leaf, t_pos, e_pos);
+            let mut negative = CostNode::add_node_3(Token::HOOK, c_leaf, t_neg, e_neg);
+            negative.changed = true;
+            Some((positive, negative))
+        }
+        Token::COMMA => {
+            let lhs = n.get_first_child(ast).unwrap();
+            let rhs = lhs.get_next(ast).unwrap();
+            let (r_pos, r_neg) = compute_condition_cost(ast, rhs)?;
+            let l_leaf = CostNode::for_node(ast, lhs);
+            let positive = CostNode::add_node_2(Token::COMMA, l_leaf, r_pos);
+            let mut negative = CostNode::add_node_2(Token::COMMA, l_leaf, r_neg);
+            negative.changed = true;
+            Some((positive, negative))
+        }
+        _ => {
+            let pos = CostNode::for_node(ast, n);
+            let mut neg = pos.negate()?;
+            neg.changed = true;
+            Some((pos, neg))
+        }
+    }
+}
+
+#[inline]
+fn is_minimizable_condition_root(token: Token) -> bool {
+    matches!(
+        token,
+        Token::NOT | Token::AND | Token::OR | Token::HOOK | Token::COMMA
+    )
+}
+
+/// Rust-only (performance divergence): returns `true` iff `n` is guaranteed to return
+/// `Tri::UNKNOWN` from `get_side_effect_free_boolean_value` (either `get_boolean_value == UNKNOWN`
+/// or `may_have_side_effects == true`).
+#[inline]
+fn expr_has_no_pure_boolean_value(ast: &Ast, n: NodeId) -> bool {
+    match n.get_token(ast) {
+        Token::CALL
+        | Token::GETPROP
+        | Token::GETELEM
+        | Token::OPTCHAIN_CALL
+        | Token::OPTCHAIN_GETPROP
+        | Token::OPTCHAIN_GETELEM
+        | Token::THIS
+        | Token::ADD
+        | Token::SUB
+        | Token::MUL
+        | Token::DIV
+        | Token::MOD
+        | Token::EXPONENT
+        | Token::BITAND
+        | Token::BITOR
+        | Token::BITXOR
+        | Token::LSH
+        | Token::RSH
+        | Token::URSH
+        | Token::EQ
+        | Token::NE
+        | Token::SHEQ
+        | Token::SHNE
+        | Token::LT
+        | Token::LE
+        | Token::GT
+        | Token::GE
+        | Token::IN
+        | Token::INSTANCEOF
+        | Token::INC
+        | Token::DEC
+        | Token::DELPROP
+        | Token::TYPEOF
+        | Token::AWAIT
+        | Token::YIELD
+        | Token::DYNAMIC_IMPORT
+        | Token::ASSIGN_ADD
+        | Token::ASSIGN_SUB
+        | Token::ASSIGN_MUL
+        | Token::ASSIGN_DIV
+        | Token::ASSIGN_MOD
+        | Token::ASSIGN_EXPONENT
+        | Token::ASSIGN_BITAND
+        | Token::ASSIGN_BITOR
+        | Token::ASSIGN_BITXOR
+        | Token::ASSIGN_LSH
+        | Token::ASSIGN_RSH
+        | Token::ASSIGN_URSH => true,
+        Token::NAME => {
+            let s = n.get_string_ref(ast);
+            let u = s.as_units();
+            if u.is_empty() {
+                return true;
+            }
+            match u[0] as u8 {
+                b'u' => *s != "undefined",
+                b'N' => *s != "NaN",
+                b'I' => *s != "Infinity",
+                _ => true,
+            }
+        }
+        Token::ASSIGN => n.get_first_child(ast).is_some_and(|lhs| {
+            lhs.is_name(ast)
+                || (lhs.is_get_prop(ast)
+                    && lhs
+                        .get_first_child(ast)
+                        .is_some_and(|recv| recv.is_this(ast)))
+        }),
+        _ => false,
+    }
+}
 
 /// Java's `private static final int AND_PRECEDENCE = NodeUtil.precedence(Token.AND)`.
 fn and_precedence() -> i32 {
@@ -475,6 +792,30 @@ impl PeepholeMinimizeConditions {
     // port: PeepholeMinimizeConditions#tryMinimizeExprResult
     fn try_minimize_expr_result(&self, compiler: &mut AbstractCompiler, n: NodeId) -> NodeId {
         let original_expr = n.get_first_child(compiler).unwrap();
+        let mode = *MIN_COND_FAST_MODE;
+        if mode != MinCondFastMode::Off {
+            let token = original_expr.get_token(compiler);
+            let unchanged = if !is_minimizable_condition_root(token) {
+                true
+            } else if let Some((pos, neg)) = compute_condition_cost(compiler, original_expr) {
+                !pos.changed && pos.token != Token::NOT && pos.len <= neg.len
+            } else {
+                false
+            };
+            if unchanged {
+                if mode == MinCondFastMode::Verify {
+                    let min_cond = MinimizedCondition::from_condition_node(compiler, original_expr);
+                    let m_node =
+                        min_cond.get_minimized(compiler, MinimizationStyle::ALLOW_LEADING_NOT);
+                    assert!(
+                        !m_node.is_not(compiler) && !m_node.will_change(original_expr),
+                        "CLOSURE_RS_MIN_COND_FAST=verify: EXPR_RESULT mismatch on {}",
+                        original_expr.to_string_tree(compiler)
+                    );
+                }
+                return n;
+            }
+        }
         let min_cond = MinimizedCondition::from_condition_node(compiler, original_expr);
         let m_node = min_cond.get_minimized(compiler, MinimizationStyle::ALLOW_LEADING_NOT);
         if m_node.is_not(compiler) {
@@ -536,6 +877,31 @@ impl PeepholeMinimizeConditions {
             }
         }
 
+        let mode = *MIN_COND_FAST_MODE;
+        if mode != MinCondFastMode::Off {
+            let token = original_cond.get_token(compiler);
+            let unchanged = if !is_minimizable_condition_root(token) {
+                true
+            } else if let Some((pos, neg)) = compute_condition_cost(compiler, original_cond) {
+                !pos.changed && pos.token != Token::NOT && pos.len <= neg.len
+            } else {
+                false
+            };
+            if unchanged {
+                if mode == MinCondFastMode::Verify {
+                    let min_cond = MinimizedCondition::from_condition_node(compiler, original_cond);
+                    let m_node =
+                        min_cond.get_minimized(compiler, MinimizationStyle::ALLOW_LEADING_NOT);
+                    assert!(
+                        !m_node.is_not(compiler) && !m_node.will_change(original_cond),
+                        "CLOSURE_RS_MIN_COND_FAST=verify: HOOK mismatch on {}",
+                        original_cond.to_string_tree(compiler)
+                    );
+                }
+                return n;
+            }
+        }
+
         let min_cond = MinimizedCondition::from_condition_node(compiler, original_cond);
         let m_node = min_cond.get_minimized(compiler, MinimizationStyle::ALLOW_LEADING_NOT);
         if m_node.is_not(compiler) {
@@ -569,7 +935,36 @@ impl PeepholeMinimizeConditions {
         let then_branch = original_cond.get_next(compiler).unwrap();
         let else_branch = then_branch.get_next(compiler);
 
-        let min_cond = MinimizedCondition::from_condition_node(compiler, original_cond);
+        let mode = *MIN_COND_FAST_MODE;
+        let min_cond = if mode != MinCondFastMode::Off
+            && is_minimizable_condition_root(original_cond.get_token(compiler))
+            && let Some((pos, neg)) = compute_condition_cost(compiler, original_cond)
+            && !pos.changed
+            && ((pos.token != Token::NOT && pos.len <= neg.len)
+                || (else_branch.is_none()
+                    && !Self::is_foldable_express_block(compiler, then_branch)))
+        {
+            if mode == MinCondFastMode::Verify {
+                let real = MinimizedCondition::from_condition_node(compiler, original_cond);
+                let u = real.get_minimized(compiler, MinimizationStyle::PREFER_UNNEGATED);
+                assert!(
+                    !u.will_change(original_cond),
+                    "CLOSURE_RS_MIN_COND_FAST=verify: IF unnegated mismatch on {}",
+                    original_cond.to_string_tree(compiler)
+                );
+                if else_branch.is_some() || Self::is_foldable_express_block(compiler, then_branch) {
+                    let s = real.get_minimized(compiler, MinimizationStyle::ALLOW_LEADING_NOT);
+                    assert!(
+                        !s.is_not(compiler) && !s.will_change(original_cond),
+                        "CLOSURE_RS_MIN_COND_FAST=verify: IF short mismatch on {}",
+                        original_cond.to_string_tree(compiler)
+                    );
+                }
+            }
+            MinimizedCondition::unoptimized(compiler, original_cond)
+        } else {
+            MinimizedCondition::from_condition_node(compiler, original_cond)
+        };
 
         // Compute two minimized representations. The first representation counts
         // a leading NOT node, and the second ignores a leading NOT node.
@@ -1099,6 +1494,30 @@ impl PeepholeMinimizeConditions {
     // port: PeepholeMinimizeConditions#tryMinimizeCondition
     fn try_minimize_condition(&self, compiler: &mut AbstractCompiler, n: NodeId) -> NodeId {
         let n = self.perform_condition_substitutions(compiler, n);
+        let mode = *MIN_COND_FAST_MODE;
+        if mode != MinCondFastMode::Off {
+            let token = n.get_token(compiler);
+            let unchanged = if !is_minimizable_condition_root(token) {
+                true
+            } else if let Some((pos, _neg)) = compute_condition_cost(compiler, n) {
+                !pos.changed
+            } else {
+                false
+            };
+            if unchanged {
+                if mode == MinCondFastMode::Verify {
+                    let min_cond = MinimizedCondition::from_condition_node(compiler, n);
+                    let minimized =
+                        min_cond.get_minimized(compiler, MinimizationStyle::PREFER_UNNEGATED);
+                    assert!(
+                        !minimized.will_change(n),
+                        "CLOSURE_RS_MIN_COND_FAST=verify: condition mismatch on {}",
+                        n.to_string_tree(compiler)
+                    );
+                }
+                return n;
+            }
+        }
         let min_cond = MinimizedCondition::from_condition_node(compiler, n);
         let minimized = min_cond.get_minimized(compiler, MinimizationStyle::PREFER_UNNEGATED);
         self.replace_node(compiler, n, &minimized)
@@ -1167,7 +1586,7 @@ impl PeepholeMinimizeConditions {
                 // some parens because the comma operator has a low precedence) but
                 // the new AST is easier for other passes to handle.
                 let right_val = self.get_side_effect_free_boolean_value(compiler, right);
-                if self.get_side_effect_free_boolean_value(compiler, right) != Tri::UNKNOWN {
+                if right_val != Tri::UNKNOWN {
                     let r#type = n.get_token(compiler);
 
                     let rval = right_val.to_boolean(true);
@@ -1252,6 +1671,11 @@ impl PeepholeMinimizeConditions {
                 n
             }
             _ => {
+                // Rust-only (performance divergence): skip boolean/side-effect queries for tokens
+                // that never yield a pure boolean value (e.g. `a = 1`, `foo()`, `this.x`).
+                if expr_has_no_pure_boolean_value(compiler, n) {
+                    return n;
+                }
                 // while(true) --> while(1)
                 let n_val = self.get_side_effect_free_boolean_value(compiler, n);
                 if n_val != Tri::UNKNOWN {
@@ -1320,6 +1744,31 @@ impl AbstractPeepholeOptimization for PeepholeMinimizeConditions {
         /// Tries to apply our various peephole minimizations on the passed in node.
         fn optimize_subtree(&mut self, compiler, node) {
             Token::THROW | Token::RETURN => {
+                // Rust-only (performance divergence): when the AST is not normalized,
+                // `are_matching_exits` always returns `false` for `throw` and value-bearing
+                // `return`, and `follow == None` also bails early on them, so both
+                // `try_remove_redundant_exit` and `try_replace_exit_with_break` are no-ops.
+                if !self.is_ast_normalized(compiler)
+                    && (node.is_throw(compiler) || node.has_children(compiler))
+                {
+                    return Some(node);
+                }
+                // Rust-only (performance divergence): a `return expr;` or `throw expr;` at the end
+                // of a function body has `follow == None` and no enclosing break target, so both
+                // `try_remove_redundant_exit` and `try_replace_exit_with_break` are no-ops.
+                if let Some(parent) = node.get_parent(compiler)
+                    && parent.is_block(compiler)
+                    && parent
+                        .get_parent(compiler)
+                        .is_some_and(|gp| gp.is_function(compiler))
+                {
+                    if node.get_next(compiler).is_none()
+                        && (node.is_throw(compiler) || node.has_children(compiler))
+                    {
+                        return Some(node);
+                    }
+                    return self.try_remove_redundant_exit(compiler, node);
+                }
                 let result = self.try_remove_redundant_exit(compiler, node);
                 if result != Some(node) {
                     return result;
