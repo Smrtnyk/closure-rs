@@ -512,6 +512,9 @@ pub trait FunctionType {
     fn set_explicit_unrestricted(self, reg: &mut JSTypeRegistry);
     fn has_implemented_interfaces(self, reg: &mut JSTypeRegistry, ast: &Ast) -> bool;
     fn get_parameters(self, reg: &JSTypeRegistry) -> Vec<Parameter>;
+    /// Rust-only (performance divergence): borrows the function's parameter slice directly without
+    /// cloning `Vec<Parameter>`.
+    fn get_parameters_ref(self, reg: &JSTypeRegistry) -> &[Parameter];
     fn get_min_arity(self, reg: &JSTypeRegistry) -> usize;
     fn get_max_arity(self, reg: &JSTypeRegistry) -> usize;
     fn get_return_type(self, reg: &JSTypeRegistry) -> TypeId;
@@ -655,10 +658,15 @@ impl FunctionType for TypeId {
     fn get_parameters(self, reg: &JSTypeRegistry) -> Vec<Parameter> {
         arrow_type::get_parameter_list(self.get_internal_arrow_type(reg), reg)
     }
+    /// Rust-only (performance divergence): borrows the parameter slice directly.
+    #[inline]
+    fn get_parameters_ref(self, reg: &JSTypeRegistry) -> &[Parameter] {
+        arrow_type::get_parameter_list_ref(self.get_internal_arrow_type(reg), reg)
+    }
     // port: FunctionType#getMinArity
     fn get_min_arity(self, reg: &JSTypeRegistry) -> usize {
         let mut min = 0;
-        for (index, parameter) in self.get_parameters(reg).iter().enumerate() {
+        for (index, parameter) in self.get_parameters_ref(reg).iter().enumerate() {
             if !parameter.is_optional() && !parameter.is_variadic() {
                 min = index + 1;
             }
@@ -667,7 +675,7 @@ impl FunctionType for TypeId {
     }
     // port: FunctionType#getMaxArity
     fn get_max_arity(self, reg: &JSTypeRegistry) -> usize {
-        let params = self.get_parameters(reg);
+        let params = self.get_parameters_ref(reg);
         if params.last().is_some_and(Parameter::is_variadic) {
             i32::MAX as usize
         } else {
@@ -1094,6 +1102,27 @@ pub(crate) fn for_each_own_property_name(
         });
     } else {
         properties.for_each_own_property_name(visit);
+    }
+}
+
+/// Rust-only (performance divergence): filtered counterpart to `for_each_own_property_name`.
+pub(crate) fn for_each_own_property_name_filtered(
+    t: TypeId,
+    reg: &JSTypeRegistry,
+    mut pred: impl FnMut(&JsString) -> bool,
+    mut visit: impl FnMut(&JsString),
+) {
+    let has_prototype = reg.function_data(t).prototype_slot.is_some();
+    let properties = &reg.prototype_data(t).properties;
+    if has_prototype {
+        let prototype = JsString::from("prototype");
+        if pred(&prototype) {
+            visit(&prototype);
+        }
+        properties
+            .for_each_own_property_name_filtered(|name| name != &prototype && pred(name), visit);
+    } else {
+        properties.for_each_own_property_name_filtered(pred, visit);
     }
 }
 // port: FunctionType#setPrototypeBasedOn

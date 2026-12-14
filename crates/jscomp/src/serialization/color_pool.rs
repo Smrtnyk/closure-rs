@@ -41,8 +41,115 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 ///
 /// It's possible for two Color objects with the same ID to have different definitions between
 /// different ColorPools, but mixing multiple ColorPools is likely a design error.
+/// Rust-only (performance divergence): holds an immutable pre-validated runtime shard (such as
+/// `runtime_libs.typedast`) inside `ColorPool` so runtime-only `Color`s that do not overlap user
+/// types, `REQUIRED_IDS`, or disambiguation edges are materialized lazily on `ColorPool::get_color`
+/// instead of eagerly on every compile.
+struct LazyRuntimeShard {
+    types: Arc<TypePool>,
+    strings: ShardStrings,
+    rt_ids: Arc<[ColorId]>,
+    rt_id_to_idx: LookupMap<ColorId, u32>,
+    rt_colors: Vec<Option<Color>>,
+    rt_state: Vec<u8>,
+}
+
+impl LazyRuntimeShard {
+    #[inline]
+    fn resolve_runtime_ptr(&mut self, ptr: i32) -> Color {
+        if TypePointers::is_axiomatic(ptr) {
+            OFFSET_TO_AXIOMATIC_COLOR[ptr as usize].clone()
+        } else {
+            self.resolve_runtime_idx(TypePointers::trim_offset(ptr) as usize)
+        }
+    }
+
+    fn resolve_runtime_idx(&mut self, rt_idx: usize) -> Color {
+        if let Some(existing) = &self.rt_colors[rt_idx] {
+            return existing.clone();
+        }
+        let id = self.rt_ids[rt_idx];
+        if self.rt_state[rt_idx] == 1 {
+            MalformedTypedAstException::new(format!("Cyclic Color structure detected: [{{{id}}}]"))
+                .throw();
+        }
+        self.rt_state[rt_idx] = 1;
+        // Clone the TypePool Arc cheaply so we can recursively borrow `&mut self`.
+        let types = Arc::clone(&self.types);
+        let proto = &types.get_type_list()[rt_idx];
+        let result = match proto.get_kind_case() {
+            TypeProtoKindCase::OBJECT => {
+                let obj_proto = proto.get_object();
+                let inst_list = obj_proto.get_instance_type_list();
+                let proto_list = obj_proto.get_prototype_list();
+                let own_count = obj_proto.get_own_property_count() as usize;
+                let mut instance_colors = if inst_list.is_empty() {
+                    IndexSet::default()
+                } else {
+                    IndexSet::with_capacity_and_hasher(inst_list.len(), Default::default())
+                };
+                let mut prototypes = if proto_list.is_empty() {
+                    IndexSet::default()
+                } else {
+                    IndexSet::with_capacity_and_hasher(proto_list.len(), Default::default())
+                };
+                let mut own_properties = if own_count == 0 {
+                    IndexSet::default()
+                } else {
+                    IndexSet::with_capacity_and_hasher(own_count, Default::default())
+                };
+                for &ptr in inst_list {
+                    let color = self.resolve_runtime_ptr(ptr);
+                    instance_colors.insert(color);
+                }
+                for &ptr in proto_list {
+                    let color = self.resolve_runtime_ptr(ptr);
+                    prototypes.insert(color);
+                }
+                for i in 0..obj_proto.get_own_property_count() {
+                    own_properties.insert(self.strings.get(obj_proto.get_own_property(i)));
+                }
+                Color::single_builder()
+                    .set_id(id)
+                    .set_instance_colors(instance_colors)
+                    .set_prototypes(prototypes)
+                    .set_own_properties(own_properties)
+                    .set_closure_assert(obj_proto.get_closure_assert())
+                    .set_constructor(obj_proto.get_marked_constructor())
+                    .set_invalidating(obj_proto.get_is_invalidating())
+                    .set_properties_keep_original_name(
+                        obj_proto.get_properties_keep_original_name(),
+                    )
+                    .build()
+            }
+            TypeProtoKindCase::UNION => {
+                let rt_members = proto.get_union().get_union_member_list();
+                let mut union =
+                    IndexSet::with_capacity_and_hasher(rt_members.len(), Default::default());
+                for &member_ptr in rt_members {
+                    let member = self.resolve_runtime_ptr(member_ptr);
+                    MalformedTypedAstException::check_well_formed_with_param(
+                        !member.is_union(),
+                        "Reconciling union with non-union",
+                        &DebugParam(proto),
+                    );
+                    union.insert(member);
+                }
+                let result = Color::create_union_owned_flat(union);
+                check_state!(id == result.get_id(), "%s == %s", id, result);
+                result
+            }
+            _ => panic!("{proto:?}"),
+        };
+        self.rt_colors[rt_idx] = Some(result.clone());
+        self.rt_state[rt_idx] = 2;
+        result
+    }
+}
+
 pub struct ColorPool {
     id_to_color: IndexMap<ColorId, Color>,
+    lazy_runtime: Option<Mutex<LazyRuntimeShard>>,
     color_registry: Arc<ColorRegistry>,
     /// Non-empty for testing only. Normally empty to save on memory.
     shard_views: Vec<Arc<ShardView>>,
@@ -57,6 +164,21 @@ impl ColorPool {
     ) -> Self {
         Self {
             id_to_color,
+            lazy_runtime: None,
+            color_registry,
+            shard_views,
+        }
+    }
+
+    fn new_with_lazy_runtime(
+        id_to_color: IndexMap<ColorId, Color>,
+        lazy_runtime: Option<Mutex<LazyRuntimeShard>>,
+        color_registry: Arc<ColorRegistry>,
+        shard_views: Vec<Arc<ShardView>>,
+    ) -> Self {
+        Self {
+            id_to_color,
+            lazy_runtime,
             color_registry,
             shard_views,
         }
@@ -64,7 +186,24 @@ impl ColorPool {
 
     // port: ColorPool#getColor
     pub fn get_color(&self, id: ColorId) -> Option<Color> {
-        self.id_to_color.get(&id).cloned()
+        if let Some(color) = self.id_to_color.get(&id) {
+            return Some(color.clone());
+        }
+        if let Some(lazy) = &self.lazy_runtime {
+            let mut guard = lazy.lock().unwrap();
+            if let Some(&rt_idx) = guard.rt_id_to_idx.get(&id) {
+                return Some(guard.resolve_runtime_idx(rt_idx as usize));
+            }
+        }
+        None
+    }
+
+    /// Rust-only (verification): return all runtime `ColorId`s held in `lazy_runtime`.
+    pub(super) fn lazy_runtime_color_ids(&self) -> Vec<ColorId> {
+        match &self.lazy_runtime {
+            Some(lazy) => lazy.lock().unwrap().rt_ids.to_vec(),
+            None => Vec::new(),
+        }
     }
 
     // port: ColorPool#getRegistry
@@ -109,6 +248,7 @@ pub fn default_type_pool() -> Arc<TypePool> {
 /// A view of the pool based on one of the input shards.
 pub struct ShardView {
     trimmed_offset_to_id: Arc<[ColorId]>,
+    prevalidated: bool,
 
     // Fields only present before/while the ColorPool is being built. Null afterwards.
     pools: Mutex<Option<(Arc<TypePool>, ShardStrings)>>,
@@ -123,9 +263,11 @@ impl ShardView {
         type_pool: Arc<TypePool>,
         string_pool: ShardStrings,
         trimmed_offset_to_id: Arc<[ColorId]>,
+        prevalidated: bool,
     ) -> Self {
         Self {
             trimmed_offset_to_id,
+            prevalidated,
             pools: Mutex::new(Some((type_pool, string_pool))),
             color_pool: OnceLock::new(),
         }
@@ -276,6 +418,7 @@ impl Builder {
         self.register_shard(
             type_pool,
             ShardStrings::Serialized(string_pool),
+            false,
             create_trimmed_offset_to_id,
         )
     }
@@ -295,6 +438,7 @@ impl Builder {
         self.register_shard(
             Arc::new(type_pool),
             ShardStrings::Interned(strings.into()),
+            false,
             |_| Arc::from(ids),
         )
     }
@@ -312,15 +456,19 @@ impl Builder {
             trimmed_offset_to_id.as_ref(),
             create_trimmed_offset_to_id(&type_pool).as_ref()
         );
-        self.register_shard(type_pool, ShardStrings::Serialized(string_pool), |_| {
-            trimmed_offset_to_id
-        })
+        self.register_shard(
+            type_pool,
+            ShardStrings::Serialized(string_pool),
+            true,
+            |_| trimmed_offset_to_id,
+        )
     }
 
     fn register_shard(
         &mut self,
         type_pool: Arc<TypePool>,
         string_pool: ShardStrings,
+        prevalidated: bool,
         color_ids: impl FnOnce(&TypePool) -> Arc<[ColorId]>,
     ) -> Arc<ShardView> {
         check_state!(!self.has_proto_rows, "build has already been called");
@@ -340,6 +488,7 @@ impl Builder {
             type_pool.clone(),
             string_pool,
             trimmed_offset_to_id,
+            prevalidated,
         ));
         self.proto_to_shard
             .insert(key, (type_pool.clone(), shard.clone()));
@@ -367,7 +516,7 @@ impl Builder {
         for (type_pool, view) in self.proto_to_shard.values() {
             let (_, strings) = view.pools();
             let ids = Arc::clone(&view.trimmed_offset_to_id);
-            copy.register_shard(type_pool.clone(), strings, |_| ids);
+            copy.register_shard(type_pool.clone(), strings, view.prevalidated, |_| ids);
         }
         copy
     }
@@ -731,6 +880,12 @@ impl Builder {
                     }
                 }
 
+                // Rust-only (performance divergence): when the sole pre-registered shard is
+                // pre-validated (built-in `runtime_libs.typedast`), resolve only direct-overlapping
+                // runtime colors, `REQUIRED_IDS`, and disambiguation-edge endpoints eagerly, and
+                // defer untouched runtime-only colors to `ColorPool::lazy_runtime`.
+                let lazy_runtime_eligible =
+                    !self.for_testing && shards.first().is_some_and(|s| s.view.prevalidated);
                 {
                     let (rt_protos, rt_ids, rt_strings) = match shards.first() {
                         Some(s) => (
@@ -755,20 +910,55 @@ impl Builder {
                         axiomatic_len,
                     };
                     closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(|| {
-                        for rt_idx in 0..rt_len {
-                            if reconciler.rt_colors[rt_idx].is_none() {
-                                reconciler.resolve_runtime_idx(rt_idx);
+                        if lazy_runtime_eligible {
+                            for ptr in axiomatic_len..total_direct_len {
+                                if reconciler.direct_colors[ptr].is_none() {
+                                    reconciler.resolve_direct(ptr);
+                                }
                             }
-                        }
-                        for ptr in axiomatic_len..total_direct_len {
-                            if reconciler.direct_colors[ptr].is_none() {
-                                reconciler.resolve_direct(ptr);
+                            for &color_id in color_registry::REQUIRED_IDS.iter() {
+                                if !required_to_direct.contains_key(&color_id)
+                                    && let Some(&rt_idx) = rt_id_to_idx.get(&color_id)
+                                    && reconciler.rt_colors[rt_idx as usize].is_none()
+                                {
+                                    reconciler.resolve_runtime_idx(rt_idx as usize);
+                                }
+                            }
+                            if let Some(inputs) = shards.first() {
+                                let shard = &inputs.view;
+                                for edge in inputs.types.get_disambiguation_edges_list() {
+                                    let sub_p = validate_pointer(edge.get_subtype(), shard);
+                                    if !TypePointers::is_axiomatic(sub_p) {
+                                        let idx = TypePointers::trim_offset(sub_p) as usize;
+                                        if reconciler.rt_colors[idx].is_none() {
+                                            reconciler.resolve_runtime_idx(idx);
+                                        }
+                                    }
+                                    let sup_p = validate_pointer(edge.get_supertype(), shard);
+                                    if !TypePointers::is_axiomatic(sup_p) {
+                                        let idx = TypePointers::trim_offset(sup_p) as usize;
+                                        if reconciler.rt_colors[idx].is_none() {
+                                            reconciler.resolve_runtime_idx(idx);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for rt_idx in 0..rt_len {
+                                if reconciler.rt_colors[rt_idx].is_none() {
+                                    reconciler.resolve_runtime_idx(rt_idx);
+                                }
+                            }
+                            for ptr in axiomatic_len..total_direct_len {
+                                if reconciler.direct_colors[ptr].is_none() {
+                                    reconciler.resolve_direct(ptr);
+                                }
                             }
                         }
                     });
                 }
 
-                if let Some(shard) = shards.first() {
+                if !lazy_runtime_eligible && let Some(shard) = shards.first() {
                     let rt_ids = shard.view.trimmed_offset_to_id.as_ref();
                     self.id_to_color.reserve(rt_len);
                     for (rt_idx, color) in rt_colors.iter().enumerate() {
@@ -835,8 +1025,24 @@ impl Builder {
                     }
                 }
 
-                let color_pool = Arc::new(ColorPool::new(
+                let lazy_runtime = if lazy_runtime_eligible {
+                    shards.into_iter().next().map(|shard| {
+                        Mutex::new(LazyRuntimeShard {
+                            types: shard.types,
+                            strings: shard.strings,
+                            rt_ids: Arc::clone(&shard.view.trimmed_offset_to_id),
+                            rt_id_to_idx,
+                            rt_colors,
+                            rt_state,
+                        })
+                    })
+                } else {
+                    None
+                };
+
+                let color_pool = Arc::new(ColorPool::new_with_lazy_runtime(
                     std::mem::take(&mut self.id_to_color),
+                    lazy_runtime,
                     Arc::new(self.registry.build()),
                     shard_views_for_testing,
                 ));

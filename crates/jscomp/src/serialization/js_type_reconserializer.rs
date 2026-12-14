@@ -1084,23 +1084,21 @@ impl JSTypeReconserializer {
             }
 
             if jstypes_len == 1 {
-                closure_jstype::object_type::for_each_own_property_name(
+                closure_jstype::object_type::for_each_own_property_name_filtered(
                     obj_type,
                     reg,
+                    |own_property| ast_properties.contains(own_property),
                     |own_property| {
-                        if ast_properties.contains(own_property) {
-                            own_properties.insert(own_property.clone());
-                        }
+                        own_properties.insert(own_property.clone());
                     },
                 );
             } else {
-                closure_jstype::object_type::for_each_own_property_name(
+                closure_jstype::object_type::for_each_own_property_name_filtered(
                     obj_type,
                     reg,
+                    |own_property| ast_properties.contains(own_property),
                     |own_property| {
-                        if ast_properties.contains(own_property)
-                            && !own_properties.contains(own_property)
-                        {
+                        if !own_properties.contains(own_property) {
                             own_properties.insert(own_property.clone());
                         }
                     },

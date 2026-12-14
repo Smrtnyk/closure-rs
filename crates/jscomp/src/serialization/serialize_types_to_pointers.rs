@@ -33,6 +33,7 @@
 // Ported from Gson 2.9.1 (https://github.com/google/gson): com/google/gson/Gson.java.
 
 //! Port of serialization/SerializeTypesToPointers.java.
+use super::convert_types_to_colors::{FastTypesToColorsMode, fast_types_to_colors_mode};
 use super::js_type_reconserializer::JSTypeReconserializer;
 use super::serialization_options::SerializationOptions;
 use super::string_pool::StringPoolBuilder;
@@ -49,10 +50,11 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jscomp_colors::color_id::ColorId;
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::node::{Ast, NodeId, Prop};
 use closure_rhino::token::Token;
 use closure_sourcemap::gson::stream::json_writer::JsonWriter;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -112,6 +114,7 @@ impl SerializeTypesToPointers {
     pub(super) fn gather_and_lower_direct(
         compiler: &mut AbstractCompiler,
         root: NodeId,
+        js_root: NodeId,
         serialization_options: SerializationOptions,
         color_pool_builder: &mut super::color_pool::Builder,
     ) -> (Arc<super::color_pool::ColorPool>, Vec<Option<Color>>) {
@@ -123,17 +126,9 @@ impl SerializeTypesToPointers {
         let mut reconserializer =
             JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
 
-        let mut properties = LookupSet::with_capacity(8192);
-        let mut seen_pointers: Vec<i32> = Vec::with_capacity(16_384);
-        let mut search = DirectTypeSearchCallback {
-            jstype_reconserializer: &mut reconserializer,
-            seen_pointers: &mut seen_pointers,
-            properties: Some(&mut properties),
-            last_prop: None,
-        };
-        search.traverse(compiler, root);
+        let (properties, seen_pointers) =
+            gather_direct_types_and_props(registry, ast, root, js_root, &mut reconserializer);
 
-        let (registry, ast) = compiler.get_type_registry_and_ast();
         for mismatch in &mismatches {
             reconserializer.serialize_type(registry, ast, mismatch.found());
             reconserializer.serialize_type(registry, ast, mismatch.required());
@@ -157,6 +152,7 @@ impl SerializeTypesToPointers {
     pub(super) fn gather_and_lower_direct_with_verify(
         compiler: &mut AbstractCompiler,
         root: NodeId,
+        js_root: NodeId,
         serialization_options: SerializationOptions,
         color_pool_builder: &mut super::color_pool::Builder,
     ) -> (
@@ -172,17 +168,9 @@ impl SerializeTypesToPointers {
         let mut reconserializer =
             JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
 
-        let mut properties = LookupSet::with_capacity(8192);
-        let mut seen_pointers: Vec<i32> = Vec::with_capacity(16_384);
-        let mut search = DirectTypeSearchCallback {
-            jstype_reconserializer: &mut reconserializer,
-            seen_pointers: &mut seen_pointers,
-            properties: Some(&mut properties),
-            last_prop: None,
-        };
-        search.traverse(compiler, root);
+        let (properties, seen_pointers) =
+            gather_direct_types_and_props(registry, ast, root, js_root, &mut reconserializer);
 
-        let (registry, ast) = compiler.get_type_registry_and_ast();
         for mismatch in &mismatches {
             reconserializer.serialize_type(registry, ast, mismatch.found());
             reconserializer.serialize_type(registry, ast, mismatch.required());
@@ -393,40 +381,459 @@ fn collect_property(properties: &mut LookupSet<JsString>, ast: &Ast, n: NodeId) 
     }
 }
 
+const SHADOW_PROP_MASK: u64 = 1u64 << (Prop::CLOSURE_UNAWARE_SHADOW as u8);
+const PARALLEL_GATHER_MIN_USER_CHARS: usize = 100_000;
+
+/// Rust-only (performance divergence): read-only LPT work plan for parallel post-order collection
+/// of unique `TypeId`s and referenced property names across `externs_and_js_root`.
+struct DirectScanPlan {
+    flat_roots: Vec<NodeId>,
+    unit_ranges: Vec<(Range<usize>, usize)>,
+    post_nodes: Vec<(usize, NodeId)>,
+}
+
+impl DirectScanPlan {
+    fn build(ast: &Ast, externs_and_js_root: NodeId, js_root: NodeId) -> Self {
+        let mut js_script_count = 0usize;
+        let mut s = js_root.get_first_child(ast);
+        while let Some(c) = s {
+            js_script_count += 1;
+            s = c.get_next(ast);
+        }
+        let split_all_js = js_script_count < 16;
+
+        let mut flat_roots = Vec::new();
+        let mut unit_ranges = Vec::new();
+        let mut post_nodes = Vec::new();
+
+        let push_chunked_children =
+            |container: NodeId,
+             flat_roots: &mut Vec<NodeId>,
+             unit_ranges: &mut Vec<(Range<usize>, usize)>| {
+                let start = flat_roots.len();
+                let mut ch = container.get_first_child(ast);
+                while let Some(c) = ch {
+                    flat_roots.push(c);
+                    ch = c.get_next(ast);
+                }
+                let count = flat_roots.len() - start;
+                if count > 0 {
+                    let chunk_size = count.div_ceil(32).max(1);
+                    let mut pos = start;
+                    while pos < start + count {
+                        let end = (pos + chunk_size).min(start + count);
+                        let weight: usize = flat_roots[pos..end]
+                            .iter()
+                            .map(|n| n.get_length(ast).max(1) as usize)
+                            .sum();
+                        unit_ranges.push((pos..end, weight));
+                        pos = end;
+                    }
+                }
+            };
+
+        let mut top = externs_and_js_root.get_first_child(ast);
+        while let Some(root_child) = top {
+            if root_child.is_root(ast) || root_child == js_root {
+                let mut sc = root_child.get_first_child(ast);
+                while let Some(script) = sc {
+                    if script.is_script(ast) && NodeUtil::is_from_type_summary(ast, script) {
+                        sc = script.get_next(ast);
+                        continue;
+                    }
+                    let script_len = script.get_length(ast).max(0) as usize;
+                    let should_split = root_child == js_root
+                        && script.is_script(ast)
+                        && (split_all_js || script_len >= 100_000);
+                    if should_split {
+                        if let Some(first) = script.get_first_child(ast)
+                            && first.is_module_body(ast)
+                            && first.get_next(ast).is_none()
+                        {
+                            push_chunked_children(first, &mut flat_roots, &mut unit_ranges);
+                            post_nodes.push((unit_ranges.len(), first));
+                            post_nodes.push((unit_ranges.len(), script));
+                        } else {
+                            push_chunked_children(script, &mut flat_roots, &mut unit_ranges);
+                            post_nodes.push((unit_ranges.len(), script));
+                        }
+                    } else {
+                        let idx = flat_roots.len();
+                        flat_roots.push(script);
+                        unit_ranges.push((idx..idx + 1, script_len.max(1)));
+                    }
+                    sc = script.get_next(ast);
+                }
+                post_nodes.push((unit_ranges.len(), root_child));
+            } else {
+                let idx = flat_roots.len();
+                let len = root_child.get_length(ast).max(1) as usize;
+                flat_roots.push(root_child);
+                unit_ranges.push((idx..idx + 1, len));
+            }
+            top = root_child.get_next(ast);
+        }
+        post_nodes.push((unit_ranges.len(), externs_and_js_root));
+
+        Self {
+            flat_roots,
+            unit_ranges,
+            post_nodes,
+        }
+    }
+
+    fn collect_parallel(
+        &self,
+        ast: &Ast,
+        type_count: usize,
+        threads: usize,
+    ) -> (Vec<TypeId>, LookupSet<JsString>) {
+        let flat_roots = &self.flat_roots;
+        let unit_ranges = &self.unit_ranges;
+        let bitset_words = type_count.div_ceil(64);
+        let mut dispatch_order: Vec<usize> = (0..unit_ranges.len()).collect();
+        dispatch_order.sort_unstable_by(|&a, &b| unit_ranges[b].1.cmp(&unit_ranges[a].1));
+
+        let worker_results = crate::parallel_parse::run_scoped_indexed(
+            "closure-gather-types",
+            threads,
+            &dispatch_order,
+            |_dispatch_pos, &orig_idx| {
+                let range = &unit_ranges[orig_idx].0;
+                let mut seen_bits = vec![0u64; bitset_words];
+                let mut unique_types = Vec::new();
+                let mut props_seen = LookupSet::default();
+                let mut props_list = Vec::new();
+                for &root in &flat_roots[range.clone()] {
+                    scan_direct_readonly::<true>(
+                        ast,
+                        root,
+                        &mut seen_bits,
+                        &mut unique_types,
+                        &mut props_seen,
+                        &mut props_list,
+                    );
+                }
+                if unique_types.is_empty() && props_list.is_empty() {
+                    None
+                } else {
+                    Some((orig_idx, unique_types, props_list))
+                }
+            },
+        );
+
+        let mut by_unit: Vec<Option<(Vec<TypeId>, Vec<JsString>)>> =
+            (0..unit_ranges.len()).map(|_| None).collect();
+        let mut total_props = 0usize;
+        for chunk in worker_results {
+            for (_dispatch_pos, (orig_idx, types, props)) in chunk {
+                total_props += props.len();
+                by_unit[orig_idx] = Some((types, props));
+            }
+        }
+
+        let mut global_bits = vec![0u64; bitset_words];
+        let mut ordered_types = Vec::with_capacity(type_count.min(4096));
+        let mut all_props = LookupSet::with_capacity(total_props.min(8192));
+        let mut post_idx = 0usize;
+
+        let push_unique =
+            |ty: TypeId, global_bits: &mut Vec<u64>, ordered_types: &mut Vec<TypeId>| {
+                let idx = ty.0 as usize;
+                let word = idx >> 6;
+                let mask = 1u64 << (idx & 63);
+                if word >= global_bits.len() {
+                    global_bits.resize(word + 1, 0);
+                }
+                if (global_bits[word] & mask) == 0 {
+                    global_bits[word] |= mask;
+                    ordered_types.push(ty);
+                }
+            };
+
+        let mut dummy_props_list = Vec::new();
+        let visit_post_node = |node: NodeId,
+                               global_bits: &mut Vec<u64>,
+                               ordered_types: &mut Vec<TypeId>,
+                               all_props: &mut LookupSet<JsString>,
+                               dummy_props_list: &mut Vec<JsString>| {
+            let token = node.get_token(ast);
+            collect_property(all_props, ast, node);
+            if token != Token::ROOT
+                && let Some(ty) = node.get_jstype(ast)
+            {
+                push_unique(ty, global_bits, ordered_types);
+            }
+            if token == Token::NAME
+                && ast.node_has_any_prop(node, SHADOW_PROP_MASK)
+                && let Some(shadow) = node.get_closure_unaware_shadow(ast)
+            {
+                let function = shadow
+                    .get_first_first_child(ast)
+                    .unwrap()
+                    .get_first_child(ast)
+                    .unwrap();
+                scan_direct_readonly::<false>(
+                    ast,
+                    function,
+                    global_bits,
+                    ordered_types,
+                    all_props,
+                    dummy_props_list,
+                );
+            }
+        };
+
+        for (unit_idx, entry) in by_unit.into_iter().enumerate() {
+            while post_idx < self.post_nodes.len() && self.post_nodes[post_idx].0 == unit_idx {
+                visit_post_node(
+                    self.post_nodes[post_idx].1,
+                    &mut global_bits,
+                    &mut ordered_types,
+                    &mut all_props,
+                    &mut dummy_props_list,
+                );
+                post_idx += 1;
+            }
+            if let Some((types, props)) = entry {
+                for ty in types {
+                    push_unique(ty, &mut global_bits, &mut ordered_types);
+                }
+                for p in props {
+                    all_props.insert(p);
+                }
+            }
+        }
+        while post_idx < self.post_nodes.len() {
+            visit_post_node(
+                self.post_nodes[post_idx].1,
+                &mut global_bits,
+                &mut ordered_types,
+                &mut all_props,
+                &mut dummy_props_list,
+            );
+            post_idx += 1;
+        }
+        (ordered_types, all_props)
+    }
+}
+
+fn scan_direct_readonly<const COLLECT_PROPS: bool>(
+    ast: &Ast,
+    n: NodeId,
+    seen_bits: &mut Vec<u64>,
+    unique_types: &mut Vec<TypeId>,
+    props_seen: &mut LookupSet<JsString>,
+    props_list: &mut Vec<JsString>,
+) {
+    let token = n.get_token(ast);
+    if token == Token::SCRIPT && NodeUtil::is_from_type_summary(ast, n) {
+        return;
+    }
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        let next = c.get_next(ast);
+        scan_direct_readonly::<COLLECT_PROPS>(
+            ast,
+            c,
+            seen_bits,
+            unique_types,
+            props_seen,
+            props_list,
+        );
+        child = next;
+    }
+    if COLLECT_PROPS {
+        match token {
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                let s = n.get_string_ref(ast);
+                if !props_seen.contains(s) {
+                    let owned = s.clone();
+                    props_seen.insert(owned.clone());
+                    props_list.push(owned);
+                }
+            }
+            Token::STRING_KEY
+            | Token::MEMBER_FUNCTION_DEF
+            | Token::MEMBER_FIELD_DEF
+            | Token::GETTER_DEF
+            | Token::SETTER_DEF
+                if !n.is_quoted_string_key(ast) =>
+            {
+                let s = n.get_string_ref(ast);
+                if !props_seen.contains(s) {
+                    let owned = s.clone();
+                    props_seen.insert(owned.clone());
+                    props_list.push(owned);
+                }
+            }
+            _ => {}
+        }
+    }
+    if token != Token::ROOT
+        && let Some(ty) = n.get_jstype(ast)
+    {
+        let idx = ty.0 as usize;
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        if word >= seen_bits.len() {
+            seen_bits.resize(word + 1, 0);
+        }
+        if (seen_bits[word] & mask) == 0 {
+            seen_bits[word] |= mask;
+            unique_types.push(ty);
+        }
+    }
+    if token == Token::NAME
+        && ast.node_has_any_prop(n, SHADOW_PROP_MASK)
+        && let Some(shadow) = n.get_closure_unaware_shadow(ast)
+    {
+        let function = shadow
+            .get_first_first_child(ast)
+            .unwrap()
+            .get_first_child(ast)
+            .unwrap();
+        scan_direct_readonly::<false>(
+            ast,
+            function,
+            seen_bits,
+            unique_types,
+            props_seen,
+            props_list,
+        );
+    }
+}
+
+fn gather_direct_types_and_props(
+    registry: &mut closure_jstype::JSTypeRegistry,
+    ast: &Ast,
+    root: NodeId,
+    js_root: NodeId,
+    reconserializer: &mut JSTypeReconserializer,
+) -> (LookupSet<JsString>, Vec<i32>) {
+    let type_count = registry.type_count();
+    let fast_mode = fast_types_to_colors_mode();
+    let user_chars = crate::parallel_parse::root_source_chars(ast, js_root);
+
+    let try_parallel = match fast_mode {
+        FastTypesToColorsMode::Off => false,
+        FastTypesToColorsMode::On => user_chars >= PARALLEL_GATHER_MIN_USER_CHARS,
+        FastTypesToColorsMode::Verify => true,
+    };
+
+    if try_parallel {
+        let plan = DirectScanPlan::build(ast, root, js_root);
+        let threads = if fast_mode == FastTypesToColorsMode::Verify {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                plan.unit_ranges.len(),
+                2,
+                user_chars.max(PARALLEL_GATHER_MIN_USER_CHARS),
+                100_000,
+                8,
+            )
+            .max(2)
+        } else {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                plan.unit_ranges.len(),
+                2,
+                user_chars,
+                100_000,
+                8,
+            )
+        };
+        if threads >= 2 {
+            let (ordered_types, properties) = plan.collect_parallel(ast, type_count, threads);
+            if fast_mode == FastTypesToColorsMode::Verify {
+                let mut serial_bits = vec![0u64; type_count.div_ceil(64)];
+                let mut serial_types = Vec::new();
+                let mut serial_props_seen = LookupSet::default();
+                let mut serial_props_list = Vec::new();
+                scan_direct_readonly::<true>(
+                    ast,
+                    root,
+                    &mut serial_bits,
+                    &mut serial_types,
+                    &mut serial_props_seen,
+                    &mut serial_props_list,
+                );
+                assert_eq!(
+                    ordered_types, serial_types,
+                    "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: parallel DirectTypeSearchCallback type order mismatch"
+                );
+                assert_eq!(
+                    properties.len(),
+                    serial_props_seen.len(),
+                    "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: parallel DirectTypeSearchCallback property count mismatch"
+                );
+                for p in &serial_props_list {
+                    assert!(
+                        properties.contains(p),
+                        "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: missing property {p}"
+                    );
+                }
+            }
+            let mut seen_pointers = vec![-1i32; type_count];
+            for ty in ordered_types {
+                let idx = ty.0 as usize;
+                if idx >= seen_pointers.len() {
+                    seen_pointers.resize(idx + 1, -1);
+                }
+                let pointer = reconserializer.serialize_type(registry, ast, ty);
+                seen_pointers[idx] = pointer;
+            }
+            return (properties, seen_pointers);
+        }
+    }
+
+    let prop_cap = (ast.node_count() as usize / 16).clamp(256, 8192);
+    let mut properties = LookupSet::with_capacity(prop_cap);
+    let mut seen_pointers: Vec<i32> = vec![-1; type_count];
+    let mut search = DirectTypeSearchCallback {
+        jstype_reconserializer: reconserializer,
+        seen_pointers: &mut seen_pointers,
+        properties: Some(&mut properties),
+    };
+    search.traverse(registry, ast, root);
+    (properties, seen_pointers)
+}
+
 /// Rust-only (performance divergence): direct AST type gatherer that records `TypeId -> pointer`
 /// in a dense `Vec<i32>` without building `type_pointers_by_jstype: IndexMap<TypeId, i32>`.
 struct DirectTypeSearchCallback<'a> {
     jstype_reconserializer: &'a mut JSTypeReconserializer,
     seen_pointers: &'a mut Vec<i32>,
     properties: Option<&'a mut LookupSet<JsString>>,
-    last_prop: Option<JsString>,
 }
 
 impl DirectTypeSearchCallback<'_> {
-    fn traverse(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        let token = n.get_token(compiler);
-        if token == Token::SCRIPT && NodeUtil::is_from_type_summary(compiler, n) {
+    fn traverse(&mut self, registry: &mut closure_jstype::JSTypeRegistry, ast: &Ast, n: NodeId) {
+        let token = n.get_token(ast);
+        if token == Token::SCRIPT && NodeUtil::is_from_type_summary(ast, n) {
             return;
         }
-        let mut child = n.get_first_child(compiler);
+        let mut child = n.get_first_child(ast);
         while let Some(c) = child {
-            let next = c.get_next(compiler);
-            self.traverse(compiler, c);
+            let next = c.get_next(ast);
+            self.traverse(registry, ast, c);
             child = next;
         }
-        self.visit_node(compiler, n, token);
+        self.visit_node(registry, ast, n, token);
     }
 
     #[inline]
-    fn visit_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId, token: Token) {
+    fn visit_node(
+        &mut self,
+        registry: &mut closure_jstype::JSTypeRegistry,
+        ast: &Ast,
+        n: NodeId,
+        token: Token,
+    ) {
         if let Some(properties) = self.properties.as_deref_mut() {
             match token {
                 Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                    let s = n.get_string_ref(compiler);
-                    if self.last_prop.as_ref() != Some(s) && !properties.contains(s) {
-                        let owned = s.clone();
-                        properties.insert(owned.clone());
-                        self.last_prop = Some(owned);
+                    let s = n.get_string_ref(ast);
+                    if !properties.contains(s) {
+                        properties.insert(s.clone());
                     }
                 }
                 Token::STRING_KEY
@@ -434,13 +841,11 @@ impl DirectTypeSearchCallback<'_> {
                 | Token::MEMBER_FIELD_DEF
                 | Token::GETTER_DEF
                 | Token::SETTER_DEF
-                    if !n.is_quoted_string_key(compiler) =>
+                    if !n.is_quoted_string_key(ast) =>
                 {
-                    let s = n.get_string_ref(compiler);
-                    if self.last_prop.as_ref() != Some(s) && !properties.contains(s) {
-                        let owned = s.clone();
-                        properties.insert(owned.clone());
-                        self.last_prop = Some(owned);
+                    let s = n.get_string_ref(ast);
+                    if !properties.contains(s) {
+                        properties.insert(s.clone());
                     }
                 }
                 _ => {}
@@ -449,13 +854,12 @@ impl DirectTypeSearchCallback<'_> {
         if token == Token::ROOT {
             return;
         }
-        if let Some(r#type) = n.get_jstype(compiler) {
+        if let Some(r#type) = n.get_jstype(ast) {
             let idx = r#type.0 as usize;
             if self.seen_pointers.get(idx).copied().unwrap_or(-1) < 0 {
                 if idx >= self.seen_pointers.len() {
                     self.seen_pointers.resize(idx + 1, -1);
                 }
-                let (registry, ast) = compiler.get_type_registry_and_ast();
                 let pointer = self
                     .jstype_reconserializer
                     .serialize_type(registry, ast, r#type);
@@ -463,20 +867,20 @@ impl DirectTypeSearchCallback<'_> {
             }
         }
         if token == Token::NAME
-            && let Some(shadow) = n.get_closure_unaware_shadow(compiler)
+            && ast.node_has_any_prop(n, SHADOW_PROP_MASK)
+            && let Some(shadow) = n.get_closure_unaware_shadow(ast)
         {
             let function = shadow
-                .get_first_first_child(compiler)
+                .get_first_first_child(ast)
                 .unwrap()
-                .get_first_child(compiler)
+                .get_first_child(ast)
                 .unwrap();
             let mut shadow_search = DirectTypeSearchCallback {
                 jstype_reconserializer: &mut *self.jstype_reconserializer,
                 seen_pointers: &mut *self.seen_pointers,
                 properties: None,
-                last_prop: None,
             };
-            shadow_search.traverse(compiler, function);
+            shadow_search.traverse(registry, ast, function);
         }
     }
 }

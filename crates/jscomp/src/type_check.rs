@@ -658,11 +658,13 @@ pub struct TypeCheck {
     /// already verified free of non-stringifiable object keys.
     clean_object_key_types: Vec<bool>,
 
-    /// Rust-only (performance divergence): cached native `UNKNOWN_TYPE`, `CHECKED_UNKNOWN_TYPE`,
-    /// `NUMBER_TYPE`, `OBJECT_TYPE`, and `READONLY_ARRAY_TYPE` for the current `check()` pass.
+    /// Rust-only (performance divergence): cached native types for the current `check()` pass.
     cached_unknown_type: Option<TypeId>,
     cached_checked_unknown_type: Option<TypeId>,
+    cached_all_type: Option<TypeId>,
     cached_number_type: Option<TypeId>,
+    cached_string_type: Option<TypeId>,
+    cached_boolean_type: Option<TypeId>,
     cached_object_type: Option<TypeId>,
     cached_readonly_array_type: Option<TypeId>,
 
@@ -722,7 +724,10 @@ impl TypeCheck {
             clean_object_key_types: Vec::new(),
             cached_unknown_type: None,
             cached_checked_unknown_type: None,
+            cached_all_type: None,
             cached_number_type: None,
+            cached_string_type: None,
+            cached_boolean_type: None,
             cached_object_type: None,
             cached_readonly_array_type: None,
             strict_missing_props_enabled: true,
@@ -854,7 +859,10 @@ impl TypeCheck {
         self.cached_unknown_type = Some(self.get_native_type(compiler, UNKNOWN_TYPE));
         self.cached_checked_unknown_type =
             Some(self.get_native_type(compiler, JSTypeNative::CHECKED_UNKNOWN_TYPE));
+        self.cached_all_type = Some(self.get_native_type(compiler, JSTypeNative::ALL_TYPE));
         self.cached_number_type = Some(self.get_native_type(compiler, NUMBER_TYPE));
+        self.cached_string_type = Some(self.get_native_type(compiler, STRING_TYPE));
+        self.cached_boolean_type = Some(self.get_native_type(compiler, BOOLEAN_TYPE));
         self.cached_object_type = Some(self.get_native_type(compiler, OBJECT_TYPE));
         self.cached_readonly_array_type = Some(self.get_native_type(compiler, READONLY_ARRAY_TYPE));
         let (strict_on, possible_on, inexistent_on) =
@@ -1696,8 +1704,10 @@ impl TypeCheck {
         let mut typeable = true;
 
         // Rust-only (performance divergence): inline the dense `well_formed_templatized_types`
-        // hit check so already-verified or untyped nodes avoid a cross-module call on every node.
-        if let Some(ty) = n.get_jstype(t)
+        // hit check and retain `existing_ty` so already-typed leaf tokens skip redundant
+        // `ensure_typed*` / `get_typed_scope` / `get_jstype` lookups.
+        let existing_ty = n.get_jstype(t);
+        if let Some(ty) = existing_ty
             && !self
                 .well_formed_templatized_types
                 .get(ty.0 as usize)
@@ -1738,25 +1748,49 @@ impl TypeCheck {
             }
             Token::NAME => typeable = self.visit_name(t, n, parent),
             Token::COMMA => {
-                let compiler = t.get_compiler();
-                let last = n.get_last_child(compiler).unwrap();
-                let ty = self.get_js_type(compiler, last);
-                self.ensure_typed_with_type(compiler, n, Some(ty));
+                if existing_ty.is_none() {
+                    let compiler = t.get_compiler();
+                    let last = n.get_last_child(compiler).unwrap();
+                    let ty = self.get_js_type(compiler, last);
+                    self.ensure_typed_with_type(compiler, n, Some(ty));
+                }
             }
             Token::THIS => {
-                let scope = t.get_typed_scope();
-                let compiler = t.get_compiler();
-                let ty = scope.get_type_of_this(compiler);
-                self.ensure_typed_with_type(compiler, n, ty);
+                if existing_ty.is_none() {
+                    let scope = t.get_typed_scope();
+                    let compiler = t.get_compiler();
+                    let ty = scope.get_type_of_this(compiler);
+                    self.ensure_typed_with_type(compiler, n, ty);
+                }
             }
-            Token::NULL => self.ensure_typed_native(t.get_compiler(), n, NULL_TYPE),
-            Token::NUMBER => self.ensure_typed_native(t.get_compiler(), n, NUMBER_TYPE),
-            Token::BIGINT => self.ensure_typed_native(t.get_compiler(), n, BIGINT_TYPE),
+            Token::NULL => {
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, NULL_TYPE);
+                }
+            }
+            Token::NUMBER => {
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, NUMBER_TYPE);
+                }
+            }
+            Token::BIGINT => {
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, BIGINT_TYPE);
+                }
+            }
             Token::GETTER_DEF | Token::SETTER_DEF => {
                 // Object literal keys are handled with OBJECTLIT
             }
-            Token::ARRAYLIT => self.ensure_typed_native(t.get_compiler(), n, ARRAY_TYPE),
-            Token::REGEXP => self.ensure_typed_native(t.get_compiler(), n, REGEXP_TYPE),
+            Token::ARRAYLIT => {
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, ARRAY_TYPE);
+                }
+            }
+            Token::REGEXP => {
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, REGEXP_TYPE);
+                }
+            }
             Token::GETPROP => {
                 self.visit_get_prop(t, n);
                 let parent = parent.unwrap();
@@ -1823,9 +1857,15 @@ impl TypeCheck {
                     );
                 }
             }
-            Token::VOID => self.ensure_typed_native(t.get_compiler(), n, VOID_TYPE),
+            Token::VOID => {
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, VOID_TYPE);
+                }
+            }
             Token::STRINGLIT | Token::TYPEOF | Token::TEMPLATELIT | Token::TEMPLATELIT_STRING => {
-                self.ensure_typed_native(t.get_compiler(), n, STRING_TYPE)
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, STRING_TYPE);
+                }
             }
             Token::TAGGED_TEMPLATELIT => {
                 self.visit_tagged_template_lit(t.get_compiler(), n);
@@ -1863,45 +1903,60 @@ impl TypeCheck {
                 //
                 // This heuristic here is not perfect, but should catch cases we
                 // care about without too many false negatives.
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                let left_type_restricted = left_type.restrict_by_not_null_or_undefined(reg, ast);
-                let right_type_restricted = right_type.restrict_by_not_null_or_undefined(reg, ast);
+                // Rust-only (performance divergence): comparing two identical non-unit primitive
+                // types (`number`, `string`, `boolean`) or comparing with an unknown type always
+                // yields `Tri::UNKNOWN` for both `==`/`!=` and `===`/`!==`.
+                let eq_indeterminate = self.is_cached_unknown(left_type)
+                    || self.is_cached_unknown(right_type)
+                    || (left_type == right_type
+                        && (self.cached_number_type == Some(left_type)
+                            || self.cached_string_type == Some(left_type)
+                            || self.cached_boolean_type == Some(left_type)));
+                if !eq_indeterminate {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    let left_type_restricted =
+                        left_type.restrict_by_not_null_or_undefined(reg, ast);
+                    let right_type_restricted =
+                        right_type.restrict_by_not_null_or_undefined(reg, ast);
 
-                let mut result = Tri::UNKNOWN;
-                if n.is_eq(ast) || n.is_ne(ast) {
-                    result = left_type_restricted
-                        .test_for_equality(reg, ast, right_type_restricted)
-                        .expect("NullPointerException");
-                    if n.is_ne(ast) {
-                        result = result.not();
+                    let mut result = Tri::UNKNOWN;
+                    if n.is_eq(ast) || n.is_ne(ast) {
+                        result = left_type_restricted
+                            .test_for_equality(reg, ast, right_type_restricted)
+                            .expect("NullPointerException");
+                        if n.is_ne(ast) {
+                            result = result.not();
+                        }
+                    } else {
+                        // SHEQ or SHNE
+                        if !left_type_restricted.can_test_for_shallow_equality_with(
+                            reg,
+                            ast,
+                            right_type_restricted,
+                        ) {
+                            result = if n.is_sheq(ast) {
+                                Tri::FALSE
+                            } else {
+                                Tri::TRUE
+                            };
+                        }
                     }
-                } else {
-                    // SHEQ or SHNE
-                    if !left_type_restricted.can_test_for_shallow_equality_with(
-                        reg,
-                        ast,
-                        right_type_restricted,
-                    ) {
-                        result = if n.is_sheq(ast) {
-                            Tri::FALSE
-                        } else {
-                            Tri::TRUE
-                        };
+
+                    if result != Tri::UNKNOWN {
+                        let left_string = Self::type_to_string(compiler, left_type);
+                        let right_string = Self::type_to_string(compiler, right_type);
+                        let result_string = result.to_string();
+                        Self::report(
+                            compiler,
+                            n,
+                            &DETERMINISTIC_TEST,
+                            &[&left_string, &right_string, &result_string],
+                        );
                     }
                 }
-
-                if result != Tri::UNKNOWN {
-                    let left_string = Self::type_to_string(compiler, left_type);
-                    let right_string = Self::type_to_string(compiler, right_type);
-                    let result_string = result.to_string();
-                    Self::report(
-                        compiler,
-                        n,
-                        &DETERMINISTIC_TEST,
-                        &[&left_string, &right_string, &result_string],
-                    );
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(compiler, n, BOOLEAN_TYPE);
                 }
-                self.ensure_typed_native(compiler, n, BOOLEAN_TYPE);
             }
             Token::LT | Token::LE | Token::GT | Token::GE => {
                 let left_side = n.get_first_child(t).unwrap();
@@ -2091,7 +2146,9 @@ impl TypeCheck {
                 self.visit_binary_operator(compiler, op, n);
             }
             Token::TRUE | Token::FALSE | Token::NOT | Token::DELPROP => {
-                self.ensure_typed_native(t.get_compiler(), n, BOOLEAN_TYPE)
+                if existing_ty.is_none() {
+                    self.ensure_typed_native(t.get_compiler(), n, BOOLEAN_TYPE);
+                }
             }
             Token::CASE => {
                 let compiler = t.get_compiler();
@@ -2364,14 +2421,16 @@ impl TypeCheck {
         let operator_type = self.get_js_type(compiler, n);
         let first = n.get_first_child(compiler).unwrap();
         let child_type = self.get_js_type(compiler, first);
-        let is_number = {
+        let is_number = self.cached_number_type == Some(operator_type) || {
             let (reg, ast) = compiler.get_type_registry_and_ast();
             operator_type.is_number(reg, ast)
         };
         if is_number {
             // This condition is meant to catch any old cases (where bigint isn't involved)
-            self.validator
-                .expect_number(compiler, n, child_type, "sign operator");
+            if self.cached_number_type != Some(child_type) && !self.is_cached_unknown(child_type) {
+                self.validator
+                    .expect_number(compiler, n, child_type, "sign operator");
+            }
             self.ensure_typed_native(compiler, n, NUMBER_TYPE);
         } else {
             self.validator.expect_big_int_or_number(
@@ -2826,8 +2885,49 @@ impl TypeCheck {
             // variable with inferred type case
             let scope = t.get_typed_scope();
             let compiler = t.get_compiler();
-            let q_name = lvalue.get_qualified_name(compiler).unwrap();
-            let var = scope.get_var(compiler, q_name);
+            // Rust-only (performance divergence): for `NAME` lvalues, probe `scope.get_var` by
+            // reference without allocating; for `GETPROP` lvalues, consult `qualified_roots` +
+            // property-suffix Bloom masks before allocating `get_qualified_name` and probing scope.
+            let var = if lvalue.is_name(compiler) {
+                match scope.get_simple_var_in_arena(
+                    compiler.typed_scope_arena(),
+                    lvalue.get_string_ref(compiler),
+                ) {
+                    Ok(v) => v,
+                    Err(()) => {
+                        let name = lvalue.get_string(compiler);
+                        scope.get_var(compiler, name)
+                    }
+                }
+            } else if lvalue.is_get_prop(compiler) {
+                let mut root = lvalue.get_first_child(compiler).unwrap();
+                while root.is_get_prop(compiler) {
+                    root = root.get_first_child(compiler).unwrap();
+                }
+                let prop_bit = crate::typed_scope::prop_name_bit(lvalue.get_string_ref(compiler));
+                let may_have = match root.get_token(compiler) {
+                    Token::NAME => {
+                        let root_str = root.get_string_ref(compiler);
+                        crate::abstract_scope::ImplicitVar::of(root_str).is_some()
+                            || scope
+                                .may_have_qualified_name_with_prop_bit(compiler, root_str, prop_bit)
+                                .0
+                    }
+                    Token::THIS => {
+                        scope.may_have_this_qualified_name_with_prop_bit(compiler, prop_bit)
+                    }
+                    _ => true,
+                };
+                if may_have {
+                    let q_name = lvalue.get_qualified_name(compiler).unwrap();
+                    scope.get_var(compiler, q_name)
+                } else {
+                    None
+                }
+            } else {
+                let q_name = lvalue.get_qualified_name(compiler).unwrap();
+                scope.get_var(compiler, q_name)
+            };
             if let Some(var) = var {
                 if var.is_type_inferred(compiler) {
                     return;
@@ -2846,13 +2946,23 @@ impl TypeCheck {
             }
         } // Fall through case for arbitrary LHS and arbitrary RHS.
 
-        self.validator.expect_can_assign_to(
-            t.get_compiler(),
-            node_to_warn,
-            right_type,
-            left_type,
-            msg,
-        );
+        let compiler = t.get_compiler();
+        // Rust-only (performance divergence): skip `expect_can_assign_to` for trivially valid
+        // assignments (unknown RHS/LHS, `*` LHS, or identical non-arrow/template types).
+        if self.is_cached_unknown(right_type)
+            || self.is_cached_unknown(left_type)
+            || self.cached_all_type == Some(left_type)
+            || (right_type == left_type
+                && !matches!(
+                    left_type.get_type_class(compiler.get_type_registry()),
+                    closure_jstype::js_type_class::JSTypeClass::ARROW
+                        | closure_jstype::js_type_class::JSTypeClass::TEMPLATE
+                ))
+        {
+            return;
+        }
+        self.validator
+            .expect_can_assign_to(compiler, node_to_warn, right_type, left_type, msg);
     }
 
     // port: TypeCheck#checkPropCreation
@@ -3308,13 +3418,13 @@ impl TypeCheck {
                 .get_primitive_type(reg);
         }
 
-        let valid = self.validator.expect_can_assign_to_property_of(
+        let valid = self.validator.expect_can_assign_to_property_of_js(
             compiler,
             key,
             right_type,
             allowed_value_type,
             owner,
-            &property_name.to_string(),
+            &property_name,
         );
         if valid {
             self.ensure_typed_with_type(compiler, key, Some(right_type));
@@ -5098,10 +5208,10 @@ impl TypeCheck {
                 .get_coding_convention()
                 .get_classes_defined_by_call(&compiler.ast, n)
         };
-        let scope = t.get_typed_scope();
         let Some(relationship) = relationship else {
             return;
         };
+        let scope = t.get_typed_scope();
         let compiler = t.get_compiler();
         let super_class = Self::lookup_qualified_name(
             compiler,
@@ -5261,64 +5371,118 @@ impl TypeCheck {
         call: NodeId,
         function_type: TypeId,
     ) {
-        let parameters = function_type
-            .get_parameters(compiler.get_type_registry())
-            .into_iter();
-        let arguments = NodeUtil::get_invocation_args_as_iterable(compiler, call).into_iter();
-        self.check_arguments_match_parameters(
+        // Rust-only (performance divergence): walk `CALL`/`OPTCHAIN_CALL`/`NEW` argument siblings
+        // directly without allocating `Vec<NodeId>`, and read `function_type.get_parameters_ref`
+        // without cloning `Vec<Parameter>`.
+        if call.is_tagged_template_lit(compiler) {
+            let arguments = NodeUtil::get_invocation_args_as_iterable(compiler, call).into_iter();
+            self.check_arguments_match_parameters_iter(compiler, call, function_type, arguments, 0);
+            return;
+        }
+        check_state!(
+            NodeUtil::is_call_or_new(compiler, call),
+            "%s",
+            call.to_string(compiler)
+        );
+        let mut spread_argument_count = 0;
+        let mut normal_argument_count = 0i32;
+        let mut check_argument_type_against_parameter = true;
+        let mut parameter: Option<Parameter> = None;
+        let mut param_idx = 0usize;
+        let mut arg_cur = call.get_second_child(compiler);
+        while let Some(argument) = arg_cur {
+            if argument.is_spread(compiler) {
+                spread_argument_count += 1;
+                check_argument_type_against_parameter = false;
+            } else {
+                normal_argument_count += 1;
+            }
+            if check_argument_type_against_parameter {
+                if let Some(next) = function_type
+                    .get_parameters_ref(compiler.get_type_registry())
+                    .get(param_idx)
+                    .copied()
+                {
+                    parameter = Some(next);
+                    param_idx += 1;
+                } else if parameter.as_ref().is_some_and(Parameter::is_variadic) {
+                    // use varargs for all remaining parameters
+                } else {
+                    parameter = None;
+                    check_argument_type_against_parameter = false;
+                }
+            }
+            if check_argument_type_against_parameter {
+                let argument_type = self.get_js_type(compiler, argument);
+                let parameter_type = parameter.expect("NullPointerException").get_jstype();
+                let trivially_matches = self.is_cached_unknown(argument_type)
+                    || self.is_cached_unknown(parameter_type)
+                    || self.cached_all_type == Some(parameter_type)
+                    || (argument_type == parameter_type
+                        && !matches!(
+                            parameter_type.get_type_class(compiler.get_type_registry()),
+                            closure_jstype::js_type_class::JSTypeClass::ARROW
+                                | closure_jstype::js_type_class::JSTypeClass::TEMPLATE
+                        ));
+                if !trivially_matches {
+                    self.validator.expect_argument_matches_parameter(
+                        compiler,
+                        argument,
+                        argument_type,
+                        parameter_type,
+                        call,
+                        normal_argument_count,
+                    );
+                }
+            }
+            arg_cur = argument.get_next(compiler);
+        }
+        self.check_argument_arity(
             compiler,
             call,
             function_type,
-            arguments,
-            parameters,
-            0,
+            spread_argument_count,
+            normal_argument_count,
         );
     }
 
     /// Checks that a list of arguments match a list of formal parameters
     ///
-    /// If given a TAGGED_TEMPLATE_LIT, the given Iterator should only contain the parameters
-    /// corresponding to the actual template lit sub arguments, skipping over the first parameter.
-    ///
-    /// `first_parameter_index`: The index of the first parameter in the given Iterator in the
-    /// function type's parameter list.
+    /// If given a TAGGED_TEMPLATE_LIT, `first_parameter_index` is 1 to skip over the first
+    /// parameter (the `ITemplateArray`).
     // port: TypeCheck#checkArgumentsMatchParameters
-    fn check_arguments_match_parameters(
+    fn check_arguments_match_parameters_iter(
         &mut self,
         compiler: &mut AbstractCompiler,
         call: NodeId,
         function_type: TypeId,
         arguments: impl Iterator<Item = NodeId>,
-        mut parameters: impl Iterator<Item = Parameter>,
         first_parameter_index: i32,
     ) {
         let mut spread_argument_count = 0;
         let mut normal_argument_count = first_parameter_index;
         let mut check_argument_type_against_parameter = true;
         let mut parameter: Option<Parameter> = None;
+        let mut param_idx = first_parameter_index as usize;
         for argument in arguments {
-            // get the next argument
-
-            // Count normal & spread arguments.
             if argument.is_spread(compiler) {
-                // we have some form of this case
-                // someCall(arg1, arg2, ...firstSpreadExpression, argN, ...secondSpreadExpression)
                 spread_argument_count += 1;
-                // Once we see a spread parameter, we can no longer match up arguments with
-                // parameters.
                 check_argument_type_against_parameter = false;
             } else {
                 normal_argument_count += 1;
             }
 
-            // Get the next parameter, if we're still matching parameters and arguments.
             if check_argument_type_against_parameter {
-                if let Some(next) = parameters.next() {
+                if let Some(next) = function_type
+                    .get_parameters_ref(compiler.get_type_registry())
+                    .get(param_idx)
+                    .copied()
+                {
                     parameter = Some(next);
+                    param_idx += 1;
                 } else if parameter.as_ref().is_some_and(Parameter::is_variadic) {
                     // use varargs for all remaining parameters
                 } else {
-                    // else we ran out of parameters and will report that after this loop
                     parameter = None;
                     check_argument_type_against_parameter = false;
                 }
@@ -5326,10 +5490,7 @@ impl TypeCheck {
 
             if check_argument_type_against_parameter {
                 let argument_type = self.get_js_type(compiler, argument);
-                let parameter_type = parameter
-                    .as_ref()
-                    .expect("NullPointerException")
-                    .get_jstype();
+                let parameter_type = parameter.expect("NullPointerException").get_jstype();
                 self.validator.expect_argument_matches_parameter(
                     compiler,
                     argument,
@@ -5340,18 +5501,35 @@ impl TypeCheck {
                 );
             }
         }
+        self.check_argument_arity(
+            compiler,
+            call,
+            function_type,
+            spread_argument_count,
+            normal_argument_count,
+        );
+    }
 
+    #[inline]
+    fn check_argument_arity(
+        &self,
+        compiler: &mut AbstractCompiler,
+        call: NodeId,
+        function_type: TypeId,
+        spread_argument_count: i32,
+        normal_argument_count: i32,
+    ) {
         let reg = compiler.get_type_registry();
         let min_arity = function_type.get_min_arity(reg) as i32;
         let max_arity = function_type.get_max_arity(reg) as i32;
-        let max_arity_text = if max_arity == i32::MAX {
-            String::new()
-        } else {
-            format!(" and no more than {max_arity} argument(s)")
-        };
 
         if spread_argument_count > 0 {
             if normal_argument_count > max_arity {
+                let max_arity_text = if max_arity == i32::MAX {
+                    String::new()
+                } else {
+                    format!(" and no more than {max_arity} argument(s)")
+                };
                 // We cannot reliably check whether the total argument count is wrong, but we can
                 // at least tell if there are more arguments than the function can handle even
                 // ignoring the spreads.
@@ -5372,6 +5550,11 @@ impl TypeCheck {
                 );
             }
         } else if min_arity > normal_argument_count || max_arity < normal_argument_count {
+            let max_arity_text = if max_arity == i32::MAX {
+                String::new()
+            } else {
+                format!(" and no more than {max_arity} argument(s)")
+            };
             let callee_name = {
                 let (reg, ast) = compiler.get_type_registry_and_ast();
                 reg.get_readable_type_name_no_deref(ast, call.get_first_child(ast).unwrap())
@@ -5617,17 +5800,17 @@ impl TypeCheck {
         let tag_fn_type = tag_type
             .to_maybe_function_type(compiler.get_type_registry())
             .unwrap();
-        let mut parameters = tag_fn_type
-            .get_parameters(compiler.get_type_registry())
-            .into_iter()
-            .peekable();
+        let first_parameter = tag_fn_type
+            .get_parameters_ref(compiler.get_type_registry())
+            .first()
+            .copied();
 
         // The tag function gets an array of all the template lit substitutions as its first
         // argument, but there's no actual AST node representing that array so we typecheck it
         // separately from the other tag arguments.
 
         // Validate that the tag function takes at least one parameter
-        if parameters.peek().is_none() {
+        let Some(first_parameter) = first_parameter else {
             let (reg, ast) = compiler.get_type_registry_and_ast();
             let tag_name = reg.get_readable_type_name_no_deref(ast, tag);
             let args_count = NodeUtil::get_invocation_args_count(ast, n).to_string();
@@ -5643,10 +5826,9 @@ impl TypeCheck {
                 ],
             );
             return;
-        }
+        };
 
         // Validate that the first parameter is a supertype of ITemplateArray
-        let first_parameter = parameters.next().unwrap();
         let parameter_type = {
             let (reg, ast) = compiler.get_type_registry_and_ast();
             first_parameter
@@ -5662,7 +5844,7 @@ impl TypeCheck {
 
         // Validate the remaining parameters (the template literal substitutions)
         let arguments = NodeUtil::get_invocation_args_as_iterable(compiler, n).into_iter();
-        self.check_arguments_match_parameters(compiler, n, tag_fn_type, arguments, parameters, 1);
+        self.check_arguments_match_parameters_iter(compiler, n, tag_fn_type, arguments, 1);
     }
 
     /// This function unifies the type checking involved in the core binary operators and the
@@ -6061,19 +6243,30 @@ impl TypeCheck {
 
     /// Ensure that the given node has a type. If it does not have one, attach the UNKNOWN_TYPE.
     // port: TypeCheck#ensureTyped(Node)
+    #[inline]
     fn ensure_typed(&self, compiler: &mut AbstractCompiler, n: NodeId) {
-        let unknown = self.get_native_type(compiler, UNKNOWN_TYPE);
+        if n.get_jstype(compiler).is_some() && !n.is_function(compiler) {
+            return;
+        }
+        let unknown = self
+            .cached_unknown_type
+            .unwrap_or_else(|| self.get_native_type(compiler, UNKNOWN_TYPE));
         self.ensure_typed_with_type(compiler, n, Some(unknown));
     }
 
     // port: TypeCheck#ensureTyped(Node,JSTypeNative)
+    #[inline]
     fn ensure_typed_native(&self, compiler: &mut AbstractCompiler, n: NodeId, type_: JSTypeNative) {
+        if n.get_jstype(compiler).is_some() && !n.is_function(compiler) {
+            return;
+        }
         let native = self.get_native_type(compiler, type_);
         self.ensure_typed_with_type(compiler, n, Some(native));
     }
 
     /// Ensures the node is typed.
     // port: TypeCheck#ensureTyped(Node,JSType)
+    #[inline]
     fn ensure_typed_with_type(
         &self,
         compiler: &mut AbstractCompiler,
@@ -6081,13 +6274,11 @@ impl TypeCheck {
         type_: Option<TypeId>,
     ) {
         // Make sure FUNCTION nodes always get function type.
-        check_state!(
-            !n.is_function(compiler) || {
-                let type_ = type_.expect("NullPointerException");
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                type_.is_function_type(reg) || type_.is_unknown_type(reg, ast)
-            }
-        );
+        if n.is_function(compiler) {
+            let type_ = type_.expect("NullPointerException");
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            check_state!(type_.is_function_type(reg) || type_.is_unknown_type(reg, ast));
+        }
         if n.get_jstype(compiler).is_none() {
             n.set_jstype(compiler, type_);
         }
@@ -6478,10 +6669,24 @@ impl TypeCheck {
         let may_be_ro = if let Some(union) = type_.to_maybe_union_type(reg) {
             let alternates = closure_jstype::union_type::get_alternates_inline(union, reg, ast);
             alternates.iter().any(|&alt| {
-                let referenced = alt
-                    .to_maybe_templatized_type(reg)
-                    .map(|t| TemplatizedType::get_referenced_type(t, reg));
-                ro_array.equals(reg, ast, alt) || ro_array.equals(reg, ast, referenced)
+                if alt == ro_array {
+                    return true;
+                }
+                let cls = alt.get_type_class(reg);
+                if matches!(
+                    cls,
+                    closure_jstype::js_type_class::JSTypeClass::TEMPLATIZED
+                        | closure_jstype::js_type_class::JSTypeClass::NAMED
+                        | closure_jstype::js_type_class::JSTypeClass::PROXY_OBJECT
+                        | closure_jstype::js_type_class::JSTypeClass::TEMPLATE
+                ) {
+                    let referenced = alt
+                        .to_maybe_templatized_type(reg)
+                        .map(|t| TemplatizedType::get_referenced_type(t, reg));
+                    ro_array.equals(reg, ast, alt) || ro_array.equals(reg, ast, referenced)
+                } else {
+                    false
+                }
             })
         } else {
             let cls = type_.get_type_class(reg);

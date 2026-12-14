@@ -322,16 +322,19 @@ impl InferJSDocInfo {
         let Some(lhs_jstype) = n.get_first_child(compiler).unwrap().get_jstype(compiler) else {
             return;
         };
-        let prop_name = n.get_string(compiler);
         let (reg, ast) = compiler.get_type_registry_and_ast();
         let Some(lhs_type) = Self::dereferenced(reg, ast, Some(lhs_jstype)) else {
             return;
         };
 
         // Put the JSDoc in the property slot, if there is one.
+        // Rust-only (performance divergence): borrow the property name directly from the AST node
+        // to avoid cloning `JsString` on every extern/JS property JSDoc check.
         let mut type_doc: Option<Arc<JSDocInfo>> = None;
         let mut log = log;
-        let own_slot = lhs_type.get_own_slot(reg, ast, prop_name.clone());
+        let prop_name_ref = n.get_string_ref(ast);
+        let own_slot =
+            closure_jstype::object_type::get_own_slot_by_name_ref(lhs_type, reg, prop_name_ref);
         if let Some(slot) = own_slot
             && slot.get_jsdoc_info(reg).is_none()
         {
@@ -350,11 +353,12 @@ impl InferJSDocInfo {
         // skips lazy `call`/`bind`/`apply` synthesis).
         let prop_jstype = if let Some(slot) = own_slot
             && lhs_type.get_type_class(reg) != JSTypeClass::TEMPLATIZED
-            && (lhs_type.get_type_class(reg) != JSTypeClass::FUNCTION || prop_name != "prototype")
+            && (lhs_type.get_type_class(reg) != JSTypeClass::FUNCTION
+                || prop_name_ref != "prototype")
         {
             slot.get_type(reg)
         } else {
-            lhs_type.get_property_type(reg, ast, prop_name)
+            lhs_type.get_property_type(reg, ast, prop_name_ref.clone())
         };
         if !may_attach_jsdoc_to_nominal_or_shape(reg, prop_jstype) {
             return;
