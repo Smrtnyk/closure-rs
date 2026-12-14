@@ -537,8 +537,7 @@ impl SourceMapGeneratorV3 {
                 RawSourceContent::Utf8(bytes) => {
                     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                     let text = std::str::from_utf8(slice).expect("validated UTF-8");
-                    let mut escaped = String::with_capacity(text.len() + text.len() / 16 + 2);
-                    Util::write_escaped_utf8_bytes(&mut escaped, text).unwrap();
+                    let escaped = Util::escape_utf8_bytes_to_string(text);
                     if verify {
                         let mut expected = String::with_capacity(escaped.len());
                         Util::write_escaped_string(&mut expected, &JsString::from(text)).unwrap();
@@ -575,52 +574,102 @@ impl SourceMapGeneratorV3 {
         let mode = parallel_sourcemap_mode();
         let verify = mode == ParallelSourcemapMode::Verify;
         if mode != ParallelSourcemapMode::Off && threads >= 2 && non_empty >= 4 {
-            let batch_size = threads * 4;
-            let mut offset = 0usize;
-            while offset < entries.len() {
-                let end = (offset + batch_size).min(entries.len());
-                let batch = &entries[offset..end];
-                let workers = threads.min(batch.len());
-                let next_idx = AtomicUsize::new(0);
-                type EscapedContentSlot =
-                    std::sync::Mutex<Option<Result<Option<String>, Box<dyn std::any::Any + Send>>>>;
-                let slots: Vec<EscapedContentSlot> = (0..batch.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        scope.spawn(|| {
-                            loop {
-                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                if idx >= batch.len() {
-                                    break;
+            // Rust-only (performance divergence): single persistent worker scope with a bounded
+            // ring window overlaps parallel disk reads + JSON escaping with sequential output writes,
+            // avoiding repeated OS thread spawn/join barriers across batches.
+            type EscapedResult = Result<Option<String>, Box<dyn std::any::Any + Send>>;
+            struct PipelineState {
+                next_to_claim: usize,
+                next_to_write: usize,
+                aborted: bool,
+                slots: Vec<Option<EscapedResult>>,
+            }
+            let total = entries.len();
+            let workers = threads.min(total);
+            let window = (workers * 4).min(total).max(1);
+            let state = std::sync::Mutex::new(PipelineState {
+                next_to_claim: 0,
+                next_to_write: 0,
+                aborted: false,
+                slots: (0..window).map(|_| None).collect(),
+            });
+            let cvar_space = std::sync::Condvar::new();
+            let cvar_ready = std::sync::Condvar::new();
+            let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> =
+                Ok(());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let idx = {
+                                let mut guard = state.lock().unwrap();
+                                loop {
+                                    if guard.aborted || guard.next_to_claim >= total {
+                                        return;
+                                    }
+                                    if guard.next_to_claim < guard.next_to_write + window {
+                                        let claimed = guard.next_to_claim;
+                                        guard.next_to_claim += 1;
+                                        break claimed;
+                                    }
+                                    guard = cvar_space.wait(guard).unwrap();
                                 }
-                                let res = match batch[idx] {
-                                    Some(content) => std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| {
-                                            Some(Self::escape_source_content_to_string(
-                                                content, verify,
-                                            ))
-                                        }),
-                                    ),
-                                    None => Ok(None),
-                                };
-                                *slots[idx].lock().unwrap() = Some(res);
+                            };
+                            let res = match entries[idx] {
+                                Some(content) => {
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        Some(Self::escape_source_content_to_string(content, verify))
+                                    }))
+                                }
+                                None => Ok(None),
+                            };
+                            let mut guard = state.lock().unwrap();
+                            if guard.aborted {
+                                return;
                             }
-                        });
-                    }
-                });
-                for (i, slot) in slots.into_iter().enumerate() {
-                    if offset + i != 0 {
-                        out.write_char(',')?;
-                    }
-                    match slot.into_inner().unwrap().unwrap() {
-                        Ok(Some(escaped)) => out.write_str(&escaped)?,
-                        Ok(None) => out.write_str("\"\"")?,
-                        Err(panic) => std::panic::resume_unwind(panic),
+                            guard.slots[idx % window] = Some(res);
+                            if idx == guard.next_to_write {
+                                cvar_ready.notify_one();
+                            }
+                        }
+                    });
+                }
+                for write_idx in 0..total {
+                    let res = {
+                        let mut guard = state.lock().unwrap();
+                        loop {
+                            if let Some(res) = guard.slots[write_idx % window].take() {
+                                guard.next_to_write = write_idx + 1;
+                                cvar_space.notify_one();
+                                break res;
+                            }
+                            guard = cvar_ready.wait(guard).unwrap();
+                        }
+                    };
+                    let step =
+                        (|| -> Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> {
+                            if write_idx != 0 {
+                                out.write_char(',').map_err(Ok)?;
+                            }
+                            match res {
+                                Ok(Some(escaped)) => out.write_str(&escaped).map_err(Ok),
+                                Ok(None) => out.write_str("\"\"").map_err(Ok),
+                                Err(panic) => Err(Err(panic)),
+                            }
+                        })();
+                    if let Err(err) = step {
+                        let mut guard = state.lock().unwrap();
+                        guard.aborted = true;
+                        cvar_space.notify_all();
+                        write_res = Err(err);
+                        break;
                     }
                 }
-                offset = end;
+            });
+            match write_res {
+                Ok(()) => {}
+                Err(Ok(fmt_err)) => return Err(fmt_err),
+                Err(Err(panic)) => std::panic::resume_unwind(panic),
             }
         } else {
             for (i, content) in entries.iter().enumerate() {
@@ -836,6 +885,22 @@ impl MappingNames {
             return self.intern_pool_miss(pool_id, name);
         }
         self.intern_shared_slow(name)
+    }
+
+    /// Rust-only (performance divergence): intern directly from a 24-bit `RhinoStringPool` ID,
+    /// touching `INTERNED_CHUNKS` only on a first-seen miss.
+    #[inline]
+    fn intern_pool_id(&mut self, pool_id: u32) -> i32 {
+        if let Some(&idx) = self.interned_by_id.get(&pool_id) {
+            return idx as i32;
+        }
+        self.intern_pool_id_miss(pool_id)
+    }
+
+    #[inline(never)]
+    fn intern_pool_id_miss(&mut self, pool_id: u32) -> i32 {
+        let name = JsString::from_interned_id_ref(pool_id);
+        self.intern_pool_miss(pool_id, name)
     }
 
     #[inline(never)]
@@ -1488,6 +1553,8 @@ pub struct SliceSegmentBuilder {
     local_sources: MappingNames,
     local_names: MappingNames,
     last_source_idx: i32,
+    last_emitted_source_in: i32,
+    last_emitted_source_out: i32,
     segments: Vec<EmittedSeg>,
     prev_emitted_line: i32,
     prev_emitted_origin: Option<(i32, i32, i32, i32)>,
@@ -1647,6 +1714,29 @@ impl SliceSegmentBuilder {
         );
     }
 
+    #[inline(always)]
+    fn pack_pos(line: i32, col: i32) -> i64 {
+        (i64::from(line) << 32) | i64::from((col as u32) ^ 0x8000_0000)
+    }
+
+    #[inline(always)]
+    fn pack_file_pos(p: FilePosition) -> i64 {
+        Self::pack_pos(p.get_line(), p.get_column())
+    }
+
+    #[inline]
+    fn intern_source(&mut self, source_name: &JsString) -> i32 {
+        if self.last_source_idx != UNMAPPED {
+            let last_name = self.local_sources.name(self.last_source_idx);
+            if last_name.ptr_eq(source_name) || last_name == source_name {
+                return self.last_source_idx;
+            }
+        }
+        let idx = self.local_sources.intern_ref(source_name);
+        self.last_source_idx = idx;
+        idx
+    }
+
     /// Rust-only (performance divergence): borrow-based `add_mapping` avoiding `JsString` clones
     /// on the hot per-node mapping path.
     pub fn add_mapping_ref(
@@ -1663,6 +1753,58 @@ impl SliceSegmentBuilder {
         if source_start_position.get_line() < 0 {
             return;
         }
+        let sym_id = symbol_name.map_or(UNMAPPED, |name| self.local_names.intern_ref(name));
+        self.add_mapping_with_sym_id(
+            source_name,
+            sym_id,
+            source_start_position,
+            start_position,
+            end_position,
+        );
+    }
+
+    /// Rust-only (performance divergence): hot-path `add_mapping` accepting `OriginalNameRef` so
+    /// globally interned original names look up `local_names.interned_by_id` directly by `u32`
+    /// without resolving `INTERNED_CHUNKS`.
+    #[inline]
+    pub fn add_mapping_resolved(
+        &mut self,
+        source_name: &JsString,
+        symbol_name: Option<closure_rhino::node::OriginalNameRef<'_>>,
+        source_start_position: FilePosition,
+        start_position: FilePosition,
+        end_position: FilePosition,
+    ) {
+        if source_start_position.get_line() < 0 {
+            return;
+        }
+        let sym_id = match symbol_name {
+            None => UNMAPPED,
+            Some(closure_rhino::node::OriginalNameRef::Interned(pool_id)) => {
+                self.local_names.intern_pool_id(pool_id)
+            }
+            Some(closure_rhino::node::OriginalNameRef::Other(name)) => {
+                self.local_names.intern_ref(name)
+            }
+        };
+        self.add_mapping_with_sym_id(
+            source_name,
+            sym_id,
+            source_start_position,
+            start_position,
+            end_position,
+        );
+    }
+
+    #[inline]
+    fn add_mapping_with_sym_id(
+        &mut self,
+        source_name: &JsString,
+        original_name: i32,
+        source_start_position: FilePosition,
+        start_position: FilePosition,
+        end_position: FilePosition,
+    ) {
         let mut adjusted_start = start_position;
         let mut adjusted_end = end_position;
         if (self.offset_position.get_line() | self.offset_position.get_column()) != 0 {
@@ -1687,38 +1829,23 @@ impl SliceSegmentBuilder {
             );
         }
         if self.initial_ancestor_mode {
-            let source_file = if self.last_source_idx != UNMAPPED {
-                let last_name = self.local_sources.name(self.last_source_idx);
-                if last_name.ptr_eq(source_name) || last_name == source_name {
-                    self.last_source_idx
-                } else {
-                    let idx = self.local_sources.intern_ref(source_name);
-                    self.last_source_idx = idx;
-                    idx
-                }
-            } else {
-                let idx = self.local_sources.intern_ref(source_name);
-                self.last_source_idx = idx;
-                idx
-            };
-            let m = Mapping {
+            let source_file = self.intern_source(source_name);
+            self.stack.push(Mapping {
                 source_file,
-                original_name: symbol_name
-                    .map_or(UNMAPPED, |name| self.local_names.intern_ref(name)),
+                original_name,
                 original_position: source_start_position,
                 start_position: adjusted_start,
                 end_position: adjusted_end,
-            };
-            self.stack.push(m);
+            });
             return;
         }
-        let next_line = adjusted_start.get_line();
-        let next_column = adjusted_start.get_column();
-        if let Some(last_start) = self.last_start {
-            let last_line = last_start.get_line();
-            let last_column = last_start.get_column();
-            assert!(
-                next_line > last_line || (next_line == last_line && next_column >= last_column),
+        let start_key = Self::pack_file_pos(adjusted_start);
+        if let Some(last_start) = self.last_start
+            && start_key < Self::pack_file_pos(last_start)
+        {
+            let (last_line, last_column) = (last_start.get_line(), last_start.get_column());
+            let (next_line, next_column) = (adjusted_start.get_line(), adjusted_start.get_column());
+            panic!(
                 "java.lang.IllegalStateException: Incorrect source mappings order, previous : ({last_line},{last_column})\nnew : ({next_line},{next_column})"
             );
         }
@@ -1726,9 +1853,7 @@ impl SliceSegmentBuilder {
         match self.max_end {
             None => self.max_end = Some(adjusted_end),
             Some(prev_end) => {
-                let (el, ec) = (adjusted_end.get_line(), adjusted_end.get_column());
-                let (pl, pc) = (prev_end.get_line(), prev_end.get_column());
-                if el > pl || (el == pl && ec > pc) {
+                if Self::pack_file_pos(adjusted_end) > Self::pack_file_pos(prev_end) {
                     self.max_end = Some(adjusted_end);
                 }
             }
@@ -1746,32 +1871,19 @@ impl SliceSegmentBuilder {
                 self.cur_col = adj_start.1;
             }
         }
-        let source_file = if self.last_source_idx != UNMAPPED {
-            let last_name = self.local_sources.name(self.last_source_idx);
-            if last_name.ptr_eq(source_name) || last_name == source_name {
-                self.last_source_idx
-            } else {
-                let idx = self.local_sources.intern_ref(source_name);
-                self.last_source_idx = idx;
-                idx
-            }
-        } else {
-            let idx = self.local_sources.intern_ref(source_name);
-            self.last_source_idx = idx;
-            idx
-        };
+        let source_file = self.intern_source(source_name);
         let m = Mapping {
             source_file,
-            original_name: symbol_name.map_or(UNMAPPED, |name| self.local_names.intern_ref(name)),
+            original_name,
             original_position: source_start_position,
             start_position: adjusted_start,
             end_position: adjusted_end,
         };
-        while self
-            .stack
-            .last()
-            .is_some_and(|previous| !MappingTraversal::is_overlapped(previous, &m))
-        {
+        while let Some(previous) = self.stack.last() {
+            // Inline `MappingTraversal::is_overlapped(previous, &m)` via single i64 compare.
+            if Self::pack_file_pos(previous.end_position) >= start_key {
+                break;
+            }
             let previous = self.stack.pop().unwrap();
             self.maybe_visit(&previous);
         }
@@ -1784,7 +1896,7 @@ impl SliceSegmentBuilder {
     fn maybe_visit(&mut self, m: &Mapping) {
         let next_line = self.get_adjusted_line(m.end_position);
         let next_col = self.get_adjusted_col(m.end_position);
-        if self.cur_line < next_line || (self.cur_line == next_line && self.cur_col < next_col) {
+        if Self::pack_pos(self.cur_line, self.cur_col) < Self::pack_pos(next_line, next_col) {
             self.visit(Some(m), next_line, next_col);
         }
     }
@@ -1793,11 +1905,10 @@ impl SliceSegmentBuilder {
     fn maybe_visit_parent(&mut self, parent: Option<&Mapping>, m: &Mapping) {
         let next_line = self.get_adjusted_line(m.start_position);
         let next_col = self.get_adjusted_col(m.start_position);
-        assert!(
-            self.cur_line < next_line || self.cur_col <= next_col,
-            "java.lang.IllegalStateException"
-        );
-        if self.cur_line < next_line || (self.cur_line == next_line && self.cur_col < next_col) {
+        let cur_key = Self::pack_pos(self.cur_line, self.cur_col);
+        let next_key = Self::pack_pos(next_line, next_col);
+        assert!(cur_key <= next_key, "java.lang.IllegalStateException");
+        if cur_key < next_key {
             self.visit(parent, next_line, next_col);
         }
     }
@@ -1805,40 +1916,33 @@ impl SliceSegmentBuilder {
     #[inline]
     fn visit(&mut self, m: Option<&Mapping>, next_line: i32, next_col: i32) {
         assert!(
-            self.cur_line <= next_line,
-            "java.lang.IllegalStateException"
-        );
-        assert!(
-            self.cur_line < next_line || self.cur_col < next_col,
+            Self::pack_pos(self.cur_line, self.cur_col) < Self::pack_pos(next_line, next_col),
             "java.lang.IllegalStateException"
         );
         let line = self.cur_line;
         let col = self.cur_col;
         if let Some(m) = m {
             self.max_used_end_line = self.max_used_end_line.max(m.end_position.get_line());
-        }
-        let origin = m.map(|m| {
-            (
-                m.source_file,
-                m.original_position.get_line(),
-                m.original_position.get_column(),
-                m.original_name,
-            )
-        });
-        let merge = self.merge_identical_segments
-            && self.prev_emitted_line == line
-            && origin.is_some()
-            && origin == self.prev_emitted_origin;
-        if !merge {
-            if let Some(m) = m {
-                let src_eid = self.local_sources.assign_emitted_id(m.source_file);
+            let orig_line = m.original_position.get_line();
+            let orig_col = m.original_position.get_column();
+            let origin = Some((m.source_file, orig_line, orig_col, m.original_name));
+            let merge = self.merge_identical_segments
+                && self.prev_emitted_line == line
+                && origin == self.prev_emitted_origin;
+            if !merge {
+                let src_eid = if m.source_file == self.last_emitted_source_in {
+                    self.last_emitted_source_out
+                } else {
+                    let eid = self.local_sources.assign_emitted_id(m.source_file);
+                    self.last_emitted_source_in = m.source_file;
+                    self.last_emitted_source_out = eid;
+                    eid
+                };
                 let name_eid = if m.original_name != UNMAPPED {
                     self.local_names.assign_emitted_id(m.original_name)
                 } else {
                     UNMAPPED
                 };
-                let orig_line = m.original_position.get_line();
-                let orig_col = m.original_position.get_column();
                 self.segments.push(EmittedSeg {
                     line,
                     col,
@@ -1851,18 +1955,20 @@ impl SliceSegmentBuilder {
                 if name_eid != UNMAPPED {
                     self.last_named = Some(name_eid);
                 }
-            } else {
-                self.segments.push(EmittedSeg {
-                    line,
-                    col,
-                    source_file: UNMAPPED,
-                    orig_line: 0,
-                    orig_col: 0,
-                    original_name: UNMAPPED,
-                });
+                self.prev_emitted_line = line;
+                self.prev_emitted_origin = origin;
             }
+        } else {
+            self.segments.push(EmittedSeg {
+                line,
+                col,
+                source_file: UNMAPPED,
+                orig_line: 0,
+                orig_col: 0,
+                original_name: UNMAPPED,
+            });
             self.prev_emitted_line = line;
-            self.prev_emitted_origin = origin;
+            self.prev_emitted_origin = None;
         }
         self.cur_line = next_line;
         self.cur_col = next_col;
@@ -1985,6 +2091,8 @@ impl SourceMapGeneratorV3 {
             local_sources: MappingNames::default(),
             local_names: MappingNames::default(),
             last_source_idx: UNMAPPED,
+            last_emitted_source_in: UNMAPPED,
+            last_emitted_source_out: UNMAPPED,
             segments: Vec::with_capacity(estimated_mappings),
             prev_emitted_line: -1,
             prev_emitted_origin: None,

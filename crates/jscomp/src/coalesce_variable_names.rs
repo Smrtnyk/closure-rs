@@ -1676,8 +1676,42 @@ impl CoalesceVariableNames {
     }
 
     fn collect_functions(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
-        if n.is_function(ast) {
-            out.push(n);
+        match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        Self::collect_functions(ast, c, out);
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    Self::collect_functions(ast, c, out);
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                out.push(n);
+            }
+            _ => {}
         }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
@@ -2548,6 +2582,62 @@ impl LiveRangeChecker<'_> {
         // `get_next_evaluated_sibling`.
         let token = n.get_token(compiler);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(compiler) {
+                    self.check(compiler, c, Some(n));
+                }
+                return;
+            }
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(compiler) {
+                    loop {
+                        self.check(compiler, c, Some(n));
+                        let Some(next) = c.get_next(compiler) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                if let Some(p) = parent {
+                    // port: CoalesceVariableNames.LiveRangeChecker#isAssignTo
+                    let ptok = p.get_token(compiler);
+                    let is_write = ptok == Token::PARAM_LIST
+                        || (matches!(ptok, Token::VAR | Token::LET | Token::CONST)
+                            && n.has_children(compiler))
+                        || NodeUtil::is_lhs_by_destructuring(compiler, n);
+                    if is_write || self.writes != 0 {
+                        let name = n.get_string_ref(compiler);
+                        if (self.name_bits & (1u64 << (name.hash_code() as u32 & 63))) != 0 {
+                            let bits = self.vars.get(name);
+                            if bits != 0 {
+                                if is_write {
+                                    self.writes |= bits;
+                                }
+                                // port: CoalesceVariableNames.LiveRangeChecker#isReadFrom
+                                if self.writes != 0
+                                    && !NodeUtil::is_name_decl_or_simple_assign_lhs(compiler, n, p)
+                                {
+                                    self.reads |= bits;
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             t if ControlFlowGraph::children_start_new_cfg_nodes(t) => {}
             Token::FUNCTION | Token::FOR => {
                 if let Some(second) = n.get_second_child(compiler) {
@@ -2607,32 +2697,7 @@ impl LiveRangeChecker<'_> {
             }
         }
         // port: CoalesceVariableNames.LiveRangeChecker#visit
-        if token == Token::NAME {
-            if let Some(p) = parent {
-                // port: CoalesceVariableNames.LiveRangeChecker#isAssignTo
-                let is_write = p.is_param_list(compiler)
-                    || (NodeUtil::is_name_declaration(compiler, Some(p))
-                        && n.has_children(compiler))
-                    || NodeUtil::is_lhs_by_destructuring(compiler, n);
-                if is_write || self.writes != 0 {
-                    let name = n.get_string_ref(compiler);
-                    if (self.name_bits & (1u64 << (name.hash_code() as u32 & 63))) != 0 {
-                        let bits = self.vars.get(name);
-                        if bits != 0 {
-                            if is_write {
-                                self.writes |= bits;
-                            }
-                            // port: CoalesceVariableNames.LiveRangeChecker#isReadFrom
-                            if self.writes != 0
-                                && !NodeUtil::is_name_decl_or_simple_assign_lhs(compiler, n, p)
-                            {
-                                self.reads |= bits;
-                            }
-                        }
-                    }
-                }
-            }
-        } else if NodeUtil::is_assignment_op(compiler, n) {
+        if NodeUtil::is_assignment_op(compiler, n) {
             let lhs = n.get_first_child(compiler).unwrap();
             if lhs.is_name(compiler) {
                 let name = lhs.get_string_ref(compiler);

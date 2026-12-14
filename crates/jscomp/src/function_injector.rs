@@ -413,34 +413,102 @@ impl FunctionInjector {
         // 3) It references "eval". Inline a function containing eval can have
         //    large performance implications.
 
-        let fn_recursion_name = fn_node.get_first_child(ast).unwrap().get_string(ast);
+        let fn_recursion_name = fn_node.get_first_child(ast).unwrap().get_string_ref(ast);
+        let check_fn_name = !fn_name.is_empty();
+        let check_rec_name = !fn_recursion_name.is_empty() && fn_recursion_name != fn_name;
 
-        // If the function references "arguments" directly in the function or in an arrow
-        // function
-        let references_arguments = NodeUtil::is_name_referenced_with_predicate(
-            ast,
-            block,
-            "arguments",
-            &NodeUtil::MATCH_ANYTHING_BUT_NON_ARROW_FUNCTION,
-        );
-
-        let blocks_injection = |ast: &Ast, n: NodeId| -> bool {
-            if n.is_name(ast) {
-                // References "eval" or one of its names anywhere.
-                let name = n.get_string(ast);
-                name == "eval"
-                    || (!fn_name.is_empty() && name == *fn_name)
-                    || (!fn_recursion_name.is_empty() && name == fn_recursion_name)
-            } else if n.is_super(ast) || n.get_token(ast) == Token::NEW_TARGET {
-                // Don't inline if this function or its inner functions contains super or
-                // new.target
-                true
-            } else {
+        // Rust-only (performance divergence): single direct AST walk checking `arguments` (outside
+        // nested non-arrow functions), `eval`, recursion names, `super`, and `new.target` with
+        // zero `JsString` cloning and leaf short-circuiting.
+        struct MinReqCheck<'a> {
+            ast: &'a Ast,
+            fn_name: &'a JsString,
+            check_fn_name: bool,
+            fn_recursion_name: &'a JsString,
+            check_rec_name: bool,
+            eval_js: &'a JsString,
+            args_js: &'a JsString,
+        }
+        impl MinReqCheck<'_> {
+            fn blocks(&self, n: NodeId, in_nested_non_arrow: bool) -> bool {
+                let ast = self.ast;
+                match n.get_token(ast) {
+                    Token::NUMBER
+                    | Token::STRINGLIT
+                    | Token::THIS
+                    | Token::TRUE
+                    | Token::FALSE
+                    | Token::NULL
+                    | Token::EMPTY
+                    | Token::REGEXP
+                    | Token::TEMPLATELIT_STRING
+                    | Token::BIGINT
+                    | Token::BREAK
+                    | Token::CONTINUE
+                    | Token::DEBUGGER => return false,
+                    Token::SUPER | Token::NEW_TARGET => return true,
+                    Token::NAME => {
+                        let s = n.get_string_ref(ast);
+                        if (!in_nested_non_arrow && (s.ptr_eq(self.args_js) || s == "arguments"))
+                            || s.ptr_eq(self.eval_js)
+                            || s == "eval"
+                            || (self.check_fn_name && s == self.fn_name)
+                            || (self.check_rec_name && s == self.fn_recursion_name)
+                        {
+                            return true;
+                        }
+                        if let Some(mut c) = n.get_first_child(ast) {
+                            loop {
+                                if self.blocks(c, in_nested_non_arrow) {
+                                    return true;
+                                }
+                                let Some(next) = c.get_next(ast) else {
+                                    break;
+                                };
+                                c = next;
+                            }
+                        }
+                        return false;
+                    }
+                    Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                        return n
+                            .get_first_child(ast)
+                            .is_some_and(|c| self.blocks(c, in_nested_non_arrow));
+                    }
+                    Token::FUNCTION => {
+                        let next_non_arrow = in_nested_non_arrow || !n.is_arrow_function(ast);
+                        let mut c = n.get_first_child(ast);
+                        while let Some(ch) = c {
+                            if self.blocks(ch, next_non_arrow) {
+                                return true;
+                            }
+                            c = ch.get_next(ast);
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+                let mut c = n.get_first_child(ast);
+                while let Some(ch) = c {
+                    if self.blocks(ch, in_nested_non_arrow) {
+                        return true;
+                    }
+                    c = ch.get_next(ast);
+                }
                 false
             }
-        };
+        }
 
-        !references_arguments && !NodeUtil::has(ast, block, &blocks_injection, &|_, _| true)
+        let check = MinReqCheck {
+            ast,
+            fn_name,
+            check_fn_name,
+            fn_recursion_name,
+            check_rec_name,
+            eval_js: eval_interned_js(),
+            args_js: arguments_interned_js(),
+        };
+        !check.blocks(block, false)
     }
 
     /// Returns whether the inlining can occur.
@@ -1104,12 +1172,7 @@ impl FunctionInjector {
             return cached;
         }
 
-        let result = NodeUtil::has(
-            ast,
-            r#fn,
-            &|ast, n| n.is_name(ast) && n.get_string_ref(ast) == "eval", // Match predicate
-            &|ast, n| !n.is_function(ast) || n == r#fn,                  // Explore node predicate
-        );
+        let result = references_eval_fast(ast, r#fn);
         self.references_eval_cache.insert(r#fn, result);
         result
     }
@@ -1575,4 +1638,73 @@ impl FunctionInjector {
         *self.cached_decomposer.borrow_mut() = None;
         *self.cached_logging_decomposer.borrow_mut() = None;
     }
+}
+
+#[inline]
+fn eval_interned_js() -> &'static JsString {
+    static EVAL: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    EVAL.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("eval"))
+}
+
+#[inline]
+fn arguments_interned_js() -> &'static JsString {
+    static ARGS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("arguments"))
+}
+
+/// Rust-only (performance divergence): direct leaf-skipping scan matching `NodeUtil::has(ast,
+/// fn_node, NAME("eval"), !FUNCTION || n == fn_node)` with cached interned `ptr_eq`.
+pub(crate) fn references_eval_fast(ast: &Ast, fn_node: NodeId) -> bool {
+    let eval_js = eval_interned_js();
+    fn walk(ast: &Ast, n: NodeId, root_fn: NodeId, eval_js: &JsString) -> bool {
+        match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return false,
+            Token::NAME => {
+                let s = n.get_string_ref(ast);
+                if s.ptr_eq(eval_js) || s == "eval" {
+                    return true;
+                }
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        if walk(ast, c, root_fn, eval_js) {
+                            return true;
+                        }
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return false;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                return n
+                    .get_first_child(ast)
+                    .is_some_and(|c| walk(ast, c, root_fn, eval_js));
+            }
+            Token::FUNCTION if n != root_fn => return false,
+            _ => {}
+        }
+        let mut c = n.get_first_child(ast);
+        while let Some(ch) = c {
+            if walk(ast, ch, root_fn, eval_js) {
+                return true;
+            }
+            c = ch.get_next(ast);
+        }
+        false
+    }
+    walk(ast, fn_node, fn_node, eval_js)
 }

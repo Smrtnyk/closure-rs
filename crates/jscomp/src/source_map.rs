@@ -236,20 +236,22 @@ impl SourceMapResolver {
     #[allow(clippy::unnecessary_unwrap)]
     pub fn add_mapping(&mut self, ast: &Ast, mapping: &Mapping, builder: &mut SliceSegmentBuilder) {
         let node = mapping.node;
+        // Rust-only (performance divergence): single `Ast::cold` lookup reads `(lineno, charno,
+        // original_name_key)` together, early-returning when `lineno == -1` before touching
+        // `source_file_table` on inline-ID misses.
+        let Some((mut line_no, mut char_no, orig_direct)) =
+            node.source_pos_and_original_name_key(ast)
+        else {
+            return;
+        };
         // Rust-only (performance divergence): consecutive mappings within a script almost always
         // share the same inline `source_file_id`, avoiding `source_file_table` lookups and `Arc`
         // pointer checks.
         let inline_id = node.inline_source_file_id(ast);
-        if inline_id != 0 && inline_id == self.last_source_file_id {
-            if node.get_lineno(ast) < 0 {
+        if inline_id == 0 || inline_id != self.last_source_file_id {
+            let Some(source_file) = node.get_static_source_file_ref(ast) else {
                 return;
-            }
-        } else {
-            let source_file = node.get_static_source_file_ref(ast);
-            if source_file.is_none() || node.get_lineno(ast) < 0 {
-                return;
-            }
-            let source_file = source_file.unwrap();
+            };
             let ptr = std::sync::Arc::as_ptr(source_file) as *const () as usize;
             if ptr != self.last_source_file_ptr || self.last_source_file_name.is_none() {
                 let name = source_file.get_name();
@@ -271,10 +273,9 @@ impl SourceMapResolver {
             }
             self.last_source_file_id = inline_id;
         }
-        let mut line_no = node.get_lineno(ast);
-        let mut char_no = node.get_charno(ast);
-        let original_name_ref = SourceMap::get_original_name_ref(ast, node);
-        let mut mapped_owned: Option<(JsString, Option<JsString>)> = None;
+        let original_name_key =
+            orig_direct.or_else(|| SourceMap::get_fallback_original_name_key(ast, node));
+        let line_base_offset = 1;
         if let Some(input_mapping) = &self.mapping
             && !self.last_source_has_no_input_map
         {
@@ -309,22 +310,25 @@ impl SourceMapResolver {
                 if !self.prefix_mappings.is_empty() {
                     mapped_file = self.fixup_source_location(&mapped_file);
                 }
-                mapped_owned = Some((mapped_file, override_name));
+                let sym = match &override_name {
+                    Some(name) => Some(closure_rhino::node::OriginalNameRef::Other(name)),
+                    None => original_name_key,
+                };
+                builder.add_mapping_resolved(
+                    &mapped_file,
+                    sym,
+                    FilePosition::new(line_no - line_base_offset, char_no),
+                    mapping.start,
+                    mapping
+                        .end
+                        .expect("NullPointerException: source mapping end"),
+                );
+                return;
             }
         }
-        let (source_file_name, original_name) = match &mapped_owned {
-            Some((mapped_file, override_name)) => {
-                (mapped_file, override_name.as_ref().or(original_name_ref))
-            }
-            None => (
-                &self.last_source_file_name.as_ref().unwrap().2,
-                original_name_ref,
-            ),
-        };
-        let line_base_offset = 1;
-        builder.add_mapping_ref(
-            Some(source_file_name),
-            original_name,
+        builder.add_mapping_resolved(
+            &self.last_source_file_name.as_ref().unwrap().2,
+            original_name_key,
             FilePosition::new(line_no - line_base_offset, char_no),
             mapping.start,
             mapping
@@ -658,6 +662,30 @@ impl SourceMap {
                 .get_first_child(ast)
                 .unwrap()
                 .get_original_name_ref(ast),
+            _ => None,
+        }
+    }
+    /// Rust-only (performance divergence): fallback original-name key for `NAME` (enclosing
+    /// `FUNCTION` name) and `MEMBER_FUNCTION_DEF` when `node`'s own `original_name` is absent.
+    #[inline]
+    fn get_fallback_original_name_key(
+        ast: &Ast,
+        node: NodeId,
+    ) -> Option<closure_rhino::node::OriginalNameRef<'_>> {
+        match node.get_token(ast) {
+            closure_rhino::token::Token::NAME => {
+                if let Some(parent) = node.get_parent(ast)
+                    && parent.is_function(ast)
+                    && parent.get_first_child(ast) == Some(node)
+                {
+                    return parent.get_original_name_key(ast);
+                }
+                None
+            }
+            closure_rhino::token::Token::MEMBER_FUNCTION_DEF => node
+                .get_first_child(ast)
+                .unwrap()
+                .get_original_name_key(ast),
             _ => None,
         }
     }

@@ -2690,15 +2690,24 @@ impl Compiler {
     ) -> Vec<std::thread::Result<PrintedScript>> {
         let tag_as_type_summary = options.should_generate_typed_externs();
         let emit_use_strict = options.should_emit_use_strict();
+        // Rust-only (performance divergence): schedule longest scripts first so large scripts do
+        // not become single-core tail stragglers; results are reassembled in exact `scripts` order.
+        let mut work: Vec<(usize, i32, NodeId, i32)> = scripts
+            .iter()
+            .enumerate()
+            .map(|(idx, &(seq, root))| (idx, seq, root, root.get_length(ast)))
+            .collect();
+        work.sort_unstable_by_key(|&(_, _, _, len)| std::cmp::Reverse(len));
         let mut ordered: Vec<Option<std::thread::Result<PrintedScript>>> =
             (0..scripts.len()).map(|_| None).collect();
         let worker_outputs = crate::parallel_parse::run_scoped_indexed(
             "closure-codegen",
             threads,
-            scripts,
-            |_idx, &(seq, root)| {
-                Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || {
+            &work,
+            |_work_idx, &(orig_idx, seq, root, _)| {
+                Some((
+                    orig_idx,
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut rec =
                             crate::compiler_license_tracker::RecordingLicenseTracker::default();
                         let sam =
@@ -2706,9 +2715,14 @@ impl Compiler {
                                 .set_tag_as_type_summary(tag_as_type_summary)
                                 .set_tag_as_strict(seq == 0 && emit_use_strict)
                                 .set_license_tracker(Some(&mut rec))
-                                .build_with_source_mappings(ast);
+                                .build_raw_with_source_mappings(ast);
+                        let (code, line_count, col_count, has_semicolon) =
+                            PrintedScriptCode::from_units(sam.code);
                         PrintedScript {
-                            source: sam.source,
+                            code,
+                            line_count,
+                            col_count,
+                            has_semicolon,
                             mappings: sam.mappings.map(|mappings| {
                                 if pack {
                                     PrintedMappings::pack(&mappings)
@@ -2718,13 +2732,13 @@ impl Compiler {
                             }),
                             license_nodes: rec.into_nodes(),
                         }
-                    },
-                )))
+                    })),
+                ))
             },
         );
         for batch in worker_outputs {
-            for (idx, printed) in batch {
-                ordered[idx] = Some(printed);
+            for (_, (orig_idx, printed)) in batch {
+                ordered[orig_idx] = Some(printed);
             }
         }
         ordered.into_iter().map(Option::unwrap).collect()
@@ -2743,7 +2757,10 @@ impl Compiler {
     ) -> Vec<ScriptMappings> {
         let mut script_mappings = Vec::new();
         for PrintedScript {
-            source,
+            code,
+            line_count,
+            col_count,
+            has_semicolon,
             mappings,
             license_nodes,
         } in printed
@@ -2756,22 +2773,29 @@ impl Compiler {
                     .append(Self::escape_license_text(&license))
                     .append("*/\n");
             }
-            let code = source;
             if code.is_empty() {
                 continue;
             }
             let start = (cb.get_line_index(), cb.get_column_index());
-            let chars = code.as_units();
-            let length = chars.len();
-            let last_char = chars[length - 1];
-            let second_last_char = if length >= 2 { chars[length - 2] } else { 0 };
-            let has_semicolon = last_char == 59 || (last_char == 10 && second_last_char == 59);
-            // Rust-only (performance divergence): room for the code and the semicolon at once (a
-            // buffer that holds only the code would be copied for the semicolon).
-            cb.sb.reserve(length + 1);
-            cb.append(code);
+            let length = code.len();
+            cb.sb.reserve(length + usize::from(!has_semicolon));
+            match code {
+                PrintedScriptCode::Narrow(bytes) => {
+                    cb.sb.extend(bytes.iter().map(|&b| u16::from(b)));
+                }
+                PrintedScriptCode::Wide(units) => {
+                    cb.sb.extend_from_slice(&units);
+                }
+            }
+            if line_count > 0 {
+                cb.line_count = cb.line_count.wrapping_add(line_count);
+                cb.col_count = col_count;
+            } else {
+                cb.col_count = cb.col_count.wrapping_add(col_count);
+            }
             if !has_semicolon {
-                cb.append(";");
+                cb.sb.push(b';' as u16);
+                cb.col_count = cb.col_count.wrapping_add(1);
             }
             if gather_source_map {
                 script_mappings.push(ScriptMappings {
@@ -2782,6 +2806,129 @@ impl Compiler {
             }
         }
         script_mappings
+    }
+    /// Rust-only (performance divergence): assembles `printed` directly into `HeldCode::Narrow`
+    /// with one exact byte allocation and O(1) `(line, col)` tracking per script when all scripts
+    /// and licenses are Latin-1 (avoiding the 2x-size UTF-16 `CodeBuilder::sb`, `\n` rescan, and
+    /// `HeldCode::new` copy). Falls back to `CodeBuilder` when any script or license has units > 0xFF.
+    fn append_printed_scripts_held(
+        &self,
+        tracker: &mut (dyn crate::code_printer::LicenseTracker + Send),
+        printed: Vec<PrintedScript>,
+        gather_source_map: bool,
+    ) -> (HeldCode, Vec<ScriptMappings>) {
+        let mut all_narrow = printed
+            .iter()
+            .all(|s| matches!(s.code, PrintedScriptCode::Narrow(_)));
+        let mut per_script_licenses: Vec<Vec<JsString>> = Vec::with_capacity(printed.len());
+        let mut total_bytes = 0usize;
+        for s in &printed {
+            for &node in &s.license_nodes {
+                tracker.track_licenses_for_node(&self.ast, node);
+            }
+            let emitted = tracker.emit_licenses();
+            let mut escaped_list = Vec::with_capacity(emitted.len());
+            for license in emitted {
+                let esc = Self::escape_license_text(&license);
+                if all_narrow && esc.as_units().iter().any(|&u| u > 0xff) {
+                    all_narrow = false;
+                }
+                total_bytes += 3 + esc.length() + 3; // "/*\n" + esc + "*/\n"
+                escaped_list.push(esc);
+            }
+            if !s.code.is_empty() {
+                total_bytes += s.code.len() + usize::from(!s.has_semicolon);
+            }
+            per_script_licenses.push(escaped_list);
+        }
+        if all_narrow {
+            let mut out = Vec::with_capacity(total_bytes);
+            let mut line_count = 0i32;
+            let mut col_count = 0i32;
+            let mut script_mappings =
+                Vec::with_capacity(if gather_source_map { printed.len() } else { 0 });
+            for (s, licenses) in printed.into_iter().zip(per_script_licenses) {
+                for esc in licenses {
+                    out.extend_from_slice(b"/*\n");
+                    line_count = line_count.wrapping_add(1);
+                    let units = esc.as_units();
+                    for &u in units {
+                        let b = u as u8;
+                        out.push(b);
+                        if b == b'\n' {
+                            line_count = line_count.wrapping_add(1);
+                        }
+                    }
+                    out.extend_from_slice(b"*/\n");
+                    line_count = line_count.wrapping_add(1);
+                    col_count = 0;
+                }
+                if s.code.is_empty() {
+                    continue;
+                }
+                let start = (line_count, col_count);
+                let PrintedScriptCode::Narrow(bytes) = s.code else {
+                    unreachable!();
+                };
+                out.extend_from_slice(&bytes);
+                if s.line_count > 0 {
+                    line_count = line_count.wrapping_add(s.line_count);
+                    col_count = s.col_count;
+                } else {
+                    col_count = col_count.wrapping_add(s.col_count);
+                }
+                if !s.has_semicolon {
+                    out.push(b';');
+                    col_count = col_count.wrapping_add(1);
+                }
+                if gather_source_map {
+                    script_mappings.push(ScriptMappings {
+                        line: start.0,
+                        column: start.1,
+                        mappings: s.mappings.unwrap(),
+                    });
+                }
+            }
+            return (HeldCode::Narrow(out), script_mappings);
+        }
+        let mut cb = CodeBuilder::default();
+        cb.sb.reserve(total_bytes);
+        let mut script_mappings = Vec::new();
+        for (s, licenses) in printed.into_iter().zip(per_script_licenses) {
+            for esc in licenses {
+                cb.append("/*\n").append(esc).append("*/\n");
+            }
+            if s.code.is_empty() {
+                continue;
+            }
+            let start = (cb.get_line_index(), cb.get_column_index());
+            match s.code {
+                PrintedScriptCode::Narrow(bytes) => {
+                    cb.sb.extend(bytes.iter().map(|&b| u16::from(b)));
+                }
+                PrintedScriptCode::Wide(units) => {
+                    cb.sb.extend_from_slice(&units);
+                }
+            }
+            if s.line_count > 0 {
+                cb.line_count = cb.line_count.wrapping_add(s.line_count);
+                cb.col_count = s.col_count;
+            } else {
+                cb.col_count = cb.col_count.wrapping_add(s.col_count);
+            }
+            if !s.has_semicolon {
+                cb.sb.push(b';' as u16);
+                cb.col_count = cb.col_count.wrapping_add(1);
+            }
+            if gather_source_map {
+                script_mappings.push(ScriptMappings {
+                    line: start.0,
+                    column: start.1,
+                    mappings: s.mappings.unwrap(),
+                });
+            }
+        }
+        (HeldCode::new(cb.sb), script_mappings)
     }
     /// Rust-only (performance divergence): what `to_source_with_builder` does to the source map
     /// for each script of `append_printed_scripts`: `setStartingPosition`, then `addMapping` for
@@ -3064,11 +3211,75 @@ const PARALLEL_CHUNK_OUTPUT_MIN_NODES: usize = 10_000;
 /// they are written (the loop streams a map to its file).
 const PARALLEL_CHUNK_MAPS_MAX_LARGEST_SHARE: (usize, usize) = (3, 4);
 
+enum PrintedScriptCode {
+    Narrow(Vec<u8>),
+    Wide(Vec<u16>),
+}
+
+impl PrintedScriptCode {
+    fn from_units(units: Vec<u16>) -> (Self, i32, i32, bool) {
+        let len = units.len();
+        if len == 0 {
+            return (Self::Narrow(Vec::new()), 0, 0, true);
+        }
+        let last = units[len - 1];
+        let second_last = if len >= 2 { units[len - 2] } else { 0 };
+        let has_semicolon = last == 59 || (last == 10 && second_last == 59);
+        let mut narrow = Vec::with_capacity(len);
+        let mut line_count = 0i32;
+        let mut last_nl: Option<usize> = None;
+        for (i, &u) in units.iter().enumerate() {
+            if u > 0xff {
+                for (j, &u2) in units[i..].iter().enumerate() {
+                    if u2 == 10 {
+                        line_count = line_count.wrapping_add(1);
+                        last_nl = Some(i + j);
+                    }
+                }
+                let col_count = if let Some(idx) = last_nl {
+                    (len - idx - 1) as i32
+                } else {
+                    len as i32
+                };
+                return (Self::Wide(units), line_count, col_count, has_semicolon);
+            }
+            let b = u as u8;
+            narrow.push(b);
+            if b == b'\n' {
+                line_count = line_count.wrapping_add(1);
+                last_nl = Some(i);
+            }
+        }
+        let col_count = if let Some(idx) = last_nl {
+            (len - idx - 1) as i32
+        } else {
+            len as i32
+        };
+        (Self::Narrow(narrow), line_count, col_count, has_semicolon)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Narrow(b) => b.len(),
+            Self::Wide(u) => u.len(),
+        }
+    }
+}
+
 /// Rust-only (performance divergence): a script printed on a worker thread
-/// (`Compiler::print_scripts_on_workers`): its code and mappings, and the nodes to replay into the
-/// real license tracker.
+/// (`Compiler::print_scripts_on_workers`): its narrowed code, precomputed line/col deltas,
+/// mappings, and the nodes to replay into the real license tracker.
 struct PrintedScript {
-    source: JsString,
+    code: PrintedScriptCode,
+    line_count: i32,
+    col_count: i32,
+    has_semicolon: bool,
     mappings: Option<PrintedMappings>,
     license_nodes: Vec<NodeId>,
 }
@@ -3099,13 +3310,19 @@ impl PrintedMappings {
     /// lowest bit of the first, then the end's from the start (mappings follow the code, so most
     /// differences take a byte).
     fn pack(mappings: &[crate::source_map::Mapping]) -> Self {
+        #[inline(always)]
         fn push(bytes: &mut Vec<u8>, mut value: u64) {
+            if value < 0x80 {
+                bytes.push(value as u8);
+                return;
+            }
             while value >= 0x80 {
                 bytes.push(value as u8 | 0x80);
                 value >>= 7;
             }
             bytes.push(value as u8);
         }
+        #[inline(always)]
         fn zigzag(value: i64) -> u64 {
             ((value << 1) ^ (value >> 63)) as u64
         }
@@ -3142,7 +3359,9 @@ impl PrintedMappings {
             }
             (node, line, column) = (this_node, start_line, start_column);
         }
-        bytes.shrink_to_fit();
+        if bytes.capacity() - bytes.len() > bytes.len() / 2 + 4096 {
+            bytes.shrink_to_fit();
+        }
         PrintedMappings::Packed {
             bytes,
             len: mappings.len(),
@@ -3160,29 +3379,39 @@ impl PrintedMappings {
             PrintedMappings::List(mappings) => mappings.iter().for_each(f),
             PrintedMappings::Packed { bytes, len } => {
                 let mut at = 0;
-                let mut next = || {
-                    let (mut value, mut shift) = (0u64, 0);
+                #[inline(always)]
+                fn read_varint(bytes: &[u8], at: &mut usize) -> u64 {
+                    let b0 = bytes[*at];
+                    *at += 1;
+                    if b0 < 0x80 {
+                        return u64::from(b0);
+                    }
+                    let mut value = u64::from(b0 & 0x7f);
+                    let mut shift = 7;
                     loop {
-                        let byte = bytes[at];
-                        at += 1;
+                        let byte = bytes[*at];
+                        *at += 1;
                         value |= u64::from(byte & 0x7f) << shift;
                         if byte < 0x80 {
                             return value;
                         }
                         shift += 7;
                     }
-                };
-                let unzigzag = |value: u64| (value >> 1) as i64 ^ -((value & 1) as i64);
+                }
+                #[inline(always)]
+                fn unzigzag(value: u64) -> i64 {
+                    (value >> 1) as i64 ^ -((value & 1) as i64)
+                }
                 let (mut node, mut line, mut column) = (0i64, 0i64, 0i64);
                 for _ in 0..len {
-                    let first = next();
+                    let first = read_varint(&bytes, &mut at);
                     node += unzigzag(first >> 1);
-                    let start_line = line + unzigzag(next());
-                    let start_column =
-                        unzigzag(next()) + if start_line == line { column } else { 0 };
+                    let start_line = line + unzigzag(read_varint(&bytes, &mut at));
+                    let start_column = unzigzag(read_varint(&bytes, &mut at))
+                        + if start_line == line { column } else { 0 };
                     let end = (first & 1 == 1).then(|| {
-                        let end_line = start_line + unzigzag(next());
-                        let end_column = unzigzag(next())
+                        let end_line = start_line + unzigzag(read_varint(&bytes, &mut at));
+                        let end_column = unzigzag(read_varint(&bytes, &mut at))
                             + if end_line == start_line {
                                 start_column
                             } else {
@@ -3886,6 +4115,27 @@ impl PreparedChunkOutput {
     pub fn has_source_map(&self) -> bool {
         self.source_map.is_some()
     }
+    /// Rust-only (performance divergence): whether this chunk recorded a deferred codegen panic.
+    pub fn has_print_panic(&self) -> bool {
+        self.print_panic.is_some()
+    }
+    /// Rust-only (performance divergence): takes the prepared code directly when the chunk has a
+    /// prebuilt source map and no print panic, allowing parallel CLI chunk file writers without
+    /// borrowing `Compiler`.
+    pub fn take_ready_code_bytes_or_js(&mut self) -> Result<Vec<u8>, JsString> {
+        debug_assert!(self.has_source_map() && self.print_panic.is_none());
+        match std::mem::replace(&mut self.code, HeldCode::Narrow(Vec::new())) {
+            HeldCode::Narrow(bytes) => Ok(bytes),
+            HeldCode::Wide(code) => Err(code),
+        }
+    }
+    /// Rust-only (performance divergence): adjusts the per-chunk `sourcesContent` worker budget
+    /// when multiple chunks are written concurrently by the CLI runner.
+    pub fn set_source_map_threads(&mut self, threads: usize) {
+        if let Some(PreparedSourceMap::ParallelV3 { tail, .. }) = &mut self.source_map {
+            tail.set_threads(threads);
+        }
+    }
     /// Writes the source map built ahead, as `SourceMap#appendTo(out, fileName)` writes it, and
     /// returns its result.
     pub fn write_source_map(&mut self, out: &mut dyn std::fmt::Write) -> std::fmt::Result {
@@ -3985,11 +4235,10 @@ impl Compiler {
                     break;
                 }
             };
-            let mut cb = CodeBuilder::default();
-            let script_mappings =
-                self.append_printed_scripts(&mut cb, tracker, chunk_printed, gather_source_map);
+            let (code, script_mappings) =
+                self.append_printed_scripts_held(tracker, chunk_printed, gather_source_map);
             prepared.push(PreparedChunkOutput {
-                code: HeldCode::new(cb.sb),
+                code,
                 script_mappings,
                 source_map: None,
                 print_panic: None,
@@ -4235,10 +4484,19 @@ impl Compiler {
             .map(|c| c.script_mappings.iter().map(|s| s.mappings.len()).sum())
             .collect();
 
-        // When mappings are already spread across enough chunks (`count >= worker_threads / 2`),
-        // build + assemble each chunk in a single parallel wave (avoiding serial intra-script
-        // splitting and extra thread-pool barriers while keeping streaming `ParallelV3Tail`).
-        if !verify && count >= worker_threads / 2 {
+        // When mappings are already evenly spread across enough chunks (`count >= worker_threads / 2`)
+        // and no input source maps skew per-mapping cost, build + assemble each chunk in a single
+        // parallel wave. Otherwise use the flat intra-chunk slicer so skewed or input-mapped chunks
+        // (e.g. `fabric` in `bundles-chunks`) split across all worker threads.
+        let all_total: usize = chunk_totals.iter().sum();
+        let max_chunk = chunk_totals.iter().copied().max().unwrap_or(0);
+        let has_input_source_maps = self.get_options().get_apply_input_source_maps()
+            && !self.input_source_maps.lock().unwrap().is_empty();
+        if !verify
+            && !has_input_source_maps
+            && count >= worker_threads / 2
+            && max_chunk.saturating_mul(worker_threads) <= all_total.saturating_mul(2)
+        {
             struct StreamChunkJob {
                 idx: usize,
                 est: usize,
@@ -4316,7 +4574,6 @@ impl Compiler {
             return;
         }
 
-        let all_total: usize = chunk_totals.iter().sum();
         let slice_budget = (all_total / (worker_threads * 2)).max(PARALLEL_SOURCEMAP_MIN_MAPPINGS);
 
         // Plan flat slice tasks across all chunks so large chunks (e.g. `fabric` in
@@ -4616,8 +4873,7 @@ impl Compiler {
                         0
                     };
                 let print_threads = crate::parallel_parse::parallel_thread_count(non_empty, 1, 8);
-                let mut cb = CodeBuilder::default();
-                let (script_mappings, map_ready) = if print_threads >= 2 {
+                let (held_code, script_mappings, map_ready) = if print_threads >= 2 {
                     let this = &*compiler;
                     let (ast, options) = (&this.ast, this.get_options());
                     let (printed, map_ready) = std::thread::scope(|scope| {
@@ -4642,17 +4898,18 @@ impl Compiler {
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                         (printed, map_ready)
                     });
-                    let printed = printed
+                    let printed: Vec<PrintedScript> = printed
                         .into_iter()
-                        .map(|p| p.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-                    let script_mappings = compiler.append_printed_scripts(
-                        &mut cb,
+                        .map(|p| p.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                        .collect();
+                    let (held_code, script_mappings) = compiler.append_printed_scripts_held(
                         &mut tracker,
                         printed,
                         gather_source_map,
                     );
-                    (script_mappings, map_ready)
+                    (held_code, script_mappings, map_ready)
                 } else {
+                    let mut cb = CodeBuilder::default();
                     let mut script_mappings = Vec::new();
                     for &(seq, root) in &scripts {
                         let sam = compiler.to_source_and_mappings(root, seq == 0, &mut tracker);
@@ -4689,9 +4946,9 @@ impl Compiler {
                     let map_ready = build_parallel_source_map
                         && gather_source_map
                         && compiler.ready_single_binary_source_map_for_copies();
-                    (script_mappings, map_ready)
+                    (HeldCode::new(cb.sb), script_mappings, map_ready)
                 };
-                (HeldCode::new(cb.sb), script_mappings, map_ready)
+                (held_code, script_mappings, map_ready)
             }));
             compiler.stop_tracer(tracer, "toSource");
             let (code, mut script_mappings, map_ready) =

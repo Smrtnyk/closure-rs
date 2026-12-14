@@ -190,6 +190,8 @@ impl FunctionVars {
 
     fn finish_collect(ast: &Ast, function: NodeId, collector: Collector<'_>) -> Option<Self> {
         let has_nested_function = collector.has_nested_function;
+        let nested_fns = collector.nested_fns;
+        let nested_scope_pool = collector.nested_scope_pool;
         // Rust-only (performance divergence): the tables are made at their final sizes, which
         // the scan knows (only capacity changes).
         let total: usize = collector.scope_vars.iter().map(IndexMap::len).sum();
@@ -202,38 +204,85 @@ impl FunctionVars {
             has_nested_function,
         };
         if has_nested_function {
-            let mut own_frames: LookupMap<NodeId, LookupMap<JsString, usize>> =
-                LookupMap::with_capacity(collector.scope_vars.len());
             let mut own_name_bits = 0u64;
-            for (scope, scope_vars) in collector.scope_vars.into_iter().enumerate() {
+            for scope_vars in collector.scope_vars {
                 vars.scope_var_counts.push(scope_vars.len());
-                let mut indexes = LookupMap::with_capacity(scope_vars.len());
                 for var in scope_vars.into_values() {
                     // `NodeUtil.getAllVarsDeclaredInFunction`: `nameVarMap.put(v.getName(), v)`.
                     let idx = vars.ordered.len();
                     own_name_bits |= name_bit(&var.name);
                     vars.all.insert(var.name.clone(), idx);
-                    indexes.insert(var.name.clone(), idx);
                     vars.ordered.push(var);
                 }
-                own_frames.insert(vars.scopes[scope], indexes);
             }
             let mut inner_shadows: LookupMap<NodeId, LookupSet<JsString>> = LookupMap::default();
-            let mut chain = Vec::new();
             let mut captured = Vec::new();
-            Self::capture_walk(
-                ast,
-                function,
-                function,
-                own_name_bits,
-                &vars.all,
-                &own_frames,
-                &mut inner_shadows,
-                &mut chain,
-                0,
-                false,
-                &mut captured,
-            )?;
+            if vars.has_unique_names() {
+                // Rust-only (performance divergence): in normalized code every variable in the
+                // function has a distinct name, so resolve captures directly via `vars.all` +
+                // enclosing own-scope membership without allocating `own_frames` or re-walking
+                // the outer function body.
+                let mut inner_chain: Vec<NodeId> = Vec::new();
+                for (nested_fn, scope_start, scope_len) in nested_fns {
+                    let own_scopes = &nested_scope_pool
+                        [scope_start as usize..(scope_start + scope_len) as usize];
+                    let mut own_scope_mask = 0u64;
+                    for &sc in own_scopes {
+                        if sc < 64 {
+                            own_scope_mask |= 1u64 << sc;
+                        }
+                    }
+                    inner_chain.clear();
+                    Self::capture_walk_unique(
+                        ast,
+                        nested_fn,
+                        own_name_bits,
+                        &vars.all,
+                        &vars.ordered,
+                        own_scope_mask,
+                        own_scopes,
+                        &mut inner_shadows,
+                        &mut inner_chain,
+                        0,
+                        false,
+                        &mut captured,
+                    )?;
+                }
+            } else {
+                let mut own_frames: LookupMap<NodeId, LookupMap<JsString, usize>> =
+                    LookupMap::with_capacity(vars.scopes.len());
+                for &scope_root in &vars.scopes {
+                    own_frames.insert(scope_root, LookupMap::default());
+                }
+                for (idx, var) in vars.ordered.iter().enumerate() {
+                    own_frames
+                        .get_mut(&vars.scopes[var.scope])
+                        .unwrap()
+                        .insert(var.name.clone(), idx);
+                }
+                let mut chain: Vec<(NodeId, bool)> = Vec::new();
+                for (nested_fn, scope_start, scope_len) in nested_fns {
+                    chain.clear();
+                    for &sc in
+                        &nested_scope_pool[scope_start as usize..(scope_start + scope_len) as usize]
+                    {
+                        chain.push((vars.scopes[sc], true));
+                    }
+                    Self::capture_walk(
+                        ast,
+                        function,
+                        nested_fn,
+                        own_name_bits,
+                        &vars.all,
+                        &own_frames,
+                        &mut inner_shadows,
+                        &mut chain,
+                        0,
+                        false,
+                        &mut captured,
+                    )?;
+                }
+            }
             vars.captured = captured;
         } else {
             for scope_vars in collector.scope_vars {
@@ -247,6 +296,188 @@ impl FunctionVars {
             }
         }
         Some(vars)
+    }
+
+    /// Rust-only (performance divergence): specialized `capture_walk` starting directly at a
+    /// nested `FUNCTION` when `vars.has_unique_names()`, eliminating outer-body re-walks and
+    /// `own_frames` allocations, with leaf/`GETPROP`/childless-`NAME` fast paths.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_walk_unique(
+        ast: &Ast,
+        n: NodeId,
+        own_name_bits: u64,
+        own_all: &IndexMap<JsString, usize>,
+        ordered: &[FunctionVar],
+        own_scope_mask: u64,
+        own_scopes: &[usize],
+        inner_shadows: &mut LookupMap<NodeId, LookupSet<JsString>>,
+        inner_chain: &mut Vec<NodeId>,
+        depth: usize,
+        in_non_arrow_inner: bool,
+        captured: &mut Vec<usize>,
+    ) -> Option<()> {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Some(()),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    Self::capture_walk_unique(
+                        ast,
+                        c,
+                        own_name_bits,
+                        own_all,
+                        ordered,
+                        own_scope_mask,
+                        own_scopes,
+                        inner_shadows,
+                        inner_chain,
+                        depth,
+                        in_non_arrow_inner,
+                        captured,
+                    )?;
+                }
+                return Some(());
+            }
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        Self::capture_walk_unique(
+                            ast,
+                            c,
+                            own_name_bits,
+                            own_all,
+                            ordered,
+                            own_scope_mask,
+                            own_scopes,
+                            inner_shadows,
+                            inner_chain,
+                            depth,
+                            in_non_arrow_inner,
+                            captured,
+                        )?;
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                if !in_non_arrow_inner {
+                    InnerShadowCollector::check_implicit_name(ast, n)?;
+                }
+                if !n.get_parent(ast)?.is_function(ast) {
+                    let name = n.get_string_ref(ast);
+                    if own_name_bits & name_bit(name) != 0
+                        && let Some(&index) = own_all.get(name)
+                    {
+                        let var_scope = ordered[index].scope;
+                        let in_own = if var_scope < 64 {
+                            (own_scope_mask & (1u64 << var_scope)) != 0
+                        } else {
+                            own_scopes.contains(&var_scope)
+                        };
+                        if in_own {
+                            let shadowed = !inner_shadows.is_empty()
+                                && inner_chain.iter().rev().any(|root| {
+                                    inner_shadows
+                                        .get(root)
+                                        .is_some_and(|names| names.contains(name))
+                                });
+                            if !shadowed {
+                                captured.push(index);
+                            }
+                        }
+                    }
+                }
+                return Some(());
+            }
+            Token::CLASS => return None,
+            _ => {}
+        }
+        let mut depth = depth;
+        let mut in_non_arrow_inner = in_non_arrow_inner;
+        let mut added_shadow_roots: Vec<NodeId> = Vec::new();
+        let enters_scope = match token {
+            Token::FUNCTION => {
+                depth += 1;
+                if !n.is_arrow_function(ast) {
+                    in_non_arrow_inner = true;
+                }
+                if own_name_bits != 0 {
+                    InnerShadowCollector::scan_function(
+                        ast,
+                        n,
+                        own_name_bits,
+                        own_all,
+                        in_non_arrow_inner,
+                        inner_shadows,
+                        &mut added_shadow_roots,
+                    )?;
+                } else {
+                    let fn_name = n.get_first_child(ast)?;
+                    if !in_non_arrow_inner {
+                        InnerShadowCollector::check_implicit_name(ast, fn_name)?;
+                    }
+                    let args = fn_name.get_next(ast)?;
+                    if !args.is_param_list(ast) {
+                        return None;
+                    }
+                }
+                true
+            }
+            Token::BLOCK => {
+                if n.is_synthetic_block(ast) {
+                    return None;
+                }
+                n.get_parent(ast)
+                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => true,
+            _ => false,
+        };
+        if enters_scope {
+            inner_chain.push(n);
+        }
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            Self::capture_walk_unique(
+                ast,
+                c,
+                own_name_bits,
+                own_all,
+                ordered,
+                own_scope_mask,
+                own_scopes,
+                inner_shadows,
+                inner_chain,
+                depth,
+                in_non_arrow_inner,
+                captured,
+            )?;
+            child = c.get_next(ast);
+        }
+        if enters_scope {
+            inner_chain.pop();
+        }
+        for root in added_shadow_roots {
+            inner_shadows.remove(&root);
+        }
+        Some(())
     }
 
     pub(crate) fn has_nested_function(&self) -> bool {
@@ -634,6 +865,25 @@ impl<'a> InnerShadowCollector<'a> {
         if n.has_one_child(ast) && n.get_first_child(ast)?.is_name(ast) {
             return self.declare_var(scope_root, n.get_first_child(ast)?);
         }
+        if n.is_param_list(ast) {
+            let mut all_plain = true;
+            let mut c = n.get_first_child(ast);
+            while let Some(ch) = c {
+                if !ch.is_name(ast) {
+                    all_plain = false;
+                    break;
+                }
+                c = ch.get_next(ast);
+            }
+            if all_plain {
+                let mut c = n.get_first_child(ast);
+                while let Some(ch) = c {
+                    self.declare_var(scope_root, ch)?;
+                    c = ch.get_next(ast);
+                }
+                return Some(());
+            }
+        }
         let mut lhs_nodes = Vec::new();
         NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| lhs_nodes.push(lhs));
         for lhs in lhs_nodes {
@@ -651,6 +901,19 @@ impl<'a> InnerShadowCollector<'a> {
     ) -> Option<()> {
         let ast = self.ast;
         match n.get_token(ast) {
+            Token::RETURN
+            | Token::THROW
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::EMPTY
+            | Token::DEBUGGER => return Some(()),
+            Token::EXPR_RESULT => {
+                return if n.get_parent(ast)?.is_script(ast) {
+                    None
+                } else {
+                    Some(())
+                };
+            }
             Token::VAR => {
                 if let Some(hoist_root) = hoist_root {
                     self.declare_lhs(hoist_root, n)?;
@@ -686,7 +949,6 @@ impl<'a> InnerShadowCollector<'a> {
                 let block = n.get_second_child(ast)?;
                 return self.scan_vars(block, hoist_root, block_root, root);
             }
-            Token::EXPR_RESULT if n.get_parent(ast)?.is_script(ast) => return None,
             _ => {}
         }
         let is_block_start = block_root.is_some() && n == root;
@@ -748,6 +1010,12 @@ struct Collector<'a> {
     function_block: Option<usize>,
     /// Whether `walk` met a FUNCTION.
     has_nested_function: bool,
+    /// Active stack of own scope indices (into `scopes`) during `walk`.
+    scope_stack: Vec<usize>,
+    /// Direct nested `FUNCTION` nodes discovered during `walk`, with `(fn_node, pool_start, pool_len)`
+    /// referencing their enclosing own scope stack snapshot in `nested_scope_pool`.
+    nested_fns: Vec<(NodeId, u32, u32)>,
+    nested_scope_pool: Vec<usize>,
 }
 
 impl<'a> Collector<'a> {
@@ -761,6 +1029,9 @@ impl<'a> Collector<'a> {
             scope_vars: Vec::new(),
             function_block: None,
             has_nested_function: false,
+            scope_stack: Vec::with_capacity(4),
+            nested_fns: Vec::new(),
+            nested_scope_pool: Vec::new(),
         };
         let fn_name = function.get_first_child(ast)?;
         collector.check_name(fn_name)?;
@@ -800,6 +1071,7 @@ impl<'a> Collector<'a> {
     fn enter_function_scope(&mut self, function: NodeId) -> Option<()> {
         let ast = self.ast;
         let scope = self.new_scope(function);
+        self.scope_stack.push(scope);
         let fn_name = function.get_first_child(ast)?;
         let args = fn_name.get_next(ast)?;
         if !args.is_param_list(ast) {
@@ -839,9 +1111,33 @@ impl<'a> Collector<'a> {
     /// scope roots are statements and the traversal visits the children of each node in order).
     fn walk(&mut self, n: NodeId) -> Option<()> {
         let ast = self.ast;
+        let mut pushed_scope = false;
         match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Some(()),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk(c)?;
+                }
+                return Some(());
+            }
             Token::FUNCTION => {
                 self.has_nested_function = true;
+                let start = self.nested_scope_pool.len() as u32;
+                let len = self.scope_stack.len() as u32;
+                self.nested_scope_pool.extend_from_slice(&self.scope_stack);
+                self.nested_fns.push((n, start, len));
                 return Some(());
             }
             Token::CLASS => return None,
@@ -852,6 +1148,16 @@ impl<'a> Collector<'a> {
                 {
                     return None;
                 }
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        self.walk(c)?;
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return Some(());
             }
             Token::BLOCK => {
                 if n.is_synthetic_block(ast) {
@@ -860,7 +1166,9 @@ impl<'a> Collector<'a> {
                 if n.get_parent(ast)
                     .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
                 {
-                    self.enter_block_scope(n)?;
+                    let sc = self.enter_block_scope(n)?;
+                    self.scope_stack.push(sc);
+                    pushed_scope = true;
                 }
             }
             Token::FOR
@@ -868,7 +1176,9 @@ impl<'a> Collector<'a> {
             | Token::FOR_OF
             | Token::FOR_AWAIT_OF
             | Token::SWITCH_BODY => {
-                self.enter_block_scope(n)?;
+                let sc = self.enter_block_scope(n)?;
+                self.scope_stack.push(sc);
+                pushed_scope = true;
             }
             _ => {}
         }
@@ -877,20 +1187,24 @@ impl<'a> Collector<'a> {
             self.walk(c)?;
             child = c.get_next(ast);
         }
+        if pushed_scope {
+            self.scope_stack.pop();
+        }
         Some(())
     }
 
     // port: SyntacticScopeCreator.ScopeScanner#populate (BLOCK, FOR, FOR_OF, FOR_AWAIT_OF, FOR_IN,
     // SWITCH_BODY)
-    fn enter_block_scope(&mut self, root: NodeId) -> Option<()> {
+    fn enter_block_scope(&mut self, root: NodeId) -> Option<usize> {
         let ast = self.ast;
         let scope = self.new_scope(root);
         if NodeUtil::is_function_block(ast, root) {
             self.function_block = Some(scope);
-            self.scan_vars(root, Some(scope), Some(scope), root)
+            self.scan_vars(root, Some(scope), Some(scope), root)?;
         } else {
-            self.scan_vars(root, None, Some(scope), root)
+            self.scan_vars(root, None, Some(scope), root)?;
         }
+        Some(scope)
     }
 
     // port: SyntacticScopeCreator.ScopeScanner#declareLHS
@@ -898,6 +1212,25 @@ impl<'a> Collector<'a> {
         let ast = self.ast;
         if n.has_one_child(ast) && n.get_first_child(ast)?.is_name(ast) {
             return self.declare_var(s, n.get_first_child(ast)?);
+        }
+        if n.is_param_list(ast) {
+            let mut all_plain = true;
+            let mut c = n.get_first_child(ast);
+            while let Some(ch) = c {
+                if !ch.is_name(ast) {
+                    all_plain = false;
+                    break;
+                }
+                c = ch.get_next(ast);
+            }
+            if all_plain {
+                let mut c = n.get_first_child(ast);
+                while let Some(ch) = c {
+                    self.declare_var(s, ch)?;
+                    c = ch.get_next(ast);
+                }
+                return Some(());
+            }
         }
         let mut lhs_nodes = Vec::new();
         NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| lhs_nodes.push(lhs));
@@ -918,6 +1251,20 @@ impl<'a> Collector<'a> {
     ) -> Option<()> {
         let ast = self.ast;
         match n.get_token(ast) {
+            Token::RETURN
+            | Token::THROW
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::EMPTY
+            | Token::DEBUGGER => return Some(()),
+            // The goog.provide and goog.module cases need a SCRIPT parent.
+            Token::EXPR_RESULT => {
+                return if n.get_parent(ast)?.is_script(ast) {
+                    None
+                } else {
+                    Some(())
+                };
+            }
             Token::VAR => {
                 if let Some(hoist_scope) = hoist_scope {
                     self.declare_lhs(hoist_scope, n)?;
@@ -954,8 +1301,6 @@ impl<'a> Collector<'a> {
                 let block = n.get_second_child(ast)?;
                 return self.scan_vars(block, hoist_scope, block_scope, block_root);
             }
-            // The goog.provide and goog.module cases need a SCRIPT parent.
-            Token::EXPR_RESULT if n.get_parent(ast)?.is_script(ast) => return None,
             _ => {}
         }
         self.scan_vars_of_children(n, hoist_scope, block_scope, block_root)

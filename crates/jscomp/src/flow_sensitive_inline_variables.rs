@@ -680,7 +680,263 @@ impl FlowSensitiveInlineVariables {
                             if depth == 0 {
                                 self.force_full = true;
                             }
-                            match n.get_token(ast) {
+                            let token = n.get_token(ast);
+                            match token {
+                                Token::NUMBER
+                                | Token::STRINGLIT
+                                | Token::THIS
+                                | Token::TRUE
+                                | Token::FALSE
+                                | Token::NULL
+                                | Token::EMPTY
+                                | Token::TEMPLATELIT_STRING
+                                | Token::BIGINT
+                                | Token::BREAK
+                                | Token::CONTINUE
+                                | Token::DEBUGGER => false,
+                                Token::REGEXP => true,
+                                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                                    if let Some(c) = n.get_first_child(ast) {
+                                        self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            in_loop,
+                                            depth.saturating_sub(1),
+                                            out,
+                                            functions,
+                                        );
+                                    }
+                                    true
+                                }
+                                Token::NAME => {
+                                    let mut last_child_forbidden = false;
+                                    let mut forbidden = false;
+                                    if let Some(mut c) = n.get_first_child(ast) {
+                                        let next_depth = depth.saturating_sub(1);
+                                        loop {
+                                            last_child_forbidden = self.walk(
+                                                ast,
+                                                is_extern_script,
+                                                c,
+                                                in_loop,
+                                                next_depth,
+                                                out,
+                                                functions,
+                                            );
+                                            forbidden |= last_child_forbidden;
+                                            let Some(next) = c.get_next(ast) else {
+                                                break;
+                                            };
+                                            c = next;
+                                        }
+                                    }
+                                    if !self.force_full && (self.definitions & self.reads) == 0 {
+                                        if let Some(s) = n.string_payload(ast)
+                                            && let Some(parent) = n.get_parent(ast)
+                                        {
+                                            let bit = 1u64 << (s.hash_code() as u32 & 63);
+                                            if n.has_children(ast) && !last_child_forbidden {
+                                                self.definitions |= bit;
+                                            }
+                                            if !in_loop {
+                                                let ptok = parent.get_token(ast);
+                                                let skip_read = matches!(
+                                                    ptok,
+                                                    Token::VAR
+                                                        | Token::LET
+                                                        | Token::CONST
+                                                        | Token::PARAM_LIST
+                                                        | Token::CATCH
+                                                        | Token::INC
+                                                        | Token::DEC
+                                                ) || (parent.get_first_child(ast)
+                                                    == Some(n)
+                                                    && NodeUtil::is_assignment_op(ast, parent));
+                                                if !skip_read {
+                                                    self.reads |= bit;
+                                                }
+                                            }
+                                        } else {
+                                            self.force_full = true;
+                                        }
+                                    }
+                                    forbidden
+                                }
+                                Token::ASSIGN => {
+                                    let first = n.get_first_child(ast);
+                                    if !self.has_candidate_expr
+                                        && first.is_some_and(|lhs| lhs.is_name(ast))
+                                    {
+                                        self.has_candidate_expr = true;
+                                    }
+                                    let mut forbidden = false;
+                                    let mut last_child_forbidden = false;
+                                    let next_depth = depth.saturating_sub(1);
+                                    let mut child = first;
+                                    while let Some(c) = child {
+                                        let next = c.get_next(ast);
+                                        last_child_forbidden = self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            in_loop,
+                                            next_depth,
+                                            out,
+                                            functions,
+                                        );
+                                        forbidden |= last_child_forbidden;
+                                        child = next;
+                                    }
+                                    if !self.force_full
+                                        && (self.definitions & self.reads) == 0
+                                        && !last_child_forbidden
+                                        && n.get_parent(ast)
+                                            .is_some_and(|p| NodeUtil::is_expr_assign(ast, p))
+                                        && let Some(target) = first
+                                        && target.is_name(ast)
+                                    {
+                                        if let Some(s) = target.string_payload(ast) {
+                                            self.definitions |= 1u64 << (s.hash_code() as u32 & 63);
+                                        } else {
+                                            self.force_full = true;
+                                        }
+                                    }
+                                    forbidden
+                                }
+                                Token::VAR | Token::LET | Token::CONST => {
+                                    let first = n.get_first_child(ast);
+                                    if !self.has_candidate_expr
+                                        && first.is_some_and(|c| c.is_name(ast))
+                                    {
+                                        self.has_candidate_expr = true;
+                                    }
+                                    let mut forbidden = false;
+                                    let next_depth = depth.saturating_sub(1);
+                                    let mut child = first;
+                                    while let Some(c) = child {
+                                        let next = c.get_next(ast);
+                                        forbidden |= self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            in_loop,
+                                            next_depth,
+                                            out,
+                                            functions,
+                                        );
+                                        child = next;
+                                    }
+                                    forbidden
+                                }
+                                Token::FOR
+                                | Token::FOR_IN
+                                | Token::FOR_OF
+                                | Token::FOR_AWAIT_OF
+                                | Token::DO
+                                | Token::WHILE => {
+                                    let mut forbidden = false;
+                                    let next_depth = depth.saturating_sub(1);
+                                    let mut child = n.get_first_child(ast);
+                                    while let Some(c) = child {
+                                        let next = c.get_next(ast);
+                                        forbidden |= self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            true,
+                                            next_depth,
+                                            out,
+                                            functions,
+                                        );
+                                        child = next;
+                                    }
+                                    forbidden
+                                }
+                                Token::GETELEM
+                                | Token::OPTCHAIN_GETELEM
+                                | Token::ARRAYLIT
+                                | Token::OBJECTLIT
+                                | Token::NEW => {
+                                    let next_depth = depth.saturating_sub(1);
+                                    let mut child = n.get_first_child(ast);
+                                    while let Some(c) = child {
+                                        let next = c.get_next(ast);
+                                        self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            in_loop,
+                                            next_depth,
+                                            out,
+                                            functions,
+                                        );
+                                        child = next;
+                                    }
+                                    true
+                                }
+                                Token::ASSIGN_OR | Token::ASSIGN_AND | Token::ASSIGN_COALESCE => {
+                                    let first = n.get_first_child(ast);
+                                    if first.is_some_and(|lhs| lhs.is_name(ast)) {
+                                        self.force_full = true;
+                                        self.has_candidate_expr = true;
+                                    }
+                                    let mut forbidden = false;
+                                    let next_depth = depth.saturating_sub(1);
+                                    let mut child = first;
+                                    while let Some(c) = child {
+                                        let next = c.get_next(ast);
+                                        forbidden |= self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            in_loop,
+                                            next_depth,
+                                            out,
+                                            functions,
+                                        );
+                                        child = next;
+                                    }
+                                    forbidden
+                                }
+                                Token::INC
+                                | Token::DEC
+                                | Token::ASSIGN_BITOR
+                                | Token::ASSIGN_BITXOR
+                                | Token::ASSIGN_BITAND
+                                | Token::ASSIGN_LSH
+                                | Token::ASSIGN_RSH
+                                | Token::ASSIGN_URSH
+                                | Token::ASSIGN_ADD
+                                | Token::ASSIGN_SUB
+                                | Token::ASSIGN_MUL
+                                | Token::ASSIGN_DIV
+                                | Token::ASSIGN_MOD
+                                | Token::ASSIGN_EXPONENT => {
+                                    let first = n.get_first_child(ast);
+                                    if !self.has_candidate_expr
+                                        && first.is_some_and(|lhs| lhs.is_name(ast))
+                                    {
+                                        self.has_candidate_expr = true;
+                                    }
+                                    let mut forbidden = false;
+                                    let next_depth = depth.saturating_sub(1);
+                                    let mut child = first;
+                                    while let Some(c) = child {
+                                        let next = c.get_next(ast);
+                                        forbidden |= self.walk(
+                                            ast,
+                                            is_extern_script,
+                                            c,
+                                            in_loop,
+                                            next_depth,
+                                            out,
+                                            functions,
+                                        );
+                                        child = next;
+                                    }
+                                    forbidden
+                                }
                                 Token::FUNCTION => {
                                     self.has_nested = true;
                                     if !self.force_full {
@@ -740,30 +996,12 @@ impl FlowSensitiveInlineVariables {
                                     false
                                 }
                                 _ => {
-                                    if !self.force_full
-                                        && NodeUtil::is_logical_assignment_op(ast, n)
-                                        && n.get_first_child(ast)
-                                            .is_some_and(|lhs| lhs.is_name(ast))
-                                    {
-                                        self.force_full = true;
-                                    }
-                                    if !self.has_candidate_expr
-                                        && (NodeUtil::is_name_declaration(ast, Some(n))
-                                            || FlowSensitiveInlineVariables::is_assignment_to_name(
-                                                ast, n,
-                                            ))
-                                        && n.get_first_child(ast).unwrap().is_name(ast)
-                                    {
-                                        self.has_candidate_expr = true;
-                                    }
-                                    let in_loop = in_loop || NodeUtil::is_loop_structure(ast, n);
-                                    let mut forbidden = Candidate::forbidden_rhs_node(ast, n);
-                                    let mut last_child_forbidden = false;
+                                    let mut forbidden = false;
                                     let next_depth = depth.saturating_sub(1);
                                     let mut child = n.get_first_child(ast);
                                     while let Some(c) = child {
                                         let next = c.get_next(ast);
-                                        last_child_forbidden = self.walk(
+                                        forbidden |= self.walk(
                                             ast,
                                             is_extern_script,
                                             c,
@@ -772,54 +1010,7 @@ impl FlowSensitiveInlineVariables {
                                             out,
                                             functions,
                                         );
-                                        forbidden |= last_child_forbidden;
                                         child = next;
-                                    }
-                                    if !self.force_full && (self.definitions & self.reads) == 0 {
-                                        if n.is_name(ast) {
-                                            if let Some(s) = n.string_payload(ast)
-                                                && let Some(parent) = n.get_parent(ast)
-                                            {
-                                                let bit = 1u64 << (s.hash_code() as u32 & 63);
-                                                if n.has_children(ast) && !last_child_forbidden {
-                                                    self.definitions |= bit;
-                                                }
-                                                let assignment_target = parent.get_first_child(ast)
-                                                    == Some(n)
-                                                    && NodeUtil::is_assignment_op(ast, parent);
-                                                if !in_loop
-                                                    && !assignment_target
-                                                    && !NodeUtil::is_name_declaration(
-                                                        ast,
-                                                        Some(parent),
-                                                    )
-                                                    && !matches!(
-                                                        parent.get_token(ast),
-                                                        Token::PARAM_LIST
-                                                            | Token::CATCH
-                                                            | Token::INC
-                                                            | Token::DEC
-                                                    )
-                                                {
-                                                    self.reads |= bit;
-                                                }
-                                            } else {
-                                                self.force_full = true;
-                                            }
-                                        } else if n.is_assign(ast)
-                                            && !last_child_forbidden
-                                            && n.get_parent(ast)
-                                                .is_some_and(|p| NodeUtil::is_expr_assign(ast, p))
-                                            && let Some(target) = n.get_first_child(ast)
-                                            && target.is_name(ast)
-                                        {
-                                            if let Some(s) = target.string_payload(ast) {
-                                                self.definitions |=
-                                                    1u64 << (s.hash_code() as u32 & 63);
-                                            } else {
-                                                self.force_full = true;
-                                            }
-                                        }
                                     }
                                     forbidden
                                 }
@@ -2351,6 +2542,87 @@ fn gather_candidates_in_cfg_node_readonly<'a>(
     n: NodeId,
     parent: NodeId,
 ) {
+    match n.get_token(ast) {
+        Token::NUMBER
+        | Token::STRINGLIT
+        | Token::THIS
+        | Token::TRUE
+        | Token::FALSE
+        | Token::NULL
+        | Token::EMPTY
+        | Token::REGEXP
+        | Token::TEMPLATELIT_STRING
+        | Token::BIGINT
+        | Token::BREAK
+        | Token::CONTINUE
+        | Token::DEBUGGER => return,
+        Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+            if let Some(c) = n.get_first_child(ast) {
+                gather_candidates_in_cfg_node_readonly(
+                    ast,
+                    reaching_def,
+                    catch_slots,
+                    exported_slots,
+                    candidates,
+                    cfg_node,
+                    c,
+                    n,
+                );
+            }
+            return;
+        }
+        Token::NAME => {
+            if let Some(mut c) = n.get_first_child(ast) {
+                loop {
+                    gather_candidates_in_cfg_node_readonly(
+                        ast,
+                        reaching_def,
+                        catch_slots,
+                        exported_slots,
+                        candidates,
+                        cfg_node,
+                        c,
+                        n,
+                    );
+                    let Some(next) = c.get_next(ast) else {
+                        break;
+                    };
+                    c = next;
+                }
+            }
+            let ptok = parent.get_token(ast);
+            if matches!(
+                ptok,
+                Token::VAR
+                    | Token::LET
+                    | Token::CONST
+                    | Token::INC
+                    | Token::DEC
+                    | Token::PARAM_LIST
+                    | Token::CATCH
+            ) || (parent.get_first_child(ast) == Some(n)
+                && NodeUtil::is_assignment_op(ast, parent))
+                || NodeUtil::is_lhs_by_destructuring(ast, n)
+            {
+                return;
+            }
+            let name = n.get_string_ref(ast);
+            if let Some((slot, def)) = reaching_def.get_candidate_def(name, cfg_node, catch_slots)
+                && !exported_slots.contains(slot)
+            {
+                candidates.push(ReadonlyCandidate {
+                    var_slot: slot,
+                    var_name: name,
+                    def_cfg_node: def.node,
+                    def_depends: def.depends,
+                    use_: n,
+                    use_cfg_node: cfg_node,
+                });
+            }
+            return;
+        }
+        _ => {}
+    }
     ControlFlowGraph::for_each_same_cfg_child(ast, n, |c| {
         gather_candidates_in_cfg_node_readonly(
             ast,
@@ -2363,31 +2635,6 @@ fn gather_candidates_in_cfg_node_readonly<'a>(
             n,
         );
     });
-    if n.is_name(ast) {
-        if (NodeUtil::is_assignment_op(ast, parent) && parent.get_first_child(ast) == Some(n))
-            || NodeUtil::is_name_declaration(ast, Some(parent))
-            || parent.is_inc(ast)
-            || parent.is_dec(ast)
-            || parent.is_param_list(ast)
-            || parent.is_catch(ast)
-            || NodeUtil::is_lhs_by_destructuring(ast, n)
-        {
-            return;
-        }
-        let name = n.get_string_ref(ast);
-        if let Some((slot, def)) = reaching_def.get_candidate_def(name, cfg_node, catch_slots)
-            && !exported_slots.contains(slot)
-        {
-            candidates.push(ReadonlyCandidate {
-                var_slot: slot,
-                var_name: name,
-                def_cfg_node: def.node,
-                def_depends: def.depends,
-                use_: n,
-                use_cfg_node: cfg_node,
-            });
-        }
-    }
 }
 
 fn gather_candidates_shallow_readonly<'a>(
@@ -2399,6 +2646,65 @@ fn gather_candidates_shallow_readonly<'a>(
     n: NodeId,
     parent: Option<NodeId>,
 ) {
+    let token = n.get_token(ast);
+    match token {
+        Token::NUMBER
+        | Token::STRINGLIT
+        | Token::THIS
+        | Token::TRUE
+        | Token::FALSE
+        | Token::NULL
+        | Token::EMPTY
+        | Token::REGEXP
+        | Token::TEMPLATELIT_STRING
+        | Token::BIGINT
+        | Token::BREAK
+        | Token::CONTINUE
+        | Token::DEBUGGER => return,
+        Token::FUNCTION => {
+            if let Some(p) = parent
+                && p.is_function(ast)
+                && Some(n) != p.get_first_child(ast)
+            {
+                return;
+            }
+            // Only the function name (first child) is visited under a nested FUNCTION;
+            // `params` and `body` are skipped by the parent check, and `FUNCTION` itself is checked.
+            if let Some(fn_name) = n.get_first_child(ast) {
+                gather_candidates_shallow_readonly(
+                    ast,
+                    reaching_def,
+                    catch_slots,
+                    exported_slots,
+                    candidates,
+                    fn_name,
+                    Some(n),
+                );
+            }
+            if !n.has_children(ast)
+                || ControlFlowGraph::<NodeId>::children_start_new_cfg_nodes(token)
+            {
+                return;
+            }
+            if reaching_def.cfg().get_node(&Some(n)).is_none() {
+                return;
+            }
+            ControlFlowGraph::for_each_same_cfg_child(ast, n, |c| {
+                gather_candidates_in_cfg_node_readonly(
+                    ast,
+                    reaching_def,
+                    catch_slots,
+                    exported_slots,
+                    candidates,
+                    n,
+                    c,
+                    n,
+                );
+            });
+            return;
+        }
+        _ => {}
+    }
     if let Some(p) = parent
         && p.is_function(ast)
         && Some(n) != p.get_first_child(ast)
@@ -2406,6 +2712,9 @@ fn gather_candidates_shallow_readonly<'a>(
         return;
     }
     let mut child = n.get_first_child(ast);
+    if child.is_none() {
+        return;
+    }
     while let Some(c) = child {
         gather_candidates_shallow_readonly(
             ast,
@@ -2418,9 +2727,7 @@ fn gather_candidates_shallow_readonly<'a>(
         );
         child = c.get_next(ast);
     }
-    if !n.has_children(ast)
-        || ControlFlowGraph::<NodeId>::children_start_new_cfg_nodes(n.get_token(ast))
-    {
+    if ControlFlowGraph::<NodeId>::children_start_new_cfg_nodes(token) {
         return;
     }
     if reaching_def.cfg().get_node(&Some(n)).is_none() {

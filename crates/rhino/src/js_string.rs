@@ -92,7 +92,7 @@ pub(crate) fn empty_static() -> Option<&'static JsString> {
 }
 /// Rust-only (performance divergence): the length from which a string's key is not its
 /// `hashCode()` (see `JsString`).
-const LONG: usize = 512;
+pub(crate) const LONG: usize = 512;
 impl JsString {
     pub fn from_units(units: impl Into<Vec<u16>>) -> Self {
         let units: Vec<u16> = units.into();
@@ -106,8 +106,9 @@ impl JsString {
     /// (ISO-8859-1, and ASCII text in any ASCII-compatible charset), made straight in an array of
     /// the exact size: one allocation and no copy of a buffer (`from_units` copies its vector).
     pub fn from_latin1(bytes: &[u8]) -> Self {
+        let key = Self::key_of_narrow_bytes(bytes);
         let units: Arc<[u16]> = bytes.iter().map(|&b| u16::from(b)).collect();
-        Self(Repr::Shared(Self::key(&units), units))
+        Self(Repr::Shared(key, units))
     }
     /// Rust-only (performance divergence): the string of `len` code units that `fill` writes,
     /// made in an array of the exact size (zeroed first: the array is not shared yet, so `fill`
@@ -263,7 +264,7 @@ impl JsString {
     /// Rust-only (performance divergence): recover the canonical `&'static JsString` for an
     /// `interned_pool_id` returned by `RhinoStringPool`.
     #[inline]
-    pub(crate) fn from_interned_id_ref(idx: u32) -> &'static JsString {
+    pub fn from_interned_id_ref(idx: u32) -> &'static JsString {
         let idx = idx as usize;
         let chunk = INTERNED_CHUNKS[idx >> POOL_CHUNK_BITS]
             .get()
@@ -739,8 +740,9 @@ impl From<&str> for JsString {
         // so the code units go straight into an array of the exact size (one allocation, no
         // re-growth).
         if s.is_ascii() {
+            let key = Self::key_of_narrow_bytes(s.as_bytes());
             let units: Arc<[u16]> = s.bytes().map(u16::from).collect();
-            return Self(Repr::Shared(Self::key(&units), units));
+            return Self(Repr::Shared(key, units));
         }
         let mut units = Vec::with_capacity(s.len());
         units.extend(s.encode_utf16());
