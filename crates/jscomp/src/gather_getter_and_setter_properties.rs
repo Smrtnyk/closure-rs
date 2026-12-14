@@ -172,7 +172,7 @@ impl GatherGetterAndSetterProperties {
                 compiler.set_accessor_summary(summary);
                 return;
             }
-            let props = Self::gather_cached(compiler, parent, root_stamp, resets);
+            let props = Self::gather_cached(compiler, parent, root_stamp, resets, false);
             let summary = Arc::new(AccessorSummary::create(props));
             compiler
                 .remove_unused_code_cache
@@ -232,7 +232,7 @@ impl GatherGetterAndSetterProperties {
         } else {
             let root_stamp = SyntacticScopeCache::deep_function_stamp(compiler, root);
             let resets = SyntacticScopeCache::change_clock(compiler).2;
-            Self::gather_cached(compiler, root, root_stamp, resets)
+            Self::gather_cached(compiler, root, root_stamp, resets, true)
         };
         if mode == QuickPassFastMode::Verify || cache_mode == AccessorCacheMode::Verify {
             let mut legacy = GatherCallback::default();
@@ -281,7 +281,11 @@ impl GatherGetterAndSetterProperties {
     ) {
         if getprop.is_get_prop(ast) {
             let units = getprop.get_string_ref(ast).as_units();
-            if matches!(units.first().copied(), Some(0x64 /* d */ | 0x63 /* c */)) {
+            // Reject non-matching property names in O(1) before checking `Object.*` helpers
+            // (`"create"` = 6, `"defineProperty"` = 14, `"defineProperties"` = 16).
+            if matches!(units.len(), 6 | 14 | 16)
+                && matches!(units[0], 0x64 /* d */ | 0x63 /* c */)
+            {
                 if NodeUtil::is_object_define_property_definition(ast, n) {
                     Self::emit_define_property(ast, n, emit);
                 } else if NodeUtil::is_object_define_properties_definition(ast, n)
@@ -369,13 +373,24 @@ impl GatherGetterAndSetterProperties {
     }
 
     fn walk_subtree(ast: &Ast, n: NodeId, out: &mut Vec<(JsString, PropertyAccessKind)>) {
+        let has_get_set =
+            ast.has_seen_token(Token::GETTER_DEF) || ast.has_seen_token(Token::SETTER_DEF);
         if let Some(first_child) = n.get_first_child(ast) {
-            if ast.has_seen_token(Token::CLASS_MEMBERS) {
-                Self::walk_nonleaf_inner::<true>(ast, n, first_child, out);
-            } else {
-                Self::walk_nonleaf_inner::<false>(ast, n, first_child, out);
+            match (ast.has_seen_token(Token::CLASS_MEMBERS), has_get_set) {
+                (false, false) => {
+                    Self::walk_nonleaf_inner::<false, false>(ast, n, first_child, out);
+                }
+                (false, true) => {
+                    Self::walk_nonleaf_inner::<false, true>(ast, n, first_child, out);
+                }
+                (true, false) => {
+                    Self::walk_nonleaf_inner::<true, false>(ast, n, first_child, out);
+                }
+                (true, true) => {
+                    Self::walk_nonleaf_inner::<true, true>(ast, n, first_child, out);
+                }
             }
-        } else {
+        } else if has_get_set {
             let tok = n.get_token(ast);
             if tok == Token::GETTER_DEF {
                 out.push((n.get_string(ast), PropertyAccessKind::GETTER_ONLY));
@@ -385,14 +400,13 @@ impl GatherGetterAndSetterProperties {
         }
     }
 
-    fn walk_nonleaf_inner<const HAS_CLASS_MEMBERS: bool>(
+    fn walk_nonleaf_inner<const HAS_CLASS_MEMBERS: bool, const HAS_GET_SET: bool>(
         ast: &Ast,
         n: NodeId,
         first_child: NodeId,
         out: &mut Vec<(JsString, PropertyAccessKind)>,
     ) {
-        let tok = n.get_token(ast);
-        if HAS_CLASS_MEMBERS && tok == Token::CLASS_MEMBERS {
+        if HAS_CLASS_MEMBERS && n.get_token(ast) == Token::CLASS_MEMBERS {
             // Exact `NodeTraversal::handle_class_members` order: computed keys first, then
             // member values and other members.
             let mut child = Some(first_child);
@@ -425,8 +439,29 @@ impl GatherGetterAndSetterProperties {
         while let Some(c) = child {
             let next = c.get_next(ast);
             if let Some(gc) = c.get_first_child(ast) {
-                Self::walk_nonleaf_inner::<HAS_CLASS_MEMBERS>(ast, c, gc, out);
-            } else {
+                if !HAS_CLASS_MEMBERS && !HAS_GET_SET {
+                    // Rust-only (performance divergence): inline 1-leaf and 2-leaf expression
+                    // fast path (`a.b`, `this.b`, `a + b`, `a = 0`, `a[i]`, `!x`, `return x`) so
+                    // we skip recursive stack frames for nodes that cannot contain any `CALL`.
+                    if c.get_token(ast) != Token::CALL && gc.get_first_child(ast).is_none() {
+                        match gc.get_next(ast) {
+                            None => {
+                                child = next;
+                                continue;
+                            }
+                            Some(gc2)
+                                if gc2.get_next(ast).is_none()
+                                    && gc2.get_first_child(ast).is_none() =>
+                            {
+                                child = next;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Self::walk_nonleaf_inner::<HAS_CLASS_MEMBERS, HAS_GET_SET>(ast, c, gc, out);
+            } else if HAS_GET_SET {
                 let ctok = c.get_token(ast);
                 if ctok == Token::GETTER_DEF {
                     out.push((c.get_string(ast), PropertyAccessKind::GETTER_ONLY));
@@ -436,15 +471,31 @@ impl GatherGetterAndSetterProperties {
             }
             child = next;
         }
-        match tok {
-            Token::GETTER_DEF => out.push((n.get_string(ast), PropertyAccessKind::GETTER_ONLY)),
-            Token::SETTER_DEF => out.push((n.get_string(ast), PropertyAccessKind::SETTER_ONLY)),
-            Token::CALL => {
-                Self::collect_accessors_from_call_with_callee(ast, n, first_child, &mut |k, v| {
-                    out.push((k, v))
-                })
+        let tok = n.get_token(ast);
+        if HAS_GET_SET {
+            match tok {
+                Token::GETTER_DEF => {
+                    out.push((n.get_string(ast), PropertyAccessKind::GETTER_ONLY));
+                }
+                Token::SETTER_DEF => {
+                    out.push((n.get_string(ast), PropertyAccessKind::SETTER_ONLY));
+                }
+                Token::CALL => {
+                    Self::collect_accessors_from_call_with_callee(
+                        ast,
+                        n,
+                        first_child,
+                        &mut |k, v| {
+                            out.push((k, v));
+                        },
+                    );
+                }
+                _ => {}
             }
-            _ => {}
+        } else if tok == Token::CALL {
+            Self::collect_accessors_from_call_with_callee(ast, n, first_child, &mut |k, v| {
+                out.push((k, v));
+            });
         }
     }
 
@@ -593,6 +644,7 @@ impl GatherGetterAndSetterProperties {
         root: NodeId,
         root_stamp: DeepFunctionStamp,
         resets: u32,
+        store_last_root: bool,
     ) -> IndexMap<JsString, PropertyAccessKind> {
         {
             let cache = &mut compiler.remove_unused_code_cache.getter_setter_cache;
@@ -610,10 +662,12 @@ impl GatherGetterAndSetterProperties {
         Self::collect_live_scripts(&compiler.ast, root, &mut live_scripts, &mut walk_chars);
         let mut properties = IndexMap::<JsString, PropertyAccessKind>::default();
         if live_scripts.is_empty() {
-            compiler
-                .remove_unused_code_cache
-                .getter_setter_cache
-                .last_root = Some((root, root_stamp, properties.clone()));
+            if store_last_root {
+                compiler
+                    .remove_unused_code_cache
+                    .getter_setter_cache
+                    .last_root = Some((root, root_stamp, properties.clone()));
+            }
             return properties;
         }
 
@@ -845,10 +899,12 @@ impl GatherGetterAndSetterProperties {
             }
         }
 
-        compiler
-            .remove_unused_code_cache
-            .getter_setter_cache
-            .last_root = Some((root, root_stamp, properties.clone()));
+        if store_last_root {
+            compiler
+                .remove_unused_code_cache
+                .getter_setter_cache
+                .last_root = Some((root, root_stamp, properties.clone()));
+        }
         properties
     }
 }
