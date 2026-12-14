@@ -62,6 +62,10 @@ pub struct TypedScope(pub(crate) NonZeroU32);
 pub(crate) struct TypedScopeData {
     pub(crate) abstract_scope: AbstractScopeData<TypedVar>,
     pub(crate) parent: Option<TypedScope>,
+    /// Rust-only (performance divergence): nearest ancestor scope with non-empty `vars` (or
+    /// the global scope), populated once scopes are frozen so `get_var_by_ref` jumps past empty
+    /// block scopes in a single hop. Valid only when `TypedScopeArena::non_empty_parents_valid`.
+    pub(crate) non_empty_parent: Option<TypedScope>,
     pub(crate) module: Option<Arc<Module>>,
     /// Whether this is a bottom scope for the purposes of type inference.
     pub(crate) is_bottom: bool,
@@ -166,6 +170,10 @@ pub struct TypedScopeArena {
     pub(crate) scopes: Vec<TypedScopeData>,
     pub(crate) vars: Vec<TypedVarData>,
     pub(crate) watch: VarWatch,
+    /// Rust-only (performance divergence): whether `TypedScopeData::non_empty_parent` is up to
+    /// date for every scope in `scopes`. Set by `freeze_non_empty_parents`, cleared if any empty
+    /// scope later gains a variable or a new scope is allocated.
+    pub(crate) non_empty_parents_valid: bool,
 }
 
 /// Rust-only (performance divergence): change detection for a cache of `TypeInference` that
@@ -230,6 +238,32 @@ impl TypedScopeArena {
         reg.scope_storage()
             .and_then(|storage| storage.downcast_ref())
             .expect("a TypedScope view is consulted through its compiler's type registry")
+    }
+
+    /// Rust-only (performance divergence): precomputes `non_empty_parent` for every scope in
+    /// the arena once `TypedScopeCreator::finish_and_freeze` finishes, letting `get_var_by_ref`
+    /// skip empty block scopes in O(1) hops.
+    pub(crate) fn freeze_non_empty_parents(&mut self) {
+        let len = self.scopes.len();
+        for i in 0..len {
+            let mut cur = self.scopes[i].parent;
+            let mut target = None;
+            while let Some(p) = cur {
+                let p_idx = p.index();
+                let p_data = &self.scopes[p_idx];
+                if !p_data.abstract_scope.vars.is_empty() || p_data.parent.is_none() {
+                    target = Some(p);
+                    break;
+                }
+                if p_idx < i {
+                    target = p_data.non_empty_parent;
+                    break;
+                }
+                cur = p_data.parent;
+            }
+            self.scopes[i].non_empty_parent = target;
+        }
+        self.non_empty_parents_valid = true;
     }
 
     /// Rust-only: `of_registry`, mutably (a view that creates an implicit var).
@@ -319,11 +353,14 @@ impl TypedScope {
         is_bottom: bool,
     ) -> Self {
         let depth = parent.map_or(0, |parent| parent.get_depth(compiler) + 1);
-        let scopes = &mut TypedScopeArena::write(compiler).scopes;
+        let arena = TypedScopeArena::write(compiler);
+        arena.non_empty_parents_valid = false;
+        let scopes = &mut arena.scopes;
         let scope = Self(NonZeroU32::new(u32::try_from(scopes.len() + 1).unwrap()).unwrap());
         scopes.push(TypedScopeData {
             abstract_scope: AbstractScopeData::new(root_node),
             parent,
+            non_empty_parent: None,
             module,
             is_bottom,
             reserved_names,
@@ -585,22 +622,28 @@ impl TypedScope {
 
     // port: TypedScope#getVar
     fn get_var_by_ref(self, compiler: &mut AbstractCompiler, name: &JsString) -> Option<TypedVar> {
-        // Rust-only (performance divergence): inspect ordinary bindings in one arena borrow.
+        // Rust-only (performance divergence): inspect ordinary bindings in one arena borrow,
+        // skipping empty block scopes via `non_empty_parent` when frozen.
         // getOwnSlot can create an implicit variable, so those paths take the compiler again.
         let arena = TypedScopeArena::read(compiler);
-        if let Some(&var) = arena.scopes[self.index()].abstract_scope.vars.get(name) {
+        let scope_data = &arena.scopes[self.index()];
+        if let Some(&var) = scope_data.abstract_scope.vars.get(name) {
             return Some(var);
         }
-        if ImplicitVar::of(name).is_some() {
+        let units = name.as_units();
+        if ImplicitVar::of_units(units).is_some() {
             return abstract_scope_get_var(self, compiler, name);
         }
-        let parent = self.get_parent(compiler)?;
-        let dot = name.index_of_char(u16::from(b'.'));
-        if dot < 0 {
+        let parent = if arena.non_empty_parents_valid {
+            scope_data.non_empty_parent?
+        } else {
+            scope_data.parent?
+        };
+        let Some(dot) = units.iter().position(|&c| c == u16::from(b'.')) else {
             // The current scope was checked above.
             return arena.find_declared_var(parent, name).0;
-        }
-        let root_units = &name.as_units()[..dot as usize];
+        };
+        let root_units = &units[..dot];
         if ImplicitVar::of_units(root_units).is_some() {
             let root_name = JsString::from_slice(root_units);
             let owner = abstract_scope_get_var(self, compiler, &root_name).map_or_else(
@@ -617,11 +660,11 @@ impl TypedScope {
         let owner = root_var.map_or(last_scope, |var| {
             closure_rhino::check_not_null!(arena.vars[var.index()].abstract_var.scope)
         });
-        arena.scopes[owner.index()]
-            .abstract_scope
-            .vars
-            .get(name)
-            .copied()
+        let owner_data = &arena.scopes[owner.index()];
+        if dot > 0 && owner_data.qualified_roots.is_empty() {
+            return None;
+        }
+        owner_data.abstract_scope.vars.get(name).copied()
     }
 
     /// Rust-only (performance divergence): `get_var` for the root prefix of a qualified name
@@ -631,25 +674,26 @@ impl TypedScope {
         compiler: &mut AbstractCompiler,
         name: &JsString,
     ) -> Option<TypedVar> {
-        let dot = name.index_of_char(u16::from(b'.'));
-        if dot < 0 {
+        let units = name.as_units();
+        let Some(dot) = units.iter().position(|&c| c == u16::from(b'.')) else {
             return self.get_var_by_ref(compiler, name);
-        }
-        let root_units = &name.as_units()[..dot as usize];
+        };
+        let root_units = &units[..dot];
         let arena = TypedScopeArena::read(compiler);
+        let scope_data = &arena.scopes[self.index()];
         let key = closure_rhino::js_string::UnitsKey::new(root_units);
-        if let Some(&var) = arena.scopes[self.index()]
-            .abstract_scope
-            .vars
-            .get_units(key)
-        {
+        if let Some(&var) = scope_data.abstract_scope.vars.get_units(key) {
             return Some(var);
         }
         if ImplicitVar::of_units(root_units).is_some() {
             let root_name = JsString::from_slice(root_units);
             return abstract_scope_get_var(self, compiler, &root_name);
         }
-        let parent = self.get_parent(compiler)?;
+        let parent = if arena.non_empty_parents_valid {
+            scope_data.non_empty_parent?
+        } else {
+            scope_data.parent?
+        };
         arena.find_declared_var_units(parent, key).0
     }
 
@@ -833,6 +877,7 @@ impl AbstractScope for TypedScope {
         let dot = name.index_of_char(u16::from(b'.'));
         let arena = TypedScopeArena::write(compiler);
         let scope = &mut arena.scopes[self.index()];
+        let was_empty = scope.abstract_scope.vars.is_empty();
         if dot > 0 {
             let root = name.substring(0, dot as usize);
             if root == "this" {
@@ -842,6 +887,8 @@ impl AbstractScope for TypedScope {
         }
         if let Some(replaced) = scope.abstract_scope.vars.insert(name, var) {
             arena.watch.touched(replaced);
+        } else if was_empty {
+            arena.non_empty_parents_valid = false;
         }
     }
     // port: AbstractScope#undeclare
@@ -995,11 +1042,24 @@ impl TypedScopeArena {
     }
 
     /// Find an explicit lexical binding and the last scope examined (global on a miss).
+    #[inline]
     fn find_declared_var(
         &self,
         mut scope: TypedScope,
         name: &JsString,
     ) -> (Option<TypedVar>, TypedScope) {
+        if self.non_empty_parents_valid {
+            loop {
+                let data = &self.scopes[scope.index()];
+                if let Some(&var) = data.abstract_scope.vars.get(name) {
+                    return (Some(var), scope);
+                }
+                let Some(parent) = data.non_empty_parent else {
+                    return (None, scope);
+                };
+                scope = parent;
+            }
+        }
         loop {
             let data = &self.scopes[scope.index()];
             if let Some(&var) = data.abstract_scope.vars.get(name) {
@@ -1012,11 +1072,24 @@ impl TypedScopeArena {
         }
     }
 
+    #[inline]
     fn find_declared_var_units(
         &self,
         mut scope: TypedScope,
         key: closure_rhino::js_string::UnitsKey<'_>,
     ) -> (Option<TypedVar>, TypedScope) {
+        if self.non_empty_parents_valid {
+            loop {
+                let data = &self.scopes[scope.index()];
+                if let Some(&var) = data.abstract_scope.vars.get_units(key) {
+                    return (Some(var), scope);
+                }
+                let Some(parent) = data.non_empty_parent else {
+                    return (None, scope);
+                };
+                scope = parent;
+            }
+        }
         loop {
             let data = &self.scopes[scope.index()];
             if let Some(&var) = data.abstract_scope.vars.get_units(key) {

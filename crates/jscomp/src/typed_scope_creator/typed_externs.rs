@@ -1050,6 +1050,7 @@ fn write_arena(w: &mut Writer, env: &mut Env<'_>, arena: &TypedScopeArena) -> Sn
         scopes,
         vars,
         watch: _,
+        non_empty_parents_valid: _,
     } = arena;
     w.label(|| "arena: scopes".into());
     w.u(scopes.len() as u64);
@@ -1064,6 +1065,7 @@ fn write_arena(w: &mut Writer, env: &mut Env<'_>, arena: &TypedScopeArena) -> Sn
                     root_node,
                 },
             parent,
+            non_empty_parent: _,
             module,
             is_bottom,
             reserved_names,
@@ -1156,6 +1158,7 @@ fn write_arena(w: &mut Writer, env: &mut Env<'_>, arena: &TypedScopeArena) -> Sn
 fn read_arena(r: &mut Reader<'_>, env: &mut Env<'_>, arena: &mut TypedScopeArena, headroom: usize) {
     // The restore rewrites vars wholesale: whatever watches them must look again.
     arena.watch.bump();
+    arena.non_empty_parents_valid = false;
     let synthetic = env.synthetic;
     let scope_count = r.u() as usize;
     assert_eq!(
@@ -1169,10 +1172,7 @@ fn read_arena(r: &mut Reader<'_>, env: &mut Env<'_>, arena: &mut TypedScopeArena
         let total = len + if is_global { synthetic.vars.len() } else { 0 };
         let mut vars = if total > 2 {
             let extra = if is_global { headroom / 8 } else { 0 };
-            crate::var_map::VarMap::Map(IndexMap::with_capacity_and_hasher(
-                total + extra,
-                Default::default(),
-            ))
+            crate::var_map::VarMap::with_map_capacity(total + extra)
         } else {
             crate::var_map::VarMap::default()
         };
@@ -2086,6 +2086,7 @@ fn verify_arena(v: &mut Verifier<'_>, env: &mut PreVerifyEnv<'_>, arena: &TypedS
         scopes,
         vars,
         watch: _,
+        non_empty_parents_valid: _,
     } = arena;
     if !v.check_u(scopes.len() as u64) {
         return false;
@@ -2099,6 +2100,7 @@ fn verify_arena(v: &mut Verifier<'_>, env: &mut PreVerifyEnv<'_>, arena: &TypedS
                     root_node,
                 },
             parent,
+            non_empty_parent: _,
             module,
             is_bottom,
             reserved_names,

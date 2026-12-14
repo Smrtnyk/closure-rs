@@ -94,6 +94,13 @@ use closure_rhino::{
 };
 use std::{cell::Cell, sync::Arc};
 
+/// Rust-only (performance divergence): 1-byte cached `is_unknown_type` state stored in
+/// `JSTypeData` padding so `TypeId::is_unknown_type` avoids matching `JSTypeKind` and chasing
+/// `Box<FunctionTypeData>` / `ObjectTypeData` on the common fast path.
+pub(crate) const UNKNOWN_FALSE: u8 = 0;
+pub(crate) const UNKNOWN_TRUE: u8 = 1;
+pub(crate) const UNKNOWN_SLOW: u8 = 2;
+
 pub(crate) struct JSTypeData {
     pub(crate) resolve_result: Option<TypeId>,
     pub(crate) template_type_map: Arc<TemplateTypeMap>,
@@ -101,11 +108,91 @@ pub(crate) struct JSTypeData {
     pub(crate) hash_code_in_progress: Cell<bool>,
     pub(crate) in_templated_check_visit: Cell<bool>,
     pub(crate) template_check_result: Cell<Option<bool>>,
+    /// Cached `is_unknown_type` state (`UNKNOWN_FALSE`, `UNKNOWN_TRUE`, or `UNKNOWN_SLOW`).
+    /// Fits in existing struct padding (zero size increase, not part of snapshot wire format).
+    pub(crate) unknown_state: u8,
     pub(crate) kind: JSTypeKind,
 }
 impl JSTypeData {
+    #[inline]
+    pub(crate) fn initial_unknown_state(kind: &JSTypeKind) -> u8 {
+        match kind {
+            JSTypeKind::Unknown(_) => UNKNOWN_TRUE,
+            JSTypeKind::Enum(d) => {
+                if d.prototype.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::EnumElement(d) => {
+                if d.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::Function(d) => {
+                if d.prototype.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::InstanceObject(d) => {
+                if d.prototype.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::No(d) => {
+                if d.no_object.function.prototype.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::NoObject(d) => {
+                if d.function.prototype.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::NoResolved(d) => {
+                if d.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::PrototypeObject(d) => {
+                if d.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::Record(d) => {
+                if d.prototype.object.unknown {
+                    UNKNOWN_SLOW
+                } else {
+                    UNKNOWN_FALSE
+                }
+            }
+            JSTypeKind::Named(_)
+            | JSTypeKind::ProxyObject(_)
+            | JSTypeKind::Template(_)
+            | JSTypeKind::Templatized(_)
+            | JSTypeKind::Union(_) => UNKNOWN_SLOW,
+            _ => UNKNOWN_FALSE,
+        }
+    }
+
     // port: JSType#JSType
     pub fn new(kind: JSTypeKind, template_type_map: Arc<TemplateTypeMap>) -> Self {
+        let unknown_state = Self::initial_unknown_state(&kind);
         Self {
             resolve_result: None,
             template_type_map,
@@ -113,6 +200,7 @@ impl JSTypeData {
             hash_code_in_progress: Cell::new(false),
             in_templated_check_visit: Cell::new(false),
             template_check_result: Cell::new(None),
+            unknown_state,
             kind,
         }
     }
@@ -250,6 +338,27 @@ impl TypePair {
     // port: JSType.TypePair#TypePair
     pub fn new(type_a: Option<TypeId>, type_b: Option<TypeId>) -> Self {
         Self { type_a, type_b }
+    }
+}
+
+fn is_unknown_type_slow(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
+    match &reg.data(t).kind {
+        JSTypeKind::Enum(_)
+        | JSTypeKind::EnumElement(_)
+        | JSTypeKind::Function(_)
+        | JSTypeKind::InstanceObject(_)
+        | JSTypeKind::No(_)
+        | JSTypeKind::NoObject(_)
+        | JSTypeKind::NoResolved(_)
+        | JSTypeKind::PrototypeObject(_)
+        | JSTypeKind::Record(_) => crate::object_type::is_unknown_type(t, reg, ast),
+        JSTypeKind::Named(_)
+        | JSTypeKind::ProxyObject(_)
+        | JSTypeKind::Template(_)
+        | JSTypeKind::Templatized(_) => crate::proxy_object_type::is_unknown_type(t, reg, ast),
+        JSTypeKind::Union(_) => crate::union_type::is_unknown_type(t, reg, ast),
+        JSTypeKind::Unknown(_) => crate::unknown_type::is_unknown_type(t, reg, ast),
+        _ => false,
     }
 }
 
@@ -1421,37 +1530,26 @@ impl JSType for TypeId {
         self.is_big_int_value_type(reg) || self.is_big_int_object_type(reg)
     }
     // port: JSType#isUnknownType
+    #[inline]
     fn is_unknown_type(self, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
-        match &reg.data(self).kind {
-            JSTypeKind::Enum(_)
-            | JSTypeKind::EnumElement(_)
-            | JSTypeKind::Function(_)
-            | JSTypeKind::InstanceObject(_)
-            | JSTypeKind::No(_)
-            | JSTypeKind::NoObject(_)
-            | JSTypeKind::NoResolved(_)
-            | JSTypeKind::PrototypeObject(_)
-            | JSTypeKind::Record(_) => crate::object_type::is_unknown_type(self, reg, ast),
-            JSTypeKind::Named(_)
-            | JSTypeKind::ProxyObject(_)
-            | JSTypeKind::Template(_)
-            | JSTypeKind::Templatized(_) => {
-                crate::proxy_object_type::is_unknown_type(self, reg, ast)
-            }
-            JSTypeKind::Union(_) => crate::union_type::is_unknown_type(self, reg, ast),
-            JSTypeKind::Unknown(_) => crate::unknown_type::is_unknown_type(self, reg, ast),
-            _ => false,
+        let state = reg.data(self).unknown_state;
+        if state != UNKNOWN_SLOW {
+            return state == UNKNOWN_TRUE;
         }
+        is_unknown_type_slow(self, reg, ast)
     }
     // port: JSType#isSomeUnknownType
+    #[inline]
     fn is_some_unknown_type(self, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
         self.is_unknown_type(reg, ast)
     }
     // port: JSType#isUnionType
+    #[inline]
     fn is_union_type(self, reg: &JSTypeRegistry) -> bool {
         self.to_maybe_union_type(reg).is_some()
     }
     // port: JSType#isFunctionType
+    #[inline]
     fn is_function_type(self, reg: &JSTypeRegistry) -> bool {
         self.to_maybe_function_type(reg).is_some()
     }
@@ -1480,6 +1578,7 @@ impl JSType for TypeId {
         self.to_maybe_template_type(reg).is_some()
     }
     // port: JSType#toMaybeUnionType
+    #[inline]
     fn to_maybe_union_type(self, reg: &JSTypeRegistry) -> Option<TypeId> {
         match &reg.data(self).kind {
             JSTypeKind::Named(_)
@@ -1493,6 +1592,7 @@ impl JSType for TypeId {
         }
     }
     // port: JSType#toMaybeFunctionType
+    #[inline]
     fn to_maybe_function_type(self, reg: &JSTypeRegistry) -> Option<TypeId> {
         match &reg.data(self).kind {
             JSTypeKind::Function(_) => crate::function_type::to_maybe_function_type(self, reg),
@@ -2888,6 +2988,7 @@ impl JSType for TypeId {
         }
     }
     // port: JSType#toMaybeObjectType
+    #[inline]
     fn to_maybe_object_type(self, reg: &JSTypeRegistry) -> Option<TypeId> {
         self.to_object_type(reg)
     }

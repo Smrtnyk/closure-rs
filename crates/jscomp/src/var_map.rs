@@ -44,17 +44,30 @@ impl<V> Default for VarMap<V> {
 }
 
 impl<V> VarMap<V> {
+    pub fn with_map_capacity(cap: usize) -> Self {
+        Self::Map(IndexMap::with_capacity_and_hasher(cap, Default::default()))
+    }
+
     fn inline_entries(
         entries: &[Option<(JsString, V)>; INLINE],
     ) -> impl Iterator<Item = &(JsString, V)> {
         entries.iter().map_while(Option::as_ref)
     }
 
+    #[inline]
     pub fn get(&self, name: &JsString) -> Option<&V> {
         match self {
-            Self::Inline(entries) => Self::inline_entries(entries)
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value),
+            Self::Inline(entries) => {
+                for entry in entries {
+                    let Some((key, value)) = entry else {
+                        return None;
+                    };
+                    if key == name {
+                        return Some(value);
+                    }
+                }
+                None
+            }
             Self::Map(map) => map.get(name),
         }
     }
@@ -62,9 +75,17 @@ impl<V> VarMap<V> {
     #[inline]
     pub fn get_units(&self, key: UnitsKey<'_>) -> Option<&V> {
         match self {
-            Self::Inline(entries) => Self::inline_entries(entries)
-                .find(|(k, _)| key.equals_js_string(k))
-                .map(|(_, value)| value),
+            Self::Inline(entries) => {
+                for entry in entries {
+                    let Some((k, value)) = entry else {
+                        return None;
+                    };
+                    if key.equals_js_string(k) {
+                        return Some(value);
+                    }
+                }
+                None
+            }
             Self::Map(map) => map.get(&key),
         }
     }
@@ -74,10 +95,12 @@ impl<V> VarMap<V> {
         self.get_units(key).is_some()
     }
 
+    #[inline]
     pub fn contains_key(&self, name: &JsString) -> bool {
         self.get(name).is_some()
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         match self {
             Self::Inline(entries) => Self::inline_entries(entries).count(),
@@ -85,7 +108,7 @@ impl<V> VarMap<V> {
         }
     }
 
-    #[cfg(test)]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Inline(entries) => entries[0].is_none(),

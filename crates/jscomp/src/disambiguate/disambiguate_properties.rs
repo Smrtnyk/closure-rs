@@ -36,7 +36,9 @@
 
 use super::{
     cluster_propagator::{ClusterPropagator, RenamePropagation},
-    color_find_property_references::ColorFindPropertyReferences,
+    color_find_property_references::{
+        ColorFindPropertyReferences, CompactExternCollector, JsPropStatus,
+    },
     color_graph_builder::{ColorGraph, ColorGraphBuilder, EdgeReason},
     color_graph_node::{
         ColorGraphNodeId, DisambiguateArena, PropAssociation, PropertyClusteringId,
@@ -63,10 +65,17 @@ use crate::{
         union_find::UnionFind,
     },
     js_error::JSError,
+    node_util::NodeUtil,
+    source_file::bundled_script::BundledScript,
 };
 use closure_rhino::check_state;
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
-use closure_rhino::{check_argument, js_string::JsString, node::NodeId};
+use closure_rhino::{
+    check_argument,
+    js_string::JsString,
+    node::{NodeId, SnapshotUse},
+    token::Token,
+};
 use closure_sourcemap::gson::stream::json_writer::JsonWriter;
 use std::{
     cmp::Ordering,
@@ -169,20 +178,19 @@ impl CompilerPass for DisambiguateProperties {
 impl DisambiguateProperties {
     /// Returns `true` only when skipping `GatherGetterAndSetterProperties::update` is guaranteed
     /// to preserve an identical `AccessorSummary`:
-    /// - zero property use sites were renamed,
+    /// - renaming cannot synthesize an `Object.{defineProperty,defineProperties,create}` call
+    ///   (`can_synthesize_accessor_call == false`, always true for `DisambiguateProperties` since
+    ///   its renamed properties always contain `$`),
     /// - the live JS AST contains zero `GETTER_DEF` / `SETTER_DEF` / `Object.{defineProperty,
     ///   defineProperties,create}` nodes, and
     /// - the existing `AccessorSummary` is already empty (meaning earlier passes such as
     ///   `removeUnusedCode` could not have deleted any previously-recorded accessor and externs
     ///   also had no accessors).
-    fn can_skip_accessor_update(
+    pub(super) fn can_skip_accessor_update(
         compiler: &AbstractCompiler,
-        mutated_any: bool,
+        can_synthesize_accessor_call: bool,
         js_has_potential_accessor: bool,
     ) -> bool {
-        if mutated_any {
-            return false;
-        }
         let assume_always =
             crate::accessor_summary::AccessorSummary::create_assuming_always_getter_and_setter();
         if !compiler
@@ -193,7 +201,8 @@ impl DisambiguateProperties {
                 .get_accessor_summary()
                 .is_some_and(|s| **s == assume_always);
         }
-        !js_has_potential_accessor
+        !can_synthesize_accessor_call
+            && !js_has_potential_accessor
             && compiler
                 .get_accessor_summary()
                 .is_some_and(|s| s.get_accessors().is_empty() && **s != assume_always)
@@ -203,12 +212,16 @@ impl DisambiguateProperties {
         compiler: &mut AbstractCompiler,
         externs: NodeId,
         root: NodeId,
-        mutated_any: bool,
+        can_synthesize_accessor_call: bool,
         js_has_potential_accessor: bool,
         allow_skip: bool,
     ) {
         if !allow_skip
-            || !Self::can_skip_accessor_update(compiler, mutated_any, js_has_potential_accessor)
+            || !Self::can_skip_accessor_update(
+                compiler,
+                can_synthesize_accessor_call,
+                js_has_potential_accessor,
+            )
         {
             GatherGetterAndSetterProperties::update(compiler, externs, root);
         }
@@ -411,13 +424,209 @@ impl DisambiguateProperties {
         recorded
     }
 
+    /// Rust-only (performance divergence): checks whether any property name in `cand_names` can
+    /// appear in `externs` (using build-time `BundledScript::properties` for unchanged clean
+    /// bundled extern scripts and walking only suffixes / non-bundled externs).
+    fn externs_may_contain_any_candidate(
+        compiler: &AbstractCompiler,
+        externs: NodeId,
+        cand_names: &LookupSet<&JsString>,
+        cand_utf8: &LookupSet<String>,
+        all_candidates_utf8: bool,
+        is_property_reflector: &dyn Fn(&AbstractCompiler, NodeId) -> bool,
+    ) -> bool {
+        fn subtree_contains_any(
+            compiler: &AbstractCompiler,
+            n: NodeId,
+            cand_names: &LookupSet<&JsString>,
+            is_property_reflector: &dyn Fn(&AbstractCompiler, NodeId) -> bool,
+        ) -> bool {
+            let mut child = n.get_first_child(compiler);
+            while let Some(c) = child {
+                if subtree_contains_any(compiler, c, cand_names, is_property_reflector) {
+                    return true;
+                }
+                child = c.get_next(compiler);
+            }
+            match n.get_token(compiler) {
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    !n.is_private_identifier(compiler)
+                        && cand_names.contains(&n.get_string_ref(compiler))
+                }
+                Token::OBJECTLIT | Token::OBJECT_PATTERN => {
+                    let mut c = n.get_first_child(compiler);
+                    while let Some(k) = c {
+                        if matches!(
+                            k.get_token(compiler),
+                            Token::STRING_KEY
+                                | Token::MEMBER_FUNCTION_DEF
+                                | Token::MEMBER_FIELD_DEF
+                                | Token::GETTER_DEF
+                                | Token::SETTER_DEF
+                        ) && !k.is_quoted_string_key(compiler)
+                            && !k.is_private_identifier(compiler)
+                            && cand_names.contains(&k.get_string_ref(compiler))
+                        {
+                            return true;
+                        }
+                        c = k.get_next(compiler);
+                    }
+                    false
+                }
+                Token::CLASS => {
+                    let class_members = NodeUtil::get_class_members(compiler, n);
+                    let mut c = class_members.get_first_child(compiler);
+                    while let Some(k) = c {
+                        if matches!(
+                            k.get_token(compiler),
+                            Token::STRING_KEY
+                                | Token::MEMBER_FUNCTION_DEF
+                                | Token::MEMBER_FIELD_DEF
+                                | Token::GETTER_DEF
+                                | Token::SETTER_DEF
+                        ) && !k.is_quoted_string_key(compiler)
+                            && !k.is_private_identifier(compiler)
+                            && cand_names.contains(&k.get_string_ref(compiler))
+                        {
+                            return true;
+                        }
+                        c = k.get_next(compiler);
+                    }
+                    false
+                }
+                Token::CALL => {
+                    let target = n.get_first_child(compiler).unwrap();
+                    if !target.is_qualified_name(compiler) {
+                        return false;
+                    }
+                    if is_property_reflector(compiler, target) {
+                        return n
+                            .get_second_child(compiler)
+                            .filter(|name| name.is_string_lit(compiler))
+                            .is_some_and(|name| {
+                                !name.is_private_identifier(compiler)
+                                    && cand_names.contains(&name.get_string_ref(compiler))
+                            });
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        let mut script = externs.get_first_child(compiler);
+        while let Some(s) = script {
+            if all_candidates_utf8
+                && s.is_script(compiler)
+                && let Some((facts, suffix)) = compiler
+                    .ast
+                    .parsed_script_record::<BundledScript>(s, SnapshotUse::Syntax)
+                && facts.normalize_clean
+                && !facts.may_have_calls
+            {
+                if facts.properties.iter().any(|&p| cand_utf8.contains(p)) {
+                    return true;
+                }
+                let mut cur = suffix;
+                while let Some(stmt) = cur {
+                    if subtree_contains_any(compiler, stmt, cand_names, is_property_reflector) {
+                        return true;
+                    }
+                    cur = stmt.get_next(compiler);
+                }
+            } else if subtree_contains_any(compiler, s, cand_names, is_property_reflector) {
+                return true;
+            }
+            script = s.get_next(compiler);
+        }
+        false
+    }
+
+    /// Rust-only (performance divergence): returns `true` when every surviving JS `Candidate`
+    /// property is provably confined to a single cluster (`<= 1` distinct simplified owner across
+    /// JS, externs, and all non-leaf non-invalidating registry supertypes), so `UseSiteRenamer`
+    /// is guaranteed to perform zero renames without walking externs or building a `ColorGraph`.
+    fn all_candidates_single_cluster(
+        &self,
+        compiler: &AbstractCompiler,
+        externs: NodeId,
+        js_scan: &super::color_find_property_references::JsCandidateScan,
+        is_property_reflector: &dyn Fn(&AbstractCompiler, NodeId) -> bool,
+    ) -> bool {
+        let mut cand_list: Vec<(&JsString, ColorId)> = Vec::new();
+        for (name, info) in js_scan.prop_names.iter().zip(&js_scan.prop_info) {
+            if info.status != JsPropStatus::Candidate {
+                continue;
+            }
+            if info.multiple_js_owners {
+                return false;
+            }
+            let Some(owner_id) = info.first_owner else {
+                return false;
+            };
+            cand_list.push((name, owner_id));
+        }
+        if cand_list.is_empty() {
+            return true;
+        }
+
+        // Check whether any non-union non-invalidating supertype in the registry (which are the
+        // only non-leaf nodes eligible for `register_own_declared_properties`) declares a
+        // candidate property on a different color than its sole JS owner.
+        let (_, disambiguation_edges) = self.registry.replay_fields();
+        let mut seen_supertypes: LookupSet<ColorId> = LookupSet::default();
+        for sups in disambiguation_edges.values() {
+            for sup in sups {
+                if sup.is_union() || sup.is_invalidating() {
+                    continue;
+                }
+                let sup_id = sup.get_id();
+                if !seen_supertypes.insert(sup_id) {
+                    continue;
+                }
+                let own = sup.get_own_properties();
+                if own.is_empty() {
+                    continue;
+                }
+                for &(name, owner_id) in &cand_list {
+                    if sup_id != owner_id && own.contains(name) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let mut cand_names: LookupSet<&JsString> = LookupSet::with_capacity(cand_list.len());
+        let mut cand_utf8: LookupSet<String> = LookupSet::with_capacity(cand_list.len());
+        let mut all_utf8 = true;
+        for &(name, _) in &cand_list {
+            cand_names.insert(name);
+            if let Ok(s) = String::from_utf16(name.as_units()) {
+                cand_utf8.insert(s);
+            } else {
+                all_utf8 = false;
+            }
+        }
+        !Self::externs_may_contain_any_candidate(
+            compiler,
+            externs,
+            &cand_names,
+            &cand_utf8,
+            all_utf8,
+            is_property_reflector,
+        )
+    }
+
     /// Rust-only (performance divergence): `compact`-mode fast path combining:
-    /// 1. Pre-graph JS-only candidate scan (returns immediately when 0 renamable JS props exist,
-    ///    skipping extern walk, `ColorGraphBuilder`, `ClusterPropagator`, and accessor rebuild).
-    /// 2. Targeted `ColorGraph` restricted to surviving candidates + their transitive subtypes,
+    /// 1. Pre-graph JS-only candidate scan + single-cluster proof (returns immediately when 0
+    ///    JS props can ever have >= 2 clusters, skipping extern walk, `ColorGraphBuilder`,
+    ///    `ClusterPropagator`, and accessor rebuild).
+    /// 2. Single-pass `root` event replay + lightweight `ExternOnlyTracker` for extern-only names
+    ///    (never walks `root` twice and avoids ~8,600 `PropertyClustering` / `IndexMap` allocs).
+    /// 3. Targeted `ColorGraph` restricted to surviving candidates + their transitive subtypes,
     ///    supertypes, and touching unions (preserving exact `ColorGraphNode::index` via flat DFS
-    ///    discovery and exact FIFO propagation order including `extern_only_propagation`).
-    /// 3. Skipping `GatherGetterAndSetterProperties::update` when 0 use sites were renamed and
+    ///    discovery and exact FIFO propagation order including compact extern-only bits).
+    /// 4. Skipping `GatherGetterAndSetterProperties::update` when 0 use sites were renamed and
     ///    `AccessorSummary` is provably unchanged.
     fn run_fast_compact(
         &mut self,
@@ -426,18 +635,31 @@ impl DisambiguateProperties {
         root: NodeId,
         dry_run: bool,
     ) -> (Vec<(NodeId, JsString)>, bool) {
+        let is_property_reflector = |compiler: &AbstractCompiler, n: NodeId| {
+            compiler
+                .get_coding_convention()
+                .is_property_rename_function(compiler, n)
+        };
         let js_scan = ColorFindPropertyReferences::scan_js_candidates(
             compiler,
             &self.registry,
             root,
-            &|compiler: &AbstractCompiler, n: NodeId| {
-                compiler
-                    .get_coding_convention()
-                    .is_property_rename_function(compiler, n)
-            },
+            &is_property_reflector,
         );
         let js_has_potential_accessor = js_scan.js_has_potential_accessor;
-        if !js_scan.has_candidate {
+        let externs_parent = externs.get_parent(compiler).unwrap();
+        let standard_layout = externs_parent.get_first_child(compiler) == Some(externs)
+            && externs.get_next(compiler) == Some(root)
+            && root.get_next(compiler).is_none();
+        if !js_scan.has_candidate
+            || (standard_layout
+                && self.all_candidates_single_cluster(
+                    compiler,
+                    externs,
+                    &js_scan,
+                    &is_property_reflector,
+                ))
+        {
             let would_skip =
                 Self::can_skip_accessor_update(compiler, false, js_has_potential_accessor);
             if !dry_run {
@@ -463,28 +685,43 @@ impl DisambiguateProperties {
             Arc::clone(&self.registry),
         );
 
-        let mut prop_index = {
-            let mut find_refs = ColorFindPropertyReferences::new(
+        let extern_names = compiler
+            .get_extern_properties()
+            .map_or(0, |names| names.len());
+        let (prop_index, mut extern_tracker) = if standard_layout {
+            let (mut collector, js_events) = CompactExternCollector::new(
+                js_scan,
+                extern_names + 256,
                 &mut flattener,
                 &mut arena,
-                Box::new(|compiler: &AbstractCompiler, n: NodeId| {
-                    compiler
-                        .get_coding_convention()
-                        .is_property_rename_function(compiler, n)
-                }),
+                &is_property_reflector,
             );
-            find_refs.defer_extern_only_renames();
-            find_refs.set_js_pre_scan(js_scan.props);
-            let extern_names = compiler
-                .get_extern_properties()
-                .map_or(0, |names| names.len());
-            find_refs.reserve_property_names(extern_names + extern_names / 2);
-            let externs_parent = externs.get_parent(compiler).unwrap();
-            find_refs.traverse_ast(compiler, externs_parent);
-            find_refs.get_property_index()
+            collector.traverse_externs(compiler, externs);
+            collector.replay_js_events(js_events);
+            collector.finish()
+        } else {
+            // Non-standard AST root layout fallback: run standard full traversal.
+            let mut prop_index = {
+                let mut find_refs = ColorFindPropertyReferences::new(
+                    &mut flattener,
+                    &mut arena,
+                    Box::new(|compiler: &AbstractCompiler, n: NodeId| {
+                        compiler
+                            .get_coding_convention()
+                            .is_property_rename_function(compiler, n)
+                    }),
+                );
+                find_refs.defer_extern_only_renames();
+                find_refs.reserve_property_names(extern_names + extern_names / 2);
+                find_refs.traverse_ast(compiler, externs_parent);
+                find_refs.get_property_index()
+            };
+            Self::invalidate_well_known_properties(&mut arena, &mut prop_index);
+            (
+                prop_index,
+                super::color_find_property_references::ExternOnlyTracker::with_capacity(0, 0),
+            )
         };
-
-        Self::invalidate_well_known_properties(&mut arena, &mut prop_index);
 
         let mut cand_props: Vec<PropertyClusteringId> = prop_index
             .values()
@@ -560,6 +797,9 @@ impl DisambiguateProperties {
                         && !prop.is_invalidated(&arena)
                     {
                         props_scratch.push(prop);
+                    }
+                    if let Some(&ext_id) = extern_tracker.name_to_id.get(prop_name) {
+                        extern_tracker.invalidated[ext_id as usize] = true;
                     }
                 }
                 let index = v.get_index(&arena);
@@ -682,46 +922,111 @@ impl DisambiguateProperties {
                     &prop_index,
                     &mut own_scratch,
                 );
+                if !extern_tracker.name_to_id.is_empty() {
+                    for prop_name in v.get_color(&arena).get_own_properties() {
+                        if let Some(&ext_id) = extern_tracker.name_to_id.get(prop_name) {
+                            extern_tracker.add_to_node(v, ext_id);
+                        }
+                    }
+                }
             }
         }
 
         // Ensure extern-only / all-keep-original properties present on active graph nodes are
         // invalidated identically to full `invalidate_based_on_type` (for exact FIFO order).
-        let mut active_extern_props: LookupSet<PropertyClusteringId> = LookupSet::default();
-        for &v in &discovery.dfs_order {
-            if needed[v.0 as usize] {
-                for &prop in v.get_associated_props(&arena).keys() {
-                    if !prop.is_invalidated(&arena) && prop.is_extern_only(&arena) {
-                        active_extern_props.insert(prop);
+        if !extern_tracker.names.is_empty() {
+            let mut active_extern_mask = vec![false; extern_tracker.names.len()];
+            let mut has_active_extern = false;
+            for &v in &discovery.dfs_order {
+                let vi = v.0 as usize;
+                if needed[vi]
+                    && let Some(ext_ids) = extern_tracker.node_props.get(vi)
+                {
+                    for &ext_id in ext_ids {
+                        let ei = ext_id as usize;
+                        if !extern_tracker.invalidated[ei] {
+                            active_extern_mask[ei] = true;
+                            has_active_extern = true;
+                        }
                     }
                 }
             }
-        }
-        if !active_extern_props.is_empty() {
-            for &v in &discovery.dfs_order {
-                if !v.get_associated_props(&arena).is_empty()
-                    && !v.get_color(&arena).is_invalidating()
-                {
-                    props_scratch.clear();
-                    for &prop in v.get_associated_props(&arena).keys() {
-                        if !prop.is_invalidated(&arena) && active_extern_props.contains(&prop) {
-                            props_scratch.push(prop);
+            if has_active_extern {
+                let mut ext_scratch = Vec::new();
+                for &v in &discovery.dfs_order {
+                    let vi = v.0 as usize;
+                    let Some(ext_ids) = extern_tracker.node_props.get(vi) else {
+                        continue;
+                    };
+                    if ext_ids.is_empty() || v.get_color(&arena).is_invalidating() {
+                        continue;
+                    }
+                    ext_scratch.clear();
+                    for &ext_id in ext_ids {
+                        let ei = ext_id as usize;
+                        if active_extern_mask[ei] && !extern_tracker.invalidated[ei] {
+                            ext_scratch.push(ext_id);
                         }
                     }
-                    if !props_scratch.is_empty() {
+                    if !ext_scratch.is_empty() {
                         let color = v.get_color(&arena).clone();
-                        let index = v.get_index(&arena);
-                        for &prop in &props_scratch {
-                            if prop.is_invalidated(&arena) {
+                        for &ext_id in &ext_scratch {
+                            let ei = ext_id as usize;
+                            if extern_tracker.invalidated[ei] {
                                 continue;
                             }
                             if !Self::may_have_property_inner(
                                 &self.registry,
                                 &mut self.may_have_property_seen_set,
                                 &color,
-                                prop.get_name(&arena),
+                                &extern_tracker.names[ei],
                             ) {
-                                prop.invalidate(&mut arena, Invalidation::undeclared_access(index));
+                                extern_tracker.invalidated[ei] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut active_extern_props: LookupSet<PropertyClusteringId> = LookupSet::default();
+            for &v in &discovery.dfs_order {
+                if needed[v.0 as usize] {
+                    for &prop in v.get_associated_props(&arena).keys() {
+                        if !prop.is_invalidated(&arena) && prop.is_extern_only(&arena) {
+                            active_extern_props.insert(prop);
+                        }
+                    }
+                }
+            }
+            if !active_extern_props.is_empty() {
+                for &v in &discovery.dfs_order {
+                    if !v.get_associated_props(&arena).is_empty()
+                        && !v.get_color(&arena).is_invalidating()
+                    {
+                        props_scratch.clear();
+                        for &prop in v.get_associated_props(&arena).keys() {
+                            if !prop.is_invalidated(&arena) && active_extern_props.contains(&prop) {
+                                props_scratch.push(prop);
+                            }
+                        }
+                        if !props_scratch.is_empty() {
+                            let color = v.get_color(&arena).clone();
+                            let index = v.get_index(&arena);
+                            for &prop in &props_scratch {
+                                if prop.is_invalidated(&arena) {
+                                    continue;
+                                }
+                                if !Self::may_have_property_inner(
+                                    &self.registry,
+                                    &mut self.may_have_property_seen_set,
+                                    &color,
+                                    prop.get_name(&arena),
+                                ) {
+                                    prop.invalidate(
+                                        &mut arena,
+                                        Invalidation::undeclared_access(index),
+                                    );
+                                }
                             }
                         }
                     }
@@ -729,8 +1034,16 @@ impl DisambiguateProperties {
             }
         }
 
-        let (mut rename_propagation, active_entries) =
-            RenamePropagation::new_for_graph(&mut arena, &graph);
+        let (mut rename_propagation, active_entries) = if extern_tracker.names.is_empty() {
+            RenamePropagation::new_for_graph(&mut arena, &graph)
+        } else {
+            RenamePropagation::new_for_graph_with_externs(
+                &mut arena,
+                &graph,
+                &extern_tracker.node_props,
+                &extern_tracker.invalidated,
+            )
+        };
         if !active_entries.is_empty() {
             FixedPointGraphTraversal::new_traversal(
                 |_graph: &mut ColorGraph,
@@ -756,19 +1069,14 @@ impl DisambiguateProperties {
                     &mut planned,
                 );
             }
-            let would_skip = Self::can_skip_accessor_update(
-                compiler,
-                !planned.is_empty(),
-                js_has_potential_accessor,
-            );
+            let would_skip =
+                Self::can_skip_accessor_update(compiler, false, js_has_potential_accessor);
             return (planned, would_skip);
         }
 
-        let mut mutated_any = false;
         {
             let mut renamer: UseSiteRenamer<'_, AbstractCompiler> =
                 UseSiteRenamer::new(Box::new(|compiler: &mut AbstractCompiler, n: NodeId| {
-                    mutated_any = true;
                     compiler.report_change_to_enclosing_scope(n)
                 }));
             for prop in prop_index.values().copied() {
@@ -779,13 +1087,12 @@ impl DisambiguateProperties {
             }
         }
 
-        let would_skip =
-            Self::can_skip_accessor_update(compiler, mutated_any, js_has_potential_accessor);
+        let would_skip = Self::can_skip_accessor_update(compiler, false, js_has_potential_accessor);
         Self::maybe_update_accessors(
             compiler,
             externs,
             root,
-            mutated_any,
+            false,
             js_has_potential_accessor,
             true,
         );

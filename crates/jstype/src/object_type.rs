@@ -790,6 +790,7 @@ impl ObjectType for TypeId {
             crate::function_type::clear_cached_values(self, reg);
         } else {
             reg.object_data_mut(self).unknown = true;
+            reg.data_mut(self).unknown_state = crate::js_type::UNKNOWN_SLOW;
         }
     }
     // port: ObjectType#getOwnerFunction
@@ -964,8 +965,29 @@ pub fn find_property_type_without_considering_template_types(
     ast: &Ast,
     name: &PropertyKey,
 ) -> Option<TypeId> {
-    t.has_property(reg, ast, name.clone())
-        .then(|| t.get_property_type(reg, ast, name.clone()))
+    // Rust-only (performance divergence): fuse `has_property` + `get_property_type` so non-empty,
+    // non-unknown objects walk their prototype chain once instead of twice, and skip slot lookup
+    // altogether for `UnknownType`.
+    if let JSTypeKind::Unknown(d) = &reg.data(t).kind {
+        return Some(reg.get_native_type(if d.is_checked {
+            JSTypeNative::CHECKED_UNKNOWN_TYPE
+        } else {
+            JSTypeNative::UNKNOWN_TYPE
+        }));
+    }
+    if t.is_empty_type(reg) || t.is_unknown_type(reg, ast) {
+        return Some(t.get_property_type(reg, ast, name.clone()));
+    }
+    let is_function = matches!(reg.data(t).kind, JSTypeKind::Function(_));
+    let slot = if is_function {
+        crate::function_type::get_slot(t, reg, ast, name)?
+    } else {
+        get_slot(t, reg, ast, name)?
+    };
+    if is_function && (name.matches("call") || name.matches("bind") || name.matches("apply")) {
+        return Some(crate::function_type::get_property_type(t, reg, ast, name));
+    }
+    Some(slot.get_type(reg))
 }
 // port: ObjectType#getPropertyType
 pub fn get_property_type(
@@ -1043,20 +1065,35 @@ pub fn get_possible_to_boolean_outcomes(_t: TypeId, _reg: &JSTypeRegistry) -> Bo
 pub fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
     if reg.object_data(t).unknown {
         let implicit_proto = t.get_implicit_prototype(reg, ast);
-        if implicit_proto.is_none_or(|p| p.is_native_object_type(reg)) {
+        let unknown = if implicit_proto.is_none_or(|p| p.is_native_object_type(reg)) {
             reg.object_data_mut(t).unknown = false;
+            reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
+            let mut found_unknown = false;
             for interface_type in t.get_ctor_extended_interfaces(reg, ast) {
                 if interface_type.is_unknown_type(reg, ast) {
-                    reg.object_data_mut(t).unknown = true;
+                    found_unknown = true;
                     break;
                 }
             }
+            if found_unknown {
+                reg.object_data_mut(t).unknown = true;
+                reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_SLOW;
+            }
+            found_unknown
         } else {
             let unknown = implicit_proto.unwrap().is_unknown_type(reg, ast);
             reg.object_data_mut(t).unknown = unknown;
-        }
+            reg.data_mut(t).unknown_state = if unknown {
+                crate::js_type::UNKNOWN_SLOW
+            } else {
+                crate::js_type::UNKNOWN_FALSE
+            };
+            unknown
+        };
+        return unknown;
     }
-    reg.object_data(t).unknown
+    reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
+    false
 }
 // port: ObjectType#isObject
 pub fn is_object(_t: TypeId, _reg: &JSTypeRegistry) -> bool {

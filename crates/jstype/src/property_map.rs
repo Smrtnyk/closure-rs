@@ -548,6 +548,43 @@ impl PropertyMap {
         Self::find_closest_after_own(parent_source, reg, ast, name)
     }
     // port: PropertyMap#findClosest
+    /// Rust-only (performance divergence): fast check whether `secondary_parent_objects_of` can
+    /// return a non-empty list for `source`, avoiding a second prototype-chain walk and empty `Vec`
+    /// allocations on every property miss for normal classes and object literals.
+    #[inline]
+    fn may_have_secondary_parents(source: TypeId, reg: &JSTypeRegistry) -> bool {
+        match &reg.data(source).kind {
+            crate::js_type::JSTypeKind::InstanceObject(d) => {
+                let fd = reg.function_data(d.constructor);
+                if fd.is_abstract {
+                    !fd.implemented_interfaces.is_empty()
+                } else {
+                    !fd.extended_interfaces.is_empty()
+                }
+            }
+            crate::js_type::JSTypeKind::PrototypeObject(p) => p
+                .owner_function
+                .is_some_and(|owner| !reg.function_data(owner).extended_interfaces.is_empty()),
+            crate::js_type::JSTypeKind::Enum(d) => d
+                .prototype
+                .owner_function
+                .is_some_and(|owner| !reg.function_data(owner).extended_interfaces.is_empty()),
+            crate::js_type::JSTypeKind::Record(d) => d
+                .prototype
+                .owner_function
+                .is_some_and(|owner| !reg.function_data(owner).extended_interfaces.is_empty()),
+            crate::js_type::JSTypeKind::Function(d) => d
+                .prototype
+                .owner_function
+                .is_some_and(|owner| !reg.function_data(owner).extended_interfaces.is_empty()),
+            crate::js_type::JSTypeKind::No(_)
+            | crate::js_type::JSTypeKind::NoObject(_)
+            | crate::js_type::JSTypeKind::NoResolved(_)
+            | crate::js_type::JSTypeKind::Unknown(_) => false,
+            _ => true,
+        }
+    }
+    // port: PropertyMap#findClosest
     /// Rust-only: the rest of `findClosest` once the start map (whose parent source is
     /// `parent_source`) lacks the property. Java walks PropertyMap objects; the walk only needs
     /// each map's parent source and own lookup, so it reads the maps in place instead of copying
@@ -558,13 +595,24 @@ impl PropertyMap {
         ast: &Ast,
         name: &PropertyKey,
     ) -> Option<OwnedProperty> {
-        let mut source = parent_source;
-        while let Some(next) = source.and_then(|t| t.get_implicit_prototype(reg, ast)) {
+        let mut source = parent_source?;
+        let mut has_secondary = false;
+        loop {
+            has_secondary |= Self::may_have_secondary_parents(source, reg);
+            let Some(next) = source.get_implicit_prototype(reg, ast) else {
+                break;
+            };
             let (prop, next_source) = Self::own_property_of_type(next, reg, ast, name);
             if let Some(prop) = prop {
                 return Some(OwnedProperty::new(next_source, prop));
             }
-            source = next_source;
+            let Some(ns) = next_source else {
+                break;
+            };
+            source = ns;
+        }
+        if !has_secondary {
+            return None;
         }
         let mut source = parent_source;
         loop {
@@ -905,6 +953,32 @@ impl PropertyMap {
     // port: PropertyMap#values
     pub fn values(&self) -> Vec<PropertyId> {
         self.properties.sorted_values()
+    }
+    /// Rust-only (performance divergence): tests `pred` on every own string `PropertyId` in
+    /// insertion order without allocating or sorting a `Vec`.
+    #[inline]
+    pub fn all_own_string_properties(&self, mut pred: impl FnMut(PropertyId) -> bool) -> bool {
+        match &self.properties {
+            PropertyTable::Empty => true,
+            PropertyTable::Small(s) => {
+                for (_, prop) in s.entries[..s.len()].iter().flatten() {
+                    if !pred(*prop) {
+                        return false;
+                    }
+                }
+                true
+            }
+            PropertyTable::Large(l) => {
+                for k in &l.keys {
+                    if let Some(&prop) = l.map.get(k)
+                        && !pred(prop)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
     // port: PropertyMap#hashCode
     pub fn hash_code(&self, reg: &JSTypeRegistry) -> i32 {

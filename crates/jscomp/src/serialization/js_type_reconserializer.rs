@@ -29,6 +29,7 @@ use super::types_proto::{
     TypeProto, UnionTypeProto,
 };
 use crate::invalidating_types::InvalidatingTypes;
+use closure_jstype::js_type_class::JSTypeClass;
 use closure_jstype::prelude::*;
 use closure_rhino::closure_primitive::ClosurePrimitive;
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
@@ -385,8 +386,8 @@ impl JSTypeReconserializer {
             unknown_record: -1,
             top_function_record: -1,
             type_to_record_cache: Vec::new(),
-            seen_type_records: IndexMap::<_, _>::default(),
-            disambiguate_edges: IndexMap::<_, _>::default(),
+            seen_type_records: IndexMap::with_capacity_and_hasher(2048, Default::default()),
+            disambiguate_edges: IndexMap::with_capacity_and_hasher(2048, Default::default()),
             state: State::COLLECTING_TYPES,
         };
 
@@ -429,16 +430,87 @@ impl JSTypeReconserializer {
         self.record_type(reg, ast, r#type)
     }
 
+    #[inline]
+    fn cache_record(&mut self, r#type: TypeId, record: i32) -> i32 {
+        let idx = r#type.0 as usize;
+        if idx >= self.type_to_record_cache.len() {
+            self.type_to_record_cache.resize(idx + 1, -1);
+        }
+        self.type_to_record_cache[idx] = record;
+        record
+    }
+
     /// Returns the pointer of the record of `type` (Java returns the record itself).
     // port: JSTypeReconserializer#recordType
     fn record_type(&mut self, reg: &mut JSTypeRegistry, ast: &Ast, r#type: TypeId) -> i32 {
-        // Rust-only (performance divergence): check the dense cache before type-class dispatch;
-        // forwarded types are never stored in `type_to_record_cache`, and seeded axiomatic types
-        // already map directly to their target record.
+        // Rust-only (performance divergence): check the dense cache first, then dispatch once on
+        // `JSTypeClass` instead of 11 sequential `is_*` trait probes, caching forwarded, unknown,
+        // and plain-function results in `type_to_record_cache` as well.
         if let Some(&jstype_record) = self.type_to_record_cache.get(r#type.0 as usize)
             && jstype_record >= 0
         {
             return jstype_record;
+        }
+
+        match r#type.get_type_class(reg) {
+            JSTypeClass::NAMED => {
+                let forwarded =
+                    closure_jstype::named_type::NamedType::get_referenced_type(r#type, reg);
+                let ptr = self.record_type(reg, ast, forwarded);
+                return self.cache_record(r#type, ptr);
+            }
+            JSTypeClass::ENUM_ELEMENT => {
+                let forwarded = r#type.get_primitive_type(reg);
+                let ptr = self.record_type(reg, ast, forwarded);
+                return self.cache_record(r#type, ptr);
+            }
+            JSTypeClass::WELL_KNOWN_SYMBOL => {
+                let forwarded = reg.get_native_type(JSTypeNative::SYMBOL_TYPE);
+                let ptr = self.record_type(reg, ast, forwarded);
+                return self.cache_record(r#type, ptr);
+            }
+            JSTypeClass::TEMPLATIZED => {
+                let forwarded =
+                    closure_jstype::templatized_type::TemplatizedType::get_referenced_type(
+                        r#type, reg,
+                    );
+                let ptr = self.record_type(reg, ast, forwarded);
+                return self.cache_record(r#type, ptr);
+            }
+            JSTypeClass::UNKNOWN | JSTypeClass::NO_RESOLVED | JSTypeClass::TEMPLATE => {
+                return self.cache_record(r#type, self.unknown_record);
+            }
+            JSTypeClass::FUNCTION => {
+                if let Some(canon) = r#type.get_canonical_representation(reg) {
+                    let ptr = self.record_type(reg, ast, canon);
+                    return self.cache_record(r#type, ptr);
+                }
+                if r#type.is_unknown_type(reg, ast) {
+                    return self.cache_record(r#type, self.unknown_record);
+                }
+                if !r#type.has_instance_type(reg) && r#type.get_closure_primitive(reg).is_none() {
+                    return self.cache_record(r#type, self.top_function_record);
+                }
+                return self.record_object_type(reg, ast, r#type);
+            }
+            JSTypeClass::UNION => {
+                if r#type.is_unknown_type(reg, ast) {
+                    return self.cache_record(r#type, self.unknown_record);
+                }
+                return self.record_union_type(reg, ast, r#type);
+            }
+            JSTypeClass::INSTANCE_OBJECT
+            | JSTypeClass::PROTOTYPE_OBJECT
+            | JSTypeClass::RECORD
+            | JSTypeClass::ENUM
+            | JSTypeClass::NO
+            | JSTypeClass::NO_OBJECT => {
+                if r#type.is_unknown_type(reg, ast) {
+                    return self.cache_record(r#type, self.unknown_record);
+                }
+                return self.record_object_type(reg, ast, r#type);
+            }
+            _ => {}
         }
 
         let forwarded_type: Option<TypeId> = if r#type.is_named_type(reg) {
@@ -477,7 +549,8 @@ impl JSTypeReconserializer {
             None
         };
         if let Some(forwarded_type) = forwarded_type {
-            return self.record_type(reg, ast, forwarded_type);
+            let ptr = self.record_type(reg, ast, forwarded_type);
+            return self.cache_record(r#type, ptr);
         }
 
         if r#type.is_unknown_type(reg, ast)
@@ -486,7 +559,7 @@ impl JSTypeReconserializer {
         {
             // template types are not serialized because optimizations don't seem to care about them.
             // serialize as the UNKNOWN_TYPE because bounded generics are unsupported
-            return self.unknown_record;
+            return self.cache_record(r#type, self.unknown_record);
         }
         if r#type.is_function_type(reg) {
             let fn_type = r#type.to_maybe_function_type(reg).unwrap();
@@ -495,7 +568,7 @@ impl JSTypeReconserializer {
                 // they are a constructor/interface or have a @closurePrimitive tag associated.
                 // Optimization colors don't track function parameter/return/template types, and
                 // function literals are all invalidating types during property disambiguation.
-                return self.top_function_record;
+                return self.cache_record(r#type, self.top_function_record);
             }
         }
 
@@ -983,7 +1056,8 @@ impl JSTypeReconserializer {
         let mut is_invalidating = false;
         let mut properties_keep_original_name = false;
 
-        for i in 0..self.record(seen).jstypes.len() {
+        let jstypes_len = self.record(seen).jstypes.len();
+        for i in 0..jstypes_len {
             let r#type = self.record(seen).jstypes[i];
             let obj_type = r#type.to_maybe_object_type(reg);
             if obj_type.is_none() {
@@ -1009,17 +1083,29 @@ impl JSTypeReconserializer {
                 is_closure_assert |= Self::is_closure_assert(fn_type.get_closure_primitive(reg));
             }
 
-            closure_jstype::object_type::for_each_own_property_name(
-                obj_type,
-                reg,
-                |own_property| {
-                    if ast_properties.contains(own_property)
-                        && !own_properties.contains(own_property)
-                    {
-                        own_properties.insert(own_property.clone());
-                    }
-                },
-            );
+            if jstypes_len == 1 {
+                closure_jstype::object_type::for_each_own_property_name(
+                    obj_type,
+                    reg,
+                    |own_property| {
+                        if ast_properties.contains(own_property) {
+                            own_properties.insert(own_property.clone());
+                        }
+                    },
+                );
+            } else {
+                closure_jstype::object_type::for_each_own_property_name(
+                    obj_type,
+                    reg,
+                    |own_property| {
+                        if ast_properties.contains(own_property)
+                            && !own_properties.contains(own_property)
+                        {
+                            own_properties.insert(own_property.clone());
+                        }
+                    },
+                );
+            }
 
             is_invalidating |= self
                 .invalidating_types

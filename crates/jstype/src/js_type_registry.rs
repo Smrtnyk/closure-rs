@@ -163,6 +163,11 @@ pub struct JSTypeRegistry {
     /// inserted into `non_ref_types_indexed_by_property` or `each_ref_type_indexed_by_property`,
     /// allowing `TypeCheck` to safely cache `can_property_be_defined(UNKNOWN_TYPE, name)`.
     property_registration_epoch: u64,
+    /// Rust-only (performance divergence): monotonic counter incremented whenever any prototype
+    /// link (`implicit_prototype_fallback` or `prototype_slot`) is reassigned, letting
+    /// `TypeInference::add_missing_interface_properties` safely reuse ensured-interface caches
+    /// across subclasses.
+    prototype_mutation_epoch: u64,
     /// Rust-only: the lookups of compile inputs recorded for a snapshot (see `snapshot`).
     snapshot_lookups: Option<Box<Mutex<snapshot::LookupLog>>>,
     i_object_index_template_key: Option<TypeId>,
@@ -810,6 +815,16 @@ impl JSTypeRegistry {
     pub fn property_registration_epoch(&self) -> u64 {
         self.property_registration_epoch
     }
+    /// Rust-only (performance divergence): monotonic counter bumped whenever a prototype link
+    /// changes (`set_implicit_prototype`, `set_prototype_no_check`, `resolve_internal`).
+    #[inline]
+    pub fn prototype_mutation_epoch(&self) -> u64 {
+        self.prototype_mutation_epoch
+    }
+    #[inline]
+    pub(crate) fn bump_prototype_mutation_epoch(&mut self) {
+        self.prototype_mutation_epoch = self.prototype_mutation_epoch.wrapping_add(1);
+    }
     // port: JSTypeRegistry#registerPropertyOnType
     pub fn register_property_on_type(
         &mut self,
@@ -1064,24 +1079,29 @@ impl JSTypeRegistry {
         type_.set_implicit_match(self, true);
         type_
     }
+    #[inline]
     pub(crate) fn object_data(&self, id: TypeId) -> &ObjectTypeData {
         crate::js_type::object_data(id, self)
     }
+    #[inline]
     pub(crate) fn object_data_mut(&mut self, id: TypeId) -> &mut ObjectTypeData {
         crate::js_type::object_data_mut(id, self)
     }
+    #[inline]
     pub(crate) fn prototype_data(
         &self,
         id: TypeId,
     ) -> &crate::prototype_object_type::PrototypeObjectTypeData {
         crate::js_type::prototype_data(id, self)
     }
+    #[inline]
     pub(crate) fn prototype_data_mut(
         &mut self,
         id: TypeId,
     ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
         crate::js_type::prototype_data_mut(id, self)
     }
+    #[inline]
     pub(crate) fn function_data(&self, id: TypeId) -> &crate::function_type::FunctionTypeData {
         crate::js_type::function_data(id, self)
     }
@@ -1163,6 +1183,7 @@ impl JSTypeRegistry {
             dropped_properties_of_unions: IndexSet::<_>::default(),
             each_ref_type_indexed_by_property: IndexMap::<_, _>::default(),
             property_registration_epoch: 0,
+            prototype_mutation_epoch: 0,
             snapshot_lookups: None,
             i_object_index_template_key: None,
             i_object_element_template_key: None,
@@ -1198,12 +1219,15 @@ impl JSTypeRegistry {
         registry.builtin_interner = Some(BuiltinTypeInterner::create(&mut registry, ast));
         registry
     }
+    #[inline]
     pub(crate) fn data(&self, id: TypeId) -> &JSTypeData {
         &self.types[id.0 as usize]
     }
+    #[inline]
     pub(crate) fn data_mut(&mut self, id: TypeId) -> &mut JSTypeData {
         &mut self.types[id.0 as usize]
     }
+    #[inline]
     pub fn property_access_annotations(
         &self,
         key: &JsString,
@@ -1225,6 +1249,7 @@ impl JSTypeRegistry {
             .include(annotations);
     }
 
+    #[inline]
     pub(crate) fn property(&self, id: PropertyId) -> &PropertyData {
         &self.properties[id.0 as usize]
     }
