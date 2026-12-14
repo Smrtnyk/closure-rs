@@ -211,8 +211,38 @@ impl PeepholeFoldConstants {
     // port: PeepholeFoldConstants#tryConvertToNumber
     fn try_convert_to_number(&self, compiler: &mut AbstractCompiler, n: NodeId) {
         match n.get_token(compiler) {
-            Token::NUMBER => {
-                // Nothing to do
+            Token::NUMBER
+            | Token::GETPROP
+            | Token::GETELEM
+            | Token::CALL
+            | Token::THIS
+            | Token::OPTCHAIN_GETPROP
+            | Token::OPTCHAIN_GETELEM
+            | Token::OPTCHAIN_CALL
+            | Token::ADD
+            | Token::SUB
+            | Token::MUL
+            | Token::DIV
+            | Token::MOD
+            | Token::EXPONENT
+            | Token::BITAND
+            | Token::BITOR
+            | Token::BITXOR
+            | Token::LSH
+            | Token::RSH
+            | Token::URSH
+            | Token::INC
+            | Token::DEC
+            | Token::ASSIGN
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::NEW
+            | Token::FUNCTION
+            | Token::CLASS
+            | Token::REGEXP
+            | Token::BIGINT => {
+                // Nothing to do (`do_get_number_value` returns `None` for all of these except
+                // `NUMBER`, which is already a number).
                 return;
             }
             Token::AND | Token::OR | Token::COMMA | Token::COALESCE => {
@@ -615,13 +645,12 @@ impl PeepholeFoldConstants {
             && Some(n) == parent.unwrap().get_first_child(compiler)
         {
             let right_value = NodeUtil::get_boolean_value(compiler, right);
-            if !self.may_have_side_effects(compiler, right) {
-                if (right_value == Tri::FALSE && r#type == Token::OR)
-                    || (right_value == Tri::TRUE && r#type == Token::AND)
-                {
-                    result = Some(left);
-                    dropped = Some(right);
-                }
+            if ((right_value == Tri::FALSE && r#type == Token::OR)
+                || (right_value == Tri::TRUE && r#type == Token::AND))
+                && !self.may_have_side_effects(compiler, right)
+            {
+                result = Some(left);
+                dropped = Some(right);
             }
         }
 
@@ -862,18 +891,30 @@ impl PeepholeFoldConstants {
         // TODO(johnlenz): Handle NaN with unknown value. BIT ops convert NaN
         // to zero so this is a little awkward here.
 
+        // Rust-only (performance divergence): check `is_numeric` first so non-numeric expressions
+        // (`x - 1`, `x * 2`, `x / 2`) avoid calling `get_side_effect_free_number_value` (which
+        // hits `NodeId::get_double` + `may_have_side_effects`) on the constant operand.
+        if !self.is_numeric(compiler, left) || !self.is_numeric(compiler, right) {
+            return None;
+        }
+
+        let op = n.get_token(compiler);
         let l_val_obj = self.get_side_effect_free_number_value(compiler, left);
-        let r_val_obj = self.get_side_effect_free_number_value(compiler, right);
+        let r_val_obj = match op {
+            Token::BITAND | Token::BITOR | Token::BITXOR | Token::MOD | Token::EXPONENT
+                if l_val_obj.is_none() =>
+            {
+                return None;
+            }
+            _ => self.get_side_effect_free_number_value(compiler, right),
+        };
         // at least one of the two operands must have a value and both must be numeric
-        if (l_val_obj.is_none() && r_val_obj.is_none())
-            || !self.is_numeric(compiler, left)
-            || !self.is_numeric(compiler, right)
-        {
+        if l_val_obj.is_none() && r_val_obj.is_none() {
             return None;
         }
         // handle the operations that have algebraic identities, since we can simplify the tree
         // without actually knowing the value statically.
-        match n.get_token(compiler) {
+        match op {
             Token::ADD => {
                 if let (Some(l), Some(r)) = (l_val_obj, r_val_obj) {
                     return self.maybe_replace_binary_op_with_numeric_result(compiler, l + r, l, r);
@@ -1742,30 +1783,59 @@ impl PeepholeFoldConstants {
             return Tri::UNKNOWN;
         }
 
-        // Next, try to evaluate based on the value of the node. Try comparing as BigInts first.
-        let lv_big = peephole_optimization.get_side_effect_free_big_int_value(compiler, left);
-        let rv_big = peephole_optimization.get_side_effect_free_big_int_value(compiler, right);
-        if let (Some(lv_big), Some(rv_big)) = (&lv_big, &rv_big) {
-            return Tri::for_boolean(lv_big < rv_big);
-        }
-
-        // Then, try comparing as Numbers.
-        let lv_num = peephole_optimization.get_side_effect_free_number_value(compiler, left);
-        let rv_num = peephole_optimization.get_side_effect_free_number_value(compiler, right);
-        if let (Some(lv_num), Some(rv_num)) = (lv_num, rv_num) {
-            if lv_num.is_nan() || rv_num.is_nan() {
-                return Tri::for_boolean(will_negate);
-            } else {
-                return Tri::for_boolean(lv_num < rv_num);
+        // Rust-only (performance divergence): `get_big_int_value` and `get_number_value` both
+        // return `None` for non-literal/non-constant operands (`i < 10`, `this.len > 0`). Skip
+        // them before allocating a `BigInt` or calling `get_double` on the other side.
+        let may_have_static_numeric_or_bigint = |ast: &Ast, node: NodeId| match node.get_token(ast)
+        {
+            Token::NUMBER
+            | Token::BIGINT
+            | Token::VOID
+            | Token::POS
+            | Token::NEG
+            | Token::BITNOT
+            | Token::FALSE
+            | Token::NOT
+            | Token::NULL
+            | Token::TRUE
+            | Token::TEMPLATELIT
+            | Token::ARRAYLIT
+            | Token::OBJECTLIT
+            | Token::STRINGLIT => true,
+            Token::NAME => {
+                let s = node.get_string_ref(ast);
+                *s == "undefined" || *s == "NaN" || *s == "Infinity"
             }
-        }
+            _ => false,
+        };
+        if may_have_static_numeric_or_bigint(compiler, left)
+            && may_have_static_numeric_or_bigint(compiler, right)
+        {
+            // Next, try to evaluate based on the value of the node. Try comparing as BigInts first.
+            let lv_big = peephole_optimization.get_side_effect_free_big_int_value(compiler, left);
+            let rv_big = peephole_optimization.get_side_effect_free_big_int_value(compiler, right);
+            if let (Some(lv_big), Some(rv_big)) = (&lv_big, &rv_big) {
+                return Tri::for_boolean(lv_big < rv_big);
+            }
 
-        // Finally, try comparisons between BigInt and Number.
-        if let (Some(lv_big), Some(rv_num)) = (&lv_big, rv_num) {
-            return Self::bigint_less_than_double(lv_big, rv_num, Tri::FALSE, will_negate);
-        }
-        if let (Some(lv_num), Some(rv_big)) = (lv_num, &rv_big) {
-            return Self::bigint_less_than_double(rv_big, lv_num, Tri::TRUE, will_negate);
+            // Then, try comparing as Numbers.
+            let lv_num = peephole_optimization.get_side_effect_free_number_value(compiler, left);
+            let rv_num = peephole_optimization.get_side_effect_free_number_value(compiler, right);
+            if let (Some(lv_num), Some(rv_num)) = (lv_num, rv_num) {
+                if lv_num.is_nan() || rv_num.is_nan() {
+                    return Tri::for_boolean(will_negate);
+                } else {
+                    return Tri::for_boolean(lv_num < rv_num);
+                }
+            }
+
+            // Finally, try comparisons between BigInt and Number.
+            if let (Some(lv_big), Some(rv_num)) = (&lv_big, rv_num) {
+                return Self::bigint_less_than_double(lv_big, rv_num, Tri::FALSE, will_negate);
+            }
+            if let (Some(lv_num), Some(rv_big)) = (lv_num, &rv_big) {
+                return Self::bigint_less_than_double(rv_big, lv_num, Tri::TRUE, will_negate);
+            }
         }
 
         // Special case: `x < x` is always false.
@@ -1774,7 +1844,7 @@ impl PeepholeFoldConstants {
         if !will_negate
             && left.is_name(compiler)
             && right.is_name(compiler)
-            && left.get_string(compiler) == right.get_string(compiler)
+            && left.get_string_ref(compiler) == right.get_string_ref(compiler)
         {
             return Tri::FALSE;
         }
@@ -2115,6 +2185,28 @@ impl PeepholeFoldConstants {
         left: NodeId,
         right: NodeId,
     ) -> Tri {
+        // Rust-only (performance divergence): quick reject before `may_have_side_effects` when
+        // equality comparison cannot possibly fold (`UNDETERMINED` operand and neither is `NaN`).
+        match op {
+            Token::EQ | Token::NE
+                if NodeUtil::get_known_value_type(compiler, left) == ValueType::UNDETERMINED
+                    || NodeUtil::get_known_value_type(compiler, right)
+                        == ValueType::UNDETERMINED =>
+            {
+                return Tri::UNKNOWN;
+            }
+            Token::SHEQ | Token::SHNE
+                if (NodeUtil::get_known_value_type(compiler, left) == ValueType::UNDETERMINED
+                    || NodeUtil::get_known_value_type(compiler, right)
+                        == ValueType::UNDETERMINED)
+                    && !NodeUtil::is_nan(compiler, left)
+                    && !NodeUtil::is_nan(compiler, right) =>
+            {
+                return Tri::UNKNOWN;
+            }
+            _ => {}
+        }
+
         // Don't try to minimize side-effects here.
         if peephole_optimization.may_have_side_effects(compiler, left)
             || peephole_optimization.may_have_side_effects(compiler, right)

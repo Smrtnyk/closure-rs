@@ -100,11 +100,25 @@ impl AbstractPeepholeOptimization for PeepholeCollectPropertyAssignments {
         // and start processing there.
         let mut child = subtree.get_first_child(compiler);
         while let Some(cur) = child {
-            if !NodeUtil::is_name_declaration(compiler, Some(cur))
-                && !NodeUtil::is_expr_assign(compiler, cur)
-            {
+            let cur_tok = cur.get_token(compiler);
+            let is_decl = matches!(cur_tok, Token::VAR | Token::LET | Token::CONST);
+            let is_expr_assign = cur_tok == Token::EXPR_RESULT
+                && cur
+                    .get_first_child(compiler)
+                    .is_some_and(|c| c.is_assign(compiler));
+            if !is_decl && !is_expr_assign {
                 child = cur.get_next(compiler);
                 continue;
+            }
+            // Rust-only (performance divergence): when `cur` has one child (the common case),
+            // reject non-object/non-array initializers before inspecting `cur.get_next()` (which
+            // chases 3 AST links). Multi-declarator `var` keeps Java's precondition order.
+            if cur.has_one_child(compiler) {
+                let value = Self::get_value(compiler, cur);
+                if !value.is_some_and(|v| Self::is_interesting_value(compiler, v)) {
+                    child = cur.get_next(compiler);
+                    continue;
+                }
             }
             if !Self::is_property_assignment_to_name(compiler, cur.get_next(compiler)) {
                 // Quick check to see if there's anything to collapse.
@@ -128,10 +142,10 @@ impl AbstractPeepholeOptimization for PeepholeCollectPropertyAssignments {
                 continue;
             };
 
+            let name_string = name.get_string(compiler);
             while let Some(property_candidate) = cur.get_next(compiler) {
                 // This does not infinitely loop because collectProperty always
                 // removes propertyCandidate from its parent when it returns true.
-                let name_string = name.get_string(compiler);
                 if !self.collect_property(compiler, property_candidate, &name_string, value) {
                     break;
                 }
@@ -213,7 +227,12 @@ impl PeepholeCollectPropertyAssignments {
 
         let lhs = property_candidate.get_first_first_child(compiler).unwrap();
         // Must be an assignment to the recent variable...
-        if *name != lhs.get_first_child(compiler).unwrap().get_string(compiler) {
+        if *name
+            != *lhs
+                .get_first_child(compiler)
+                .unwrap()
+                .get_string_ref(compiler)
+        {
             return false;
         }
 
