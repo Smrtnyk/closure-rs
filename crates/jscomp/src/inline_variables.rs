@@ -606,6 +606,12 @@ struct InliningBehavior {
     /// Rust-only (verify mode): outer variables classified as read-saturated in skipped clean
     /// subtrees when `CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify`.
     verify_read_saturated: LookupSet<VarId>,
+    /// Rust-only (performance divergence): per-spelling memo of
+    /// `(is_property_rename_function, is_exported_local, is_exported_global)` for `Token::NAME`
+    /// variables during one pass, avoiding repeated virtual `CodingConvention` calls and
+    /// `JsString` cloning in `create_var_expert` (only used when `export_tests_are_pure` or
+    /// for `is_property_rename_function`).
+    name_convention_cache: LookupMap<JsString, u8>,
 }
 
 impl Behavior for InliningBehavior {
@@ -791,6 +797,7 @@ impl InliningBehavior {
             prune_frames_scratch: Vec::new(),
             prune_out_scratch: Vec::new(),
             verify_read_saturated: LookupSet::default(),
+            name_convention_cache: LookupMap::default(),
         }
     }
 
@@ -802,11 +809,15 @@ impl InliningBehavior {
     #[inline]
     fn should_skip_extern_or_exported(&self, compiler: &AbstractCompiler, var: VarId) -> bool {
         let data = var.var_data(compiler);
-        if data.name == "arguments" && data.scope.is_some_and(|s| s.is_function_scope(compiler)) {
-            return false;
-        }
-        if data.input.as_ref().is_none_or(|input| input.is_extern()) {
-            return true;
+        match &data.input {
+            None => {
+                // Only implicit `arguments` inside a function scope has `input: None` and must
+                // still be collected so `vars_in_this_scope_may_be_modified_using_arguments` sees it.
+                return !(data.name == "arguments"
+                    && data.scope.is_some_and(|s| s.is_function_scope(compiler)));
+            }
+            Some(input) if input.is_extern() => return true,
+            Some(_) => {}
         }
         self.export_tests_are_pure
             && compiler
@@ -1338,20 +1349,54 @@ impl InliningBehavior {
             return VarExpert::NoInlineSelfOrAliases;
         }
 
-        if compiler.get_coding_convention().is_exported(
-            &v.get_name(compiler),
-            /* local= */ v.is_local(compiler),
-        ) {
+        let is_local = v.is_local(compiler);
+        let name_node = check_not_null!(v.get_name_node(compiler));
+        // Rust-only (performance divergence): memoize `is_exported` (when pure) and
+        // `is_property_rename_function` per unique `Token::NAME` spelling to avoid per-var
+        // `JsString` clones and virtual `CodingConvention` dispatch across ~100k local vars.
+        let (is_exported, is_prop_rename) = if name_node.is_name(compiler) {
+            let spelling = &v.var_data(compiler).name;
+            if let Some(&bits) = self.name_convention_cache.get(spelling) {
+                let exported = if self.export_tests_are_pure {
+                    (bits & if is_local { 2 } else { 4 }) != 0
+                } else {
+                    compiler
+                        .get_coding_convention()
+                        .is_exported(spelling, is_local)
+                };
+                (exported, (bits & 1) != 0)
+            } else {
+                let cc = compiler.get_coding_convention();
+                let prop_rename = cc.is_property_rename_function(compiler, name_node);
+                let (exported, bits) = if self.export_tests_are_pure {
+                    let exp_local = cc.is_exported(spelling, true);
+                    let exp_global = cc.is_exported(spelling, false);
+                    let b = u8::from(prop_rename)
+                        | (u8::from(exp_local) << 1)
+                        | (u8::from(exp_global) << 2);
+                    (if is_local { exp_local } else { exp_global }, b)
+                } else {
+                    (cc.is_exported(spelling, is_local), u8::from(prop_rename))
+                };
+                self.name_convention_cache.insert(spelling.clone(), bits);
+                (exported, prop_rename)
+            }
+        } else {
+            let cc = compiler.get_coding_convention();
+            (
+                cc.is_exported(&v.var_data(compiler).name, is_local),
+                cc.is_property_rename_function(compiler, name_node),
+            )
+        };
+
+        if is_exported {
             // If the variable is exported, it might be assigned a new value by code we cannot
             // see, so aliases to it are creating snapshots of its state.
             // We cannot inline this variable or its aliases.
             return VarExpert::NoInlineSelfOrAliases;
         }
 
-        if compiler
-            .get_coding_convention()
-            .is_property_rename_function(compiler, check_not_null!(v.get_name_node(compiler)))
-        {
+        if is_prop_rename {
             // It's not terribly likely that anything creates an alias of our special property
             // rename function, but its value never changes, so it should be safe to inline
             // aliases to it.
@@ -2121,10 +2166,14 @@ impl StandardVarExpert {
                     inliner: Inliner::Undefined,
                 };
             }
-            if self.is_well_defined(compiler)
-                && (initial_value_analysis.is_immutable_value(compiler)
-                    || (check_not_null!(init_value).is_this(compiler)
-                        && !self.reference_info.is_this_rebound(compiler)))
+            // Rust-only (performance divergence): check the O(1) immutable/`this` value
+            // predicate before walking all references in `is_well_defined` (which is pure and
+            // only needed when the value is immutable or `this`).
+            let is_immutable = initial_value_analysis.is_immutable_value(compiler);
+            let is_this = !is_immutable && init_value.is_some_and(|v| v.is_this(compiler));
+            if (is_immutable || is_this)
+                && self.is_well_defined(compiler)
+                && (is_immutable || !self.reference_info.is_this_rebound(compiler))
             {
                 // if the variable is referenced more than once, we can only
                 // inline it if it's immutable and never defined before referenced.

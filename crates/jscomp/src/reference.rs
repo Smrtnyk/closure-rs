@@ -46,17 +46,6 @@ pub struct Reference {
     input_id: InputKey,
 }
 
-// Favor EnumSet over ImmutableSet for performance
-const DECLARATION_PARENTS: [Token; 7] = [
-    Token::VAR,
-    Token::LET,
-    Token::CONST,
-    Token::PARAM_LIST,
-    Token::FUNCTION,
-    Token::CLASS,
-    Token::CATCH,
-];
-
 impl Reference {
     // port: Reference#Reference(Node,NodeTraversal,BasicBlock)
     pub fn new(name_node: NodeId, t: &mut NodeTraversal<'_>, basic_block: Rc<BasicBlock>) -> Self {
@@ -153,53 +142,99 @@ impl Reference {
     }
 
     // port: Reference#isDeclarationHelper
-    fn is_declaration_helper(ast: &Ast, node: NodeId) -> bool {
-        let parent = node.get_parent(ast).unwrap();
-
-        // Special case for class B extends A, A is not a declaration.
-        if parent.is_class(ast) && !node.is_first_child_of(ast, Some(parent)) {
-            return false;
+    #[inline]
+    fn is_declaration_helper(ast: &Ast, mut node: NodeId) -> bool {
+        // Rust-only (performance divergence): dispatch once on `parent.get_token(ast)` so the
+        // common non-declaration parents (`CALL`, `GETPROP`, `ASSIGN`, `RETURN`, etc.) return
+        // `false` immediately without reading `grandparent`, `is_arrow_function`, or scanning
+        // `DECLARATION_PARENTS`.
+        loop {
+            let parent = node.get_parent(ast).unwrap();
+            match parent.get_token(ast) {
+                Token::VAR
+                | Token::LET
+                | Token::CONST
+                | Token::PARAM_LIST
+                | Token::CATCH
+                | Token::IMPORT => {
+                    let Some(gp) = parent.get_parent(ast) else {
+                        return false;
+                    };
+                    return !(matches!(gp.get_token(ast), Token::VAR | Token::LET | Token::CONST)
+                        && Some(node) == parent.get_second_child(ast));
+                }
+                Token::FUNCTION => {
+                    let Some(gp) = parent.get_parent(ast) else {
+                        return false;
+                    };
+                    if matches!(gp.get_token(ast), Token::VAR | Token::LET | Token::CONST)
+                        && Some(node) == parent.get_second_child(ast)
+                    {
+                        return false;
+                    }
+                    return !parent.is_arrow_function(ast)
+                        || Some(node) == parent.get_first_child(ast);
+                }
+                Token::CLASS => {
+                    return Some(node) == parent.get_first_child(ast)
+                        && parent.get_parent(ast).is_some();
+                }
+                Token::IMPORT_SPEC => {
+                    let Some(gp) = parent.get_parent(ast) else {
+                        return false;
+                    };
+                    if matches!(gp.get_token(ast), Token::VAR | Token::LET | Token::CONST)
+                        && Some(node) == parent.get_second_child(ast)
+                    {
+                        return false;
+                    }
+                    return Some(node) == parent.get_last_child(ast);
+                }
+                Token::DESTRUCTURING_LHS
+                | Token::ARRAY_PATTERN
+                | Token::OBJECT_PATTERN
+                | Token::ITER_REST
+                | Token::OBJECT_REST => {
+                    let Some(gp) = parent.get_parent(ast) else {
+                        return false;
+                    };
+                    if matches!(gp.get_token(ast), Token::VAR | Token::LET | Token::CONST)
+                        && Some(node) == parent.get_second_child(ast)
+                    {
+                        return false;
+                    }
+                    node = parent;
+                }
+                Token::STRING_KEY => {
+                    if parent
+                        .get_parent(ast)
+                        .is_some_and(|gp| gp.is_object_pattern(ast))
+                    {
+                        node = parent;
+                    } else {
+                        return false;
+                    }
+                }
+                Token::COMPUTED_PROP => {
+                    if parent
+                        .get_parent(ast)
+                        .is_some_and(|gp| gp.is_object_pattern(ast))
+                        && Some(node) == parent.get_last_child(ast)
+                    {
+                        node = parent;
+                    } else {
+                        return false;
+                    }
+                }
+                Token::DEFAULT_VALUE
+                    if parent.get_parent(ast).is_some()
+                        && Some(node) == parent.get_first_child(ast) =>
+                {
+                    node = parent;
+                }
+                _ => return false,
+            }
         }
-
-        // This condition can be true during InlineVariables.
-        if parent.get_parent(ast).is_none() {
-            return false;
-        }
-
-        if NodeUtil::is_name_declaration(ast, parent.get_parent(ast))
-            && Some(node) == parent.get_second_child(ast)
-        {
-            // This is the RHS of a var/let/const and thus not a declaration.
-            return false;
-        }
-
-        // Special cases for destructuring patterns.
-        if parent.is_destructuring_lhs(ast)
-            || parent.is_destructuring_pattern(ast)
-            || parent.is_rest(ast)
-            || (parent.is_string_key(ast) && parent.get_parent(ast).unwrap().is_object_pattern(ast))
-            || (parent.is_computed_prop(ast)
-                && parent.get_parent(ast).unwrap().is_object_pattern(ast)
-                && Some(node) == parent.get_last_child(ast))
-            || (parent.is_default_value(ast) && Some(node) == parent.get_first_child(ast))
-        {
-            return Self::is_declaration_helper(ast, parent);
-        }
-
-        if parent.is_import(ast) {
-            return true;
-        }
-
-        if parent.is_import_spec(ast) && Some(node) == parent.get_last_child(ast) {
-            return true;
-        }
-
-        // Special case for arrow function
-        if parent.is_arrow_function(ast) {
-            return Some(node) == parent.get_first_child(ast);
-        }
-
-        DECLARATION_PARENTS.contains(&parent.get_token(ast))
     }
 
     // port: Reference#isVarDeclaration
@@ -245,12 +280,18 @@ impl Reference {
 
     /// Rust-only (performance divergence): initializing-declaration check on a bare `NAME` node
     /// without allocating a `Reference`.
+    #[inline]
     pub(crate) fn is_initializing_declaration_node(ast: &Ast, name_node: NodeId) -> bool {
         // VAR and LET are the only types of variable declarations that may not initialize
         // their variables. Catch blocks, named functions, and parameters all do.
         let parent = name_node.get_parent(ast).unwrap();
-        (Self::is_declaration_helper(ast, name_node) && !parent.is_var(ast) && !parent.is_let(ast))
-            || name_node.has_children(ast)
+        if name_node.has_children(ast) {
+            return true;
+        }
+        let parent_token = parent.get_token(ast);
+        parent_token != Token::VAR
+            && parent_token != Token::LET
+            && Self::is_declaration_helper(ast, name_node)
     }
 
     /// For an assignment, variable declaration, or function declaration return the assigned
@@ -297,6 +338,7 @@ impl Reference {
 
     /// Rust-only (performance divergence): lvalue check on a bare `NAME` node without allocating a
     /// `Reference`.
+    #[inline]
     pub(crate) fn is_lvalue_node(ast: &Ast, name_node: NodeId) -> bool {
         let parent = name_node.get_parent(ast).unwrap();
         let parent_type = parent.get_token(ast);
@@ -305,24 +347,36 @@ impl Reference {
                 name_node.has_children(ast)
                     || Self::is_lhs_of_enhanced_for_expression(ast, name_node)
             }
-            Token::DEFAULT_VALUE => parent.get_first_child(ast) == Some(name_node),
+            Token::DEFAULT_VALUE
+            | Token::ASSIGN
+            | Token::ASSIGN_BITOR
+            | Token::ASSIGN_BITXOR
+            | Token::ASSIGN_BITAND
+            | Token::ASSIGN_LSH
+            | Token::ASSIGN_RSH
+            | Token::ASSIGN_URSH
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::ASSIGN_MUL
+            | Token::ASSIGN_EXPONENT
+            | Token::ASSIGN_DIV
+            | Token::ASSIGN_MOD
+            | Token::ASSIGN_OR
+            | Token::ASSIGN_AND
+            | Token::ASSIGN_COALESCE => parent.get_first_child(ast) == Some(name_node),
             Token::INC
             | Token::DEC
             | Token::CATCH
             | Token::ITER_REST
             | Token::OBJECT_REST
             | Token::PARAM_LIST => true,
-            Token::FOR | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
-                NodeUtil::is_enhanced_for(ast, parent)
-                    && parent.get_first_child(ast) == Some(name_node)
+            Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                parent.get_first_child(ast) == Some(name_node)
             }
             Token::ARRAY_PATTERN | Token::STRING_KEY | Token::COMPUTED_PROP => {
                 NodeUtil::is_lhs_by_destructuring(ast, name_node)
             }
-            _ => {
-                NodeUtil::is_assignment_op(ast, parent)
-                    && parent.get_first_child(ast) == Some(name_node)
-            }
+            _ => false,
         }
     }
 

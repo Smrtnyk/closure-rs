@@ -51,7 +51,7 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
 use crate::node_util::NodeUtil;
-use crate::syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache};
+use crate::syntactic_scope_cache::{ChangeMark, DeepFunctionStamp, SyntacticScopeCache};
 use closure_rhino::fast_hash::{IndexMap, LookupMap};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
@@ -108,17 +108,32 @@ pub(crate) struct FreeSites {
     pub(super) absent_names: Box<[NodeId]>,
 }
 
-/// A clean function, kept by its node.
+/// A clean function (or a negative `leaf_screen` result), kept by its node.
 struct CleanSubtree {
     /// The function's full-subtree change stamp (covering nested functions in O(1)).
     stamp: DeepFunctionStamp,
+    /// `Some(free)` for a clean subtree; `None` (`screened_kind == 3`) for a cached negative
+    /// `leaf_screen` result (same 8-byte size via `Arc` niche).
+    free: Option<Arc<FreeSites>>,
     is_declaration: bool,
     is_expression: bool,
     is_arrow: bool,
     /// Whether no jump to a hoisted function declared in the function happened while it was
     /// traversed: its free references are then in the order of a traversal without jumps too.
     jump_free: bool,
-    free: Arc<FreeSites>,
+    /// Rust-only (performance divergence): `0` = recorded by full traversal, `1` = screened by
+    /// `leaf_screen` with zero declared locals (survives flag-only passes unconditionally),
+    /// `2` = screened by `leaf_screen` with declared locals stored out-of-line in
+    /// `CleanSubtreeCache::screened_decls` so `CleanSubtree` stays 24 bytes, `3` = screened
+    /// negative by `leaf_screen` (non-leaf or unclean leaf at this exact `stamp`).
+    screened_kind: u8,
+}
+
+/// Rust-only (performance divergence): outcome of probing `CleanSubtreeCache` for a function.
+pub(super) enum CacheLookup {
+    Clean(Arc<FreeSites>),
+    ScreenedNegative,
+    Miss,
 }
 
 /// How a behavior's kept clean functions are found in the compiler.
@@ -128,82 +143,258 @@ pub type CacheOf = fn(&mut AbstractCompiler) -> &mut CleanSubtreeCache;
 #[derive(Default)]
 pub struct CleanSubtreeCache {
     entries: LookupMap<NodeId, CleanSubtree>,
+    /// Rust-only (performance divergence): 1-bit membership filter indexed by `NodeId::arena_index`
+    /// (~128 KB for a 1M-node AST, L2-resident) so cache misses in `current_if` return in one bit
+    /// test without draining stamps, reading function kind, or probing `entries`.
+    present: Vec<u64>,
+    /// Rust-only (performance divergence): for entries produced by `leaf_screen`, the declared
+    /// locals and their recorded constant-var flags. `leaf_screen` depends only on AST structure,
+    /// function kind, and these constant flags — never on `SIDE_EFFECT_FLAGS`, `JSDOC_INFO`, or
+    /// `Color` — so flag-only passes like `markPureFunctions` do not evict unchanged screened
+    /// leaves when these flags still match.
+    screened_decls: LookupMap<NodeId, Box<[(NodeId, bool)]>>,
+    /// Rust-only (performance divergence): change mark recorded by the last `PrecomputePlan::LeafScreen`
+    /// pass on this cache so subsequent runs query `SyntacticScopeCache::nodes_changed_since` directly
+    /// without losing changed functions to intervening `SitesOnly` passes (e.g. `collapseObjectLiterals`).
+    last_screen_mark: Option<ChangeMark>,
+}
+
+#[inline]
+fn fn_kind_fast(ast: &Ast, fn_node: NodeId) -> (bool, bool, bool) {
+    let is_decl = NodeUtil::is_function_declaration(ast, fn_node);
+    let is_expr = !is_decl && !NodeUtil::is_method_declaration(ast, fn_node);
+    let is_arrow = fn_node.is_arrow_function(ast);
+    (is_decl, is_expr, is_arrow)
 }
 
 impl CleanSubtreeCache {
+    #[inline]
+    pub(super) fn has_entry(&self, fn_node: NodeId) -> bool {
+        let idx = fn_node.arena_index();
+        self.present
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+    }
+
+    #[inline]
+    fn set_present(&mut self, fn_node: NodeId) {
+        let idx = fn_node.arena_index();
+        let word = idx >> 6;
+        if self.present.len() <= word {
+            self.present.resize(word + 1, 0);
+        }
+        self.present[word] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn clear_present(&mut self, fn_node: NodeId) {
+        let idx = fn_node.arena_index();
+        if let Some(w) = self.present.get_mut(idx >> 6) {
+            *w &= !(1u64 << (idx & 63));
+        }
+    }
+
+    #[inline]
+    pub(super) fn last_screen_mark(&self) -> Option<ChangeMark> {
+        self.last_screen_mark
+    }
+
+    #[inline]
+    pub(super) fn set_last_screen_mark(&mut self, mark: ChangeMark) {
+        self.last_screen_mark = Some(mark);
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.present.clear();
+        self.screened_decls.clear();
+        self.last_screen_mark = None;
     }
 
     /// The free references and nested stamps of `fn_node` when it is kept and neither it nor any
     /// function nested in it has changed, nor its kind; a stale entry is dropped.
-    pub(super) fn current(
+    pub(super) fn lookup(
         compiler: &mut AbstractCompiler,
         cache: CacheOf,
         fn_node: NodeId,
-    ) -> Option<Arc<FreeSites>> {
-        Self::current_if(compiler, cache, fn_node, false)
+    ) -> CacheLookup {
+        Self::lookup_if(compiler, cache, fn_node, false)
     }
 
-    /// `current`, for a traversal without jumps to hoisted functions, from the clean functions of
+    /// `lookup`, for a traversal without jumps to hoisted functions, from the clean functions of
     /// a behavior whose traversal makes those jumps: of those recorded without a jump inside.
     pub(super) fn current_jump_free(
         compiler: &mut AbstractCompiler,
         cache: CacheOf,
         fn_node: NodeId,
     ) -> Option<Arc<FreeSites>> {
-        Self::current_if(compiler, cache, fn_node, true)
+        match Self::lookup_if(compiler, cache, fn_node, true) {
+            CacheLookup::Clean(free) => Some(free),
+            CacheLookup::ScreenedNegative | CacheLookup::Miss => None,
+        }
     }
 
-    fn current_if(
+    fn lookup_if(
         compiler: &mut AbstractCompiler,
         cache: CacheOf,
         fn_node: NodeId,
         jump_free: bool,
-    ) -> Option<Arc<FreeSites>> {
-        let entry = cache(compiler).entries.get(&fn_node)?;
-        if jump_free && !entry.jump_free {
-            return None;
+    ) -> CacheLookup {
+        if !cache(compiler).has_entry(fn_node) {
+            return CacheLookup::Miss;
         }
-        let stamp = entry.stamp;
-        let free = entry.free.clone();
-        let kind = (entry.is_declaration, entry.is_expression, entry.is_arrow);
-        // A function added to the subtree since changes the change scope it was added to.
-        let current = SyntacticScopeCache::deep_function_stamp_is_current(compiler, fn_node, stamp)
-            && kind
-                == (
-                    NodeUtil::is_function_declaration(compiler, fn_node),
-                    NodeUtil::is_function_expression(compiler, fn_node),
-                    fn_node.is_arrow_function(compiler),
-                );
-        if current {
-            Some(free)
-        } else {
-            cache(compiler).entries.remove(&fn_node);
-            None
+        // Drain pending changes and read the current stamp/kind once before probing `entries`,
+        // turning the common hit path into a single hash lookup instead of two.
+        let now_stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+        let now_kind = fn_kind_fast(&compiler.ast, fn_node);
+        let (screened_kind, structural_eq_and_kind_ok) = {
+            let Some(entry) = cache(compiler).entries.get(&fn_node) else {
+                return CacheLookup::Miss;
+            };
+            if entry.screened_kind == 3 {
+                let kind_ok =
+                    (entry.is_declaration, entry.is_expression, entry.is_arrow) == now_kind;
+                if entry.stamp == now_stamp && kind_ok {
+                    return CacheLookup::ScreenedNegative;
+                }
+                (3, false)
+            } else {
+                if jump_free && !entry.jump_free {
+                    return CacheLookup::Miss;
+                }
+                let kind_ok =
+                    (entry.is_declaration, entry.is_expression, entry.is_arrow) == now_kind;
+                if entry.stamp == now_stamp && kind_ok {
+                    return CacheLookup::Clean(Arc::clone(
+                        entry.free.as_ref().expect("clean entry has free sites"),
+                    ));
+                }
+                (
+                    entry.screened_kind,
+                    kind_ok && entry.screened_kind != 0 && now_stamp.structural_eq(entry.stamp),
+                )
+            }
+        };
+        if structural_eq_and_kind_ok {
+            if screened_kind == 1 {
+                let Some(entry) = cache(compiler).entries.get_mut(&fn_node) else {
+                    return CacheLookup::Miss;
+                };
+                entry.stamp = now_stamp;
+                return CacheLookup::Clean(Arc::clone(
+                    entry.free.as_ref().expect("clean entry has free sites"),
+                ));
+            }
+            let decls = cache(compiler).screened_decls.remove(&fn_node);
+            if let Some(decls) = decls {
+                let decls_ok = decls.iter().all(|&(decl, was_const)| {
+                    super::leaf_screen::is_decl_constant(&compiler.ast, decl) == was_const
+                });
+                let c = cache(compiler);
+                if decls_ok {
+                    c.screened_decls.insert(fn_node, decls);
+                    let Some(entry) = c.entries.get_mut(&fn_node) else {
+                        return CacheLookup::Miss;
+                    };
+                    entry.stamp = now_stamp;
+                    return CacheLookup::Clean(Arc::clone(
+                        entry.free.as_ref().expect("clean entry has free sites"),
+                    ));
+                }
+                c.entries.remove(&fn_node);
+                c.clear_present(fn_node);
+                return CacheLookup::Miss;
+            }
         }
+        let c = cache(compiler);
+        c.entries.remove(&fn_node);
+        c.clear_present(fn_node);
+        if screened_kind == 2 {
+            c.screened_decls.remove(&fn_node);
+        }
+        CacheLookup::Miss
     }
 }
 
 impl CleanSubtreeCache {
+    /// Rust-only (performance divergence): records that `leaf_screen` rejected `fn_node` at its
+    /// current full-subtree stamp (non-leaf, uncollectible, or unclean leaf) so subsequent passes
+    /// in the same environment skip re-screening it until its subtree or flags change.
+    pub(super) fn keep_screened_negative(
+        compiler: &mut AbstractCompiler,
+        cache: CacheOf,
+        fn_node: NodeId,
+    ) {
+        if *MODE == Mode::Off {
+            return;
+        }
+        let stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+        let (is_declaration, is_expression, is_arrow) = fn_kind_fast(&compiler.ast, fn_node);
+        let entry = CleanSubtree {
+            stamp,
+            free: None,
+            is_declaration,
+            is_expression,
+            is_arrow,
+            jump_free: false,
+            screened_kind: 3,
+        };
+        let c = cache(compiler);
+        c.set_present(fn_node);
+        if let Some(prev) = c.entries.insert(fn_node, entry)
+            && prev.screened_kind == 2
+        {
+            c.screened_decls.remove(&fn_node);
+        }
+    }
+
     /// Keeps the leaf function `fn_node`, which `leaf_screen::screen` found clean with the free
-    /// references `free`, as `finish_frame` keeps a clean leaf a traversal left.
+    /// references `free`, as `finish_frame` keeps a clean leaf a traversal left, and returns the
+    /// stored `Arc<FreeSites>` directly so callers need not re-probe the cache.
     pub(super) fn keep_screened(
         compiler: &mut AbstractCompiler,
         cache: CacheOf,
         fn_node: NodeId,
         free: FreeSites,
-    ) {
+        screened_decls: Box<[(NodeId, bool)]>,
+    ) -> Arc<FreeSites> {
+        let stamp = SyntacticScopeCache::deep_function_stamp(compiler, fn_node);
+        Self::keep_screened_with_stamp(compiler, cache, fn_node, stamp, free, screened_decls)
+    }
+
+    pub(super) fn keep_screened_with_stamp(
+        compiler: &mut AbstractCompiler,
+        cache: CacheOf,
+        fn_node: NodeId,
+        stamp: DeepFunctionStamp,
+        free: FreeSites,
+        screened_decls: Box<[(NodeId, bool)]>,
+    ) -> Arc<FreeSites> {
+        let free = Arc::new(free);
+        let screened_kind = if screened_decls.is_empty() { 1 } else { 2 };
+        let (is_declaration, is_expression, is_arrow) = fn_kind_fast(&compiler.ast, fn_node);
         let entry = CleanSubtree {
-            stamp: SyntacticScopeCache::deep_function_stamp(compiler, fn_node),
-            is_declaration: NodeUtil::is_function_declaration(compiler, fn_node),
-            is_expression: NodeUtil::is_function_expression(compiler, fn_node),
-            is_arrow: fn_node.is_arrow_function(compiler),
+            stamp,
+            free: Some(Arc::clone(&free)),
+            is_declaration,
+            is_expression,
+            is_arrow,
             // No function is declared in a leaf.
             jump_free: true,
-            free: Arc::new(free),
+            screened_kind,
         };
-        cache(compiler).entries.insert(fn_node, entry);
+        let c = cache(compiler);
+        c.set_present(fn_node);
+        if let Some(prev) = c.entries.insert(fn_node, entry)
+            && prev.screened_kind == 2
+            && screened_kind != 2
+        {
+            c.screened_decls.remove(&fn_node);
+        }
+        if screened_kind == 2 {
+            c.screened_decls.insert(fn_node, screened_decls);
+        }
+        free
     }
 }
 
@@ -270,6 +461,29 @@ pub(super) fn count_visible_clean_frames(frames: &[Frame]) -> u32 {
         }
     }
     count
+}
+
+/// Rust-only (performance divergence): maximum scope depth among visible frames that
+/// `note_reference` can write to (`None` when no visible frame can record references). A variable
+/// with `var_depth >= max_depth` is declared inside or at every such frame, so `note_reference`
+/// is a no-op and callers need not materialize exact `BasicBlock`s for it.
+pub(super) fn max_visible_note_frame_depth(frames: &[Frame]) -> Option<i32> {
+    let skip_dirty = *DIRTY_FRAME_SKIP_MODE != Mode::Off;
+    let mut limit = i32::MAX;
+    for frame in frames.iter().rev() {
+        match frame {
+            Frame::Jump(depth) => {
+                limit = limit.min(*depth);
+            }
+            Frame::Function(f) if f.depth <= limit => {
+                if !skip_dirty || f.dirty.is_none() {
+                    return Some(f.depth);
+                }
+            }
+            Frame::Function(_) => {}
+        }
+    }
+    None
 }
 
 /// Notes a reference to a variable declared at `var_depth` in every visible non-dirty frame of a
@@ -416,18 +630,41 @@ pub(super) fn finish_frame(compiler: &mut AbstractCompiler, cache: CacheOf, fram
     let stamp = SyntacticScopeCache::deep_function_stamp(compiler, frame.fn_node);
     match free {
         Some(free) => {
+            let (is_declaration, is_expression, is_arrow) =
+                fn_kind_fast(&compiler.ast, frame.fn_node);
             let entry = CleanSubtree {
                 stamp,
-                is_declaration: NodeUtil::is_function_declaration(compiler, frame.fn_node),
-                is_expression: NodeUtil::is_function_expression(compiler, frame.fn_node),
-                is_arrow: frame.fn_node.is_arrow_function(compiler),
+                free: Some(Arc::new(free)),
+                is_declaration,
+                is_expression,
+                is_arrow,
                 jump_free: !frame.jumped,
-                free: Arc::new(free),
+                screened_kind: 0,
             };
-            cache(compiler).entries.insert(frame.fn_node, entry);
+            let c = cache(compiler);
+            c.set_present(frame.fn_node);
+            if let Some(prev) = c.entries.insert(frame.fn_node, entry)
+                && prev.screened_kind == 2
+            {
+                c.screened_decls.remove(&frame.fn_node);
+            }
         }
         None => {
-            cache(compiler).entries.remove(&frame.fn_node);
+            let c = cache(compiler);
+            // Preserve a still-current `ScreenedNegative` marker when traversal made no edits
+            // inside `frame.fn_node` so subsequent runs do not re-screen the same unclean fn.
+            let keep_negative = c
+                .entries
+                .get(&frame.fn_node)
+                .is_some_and(|prev| prev.screened_kind == 3 && prev.stamp == stamp);
+            if !keep_negative {
+                c.clear_present(frame.fn_node);
+                if let Some(prev) = c.entries.remove(&frame.fn_node)
+                    && prev.screened_kind == 2
+                {
+                    c.screened_decls.remove(&frame.fn_node);
+                }
+            }
         }
     }
 }

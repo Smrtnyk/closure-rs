@@ -71,6 +71,7 @@ use closure_rhino::{
     token::Token,
 };
 use std::{
+    collections::VecDeque,
     num::NonZeroU32,
     sync::{Arc, LazyLock},
 };
@@ -104,7 +105,9 @@ static DECLARATION_STAMPS: LazyLock<bool> =
 
 /// Rust-only (performance divergence): calls `stamp` with every scope root whose scan can see the
 /// change recorded at `n` (to its children, token or string), so that only the scopes of these
-/// roots become stale.
+/// roots become stale. `stamp` returns `true` when the root was newly stamped in this round and
+/// `false` if it was already stamped (in which case every enclosing scope root reachable from it
+/// was already stamped too, so the walk stops immediately).
 ///
 /// A scan (`ScopeScanner`) starts at a scope root and reads the children of statement blocks and
 /// control structures, declarations (`var`, `let`, `const`, `import`, `export`, `catch`) with the
@@ -120,130 +123,129 @@ static DECLARATION_STAMPS: LazyLock<bool> =
 /// function stamps its body. A function or class declaration's name is read by the enclosing scope
 /// too, which is checked on reuse instead (`ScopeId::declared_names_unchanged`) for a function,
 /// whose name is in its own change scope.
-fn stamp_declaration_change(ast: &Ast, n: NodeId, mut stamp: impl FnMut(NodeId)) {
-    fn is_scope_root_kind(token: Token) -> bool {
-        matches!(
-            token,
-            Token::FUNCTION
-                | Token::CLASS
-                | Token::BLOCK
-                | Token::FOR
-                | Token::FOR_IN
-                | Token::FOR_OF
-                | Token::FOR_AWAIT_OF
-                | Token::SWITCH_BODY
-                | Token::MODULE_BODY
-                | Token::SCRIPT
-                | Token::ROOT
-                | Token::MEMBER_FIELD_DEF
-                | Token::COMPUTED_FIELD_DEF
-        )
-    }
-    // Statement blocks, control structures and switch bodies
-    // (`NodeUtil::is_shallow_statement_tree`): the scan reads the token of each child.
-    fn is_statement_list(token: Token) -> bool {
-        matches!(
-            token,
-            Token::ROOT
-                | Token::SCRIPT
-                | Token::BLOCK
-                | Token::MODULE_BODY
-                | Token::SWITCH_BODY
-                | Token::FOR
-                | Token::FOR_IN
-                | Token::FOR_OF
-                | Token::FOR_AWAIT_OF
-                | Token::DO
-                | Token::WHILE
-                | Token::WITH
-                | Token::IF
-                | Token::LABEL
-                | Token::TRY
-                | Token::CATCH
-                | Token::SWITCH
-                | Token::CASE
-                | Token::DEFAULT_CASE
-        )
-    }
-    // Declarations and binding patterns (`NodeUtil::visit_lhs_nodes_in_node`): the scan reads each
-    // child as a target.
-    fn is_declaration_list(token: Token) -> bool {
-        matches!(
-            token,
-            Token::VAR
-                | Token::LET
-                | Token::CONST
-                | Token::IMPORT
-                | Token::IMPORT_SPECS
-                | Token::EXPORT
-                | Token::ARRAY_PATTERN
-                | Token::OBJECT_PATTERN
-                | Token::PARAM_LIST
-        )
-    }
-    fn reads_all_children(token: Token) -> bool {
-        is_statement_list(token) || is_declaration_list(token)
-    }
-    // Whether a scan that reads `parent` reads its child `child`.
-    fn reads_child(ast: &Ast, parent: NodeId, child: NodeId) -> bool {
-        let token = parent.get_token(ast);
-        if reads_all_children(token) {
-            return true;
-        }
-        match token {
-            Token::DESTRUCTURING_LHS
-            | Token::DEFAULT_VALUE
-            | Token::ITER_REST
-            | Token::OBJECT_REST
-            | Token::CAST
-            | Token::CLASS => parent.get_first_child(ast) == Some(child),
-            Token::STRING_KEY | Token::COMPUTED_PROP | Token::IMPORT_SPEC => {
-                parent.get_last_child(ast) == Some(child)
-            }
-            // The name and the parameters; the body is a scope root of its own.
-            Token::FUNCTION => parent.get_last_child(ast) != Some(child),
-            _ => false,
-        }
-    }
-    let token = n.get_token(ast);
-    let reads_into_n = is_scope_root_kind(token)
-        || reads_all_children(token)
-        || matches!(
-            token,
-            Token::NAME
-                | Token::IMPORT_STAR
-                | Token::DESTRUCTURING_LHS
-                | Token::DEFAULT_VALUE
-                | Token::ITER_REST
-                | Token::OBJECT_REST
-                | Token::CAST
-                | Token::STRING_KEY
-                | Token::COMPUTED_PROP
-                | Token::IMPORT_SPEC
-        );
-    if !reads_into_n {
-        return;
-    }
-    if matches!(token, Token::NAME | Token::IMPORT_STAR)
-        && let Some(parent) = n.get_parent(ast)
-    {
-        // A name directly in a statement (an `if` condition, a `for-in` target) declares nothing;
-        // a `catch` declares its first child.
+/// Rust-only (performance divergence): single-byte token classification table for
+/// `stamp_declaration_change`, replacing multi-way `matches!` switches on every changed node and
+/// ancestor with one L1 table lookup.
+const DC_SCOPE_ROOT: u8 = 1 << 0;
+const DC_STMT_LIST: u8 = 1 << 1;
+const DC_DECL_LIST: u8 = 1 << 2;
+const DC_READS_FIRST: u8 = 1 << 3;
+const DC_READS_LAST: u8 = 1 << 4;
+const DC_NAME: u8 = 1 << 5;
+
+const DECL_TOKEN_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    // Scope roots.
+    t[Token::FUNCTION as usize] |= DC_SCOPE_ROOT;
+    t[Token::CLASS as usize] |= DC_SCOPE_ROOT | DC_READS_FIRST;
+    t[Token::BLOCK as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::FOR as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::FOR_IN as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::FOR_OF as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::FOR_AWAIT_OF as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::SWITCH_BODY as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::MODULE_BODY as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::SCRIPT as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::ROOT as usize] |= DC_SCOPE_ROOT | DC_STMT_LIST;
+    t[Token::MEMBER_FIELD_DEF as usize] |= DC_SCOPE_ROOT;
+    t[Token::COMPUTED_FIELD_DEF as usize] |= DC_SCOPE_ROOT;
+
+    // Non-scope-root statement lists (`NodeUtil::is_shallow_statement_tree`).
+    t[Token::DO as usize] |= DC_STMT_LIST;
+    t[Token::WHILE as usize] |= DC_STMT_LIST;
+    t[Token::WITH as usize] |= DC_STMT_LIST;
+    t[Token::IF as usize] |= DC_STMT_LIST;
+    t[Token::LABEL as usize] |= DC_STMT_LIST;
+    t[Token::TRY as usize] |= DC_STMT_LIST;
+    t[Token::CATCH as usize] |= DC_STMT_LIST;
+    t[Token::SWITCH as usize] |= DC_STMT_LIST;
+    t[Token::CASE as usize] |= DC_STMT_LIST;
+    t[Token::DEFAULT_CASE as usize] |= DC_STMT_LIST;
+
+    // Declarations and binding patterns (`NodeUtil::visit_lhs_nodes_in_node`).
+    t[Token::VAR as usize] |= DC_DECL_LIST;
+    t[Token::LET as usize] |= DC_DECL_LIST;
+    t[Token::CONST as usize] |= DC_DECL_LIST;
+    t[Token::IMPORT as usize] |= DC_DECL_LIST;
+    t[Token::IMPORT_SPECS as usize] |= DC_DECL_LIST;
+    t[Token::EXPORT as usize] |= DC_DECL_LIST;
+    t[Token::ARRAY_PATTERN as usize] |= DC_DECL_LIST;
+    t[Token::OBJECT_PATTERN as usize] |= DC_DECL_LIST;
+    t[Token::PARAM_LIST as usize] |= DC_DECL_LIST;
+
+    // Reads first child only.
+    t[Token::DESTRUCTURING_LHS as usize] |= DC_READS_FIRST;
+    t[Token::DEFAULT_VALUE as usize] |= DC_READS_FIRST;
+    t[Token::ITER_REST as usize] |= DC_READS_FIRST;
+    t[Token::OBJECT_REST as usize] |= DC_READS_FIRST;
+    t[Token::CAST as usize] |= DC_READS_FIRST;
+
+    // Reads last child only.
+    t[Token::STRING_KEY as usize] |= DC_READS_LAST;
+    t[Token::COMPUTED_PROP as usize] |= DC_READS_LAST;
+    t[Token::IMPORT_SPEC as usize] |= DC_READS_LAST;
+
+    // Names.
+    t[Token::NAME as usize] |= DC_NAME;
+    t[Token::IMPORT_STAR as usize] |= DC_NAME;
+    t
+};
+
+#[inline(always)]
+fn decl_token_class(token: Token) -> u8 {
+    DECL_TOKEN_CLASS.get(token as usize).copied().unwrap_or(0)
+}
+
+fn stamp_declaration_change_with_token(
+    ast: &Ast,
+    n: NodeId,
+    mut token: Token,
+    mut cls: u8,
+    mut stamp: impl FnMut(NodeId) -> bool,
+) {
+    let mut current = n;
+    if (cls & DC_NAME) != 0 {
+        let Some(parent) = n.get_parent(ast) else {
+            return;
+        };
         let parent_token = parent.get_token(ast);
-        if is_statement_list(parent_token)
-            && (parent_token != Token::CATCH || parent.get_first_child(ast) != Some(n))
-        {
+        let pcls = decl_token_class(parent_token);
+        if pcls == 0 {
             return;
         }
+        let ok = if (pcls & DC_DECL_LIST) != 0 {
+            true
+        } else if parent_token == Token::CATCH {
+            parent.get_first_child(ast) == Some(n)
+        } else if (pcls & DC_STMT_LIST) != 0 {
+            // A name directly in a statement (an `if` condition, a `for-in` target) declares
+            // nothing; only a `catch` declares its first child.
+            false
+        } else if (pcls & DC_READS_FIRST) != 0 {
+            parent.get_first_child(ast) == Some(n)
+        } else if (pcls & DC_READS_LAST) != 0 {
+            parent.get_last_child(ast) == Some(n)
+        } else if parent_token == Token::FUNCTION {
+            // The name and the parameters; the body is a scope root of its own.
+            parent.get_last_child(ast) != Some(n)
+        } else {
+            false
+        };
+        if !ok {
+            return;
+        }
+        current = parent;
+        token = parent_token;
+        cls = pcls;
     }
-    let mut current = n;
     loop {
-        let token = current.get_token(ast);
-        if is_scope_root_kind(token) {
-            stamp(current);
+        if (cls & DC_SCOPE_ROOT) != 0 {
+            if !stamp(current) {
+                return;
+            }
             if token == Token::FUNCTION {
                 if let Some(body) = current.get_last_child(ast) {
-                    stamp(body);
+                    let _ = stamp(body);
                 }
                 // Above lies another change scope.
                 return;
@@ -252,10 +254,25 @@ fn stamp_declaration_change(ast: &Ast, n: NodeId, mut stamp: impl FnMut(NodeId))
         let Some(parent) = current.get_parent(ast) else {
             return;
         };
-        if !reads_child(ast, parent, current) {
+        let parent_token = parent.get_token(ast);
+        let pcls = decl_token_class(parent_token);
+        let reads = if (pcls & (DC_STMT_LIST | DC_DECL_LIST)) != 0 {
+            true
+        } else if (pcls & DC_READS_FIRST) != 0 {
+            parent.get_first_child(ast) == Some(current)
+        } else if (pcls & DC_READS_LAST) != 0 {
+            parent.get_last_child(ast) == Some(current)
+        } else if parent_token == Token::FUNCTION {
+            parent.get_last_child(ast) != Some(current)
+        } else {
+            false
+        };
+        if !reads {
             return;
         }
         current = parent;
+        token = parent_token;
+        cls = pcls;
     }
 }
 
@@ -404,9 +421,10 @@ pub(crate) enum ScriptDeclaration {
 
 /// Rust-only (performance divergence): the deep change stamps of a node and its whole subtree,
 /// including any functions nested inside it (`SyntacticScopeCache::deep_function_stamp`).
-/// Maintained in O(1) per lookup by propagating `deep_stamps` and `deep_flag_stamps` up ancestor
-/// links in `record_changes` (stopping when an ancestor already carries the current round).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Maintained in O(1) per lookup in a dense node column by propagating `structural` and `flags`
+/// up ancestor links in `record_changes` (stopping when an ancestor already carries the current
+/// round).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeepFunctionStamp {
     structural: u32,
     flags: u32,
@@ -420,58 +438,80 @@ impl DeepFunctionStamp {
     }
 }
 
-/// Rust-only (performance divergence): the changed nodes `record_changes` drained since the first
-/// `change_mark`, while they are few, so that `nodes_changed_since` need not scan the stamps of the
-/// whole arena. Once longer than `CHANGE_LOG_CAP` it is dropped for good.
+/// Rust-only (performance divergence): rolling log of stamped change-scope roots (`FUNCTION`,
+/// `SCRIPT`, `ROOT`, or parentless nodes) by round, so `nodes_changed_since` answers recent
+/// queries in O(log N + changed roots) instead of scanning the entire node arena.
+const ROOT_LOG_CAP: usize = 1 << 18;
+
 #[derive(Default)]
-struct ChangeLog {
-    active: bool,
-    dropped: bool,
-    structural: LogBlocks,
-    flags: LogBlocks,
+struct RootLogStream {
+    entries: VecDeque<(u32, NodeId)>,
+    /// All rounds strictly greater than `min_round` are completely present in `entries`.
+    min_round: u32,
 }
 
-const CHANGE_LOG_CAP: usize = 1 << 16;
-
-/// Nodes in order, in blocks of `LOG_BLOCK`, so that no allocation is large (the allocator would
-/// keep the pages of a large one).
-#[derive(Default)]
-struct LogBlocks {
-    blocks: Vec<Vec<NodeId>>,
-    len: usize,
-}
-
-const LOG_BLOCK: usize = 4096;
-
-impl LogBlocks {
-    fn extend(&mut self, mut nodes: &[NodeId]) {
-        self.len += nodes.len();
-        while !nodes.is_empty() {
-            if self
-                .blocks
-                .last()
-                .is_none_or(|block| block.len() == LOG_BLOCK)
-            {
-                self.blocks.push(Vec::with_capacity(LOG_BLOCK));
-            }
-            let block = self.blocks.last_mut().expect("a block");
-            let taken = (LOG_BLOCK - block.len()).min(nodes.len());
-            block.extend_from_slice(&nodes[..taken]);
-            nodes = &nodes[taken..];
+impl RootLogStream {
+    #[inline]
+    fn push(&mut self, round: u32, node: NodeId) {
+        if self.entries.len() >= ROOT_LOG_CAP {
+            self.trim_oldest();
         }
+        self.entries.push_back((round, node));
     }
 
-    fn since(&self, start: usize) -> Vec<NodeId> {
-        let mut nodes = Vec::with_capacity(self.len - start);
-        for (i, block) in self.blocks.iter().enumerate().skip(start / LOG_BLOCK) {
-            let from = if i == start / LOG_BLOCK {
-                start % LOG_BLOCK
-            } else {
-                0
-            };
-            nodes.extend_from_slice(&block[from..]);
+    #[cold]
+    #[inline(never)]
+    fn trim_oldest(&mut self) {
+        let target = ROOT_LOG_CAP / 2;
+        let mut dropped_round = self.min_round;
+        while self.entries.len() > target
+            && let Some((r, _)) = self.entries.pop_front()
+        {
+            dropped_round = r;
         }
-        nodes
+        while let Some(&(r, _)) = self.entries.front() {
+            if r != dropped_round {
+                break;
+            }
+            self.entries.pop_front();
+        }
+        self.min_round = dropped_round;
+    }
+
+    fn clear_at(&mut self, round: u32) {
+        self.entries.clear();
+        self.min_round = round;
+    }
+
+    fn since(&self, round: u32) -> Option<Vec<NodeId>> {
+        if round < self.min_round {
+            return None;
+        }
+        let pos = self.entries.partition_point(|&(r, _)| r <= round);
+        let len = self.entries.len() - pos;
+        let mut out = Vec::with_capacity(len);
+        let (front, back) = self.entries.as_slices();
+        if pos < front.len() {
+            out.extend(front[pos..].iter().map(|&(_, n)| n));
+            out.extend(back.iter().map(|&(_, n)| n));
+        } else {
+            out.extend(back[pos - front.len()..].iter().map(|&(_, n)| n));
+        }
+        Some(out)
+    }
+}
+
+#[derive(Default)]
+struct RootChangeLog {
+    active: bool,
+    structural: RootLogStream,
+    flags: RootLogStream,
+}
+
+impl RootChangeLog {
+    fn clear_at(&mut self, structural_round: u32, flag_round: u32) {
+        self.structural.clear_at(structural_round);
+        self.flags.clear_at(flag_round);
     }
 }
 
@@ -480,12 +520,19 @@ impl LogBlocks {
 pub(crate) struct ChangeMark {
     /// `change_rounds` at the mark.
     pub(crate) rounds: (u32, u32, u32),
-    /// The lengths of the `ChangeLog` at the mark, if it was kept.
-    logged: Option<(usize, usize)>,
 }
 
 /// The most changed functions `SyntacticScopeCache` lists between two `take_changed_functions`.
 const MAX_CHANGED_FUNCTIONS: usize = 1 << 18;
+
+/// Rust-only (performance divergence): paired change-scope (`shallow`) and full-subtree (`deep`)
+/// stamps for one node stored adjacent in one 8-byte slot so `record_changes` updates both with a
+/// single cache-line access instead of scattering writes across two separate arena-sized vectors.
+#[derive(Clone, Copy, Default)]
+struct NodeStamp {
+    shallow: u32,
+    deep: u32,
+}
 
 /// The scopes kept for reuse.
 #[derive(Default)]
@@ -493,14 +540,9 @@ pub(crate) struct SyntacticScopeCache {
     /// The declarations of the top level of each script that a global scope was scanned from,
     /// with the `scan_round` of that scan.
     script_declarations: IndexMap<NodeId, (u32, Arc<[ScriptDeclaration]>)>,
-    /// Per node: the last round of `record_changes` that walked through it, or for a FUNCTION or
-    /// SCRIPT, that found a change in its change scope.
-    stamps: Vec<u32>,
-    /// Rust-only (performance divergence): sparse map for strict ancestors above a changed
-    /// FUNCTION/SCRIPT boundary, storing the last structural round in which a nested change scope
-    /// below them changed. Combined with `stamps` via `max`, this gives O(1) full-subtree stamps
-    /// without a dense per-node column.
-    nested_stamps: LookupMap<NodeId, u32>,
+    /// Per node: the last structural `record_changes` round in its change scope (`shallow`) and
+    /// anywhere in its full subtree including nested change scopes (`deep`).
+    stamps: Vec<NodeStamp>,
     /// The number of `record_changes` rounds that found changed nodes.
     round: u32,
     /// Rust-only (performance divergence): per scope root, the last round of `record_changes` that
@@ -508,17 +550,15 @@ pub(crate) struct SyntacticScopeCache {
     declaration_stamps: Vec<u32>,
     /// Rust-only (performance divergence): per node, the last round of `record_changes` that found
     /// an in-place change to `JSDOC_INFO`, `SIDE_EFFECT_FLAGS`, `IS_CONSTANT_NAME`, or
-    /// `CONSTANT_VAR_FLAGS` in its change scope.
-    flag_stamps: Vec<u32>,
-    /// Rust-only (performance divergence): sparse flag-round counterpart of `nested_stamps`.
-    nested_flag_stamps: LookupMap<NodeId, u32>,
+    /// `CONSTANT_VAR_FLAGS` in its change scope (`shallow`) and full subtree (`deep`).
+    flag_stamps: Vec<NodeStamp>,
     /// The number of `record_changes` rounds that found flag-changed nodes.
     flag_round: u32,
     /// Rust-only (performance divergence): how often `record_changes` dropped the kept analyses
     /// for a change log that was not continuous (`change_rounds`).
     resets: u32,
-    /// Rust-only (performance divergence): see `ChangeLog`.
-    change_log: ChangeLog,
+    /// Rust-only (performance divergence): rolling log of stamped change-scope roots.
+    root_log: RootChangeLog,
     cursor: AstChangeCursor,
     /// Rust-only (performance divergence): the functions whose change scope a `record_changes`
     /// round stamped since `take_changed_functions` last ran, once per round; `None` when the list
@@ -537,6 +577,10 @@ pub(crate) struct SyntacticScopeCache {
     /// Rust-only (performance divergence): for each kept scope rooted at a ROOT node, the
     /// declarations made for each of its scripts (`None` when not recorded), in script order.
     global_declarations: IndexMap<ScopeId, GlobalDeclarations>,
+    /// Rust-only (performance divergence): for kept non-global scopes with `declares_functions`,
+    /// only the `(name_node, name)` pairs belonging to `Token::FUNCTION` declarations so `reuse`
+    /// verifies them in O(num_fn_decls) instead of scanning every variable in `scope.vars`.
+    fn_decl_names: LookupMap<ScopeId, Box<[(NodeId, JsString)]>>,
 }
 
 /// The declarations made for the scripts of a global scope, in script order.
@@ -576,12 +620,12 @@ impl SyntacticScopeCache {
             cache.entries.clear();
             cache.global_scripts.clear();
             cache.global_declarations.clear();
+            cache.fn_decl_names.clear();
             cache.script_declarations.clear();
             cache.stamps.clear();
-            cache.nested_stamps.clear();
             cache.declaration_stamps.clear();
             cache.flag_stamps.clear();
-            cache.nested_flag_stamps.clear();
+            cache.root_log.clear_at(cache.round, cache.flag_round);
             cache.changed_functions = None;
             changed_flags.clear();
             compiler.function_reference_sites = Default::default();
@@ -596,71 +640,96 @@ impl SyntacticScopeCache {
             compiler.fsiv_unit_cache = Default::default();
             compiler.syntactic_scope_cache.resets += 1;
         }
-        let log = &mut compiler.syntactic_scope_cache.change_log;
-        if log.active {
-            if log.structural.len + log.flags.len + changed.len() + changed_flags.len()
-                > CHANGE_LOG_CAP
-            {
-                *log = ChangeLog {
-                    dropped: true,
-                    ..ChangeLog::default()
-                };
-            } else {
-                log.structural.extend(&changed);
-                log.flags.extend(&changed_flags);
-            }
-        }
         if !changed.is_empty() {
+            let ast = &compiler.ast;
+            let needed = ast.node_count() as usize;
             let cache = &mut compiler.syntactic_scope_cache;
+            if cache.stamps.len() < needed {
+                ast.grow_node_column(&mut cache.stamps, needed - 1, NodeStamp::default());
+            }
+            let decl_enabled = *DECLARATION_STAMPS;
+            if decl_enabled && cache.declaration_stamps.len() < needed {
+                ast.grow_node_column(&mut cache.declaration_stamps, needed - 1, 0);
+            }
             cache.round += 1;
             let round = cache.round;
+            let log_active = cache.root_log.active;
+            let stamps = cache.stamps.as_mut_slice();
+            let decl_stamps = cache.declaration_stamps.as_mut_slice();
+            let mut prev = None;
             for &n in &changed {
+                if prev == Some(n) {
+                    continue;
+                }
+                prev = Some(n);
+                let first_token = n.get_token(ast);
                 let mut node = Some(n);
+                let mut is_first = true;
                 while let Some(current) = node {
-                    let index = current.arena_index();
-                    if cache.stamps.len() <= index {
-                        compiler.ast.grow_node_column(&mut cache.stamps, index, 0);
-                    }
-                    if cache.stamps[index] == round {
+                    let slot = &mut stamps[current.arena_index()];
+                    if slot.shallow == round {
                         break;
                     }
-                    cache.stamps[index] = round;
-                    if current.is_function(&compiler.ast) {
+                    slot.shallow = round;
+                    slot.deep = round;
+                    let token = if is_first {
+                        is_first = false;
+                        first_token
+                    } else {
+                        current.get_token(ast)
+                    };
+                    if token == Token::FUNCTION {
                         if let Some(functions) = &mut cache.changed_functions {
                             functions.push(current);
                         }
-                        let mut anc = current.get_parent(&compiler.ast);
+                        if log_active {
+                            cache.root_log.structural.push(round, current);
+                        }
+                        let mut anc = current.get_parent(ast);
                         while let Some(a) = anc {
-                            if cache.nested_stamps.insert(a, round) == Some(round) {
+                            let aslot = &mut stamps[a.arena_index()];
+                            if aslot.deep == round {
                                 break;
                             }
-                            anc = a.get_parent(&compiler.ast);
+                            aslot.deep = round;
+                            anc = a.get_parent(ast);
                         }
                         break;
                     }
-                    if current.is_script(&compiler.ast) {
-                        let mut anc = current.get_parent(&compiler.ast);
+                    if token == Token::SCRIPT {
+                        if log_active {
+                            cache.root_log.structural.push(round, current);
+                        }
+                        let mut anc = current.get_parent(ast);
                         while let Some(a) = anc {
-                            if cache.nested_stamps.insert(a, round) == Some(round) {
+                            let aslot = &mut stamps[a.arena_index()];
+                            if aslot.deep == round {
                                 break;
                             }
-                            anc = a.get_parent(&compiler.ast);
+                            aslot.deep = round;
+                            anc = a.get_parent(ast);
                         }
                         break;
                     }
-                    node = current.get_parent(&compiler.ast);
+                    let parent = current.get_parent(ast);
+                    if log_active && (token == Token::ROOT || parent.is_none()) {
+                        cache.root_log.structural.push(round, current);
+                    }
+                    node = parent;
                 }
-            }
-            if *DECLARATION_STAMPS {
-                let stamps = &mut cache.declaration_stamps;
-                for &n in &changed {
-                    stamp_declaration_change(&compiler.ast, n, |root| {
-                        let index = root.arena_index();
-                        if stamps.len() <= index {
-                            compiler.ast.grow_node_column(stamps, index, 0);
-                        }
-                        stamps[index] = round;
-                    });
+                if decl_enabled {
+                    let cls = decl_token_class(first_token);
+                    if cls != 0 {
+                        stamp_declaration_change_with_token(ast, n, first_token, cls, |root| {
+                            let slot = &mut decl_stamps[root.arena_index()];
+                            if *slot == round {
+                                false
+                            } else {
+                                *slot = round;
+                                true
+                            }
+                        });
+                    }
                 }
             }
             if cache
@@ -673,33 +742,51 @@ impl SyntacticScopeCache {
             changed.clear();
         }
         if !changed_flags.is_empty() {
+            let ast = &compiler.ast;
+            let needed = ast.node_count() as usize;
             let cache = &mut compiler.syntactic_scope_cache;
+            if cache.flag_stamps.len() < needed {
+                ast.grow_node_column(&mut cache.flag_stamps, needed - 1, NodeStamp::default());
+            }
             cache.flag_round += 1;
             let round = cache.flag_round;
+            let log_active = cache.root_log.active;
+            let flag_stamps = cache.flag_stamps.as_mut_slice();
+            let mut prev = None;
             for &n in &changed_flags {
+                if prev == Some(n) {
+                    continue;
+                }
+                prev = Some(n);
                 let mut node = Some(n);
                 while let Some(current) = node {
-                    let index = current.arena_index();
-                    if cache.flag_stamps.len() <= index {
-                        compiler
-                            .ast
-                            .grow_node_column(&mut cache.flag_stamps, index, 0);
-                    }
-                    if cache.flag_stamps[index] == round {
+                    let slot = &mut flag_stamps[current.arena_index()];
+                    if slot.shallow == round {
                         break;
                     }
-                    cache.flag_stamps[index] = round;
-                    if current.is_function(&compiler.ast) || current.is_script(&compiler.ast) {
-                        let mut anc = current.get_parent(&compiler.ast);
+                    slot.shallow = round;
+                    slot.deep = round;
+                    let token = current.get_token(ast);
+                    if token == Token::FUNCTION || token == Token::SCRIPT {
+                        if log_active {
+                            cache.root_log.flags.push(round, current);
+                        }
+                        let mut anc = current.get_parent(ast);
                         while let Some(a) = anc {
-                            if cache.nested_flag_stamps.insert(a, round) == Some(round) {
+                            let aslot = &mut flag_stamps[a.arena_index()];
+                            if aslot.deep == round {
                                 break;
                             }
-                            anc = a.get_parent(&compiler.ast);
+                            aslot.deep = round;
+                            anc = a.get_parent(ast);
                         }
                         break;
                     }
-                    node = current.get_parent(&compiler.ast);
+                    let parent = current.get_parent(ast);
+                    if log_active && (token == Token::ROOT || parent.is_none()) {
+                        cache.root_log.flags.push(round, current);
+                    }
+                    node = parent;
                 }
             }
             changed_flags.clear();
@@ -712,7 +799,7 @@ impl SyntacticScopeCache {
     fn changed_since(&self, change_root: NodeId, round: u32) -> bool {
         self.stamps
             .get(change_root.arena_index())
-            .is_some_and(|stamp| *stamp >= round)
+            .is_some_and(|stamp| stamp.shallow >= round)
     }
 
     /// Whether the scope rooted at `root` in the change scope rooted at `change_root` may have
@@ -785,8 +872,8 @@ impl SyntacticScopeCache {
     fn recorded_unchanged_since(cache: &Self, n: NodeId, clock: (u32, u32, u32)) -> bool {
         let idx = n.arena_index();
         cache.resets == clock.2
-            && cache.stamps.get(idx).copied().unwrap_or(0) <= clock.0
-            && cache.flag_stamps.get(idx).copied().unwrap_or(0) <= clock.1
+            && cache.stamps.get(idx).map_or(0, |s| s.shallow) <= clock.0
+            && cache.flag_stamps.get(idx).map_or(0, |s| s.shallow) <= clock.1
     }
 
     /// Reads the recorded stamp of `root` after `subtree_stamp` has already drained pending
@@ -797,8 +884,7 @@ impl SyntacticScopeCache {
             .syntactic_scope_cache
             .stamps
             .get(root.arena_index())
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |s| s.shallow)
     }
 
     /// Rust-only (performance divergence): `(structural_stamp, flag_stamp)` for `root`'s change
@@ -813,8 +899,8 @@ impl SyntacticScopeCache {
         let cache = &compiler.syntactic_scope_cache;
         let idx = root.arena_index();
         (
-            cache.stamps.get(idx).copied().unwrap_or(0),
-            cache.flag_stamps.get(idx).copied().unwrap_or(0),
+            cache.stamps.get(idx).map_or(0, |s| s.shallow),
+            cache.flag_stamps.get(idx).map_or(0, |s| s.shallow),
         )
     }
 
@@ -841,24 +927,23 @@ impl SyntacticScopeCache {
         Self::deep_function_stamp(compiler, root) == stamp
     }
 
+    /// Rust-only (performance divergence): whether `CLOSURE_RS_SCOPE_CACHE=verify` is active.
+    #[inline]
+    pub(crate) fn is_verifying() -> bool {
+        *MODE == Mode::Verify
+    }
+
+    #[inline]
+    pub(crate) fn recorded_subtree_stamp(&self, root: NodeId) -> u32 {
+        self.stamps.get(root.arena_index()).map_or(0, |s| s.shallow)
+    }
+
     #[inline]
     pub(crate) fn recorded_deep_stamp(&self, root: NodeId) -> DeepFunctionStamp {
         let idx = root.arena_index();
-        let own_s = self.stamps.get(idx).copied().unwrap_or(0);
-        let nested_s = if self.nested_stamps.is_empty() {
-            0
-        } else {
-            self.nested_stamps.get(&root).copied().unwrap_or(0)
-        };
-        let own_f = self.flag_stamps.get(idx).copied().unwrap_or(0);
-        let nested_f = if self.nested_flag_stamps.is_empty() {
-            0
-        } else {
-            self.nested_flag_stamps.get(&root).copied().unwrap_or(0)
-        };
         DeepFunctionStamp {
-            structural: own_s.max(nested_s),
-            flags: own_f.max(nested_f),
+            structural: self.stamps.get(idx).map_or(0, |s| s.deep),
+            flags: self.flag_stamps.get(idx).map_or(0, |s| s.deep),
         }
     }
 
@@ -879,8 +964,8 @@ impl SyntacticScopeCache {
     fn recorded_stamp_with_flags(&self, root: NodeId) -> (u32, u32) {
         let idx = root.arena_index();
         (
-            self.stamps.get(idx).copied().unwrap_or(0),
-            self.flag_stamps.get(idx).copied().unwrap_or(0),
+            self.stamps.get(idx).map_or(0, |s| s.shallow),
+            self.flag_stamps.get(idx).map_or(0, |s| s.shallow),
         )
     }
 
@@ -912,23 +997,21 @@ impl SyntacticScopeCache {
     /// `nodes_changed_since`.
     pub(crate) fn change_mark(compiler: &mut AbstractCompiler) -> ChangeMark {
         let rounds = Self::change_rounds(compiler);
-        let log = &mut compiler.syntactic_scope_cache.change_log;
-        if !log.active && !log.dropped {
+        let log = &mut compiler.syntactic_scope_cache.root_log;
+        if !log.active {
             log.active = true;
+            log.clear_at(rounds.0, rounds.1);
         }
-        ChangeMark {
-            rounds,
-            logged: log.active.then_some((log.structural.len, log.flags.len)),
-        }
+        ChangeMark { rounds }
     }
 
     /// Rust-only (performance divergence): nodes from which every structural change (or with
     /// `flags`, every in-place flag change) made since `mark` is found by walking up the tree: a change below a
-    /// node `root` puts a node that is `root` or below it among them. These are the changed nodes
-    /// themselves while the `ChangeLog` holds them (for a removed node also its former parent,
-    /// which changed), otherwise the nodes a round since stamped that are SCRIPT, FUNCTION or ROOT
-    /// nodes or have no parent (a stamped node's ancestors up to its change scope root are stamped
-    /// too). None when the kept analyses were dropped since.
+    /// node `root` puts a node that is `root` or below it among them. These are the nodes a round
+    /// since stamped that are SCRIPT, FUNCTION or ROOT nodes or have no parent (a stamped node's
+    /// ancestors up to its change scope root are stamped too), answered from the rolling
+    /// `RootChangeLog` when `mark` is within its window and by scanning `stamps` otherwise. None
+    /// when the kept analyses were dropped since.
     pub(crate) fn nodes_changed_since(
         compiler: &mut AbstractCompiler,
         mark: &ChangeMark,
@@ -940,31 +1023,27 @@ impl SyntacticScopeCache {
             return None;
         }
         let cache = &compiler.syntactic_scope_cache;
-        if let Some((structural_start, flags_start)) = mark.logged
-            && cache.change_log.active
-        {
-            return Some(if flags {
-                cache.change_log.flags.since(flags_start)
-            } else {
-                cache.change_log.structural.since(structural_start)
-            });
-        }
-        let (stamps, round, now_round) = if flags {
-            (&cache.flag_stamps, rounds.1, now.1)
+        let (stamps, round, now_round, stream) = if flags {
+            (&cache.flag_stamps, rounds.1, now.1, &cache.root_log.flags)
         } else {
-            (&cache.stamps, rounds.0, now.0)
+            (&cache.stamps, rounds.0, now.0, &cache.root_log.structural)
         };
-        let mut nodes = Vec::new();
         if now_round == round {
-            return Some(nodes);
+            return Some(Vec::new());
         }
+        if cache.root_log.active
+            && let Some(logged) = stream.since(round)
+        {
+            return Some(logged);
+        }
+        let mut nodes = Vec::new();
         let ast = &compiler.ast;
         // Most of the arena is unchanged: blocks without a later stamp are passed over at once.
         const BLOCK: usize = 64;
         for (block, chunk) in stamps.chunks(BLOCK).enumerate() {
             if chunk
                 .iter()
-                .copied()
+                .map(|s| s.shallow)
                 .max()
                 .is_some_and(|stamp| stamp > round)
             {
@@ -972,7 +1051,7 @@ impl SyntacticScopeCache {
                     chunk
                         .iter()
                         .enumerate()
-                        .filter(|&(_, &stamp)| stamp > round)
+                        .filter(|&(_, s)| s.shallow > round)
                         .map(|(i, _)| NodeId::from_arena_index(block * BLOCK + i))
                         .filter(|n| {
                             n.is_script(ast)
@@ -1028,7 +1107,17 @@ impl SyntacticScopeCache {
             }
             (None, None) => true,
         };
-        if changed || (entry.declares_functions && !scope.declared_names_unchanged(compiler)) {
+        let fn_names_ok = if !entry.declares_functions {
+            true
+        } else if let Some(fn_decls) = cache.fn_decl_names.get(&scope) {
+            let ast = &compiler.ast;
+            fn_decls.iter().all(|(node, name)| {
+                node.get_parent(ast).is_some() && node.get_string_ref(ast) == name
+            })
+        } else {
+            scope.declared_names_unchanged(compiler)
+        };
+        if changed || !fn_names_ok {
             return None;
         }
         let current_parent = scope.get_parent(compiler);
@@ -1069,6 +1158,17 @@ impl SyntacticScopeCache {
         redeclared: bool,
         script_lists: Vec<Option<Arc<[ScriptDeclaration]>>>,
     ) {
+        let is_global_root = context.scripts.is_some();
+        let fn_decls = if is_global_root {
+            Vec::new()
+        } else {
+            scope.declared_function_names(compiler)
+        };
+        let declares_functions = if is_global_root {
+            scope.declares_functions(compiler)
+        } else {
+            !fn_decls.is_empty()
+        };
         let context_tag = compiler.syntactic_scope_cache.round.wrapping_add(1);
         let entry = Entry {
             scanned_at,
@@ -1077,7 +1177,7 @@ impl SyntacticScopeCache {
             script: context.script,
             change_root: context.change_root,
             kind: context.kind,
-            declares_functions: scope.declares_functions(compiler),
+            declares_functions,
             redeclared,
         };
         let cache = &mut compiler.syntactic_scope_cache;
@@ -1093,6 +1193,11 @@ impl SyntacticScopeCache {
             cache.entries.resize(scope.index() + 1, Entry::default());
         }
         cache.entries[scope.index()] = entry;
+        if !fn_decls.is_empty() {
+            cache
+                .fn_decl_names
+                .insert(scope, fn_decls.into_boxed_slice());
+        }
         if let Some(scripts) = context.scripts {
             // One list per script, unless a script was not scanned through `scan_script`.
             if script_lists.len() == scripts.len() {
@@ -1106,6 +1211,7 @@ impl SyntacticScopeCache {
             let previous = ScopeId(previous);
             cache.global_scripts.swap_remove(&previous);
             cache.global_declarations.swap_remove(&previous);
+            cache.fn_decl_names.remove(&previous);
             previous.set_kept(compiler, false);
         }
         scope.set_kept(compiler, true);
@@ -1123,6 +1229,7 @@ impl SyntacticScopeCache {
         }
         cache.global_scripts.swap_remove(&scope);
         cache.global_declarations.swap_remove(&scope);
+        cache.fn_decl_names.remove(&scope);
         scope.set_kept(compiler, false);
     }
 
@@ -1583,7 +1690,14 @@ mod tests {
 
     fn stamped(ast: &Ast, n: NodeId) -> Vec<NodeId> {
         let mut roots = Vec::new();
-        stamp_declaration_change(ast, n, |root| roots.push(root));
+        let token = n.get_token(ast);
+        let cls = decl_token_class(token);
+        if cls != 0 {
+            stamp_declaration_change_with_token(ast, n, token, cls, |root| {
+                roots.push(root);
+                true
+            });
+        }
         roots
     }
 
