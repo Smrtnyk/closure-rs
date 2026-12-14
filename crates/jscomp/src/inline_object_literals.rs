@@ -360,8 +360,11 @@ impl CandidateNames {
                     if n == scope_root || n.is_script(ast) || n.is_root(ast) {
                         break;
                     }
+                    // Note: `Token::CATCH` is NOT a scope root in Closure's AST; its inner body
+                    // `BLOCK` has `creates_block_scope == false`, and `CATCH`'s parent `BLOCK`
+                    // (the second child of `TRY`) is the block scope root for both the catch
+                    // parameter and any `let`/`const` declarations in the catch body.
                     if NodeUtil::creates_block_scope(ast, n)
-                        || n.is_catch(ast)
                         || n.is_module_body(ast)
                         || n.is_function(ast)
                     {
@@ -380,7 +383,7 @@ impl CandidateNames {
                     if n == scope_root || n.is_script(ast) || n.is_root(ast) {
                         break;
                     }
-                    if NodeUtil::creates_scope(ast, n) || n.is_catch(ast) {
+                    if NodeUtil::creates_scope(ast, n) {
                         scope_candidate_vars
                             .entry(n)
                             .or_default()
@@ -2595,6 +2598,19 @@ impl Behavior for InliningBehavior {
             return true;
         };
         let name = node.get_string_ref(ast);
+        if *SCOPED_SKIP_MODE != ScopedSkipMode::On {
+            if names.assigned_objects.contains(name) {
+                return true;
+            }
+            if self.active_hoisted_counts.contains_key(name) {
+                return true;
+            }
+            if !self.order_free && names.global_hoisted_names.contains(name) {
+                return true;
+            }
+            return name.as_units().first() == Some(&(b'J' as u16))
+                && CandidateNames::generated(name);
+        }
         if self.active_var_counts.contains_key(name) {
             return true;
         }
@@ -2623,13 +2639,18 @@ impl Behavior for InliningBehavior {
             let name = var.get_name(compiler);
             let is_generated =
                 name.as_units().first() == Some(&(b'J' as u16)) && CandidateNames::generated(&name);
-            if !is_generated
-                && !names
-                    .scope_candidate_vars
-                    .get(&scope_root)
-                    .is_some_and(|set| set.contains(&name))
-            {
-                return false;
+            if !is_generated {
+                let keep = if *SCOPED_SKIP_MODE == ScopedSkipMode::On {
+                    names
+                        .scope_candidate_vars
+                        .get(&scope_root)
+                        .is_some_and(|set| set.contains(&name))
+                } else {
+                    names.assigned_objects.contains(&name)
+                };
+                if !keep {
+                    return false;
+                }
             }
         }
         self.referenced_scopes.insert(scope_root);
@@ -2659,6 +2680,32 @@ impl Behavior for InliningBehavior {
                 };
 
                 if self.is_inlinable_object(compiler, reference_info) {
+                    if *SCOPED_SKIP_MODE == ScopedSkipMode::Verify
+                        && let Some(names) = &self.candidates
+                    {
+                        let v_name = v.get_name(compiler);
+                        let is_generated = v_name.as_units().first() == Some(&(b'J' as u16))
+                            && CandidateNames::generated(&v_name);
+                        if !is_generated {
+                            assert!(
+                                names
+                                    .scope_candidate_vars
+                                    .get(&scope_root)
+                                    .is_some_and(|set| set.contains(&v_name)),
+                                "CLOSURE_RS_IOL_SCOPED_SKIP=verify: variable {} of scope {} split \
+                                 without being recorded in scope_candidate_vars",
+                                v_name.to_string_lossy(),
+                                scope_root.to_string(compiler)
+                            );
+                            assert!(
+                                self.active_var_counts.contains_key(&v_name),
+                                "CLOSURE_RS_IOL_SCOPED_SKIP=verify: variable {} of scope {} split \
+                                 without being tracked in active_var_counts",
+                                v_name.to_string_lossy(),
+                                scope_root.to_string(compiler)
+                            );
+                        }
+                    }
                     if *NESTED_CLEAN_MODE == NestedCleanMode::Verify
                         && let Some(names) = &self.candidates
                     {
@@ -3534,5 +3581,99 @@ mod candidate_tests {
             }
             _ => panic!("expected Narrowed reachability for var-init forward ref"),
         }
+    }
+
+    #[test]
+    fn splits_object_literals_in_all_block_and_catch_scopes() {
+        // `catch` block with `const`, `let` declaration, `let` deferred assignment, nested
+        // closure capturing `const` in `catch`, and `var` inside `catch` inside a function.
+        let catch_const = run_iol_with_ids(
+            "try { 0; } catch (err) { const o = {a: 1, b: err <<= 0}; use(o.a); }",
+        );
+        assert!(
+            catch_const.contains("JSCompiler_object_inline_a_0")
+                && !catch_const.contains("const o="),
+            "expected catch const object literal to split: {catch_const}"
+        );
+
+        let catch_let =
+            run_iol_with_ids("try { 0; } catch (err) { let o = {a: 1, b: 2}; use(o.a, o.b); }");
+        assert!(
+            catch_let.contains("JSCompiler_object_inline_a_0")
+                && catch_let.contains("JSCompiler_object_inline_b_1"),
+            "expected catch let object literal to split: {catch_let}"
+        );
+
+        let catch_inner_let_assign = run_iol_with_ids(
+            "try { 0; } catch (err) { { let o; o = {a: 1, b: 2}; use(o.a, o.b); } }",
+        );
+        assert!(
+            catch_inner_let_assign.contains("JSCompiler_object_inline_a_0")
+                && catch_inner_let_assign.contains("JSCompiler_object_inline_b_1"),
+            "expected inner-block let-assigned object literal in catch to split: {catch_inner_let_assign}"
+        );
+
+        let catch_nested_fn = run_iol_with_ids(
+            "try { 0; } catch (err) { const o = {a: 1}; (function() { use(o.a); })(); }",
+        );
+        assert!(
+            catch_nested_fn.contains("JSCompiler_object_inline_a_0"),
+            "expected catch const object literal used in inner fn to split: {catch_nested_fn}"
+        );
+
+        let catch_var_in_fn = run_iol_with_ids(
+            "function f() { try { 0; } catch (err) { var o = {a: 1}; use(o.a); } } f();",
+        );
+        assert!(
+            catch_var_in_fn.contains("JSCompiler_object_inline_a_0"),
+            "expected var inside catch inside fn to split: {catch_var_in_fn}"
+        );
+
+        // `try` / `catch` / `finally` all at script level.
+        let try_catch_finally = run_iol_with_ids(
+            "try { const t = {a: 1}; use(t.a); } \
+             catch (e) { let c = {b: 2}; use(c.b); } \
+             finally { const f = {d: 3}; use(f.d); }",
+        );
+        assert!(
+            try_catch_finally.contains("JSCompiler_object_inline_a_0")
+                && try_catch_finally.contains("JSCompiler_object_inline_b_1")
+                && try_catch_finally.contains("JSCompiler_object_inline_d_2"),
+            "expected try/catch/finally block objects to split: {try_catch_finally}"
+        );
+
+        // `switch` case (`SWITCH_BODY` scope) and nested block inside `case`.
+        let switch_case = run_iol_with_ids(
+            "switch (x) { \
+               case 1: const o1 = {a: 1}; use(o1.a); break; \
+               default: { let o2 = {b: 2}; use(o2.b); } \
+             }",
+        );
+        assert!(
+            switch_case.contains("JSCompiler_object_inline_b_0")
+                && switch_case.contains("JSCompiler_object_inline_a_1"),
+            "expected switch case object literals to split: {switch_case}"
+        );
+
+        // `class` static initialization block (`static {}`) with both `const` and `var`.
+        let static_block = run_iol_with_ids(
+            "class C { static { const o1 = {a: 1}; var o2 = {b: 2}; use(o1.a, o2.b); } }",
+        );
+        assert!(
+            static_block.contains("JSCompiler_object_inline_a_0")
+                && static_block.contains("JSCompiler_object_inline_b_1"),
+            "expected class static block object literals to split: {static_block}"
+        );
+
+        // Script-level bare block `{ ... }` and `for` loop body block.
+        let bare_and_for = run_iol_with_ids(
+            "{ const o1 = {a: 1}; use(o1.a); }\n\
+             for (let i = 0; i < 1; i++) { let o2 = {b: 2}; use(o2.b); }",
+        );
+        assert!(
+            bare_and_for.contains("JSCompiler_object_inline_a_0")
+                && bare_and_for.contains("JSCompiler_object_inline_b_1"),
+            "expected bare block and for-body object literals to split: {bare_and_for}"
+        );
     }
 }
