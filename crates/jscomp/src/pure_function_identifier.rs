@@ -764,9 +764,9 @@ impl PureFunctionIdentifier {
                 PfiParallelMode::Verify => 1,
                 PfiParallelMode::On => parallel_thread_count_for_chars(
                     references_by_name.len(),
-                    7_000,
+                    1_500,
                     root_chars,
-                    10_000_000,
+                    500_000,
                     8,
                 ),
             }
@@ -776,6 +776,7 @@ impl PureFunctionIdentifier {
         if pop_threads >= 2 {
             enum PopDefOutcome {
                 InvalidOrEmpty,
+                Single(NodeId),
                 Callables(Vec<NodeId>),
                 NeedsSerial,
             }
@@ -801,10 +802,11 @@ impl PureFunctionIdentifier {
                 let batches =
                     run_scoped_indexed("pfi-pop-defs", pop_threads, &ranges, |_, &(start, end)| {
                         let mut out = Vec::with_capacity(end - start);
+                        let mut callables_buf: Vec<NodeId> = Vec::with_capacity(8);
                         for (_, refs) in &refs_slice[start..end] {
                             let mut invalid = false;
                             let mut needs_serial = false;
-                            let mut all_callables: Vec<NodeId> = Vec::new();
+                            callables_buf.clear();
                             for &reference in *refs {
                                 if !Self::is_definitely_r_value(ast, reference) {
                                     let Some(rvalue) =
@@ -819,7 +821,7 @@ impl PureFunctionIdentifier {
                                         implicit_pure_fn,
                                         use_types,
                                         rvalue,
-                                        &mut all_callables,
+                                        &mut callables_buf,
                                     ) {
                                         Ok(true) => {}
                                         Ok(false) => {
@@ -835,10 +837,12 @@ impl PureFunctionIdentifier {
                             }
                             if needs_serial {
                                 out.push(PopDefOutcome::NeedsSerial);
-                            } else if invalid || all_callables.is_empty() {
+                            } else if invalid || callables_buf.is_empty() {
                                 out.push(PopDefOutcome::InvalidOrEmpty);
+                            } else if callables_buf.len() == 1 {
+                                out.push(PopDefOutcome::Single(callables_buf[0]));
                             } else {
-                                out.push(PopDefOutcome::Callables(all_callables));
+                                out.push(PopDefOutcome::Callables(callables_buf.clone()));
                             }
                         }
                         Some(out)
@@ -858,6 +862,19 @@ impl PureFunctionIdentifier {
                         PopDefOutcome::InvalidOrEmpty => {
                             self.summaries[summary_for_name.0]
                                 .set_mutates_global_state_and_all_other_flags(compiler, None);
+                        }
+                        PopDefOutcome::Single(rvalue) => {
+                            if rvalue.is_function(compiler) {
+                                self.put_summary_for_function(compiler, rvalue, summary_for_name);
+                            } else if !NodeUtil::is_undefined(compiler, rvalue) {
+                                let rvalue_summary =
+                                    self.lookup_summary_for_reference(compiler, rvalue);
+                                self.reverse_call_graph.connect_nodes(
+                                    self.summaries[rvalue_summary.0].graph_node,
+                                    SideEffectPropagation::for_alias(),
+                                    self.summaries[summary_for_name.0].graph_node,
+                                );
+                            }
                         }
                         PopDefOutcome::Callables(callables) => {
                             for rvalue in callables {
@@ -1286,7 +1303,7 @@ impl PureFunctionIdentifier {
             PfiParallelMode::Verify if total >= 2 => parallel_thread_count(total, 1, 8).max(2),
             PfiParallelMode::Verify => 1,
             PfiParallelMode::On => {
-                parallel_thread_count_for_chars(total, 20_000, root_chars, 10_000_000, 8)
+                parallel_thread_count_for_chars(total, 4_000, root_chars, 500_000, 8)
             }
         };
 
@@ -3306,11 +3323,40 @@ fn pfi_name_bit(name: &JsString) -> u64 {
     1u64 << ((h >> 58) as u32)
 }
 
+const PFI_BLOOM32K_WORDS: usize = 512;
+
+#[inline]
+fn pfi_bloom32k_hashes(s: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    let h2 = h1.rotate_right(17).wrapping_mul(0x85eb_ca6b);
+    (
+        ((h1 >> 23) & 511) as usize,
+        1u64 << ((h1 >> 17) & 63),
+        ((h2 >> 23) & 511) as usize,
+        1u64 << ((h2 >> 17) & 63),
+    )
+}
+
+#[inline]
+fn pfi_bloom32k_insert(bloom: &mut [u64; PFI_BLOOM32K_WORDS], s: &JsString) {
+    let (w1, b1, w2, b2) = pfi_bloom32k_hashes(s);
+    bloom[w1] |= b1;
+    bloom[w2] |= b2;
+}
+
+#[inline]
+fn pfi_bloom32k_contains(bloom: &[u64; PFI_BLOOM32K_WORDS], s: &JsString) -> bool {
+    let (w1, b1, w2, b2) = pfi_bloom32k_hashes(s);
+    (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
+}
+
 struct PfiShared<'a> {
     ast: &'a Ast,
     convention: &'a dyn CodingConvention,
     ast_analyzer: &'a AstAnalyzer,
     accessor_summary: Option<&'a AccessorSummary>,
+    has_accessors: bool,
+    accessor_bloom: Box<[u64; PFI_BLOOM32K_WORDS]>,
     assume_getters_are_pure: bool,
     use_types_for_local_optimization: bool,
     implicit_pure_fn: NodeId,
@@ -3324,7 +3370,10 @@ struct PfiShared<'a> {
 impl PfiShared<'_> {
     #[inline]
     fn get_property_kind(&self, name: &JsString) -> PropertyAccessKind {
-        if self.assume_getters_are_pure {
+        if self.assume_getters_are_pure
+            || !self.has_accessors
+            || !pfi_bloom32k_contains(&self.accessor_bloom, name)
+        {
             PropertyAccessKind::NORMAL
         } else {
             self.accessor_summary
@@ -3574,8 +3623,13 @@ impl<'a> PfiWorker<'a> {
         self.shared.ast
     }
 
-    fn traversal_creates_block_scope(ast: &Ast, n: NodeId) -> Result<bool, ()> {
-        Ok(match n.get_token(ast) {
+    #[inline]
+    fn traversal_creates_block_scope_for_token(
+        ast: &Ast,
+        n: NodeId,
+        token: Token,
+    ) -> Result<bool, ()> {
+        Ok(match token {
             Token::BLOCK => {
                 if n.is_synthetic_block(ast) {
                     return Err(());
@@ -3592,28 +3646,49 @@ impl<'a> PfiWorker<'a> {
         })
     }
 
-    fn add_to_catch_depth_if_try_block(&mut self, n: NodeId, delta: i32) {
+    #[inline]
+    fn is_try_block_with_catch(&self, block_node: NodeId) -> bool {
         let ast = self.ast();
-        let Some(parent) = n.get_parent(ast) else {
-            return;
+        let Some(parent) = block_node.get_parent(ast) else {
+            return false;
         };
-        if !n.is_block(ast) || !parent.is_try(ast) || !n.is_first_child_of(ast, Some(parent)) {
-            return;
+        if !parent.is_try(ast) || !block_node.is_first_child_of(ast, Some(parent)) {
+            return false;
         }
-        let js_catch = n.get_next(ast).unwrap().get_first_child(ast);
-        if js_catch.is_none() {
-            return;
-        }
-        if let Some(frame) = self.fn_stack.last_mut() {
-            frame.catch_depth += delta;
-        }
+        block_node
+            .get_next(ast)
+            .unwrap()
+            .get_first_child(ast)
+            .is_some()
     }
 
     /// Exact post-order invocation collector matching `NodeTraversal` (including `CLASS` and
     /// `CLASS_MEMBERS` child ordering).
     fn collect_calls_only(&mut self, n: NodeId) {
         let ast = self.ast();
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.collect_calls_only(c);
+                    child = c.get_next(ast);
+                }
+                return;
+            }
             Token::CLASS => {
                 let class_name = n.get_first_child(ast).unwrap();
                 let extends_clause = class_name.get_next(ast).unwrap();
@@ -3621,9 +3696,11 @@ impl<'a> PfiWorker<'a> {
                 self.collect_calls_only(extends_clause);
                 self.collect_calls_only(class_name);
                 self.collect_calls_only_class_members(body);
+                return;
             }
             Token::CLASS_MEMBERS => {
                 self.collect_calls_only_class_members(n);
+                return;
             }
             _ => {
                 let mut child = n.get_first_child(ast);
@@ -3633,7 +3710,10 @@ impl<'a> PfiWorker<'a> {
                 }
             }
         }
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
     }
@@ -3671,7 +3751,29 @@ impl<'a> PfiWorker<'a> {
 
     fn walk_global_node(&mut self, n: NodeId) {
         let ast = self.ast();
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_global_node(c);
+                    child = c.get_next(ast);
+                }
+                return;
+            }
             Token::FUNCTION => {
                 self.walk_function(n);
                 return;
@@ -3696,7 +3798,10 @@ impl<'a> PfiWorker<'a> {
             self.walk_global_node(c);
             child = c.get_next(ast);
         }
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
     }
@@ -3901,7 +4006,29 @@ impl<'a> PfiWorker<'a> {
 
     fn walk_skip_node(&mut self, n: NodeId) -> Result<(), ()> {
         let ast = self.ast();
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::NAME => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_skip_node(c)?;
+                    child = c.get_next(ast);
+                }
+                return Ok(());
+            }
             Token::FUNCTION => {
                 self.walk_function(n);
                 return Ok(());
@@ -3926,7 +4053,10 @@ impl<'a> PfiWorker<'a> {
             self.walk_skip_node(c)?;
             child = c.get_next(ast);
         }
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
         Ok(())
@@ -4283,27 +4413,77 @@ impl<'a> PfiWorker<'a> {
     fn walk_fn_node(&mut self, n: NodeId) -> Result<(), ()> {
         let ast = self.ast();
         let token = n.get_token(ast);
-        if token == Token::FUNCTION {
-            self.walk_function(n);
-            return Ok(());
-        }
-        if token == Token::CLASS {
-            if self.fn_stack.last().unwrap().hit_global_mutation {
-                return self.walk_skip_node(n);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::NAME => {
+                let Some(value) = n.get_first_child(ast) else {
+                    return Ok(());
+                };
+                let mut child = Some(value);
+                while let Some(c) = child {
+                    self.walk_fn_node(c)?;
+                    child = c.get_next(ast);
+                }
+                if !self.fn_stack.last().unwrap().hit_global_mutation
+                    && NodeUtil::is_name_declaration(ast, n.get_parent(ast))
+                    && !NodeUtil::evaluates_to_local_value(ast, value)
+                    && let Some(var_idx) = self.resolve_local_var(n)?
+                {
+                    self.mark_skiplisted(var_idx);
+                }
+                return Ok(());
             }
-            return Err(());
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_fn_node(c)?;
+                }
+                if !self.fn_stack.last().unwrap().hit_global_mutation
+                    && self
+                        .shared
+                        .get_property_kind(n.get_string_ref(ast))
+                        .has_getter_or_setter()
+                {
+                    self.set_global_mutation();
+                }
+                return Ok(());
+            }
+            Token::FUNCTION => {
+                self.walk_function(n);
+                return Ok(());
+            }
+            Token::CLASS => {
+                if self.fn_stack.last().unwrap().hit_global_mutation {
+                    return self.walk_skip_node(n);
+                }
+                return Err(());
+            }
+            _ => {}
         }
 
-        let is_global_mut = self.fn_stack.last().unwrap().hit_global_mutation;
-        if is_global_mut {
+        if self.fn_stack.last().unwrap().hit_global_mutation {
             return self.walk_skip_node(n);
         }
 
-        self.add_to_catch_depth_if_try_block(n, 1);
+        let is_try_block = token == Token::BLOCK && self.is_try_block_with_catch(n);
+        if is_try_block {
+            self.fn_stack.last_mut().unwrap().catch_depth += 1;
+        }
 
-        let creates_scope = Self::traversal_creates_block_scope(ast, n)?;
+        let creates_scope = Self::traversal_creates_block_scope_for_token(ast, n, token)?;
         let pushed_scope = if creates_scope {
-            let is_fn_block = NodeUtil::is_function_block(ast, n);
+            let is_fn_block = token == Token::BLOCK && NodeUtil::is_function_block(ast, n);
             let sc_idx = self.push_empty_scope(is_fn_block);
             let hoist = is_fn_block.then_some(sc_idx);
             self.scan_vars(n, hoist, Some(sc_idx), n)?;
@@ -4326,21 +4506,26 @@ impl<'a> PfiWorker<'a> {
             self.scopes.pop();
         }
 
-        self.add_to_catch_depth_if_try_block(n, -1);
+        if is_try_block {
+            self.fn_stack.last_mut().unwrap().catch_depth -= 1;
+        }
 
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
 
         if !self.fn_stack.last().unwrap().hit_global_mutation {
-            self.visit_node_in_fn(n)?;
+            self.visit_node_in_fn(n, token)?;
         }
         Ok(())
     }
 
-    fn visit_node_in_fn(&mut self, node: NodeId) -> Result<(), ()> {
+    fn visit_node_in_fn(&mut self, node: NodeId, token: Token) -> Result<(), ()> {
         let ast = self.ast();
-        match node.get_token(ast) {
+        match token {
             Token::ASSIGN => {
                 let lhs = node.get_first_child(ast).unwrap();
                 if matches!(
@@ -5210,11 +5395,27 @@ impl PureFunctionIdentifier {
             .map(AmbiguatedFunctionSummary::mutates_global_state)
             .collect();
 
+        let accessor_summary = compiler.get_accessor_summary().map(|v| &**v);
+        let mut accessor_bloom = Box::new([0u64; PFI_BLOOM32K_WORDS]);
+        let has_accessors = if !self.assume_getters_are_pure
+            && let Some(acc) = accessor_summary
+            && !acc.get_accessors().is_empty()
+        {
+            for k in acc.get_accessors().keys() {
+                pfi_bloom32k_insert(&mut accessor_bloom, k);
+            }
+            true
+        } else {
+            false
+        };
+
         let shared = PfiShared {
             ast: &compiler.ast,
             convention: compiler.get_coding_convention(),
             ast_analyzer: &self.ast_analyzer,
-            accessor_summary: compiler.get_accessor_summary().map(|v| &**v),
+            accessor_summary,
+            has_accessors,
+            accessor_bloom,
             assume_getters_are_pure: self.assume_getters_are_pure,
             use_types_for_local_optimization: compiler
                 .get_options()
