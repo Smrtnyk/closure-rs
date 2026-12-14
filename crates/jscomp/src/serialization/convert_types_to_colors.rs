@@ -715,29 +715,23 @@ impl RemoveTypesAndApplyColors {
 
     #[inline]
     fn visit_fast(&mut self, ast: &mut Ast, n: NodeId) {
-        let old_type = n.get_jstype(ast);
+        if let Some(old_type) = n.get_jstype(ast) {
+            n.set_jstype(ast, None);
+            self.apply_color(ast, n, old_type);
+        }
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
             let old_type_before_cast = ast.node_has_any_prop(n, 1 << Prop::TYPE_BEFORE_CAST as u8);
-            if old_type.is_some() {
-                n.set_jstype(ast, None);
-            }
             if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
                 n.clear_type_declaration_props(ast);
             }
             if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
                 RemoveTypes::convert_jsdoc(ast, n, &mut self.jsdoc_cache);
             }
-            if let Some(old_type) = old_type {
-                self.apply_color(ast, n, old_type);
-            }
             if old_type_before_cast {
                 // used by FunctionInjector and InlineVariables when inlining as a hint that a
                 // node has a more specific color
                 n.set_color_from_type_cast(ast);
             }
-        } else if let Some(old_type) = old_type {
-            n.set_jstype(ast, None);
-            self.apply_color(ast, n, old_type);
         }
     }
 
@@ -895,6 +889,7 @@ impl CompilerPass for ConvertTypesToColors {
                     SerializeTypesToPointers::gather_and_lower_direct_with_verify(
                         compiler,
                         externs_and_js_root,
+                        root,
                         self.serialization_options.clone(),
                         &mut color_pool_builder,
                     );
@@ -927,6 +922,7 @@ impl CompilerPass for ConvertTypesToColors {
             let (color_pool, colors) = SerializeTypesToPointers::gather_and_lower_direct(
                 compiler,
                 externs_and_js_root,
+                root,
                 self.serialization_options.clone(),
                 &mut color_pool_builder,
             );
@@ -1072,5 +1068,14 @@ fn verify_direct_matches_reference(
             .and_then(Option::as_ref)
             .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing direct color for TypeId");
         assert_color_exact(dc, &rc, "ast TypeId");
+    }
+    for rt_id in direct_pool.lazy_runtime_color_ids() {
+        let dc = direct_pool
+            .get_color(rt_id)
+            .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing lazy runtime color");
+        let rc = ref_pool
+            .get_color(rt_id)
+            .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing ref runtime color");
+        assert_color_exact(&dc, &rc, "lazy runtime color");
     }
 }

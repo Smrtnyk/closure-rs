@@ -132,6 +132,16 @@ impl SubtypeChecker {
         subtype: TypeId,
         supertype: TypeId,
     ) -> bool {
+        // Rust-only (performance divergence): reflexivity holds for every non-arrow/template
+        // concrete type without recursing or touching the cycle cache.
+        if subtype == supertype
+            && !matches!(
+                reg.data(subtype).kind,
+                JSTypeKind::Arrow(_) | JSTypeKind::Template(_)
+            )
+        {
+            return true;
+        }
         if self.recursion_depth > POTENTIALLY_CYCLIC_RECURSION_DEPTH && self.subtype_cache.is_none()
         {
             self.subtype_cache = Some(Vec::new());
@@ -145,7 +155,9 @@ impl SubtypeChecker {
         let key = CacheKey::new(reg, subtype, supertype);
         let mut position = None;
         for (i, (old, _)) in self.subtype_cache.as_ref().unwrap().iter().enumerate() {
-            if old.hash_code() == key.hash_code() && old.equals(reg, ast, &key) {
+            if (old.left == key.left && old.right == key.right)
+                || (old.hash_code() == key.hash_code() && old.equals(reg, ast, &key))
+            {
                 position = Some(i);
                 break;
             }
@@ -241,6 +253,75 @@ impl SubtypeChecker {
         {
             return true;
         }
+        // Rust-only (performance divergence): fast-reject disjoint primitive/concrete pairs and
+        // skip `EqualityChecker` for distinct resolved `InstanceObject`s before falling back to
+        // full equality / union / named dispatch.
+        {
+            let sub_data = reg.data(subtype);
+            let sup_data = reg.data(supertype);
+            let sub_is_pure_value = matches!(
+                sub_data.kind,
+                JSTypeKind::Boolean(_)
+                    | JSTypeKind::Number(_)
+                    | JSTypeKind::BigInt(_)
+                    | JSTypeKind::String(_)
+                    | JSTypeKind::Void(_)
+                    | JSTypeKind::Null(_)
+                    | JSTypeKind::Symbol(_)
+            );
+            let sup_is_pure_value = matches!(
+                sup_data.kind,
+                JSTypeKind::Boolean(_)
+                    | JSTypeKind::Number(_)
+                    | JSTypeKind::BigInt(_)
+                    | JSTypeKind::String(_)
+                    | JSTypeKind::Void(_)
+                    | JSTypeKind::Null(_)
+                    | JSTypeKind::Symbol(_)
+            );
+            if sub_is_pure_value {
+                if sup_is_pure_value {
+                    return std::mem::discriminant(&sub_data.kind)
+                        == std::mem::discriminant(&sup_data.kind);
+                }
+                if matches!(
+                    sup_data.kind,
+                    JSTypeKind::KnownSymbol(_)
+                        | JSTypeKind::InstanceObject(_)
+                        | JSTypeKind::PrototypeObject(_)
+                        | JSTypeKind::Function(_)
+                        | JSTypeKind::Record(_)
+                        | JSTypeKind::Enum(_)
+                        | JSTypeKind::EnumElement(_)
+                        | JSTypeKind::Templatized(_)
+                        | JSTypeKind::Arrow(_)
+                        | JSTypeKind::No(_)
+                        | JSTypeKind::NoObject(_)
+                ) {
+                    return false;
+                }
+            } else if sup_is_pure_value
+                && matches!(
+                    sub_data.kind,
+                    JSTypeKind::InstanceObject(_)
+                        | JSTypeKind::PrototypeObject(_)
+                        | JSTypeKind::Function(_)
+                        | JSTypeKind::Record(_)
+                        | JSTypeKind::Enum(_)
+                        | JSTypeKind::Templatized(_)
+                        | JSTypeKind::Arrow(_)
+                )
+            {
+                return false;
+            } else if matches!(sub_data.kind, JSTypeKind::InstanceObject(_))
+                && matches!(sup_data.kind, JSTypeKind::InstanceObject(_))
+                && sub_data.resolve_result.is_some()
+                && sup_data.resolve_result.is_some()
+            {
+                // Distinct resolved nominal `InstanceObject`s are never equal, named, or unions.
+                return self.is_object_subtype_helper(reg, ast, subtype, supertype);
+            }
+        }
         if subtype.equals(reg, ast, supertype) {
             return true;
         }
@@ -298,8 +379,11 @@ impl SubtypeChecker {
                 sub_and_super_are_same_base_type = true;
             }
         }
+        // Rust-only (performance divergence): classify bivariant/covariant native supertypes in
+        // a single unwrap without cloning `JsString` or synthesizing `"Foo.prototype"` names.
         let mut bivariant_match = false;
-        if is_bivariant_type(supertype, reg) {
+        let (is_bivariant, covariant_key) = classify_native_variance(supertype, reg);
+        if is_bivariant {
             let key = reg.get_object_element_key();
             // Rust-only (performance divergence): fetch template maps lazily only when a
             // variance check actually runs, avoiding two `Arc` clones on every object subtype check.
@@ -318,11 +402,7 @@ impl SubtypeChecker {
             }
             bivariant_match = true;
         }
-        let covariant_key = if bivariant_match {
-            None
-        } else {
-            get_template_key_if_covariant_type(supertype, reg)
-        };
+        let covariant_key = if bivariant_match { None } else { covariant_key };
         if !sub_and_super_are_same_base_type
             && self
                 .is_using_structural_typing
@@ -518,6 +598,21 @@ impl SubtypeChecker {
         subtype: TypeId,
         non_function_supertype: TypeId,
     ) -> bool {
+        // Rust-only (performance divergence): a function is never a subtype of a pure primitive
+        // value type, avoiding two `is_subtype_helper` walks (for `subtype` and `FUNCTION_PROTOTYPE`).
+        if matches!(
+            reg.data(non_function_supertype).kind,
+            JSTypeKind::Boolean(_)
+                | JSTypeKind::Number(_)
+                | JSTypeKind::BigInt(_)
+                | JSTypeKind::String(_)
+                | JSTypeKind::Void(_)
+                | JSTypeKind::Null(_)
+                | JSTypeKind::Symbol(_)
+        ) && !subtype.is_unknown_type(reg, ast)
+        {
+            return false;
+        }
         if self.is_subtype_helper(reg, ast, subtype, non_function_supertype) {
             return true;
         }
@@ -567,12 +662,16 @@ impl SubtypeChecker {
         if !self.is_subtype_caching(reg, ast, subreturn, supreturn) {
             return false;
         }
-        let sp = crate::arrow_type::get_parameter_list(subtype, reg);
-        let tp = crate::arrow_type::get_parameter_list(supertype, reg);
-        let mut si = sp.iter();
-        let mut ti = tp.iter();
-        let mut subtype_param = si.next();
-        let mut supertype_param = ti.next();
+        // Rust-only (performance divergence): index into each arrow type's parameter slice
+        // without cloning two `Vec<Parameter>` buffers on every function subtype check.
+        let mut si = 0usize;
+        let mut ti = 0usize;
+        let mut subtype_param = crate::arrow_type::get_parameter_list_ref(subtype, reg)
+            .first()
+            .copied();
+        let mut supertype_param = crate::arrow_type::get_parameter_list_ref(supertype, reg)
+            .first()
+            .copied();
         while let (Some(sub), Some(sup)) = (subtype_param, supertype_param) {
             let subtyp = sub.get_jstype();
             let suptyp = sup.get_jstype();
@@ -591,10 +690,16 @@ impl SubtypeChecker {
                 }
             }
             if !this_is_var_args {
-                subtype_param = si.next();
+                si += 1;
+                subtype_param = crate::arrow_type::get_parameter_list_ref(subtype, reg)
+                    .get(si)
+                    .copied();
             }
             if !that_is_var_args {
-                supertype_param = ti.next();
+                ti += 1;
+                supertype_param = crate::arrow_type::get_parameter_list_ref(supertype, reg)
+                    .get(ti)
+                    .copied();
             }
             if this_is_var_args && that_is_var_args {
                 break;
@@ -782,10 +887,57 @@ impl SubtypeChecker {
     }
 }
 // port: SubtypeChecker#isBivariantType
-fn is_bivariant_type(type_: TypeId, reg: &JSTypeRegistry) -> bool {
-    get_object_type_if_native(type_, reg)
-        .and_then(|t| t.get_reference_name(reg))
-        .is_some_and(|n| BIVARIANT_TYPES.iter().any(|&b| n == b))
+/// Rust-only (performance divergence): combines `is_bivariant_type` and
+/// `get_template_key_if_covariant_type` into one unwrap and borrows `class_name` directly
+/// without allocating `".prototype"` strings or cloning `JsString`.
+fn classify_native_variance(type_: TypeId, reg: &JSTypeRegistry) -> (bool, Option<TypeId>) {
+    let mut i_thenable_key = None;
+    if let Some(t) = type_.to_maybe_templatized_type(reg) {
+        let key = reg.get_i_thenable_template();
+        if crate::js_type::template_type_map_ref(t, reg).has_template_key(key) {
+            i_thenable_key = Some(key);
+        }
+    }
+    let Some(unwrapped) = get_object_type_if_native(type_, reg) else {
+        return (false, i_thenable_key);
+    };
+    let Some(name) = crate::object_type::direct_class_name_ref(unwrapped, reg) else {
+        return (false, i_thenable_key);
+    };
+    if BIVARIANT_TYPES.iter().any(|&b| *name == b) {
+        return (true, None);
+    }
+    if i_thenable_key.is_some() {
+        return (false, i_thenable_key);
+    }
+    let cov = match name.length() {
+        8 => {
+            if *name == "Iterator" {
+                Some(reg.get_iterator_value_template())
+            } else if *name == "Iterable" {
+                Some(reg.get_iterable_value_template())
+            } else {
+                None
+            }
+        }
+        9 if *name == "Generator" => Some(reg.get_generator_value_template()),
+        12 if *name == "IteratorLike" => Some(reg.get_iterator_like_value_template()),
+        13 => {
+            if *name == "ReadonlyArray" {
+                Some(reg.get_readonly_array_element_key())
+            } else if *name == "AsyncIterator" {
+                Some(reg.get_async_iterator_value_template())
+            } else if *name == "AsyncIterable" {
+                Some(reg.get_async_iterable_value_template())
+            } else {
+                None
+            }
+        }
+        15 if *name == "IIterableResult" => Some(reg.get_i_iterable_result_value_template()),
+        16 if *name == "IteratorIterable" => Some(reg.get_iterator_iterable_value_template()),
+        _ => None,
+    };
+    (false, cov)
 }
 // port: SubtypeChecker#getTemplateKeyIfCovariantType
 pub fn get_template_key_if_covariant_type(type_: TypeId, reg: &JSTypeRegistry) -> Option<TypeId> {
@@ -796,34 +948,34 @@ pub fn get_template_key_if_covariant_type(type_: TypeId, reg: &JSTypeRegistry) -
         }
     }
     let unwrapped = get_object_type_if_native(type_, reg)?;
-    let name = unwrapped.get_reference_name(reg)?;
+    let name = crate::object_type::direct_class_name_ref(unwrapped, reg)?;
     // Rust-only (performance divergence): compare `JsString` directly by length + equality to
     // avoid allocating a UTF-8 `String` via `to_string_lossy()` on every native subtype check.
     match name.length() {
         8 => {
-            if name == "Iterator" {
+            if *name == "Iterator" {
                 Some(reg.get_iterator_value_template())
-            } else if name == "Iterable" {
+            } else if *name == "Iterable" {
                 Some(reg.get_iterable_value_template())
             } else {
                 None
             }
         }
-        9 if name == "Generator" => Some(reg.get_generator_value_template()),
-        12 if name == "IteratorLike" => Some(reg.get_iterator_like_value_template()),
+        9 if *name == "Generator" => Some(reg.get_generator_value_template()),
+        12 if *name == "IteratorLike" => Some(reg.get_iterator_like_value_template()),
         13 => {
-            if name == "ReadonlyArray" {
+            if *name == "ReadonlyArray" {
                 Some(reg.get_readonly_array_element_key())
-            } else if name == "AsyncIterator" {
+            } else if *name == "AsyncIterator" {
                 Some(reg.get_async_iterator_value_template())
-            } else if name == "AsyncIterable" {
+            } else if *name == "AsyncIterable" {
                 Some(reg.get_async_iterable_value_template())
             } else {
                 None
             }
         }
-        15 if name == "IIterableResult" => Some(reg.get_i_iterable_result_value_template()),
-        16 if name == "IteratorIterable" => Some(reg.get_iterator_iterable_value_template()),
+        15 if *name == "IIterableResult" => Some(reg.get_i_iterable_result_value_template()),
+        16 if *name == "IteratorIterable" => Some(reg.get_iterator_iterable_value_template()),
         _ => None,
     }
 }

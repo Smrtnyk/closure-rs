@@ -894,6 +894,25 @@ pub fn for_each_own_property_name(t: TypeId, reg: &JSTypeRegistry, visit: impl F
     }
 }
 
+/// Rust-only (performance divergence): visits own property names matching `pred` in Java
+/// `getOwnPropertyNames()` order without allocating or sorting keys rejected by `pred`.
+pub fn for_each_own_property_name_filtered(
+    t: TypeId,
+    reg: &JSTypeRegistry,
+    pred: impl FnMut(&JsString) -> bool,
+    visit: impl FnMut(&JsString),
+) {
+    if matches!(
+        reg.data(t).kind,
+        JSTypeKind::Function(_) | JSTypeKind::NoObject(_) | JSTypeKind::No(_)
+    ) {
+        crate::function_type::for_each_own_property_name_filtered(t, reg, pred, visit);
+    } else {
+        t.get_property_map(reg)
+            .for_each_own_property_name_filtered(pred, visit);
+    }
+}
+
 // port: ObjectType#getPropertyMap
 pub fn get_property_map(t: TypeId, reg: &JSTypeRegistry) -> &PropertyMap {
     if matches!(reg.data(t).kind, JSTypeKind::EnumElement(_)) {
@@ -1129,6 +1148,32 @@ pub fn cast(reg: &JSTypeRegistry, type_: Option<TypeId>) -> Option<TypeId> {
 // port: ObjectType#isFunctionPrototypeType
 pub fn is_function_prototype_type(t: TypeId, reg: &JSTypeRegistry) -> bool {
     t.get_owner_function(reg).is_some()
+}
+
+/// Rust-only (performance divergence): look up an own string property slot by `&JsString`
+/// without cloning the property name or wrapping it in `PropertyKey`.
+#[inline]
+pub fn get_own_slot_by_name_ref(
+    t: TypeId,
+    reg: &JSTypeRegistry,
+    name: &JsString,
+) -> Option<PropertyId> {
+    get_property_map(t, reg).properties.get(name)
+}
+
+/// Rust-only (performance divergence): borrow the direct `class_name` of an unwrapped native
+/// object type without cloning `JsString` or synthesizing `"Foo.prototype"` strings.
+#[inline]
+pub(crate) fn direct_class_name_ref(t: TypeId, reg: &JSTypeRegistry) -> Option<&JsString> {
+    match &reg.data(t).kind {
+        JSTypeKind::InstanceObject(d) => direct_class_name_ref(d.constructor, reg),
+        JSTypeKind::NoResolved(d) => Some(&d.reference_name),
+        JSTypeKind::Function(_)
+        | JSTypeKind::PrototypeObject(_)
+        | JSTypeKind::Record(_)
+        | JSTypeKind::Enum(_) => reg.prototype_data(t).class_name.as_ref(),
+        _ => None,
+    }
 }
 
 pub fn get_reference_name(t: TypeId, reg: &JSTypeRegistry) -> Option<JsString> {

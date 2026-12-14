@@ -351,6 +351,7 @@ impl Property for PropertyId {
     // port: Property#setType
     fn set_type(self, reg: &mut JSTypeRegistry, type_: TypeId) {
         reg.property_mut(self).type_ = type_;
+        reg.bump_property_mutation_epoch();
     }
     // port: Property#getJSDocInfo
     fn get_jsdoc_info(self, reg: &JSTypeRegistry) -> Option<Arc<JSDocInfo>> {

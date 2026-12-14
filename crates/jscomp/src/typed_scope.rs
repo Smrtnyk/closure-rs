@@ -58,6 +58,33 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TypedScope(pub(crate) NonZeroU32);
 
+/// Rust-only (performance divergence): 64-bit Bloom bit for a property name (or the final
+/// segment of a qualified name after its last `.`).
+#[inline]
+const fn units_bloom_bit(units: &[u16]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < units.len() {
+        h = (h ^ (units[i] as u64)).wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    1u64 << ((h ^ (h >> 32)) & 63)
+}
+
+#[inline]
+pub(crate) fn prop_name_bit(prop: &JsString) -> u64 {
+    units_bloom_bit(prop.as_units())
+}
+
+#[inline]
+pub(crate) fn qualified_prop_suffix_bit(qualified: &JsString) -> u64 {
+    let units = qualified.as_units();
+    match units.iter().rposition(|&u| u == u16::from(b'.')) {
+        Some(dot) => units_bloom_bit(&units[dot + 1..]),
+        None => 0,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TypedScopeData {
     pub(crate) abstract_scope: AbstractScopeData<TypedVar>,
@@ -75,6 +102,9 @@ pub(crate) struct TypedScopeData {
     /// names declared in `abstract_scope.vars`, allowing `TypeInference::get_property_type` to
     /// skip allocating `get_qualified_name` and probing scopes when no qualified var exists.
     pub(crate) qualified_roots: IndexSet<JsString>,
+    /// Rust-only (performance divergence): conservative 64-bit Bloom mask of final property
+    /// segments (after the last `.`) of qualified variable names declared in `abstract_scope.vars`.
+    pub(crate) qualified_prop_mask: u64,
     /// Rust-only (performance divergence): whether any qualified var starting with `"this."` was
     /// declared in this scope.
     pub(crate) has_this_qualified: bool,
@@ -86,63 +116,164 @@ pub(crate) struct TypedScopeData {
 /// Java's `LinkedHashSet<String> reservedNames` of a TypedScope: filled when the scope is made,
 /// afterwards only shrinks (`declare`) and answers `contains`.
 ///
-/// Rust-only (performance divergence): Java unlinks a removed name; here the name keeps its slot
-/// and is marked removed, because removing from the middle of an `IndexSet` in order moves every
-/// later entry (a module scope reserves thousands of names and declares them one by one, which
-/// made each declaration linear). Names are never added after construction, so the live names
-/// keep Java's insertion order: membership, emptiness and the order of the names listed by
-/// `validateCompletelyBuilt` are Java's.
+/// Rust-only (performance divergence): scopes with `<= 8` reserved names keep them in a flat
+/// `Vec<(JsString, bool)>` without allocating a hash table; larger scopes keep entries in an
+/// `IndexSet` with a parallel removed-bit vector so middle removals stay O(1) while preserving
+/// Java's insertion order.
+const SMALL_RESERVED_LIMIT: usize = 8;
+
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ReservedNames {
-    names: IndexSet<JsString>,
-    removed: Vec<bool>,
-    live: usize,
+pub(crate) enum ReservedNames {
+    #[default]
+    Empty,
+    Small {
+        entries: Vec<(JsString, bool)>,
+        live: usize,
+    },
+    Set {
+        names: IndexSet<JsString>,
+        removed: Vec<bool>,
+        live: usize,
+    },
 }
 
 impl ReservedNames {
     pub(crate) fn new(names: IndexSet<JsString>) -> Self {
-        Self {
-            live: names.len(),
-            removed: vec![false; names.len()],
+        let len = names.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        if len <= SMALL_RESERVED_LIMIT {
+            return Self::Small {
+                entries: names.into_iter().map(|n| (n, false)).collect(),
+                live: len,
+            };
+        }
+        Self::Set {
+            live: len,
+            removed: vec![false; len],
             names,
+        }
+    }
+
+    /// Rust-only (performance divergence): construct directly from `reserved_names_for_scope`'s
+    /// `Vec<JsString>` without building an intermediate `IndexSet` for small scopes (`<= 8` names).
+    pub(crate) fn from_vec(names: Vec<JsString>, add_exports: bool, remove_exports: bool) -> Self {
+        let expected = names.len() + usize::from(add_exports);
+        if expected == 0 {
+            return Self::Empty;
+        }
+        if expected <= SMALL_RESERVED_LIMIT {
+            let mut entries: Vec<(JsString, bool)> = Vec::with_capacity(expected);
+            for name in names {
+                if remove_exports && name == "exports" {
+                    continue;
+                }
+                if !entries.iter().any(|(existing, _)| *existing == name) {
+                    entries.push((name, false));
+                }
+            }
+            if add_exports && !entries.iter().any(|(existing, _)| *existing == "exports") {
+                entries.push((JsString::from("exports"), false));
+            }
+            let live = entries.len();
+            if live == 0 {
+                Self::Empty
+            } else {
+                Self::Small { entries, live }
+            }
+        } else {
+            let mut set = IndexSet::with_capacity_and_hasher(expected, Default::default());
+            set.extend(names);
+            if add_exports {
+                set.insert(JsString::from("exports"));
+            } else if remove_exports {
+                set.shift_remove(&JsString::from("exports"));
+            }
+            Self::new(set)
         }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.live == 0
+        matches!(self, Self::Empty)
     }
 
     pub(crate) fn contains(&self, name: &JsString) -> bool {
-        self.live != 0
-            && self
-                .names
-                .get_index_of(name)
-                .is_some_and(|index| !self.removed[index])
+        match self {
+            Self::Empty => false,
+            Self::Small { entries, .. } => entries
+                .iter()
+                .any(|(existing, removed)| !*removed && existing == name),
+            Self::Set {
+                names,
+                removed,
+                live,
+            } => {
+                *live != 0
+                    && names
+                        .get_index_of(name)
+                        .is_some_and(|index| !removed[index])
+            }
+        }
     }
 
     pub(crate) fn remove(&mut self, name: &JsString) {
-        if let Some(index) = self.names.get_index_of(name)
-            && !self.removed[index]
-        {
-            self.removed[index] = true;
-            self.live -= 1;
-            if self.live == 0 {
-                *self = Self::default();
+        match self {
+            Self::Empty => {}
+            Self::Small { entries, live } => {
+                for (existing, removed) in entries.iter_mut() {
+                    if !*removed && existing == name {
+                        *removed = true;
+                        *live -= 1;
+                        if *live == 0 {
+                            *self = Self::Empty;
+                        }
+                        return;
+                    }
+                }
+            }
+            Self::Set {
+                names,
+                removed,
+                live,
+            } => {
+                if let Some(index) = names.get_index_of(name)
+                    && !removed[index]
+                {
+                    removed[index] = true;
+                    *live -= 1;
+                    if *live == 0 {
+                        *self = Self::Empty;
+                    }
+                }
             }
         }
     }
 
     /// The names not removed, in insertion order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &JsString> {
-        self.names
-            .iter()
-            .zip(&self.removed)
-            .filter_map(|(name, &removed)| (!removed).then_some(name))
+        let (small, set) = match self {
+            Self::Empty => (None, None),
+            Self::Small { entries, .. } => (Some(entries.iter()), None),
+            Self::Set { names, removed, .. } => (None, Some(names.iter().zip(removed.iter()))),
+        };
+        small
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, removed)| (!*removed).then_some(name))
+            .chain(
+                set.into_iter()
+                    .flatten()
+                    .filter_map(|(name, &removed)| (!removed).then_some(name)),
+            )
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.live
+        match self {
+            Self::Empty => 0,
+            Self::Small { live, .. } | Self::Set { live, .. } => *live,
+        }
     }
 }
 
@@ -365,6 +496,7 @@ impl TypedScope {
             is_bottom,
             reserved_names,
             qualified_roots: IndexSet::default(),
+            qualified_prop_mask: 0,
             has_this_qualified: false,
             view: OnceLock::new(),
         });
@@ -644,13 +776,17 @@ impl TypedScope {
             return arena.find_declared_var(parent, name).0;
         };
         let root_units = &units[..dot];
-        if ImplicitVar::of_units(root_units).is_some() {
-            let root_name = JsString::from_slice(root_units);
+        if let Some(implicit) = ImplicitVar::of_units(root_units) {
+            let root_name = implicit.js_name();
             let owner = abstract_scope_get_var(self, compiler, &root_name).map_or_else(
                 || self.get_global_scope(compiler),
                 |var| var.get_scope(compiler),
             );
-            return owner.get_own_slot(compiler, name);
+            let owner_data = owner.data(compiler);
+            if owner_data.qualified_roots.is_empty() {
+                return None;
+            }
+            return owner_data.abstract_scope.vars.get(name).copied();
         }
 
         let (root_var, last_scope) = arena
@@ -665,6 +801,34 @@ impl TypedScope {
             return None;
         }
         owner_data.abstract_scope.vars.get(name).copied()
+    }
+
+    /// Rust-only (performance divergence): `get_var` for a simple non-qualified, non-implicit
+    /// identifier directly against an already-borrowed `TypedScopeArena` (zero `JsString` clone
+    /// and zero `dyn Any` downcast). Returns `None` if `name` is an implicit var or qualified,
+    /// signalling the caller to fall back to `get_var_by_ref`.
+    #[inline]
+    pub(crate) fn get_simple_var_in_arena(
+        self,
+        arena: &TypedScopeArena,
+        name: &JsString,
+    ) -> Result<Option<TypedVar>, ()> {
+        let scope_data = &arena.scopes[self.index()];
+        if let Some(&var) = scope_data.abstract_scope.vars.get(name) {
+            return Ok(Some(var));
+        }
+        let units = name.as_units();
+        if ImplicitVar::of_units(units).is_some() || units.contains(&u16::from(b'.')) {
+            return Err(());
+        }
+        let Some(parent) = (if arena.non_empty_parents_valid {
+            scope_data.non_empty_parent
+        } else {
+            scope_data.parent
+        }) else {
+            return Ok(None);
+        };
+        Ok(arena.find_declared_var(parent, name).0)
     }
 
     /// Rust-only (performance divergence): `get_var` for the root prefix of a qualified name
@@ -685,8 +849,8 @@ impl TypedScope {
         if let Some(&var) = scope_data.abstract_scope.vars.get_units(key) {
             return Some(var);
         }
-        if ImplicitVar::of_units(root_units).is_some() {
-            let root_name = JsString::from_slice(root_units);
+        if let Some(implicit) = ImplicitVar::of_units(root_units) {
+            let root_name = implicit.js_name();
             return abstract_scope_get_var(self, compiler, &root_name);
         }
         let parent = if arena.non_empty_parents_valid {
@@ -724,57 +888,94 @@ impl TypedScope {
 
     /// Rust-only (performance divergence): under one arena read, check whether any scope on the
     /// enclosing chain from `self` to global (or the owning scope of `root_name`) has any declared
-    /// qualified var starting with `root_name.`, and also return the `TypedVar` for `root_name` if
-    /// found.
-    pub(crate) fn may_have_qualified_name(
+    /// qualified var starting with `root_name.` (and, if `prop_bit != 0`, ending with that
+    /// property's Bloom bit), and also return the `TypedVar` for `root_name` if found.
+    pub(crate) fn may_have_qualified_name_with_prop_bit(
         self,
         compiler: &AbstractCompiler,
         root_name: &JsString,
+        prop_bit: u64,
     ) -> (bool, Option<TypedVar>) {
         let arena = TypedScopeArena::read(compiler);
+        let use_non_empty = arena.non_empty_parents_valid;
         let mut cur = self;
         let mut root_var = None;
         let mut has_qualified = false;
         loop {
             let scope_data = &arena.scopes[cur.index()];
-            if !has_qualified && scope_data.qualified_roots.contains(root_name) {
+            if !has_qualified
+                && !scope_data.qualified_roots.is_empty()
+                && (prop_bit == 0 || (scope_data.qualified_prop_mask & prop_bit) != 0)
+                && scope_data.qualified_roots.contains(root_name)
+            {
                 has_qualified = true;
             }
             if root_var.is_none()
                 && let Some(&var) = scope_data.abstract_scope.vars.get(root_name)
             {
                 root_var = Some(var);
+                if has_qualified {
+                    // Already know both `has_qualified` and `root_var`.
+                    break;
+                }
             }
-            match scope_data.parent {
+            let next = if use_non_empty {
+                scope_data.non_empty_parent
+            } else {
+                scope_data.parent
+            };
+            match next {
                 Some(parent) => cur = parent,
                 None => break,
             }
         }
         if !has_qualified && let Some(var) = root_var {
             let owner = closure_rhino::check_not_null!(arena.vars[var.index()].abstract_var.scope);
-            has_qualified = arena.scopes[owner.index()]
-                .qualified_roots
-                .contains(root_name);
+            let owner_data = &arena.scopes[owner.index()];
+            has_qualified = !owner_data.qualified_roots.is_empty()
+                && (prop_bit == 0 || (owner_data.qualified_prop_mask & prop_bit) != 0)
+                && owner_data.qualified_roots.contains(root_name);
         }
         (has_qualified, root_var)
     }
 
+    pub(crate) fn may_have_qualified_name(
+        self,
+        compiler: &AbstractCompiler,
+        root_name: &JsString,
+    ) -> (bool, Option<TypedVar>) {
+        self.may_have_qualified_name_with_prop_bit(compiler, root_name, 0)
+    }
+
     /// Rust-only (performance divergence): under one arena read, check whether any scope on the
     /// enclosing chain from `self` to global (or the `this` scope) has any declared qualified var
-    /// starting with `"this."`.
-    pub(crate) fn may_have_this_qualified_name(self, compiler: &AbstractCompiler) -> bool {
+    /// starting with `"this."` matching `prop_bit` (or any `"this."` var when `prop_bit == 0`).
+    pub(crate) fn may_have_this_qualified_name_with_prop_bit(
+        self,
+        compiler: &AbstractCompiler,
+        prop_bit: u64,
+    ) -> bool {
         let this_scope = self.get_scope_of_this(compiler);
         let arena = TypedScopeArena::read(compiler);
-        if arena.scopes[this_scope.index()].has_this_qualified {
+        let matches = |d: &TypedScopeData| {
+            d.has_this_qualified && (prop_bit == 0 || (d.qualified_prop_mask & prop_bit) != 0)
+        };
+        if matches(&arena.scopes[this_scope.index()]) {
             return true;
         }
+        let use_non_empty = arena.non_empty_parents_valid;
         let mut cur = self;
         loop {
             let scope_data = &arena.scopes[cur.index()];
-            if scope_data.has_this_qualified {
+            if matches(scope_data) {
                 return true;
             }
-            match scope_data.parent {
+            let next = if use_non_empty {
+                scope_data.non_empty_parent
+            } else {
+                scope_data.parent
+            };
+            match next {
                 Some(parent) => cur = parent,
                 None => return false,
             }
@@ -884,6 +1085,7 @@ impl AbstractScope for TypedScope {
                 scope.has_this_qualified = true;
             }
             scope.qualified_roots.insert(root);
+            scope.qualified_prop_mask |= qualified_prop_suffix_bit(&name);
         }
         if let Some(replaced) = scope.abstract_scope.vars.insert(name, var) {
             arena.watch.touched(replaced);

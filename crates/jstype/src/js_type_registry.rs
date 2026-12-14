@@ -168,6 +168,9 @@ pub struct JSTypeRegistry {
     /// `TypeInference::add_missing_interface_properties` safely reuse ensured-interface caches
     /// across subclasses.
     prototype_mutation_epoch: u64,
+    /// Rust-only (performance divergence): monotonic counter incremented whenever a property is
+    /// allocated or its type is mutated, used by `CLOSURE_RS_ACYCLIC_INFERENCE=verify`.
+    property_mutation_epoch: u64,
     /// Rust-only: the lookups of compile inputs recorded for a snapshot (see `snapshot`).
     snapshot_lookups: Option<Box<Mutex<snapshot::LookupLog>>>,
     i_object_index_template_key: Option<TypeId>,
@@ -825,6 +828,16 @@ impl JSTypeRegistry {
     pub(crate) fn bump_prototype_mutation_epoch(&mut self) {
         self.prototype_mutation_epoch = self.prototype_mutation_epoch.wrapping_add(1);
     }
+    /// Rust-only (performance divergence): monotonic counter bumped whenever a property is
+    /// allocated or its type is mutated.
+    #[inline]
+    pub fn property_mutation_epoch(&self) -> u64 {
+        self.property_mutation_epoch
+    }
+    #[inline]
+    pub(crate) fn bump_property_mutation_epoch(&mut self) {
+        self.property_mutation_epoch = self.property_mutation_epoch.wrapping_add(1);
+    }
     // port: JSTypeRegistry#registerPropertyOnType
     pub fn register_property_on_type(
         &mut self,
@@ -1184,6 +1197,7 @@ impl JSTypeRegistry {
             each_ref_type_indexed_by_property: IndexMap::<_, _>::default(),
             property_registration_epoch: 0,
             prototype_mutation_epoch: 0,
+            property_mutation_epoch: 0,
             snapshot_lookups: None,
             i_object_index_template_key: None,
             i_object_element_template_key: None,
@@ -1218,6 +1232,10 @@ impl JSTypeRegistry {
         closer.close(&mut registry, ast);
         registry.builtin_interner = Some(BuiltinTypeInterner::create(&mut registry, ast));
         registry
+    }
+    #[inline]
+    pub fn type_count(&self) -> usize {
+        self.types.len()
     }
     #[inline]
     pub(crate) fn data(&self, id: TypeId) -> &JSTypeData {
@@ -1259,6 +1277,7 @@ impl JSTypeRegistry {
     pub(crate) fn alloc_property(&mut self, data: PropertyData) -> PropertyId {
         let id = PropertyId(self.properties.len() as u32);
         self.properties.push(data);
+        self.bump_property_mutation_epoch();
         id
     }
     pub(crate) fn alloc(&mut self, kind: JSTypeKind, map: Option<Arc<TemplateTypeMap>>) -> TypeId {
@@ -1277,6 +1296,7 @@ impl JSTypeRegistry {
         self.reporter.clone()
     }
     /// The result already installed by JSType.resolve, with the same resolver phase check.
+    #[inline]
     pub(crate) fn cached_resolution(&self, ty: TypeId) -> Option<TypeId> {
         self.resolver.assert_legal_to_resolve_types();
         self.data(ty).resolve_result

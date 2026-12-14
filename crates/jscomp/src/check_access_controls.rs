@@ -2501,6 +2501,89 @@ impl Callback for CheckAccessControls {
     fn visit(&mut self, traversal: &mut NodeTraversal<'_>, node: NodeId, parent: Option<NodeId>) {
         if self.fast_active {
             let token = node.get_token(traversal);
+            let is_extends = parent.is_some_and(|p| {
+                p.is_class(traversal) && node.is_second_child_of(traversal, Some(p))
+            });
+            // Rust-only (performance divergence): tokens that are not identifiers, property
+            // accesses/definitions, functions/classes, or `extends` targets, and can never hold a
+            // constructor `FunctionType`, have no deprecation, visibility, constant-property, or
+            // scope-exit work.
+            if !is_extends
+                && matches!(
+                    token,
+                    Token::NUMBER
+                        | Token::STRINGLIT
+                        | Token::BIGINT
+                        | Token::TRUE
+                        | Token::FALSE
+                        | Token::NULL
+                        | Token::VOID
+                        | Token::TYPEOF
+                        | Token::NOT
+                        | Token::BITNOT
+                        | Token::POS
+                        | Token::NEG
+                        | Token::INC
+                        | Token::DEC
+                        | Token::EQ
+                        | Token::NE
+                        | Token::SHEQ
+                        | Token::SHNE
+                        | Token::LT
+                        | Token::LE
+                        | Token::GT
+                        | Token::GE
+                        | Token::IN
+                        | Token::INSTANCEOF
+                        | Token::ADD
+                        | Token::SUB
+                        | Token::MUL
+                        | Token::DIV
+                        | Token::MOD
+                        | Token::EXPONENT
+                        | Token::BITOR
+                        | Token::BITXOR
+                        | Token::BITAND
+                        | Token::LSH
+                        | Token::RSH
+                        | Token::URSH
+                        | Token::DELPROP
+                        | Token::TEMPLATELIT
+                        | Token::TEMPLATELIT_STRING
+                        | Token::REGEXP
+                        | Token::ARRAYLIT
+                        | Token::OBJECTLIT
+                        | Token::EXPR_RESULT
+                        | Token::BLOCK
+                        | Token::IF
+                        | Token::WHILE
+                        | Token::DO
+                        | Token::FOR
+                        | Token::FOR_IN
+                        | Token::FOR_OF
+                        | Token::FOR_AWAIT_OF
+                        | Token::RETURN
+                        | Token::BREAK
+                        | Token::CONTINUE
+                        | Token::EMPTY
+                        | Token::VAR
+                        | Token::LET
+                        | Token::CONST
+                        | Token::PARAM_LIST
+                        | Token::SCRIPT
+                        | Token::MODULE_BODY
+                        | Token::SWITCH
+                        | Token::SWITCH_BODY
+                        | Token::CASE
+                        | Token::DEFAULT_CASE
+                        | Token::TRY
+                        | Token::CATCH
+                        | Token::THROW
+                        | Token::CLASS_MEMBERS
+                )
+            {
+                return;
+            }
             let node_jstype = node.get_jstype(traversal);
             let is_prop_node = matches!(
                 token,
@@ -2512,9 +2595,6 @@ impl Callback for CheckAccessControls {
                     | Token::MEMBER_FIELD_DEF
             );
             let is_fn_or_class = matches!(token, Token::FUNCTION | Token::CLASS);
-            let is_extends = parent.is_some_and(|p| {
-                p.is_class(traversal) && node.is_second_child_of(traversal, Some(p))
-            });
             if node_jstype.is_none()
                 && token != Token::NAME
                 && !is_prop_node
@@ -2529,6 +2609,14 @@ impl Callback for CheckAccessControls {
             } else {
                 IdentifierBehaviour::NON_CONSTRUCTOR
             };
+            if identifier_behaviour == IdentifierBehaviour::NON_CONSTRUCTOR
+                && token != Token::NAME
+                && !is_prop_node
+                && !is_fn_or_class
+                && !is_extends
+            {
+                return;
+            }
             if token == Token::NAME && identifier_behaviour == IdentifierBehaviour::NON_CONSTRUCTOR
             {
                 self.check_non_constructor_name(traversal, node);

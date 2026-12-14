@@ -705,6 +705,76 @@ impl PropertyMap {
             }
         }
     }
+    /// Rust-only (performance divergence): visits own property names matching `pred` in Java
+    /// TreeMap (UTF-16 sorted) order, filtering before collecting and sorting so large extern
+    /// property maps avoid allocating and sorting filtered-out keys.
+    pub(crate) fn for_each_own_property_name_filtered(
+        &self,
+        mut pred: impl FnMut(&JsString) -> bool,
+        mut visit: impl FnMut(&JsString),
+    ) {
+        let len = self.properties.len();
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
+            self.properties.for_each_key(|k| {
+                if pred(k) {
+                    visit(k);
+                }
+            });
+            return;
+        }
+        const INLINE_CAP: usize = 16;
+        let mut inline: [Option<&JsString>; INLINE_CAP] = [None; INLINE_CAP];
+        let mut inline_len = 0usize;
+        let mut spill: Vec<&JsString> = Vec::new();
+        macro_rules! push_matched {
+            ($k:expr) => {{
+                let k = $k;
+                if pred(k) {
+                    if !spill.is_empty() {
+                        spill.push(k);
+                    } else if inline_len < INLINE_CAP {
+                        inline[inline_len] = Some(k);
+                        inline_len += 1;
+                    } else {
+                        spill.reserve(INLINE_CAP * 2);
+                        for slot in &inline[..inline_len] {
+                            spill.push(slot.unwrap());
+                        }
+                        spill.push(k);
+                    }
+                }
+            }};
+        }
+        match &self.properties {
+            PropertyTable::Empty => {}
+            PropertyTable::Small(s) => {
+                for (k, _) in s.entries[..s.len()].iter().flatten() {
+                    push_matched!(k);
+                }
+            }
+            PropertyTable::Large(l) => {
+                for k in &l.keys {
+                    push_matched!(k);
+                }
+            }
+        }
+        if !spill.is_empty() {
+            spill.sort_unstable();
+            for name in spill {
+                visit(name);
+            }
+        } else if inline_len == 1 {
+            visit(inline[0].unwrap());
+        } else if inline_len > 1 {
+            inline[..inline_len].sort_unstable_by(|a, b| a.unwrap().cmp(b.unwrap()));
+            for slot in &inline[..inline_len] {
+                visit(slot.unwrap());
+            }
+        }
+    }
     // port: PropertyMap#getOwnKnownSymbols
     pub fn get_own_known_symbols(&self) -> Vec<TypeId> {
         self.known_symbols

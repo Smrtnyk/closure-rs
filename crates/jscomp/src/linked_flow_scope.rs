@@ -26,7 +26,7 @@ use crate::{
     flow_scope::{FlowScope, FlowSlot},
     graph::{annotation::Annotation, lattice_element::LatticeElement},
     node_util::NodeUtil,
-    typed_scope::TypedScope,
+    typed_scope::{TypedScope, TypedScopeArena, qualified_prop_suffix_bit},
     typed_var::TypedVar,
 };
 use closure_jstype::{TypeId, prelude::JSType};
@@ -84,16 +84,823 @@ fn qualified_root_mask(symbol: &JsString) -> u64 {
     }
 }
 
-/// Rust-only (performance divergence): overlay slot map for one syntactic scope, storing
-/// `Option<TypeId>` directly by value (instead of `Arc<OverlaySlot>`) inside `HamtPMap` and
-/// stored by value in `LinkedFlowScope::scopes` (instead of `Arc<OverlayScope>`), eliminating two
-/// heap allocations and atomic reference-count pairs per inferred slot update.
-type SlotMap = HamtPMap<JsString, Option<TypeId>>;
+/// Rust-only (performance divergence): zero-clone slot lookup result for hot callers
+/// (`TypeInference::traverse_name`, `get_property_type`) that never inspect `OverlaySlot::name`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SlotLookup {
+    Var(TypedVar),
+    Overlay(Option<TypeId>),
+}
+
+impl SlotLookup {
+    #[inline]
+    pub(crate) fn is_type_inferred(self, compiler: &AbstractCompiler) -> bool {
+        match self {
+            Self::Var(v) => v.is_type_inferred(compiler),
+            Self::Overlay(_) => true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_type(self, compiler: &AbstractCompiler) -> Option<TypeId> {
+        match self {
+            Self::Var(v) => v.get_type(compiler),
+            Self::Overlay(ty) => ty,
+        }
+    }
+}
+
+/// Rust-only (performance divergence): compact small-optimized COW overlay map for one syntactic
+/// scope. Most functions refine `<= 16` slots per scope, which stay in one flat `Arc<Vec<_>>`
+/// instead of a multi-node HAMT; larger scopes spill to `HamtPMap` for O(log N) structural sharing.
+const SMALL_SLOT_MAX: usize = 16;
+
+#[derive(Debug, Clone)]
+enum SlotOverlayMap {
+    Empty,
+    Small(Arc<Vec<(JsString, Option<TypeId>)>>),
+    Hamt(HamtPMap<JsString, Option<TypeId>>),
+}
+
+impl PartialEq for SlotOverlayMap {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
+impl SlotOverlayMap {
+    #[inline]
+    fn empty() -> Self {
+        Self::Empty
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Small(v) => v.is_empty(),
+            Self::Hamt(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Small(a), Self::Small(b)) => Arc::ptr_eq(a, b),
+            (Self::Hamt(a), Self::Hamt(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &JsString) -> Option<&Option<TypeId>> {
+        match self {
+            Self::Empty => None,
+            Self::Small(entries) => {
+                for (k, v) in entries.iter() {
+                    if k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            Self::Hamt(map) => map.get(key),
+        }
+    }
+
+    fn to_hamt(&self) -> HamtPMap<JsString, Option<TypeId>> {
+        match self {
+            Self::Empty => HamtPMap::empty(),
+            Self::Small(entries) => {
+                let mut m = HamtPMap::empty();
+                for (k, v) in entries.iter() {
+                    m.plus_in_place(k.clone(), *v);
+                }
+                m
+            }
+            Self::Hamt(map) => map.clone(),
+        }
+    }
+
+    fn deep_clone_hamt(&self) -> Self {
+        match self {
+            Self::Empty => Self::Hamt(HamtPMap::empty()),
+            Self::Small(_) => Self::Hamt(self.to_hamt()),
+            Self::Hamt(map) => Self::Hamt(map.deep_clone_with(&mut |t| *t)),
+        }
+    }
+
+    fn assert_invariants(&self) {
+        if let Self::Hamt(map) = self {
+            map.assert_invariants();
+        }
+    }
+
+    fn plus_ref_persistent(&self, key: &JsString, value: Option<TypeId>) -> Self {
+        match self {
+            Self::Empty => Self::Hamt(HamtPMap::empty().plus(key.clone(), value)),
+            Self::Small(_) => Self::Hamt(self.to_hamt().plus_ref(key, value)),
+            Self::Hamt(map) => {
+                let updated = map.plus_ref(key, value);
+                if updated.ptr_eq(map) {
+                    self.clone()
+                } else {
+                    Self::Hamt(updated)
+                }
+            }
+        }
+    }
+
+    fn plus_ref_cow_persistent(&self, key: &JsString, value: Option<TypeId>) -> Self {
+        match self {
+            Self::Empty => Self::Small(Arc::new(vec![(key.clone(), value)])),
+            Self::Small(entries) => {
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if k == key {
+                        if *v == value {
+                            return self.clone();
+                        }
+                        let mut next = (**entries).clone();
+                        next[i].1 = value;
+                        return Self::Small(Arc::new(next));
+                    }
+                }
+                if entries.len() < SMALL_SLOT_MAX {
+                    let mut next = Vec::with_capacity(entries.len() + 1);
+                    next.extend_from_slice(entries);
+                    next.push((key.clone(), value));
+                    Self::Small(Arc::new(next))
+                } else {
+                    let mut m = self.to_hamt();
+                    m.plus_ref_in_place(key, value);
+                    Self::Hamt(m)
+                }
+            }
+            Self::Hamt(map) => {
+                let updated = map.plus_ref(key, value);
+                if updated.ptr_eq(map) {
+                    self.clone()
+                } else {
+                    Self::Hamt(updated)
+                }
+            }
+        }
+    }
+
+    fn plus_ref_in_place(&mut self, key: &JsString, value: Option<TypeId>) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::Small(Arc::new(vec![(key.clone(), value)]));
+                true
+            }
+            Self::Small(arc) => {
+                for (i, (k, v)) in arc.iter().enumerate() {
+                    if k == key {
+                        if *v == value {
+                            return false;
+                        }
+                        Arc::make_mut(arc)[i].1 = value;
+                        return true;
+                    }
+                }
+                if arc.len() < SMALL_SLOT_MAX {
+                    Arc::make_mut(arc).push((key.clone(), value));
+                } else {
+                    let mut m = self.to_hamt();
+                    m.plus_ref_in_place(key, value);
+                    *self = Self::Hamt(m);
+                }
+                true
+            }
+            Self::Hamt(map) => map.plus_ref_in_place(key, value),
+        }
+    }
+
+    fn equivalent(
+        &self,
+        other: &Self,
+        mut eq: impl FnMut(&Option<TypeId>, &Option<TypeId>) -> bool,
+    ) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        match (self, other) {
+            (Self::Empty, b) => b.is_empty(),
+            (a, Self::Empty) => a.is_empty(),
+            (Self::Small(a), Self::Small(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for (k, va) in a.iter() {
+                    let Some(vb) = other.get(k) else {
+                        return false;
+                    };
+                    if !eq(va, vb) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (Self::Hamt(a), Self::Hamt(b)) => a.equivalent(b, eq),
+            (a, b) => a.to_hamt().equivalent(&b.to_hamt(), eq),
+        }
+    }
+
+    fn reconcile(
+        &self,
+        other: &Self,
+        f: &mut impl FnMut(
+            &JsString,
+            Option<&Option<TypeId>>,
+            Option<&Option<TypeId>>,
+        ) -> Option<TypeId>,
+    ) -> Self {
+        if self.ptr_eq(other) {
+            return self.clone();
+        }
+        match (self, other) {
+            (Self::Empty, Self::Empty) => Self::Empty,
+            (Self::Small(a), Self::Empty) => {
+                let mut diff_idx = None;
+                let mut diff_val = None;
+                for (i, (k, va)) in a.iter().enumerate() {
+                    let merged = f(k, Some(va), None);
+                    if merged != *va {
+                        diff_idx = Some(i);
+                        diff_val = Some(merged);
+                        break;
+                    }
+                }
+                let Some(idx) = diff_idx else {
+                    return Self::Small(Arc::clone(a));
+                };
+                let mut out = Vec::with_capacity(a.len());
+                out.extend_from_slice(&a[..idx]);
+                out.push((a[idx].0.clone(), diff_val.unwrap()));
+                for (k, va) in &a[idx + 1..] {
+                    out.push((k.clone(), f(k, Some(va), None)));
+                }
+                Self::Small(Arc::new(out))
+            }
+            (Self::Empty, Self::Small(b)) => {
+                let mut diff_idx = None;
+                let mut diff_val = None;
+                for (i, (k, vb)) in b.iter().enumerate() {
+                    let merged = f(k, None, Some(vb));
+                    if merged != *vb {
+                        diff_idx = Some(i);
+                        diff_val = Some(merged);
+                        break;
+                    }
+                }
+                let Some(idx) = diff_idx else {
+                    return Self::Small(Arc::clone(b));
+                };
+                let mut out = Vec::with_capacity(b.len());
+                out.extend_from_slice(&b[..idx]);
+                out.push((b[idx].0.clone(), diff_val.unwrap()));
+                for (k, vb) in &b[idx + 1..] {
+                    out.push((k.clone(), f(k, None, Some(vb))));
+                }
+                Self::Small(Arc::new(out))
+            }
+            (Self::Small(a), Self::Small(b)) => {
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                for (k, va) in a.iter() {
+                    let vb = other.get(k);
+                    out.push((k.clone(), f(k, Some(va), vb)));
+                }
+                for (k, vb) in b.iter() {
+                    if self.get(k).is_none() {
+                        out.push((k.clone(), f(k, None, Some(vb))));
+                    }
+                }
+                if out.is_empty() {
+                    Self::Empty
+                } else if out.len() <= SMALL_SLOT_MAX {
+                    Self::Small(Arc::new(out))
+                } else {
+                    let mut m = HamtPMap::empty();
+                    for (k, v) in out {
+                        m.plus_in_place(k, v);
+                    }
+                    Self::Hamt(m)
+                }
+            }
+            (a, b) => Self::Hamt(a.to_hamt().reconcile(&b.to_hamt(), f)),
+        }
+    }
+}
+
+/// Rust-only (performance divergence): compact outer scope map for `LinkedFlowScope`. Most flow
+/// scopes overlay 0 or 1 syntactic scope (`Empty` / `Single`), avoiding outer HAMT hashing and
+/// node allocations entirely; up to 8 scopes stay in a flat `Arc<Vec<_>>`, spilling to `HamtPMap`
+/// beyond that.
+const SMALL_SCOPE_MAX: usize = 8;
+
+#[derive(Debug, Clone)]
+enum ScopeOverlayMap {
+    Empty,
+    Single(TypedScope, SlotOverlayMap),
+    Small(Arc<Vec<(TypedScope, SlotOverlayMap)>>),
+    Hamt(HamtPMap<TypedScope, SlotOverlayMap>),
+}
+
+impl ScopeOverlayMap {
+    #[inline]
+    fn empty() -> Self {
+        Self::Empty
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, m) => m.is_empty(),
+            Self::Small(v) => v.is_empty(),
+            Self::Hamt(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => true,
+            (Self::Single(sa, ma), Self::Single(sb, mb)) => sa == sb && ma.ptr_eq(mb),
+            (Self::Small(a), Self::Small(b)) => Arc::ptr_eq(a, b),
+            (Self::Hamt(a), Self::Hamt(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn get(&self, scope: &TypedScope) -> Option<&SlotOverlayMap> {
+        match self {
+            Self::Empty => None,
+            Self::Single(s, m) => (*s == *scope).then_some(m),
+            Self::Small(entries) => {
+                for (s, m) in entries.iter() {
+                    if *s == *scope {
+                        return Some(m);
+                    }
+                }
+                None
+            }
+            Self::Hamt(map) => map.get(scope),
+        }
+    }
+
+    fn to_hamt(&self) -> HamtPMap<TypedScope, SlotOverlayMap> {
+        match self {
+            Self::Empty => HamtPMap::empty(),
+            Self::Single(s, m) => HamtPMap::empty().plus(*s, m.clone()),
+            Self::Small(entries) => {
+                let mut out = HamtPMap::empty();
+                for (s, m) in entries.iter() {
+                    out.plus_in_place(*s, m.clone());
+                }
+                out
+            }
+            Self::Hamt(map) => map.clone(),
+        }
+    }
+
+    fn to_hamt_deep(&self) -> HamtPMap<TypedScope, HamtPMap<JsString, Option<TypeId>>> {
+        match self {
+            Self::Empty => HamtPMap::empty(),
+            Self::Single(s, m) => HamtPMap::empty().plus(*s, m.to_hamt()),
+            Self::Small(entries) => {
+                let mut out = HamtPMap::empty();
+                for (s, m) in entries.iter() {
+                    out.plus_in_place(*s, m.to_hamt());
+                }
+                out
+            }
+            Self::Hamt(map) => {
+                let mut out = HamtPMap::empty();
+                for s in map.keys() {
+                    if let Some(m) = map.get(s) {
+                        out.plus_in_place(*s, m.to_hamt());
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn deep_clone_hamt(&self) -> Self {
+        let mut out = HamtPMap::empty();
+        for (s, m) in self.to_hamt_deep_entries() {
+            out.plus_in_place(s, m);
+        }
+        Self::Hamt(out)
+    }
+
+    fn to_hamt_deep_entries(&self) -> Vec<(TypedScope, SlotOverlayMap)> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(s, m) => vec![(*s, m.deep_clone_hamt())],
+            Self::Small(entries) => entries
+                .iter()
+                .map(|(s, m)| (*s, m.deep_clone_hamt()))
+                .collect(),
+            Self::Hamt(map) => map
+                .keys()
+                .filter_map(|s| map.get(s).map(|m| (*s, m.deep_clone_hamt())))
+                .collect(),
+        }
+    }
+
+    fn assert_invariants(&self) {
+        match self {
+            Self::Empty => {}
+            Self::Single(_, m) => m.assert_invariants(),
+            Self::Small(entries) => {
+                for (_, m) in entries.iter() {
+                    m.assert_invariants();
+                }
+            }
+            Self::Hamt(map) => {
+                map.assert_invariants();
+                for m in map.values() {
+                    m.assert_invariants();
+                }
+            }
+        }
+    }
+
+    fn plus_persistent(&self, scope: TypedScope, slots: SlotOverlayMap) -> Self {
+        let map = self.to_hamt();
+        let updated = map.plus(scope, slots);
+        if let Self::Hamt(orig) = self
+            && updated.ptr_eq(orig)
+        {
+            self.clone()
+        } else {
+            Self::Hamt(updated)
+        }
+    }
+
+    fn plus_cow_persistent(&self, scope: TypedScope, slots: SlotOverlayMap) -> Self {
+        match self {
+            Self::Empty => Self::Single(scope, slots),
+            Self::Single(s, m) => {
+                if *s == scope {
+                    if m.ptr_eq(&slots) {
+                        self.clone()
+                    } else {
+                        Self::Single(scope, slots)
+                    }
+                } else {
+                    Self::Small(Arc::new(vec![(*s, m.clone()), (scope, slots)]))
+                }
+            }
+            Self::Small(entries) => {
+                for (i, (s, m)) in entries.iter().enumerate() {
+                    if *s == scope {
+                        if m.ptr_eq(&slots) {
+                            return self.clone();
+                        }
+                        let mut next = (**entries).clone();
+                        next[i].1 = slots;
+                        return Self::Small(Arc::new(next));
+                    }
+                }
+                if entries.len() < SMALL_SCOPE_MAX {
+                    let mut next = Vec::with_capacity(entries.len() + 1);
+                    next.extend_from_slice(entries);
+                    next.push((scope, slots));
+                    Self::Small(Arc::new(next))
+                } else {
+                    let mut map = self.to_hamt();
+                    map.plus_in_place(scope, slots);
+                    Self::Hamt(map)
+                }
+            }
+            Self::Hamt(map) => {
+                let updated = map.plus(scope, slots);
+                if updated.ptr_eq(map) {
+                    self.clone()
+                } else {
+                    Self::Hamt(updated)
+                }
+            }
+        }
+    }
+
+    fn upsert_slot_in_place(
+        &mut self,
+        scope: TypedScope,
+        symbol: &JsString,
+        type_: Option<TypeId>,
+    ) -> bool {
+        match self {
+            Self::Empty => {
+                let mut slots = SlotOverlayMap::empty();
+                slots.plus_ref_in_place(symbol, type_);
+                *self = Self::Single(scope, slots);
+                true
+            }
+            Self::Single(s, m) => {
+                if *s == scope {
+                    m.plus_ref_in_place(symbol, type_)
+                } else {
+                    let existing_s = *s;
+                    let existing_m = std::mem::replace(m, SlotOverlayMap::Empty);
+                    let mut new_m = SlotOverlayMap::empty();
+                    new_m.plus_ref_in_place(symbol, type_);
+                    *self = Self::Small(Arc::new(vec![(existing_s, existing_m), (scope, new_m)]));
+                    true
+                }
+            }
+            Self::Small(arc) => {
+                for (i, (s, _)) in arc.iter().enumerate() {
+                    if *s == scope {
+                        return Arc::make_mut(arc)[i].1.plus_ref_in_place(symbol, type_);
+                    }
+                }
+                let mut new_m = SlotOverlayMap::empty();
+                new_m.plus_ref_in_place(symbol, type_);
+                if arc.len() < SMALL_SCOPE_MAX {
+                    Arc::make_mut(arc).push((scope, new_m));
+                } else {
+                    let mut map = self.to_hamt();
+                    map.plus_in_place(scope, new_m);
+                    *self = Self::Hamt(map);
+                }
+                true
+            }
+            Self::Hamt(map) => map.upsert_in_place(scope, |existing| {
+                let mut slots = existing.unwrap_or_else(SlotOverlayMap::empty);
+                let slot_changed = slots.plus_ref_in_place(symbol, type_);
+                (slots, slot_changed)
+            }),
+        }
+    }
+
+    fn minus(&self, scope: &TypedScope) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Single(s, _) => {
+                if *s == *scope {
+                    Self::Empty
+                } else {
+                    self.clone()
+                }
+            }
+            Self::Small(entries) => {
+                let Some(pos) = entries.iter().position(|(s, _)| *s == *scope) else {
+                    return self.clone();
+                };
+                if entries.len() == 1 {
+                    return Self::Empty;
+                }
+                if entries.len() == 2 {
+                    let other = &entries[1 - pos];
+                    return Self::Single(other.0, other.1.clone());
+                }
+                let mut next = Vec::with_capacity(entries.len() - 1);
+                next.extend_from_slice(&entries[..pos]);
+                next.extend_from_slice(&entries[pos + 1..]);
+                Self::Small(Arc::new(next))
+            }
+            Self::Hamt(map) => {
+                let updated = map.minus(scope);
+                if updated.is_empty() {
+                    Self::Empty
+                } else if updated.ptr_eq(map) {
+                    self.clone()
+                } else {
+                    Self::Hamt(updated)
+                }
+            }
+        }
+    }
+
+    fn minus_in_place(&mut self, scope: &TypedScope) {
+        match self {
+            Self::Empty => {}
+            Self::Single(s, _) => {
+                if *s == *scope {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Small(arc) => {
+                let Some(pos) = arc.iter().position(|(s, _)| *s == *scope) else {
+                    return;
+                };
+                if arc.len() == 1 {
+                    *self = Self::Empty;
+                } else if arc.len() == 2 {
+                    let other = arc[1 - pos].clone();
+                    *self = Self::Single(other.0, other.1);
+                } else {
+                    Arc::make_mut(arc).swap_remove(pos);
+                }
+            }
+            Self::Hamt(map) => {
+                map.minus_in_place(scope);
+                if map.is_empty() {
+                    *self = Self::Empty;
+                }
+            }
+        }
+    }
+
+    fn equivalent(
+        &self,
+        other: &Self,
+        mut eq: impl FnMut(&SlotOverlayMap, &SlotOverlayMap) -> bool,
+    ) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        match (self, other) {
+            (Self::Empty, b) => b.is_empty(),
+            (a, Self::Empty) => a.is_empty(),
+            (Self::Single(sa, ma), Self::Single(sb, mb)) => sa == sb && eq(ma, mb),
+            (Self::Single(sa, ma), Self::Small(b)) => {
+                b.len() == 1 && b[0].0 == *sa && eq(ma, &b[0].1)
+            }
+            (Self::Small(a), Self::Single(sb, mb)) => {
+                a.len() == 1 && a[0].0 == *sb && eq(&a[0].1, mb)
+            }
+            (Self::Small(a), Self::Small(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for (s, ma) in a.iter() {
+                    let Some(mb) = other.get(s) else {
+                        return false;
+                    };
+                    if !eq(ma, mb) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (Self::Hamt(a), Self::Hamt(b)) => a.equivalent(b, eq),
+            (a, b) => a.to_hamt().equivalent(&b.to_hamt(), eq),
+        }
+    }
+
+    fn from_small_entries(mut out: Vec<(TypedScope, SlotOverlayMap)>) -> Self {
+        match out.len() {
+            0 => Self::Empty,
+            1 => {
+                let (s, m) = out.pop().unwrap();
+                Self::Single(s, m)
+            }
+            n if n <= SMALL_SCOPE_MAX => Self::Small(Arc::new(out)),
+            _ => {
+                let mut map = HamtPMap::empty();
+                for (s, m) in out {
+                    map.plus_in_place(s, m);
+                }
+                Self::Hamt(map)
+            }
+        }
+    }
+
+    fn reconcile(
+        &self,
+        other: &Self,
+        f: &mut impl FnMut(
+            &TypedScope,
+            Option<&SlotOverlayMap>,
+            Option<&SlotOverlayMap>,
+        ) -> SlotOverlayMap,
+    ) -> Self {
+        if self.ptr_eq(other) {
+            return self.clone();
+        }
+        match (self, other) {
+            (Self::Empty, Self::Empty) => Self::Empty,
+            (Self::Single(sa, ma), Self::Empty) => {
+                let merged = f(sa, Some(ma), None);
+                if merged.is_empty() {
+                    Self::Empty
+                } else {
+                    Self::Single(*sa, merged)
+                }
+            }
+            (Self::Empty, Self::Single(sb, mb)) => {
+                let merged = f(sb, None, Some(mb));
+                if merged.is_empty() {
+                    Self::Empty
+                } else {
+                    Self::Single(*sb, merged)
+                }
+            }
+            (Self::Single(sa, ma), Self::Single(sb, mb)) => {
+                if sa == sb {
+                    let merged = f(sa, Some(ma), Some(mb));
+                    if merged.is_empty() {
+                        Self::Empty
+                    } else {
+                        Self::Single(*sa, merged)
+                    }
+                } else {
+                    let mut out = Vec::with_capacity(2);
+                    let m1 = f(sa, Some(ma), None);
+                    if !m1.is_empty() {
+                        out.push((*sa, m1));
+                    }
+                    let m2 = f(sb, None, Some(mb));
+                    if !m2.is_empty() {
+                        out.push((*sb, m2));
+                    }
+                    Self::from_small_entries(out)
+                }
+            }
+            (Self::Small(a), Self::Empty) => {
+                let mut out = Vec::with_capacity(a.len());
+                for (s, ma) in a.iter() {
+                    let m = f(s, Some(ma), None);
+                    if !m.is_empty() {
+                        out.push((*s, m));
+                    }
+                }
+                Self::from_small_entries(out)
+            }
+            (Self::Empty, Self::Small(b)) => {
+                let mut out = Vec::with_capacity(b.len());
+                for (s, mb) in b.iter() {
+                    let m = f(s, None, Some(mb));
+                    if !m.is_empty() {
+                        out.push((*s, m));
+                    }
+                }
+                Self::from_small_entries(out)
+            }
+            (Self::Single(sa, ma), Self::Small(b)) => {
+                let mut out = Vec::with_capacity(b.len() + 1);
+                let mb = other.get(sa);
+                let m = f(sa, Some(ma), mb);
+                if !m.is_empty() {
+                    out.push((*sa, m));
+                }
+                for (sb, mb) in b.iter() {
+                    if sb != sa {
+                        let m = f(sb, None, Some(mb));
+                        if !m.is_empty() {
+                            out.push((*sb, m));
+                        }
+                    }
+                }
+                Self::from_small_entries(out)
+            }
+            (Self::Small(a), Self::Single(sb, mb)) => {
+                let mut out = Vec::with_capacity(a.len() + 1);
+                let mut seen_b = false;
+                for (sa, ma) in a.iter() {
+                    let m = if sa == sb {
+                        seen_b = true;
+                        f(sa, Some(ma), Some(mb))
+                    } else {
+                        f(sa, Some(ma), None)
+                    };
+                    if !m.is_empty() {
+                        out.push((*sa, m));
+                    }
+                }
+                if !seen_b {
+                    let m = f(sb, None, Some(mb));
+                    if !m.is_empty() {
+                        out.push((*sb, m));
+                    }
+                }
+                Self::from_small_entries(out)
+            }
+            (Self::Small(a), Self::Small(b)) => {
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                for (sa, ma) in a.iter() {
+                    let m = f(sa, Some(ma), other.get(sa));
+                    if !m.is_empty() {
+                        out.push((*sa, m));
+                    }
+                }
+                for (sb, mb) in b.iter() {
+                    if self.get(sb).is_none() {
+                        let m = f(sb, None, Some(mb));
+                        if !m.is_empty() {
+                            out.push((*sb, m));
+                        }
+                    }
+                }
+                Self::from_small_entries(out)
+            }
+            (a, b) => Self::Hamt(a.to_hamt().reconcile(&b.to_hamt(), f)),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct LinkedFlowScope {
     // Map from TypedScope to its overlay slots.
-    scopes: HamtPMap<TypedScope, SlotMap>,
+    scopes: ScopeOverlayMap,
     function_scope: TypedScope,
     // The TypedScope for the block that this flow scope is defined for.
     syntactic_scope: TypedScope,
@@ -101,6 +908,9 @@ pub struct LinkedFlowScope {
     /// (before the first `.`) of qualified slot names present in `scopes`. `0` means no qualified
     /// overlay slots exist.
     qualified_overlay_roots: u64,
+    /// Rust-only (performance divergence): conservative 64-bit Bloom mask of final property
+    /// segments (after the last `.`) of qualified slot names present in `scopes`.
+    qualified_overlay_props: u64,
 }
 
 impl LinkedFlowScope {
@@ -110,21 +920,23 @@ impl LinkedFlowScope {
     /// joined scope with more than one direct parent. The parent is non-null only in the second
     /// case.
     fn new(
-        scopes: HamtPMap<TypedScope, SlotMap>,
+        scopes: ScopeOverlayMap,
         syntactic_scope: TypedScope,
         function_scope: TypedScope,
         qualified_overlay_roots: u64,
+        qualified_overlay_props: u64,
     ) -> Self {
-        let qualified_overlay_roots = if scopes.is_empty() {
-            0
+        let (qualified_overlay_roots, qualified_overlay_props) = if scopes.is_empty() {
+            (0, 0)
         } else {
-            qualified_overlay_roots
+            (qualified_overlay_roots, qualified_overlay_props)
         };
         Self {
             scopes,
             syntactic_scope,
             function_scope,
             qualified_overlay_roots,
+            qualified_overlay_props,
         }
     }
 
@@ -133,11 +945,7 @@ impl LinkedFlowScope {
     /// syntacticScope and the given scope. Any inferred types on variables in deeper scopes cannot
     /// be propagated past this point (since they're no longer in scope), and trimming them eagerly
     /// allows us to ignore these irrelevant types when checking equality and joining.
-    fn trim_scopes(
-        &self,
-        compiler: &AbstractCompiler,
-        scope: TypedScope,
-    ) -> HamtPMap<TypedScope, SlotMap> {
+    fn trim_scopes(&self, compiler: &AbstractCompiler, scope: TypedScope) -> ScopeOverlayMap {
         if self.scopes.is_empty() || self.syntactic_scope == scope {
             return self.scopes.clone();
         }
@@ -164,14 +972,12 @@ impl LinkedFlowScope {
     }
 
     fn deep_clone(&self) -> Self {
-        let scopes = self
-            .scopes
-            .deep_clone_with(&mut |slots| slots.deep_clone_with(&mut |t| *t));
         Self {
-            scopes,
+            scopes: self.scopes.deep_clone_hamt(),
             function_scope: self.function_scope,
             syntactic_scope: self.syntactic_scope,
             qualified_overlay_roots: self.qualified_overlay_roots,
+            qualified_overlay_props: self.qualified_overlay_props,
         }
     }
 
@@ -188,9 +994,15 @@ impl LinkedFlowScope {
             self.qualified_overlay_roots, expected.qualified_overlay_roots,
             "CLOSURE_RS_COW_FLOW_SCOPE=verify ({op}): qualified_overlay_roots mismatch"
         );
+        assert_eq!(
+            self.qualified_overlay_props, expected.qualified_overlay_props,
+            "CLOSURE_RS_COW_FLOW_SCOPE=verify ({op}): qualified_overlay_props mismatch"
+        );
         self.scopes.assert_invariants();
+        let actual_hamt = self.scopes.to_hamt_deep();
+        let expected_hamt = expected.scopes.to_hamt_deep();
         assert!(
-            self.scopes.equivalent(&expected.scopes, |a, b| {
+            actual_hamt.equivalent(&expected_hamt, |a, b| {
                 a.assert_invariants();
                 a.equivalent(b, |x, y| x == y)
             }),
@@ -207,7 +1019,7 @@ impl LinkedFlowScope {
     // port: LinkedFlowScope#createEntryLattice
     /// Creates an entry lattice for the flow.
     pub fn create_entry_lattice(scope: TypedScope) -> Arc<LinkedFlowScope> {
-        Arc::new(Self::new(HamtPMap::empty(), scope, scope, 0))
+        Arc::new(Self::new(ScopeOverlayMap::empty(), scope, scope, 0, 0))
     }
 
     // port: LinkedFlowScope#getOverlayScopeForName
@@ -227,27 +1039,29 @@ impl LinkedFlowScope {
     ) -> Arc<Self> {
         let new_slots = match self.scopes.get(&scope) {
             Some(slots) => {
-                let updated = slots.plus_ref(symbol, type_);
+                let updated = slots.plus_ref_persistent(symbol, type_);
                 if updated.ptr_eq(slots) {
                     return self;
                 }
                 updated
             }
-            None => HamtPMap::empty().plus(symbol.clone(), type_),
+            None => SlotOverlayMap::empty().plus_ref_persistent(symbol, type_),
         };
         // Aggressively remove empty scopes to maintain a reasonable equivalence.
         let new_scopes = if !new_slots.is_empty() {
-            self.scopes.plus(scope, new_slots)
+            self.scopes.plus_persistent(scope, new_slots)
         } else {
             self.scopes.minus(&scope)
         };
         if !new_scopes.ptr_eq(&self.scopes) {
             let qualified_roots = self.qualified_overlay_roots | qualified_root_mask(symbol);
+            let qualified_props = self.qualified_overlay_props | qualified_prop_suffix_bit(symbol);
             Arc::new(LinkedFlowScope::new(
                 new_scopes,
                 self.syntactic_scope,
                 self.function_scope,
                 qualified_roots,
+                qualified_props,
             ))
         } else {
             self
@@ -261,17 +1075,41 @@ impl LinkedFlowScope {
         type_: Option<TypeId>,
     ) -> Arc<Self> {
         if let Some(fs) = Arc::get_mut(&mut self) {
-            let changed = fs.scopes.upsert_in_place(scope, |existing| {
-                let mut slots = existing.unwrap_or_else(HamtPMap::empty);
-                let slot_changed = slots.plus_ref_in_place(symbol, type_);
-                (slots, slot_changed)
-            });
+            let changed = fs.scopes.upsert_slot_in_place(scope, symbol, type_);
             if changed {
                 fs.qualified_overlay_roots |= qualified_root_mask(symbol);
+                fs.qualified_overlay_props |= qualified_prop_suffix_bit(symbol);
             }
             return self;
         }
-        self.infer_slot_type_in_persistent(scope, symbol, type_)
+        let new_slots = match self.scopes.get(&scope) {
+            Some(slots) => {
+                let updated = slots.plus_ref_cow_persistent(symbol, type_);
+                if updated.ptr_eq(slots) {
+                    return self;
+                }
+                updated
+            }
+            None => SlotOverlayMap::empty().plus_ref_cow_persistent(symbol, type_),
+        };
+        let new_scopes = if !new_slots.is_empty() {
+            self.scopes.plus_cow_persistent(scope, new_slots)
+        } else {
+            self.scopes.minus(&scope)
+        };
+        if !new_scopes.ptr_eq(&self.scopes) {
+            let qualified_roots = self.qualified_overlay_roots | qualified_root_mask(symbol);
+            let qualified_props = self.qualified_overlay_props | qualified_prop_suffix_bit(symbol);
+            Arc::new(LinkedFlowScope::new(
+                new_scopes,
+                self.syntactic_scope,
+                self.function_scope,
+                qualified_roots,
+                qualified_props,
+            ))
+        } else {
+            self
+        }
     }
 
     /// Concrete owned `inferSlotType` once the overlay scope of `symbol` is known.
@@ -418,6 +1256,7 @@ impl LinkedFlowScope {
                 scope,
                 self.function_scope,
                 self.qualified_overlay_roots,
+                self.qualified_overlay_props,
             ))
         } else {
             self
@@ -454,6 +1293,7 @@ impl LinkedFlowScope {
                 }
                 if fs.scopes.is_empty() {
                     fs.qualified_overlay_roots = 0;
+                    fs.qualified_overlay_props = 0;
                 }
             }
             fs.syntactic_scope = scope;
@@ -507,14 +1347,24 @@ impl LinkedFlowScope {
     }
 
     #[inline]
-    pub(crate) fn may_have_qualified_overlay_for_root_linked(&self, root: &JsString) -> bool {
+    pub(crate) fn may_have_qualified_overlay_for_root_and_prop_linked(
+        &self,
+        root: &JsString,
+        prop_bit: u64,
+    ) -> bool {
         self.qualified_overlay_roots != 0
+            && (self.qualified_overlay_props & prop_bit) != 0
             && (self.qualified_overlay_roots & root_mask_for_units(root.as_units())) != 0
     }
 
     #[inline]
-    pub(crate) fn may_have_qualified_overlay_for_this_linked(&self) -> bool {
-        self.qualified_overlay_roots != 0 && (self.qualified_overlay_roots & THIS_ROOT_MASK) != 0
+    pub(crate) fn may_have_qualified_overlay_for_this_and_prop_linked(
+        &self,
+        prop_bit: u64,
+    ) -> bool {
+        self.qualified_overlay_roots != 0
+            && (self.qualified_overlay_props & prop_bit) != 0
+            && (self.qualified_overlay_roots & THIS_ROOT_MASK) != 0
     }
 
     #[inline]
@@ -526,36 +1376,26 @@ impl LinkedFlowScope {
         self.get_slot_with_declaration_linked(compiler, name).0
     }
 
-    pub(crate) fn get_slot_with_declaration_linked(
+    /// Rust-only (performance divergence): zero-clone slot lookup for `traverse_name` and
+    /// `get_property_type`, avoiding `OverlaySlot { name: name.clone() }` allocations and
+    /// redundant `owner.get_slot` re-probes when `var` is already known.
+    pub(crate) fn get_slot_info_linked(
         &self,
         compiler: &mut AbstractCompiler,
         name: &JsString,
-    ) -> (Option<FlowSlot>, Option<TypedVar>) {
-        // Rust-only (performance divergence): reuse the live declaration that selected the
-        // overlay. A lookup from a different owning scope still consults that scope.
+    ) -> (Option<SlotLookup>, Option<TypedVar>) {
         let var = self.syntactic_scope.get_var(compiler, name);
         if self.scopes.is_empty() {
-            return (var.map(FlowSlot::Var), var);
+            return (var.map(SlotLookup::Var), var);
         }
         if let Some(var) = var {
             let owner = var.get_scope(compiler);
             let slot = match self.scopes.get(&owner) {
-                Some(slots) if owner == self.syntactic_scope => {
-                    Some(slots.get(name).map_or(FlowSlot::Var(var), |&type_| {
-                        FlowSlot::Overlay(OverlaySlot {
-                            name: name.clone(),
-                            type_,
-                        })
-                    }))
-                }
                 Some(slots) => match slots.get(name) {
-                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
-                        name: name.clone(),
-                        type_,
-                    })),
-                    None => owner.get_slot(compiler, name).map(FlowSlot::Var),
+                    Some(&type_) => Some(SlotLookup::Overlay(type_)),
+                    None => Some(SlotLookup::Var(var)),
                 },
-                None => Some(FlowSlot::Var(var)),
+                None => Some(SlotLookup::Var(var)),
             };
             (slot, Some(var))
         } else {
@@ -564,14 +1404,75 @@ impl LinkedFlowScope {
                 .scopes
                 .get(&scope)
                 .and_then(|slots| match slots.get(name) {
-                    Some(&type_) => Some(FlowSlot::Overlay(OverlaySlot {
-                        name: name.clone(),
-                        type_,
-                    })),
-                    None => scope.get_slot(compiler, name).map(FlowSlot::Var),
+                    Some(&type_) => Some(SlotLookup::Overlay(type_)),
+                    None => scope.get_slot(compiler, name).map(SlotLookup::Var),
                 });
             (slot, None)
         }
+    }
+
+    /// Rust-only (performance divergence): fast-path simple-name lookup directly from an AST
+    /// `NAME` node without cloning `JsString` or performing a `dyn Any` downcast when the name is
+    /// a non-implicit simple identifier.
+    pub(crate) fn get_slot_info_for_name_node(
+        &self,
+        compiler: &mut AbstractCompiler,
+        n: NodeId,
+    ) -> (Option<SlotLookup>, Option<TypedVar>) {
+        let fast = {
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            let name = n.get_string_ref(ast);
+            let arena = TypedScopeArena::of_registry(reg);
+            self.syntactic_scope
+                .get_simple_var_in_arena(arena, name)
+                .map(|var| {
+                    if self.scopes.is_empty() {
+                        return (var.map(SlotLookup::Var), var);
+                    }
+                    if let Some(var) = var {
+                        let owner = closure_rhino::check_not_null!(
+                            arena.vars[var.index()].abstract_var.scope
+                        );
+                        let slot = match self.scopes.get(&owner) {
+                            Some(slots) => match slots.get(name) {
+                                Some(&type_) => Some(SlotLookup::Overlay(type_)),
+                                None => Some(SlotLookup::Var(var)),
+                            },
+                            None => Some(SlotLookup::Var(var)),
+                        };
+                        (slot, Some(var))
+                    } else {
+                        let slot = self
+                            .scopes
+                            .get(&self.function_scope)
+                            .and_then(|slots| slots.get(name).map(|&t| SlotLookup::Overlay(t)));
+                        (slot, None)
+                    }
+                })
+        };
+        match fast {
+            Ok(result) => result,
+            Err(()) => {
+                let name = n.get_string(compiler);
+                self.get_slot_info_linked(compiler, &name)
+            }
+        }
+    }
+
+    pub(crate) fn get_slot_with_declaration_linked(
+        &self,
+        compiler: &mut AbstractCompiler,
+        name: &JsString,
+    ) -> (Option<FlowSlot>, Option<TypedVar>) {
+        let (info, decl) = self.get_slot_info_linked(compiler, name);
+        let slot = info.map(|s| match s {
+            SlotLookup::Var(v) => FlowSlot::Var(v),
+            SlotLookup::Overlay(type_) => FlowSlot::Overlay(OverlaySlot {
+                name: name.clone(),
+                type_,
+            }),
+        });
+        (slot, decl)
     }
 
     // port: LinkedFlowScope#getCommonParentDeclarationScope
@@ -623,7 +1524,11 @@ impl LinkedFlowScope {
     }
 
     // port: LinkedFlowScope#equalScopes
-    fn equal_scopes(compiler: &mut AbstractCompiler, left: &SlotMap, right: &SlotMap) -> bool {
+    fn equal_scopes(
+        compiler: &mut AbstractCompiler,
+        left: &SlotOverlayMap,
+        right: &SlotOverlayMap,
+    ) -> bool {
         if left.ptr_eq(right) {
             return true;
         }
@@ -654,15 +1559,17 @@ impl LinkedFlowScope {
         linked_a: &LinkedFlowScope,
         linked_b: &LinkedFlowScope,
         common_parent: TypedScope,
-    ) -> HamtPMap<TypedScope, SlotMap> {
+    ) -> ScopeOverlayMap {
         let flows_from_bottom_a = linked_a.flows_from_bottom(compiler);
         let flows_from_bottom_b = linked_b.flows_from_bottom(compiler);
         let trimmed_a = linked_a.trim_scopes(compiler, common_parent);
         let trimmed_b = linked_b.trim_scopes(compiler, common_parent);
         trimmed_a.reconcile(
             &trimmed_b,
-            &mut |&scope_key: &TypedScope, scope_a: Option<&SlotMap>, scope_b: Option<&SlotMap>| {
-                let empty_slots = HamtPMap::empty();
+            &mut |&scope_key: &TypedScope,
+                  scope_a: Option<&SlotOverlayMap>,
+                  scope_b: Option<&SlotOverlayMap>| {
+                let empty_slots = SlotOverlayMap::empty();
                 let slots_a = scope_a.unwrap_or(&empty_slots);
                 let slots_b = scope_b.unwrap_or(&empty_slots);
                 let typed_scope_a = (!flows_from_bottom_a).then_some(scope_key);
@@ -909,12 +1816,14 @@ impl FlowScopeJoinOp {
             result.function_scope
         };
         let qualified_roots = result.qualified_overlay_roots | linked_input.qualified_overlay_roots;
+        let qualified_props = result.qualified_overlay_props | linked_input.qualified_overlay_props;
         let joined = LinkedFlowScope::join(compiler, result, linked_input, common);
         self.result = Some(Arc::new(LinkedFlowScope::new(
             joined,
             common,
             function_scope,
             qualified_roots,
+            qualified_props,
         )));
     }
 

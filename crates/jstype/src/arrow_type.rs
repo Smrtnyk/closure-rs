@@ -118,6 +118,12 @@ pub fn get_return_type(t: TypeId, reg: &JSTypeRegistry) -> TypeId {
 pub fn get_parameter_list(t: TypeId, reg: &JSTypeRegistry) -> Vec<Parameter> {
     data(t, reg).parameter_list.clone()
 }
+/// Rust-only (performance divergence): borrows the arrow type's parameter list slice directly
+/// without cloning `Vec<Parameter>`.
+#[inline]
+pub fn get_parameter_list_ref(t: TypeId, reg: &JSTypeRegistry) -> &[Parameter] {
+    &data(t, reg).parameter_list
+}
 // port: ArrowType#getLeastSupertype
 pub fn get_least_supertype(
     _t: TypeId,
