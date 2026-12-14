@@ -352,6 +352,11 @@ pub(crate) enum NodeKindTag {
     String = 3,
     OwnedString = 4,
     TemplateLiteralSubstring = 5,
+    /// Rust-only (performance divergence): exact integer `0..=8191` (`0..=SUBTREE_SIZE_MASK`)
+    /// stored inline in the low 13 bits of `NodeLinks::subtree_size_and_kind` on leaf `NUMBER`
+    /// nodes (leaf nodes never cache a subtree size), avoiding `Ast::other_kinds` lookups and
+    /// entries for ~95%+ of all JS numeric literals.
+    InlineNumber = 6,
 }
 impl NodeKindTag {
     const SHIFT: u32 = 13;
@@ -365,13 +370,15 @@ impl NodeKindTag {
             3 => Self::String,
             4 => Self::OwnedString,
             5 => Self::TemplateLiteralSubstring,
+            6 => Self::InlineNumber,
             _ => unreachable!(),
         }
     }
     #[inline]
-    fn normalized(self) -> u8 {
+    pub(crate) fn normalized(self) -> u8 {
         match self {
             Self::OwnedString => Self::String as u8,
+            Self::InlineNumber => Self::Number as u8,
             other => other as u8,
         }
     }
@@ -406,13 +413,27 @@ enum NodeTypeRef<'a> {
     JSType(TypeId),
     Color(&'a Color),
 }
+/// Rust-only (performance divergence): pack exact integer numbers `0..=8191` (positive zero
+/// `+0.0` through `8191.0`, excluding `-0.0`, fractional, negative, NaN, and infinity) into the
+/// low 13 bits of `NodeLinks::subtree_size_and_kind` with `NodeKindTag::InlineNumber`.
+#[inline]
+pub(crate) fn try_inline_number(x: f64) -> Option<u16> {
+    let n = x as u16;
+    if n <= NodeKindTag::SUBTREE_SIZE_MASK && f64::from(n).to_bits() == x.to_bits() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
 /// Rust-only (performance divergence): the tree links and token of a node, the fields every
 /// traversal reads. They live in their own dense array (`Ast::links`), apart from the rest of the
 /// node, so that walking the tree touches 20 bytes per node instead of the whole node.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct NodeLinks {
     token: Token,
-    /// Low 13 bits: cached subtree size (0 = uncounted, `SUBTREE_SIZE_MASK` = large subtree).
+    /// Low 13 bits: cached subtree size (0 = uncounted, `SUBTREE_SIZE_MASK` = large subtree), OR
+    /// for `NodeKindTag::InlineNumber` (leaf nodes only) the exact integer value `0..=8191`.
     /// High 3 bits: `NodeKindTag`.
     #[serde(skip)]
     subtree_size_and_kind: u16,
@@ -433,11 +454,22 @@ impl NodeLinks {
             | ((tag as u16) << NodeKindTag::SHIFT);
     }
     #[inline]
+    pub(crate) fn pack_inline_number(value: u16) -> u16 {
+        debug_assert!(value <= NodeKindTag::SUBTREE_SIZE_MASK);
+        ((NodeKindTag::InlineNumber as u16) << NodeKindTag::SHIFT) | value
+    }
+    #[inline]
+    fn inline_number_value(self) -> u16 {
+        debug_assert!(self.kind_tag() == NodeKindTag::InlineNumber);
+        self.subtree_size_and_kind & NodeKindTag::SUBTREE_SIZE_MASK
+    }
+    #[inline]
     fn subtree_size(self) -> u16 {
         self.subtree_size_and_kind & NodeKindTag::SUBTREE_SIZE_MASK
     }
     #[inline]
     fn set_subtree_size(&mut self, size: u16) {
+        debug_assert!(self.kind_tag() != NodeKindTag::InlineNumber);
         self.subtree_size_and_kind = (self.subtree_size_and_kind & !NodeKindTag::SUBTREE_SIZE_MASK)
             | (size & NodeKindTag::SUBTREE_SIZE_MASK);
     }
@@ -458,12 +490,33 @@ struct NodeCold {
     original_name: Option<OriginalNameId>,
 }
 
-/// An index in this arena's table of original names. Zero represents an absent name in NodeCold.
+/// Rust-only (performance divergence): high bit of `OriginalNameId` tags a global 24-bit
+/// `RhinoStringPool` interned string ID directly, bypassing `Ast::original_names` lookups and
+/// `Ast::append_preparsed` remapping for all interned original names.
+const ORIGINAL_NAME_INTERNED_BIT: u32 = 1 << 31;
+
+/// An index in this arena's table of original names, or (when `ORIGINAL_NAME_INTERNED_BIT` is
+/// set) a global `RhinoStringPool` interned string ID. Zero represents an absent name in NodeCold.
 #[derive(Clone, Copy, Debug)]
 struct OriginalNameId(NonZeroU32);
 
 impl OriginalNameId {
+    #[inline]
+    fn from_interned_pool_id(pool_id: u32) -> Self {
+        debug_assert!(pool_id < ORIGINAL_NAME_INTERNED_BIT);
+        Self(NonZeroU32::new(pool_id | ORIGINAL_NAME_INTERNED_BIT).unwrap())
+    }
+    #[inline]
+    fn is_interned(self) -> bool {
+        self.0.get() & ORIGINAL_NAME_INTERNED_BIT != 0
+    }
+    #[inline]
+    fn interned_pool_id(self) -> u32 {
+        self.0.get() & !ORIGINAL_NAME_INTERNED_BIT
+    }
+    #[inline]
     fn index(self) -> usize {
+        debug_assert!(!self.is_interned());
         self.0.get() as usize - 1
     }
 }
@@ -1248,9 +1301,15 @@ impl Ast {
                 self.strings[slot] = None;
             }
             NodeKind::Number { number } => {
-                self.links[slot].set_kind_tag(NodeKindTag::Number);
                 self.strings[slot] = None;
-                self.other_kinds.insert(node, OtherNodeKind::Number(number));
+                if self.links[slot].first.is_none()
+                    && let Some(small) = try_inline_number(number)
+                {
+                    self.links[slot].subtree_size_and_kind = NodeLinks::pack_inline_number(small);
+                } else {
+                    self.links[slot].set_kind_tag(NodeKindTag::Number);
+                    self.other_kinds.insert(node, OtherNodeKind::Number(number));
+                }
             }
             NodeKind::BigInt { bigint } => {
                 self.links[slot].set_kind_tag(NodeKindTag::BigInt);
@@ -1278,15 +1337,30 @@ impl Ast {
         }
     }
 
+    #[inline]
     fn original_name_id(&mut self, name: OriginalName) -> OriginalNameId {
-        let (index, _) = self.original_names.insert_full(name);
-        OriginalNameId(
-            NonZeroU32::new(u32::try_from(index + 1).expect("Too many original names")).unwrap(),
-        )
+        if let Some(pool_id) = name.0.interned_pool_id() {
+            return OriginalNameId::from_interned_pool_id(pool_id);
+        }
+        self.original_name_id_shared(name)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn original_name_id_shared(&mut self, name: OriginalName) -> OriginalNameId {
+        let (index, _) = self.original_names.insert_full(name);
+        let raw = u32::try_from(index + 1).expect("Too many original names");
+        assert!(raw < ORIGINAL_NAME_INTERNED_BIT, "Too many original names");
+        OriginalNameId(NonZeroU32::new(raw).unwrap())
+    }
+
+    #[inline]
     fn original_name(&self, id: OriginalNameId) -> &JsString {
-        &self.original_names[id.index()].0
+        if id.is_interned() {
+            JsString::from_interned_id_ref(id.interned_pool_id())
+        } else {
+            &self.original_names[id.index()].0
+        }
     }
 
     #[inline]
@@ -1517,6 +1591,14 @@ impl Ast {
         std::mem::swap(&mut self.strings[sa], &mut other.strings[sb]);
         let ta = self.links[sa].kind_tag();
         let tb = other.links[sb].kind_tag();
+        if ta == NodeKindTag::InlineNumber {
+            self.spill_inline_number(a);
+        }
+        if tb == NodeKindTag::InlineNumber {
+            other.spill_inline_number(b);
+        }
+        let ta = self.links[sa].kind_tag();
+        let tb = other.links[sb].kind_tag();
         self.links[sa].set_kind_tag(tb);
         other.links[sb].set_kind_tag(ta);
         let oa = self.other_kinds.remove(&a);
@@ -1730,6 +1812,10 @@ impl Ast {
         }
         fn count_legacy(links: &mut [NodeLinks], node: NodeId) -> u32 {
             let index = node.arena_index();
+            if links[index].kind_tag() == NodeKindTag::InlineNumber {
+                debug_assert!(links[index].first.is_none());
+                return 1;
+            }
             let cached = links[index].subtree_size();
             if cached != 0 && cached != NodeKindTag::SUBTREE_SIZE_MASK {
                 return u32::from(cached);
@@ -1848,6 +1934,17 @@ impl Ast {
             node: NodeId,
         ) -> u32 {
             let index = node.arena_index();
+            if links[index].kind_tag() == NodeKindTag::InlineNumber {
+                assert!(
+                    links[index].first.is_none(),
+                    "inline number node {node:?} unexpectedly has children"
+                );
+                assert!(
+                    !large.contains_key(&node),
+                    "inline number node {node:?} present in large_subtree_sizes"
+                );
+                return 1;
+            }
             let cached = links[index].subtree_size();
             let Some(first) = links[index].first else {
                 assert_eq!(
@@ -2017,20 +2114,35 @@ impl Ast {
         total as i32
     }
 
+    #[cold]
+    #[inline(never)]
+    fn spill_inline_number(&mut self, node: NodeId) {
+        let slot = node.arena_index();
+        let val = f64::from(self.links[slot].inline_number_value());
+        self.links[slot].subtree_size_and_kind = NodeLinks::pack_kind(NodeKindTag::Number);
+        self.other_kinds.insert(node, OtherNodeKind::Number(val));
+    }
+
     #[inline]
     fn invalidate_subtree_size(&mut self, node: NodeId) {
         if self.tracking_subtree_sizes {
             let link = &mut self.links[node.arena_index()];
-            let prev = link.subtree_size();
-            if prev != 0 {
-                if prev == NodeKindTag::SUBTREE_SIZE_MASK {
-                    self.large_subtree_sizes.remove(&node);
+            if link.kind_tag() != NodeKindTag::InlineNumber {
+                let prev = link.subtree_size();
+                if prev != 0 {
+                    if prev == NodeKindTag::SUBTREE_SIZE_MASK {
+                        self.large_subtree_sizes.remove(&node);
+                    }
+                    link.set_subtree_size(0);
                 }
-                link.set_subtree_size(0);
             }
             let mut current = link.parent;
             while let Some(n) = current {
                 let link = &mut self.links[n.arena_index()];
+                if link.kind_tag() == NodeKindTag::InlineNumber {
+                    current = link.parent;
+                    continue;
+                }
                 let prev = link.subtree_size();
                 if prev == 0 {
                     break;
@@ -2046,6 +2158,9 @@ impl Ast {
 
     #[inline]
     fn note_children_changed(&mut self, parent: NodeId) {
+        if self.links[parent.arena_index()].kind_tag() == NodeKindTag::InlineNumber {
+            self.spill_inline_number(parent);
+        }
         self.invalidate_subtree_size(parent);
         self.note_changed(parent);
     }
@@ -2190,7 +2305,9 @@ impl Ast {
             links.parent.hash(state);
             match links.kind_tag() {
                 NodeKindTag::Node => 0u8.hash(state),
-                NodeKindTag::Number => n.get_double(self).to_bits().hash(state),
+                NodeKindTag::Number | NodeKindTag::InlineNumber => {
+                    n.get_double(self).to_bits().hash(state)
+                }
                 NodeKindTag::BigInt => n.get_big_int(self).hash(state),
                 NodeKindTag::String | NodeKindTag::OwnedString => {
                     n.get_string_ref(self).as_units().hash(state)
@@ -2316,7 +2433,9 @@ impl Ast {
                 .map(|name| self.original_name_id(name))
                 .collect();
             for row in &mut cold {
-                if let Some(id) = row.original_name {
+                if let Some(id) = row.original_name
+                    && !id.is_interned()
+                {
                     row.original_name = Some(names[id.index()]);
                 }
             }
@@ -2346,7 +2465,11 @@ impl Ast {
             let base = map.base;
             let shift = |n: NodeId| NodeId(NonZeroU32::new(base + n.0.get()).unwrap());
             self.links.extend(links.into_iter().map(|link| NodeLinks {
-                subtree_size_and_kind: NodeLinks::pack_kind(link.kind_tag()),
+                subtree_size_and_kind: if link.kind_tag() == NodeKindTag::InlineNumber {
+                    link.subtree_size_and_kind
+                } else {
+                    NodeLinks::pack_kind(link.kind_tag())
+                },
                 token: link.token,
                 parent: link.parent.map(shift),
                 first: link.first.map(shift),
@@ -2410,7 +2533,11 @@ impl Ast {
                     overflow_sf_slots.push((i, usize::from(sf_id) - 1));
                 }
                 self.links.push(NodeLinks {
-                    subtree_size_and_kind: NodeLinks::pack_kind(link.kind_tag()),
+                    subtree_size_and_kind: if link.kind_tag() == NodeKindTag::InlineNumber {
+                        link.subtree_size_and_kind
+                    } else {
+                        NodeLinks::pack_kind(link.kind_tag())
+                    },
                     token: link.token,
                     parent: link.parent.map(|n| map.map(n)),
                     first: link.first.map(|n| map.map(n)),
@@ -2632,8 +2759,7 @@ impl Ast {
     pub fn new_number(&mut self, number: f64) -> NodeId {
         let n = self.new_node(Token::NUMBER);
         self.note_payload_mut(n);
-        self[L(n)].set_kind_tag(NodeKindTag::Number);
-        self.other_kinds.insert(n, OtherNodeKind::Number(0.0));
+        self[L(n)].subtree_size_and_kind = NodeLinks::pack_inline_number(0);
         n.set_double(self, number);
         n
     }
@@ -2762,7 +2888,9 @@ impl NodeId {
     pub fn get_class(self, ast: &Ast) -> &'static str {
         match ast[L(self)].kind_tag() {
             NodeKindTag::Node => "com.google.javascript.rhino.Node",
-            NodeKindTag::Number => "com.google.javascript.rhino.Node$NumberNode",
+            NodeKindTag::Number | NodeKindTag::InlineNumber => {
+                "com.google.javascript.rhino.Node$NumberNode"
+            }
             NodeKindTag::BigInt => "com.google.javascript.rhino.Node$BigIntNode",
             NodeKindTag::String | NodeKindTag::OwnedString => {
                 "com.google.javascript.rhino.Node$StringNode"
@@ -3021,6 +3149,9 @@ impl NodeId {
         check_argument!(ast[L(child)].previous.is_none());
         ast.snapshot_watches.append_child(self);
         ast.record_scope_change(self);
+        if ast[L(self)].kind_tag() == NodeKindTag::InlineNumber {
+            ast.spill_inline_number(self);
+        }
         ast.invalidate_subtree_size(self);
         if let Some(first) = ast[L(self)].first {
             let last = ast[L(first)].previous.unwrap();
@@ -3296,14 +3427,32 @@ impl NodeId {
         );
         let src_mask = ast.prop_masks[src];
         ast.snapshot_watches.change(self, snapshot_watch::DOC);
-        if let Some(head) = ast.props[src].clone() {
-            ast.set_props_replacing_all(self, Some(head));
-        }
         if ast.tracking_data_changes {
             ast.record_data_change_now(self);
         }
+        if src_mask == 0 {
+            return self;
+        }
         ast.prop_masks[dst] = src_mask;
         ast.source_files[dst] = ast.source_files[src];
+        // Rust-only (performance divergence): skip touching `ast.props[src]` and
+        // `prop_list_summary` when all present properties are inline-only (95%+ of nodes).
+        if src_mask & (!(INLINE_PROPS_MASK | PROP_MASK_CONST_BITS) | PROP_MASK_SPILLED_INLINE) != 0
+            && let Some(head) = ast.props[src].clone()
+        {
+            if ast.preparse && PropRemapper::refers_to_nodes(&head) {
+                let slot_u32 = dst as u32;
+                if ast.preparse_node_prop_slots.last() != Some(&slot_u32) {
+                    ast.preparse_node_prop_slots.push(slot_u32);
+                }
+            }
+            if src_mask & (1u64 << Prop::JSDOC_INFO as u8) != 0
+                && let Some(doc) = ast.jsdocs.get(&other).cloned()
+            {
+                ast.jsdocs.insert(self, doc);
+            }
+            ast.props[dst] = Some(head);
+        }
         if src_mask & (1u64 << Prop::CHANGE_TIME as u8) != 0 {
             let ct = ast.change_times.get(src).copied().unwrap_or(0);
             ast.set_inline_change_time(dst, ct);
@@ -3986,10 +4135,19 @@ impl NodeId {
         keys
     }
     // port: Node#getDouble
+    #[inline]
     pub fn get_double(self, ast: &Ast) -> f64 {
-        if ast[L(self)].kind_tag() == NodeKindTag::Number
-            && let Some(OtherNodeKind::Number(number)) = ast.other_kinds.get(&self)
-        {
+        let bits = ast[L(self)].subtree_size_and_kind;
+        match NodeKindTag::from_bits(bits) {
+            NodeKindTag::InlineNumber => f64::from(bits & NodeKindTag::SUBTREE_SIZE_MASK),
+            NodeKindTag::Number => self.get_double_slow(ast),
+            _ => panic!("ClassCastException"),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn get_double_slow(self, ast: &Ast) -> f64 {
+        if let Some(OtherNodeKind::Number(number)) = ast.other_kinds.get(&self) {
             return *number;
         }
         panic!("ClassCastException")
@@ -3999,10 +4157,21 @@ impl NodeId {
         check_state!(!x.is_nan(), "%s", double_to_string(x));
         check_state!(JSCompDoubles::is_positive(x), "%s", double_to_string(x));
         ast.note_payload_mut(self);
-        if ast[L(self)].kind_tag() == NodeKindTag::Number
-            && let Some(OtherNodeKind::Number(number)) = ast.other_kinds.get_mut(&self)
-        {
-            *number = x;
+        let tag = ast[L(self)].kind_tag();
+        if tag == NodeKindTag::InlineNumber || tag == NodeKindTag::Number {
+            if ast[L(self)].first.is_none()
+                && let Some(small) = try_inline_number(x)
+            {
+                if tag == NodeKindTag::Number {
+                    ast.other_kinds.remove(&self);
+                }
+                ast[L(self)].subtree_size_and_kind = NodeLinks::pack_inline_number(small);
+            } else {
+                if tag == NodeKindTag::InlineNumber {
+                    ast[L(self)].subtree_size_and_kind = NodeLinks::pack_kind(NodeKindTag::Number);
+                }
+                ast.other_kinds.insert(self, OtherNodeKind::Number(x));
+            }
         } else {
             panic!("ClassCastException")
         }
@@ -4579,6 +4748,24 @@ impl NodeId {
     pub fn get_static_source_file(self, ast: &Ast) -> Option<Arc<dyn StaticSourceFile>> {
         self.get_static_source_file_ref(ast).cloned()
     }
+    /// Rust-only (performance divergence): O(1) check for `get_static_source_file_ref().is_some()`
+    /// without touching `source_file_table`.
+    #[inline]
+    pub fn has_source_file(self, ast: &Ast) -> bool {
+        ast.prop_masks[self.arena_index()] & SOURCE_FILE_BIT != 0
+    }
+    /// Rust-only (performance divergence): inline `Prop::SOURCE_FILE` table index (`> 0`) when the
+    /// source file is stored inline and not spilled, else `0`.
+    #[inline]
+    pub fn inline_source_file_id(self, ast: &Ast) -> u16 {
+        let slot = self.arena_index();
+        let mask = ast.prop_masks[slot];
+        if mask & SOURCE_FILE_BIT != 0 && mask & PROP_MASK_SPILLED_INLINE == 0 {
+            ast.source_files[slot]
+        } else {
+            0
+        }
+    }
     // port: Node#getStaticSourceFile
     /// Rust-only: `get_static_source_file` by reference (no reference-count traffic).
     #[inline]
@@ -4612,10 +4799,16 @@ impl NodeId {
         })
     }
     // port: Node#getOriginalName
+    #[inline]
     pub fn get_original_name(self, ast: &Ast) -> Option<JsString> {
         ast[C(self)]
             .original_name
             .map(|id| ast.original_name(id).clone())
+    }
+    /// Rust-only (performance divergence): borrow the original name without cloning `JsString`.
+    #[inline]
+    pub fn get_original_name_ref(self, ast: &Ast) -> Option<&JsString> {
+        ast[C(self)].original_name.map(|id| ast.original_name(id))
     }
     // port: Node#setOriginalName
     pub fn set_original_name(self, ast: &mut Ast, s: Option<JsString>) {
@@ -4640,7 +4833,16 @@ impl NodeId {
         Self::store_original_name(ast, self, Some(pool.get(offset)));
     }
     // port: Node#setOriginalNameFromName
+    #[inline]
     pub fn set_original_name_from_name(self, ast: &mut Ast, name: NodeId) {
+        if ast[L(name)].kind_tag() == NodeKindTag::String
+            && let Some(static_s) = ast.strings[name.arena_index()]
+            && let Some(pool_id) = static_s.interned_pool_id()
+        {
+            // `name` already lives in `ast`, so `ast.presence` has already seen `static_s`.
+            ast[C(self)].original_name = Some(OriginalNameId::from_interned_pool_id(pool_id));
+            return;
+        }
         let name = name.get_string(ast);
         Self::store_original_name(ast, self, Some(name));
     }
@@ -5288,9 +5490,10 @@ impl NodeId {
             }
         }
         match (ast[L(self)].kind_tag(), ast_b[L(node)].kind_tag()) {
-            (NodeKindTag::Number, NodeKindTag::Number) => {
-                self.get_double(ast) == node.get_double(ast_b)
-            }
+            (
+                NodeKindTag::Number | NodeKindTag::InlineNumber,
+                NodeKindTag::Number | NodeKindTag::InlineNumber,
+            ) => self.get_double(ast) == node.get_double(ast_b),
             (NodeKindTag::BigInt, NodeKindTag::BigInt) => {
                 self.get_big_int(ast) == node.get_big_int(ast_b)
             }
@@ -5529,8 +5732,17 @@ impl NodeId {
         let token = links.token;
         let clone = match links.kind_tag() {
             NodeKindTag::Node => ast.new_node(token),
+            NodeKindTag::InlineNumber => {
+                let n = ast.new_node(Token::NUMBER);
+                ast.note_payload_mut(n);
+                ast[L(n)].subtree_size_and_kind = links.subtree_size_and_kind;
+                if ast.tracking_data_changes {
+                    ast.record_data_change_now(n);
+                }
+                n
+            }
             NodeKindTag::Number => {
-                let number = self.get_double(ast);
+                let number = self.get_double_slow(ast);
                 ast.new_number(number)
             }
             NodeKindTag::BigInt => {
@@ -5616,6 +5828,9 @@ impl NodeId {
         let mut first_child = None;
         let mut last_child = None;
         if self.has_children(ast) {
+            if ast[L(result)].kind_tag() == NodeKindTag::InlineNumber {
+                ast.spill_inline_number(result);
+            }
             let mut n2 = self.get_first_child(ast);
             while let Some(n) = n2 {
                 let clone = n.clone_tree_with_type_exprs(ast, clone_type_exprs);
@@ -7036,7 +7251,10 @@ mod arena_storage_tests {
         assert!(copy.get_original_name(&ast).unwrap().ptr_eq(&expected));
         n.set_original_name(&mut ast, Some(text));
         n.set_original_name_from_name(&mut ast, n);
-        assert_eq!(ast.original_names.len(), 1);
+        assert_eq!(
+            ast.original_names.len(),
+            usize::from(!expected.is_interned())
+        );
     }
 
     #[test]
@@ -7058,7 +7276,8 @@ mod arena_storage_tests {
         let untyped = worker.new_node(Token::EMPTY);
         let map = dest.append_preparsed(worker);
         let (a, b, untyped) = (map.map(a), map.map(b), map.map(untyped));
-        assert_eq!(dest.original_names.len(), 2);
+        let expected_table_entries = if expected.is_interned() { 0 } else { 2 };
+        assert_eq!(dest.original_names.len(), expected_table_entries);
         assert!(b.get_original_name(&dest).unwrap().ptr_eq(&expected));
         assert!(a.get_original_name(&dest).unwrap().ptr_eq(&expected));
         assert_eq!(a.get_jstype(&dest), Some(TypeId(23)));
@@ -7118,7 +7337,105 @@ mod arena_storage_tests {
         assert!(names[0].ptr_eq(&names[1]));
         assert_eq!(names[0], names[2]);
         assert!(!names[0].ptr_eq(&names[2]));
-        assert_eq!(dest.original_names.len(), 3);
+        let prev_is_interned = previous.get_original_name(&dest).unwrap().is_interned();
+        assert_eq!(
+            dest.original_names.len(),
+            if prev_is_interned { 2 } else { 3 }
+        );
         assert_eq!(dest.types.capacity(), 0);
+    }
+
+    #[test]
+    fn inline_number_boundaries_transitions_and_spill_on_child_attach() {
+        // Exact boundary checks for try_inline_number (0..=8191, positive +0.0 only).
+        assert_eq!(try_inline_number(0.0), Some(0));
+        assert_eq!(try_inline_number(8191.0), Some(8191));
+        assert_eq!(try_inline_number(8192.0), None);
+        assert_eq!(try_inline_number(-0.0), None);
+        assert_eq!(try_inline_number(-1.0), None);
+        assert_eq!(try_inline_number(1.5), None);
+        assert_eq!(try_inline_number(f64::NAN), None);
+        assert_eq!(try_inline_number(f64::INFINITY), None);
+
+        let mut ast = Ast::new();
+        // Valid positive doubles accepted by Rhino's Node::new_number / set_double.
+        let n0 = ast.new_number(0.0);
+        let n_max = ast.new_number(8191.0);
+        let n_over = ast.new_number(8192.0);
+        let n_frac = ast.new_number(1.5);
+        let n_inf = ast.new_number(f64::INFINITY);
+
+        assert_eq!(
+            ast.links[n0.arena_index()].kind_tag(),
+            NodeKindTag::InlineNumber
+        );
+        assert_eq!(
+            ast.links[n_max.arena_index()].kind_tag(),
+            NodeKindTag::InlineNumber
+        );
+        assert_eq!(
+            ast.links[n_over.arena_index()].kind_tag(),
+            NodeKindTag::Number
+        );
+        assert_eq!(
+            ast.links[n_frac.arena_index()].kind_tag(),
+            NodeKindTag::Number
+        );
+        assert_eq!(
+            ast.links[n_inf.arena_index()].kind_tag(),
+            NodeKindTag::Number
+        );
+
+        assert_eq!(n0.get_double(&ast).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(n_max.get_double(&ast), 8191.0);
+        assert_eq!(n_over.get_double(&ast), 8192.0);
+        assert_eq!(n_frac.get_double(&ast), 1.5);
+        assert_eq!(n_inf.get_double(&ast), f64::INFINITY);
+
+        // Transitions between inline and spilled via set_double.
+        n0.set_double(&mut ast, 42.0);
+        assert_eq!(
+            ast.links[n0.arena_index()].kind_tag(),
+            NodeKindTag::InlineNumber
+        );
+        assert_eq!(n0.get_double(&ast), 42.0);
+
+        n0.set_double(&mut ast, 9000.5);
+        assert_eq!(ast.links[n0.arena_index()].kind_tag(), NodeKindTag::Number);
+        assert_eq!(n0.get_double(&ast), 9000.5);
+
+        n_over.set_double(&mut ast, 7.0);
+        assert_eq!(
+            ast.links[n_over.arena_index()].kind_tag(),
+            NodeKindTag::InlineNumber
+        );
+        assert_eq!(n_over.get_double(&ast), 7.0);
+        assert!(!ast.other_kinds.contains_key(&n_over));
+
+        // Attaching a child to an InlineNumber spills it cleanly so subtree_size caching is safe.
+        let child = ast.new_node(Token::EMPTY);
+        n_max.add_child_to_back(&mut ast, child);
+        assert_eq!(
+            ast.links[n_max.arena_index()].kind_tag(),
+            NodeKindTag::Number
+        );
+        assert_eq!(n_max.get_double(&ast), 8191.0);
+        assert_eq!(ast.cached_subtree_size(n_max), 2);
+        // set_double on a node with children must keep it spilled (not overwrite subtree_size).
+        n_max.set_double(&mut ast, 5.0);
+        assert_eq!(
+            ast.links[n_max.arena_index()].kind_tag(),
+            NodeKindTag::Number
+        );
+        assert_eq!(n_max.get_double(&ast), 5.0);
+        assert_eq!(ast.cached_subtree_size(n_max), 2);
+        // clone_tree of a spilled number with children must also remain spilled.
+        let cloned = n_max.clone_tree(&mut ast);
+        assert_eq!(
+            ast.links[cloned.arena_index()].kind_tag(),
+            NodeKindTag::Number
+        );
+        assert_eq!(cloned.get_double(&ast), 5.0);
+        assert_eq!(ast.cached_subtree_size(cloned), 2);
     }
 }

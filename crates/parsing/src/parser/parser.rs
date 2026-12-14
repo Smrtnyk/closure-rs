@@ -3980,6 +3980,7 @@ impl Parser {
     //
     // @return The consumed token, or null if the next token is not of the expected type.
     // port: Parser#eatOpt
+    #[inline]
     fn eat_opt(&mut self, expected_token_type: TokenType) -> Option<Token> {
         if self.peek(expected_token_type) {
             self.eat(expected_token_type)
@@ -4061,11 +4062,20 @@ impl Parser {
     //
     // @see "http://www.ecma-international.org/ecma-262/5.1/#sec-7.6"
     // port: Parser#eatIdOrKeywordAsId
+    #[inline]
     fn eat_id_or_keyword_as_id(&mut self) -> Option<Token> {
         let token = self.next_token();
         if token.type_ == TokenType::IDENTIFIER {
             Some(token)
-        } else if let Some(keyword) = Keywords::get_by_type(token.type_) {
+        } else {
+            self.eat_keyword_or_error_as_id(token)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eat_keyword_or_error_as_id(&mut self, token: Token) -> Option<Token> {
+        if let Some(keyword) = Keywords::get_by_type(token.type_) {
             Some(IdentifierToken::with_keyword(
                 token.location,
                 keyword.to_string_utf16(),
@@ -4084,18 +4094,26 @@ impl Parser {
     #[inline]
     fn eat(&mut self, expected_token_type: TokenType) -> Option<Token> {
         let token = self.next_token();
-        if token.type_ != expected_token_type {
-            self.report_expected_error(Some(&token), expected_token_type.to_string_utf16());
-            None
-        } else {
+        if token.type_ == expected_token_type {
             Some(token)
+        } else {
+            self.report_unexpected_token(token, expected_token_type);
+            None
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_unexpected_token(&mut self, token: Token, expected_token_type: TokenType) {
+        self.report_expected_error(Some(&token), expected_token_type.to_string_utf16());
     }
     // Report a 'X' expected error message.
     //
     // @param token The location to report the message at.
     // @param expected The thing that was expected.
     // port: Parser#reportExpectedError
+    #[cold]
+    #[inline(never)]
     fn report_expected_error(&mut self, token: Option<&Token>, expected: JsString) {
         self.report_error_token(token, "'%s' expected", &[expected]);
     }
@@ -4178,6 +4196,8 @@ impl Parser {
     // @param message The message to report in String.format style.
     // @param arguments The arguments to fill in the message format.
     // port: Parser#reportError
+    #[cold]
+    #[inline(never)]
     fn report_error_token(&mut self, token: Option<&Token>, message: &str, arguments: &[JsString]) {
         match token {
             None => self.report_error(message, arguments),
@@ -4192,6 +4212,8 @@ impl Parser {
     // @param message The message to report in String.format style.
     // @param arguments The arguments to fill in the message format.
     // port: Parser#reportError
+    #[cold]
+    #[inline(never)]
     fn report_error_tree(
         &mut self,
         parse_tree: Option<Tree>,
@@ -4211,6 +4233,8 @@ impl Parser {
     // @param message The message to report in String.format style.
     // @param arguments The arguments to fill in the message format.
     // port: Parser#reportError
+    #[cold]
+    #[inline(never)]
     fn report_error(&mut self, message: &str, arguments: &[JsString]) {
         let position = self.scanner.get_position();
         self.error_reporter
@@ -4222,6 +4246,8 @@ impl Parser {
     // @param message The message to report in String.format style.
     // @param arguments The arguments to fill in the message format.
     // port: Parser#reportError
+    #[cold]
+    #[inline(never)]
     fn report_error_at(&self, position: SourcePosition, message: &str, arguments: &[JsString]) {
         self.error_reporter
             .report_error(position, message, arguments);

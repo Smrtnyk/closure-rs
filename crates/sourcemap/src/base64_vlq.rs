@@ -37,6 +37,7 @@ impl Base64VLQ {
     }
 
     // port: Base64VLQ#toVLQSigned
+    #[inline(always)]
     fn to_vlq_signed(value: i32) -> i32 {
         if value < 0 {
             value.wrapping_neg().wrapping_shl(1).wrapping_add(1)
@@ -77,29 +78,63 @@ impl Base64VLQ {
         }
         Ok(())
     }
+    /// Rust-only (performance divergence): branch-minimal Base64-VLQ encoder writing directly
+    /// into a caller-provided stack buffer (caller guarantees at least 7 bytes at `*pos`),
+    /// eliminating per-field `Vec` capacity checks during V3 segment emission.
+    #[inline(always)]
+    pub(crate) fn encode_into_slice(out: &mut [u8], pos: &mut usize, value: i32) {
+        let mut v = Self::to_vlq_signed(value) as u32;
+        let p = *pos;
+        if v < 32 {
+            out[p] = Base64::BASE64_MAP[v as usize];
+            *pos = p + 1;
+        } else if v < 1024 {
+            let slot = &mut out[p..p + 2];
+            slot[0] = Base64::BASE64_MAP[((v & 31) | 32) as usize];
+            slot[1] = Base64::BASE64_MAP[(v >> 5) as usize];
+            *pos = p + 2;
+        } else if v < 32_768 {
+            let slot = &mut out[p..p + 3];
+            slot[0] = Base64::BASE64_MAP[((v & 31) | 32) as usize];
+            slot[1] = Base64::BASE64_MAP[(((v >> 5) & 31) | 32) as usize];
+            slot[2] = Base64::BASE64_MAP[(v >> 10) as usize];
+            *pos = p + 3;
+        } else {
+            let mut len = p;
+            loop {
+                let mut digit = (v & 31) as usize;
+                v >>= 5;
+                if v > 0 {
+                    digit |= 32;
+                }
+                out[len] = Base64::BASE64_MAP[digit];
+                len += 1;
+                if v == 0 {
+                    break;
+                }
+            }
+            *pos = len;
+        }
+    }
     // Rust-only (performance divergence): fast ASCII byte encoder for `SourceMapGeneratorV3`'s
     // internal `MappingBuffer`, avoiding per-digit UTF-8 conversion and `fmt::Result` overhead.
     #[inline]
     pub(crate) fn encode_to_bytes(out: &mut Vec<u8>, value: i32) {
-        let mut value = Self::to_vlq_signed(value) as u32;
-        if value < Self::VLQ_BASE as u32 {
-            out.push(Base64::BASE64_MAP[value as usize]);
+        let v = Self::to_vlq_signed(value) as u32;
+        if v < 32 {
+            out.push(Base64::BASE64_MAP[v as usize]);
+            return;
+        }
+        if v < 1024 {
+            out.extend_from_slice(&[
+                Base64::BASE64_MAP[((v & 31) | 32) as usize],
+                Base64::BASE64_MAP[(v >> 5) as usize],
+            ]);
             return;
         }
         let mut buf = [0u8; 7];
         let mut len = 0usize;
-        loop {
-            let mut digit = (value & (Self::VLQ_BASE_MASK as u32)) as usize;
-            value >>= Self::VLQ_BASE_SHIFT;
-            if value > 0 {
-                digit |= Self::VLQ_CONTINUATION_BIT as usize;
-            }
-            buf[len] = Base64::BASE64_MAP[digit];
-            len += 1;
-            if value == 0 {
-                break;
-            }
-        }
+        Self::encode_into_slice(&mut buf, &mut len, value);
         out.extend_from_slice(&buf[..len]);
     }
     // port: Base64VLQ#decode

@@ -21,6 +21,7 @@
 use super::{
     Ast, NodeCold, NodeId, NodeKind, NodeKindTag, NodeLinks, ObjectProp, OtherNodeKind,
     PreparsedIdMap, PresenceSummary, Prop, PropListItem, PropValue, TemplateLiteralStrings,
+    try_inline_number,
 };
 use crate::{
     fast_hash::IndexMap,
@@ -208,8 +209,9 @@ impl PackedRows<&[u8]> {
         ast.links.reserve(rows.len());
         ast.strings.reserve(rows.len());
         for (i, row) in rows.iter().enumerate() {
-            let (kind_tag, str_slot) = match word(row, 18) {
-                0 => (NodeKindTag::Node, None),
+            let first_link = link(word(row, 2));
+            let (packed_kind, str_slot) = match word(row, 18) {
+                0 => (NodeLinks::pack_kind(NodeKindTag::Node), None),
                 OTHER_KIND => {
                     let dst = map.node_at(i);
                     match other_kinds
@@ -217,36 +219,45 @@ impl PackedRows<&[u8]> {
                         .expect("bundled extern payload")
                         .restore(&strings)
                     {
-                        NodeKind::Node => (NodeKindTag::Node, None),
+                        NodeKind::Node => (NodeLinks::pack_kind(NodeKindTag::Node), None),
                         NodeKind::Number { number } => {
-                            ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
-                            (NodeKindTag::Number, None)
+                            if first_link.is_none()
+                                && let Some(small) = try_inline_number(number)
+                            {
+                                (NodeLinks::pack_inline_number(small), None)
+                            } else {
+                                ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
+                                (NodeLinks::pack_kind(NodeKindTag::Number), None)
+                            }
                         }
                         NodeKind::BigInt { bigint } => {
                             ast.other_kinds.insert(dst, OtherNodeKind::BigInt(bigint));
-                            (NodeKindTag::BigInt, None)
+                            (NodeLinks::pack_kind(NodeKindTag::BigInt), None)
                         }
                         NodeKind::String { str } => {
                             if let Some(static_s) = str.as_static_ref() {
-                                (NodeKindTag::String, Some(static_s))
+                                (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
                             } else {
                                 ast.has_owned_strings = true;
                                 ast.other_kinds
                                     .insert(dst, OtherNodeKind::OwnedString(Box::new(str)));
-                                (NodeKindTag::OwnedString, None)
+                                (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
                             }
                         }
                         NodeKind::TemplateLiteralSubstring(s) => {
                             ast.other_kinds
                                 .insert(dst, OtherNodeKind::TemplateLiteralSubstring(s));
-                            (NodeKindTag::TemplateLiteralSubstring, None)
+                            (
+                                NodeLinks::pack_kind(NodeKindTag::TemplateLiteralSubstring),
+                                None,
+                            )
                         }
                     }
                 }
                 id => {
                     let str_idx = usize::from(id - 1);
                     if let Some(static_s) = static_strings[str_idx] {
-                        (NodeKindTag::String, Some(static_s))
+                        (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
                     } else {
                         let dst = map.node_at(i);
                         ast.has_owned_strings = true;
@@ -254,15 +265,15 @@ impl PackedRows<&[u8]> {
                             dst,
                             OtherNodeKind::OwnedString(Box::new(strings[str_idx].clone())),
                         );
-                        (NodeKindTag::OwnedString, None)
+                        (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
                     }
                 }
             };
             ast.links.push(NodeLinks {
-                subtree_size_and_kind: NodeLinks::pack_kind(kind_tag),
+                subtree_size_and_kind: packed_kind,
                 token: self.tokens[usize::from(row[20])],
                 parent: link(word(row, 0)),
-                first: link(word(row, 2)),
+                first: first_link,
                 next: link(word(row, 4)),
                 previous: link(word(row, 6)),
             });
@@ -438,7 +449,9 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
             let node_id = NodeId(NonZeroU32::new(idx as u32 + 1).unwrap());
             let kind = match links.kind_tag() {
                 NodeKindTag::Node => Kind::Plain,
-                NodeKindTag::Number => Kind::Number(node_id.get_double(ast)),
+                NodeKindTag::Number | NodeKindTag::InlineNumber => {
+                    Kind::Number(node_id.get_double(ast))
+                }
                 NodeKindTag::BigInt => Kind::BigInt(node_id.get_big_int(ast).to_signed_bytes_le()),
                 NodeKindTag::String | NodeKindTag::OwnedString => {
                     Kind::String(enc.string(node_id.get_string_ref(ast)))
@@ -1807,7 +1820,7 @@ struct LoadedProfile {
     spilled_head: Option<Arc<PropListItem>>,
     prop_mask: u64,
     jsdoc: Option<Arc<JSDocInfo>>,
-    has_inline_source: bool,
+    inline_source_id: u16,
     change_time: i32,
     side_effect_flags: u8,
 }
@@ -1829,6 +1842,9 @@ pub struct FastBundle<F> {
     interned_static: Vec<Option<&'static JsString>>,
     script_table: Vec<(u32, u32)>,
     scripts_bytes: &'static [u8],
+    /// Rust-only (performance divergence): sum of node counts across all scripts in the bundle,
+    /// used to pre-reserve the 6 AST columns in one shot on the first bundled extern script.
+    total_nodes: usize,
 }
 
 impl<F: super::OpaqueProp + Clone> FastBundle<F> {
@@ -1862,6 +1878,13 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             script_table.push((off, len));
         }
         let scripts_bytes = r.bytes;
+        let mut total_nodes = 0usize;
+        for &(off, len) in &script_table {
+            let sb = &scripts_bytes[off as usize..(off + len) as usize];
+            if sb.len() >= 48 {
+                total_nodes += u32::from_le_bytes(sb[44..48].try_into().unwrap()) as usize;
+            }
+        }
         Self {
             tokens,
             features,
@@ -1869,6 +1892,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             interned_static,
             script_table,
             scripts_bytes,
+            total_nodes,
         }
     }
 
@@ -2080,11 +2104,9 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     JSDocInfo::from_snapshot_properties(bits, keys, std::iter::once(v))
                 }
                 n => {
-                    let mut vals = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        vals.push(read_val(r));
-                    }
-                    JSDocInfo::from_snapshot_properties(bits, keys, vals.into_iter())
+                    // Rust-only (performance divergence): stream directly via `ExactSizeIterator`
+                    // without allocating a temporary `Vec<PropertyValue>` per multi-property JSDoc.
+                    JSDocInfo::from_snapshot_properties(bits, keys, (0..n).map(|_| read_val(r)))
                 }
             };
             docs.push(Arc::new(info));
@@ -2118,13 +2140,14 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             }));
         }
 
+        let sf_id_val = source_id.unwrap_or(0);
         let profile_count = r.varint_u32() as usize;
         let mut profiles = Vec::with_capacity(profile_count + 1);
         profiles.push(LoadedProfile {
             spilled_head: None,
             prop_mask: 0,
             jsdoc: None,
-            has_inline_source: false,
+            inline_source_id: 0,
             change_time: 0,
             side_effect_flags: 0,
         });
@@ -2140,7 +2163,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         for _ in 0..profile_count {
             let mut prop_mask = r.varint_u64();
             let flags = r.u8();
-            let mut has_inline_source = flags & 1 != 0;
+            let mut inline_source_id = if flags & 1 != 0 { sf_id_val } else { 0 };
             let jsdoc = (flags & 2 != 0).then(|| Arc::clone(&docs[r.varint_u32() as usize]));
             let mut spilled_head =
                 (flags & 4 != 0).then(|| Arc::clone(&spilled_props[r.varint_u32() as usize]));
@@ -2156,8 +2179,8 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             } else {
                 0
             };
-            if has_inline_source && source_id.is_none() {
-                has_inline_source = false;
+            if flags & 1 != 0 && source_id.is_none() {
+                inline_source_id = 0;
                 let tail = Arc::clone(spilled_source_tail.as_ref().unwrap());
                 spilled_head = Some(Ast::chain_prop_tail(spilled_head.as_ref(), tail));
                 prop_mask |= super::PROP_MASK_SPILLED_INLINE;
@@ -2166,7 +2189,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 spilled_head,
                 prop_mask,
                 jsdoc,
-                has_inline_source,
+                inline_source_id,
                 change_time,
                 side_effect_flags,
             });
@@ -2207,6 +2230,17 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         let local_strings = Self::read_local_strings(&mut r);
 
         ast.presence.merge(&presence);
+        // Rust-only (performance divergence): pre-reserve all 6 arena columns once for the
+        // full 128-file browser extern bundle instead of growing/copying incrementally per script.
+        if self.script_table.len() >= 64 && ast.links.capacity() < self.total_nodes {
+            let need = (self.total_nodes + 1).saturating_sub(ast.links.len());
+            ast.links.reserve(need);
+            ast.strings.reserve(need);
+            ast.cold.reserve(need);
+            ast.props.reserve(need);
+            ast.prop_masks.reserve(need);
+            ast.source_files.reserve(need);
+        }
         let base = ast.node_count();
         let needs_bound_insert = bound_first_use.is_some() && ast.implicit_template_bound.is_none();
 
@@ -2220,7 +2254,6 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 bound_at: None,
             };
             let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let sf_id_val = source_id.unwrap_or(0);
             let (profiles, docs_count, has_any_ct, has_any_se) =
                 self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
 
@@ -2228,7 +2261,15 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 ast.other_kinds.reserve(other_kinds.len());
             }
             if docs_count > 0 {
-                ast.jsdocs.reserve(docs_count);
+                // Rust-only (performance divergence): pre-size `ast.jsdocs` once on the first
+                // script of the 128-file browser extern bundle instead of rehashing repeatedly as
+                // each extern script adds ~50-500 JSDoc entries.
+                let reserve = if ast.jsdocs.is_empty() && self.script_table.len() >= 64 {
+                    docs_count.max(32_768)
+                } else {
+                    docs_count
+                };
+                ast.jsdocs.reserve(reserve);
             }
             ast.links.reserve(node_count);
             ast.strings.reserve(node_count);
@@ -2243,26 +2284,33 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 NonZeroU32::new(u32::from(local)).map(|n| NodeId(n.checked_add(base).unwrap()))
             };
             for (i, row) in rows.iter().enumerate() {
+                let first_link = link(word(row, 2));
                 let kind_or_str = word(row, 18);
-                let (kind_tag, str_slot) = match kind_or_str {
-                    0 => (NodeKindTag::Node, None),
+                let (packed_kind, str_slot) = match kind_or_str {
+                    0 => (NodeLinks::pack_kind(NodeKindTag::Node), None),
                     FAST_OTHER_KIND => {
                         let dst = map.node_at(i);
                         match other_iter.next().expect("fast extern other kind") {
-                            FastOtherKind::Plain => (NodeKindTag::Node, None),
+                            FastOtherKind::Plain => (NodeLinks::pack_kind(NodeKindTag::Node), None),
                             FastOtherKind::Number(number) => {
-                                ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
-                                (NodeKindTag::Number, None)
+                                if first_link.is_none()
+                                    && let Some(small) = try_inline_number(number)
+                                {
+                                    (NodeLinks::pack_inline_number(small), None)
+                                } else {
+                                    ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
+                                    (NodeLinks::pack_kind(NodeKindTag::Number), None)
+                                }
                             }
                             FastOtherKind::BigInt(bigint) => {
                                 ast.other_kinds.insert(dst, OtherNodeKind::BigInt(bigint));
-                                (NodeKindTag::BigInt, None)
+                                (NodeLinks::pack_kind(NodeKindTag::BigInt), None)
                             }
                             FastOtherKind::String(str_ref) => {
                                 if str_ref & LOCAL_STRING_BIT == 0
                                     && let Some(static_s) = self.interned_static[str_ref as usize]
                                 {
-                                    (NodeKindTag::String, Some(static_s))
+                                    (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
                                 } else {
                                     ast.has_owned_strings = true;
                                     ast.other_kinds.insert(
@@ -2271,7 +2319,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                                             self.get_string(&local_strings, str_ref),
                                         )),
                                     );
-                                    (NodeKindTag::OwnedString, None)
+                                    (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
                                 }
                             }
                             FastOtherKind::Template { raw, cooked } => {
@@ -2285,14 +2333,17 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                                         },
                                     )),
                                 );
-                                (NodeKindTag::TemplateLiteralSubstring, None)
+                                (
+                                    NodeLinks::pack_kind(NodeKindTag::TemplateLiteralSubstring),
+                                    None,
+                                )
                             }
                         }
                     }
                     v => {
                         let idx = usize::from(v - 1);
                         if let Some(static_s) = self.interned_static[idx] {
-                            (NodeKindTag::String, Some(static_s))
+                            (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
                         } else {
                             let dst = map.node_at(i);
                             ast.has_owned_strings = true;
@@ -2300,15 +2351,15 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                                 dst,
                                 OtherNodeKind::OwnedString(Box::new(self.interned[idx].clone())),
                             );
-                            (NodeKindTag::OwnedString, None)
+                            (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
                         }
                     }
                 };
                 ast.links.push(NodeLinks {
-                    subtree_size_and_kind: NodeLinks::pack_kind(kind_tag),
+                    subtree_size_and_kind: packed_kind,
                     token: self.tokens[usize::from(row[20])],
                     parent: link(word(row, 0)),
-                    first: link(word(row, 2)),
+                    first: first_link,
                     next: link(word(row, 4)),
                     previous: link(word(row, 6)),
                 });
@@ -2321,11 +2372,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 let profile = &profiles[usize::from(word(row, 16))];
                 ast.props.push(profile.spilled_head.clone());
                 ast.prop_masks.push(profile.prop_mask);
-                ast.source_files.push(if profile.has_inline_source {
-                    sf_id_val
-                } else {
-                    0
-                });
+                ast.source_files.push(profile.inline_source_id);
                 if let Some(info) = &profile.jsdoc {
                     ast.jsdocs.insert(map.node_at(i), Arc::clone(info));
                 }
@@ -2391,24 +2438,31 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     crate::js_type_expression::JSTypeExpression::implicit_template_bound(ast);
                 }
                 let dst = map.node_at(i);
+                let first_link = link(word(row, 2));
                 let kind_or_str = word(row, 18);
-                let (kind_tag, str_slot) = match kind_or_str {
-                    0 => (NodeKindTag::Node, None),
+                let (packed_kind, str_slot) = match kind_or_str {
+                    0 => (NodeLinks::pack_kind(NodeKindTag::Node), None),
                     FAST_OTHER_KIND => match other_iter.next().expect("fast extern other kind") {
-                        FastOtherKind::Plain => (NodeKindTag::Node, None),
+                        FastOtherKind::Plain => (NodeLinks::pack_kind(NodeKindTag::Node), None),
                         FastOtherKind::Number(number) => {
-                            ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
-                            (NodeKindTag::Number, None)
+                            if first_link.is_none()
+                                && let Some(small) = try_inline_number(number)
+                            {
+                                (NodeLinks::pack_inline_number(small), None)
+                            } else {
+                                ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
+                                (NodeLinks::pack_kind(NodeKindTag::Number), None)
+                            }
                         }
                         FastOtherKind::BigInt(bigint) => {
                             ast.other_kinds.insert(dst, OtherNodeKind::BigInt(bigint));
-                            (NodeKindTag::BigInt, None)
+                            (NodeLinks::pack_kind(NodeKindTag::BigInt), None)
                         }
                         FastOtherKind::String(str_ref) => {
                             if str_ref & LOCAL_STRING_BIT == 0
                                 && let Some(static_s) = self.interned_static[str_ref as usize]
                             {
-                                (NodeKindTag::String, Some(static_s))
+                                (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
                             } else {
                                 ast.has_owned_strings = true;
                                 ast.other_kinds.insert(
@@ -2417,7 +2471,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                                         self.get_string(&local_strings, str_ref),
                                     )),
                                 );
-                                (NodeKindTag::OwnedString, None)
+                                (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
                             }
                         }
                         FastOtherKind::Template { raw, cooked } => {
@@ -2430,28 +2484,31 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                                     },
                                 )),
                             );
-                            (NodeKindTag::TemplateLiteralSubstring, None)
+                            (
+                                NodeLinks::pack_kind(NodeKindTag::TemplateLiteralSubstring),
+                                None,
+                            )
                         }
                     },
                     v => {
                         let idx = usize::from(v - 1);
                         if let Some(static_s) = self.interned_static[idx] {
-                            (NodeKindTag::String, Some(static_s))
+                            (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
                         } else {
                             ast.has_owned_strings = true;
                             ast.other_kinds.insert(
                                 dst,
                                 OtherNodeKind::OwnedString(Box::new(self.interned[idx].clone())),
                             );
-                            (NodeKindTag::OwnedString, None)
+                            (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
                         }
                     }
                 };
                 ast.links.push(NodeLinks {
-                    subtree_size_and_kind: NodeLinks::pack_kind(kind_tag),
+                    subtree_size_and_kind: packed_kind,
                     token: self.tokens[usize::from(row[20])],
                     parent: link(word(row, 0)),
-                    first: link(word(row, 2)),
+                    first: first_link,
                     next: link(word(row, 4)),
                     previous: link(word(row, 6)),
                 });
@@ -2476,7 +2533,6 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 );
             }
             let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let sf_id_val = source_id.unwrap_or(0);
             let (profiles, docs_count, has_any_ct, has_any_se) =
                 self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
             if docs_count > 0 {
@@ -2492,11 +2548,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 let slot = dst.arena_index();
                 ast.props[slot] = profile.spilled_head.clone();
                 ast.prop_masks[slot] = profile.prop_mask;
-                ast.source_files[slot] = if profile.has_inline_source {
-                    sf_id_val
-                } else {
-                    0
-                };
+                ast.source_files[slot] = profile.inline_source_id;
                 if let Some(info) = &profile.jsdoc {
                     ast.jsdocs.insert(dst, Arc::clone(info));
                 }
@@ -2553,7 +2605,7 @@ pub fn verify_loaded_range(
         );
         match lf.kind_tag() {
             NodeKindTag::Node => {}
-            NodeKindTag::Number => assert_eq!(
+            NodeKindTag::Number | NodeKindTag::InlineNumber => assert_eq!(
                 n.get_double(fast_ast).to_bits(),
                 n.get_double(legacy_ast).to_bits(),
                 "{source_name} node {idx}: number"

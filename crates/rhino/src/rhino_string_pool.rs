@@ -39,9 +39,8 @@
 //   src/com/google/javascript/rhino/RhinoStringPool.java.
 
 //! Interning pool used by Rhino nodes.
-use crate::fast_hash::{FastHasher, HashTable};
+use crate::fast_hash::HashTable;
 use crate::js_string::JsString;
-use std::hash::Hasher;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -54,7 +53,10 @@ pub struct RhinoStringPool;
 // avoid `IndexMap`'s second indirection.
 type Interner = HashTable<JsString>;
 const SHARD_BITS: usize = 6;
+const SHARD_INITIAL_CAP: usize = 64;
+const THREAD_CACHE_INITIAL_CAP: usize = 512;
 static INTERNER: OnceLock<Vec<Mutex<Interner>>> = OnceLock::new();
+static ASCII1: OnceLock<[JsString; 128]> = OnceLock::new();
 thread_local! {
     static THREAD_CACHE: std::cell::RefCell<Option<Interner>> =
         const { std::cell::RefCell::new(None) };
@@ -65,51 +67,20 @@ fn refcounted_names() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CLOSURE_RS_REFCOUNTED_NAMES").is_some())
 }
-/// Rust-only (performance divergence): hash `&[u16]` four code units at a time into 64-bit words
-/// instead of calling `Hasher::write_u16` per code unit.
+/// Rust-only (performance divergence): mix a 32-bit `JsString` key (`JsString::key_of_units`) into
+/// a full 64-bit hash so shard selection (`hash >> 32`), hashbrown bucket index, and H2 tag all
+/// have strong entropy, while rehashes read `entry.hash_bits_u32()` in O(1) without touching
+/// `entry.as_units()` and pool misses reuse the key without recomputing `java_hash`.
 #[inline]
-fn hash_units(units: &[u16]) -> u64 {
-    let mut hasher = FastHasher::default();
-    hasher.write_usize(units.len());
-    let (chunks, mut rest) = units.as_chunks::<4>();
-    for chunk in chunks {
-        let word = u64::from(chunk[0])
-            | (u64::from(chunk[1]) << 16)
-            | (u64::from(chunk[2]) << 32)
-            | (u64::from(chunk[3]) << 48);
-        hasher.write_u64(word);
-    }
-    if rest.len() >= 2 {
-        hasher.write_u32(u32::from(rest[0]) | (u32::from(rest[1]) << 16));
-        rest = &rest[2..];
-    }
-    if let Some(&u) = rest.first() {
-        hasher.write_u16(u);
-    }
-    hasher.finish()
+fn pool_hash_from_key(key: u32) -> u64 {
+    let mut x = u64::from(key).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
-/// Rust-only (performance divergence): compute the exact same hash as `hash_units` directly on
-/// narrow (Latin-1 / ASCII) byte data without expanding to a `Vec<u16>`.
 #[inline]
-fn hash_narrow_bytes(data: &[u8]) -> u64 {
-    let mut hasher = FastHasher::default();
-    hasher.write_usize(data.len());
-    let (chunks, mut rest) = data.as_chunks::<4>();
-    for chunk in chunks {
-        let word = u64::from(chunk[0])
-            | (u64::from(chunk[1]) << 16)
-            | (u64::from(chunk[2]) << 32)
-            | (u64::from(chunk[3]) << 48);
-        hasher.write_u64(word);
-    }
-    if rest.len() >= 2 {
-        hasher.write_u32(u32::from(rest[0]) | (u32::from(rest[1]) << 16));
-        rest = &rest[2..];
-    }
-    if let Some(&b) = rest.first() {
-        hasher.write_u16(u16::from(b));
-    }
-    hasher.finish()
+fn entry_pool_hash(entry: &JsString) -> u64 {
+    pool_hash_from_key(entry.hash_bits_u32())
 }
 #[inline]
 fn units_eq_narrow(units: &[u16], narrow: &[u8]) -> bool {
@@ -127,35 +98,11 @@ fn units_eq_wide_le(units: &[u16], wide_le: &[u8]) -> bool {
             .zip(wide_le.as_chunks::<2>().0.iter())
             .all(|(&u, &pair)| u == u16::from_le_bytes(pair))
 }
-#[inline]
-fn hash_wide_le_bytes(data: &[u8]) -> u64 {
-    let len = data.len() / 2;
-    let mut hasher = FastHasher::default();
-    hasher.write_usize(len);
-    let (chunks, mut rest) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let word = u64::from(u16::from_le_bytes([chunk[0], chunk[1]]))
-            | (u64::from(u16::from_le_bytes([chunk[2], chunk[3]])) << 16)
-            | (u64::from(u16::from_le_bytes([chunk[4], chunk[5]])) << 32)
-            | (u64::from(u16::from_le_bytes([chunk[6], chunk[7]])) << 48);
-        hasher.write_u64(word);
-    }
-    if rest.len() >= 4 {
-        let w = u32::from(u16::from_le_bytes([rest[0], rest[1]]))
-            | (u32::from(u16::from_le_bytes([rest[2], rest[3]])) << 16);
-        hasher.write_u32(w);
-        rest = &rest[4..];
-    }
-    if rest.len() >= 2 {
-        hasher.write_u16(u16::from_le_bytes([rest[0], rest[1]]));
-    }
-    hasher.finish()
-}
 
 fn shard(hash: u64) -> &'static Mutex<Interner> {
     let shards = INTERNER.get_or_init(|| {
         (0..1 << SHARD_BITS)
-            .map(|_| Mutex::new(Interner::new()))
+            .map(|_| Mutex::new(Interner::with_capacity(SHARD_INITIAL_CAP)))
             .collect()
     });
     // The table uses low bits for the bucket and high bits for the control tag. Keep
@@ -163,6 +110,27 @@ fn shard(hash: u64) -> &'static Mutex<Interner> {
     &shards[(hash >> 32) as usize & ((1 << SHARD_BITS) - 1)]
 }
 impl RhinoStringPool {
+    /// Rust-only (performance divergence): O(1) table for 1-character ASCII strings (heavily
+    /// repeated in minified/compiled JS identifiers), initialized lazily through `intern_shared`
+    /// so entries remain canonical members of the shard pool.
+    #[inline]
+    fn ascii1(ch: u8) -> JsString {
+        let table = ASCII1.get_or_init(|| {
+            std::array::from_fn(|b| {
+                let unit = [b as u16];
+                let key = JsString::key_of_units(&unit);
+                let hash = pool_hash_from_key(key);
+                Self::intern_shared(&unit, key, hash, || {
+                    if refcounted_names() {
+                        JsString::from_slice_with_key(key, &unit)
+                    } else {
+                        JsString::interned_copy_with_key(key, &unit)
+                    }
+                })
+            })
+        });
+        table[ch as usize].clone()
+    }
     // port: RhinoStringPool#uncheckedEquals
     pub fn unchecked_equals(a: &JsString, b: &JsString) -> bool {
         a.ptr_eq(b)
@@ -172,12 +140,15 @@ impl RhinoStringPool {
     pub fn is_pool_entry(s: &JsString) -> bool {
         s.is_interned()
             || (refcounted_names() && {
+                let key = s.hash_bits_u32();
+                let hash = pool_hash_from_key(key);
                 let units = s.as_units();
-                let hash = hash_units(units);
                 shard(hash)
                     .lock()
                     .unwrap()
-                    .find(hash, |entry| entry.as_units() == units)
+                    .find(hash, |entry| {
+                        entry.hash_bits_u32() == key && entry.as_units() == units
+                    })
                     .is_some_and(|entry| s.ptr_eq(entry))
             })
     }
@@ -188,7 +159,11 @@ impl RhinoStringPool {
             return s;
         }
         let units = s.as_units();
-        Self::intern_cached(units, || {
+        if units.len() == 1 && units[0] < 128 {
+            return Self::ascii1(units[0] as u8);
+        }
+        let key = s.hash_bits_u32();
+        Self::intern_cached_with_key(units, key, || {
             if refcounted_names() {
                 s.clone()
             } else {
@@ -197,18 +172,20 @@ impl RhinoStringPool {
         })
     }
 
-    fn intern_cached(units: &[u16], new: impl FnOnce() -> JsString) -> JsString {
-        let hash = hash_units(units);
+    fn intern_cached_with_key(units: &[u16], key: u32, new: impl FnOnce() -> JsString) -> JsString {
+        let hash = pool_hash_from_key(key);
         THREAD_CACHE.with_borrow_mut(|cache| match cache {
             Some(cache) => {
-                if let Some(found) = cache.find(hash, |entry| entry.as_units() == units) {
+                if let Some(found) = cache.find(hash, |entry| {
+                    entry.hash_bits_u32() == key && entry.as_units() == units
+                }) {
                     return found.clone();
                 }
-                let s = Self::intern_shared(units, hash, new);
-                cache.insert_unique(hash, s.clone(), |entry| hash_units(entry.as_units()));
+                let s = Self::intern_shared(units, key, hash, new);
+                cache.insert_unique(hash, s.clone(), entry_pool_hash);
                 s
             }
-            None => Self::intern_shared(units, hash, new),
+            None => Self::intern_shared(units, key, hash, new),
         })
     }
     /// Rust-only (performance divergence): runs `f` with a cache, private to this thread, in front
@@ -226,22 +203,29 @@ impl RhinoStringPool {
         if THREAD_CACHE.with_borrow(|cache| cache.is_some()) {
             return f();
         }
-        let _guard = Reset(THREAD_CACHE.replace(Some(Interner::new())));
+        let _guard =
+            Reset(THREAD_CACHE.replace(Some(Interner::with_capacity(THREAD_CACHE_INITIAL_CAP))));
         f()
     }
     /// Rust-only: `addOrGet` of the string of `units` without a temporary string on a hit, through
     /// the thread's cache when it has one (parse workers), so that it takes no shared lock per call.
+    #[inline]
     pub(crate) fn add_or_get_units_cached(units: &[u16]) -> JsString {
-        Self::intern_cached(units, || {
+        if units.len() == 1 && units[0] < 128 {
+            return Self::ascii1(units[0] as u8);
+        }
+        let key = JsString::key_of_units(units);
+        Self::intern_cached_with_key(units, key, || {
             if refcounted_names() {
-                JsString::from_slice(units)
+                JsString::from_slice_with_key(key, units)
             } else {
-                JsString::interned_copy(units)
+                JsString::interned_copy_with_key(key, units)
             }
         })
     }
     /// `addOrGet` of the string of `units` (the same entry `add_or_get(JsString::from_slice(units))`
     /// returns) without a temporary string on a hit.
+    #[inline]
     pub fn add_or_get_slice(units: &[u16]) -> JsString {
         Self::add_or_get_units_cached(units)
     }
@@ -260,7 +244,7 @@ impl RhinoStringPool {
     ) -> (Vec<JsString>, Vec<Option<&'static JsString>>) {
         let num_shards = 1usize << SHARD_BITS;
         let shard_mask = num_shards - 1;
-        type PackedStringEntry<'a> = (usize, u64, bool, &'a [u8]);
+        type PackedStringEntry<'a> = (usize, u32, u64, bool, &'a [u8]);
         let mut buckets: Vec<Vec<PackedStringEntry<'_>>> = (0..num_shards)
             .map(|_| Vec::with_capacity(count / num_shards + 8))
             .collect();
@@ -274,18 +258,19 @@ impl RhinoStringPool {
             let byte_len = if narrow { len } else { len * 2 };
             let (data, rest) = rest.split_at(byte_len);
             bytes = rest;
-            let hash = if narrow {
-                hash_narrow_bytes(data)
+            let key = if narrow {
+                JsString::key_of_narrow_bytes(data)
             } else {
-                hash_wide_le_bytes(data)
+                JsString::key_of_wide_le_bytes(data)
             };
+            let hash = pool_hash_from_key(key);
             let shard_idx = ((hash >> 32) as usize) & shard_mask;
-            buckets[shard_idx].push((idx, hash, narrow, data));
+            buckets[shard_idx].push((idx, key, hash, narrow, data));
         }
         assert!(bytes.is_empty(), "trailing bytes in packed string table");
         let shards = INTERNER.get_or_init(|| {
             (0..num_shards)
-                .map(|_| Mutex::new(Interner::new()))
+                .map(|_| Mutex::new(Interner::with_capacity(SHARD_INITIAL_CAP)))
                 .collect()
         });
         let refcounted = refcounted_names();
@@ -297,12 +282,16 @@ impl RhinoStringPool {
                 continue;
             }
             let mut pool = shards[shard_idx].lock().unwrap();
-            pool.reserve(entries.len(), |entry| hash_units(entry.as_units()));
-            for (out_idx, hash, narrow, data) in entries {
+            pool.reserve(entries.len(), entry_pool_hash);
+            for (out_idx, key, hash, narrow, data) in entries {
                 let found = if narrow {
-                    pool.find(hash, |entry| units_eq_narrow(entry.as_units(), data))
+                    pool.find(hash, |entry| {
+                        entry.hash_bits_u32() == key && units_eq_narrow(entry.as_units(), data)
+                    })
                 } else {
-                    pool.find(hash, |entry| units_eq_wide_le(entry.as_units(), data))
+                    pool.find(hash, |entry| {
+                        entry.hash_bits_u32() == key && units_eq_wide_le(entry.as_units(), data)
+                    })
                 };
                 let s = if let Some(existing) = found {
                     existing.clone()
@@ -320,13 +309,11 @@ impl RhinoStringPool {
                         );
                     }
                     let interned = if refcounted {
-                        JsString::from_slice(&scratch)
+                        JsString::from_slice_with_key(key, &scratch)
                     } else {
-                        JsString::interned_copy(&scratch)
+                        JsString::interned_copy_with_key(key, &scratch)
                     };
-                    pool.insert_unique(hash, interned.clone(), |entry| {
-                        hash_units(entry.as_units())
-                    });
+                    pool.insert_unique(hash, interned.clone(), entry_pool_hash);
                     interned
                 };
                 out_static[out_idx] = s.as_static_ref();
@@ -336,13 +323,20 @@ impl RhinoStringPool {
         (out, out_static)
     }
 
-    fn intern_shared(units: &[u16], hash: u64, new: impl FnOnce() -> JsString) -> JsString {
+    fn intern_shared(
+        units: &[u16],
+        key: u32,
+        hash: u64,
+        new: impl FnOnce() -> JsString,
+    ) -> JsString {
         let mut pool = shard(hash).lock().unwrap();
-        if let Some(found) = pool.find(hash, |entry| entry.as_units() == units) {
+        if let Some(found) = pool.find(hash, |entry| {
+            entry.hash_bits_u32() == key && entry.as_units() == units
+        }) {
             return found.clone();
         }
         let interned = new();
-        pool.insert_unique(hash, interned.clone(), |entry| hash_units(entry.as_units()));
+        pool.insert_unique(hash, interned.clone(), entry_pool_hash);
         interned
     }
     // port: RhinoStringPool#RhinoStringPool
@@ -420,13 +414,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn narrow_and_wide_hashes_match_hash_units() {
-        for len in 0..=17usize {
+    fn narrow_and_wide_keys_match_key_of_units() {
+        for len in (0..=17usize).chain([511, 512, 513, 600]) {
             let narrow: Vec<u8> = (0..len)
                 .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
                 .collect();
             let narrow_u16: Vec<u16> = narrow.iter().copied().map(u16::from).collect();
-            assert_eq!(hash_narrow_bytes(&narrow), hash_units(&narrow_u16));
+            assert_eq!(
+                JsString::key_of_narrow_bytes(&narrow),
+                JsString::key_of_units(&narrow_u16),
+                "narrow len={len}"
+            );
 
             let wide_u16: Vec<u16> = (0..len)
                 .map(|i| 0x0100u16.wrapping_add((i as u16).wrapping_mul(257)))
@@ -435,7 +433,11 @@ mod tests {
             for &u in &wide_u16 {
                 wide_le.extend_from_slice(&u.to_le_bytes());
             }
-            assert_eq!(hash_wide_le_bytes(&wide_le), hash_units(&wide_u16));
+            assert_eq!(
+                JsString::key_of_wide_le_bytes(&wide_le),
+                JsString::key_of_units(&wide_u16),
+                "wide len={len}"
+            );
         }
     }
 

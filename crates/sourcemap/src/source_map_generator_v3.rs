@@ -214,6 +214,24 @@ impl SourceMapGeneratorV3 {
         start_position: FilePosition,
         end_position: FilePosition,
     ) {
+        self.add_mapping_ref(
+            source_name.as_ref(),
+            symbol_name.as_ref(),
+            source_start_position,
+            start_position,
+            end_position,
+        );
+    }
+    /// Rust-only (performance divergence): borrow-based `add_mapping` avoiding `JsString` clones
+    /// when consecutive mappings reuse the same source file or interned symbol name.
+    pub fn add_mapping_ref(
+        &mut self,
+        source_name: Option<&JsString>,
+        symbol_name: Option<&JsString>,
+        source_start_position: FilePosition,
+        start_position: FilePosition,
+        end_position: FilePosition,
+    ) {
         let Some(source_name) = source_name else {
             return;
         };
@@ -257,13 +275,13 @@ impl SourceMapGeneratorV3 {
         let source_file = match self.mappings.last() {
             Some(last) => {
                 let last_name = self.source_file_map.name(last.source_file);
-                if last_name.ptr_eq(&source_name) || last_name == &source_name {
+                if last_name.ptr_eq(source_name) || last_name == source_name {
                     last.source_file
                 } else {
-                    self.source_file_map.intern(source_name)
+                    self.source_file_map.intern_ref(source_name)
                 }
             }
-            None => self.source_file_map.intern(source_name),
+            None => self.source_file_map.intern_ref(source_name),
         };
         let start_l = adjusted_start.get_line();
         let start_c = adjusted_start.get_column();
@@ -280,7 +298,8 @@ impl SourceMapGeneratorV3 {
         self.max_added_end_line = self.max_added_end_line.max(end_l);
         self.mappings.push(Mapping {
             source_file,
-            original_name: symbol_name.map_or(UNMAPPED, |name| self.original_name_map.intern(name)),
+            original_name: symbol_name
+                .map_or(UNMAPPED, |name| self.original_name_map.intern_ref(name)),
             original_position: source_start_position,
             start_position: adjusted_start,
             end_position: adjusted_end,
@@ -773,9 +792,9 @@ impl crate::source_map_consumer_v3::EntryVisitor for ConsumerEntryVisitor<'_> {
         start_position: FilePosition,
         end_position: FilePosition,
     ) {
-        self.0.add_mapping(
-            source_name.cloned(),
-            symbol_name.cloned(),
+        self.0.add_mapping_ref(
+            source_name,
+            symbol_name,
             source_start_position,
             start_position,
             end_position,
@@ -788,6 +807,12 @@ impl crate::source_map_consumer_v3::EntryVisitor for ConsumerEntryVisitor<'_> {
 // covered mapping can therefore arrive first and emit its name later, or never emit it at all.
 #[derive(Clone, Default)]
 struct MappingNames {
+    /// Rust-only (performance divergence): compact `u32 -> u32` lookup table keyed by
+    /// `JsString::interned_pool_id()` for globally interned strings (99%+ of identifiers and
+    /// source names). `interned` is populated lazily on the first non-interned (`Shared`)
+    /// `JsString` and kept in sync thereafter so equal strings with different storage always map
+    /// to the same index.
+    interned_by_id: LookupMap<u32, u32>,
     interned: LookupMap<JsString, u32>,
     names: Vec<JsString>,
     emitted_ids: Vec<i32>,
@@ -795,6 +820,7 @@ struct MappingNames {
 }
 impl MappingNames {
     fn clear(&mut self) {
+        self.interned_by_id.clear();
         self.interned.clear();
         self.names.clear();
         self.emitted_ids.clear();
@@ -802,13 +828,51 @@ impl MappingNames {
     }
 
     #[inline]
-    fn intern(&mut self, name: JsString) -> i32 {
-        if let Some(&idx) = self.interned.get(&name) {
+    fn intern_ref(&mut self, name: &JsString) -> i32 {
+        if let Some(pool_id) = name.interned_pool_id() {
+            if let Some(&idx) = self.interned_by_id.get(&pool_id) {
+                return idx as i32;
+            }
+            return self.intern_pool_miss(pool_id, name);
+        }
+        self.intern_shared_slow(name)
+    }
+
+    #[inline(never)]
+    fn intern_pool_miss(&mut self, pool_id: u32, name: &JsString) -> i32 {
+        if !self.interned.is_empty()
+            && let Some(&idx) = self.interned.get(name)
+        {
+            self.interned_by_id.insert(pool_id, idx);
             return idx as i32;
         }
         let index = i32::try_from(self.names.len()).expect("too many source map names");
-        self.interned.insert(name.clone(), index as u32);
-        self.names.push(name);
+        let cloned = name.clone();
+        self.interned_by_id.insert(pool_id, index as u32);
+        if !self.interned.is_empty() {
+            self.interned.insert(cloned.clone(), index as u32);
+        }
+        self.names.push(cloned);
+        self.emitted_ids.push(UNMAPPED);
+        index
+    }
+
+    #[cold]
+    fn intern_shared_slow(&mut self, name: &JsString) -> i32 {
+        if self.interned.len() < self.names.len() {
+            self.interned
+                .reserve(self.names.len() - self.interned.len());
+            for (i, existing) in self.names.iter().enumerate() {
+                self.interned.insert(existing.clone(), i as u32);
+            }
+        }
+        if let Some(&idx) = self.interned.get(name) {
+            return idx as i32;
+        }
+        let index = i32::try_from(self.names.len()).expect("too many source map names");
+        let cloned = name.clone();
+        self.interned.insert(cloned.clone(), index as u32);
+        self.names.push(cloned);
         self.emitted_ids.push(UNMAPPED);
         index
     }
@@ -1574,6 +1638,25 @@ impl SliceSegmentBuilder {
         start_position: FilePosition,
         end_position: FilePosition,
     ) {
+        self.add_mapping_ref(
+            source_name.as_ref(),
+            symbol_name.as_ref(),
+            source_start_position,
+            start_position,
+            end_position,
+        );
+    }
+
+    /// Rust-only (performance divergence): borrow-based `add_mapping` avoiding `JsString` clones
+    /// on the hot per-node mapping path.
+    pub fn add_mapping_ref(
+        &mut self,
+        source_name: Option<&JsString>,
+        symbol_name: Option<&JsString>,
+        source_start_position: FilePosition,
+        start_position: FilePosition,
+        end_position: FilePosition,
+    ) {
         let Some(source_name) = source_name else {
             return;
         };
@@ -1582,7 +1665,7 @@ impl SliceSegmentBuilder {
         }
         let mut adjusted_start = start_position;
         let mut adjusted_end = end_position;
-        if self.offset_position.get_line() != 0 || self.offset_position.get_column() != 0 {
+        if (self.offset_position.get_line() | self.offset_position.get_column()) != 0 {
             let offset_line = self.offset_position.get_line();
             let mut start_offset_position = self.offset_position.get_column();
             let mut end_offset_position = self.offset_position.get_column();
@@ -1606,21 +1689,22 @@ impl SliceSegmentBuilder {
         if self.initial_ancestor_mode {
             let source_file = if self.last_source_idx != UNMAPPED {
                 let last_name = self.local_sources.name(self.last_source_idx);
-                if last_name.ptr_eq(&source_name) || last_name == &source_name {
+                if last_name.ptr_eq(source_name) || last_name == source_name {
                     self.last_source_idx
                 } else {
-                    let idx = self.local_sources.intern(source_name);
+                    let idx = self.local_sources.intern_ref(source_name);
                     self.last_source_idx = idx;
                     idx
                 }
             } else {
-                let idx = self.local_sources.intern(source_name);
+                let idx = self.local_sources.intern_ref(source_name);
                 self.last_source_idx = idx;
                 idx
             };
             let m = Mapping {
                 source_file,
-                original_name: symbol_name.map_or(UNMAPPED, |name| self.local_names.intern(name)),
+                original_name: symbol_name
+                    .map_or(UNMAPPED, |name| self.local_names.intern_ref(name)),
                 original_position: source_start_position,
                 start_position: adjusted_start,
                 end_position: adjusted_end,
@@ -1664,21 +1748,21 @@ impl SliceSegmentBuilder {
         }
         let source_file = if self.last_source_idx != UNMAPPED {
             let last_name = self.local_sources.name(self.last_source_idx);
-            if last_name.ptr_eq(&source_name) || last_name == &source_name {
+            if last_name.ptr_eq(source_name) || last_name == source_name {
                 self.last_source_idx
             } else {
-                let idx = self.local_sources.intern(source_name);
+                let idx = self.local_sources.intern_ref(source_name);
                 self.last_source_idx = idx;
                 idx
             }
         } else {
-            let idx = self.local_sources.intern(source_name);
+            let idx = self.local_sources.intern_ref(source_name);
             self.last_source_idx = idx;
             idx
         };
         let m = Mapping {
             source_file,
-            original_name: symbol_name.map_or(UNMAPPED, |name| self.local_names.intern(name)),
+            original_name: symbol_name.map_or(UNMAPPED, |name| self.local_names.intern_ref(name)),
             original_position: source_start_position,
             start_position: adjusted_start,
             end_position: adjusted_end,
@@ -1689,15 +1773,15 @@ impl SliceSegmentBuilder {
             .is_some_and(|previous| !MappingTraversal::is_overlapped(previous, &m))
         {
             let previous = self.stack.pop().unwrap();
-            self.maybe_visit(previous);
+            self.maybe_visit(&previous);
         }
         let parent = self.stack.last().copied();
-        self.maybe_visit_parent(parent, &m);
+        self.maybe_visit_parent(parent.as_ref(), &m);
         self.stack.push(m);
     }
 
     #[inline]
-    fn maybe_visit(&mut self, m: Mapping) {
+    fn maybe_visit(&mut self, m: &Mapping) {
         let next_line = self.get_adjusted_line(m.end_position);
         let next_col = self.get_adjusted_col(m.end_position);
         if self.cur_line < next_line || (self.cur_line == next_line && self.cur_col < next_col) {
@@ -1706,7 +1790,7 @@ impl SliceSegmentBuilder {
     }
 
     #[inline]
-    fn maybe_visit_parent(&mut self, parent: Option<Mapping>, m: &Mapping) {
+    fn maybe_visit_parent(&mut self, parent: Option<&Mapping>, m: &Mapping) {
         let next_line = self.get_adjusted_line(m.start_position);
         let next_col = self.get_adjusted_col(m.start_position);
         assert!(
@@ -1719,7 +1803,7 @@ impl SliceSegmentBuilder {
     }
 
     #[inline]
-    fn visit(&mut self, m: Option<Mapping>, next_line: i32, next_col: i32) {
+    fn visit(&mut self, m: Option<&Mapping>, next_line: i32, next_col: i32) {
         assert!(
             self.cur_line <= next_line,
             "java.lang.IllegalStateException"
@@ -1786,7 +1870,7 @@ impl SliceSegmentBuilder {
 
     pub fn finish(mut self) -> BuiltMappingSlice {
         while let Some(m) = self.stack.pop() {
-            self.maybe_visit(m);
+            self.maybe_visit(&m);
         }
         let emitted_sources = self.local_sources.take_emitted_names();
         let emitted_names = self.local_names.take_emitted_names();
@@ -1833,7 +1917,7 @@ impl SliceSegmentBuilder {
                 !((l1 == cut_l && c1 >= cut_c) || l1 > cut_l)
             }) {
                 let previous = self.stack.pop().unwrap();
-                self.maybe_visit(previous);
+                self.maybe_visit(&previous);
             }
             let parent = self.stack.last().copied();
             let next_line = self.get_adjusted_line(adjusted_cut);
@@ -1844,7 +1928,7 @@ impl SliceSegmentBuilder {
             );
             if self.cur_line < next_line || (self.cur_line == next_line && self.cur_col < next_col)
             {
-                self.visit(parent, next_line, next_col);
+                self.visit(parent.as_ref(), next_line, next_col);
             }
         }
         let emitted_sources = self.local_sources.take_emitted_names();
@@ -1901,7 +1985,7 @@ impl SourceMapGeneratorV3 {
             local_sources: MappingNames::default(),
             local_names: MappingNames::default(),
             last_source_idx: UNMAPPED,
-            segments: Vec::with_capacity(estimated_mappings / 2),
+            segments: Vec::with_capacity(estimated_mappings),
             prev_emitted_line: -1,
             prev_emitted_origin: None,
             last_mapped: None,
@@ -1985,40 +2069,24 @@ impl SourceMapGeneratorV3 {
         }
 
         // Sequential canonical ID remap across ordered slices: O(#slices + #unique_names).
-        let mut global_source_map: LookupMap<JsString, i32> = LookupMap::default();
-        let mut global_sources: Vec<JsString> = Vec::new();
+        let mut global_source_names = MappingNames::default();
         let mut source_remaps: Vec<Vec<i32>> = Vec::with_capacity(non_empty.len());
-        let mut global_name_map: LookupMap<JsString, i32> = LookupMap::default();
-        let mut global_names: Vec<JsString> = Vec::new();
+        let mut global_symbol_names = MappingNames::default();
         let mut name_remaps: Vec<Vec<i32>> = Vec::with_capacity(non_empty.len());
         for slice in &non_empty {
             let mut s_remap = Vec::with_capacity(slice.emitted_sources.len());
             for src in &slice.emitted_sources {
-                let id = if let Some(&id) = global_source_map.get(src) {
-                    id
-                } else {
-                    let id = global_sources.len() as i32;
-                    global_source_map.insert(src.clone(), id);
-                    global_sources.push(src.clone());
-                    id
-                };
-                s_remap.push(id);
+                s_remap.push(global_source_names.intern_ref(src));
             }
             source_remaps.push(s_remap);
             let mut n_remap = Vec::with_capacity(slice.emitted_names.len());
             for nm in &slice.emitted_names {
-                let id = if let Some(&id) = global_name_map.get(nm) {
-                    id
-                } else {
-                    let id = global_names.len() as i32;
-                    global_name_map.insert(nm.clone(), id);
-                    global_names.push(nm.clone());
-                    id
-                };
-                n_remap.push(id);
+                n_remap.push(global_symbol_names.intern_ref(nm));
             }
             name_remaps.push(n_remap);
         }
+        let global_sources = global_source_names.names;
+        let global_names = global_symbol_names.names;
 
         // Sequential VLQ boundary state computation across ordered slices.
         let mut plans: Vec<SliceVlqPlan> = Vec::with_capacity(non_empty.len());
@@ -2147,6 +2215,8 @@ impl SourceMapGeneratorV3 {
                     );
                     continue;
                 }
+                let mut seg_buf = [0u8; 40];
+                let mut seg_len = 0usize;
                 if st.prev_line != seg.line {
                     let semis = (seg.line - st.emitted_semicolons) as usize;
                     if semis > 0 {
@@ -2155,30 +2225,46 @@ impl SourceMapGeneratorV3 {
                     st.emitted_semicolons = seg.line;
                     st.prev_col = 0;
                 } else {
-                    buf.push(b',');
+                    seg_buf[0] = b',';
+                    seg_len = 1;
                 }
-                Base64VLQ::encode_to_bytes(&mut buf, seg.col.wrapping_sub(st.prev_col));
+                Base64VLQ::encode_into_slice(
+                    &mut seg_buf,
+                    &mut seg_len,
+                    seg.col.wrapping_sub(st.prev_col),
+                );
                 st.prev_col = seg.col;
                 if seg.source_file != UNMAPPED {
                     let src_id = s_remap[seg.source_file as usize];
-                    Base64VLQ::encode_to_bytes(&mut buf, src_id.wrapping_sub(st.prev_source_id));
+                    Base64VLQ::encode_into_slice(
+                        &mut seg_buf,
+                        &mut seg_len,
+                        src_id.wrapping_sub(st.prev_source_id),
+                    );
                     st.prev_source_id = src_id;
-                    Base64VLQ::encode_to_bytes(
-                        &mut buf,
+                    Base64VLQ::encode_into_slice(
+                        &mut seg_buf,
+                        &mut seg_len,
                         seg.orig_line.wrapping_sub(st.prev_source_line),
                     );
                     st.prev_source_line = seg.orig_line;
-                    Base64VLQ::encode_to_bytes(
-                        &mut buf,
+                    Base64VLQ::encode_into_slice(
+                        &mut seg_buf,
+                        &mut seg_len,
                         seg.orig_col.wrapping_sub(st.prev_source_col),
                     );
                     st.prev_source_col = seg.orig_col;
                     if seg.original_name != UNMAPPED {
                         let name_id = n_remap[seg.original_name as usize];
-                        Base64VLQ::encode_to_bytes(&mut buf, name_id.wrapping_sub(st.prev_name_id));
+                        Base64VLQ::encode_into_slice(
+                            &mut seg_buf,
+                            &mut seg_len,
+                            name_id.wrapping_sub(st.prev_name_id),
+                        );
                         st.prev_name_id = name_id;
                     }
                 }
+                buf.extend_from_slice(&seg_buf[..seg_len]);
                 st.prev_line = seg.line;
                 if buf.len() >= BLOCK {
                     flush(&mut blocks, &mut buf);
@@ -2267,5 +2353,81 @@ impl SourceMapGeneratorV3 {
             threads,
         };
         Some((prefix_blocks, tail))
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use closure_rhino::rhino_string_pool::RhinoStringPool;
+
+    #[test]
+    fn mapping_names_dedups_interned_and_shared_in_any_order() {
+        let mut names = MappingNames::default();
+        let interned_a = RhinoStringPool::add_or_get("alpha_dedup_test");
+        let shared_a = JsString::from("alpha_dedup_test");
+        let shared_b = JsString::from("beta_dedup_test");
+        let interned_b = RhinoStringPool::add_or_get("beta_dedup_test");
+        let interned_c = RhinoStringPool::add_or_get("gamma_dedup_test");
+        let shared_c = JsString::from("gamma_dedup_test");
+
+        // Interned first, then Shared.
+        assert_eq!(names.intern_ref(&interned_a), 0);
+        assert_eq!(names.intern_ref(&interned_a), 0);
+        assert_eq!(names.intern_ref(&shared_a), 0);
+        // Shared first, then Interned.
+        assert_eq!(names.intern_ref(&shared_b), 1);
+        assert_eq!(names.intern_ref(&interned_b), 1);
+        assert_eq!(names.intern_ref(&interned_b), 1);
+        // Interned after Shared has been seen, then Shared.
+        assert_eq!(names.intern_ref(&interned_c), 2);
+        assert_eq!(names.intern_ref(&shared_c), 2);
+        assert_eq!(names.names.len(), 3);
+
+        names.clear();
+        assert_eq!(names.intern_ref(&shared_a), 0);
+        assert_eq!(names.intern_ref(&interned_a), 0);
+        assert_eq!(names.names.len(), 1);
+    }
+
+    #[test]
+    fn vlq_encode_into_slice_matches_encode_to_bytes() {
+        let values = [
+            0,
+            1,
+            -1,
+            15,
+            -15,
+            16,
+            -16,
+            511,
+            -511,
+            512,
+            -512,
+            16_383,
+            -16_383,
+            16_384,
+            -16_384,
+            1_000_000,
+            -1_000_000,
+            i32::MAX,
+            i32::MIN + 1,
+            i32::MIN,
+        ];
+        for v in values {
+            let mut expected = String::new();
+            Base64VLQ::encode(&mut expected, v).unwrap();
+            let mut vec_out = Vec::new();
+            Base64VLQ::encode_to_bytes(&mut vec_out, v);
+            assert_eq!(vec_out, expected.as_bytes(), "encode_to_bytes({v})");
+            let mut slice_out = [0u8; 8];
+            let mut pos = 0;
+            Base64VLQ::encode_into_slice(&mut slice_out, &mut pos, v);
+            assert_eq!(
+                &slice_out[..pos],
+                expected.as_bytes(),
+                "encode_into_slice({v})"
+            );
+        }
     }
 }

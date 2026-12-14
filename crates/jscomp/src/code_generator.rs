@@ -299,6 +299,7 @@ impl<'a, C: CodeConsumer + ?Sized> CodeGenerator<'a, C> {
     }
 
     // port: CodeGenerator#isLogicalAndOrLogicalOrChildOfNullishCoalesce
+    #[allow(dead_code)] // Inlined into `op_requires_parentheses` single-dispatch fast path.
     fn is_logical_and_or_logical_or_child_of_nullish_coalesce(&self, ast: &Ast, n: NodeId) -> bool {
         let expr = self.skip_transparent_casts(ast, n);
         let parent = n.get_parent(ast);
@@ -308,6 +309,7 @@ impl<'a, C: CodeConsumer + ?Sized> CodeGenerator<'a, C> {
     }
 
     // port: CodeGenerator#isNullishCoalesceChildOfLogicalAndOrLogicalOr
+    #[allow(dead_code)] // Inlined into `op_requires_parentheses` single-dispatch fast path.
     fn is_nullish_coalesce_child_of_logical_and_or_logical_or(&self, ast: &Ast, n: NodeId) -> bool {
         let expr = self.skip_transparent_casts(ast, n);
         let parent = n.get_parent(ast);
@@ -319,6 +321,7 @@ impl<'a, C: CodeConsumer + ?Sized> CodeGenerator<'a, C> {
     /// Returns the expression printed for `n`, looking through CAST nodes that are printed
     /// without their own parentheses (i.e. when type annotations are not preserved).
     // port: CodeGenerator#skipTransparentCasts
+    #[inline]
     fn skip_transparent_casts(&self, ast: &Ast, mut n: NodeId) -> NodeId {
         while !self.preserve_type_annotations && n.is_cast(ast) {
             n = n.get_first_child(ast).unwrap();
@@ -485,6 +488,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     /// Print Leading JSDocComments or NonJSDocComments for the given node in order, depending on their
     /// source location.
     // port: CodeGenerator#printLeadingCommentsInOrder
+    #[inline]
     fn print_leading_comments_in_order(&mut self, ast: &Ast, node: NodeId) {
         // Rust-only (performance divergence): check option flags first so normal compiles and
         // `InlineCostEstimator` never touch node JSDoc/comment properties or clone `Arc`s, and
@@ -533,6 +537,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#printTrailingComment
+    #[inline]
     fn print_trailing_comment(&mut self, ast: &Ast, node: NodeId) {
         // print any trailing nonJSDoc comment attached to this node
         if !self.code_generator().print_non_js_doc_comments {
@@ -602,50 +607,51 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
         }
         self.code_generator_mut().cc.track_licenses(ast, node);
         let type_ = node.get_token(ast);
-        let opstr = NodeUtil::op_to_str(type_);
         let first = node.get_first_child(ast);
         let last = node.get_last_child(ast);
-        // Handle all binary operators
-        if let Some(opstr) = opstr {
-            if first != last {
-                check_state!(
-                    node.has_two_children(ast),
-                    "Bad binary operator \"%s\": expected 2 arguments but got %s",
-                    opstr,
-                    node.get_child_count(ast)
-                );
-                let p = self.precedence(ast, node);
-                // For right-hand-side of operations, only pass context if it's
-                // the IN_FOR_INIT_CLAUSE one.
-                let rhs_context = CodeGenerator::get_context_for_no_in_operator(context);
-                let needs_parens = (context == Context::START_OF_EXPR
-                    || context.at_arrow_function_body())
-                    && first.unwrap().is_object_pattern(ast);
-                if node.is_assign(ast) && needs_parens {
-                    self.add_ascii("(");
-                }
-                if NodeUtil::is_assignment_op(ast, node) || type_ == Token::EXPONENT {
-                    // Assignment operators and '**' are the only right-associative binary operators
-                    self.add_expr(ast, first.unwrap(), p + 1, context);
-                    self.code_generator_mut().cc.add_op(opstr, true);
-                    self.add_expr(ast, last.unwrap(), p, rhs_context);
-                } else {
-                    self.unroll_binary_operator(
-                        ast,
-                        node,
-                        type_,
-                        opstr,
-                        context,
-                        rhs_context,
-                        p,
-                        p + 1,
-                    );
-                }
-                if node.is_assign(ast) && needs_parens {
-                    self.add_ascii(")");
-                }
-                return;
+        // Handle all binary operators.
+        // Rust-only (performance divergence): check `first != last` before `NodeUtil::op_to_str`
+        // so leaf and unary nodes (~75% of AST nodes) skip the operator table match.
+        if first != last
+            && let Some(opstr) = NodeUtil::op_to_str(type_)
+        {
+            check_state!(
+                node.has_two_children(ast),
+                "Bad binary operator \"%s\": expected 2 arguments but got %s",
+                opstr,
+                node.get_child_count(ast)
+            );
+            let p = self.precedence(ast, node);
+            // For right-hand-side of operations, only pass context if it's
+            // the IN_FOR_INIT_CLAUSE one.
+            let rhs_context = CodeGenerator::get_context_for_no_in_operator(context);
+            let needs_parens = (context == Context::START_OF_EXPR
+                || context.at_arrow_function_body())
+                && first.unwrap().is_object_pattern(ast);
+            if node.is_assign(ast) && needs_parens {
+                self.add_ascii("(");
             }
+            if NodeUtil::is_assignment_op(ast, node) || type_ == Token::EXPONENT {
+                // Assignment operators and '**' are the only right-associative binary operators
+                self.add_expr(ast, first.unwrap(), p + 1, context);
+                self.code_generator_mut().cc.add_op(opstr, true);
+                self.add_expr(ast, last.unwrap(), p, rhs_context);
+            } else {
+                self.unroll_binary_operator(
+                    ast,
+                    node,
+                    type_,
+                    opstr,
+                    context,
+                    rhs_context,
+                    p,
+                    p + 1,
+                );
+            }
+            if node.is_assign(ast) && needs_parens {
+                self.add_ascii(")");
+            }
+            return;
         }
         self.code_generator_mut().cc.start_source_mapping(ast, node);
         'token_switch: {
@@ -803,10 +809,10 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
                     }
                 }
                 Token::NAME => {
-                    if (self.code_generator().use_original_name
-                        && node.get_original_name(ast).is_some())
+                    if self.code_generator().use_original_name
+                        && let Some(orig) = node.get_original_name_ref(ast)
                     {
-                        self.add_identifier(node.get_original_name(ast).unwrap());
+                        self.add_identifier_ref(orig);
                     } else {
                         self.add_identifier_ref(node.get_string_ref(ast));
                     }
@@ -1476,7 +1482,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
                     // NOTE: OPTCHAIN_GETPROP case doesn't need this logic, because it only applies to
                     // qualified names.
                     if (self.code_generator().use_original_name
-                        && node.get_original_name(ast).is_some())
+                        && node.get_original_name_ref(ast).is_some())
                     {
                         // The ScopedAliases pass will convert variable assignments and function declarations
                         // to assignments to GETPROP nodes, like $jscomp.scope.SOME_VAR = 3;. This attempts to
@@ -2135,10 +2141,20 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
         self.add_identifier_ref(&identifier);
     }
 
-    /// Rust-only (performance divergence): avoids cloning `JsString` for Latin identifiers.
+    /// Rust-only (performance divergence): checks Latin (`<= 0x7f`) and absence of `'\n'` in a
+    /// single pass, avoiding both `JsString` cloning and the redundant newline scan in
+    /// `CodeConsumer::add`.
     #[inline]
     fn add_identifier_ref(&mut self, identifier: &JsString) {
-        if NodeUtil::is_latin(identifier) {
+        if identifier
+            .as_units()
+            .iter()
+            .all(|&c| c <= 0x7f && c != NEWLINE)
+        {
+            self.code_generator_mut()
+                .cc
+                .add_identifier_no_newline(identifier);
+        } else if NodeUtil::is_latin(identifier) {
             self.code_generator_mut().cc.add_identifier(identifier);
         } else {
             let escaped = CodeGenerator::identifier_escape(identifier);
@@ -2147,6 +2163,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#addGetpropIdentifier
+    #[inline]
     fn add_getprop_identifier(&mut self, ast: &Ast, getprop: NodeId) {
         self.code_generator_mut()
             .cc
@@ -2380,6 +2397,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#maybeAddTypeDecl
+    #[inline]
     fn maybe_add_type_decl(&mut self, ast: &Ast, n: NodeId) {
         if let Some(ty) = n.get_declared_type_expression(ast) {
             self.add_ascii(":");
@@ -2389,6 +2407,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#maybeAddGenericTypes
+    #[inline]
     fn maybe_add_generic_types(&mut self, ast: &Ast, n: NodeId) {
         if let Some(generics) = n.get_generic_type(ast) {
             self.add_node(ast, generics);
@@ -2396,6 +2415,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#maybeAddOptional
+    #[inline]
     fn maybe_add_optional(&mut self, ast: &Ast, n: NodeId) {
         if n.get_boolean_prop(ast, NodeId::OPT_ES6_TYPED) {
             self.add_ascii("?");
@@ -2524,6 +2544,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#addExpr
+    #[inline]
     fn add_expr(&mut self, ast: &Ast, n: NodeId, min_precedence: i32, context: Context) {
         if self.op_requires_parentheses(ast, n, min_precedence, context) {
             self.add_ascii("(");
@@ -2535,6 +2556,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
     }
 
     // port: CodeGenerator#opRequiresParentheses
+    #[inline]
     fn op_requires_parentheses(
         &self,
         ast: &Ast,
@@ -2542,30 +2564,46 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
         min_precedence: i32,
         context: Context,
     ) -> bool {
-        let expr = self.code_generator().skip_transparent_casts(ast, n);
-        if context.in_for_in_init_clause() && expr.is_in(ast) {
-            // make sure this operator 'in' isn't confused with the for-loop 'in'
-            true
-        } else if NodeUtil::is_unary_operator(ast, expr)
-            && self.is_first_operand_of_exponentiation_expression(ast, n)
-        {
-            // Unary operators are higher precedence than '**', but
-            // ExponentiationExpression cannot expand to
-            // UnaryExpression ** ExponentiationExpression
-            true
-        } else if self
-            .code_generator()
-            .is_logical_and_or_logical_or_child_of_nullish_coalesce(ast, n)
-            || self
-                .code_generator()
-                .is_nullish_coalesce_child_of_logical_and_or_logical_or(ast, n)
-        {
-            // precedence is not enough here since using && or || with ?? without parentheses
-            // is a syntax error as ?? expands directly to |
-            true
+        // Rust-only (performance divergence): unwrap transparent CASTs once and dispatch on the
+        // token directly instead of calling `skip_transparent_casts` 3x and checking `n`'s token
+        // and parent multiple times.
+        let tok = n.get_token(ast);
+        let expr_tok = if tok == Token::CAST && !self.code_generator().preserve_type_annotations {
+            self.code_generator()
+                .skip_transparent_casts(ast, n)
+                .get_token(ast)
         } else {
-            self.precedence(ast, n) < min_precedence
+            tok
+        };
+        match expr_tok {
+            Token::IN if context.in_for_in_init_clause() => return true,
+            Token::DELPROP
+            | Token::VOID
+            | Token::TYPEOF
+            | Token::POS
+            | Token::NEG
+            | Token::BITNOT
+            | Token::NOT
+                if self.is_first_operand_of_exponentiation_expression(ast, n) =>
+            {
+                return true;
+            }
+            Token::AND | Token::OR
+                if n.get_parent(ast)
+                    .is_some_and(|p| p.is_nullish_coalesce(ast)) =>
+            {
+                return true;
+            }
+            Token::COALESCE
+                if n.get_parent(ast)
+                    .is_some_and(|p| p.is_and(ast) || p.is_or(ast)) =>
+            {
+                return true;
+            }
+            Token::CAST => return self.precedence(ast, n) < min_precedence,
+            _ => {}
         }
+        NodeUtil::precedence(expr_tok) < min_precedence
     }
 
     // port: CodeGenerator#isFirstOperandOfExponentiationExpression
@@ -2795,7 +2833,7 @@ pub trait CodeGeneration<'a, C: CodeConsumer + ?Sized + 'a = dyn CodeConsumer + 
             cg.output_charset_encoder.as_ref(),
             &mut cg.scratch_u16,
         );
-        cg.cc.add_units(&cg.scratch_u16);
+        cg.cc.add_units_no_newline(&cg.scratch_u16);
     }
 
     // port: CodeGenerator#jsString

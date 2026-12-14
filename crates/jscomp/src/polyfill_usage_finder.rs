@@ -1517,7 +1517,7 @@ impl<'a> FastGuardedScanner<'a> {
         // `ROOT` pushes `EMPTY`, then `script` (whose parent is `ROOT`) pushes `EMPTY`.
         self.context_stack.push(FastGuardContext::EMPTY);
         let root_parent = script.get_parent(ast);
-        self.walk_node(ast, cc, script, root_parent);
+        self.walk_node_with_ctx(ast, cc, script, root_parent, FastGuardContext::EMPTY);
         self.context_stack.pop();
     }
 
@@ -1560,11 +1560,10 @@ impl<'a> FastGuardedScanner<'a> {
     }
 
     #[inline]
-    fn is_guarded(&mut self, guard_id: u32) -> bool {
+    fn is_guarded_with_ctx(&mut self, guard_id: u32, mut context: FastGuardContext) -> bool {
         if self.guarded_counts[guard_id as usize] > 0 {
             return true;
         }
-        let mut context = *self.context_stack.last().expect("context stack");
         if !context.safe {
             return false;
         }
@@ -1600,39 +1599,26 @@ impl<'a> FastGuardedScanner<'a> {
         }
     }
 
-    fn walk_node(
+    /// Rust-only (performance divergence): computes child `FastGuardContext` once per parent
+    /// (avoiding repeated `get_token`/`get_first_child`/`is_statement`/`is_property_test_function`
+    /// lookups per child) and handles leaf children (>50% of AST) inline without pushing/popping
+    /// `context_stack` or recursing.
+    fn walk_node_with_ctx(
         &mut self,
         ast: &Ast,
         cc: &dyn CodingConvention,
         n: NodeId,
         parent: Option<NodeId>,
+        ctx: FastGuardContext,
     ) {
+        self.context_stack.push(ctx);
         let tok = n.get_token(ast);
-        // Enter node (mirrors `GuardedCallback::should_traverse`).
-        match parent {
-            None => self.context_stack.push(FastGuardContext::EMPTY),
-            Some(parent) => {
-                let top = *self.context_stack.last().expect("context stack");
-                self.context_stack
-                    .push(top.descend(self.context_stack.len(), ast, cc, parent, n));
-                if !self.registered_guards.is_empty()
-                    && can_have_guards(parent.get_token(ast))
-                    && let Some(resources) = self.registered_guards.remove(&parent)
-                {
-                    let installed = self.installed_guards.entry(parent).or_default();
-                    for res in resources {
-                        self.guarded_counts[res as usize] += 1;
-                        installed.push(res);
-                    }
-                }
-            }
-        }
 
-        let enters_local_container =
-            matches!(tok, Token::FUNCTION | Token::CLASS | Token::MODULE_BODY);
         if !self.is_normalized {
             self.record_declarations_at(ast, n, tok);
         }
+
+        let depth = self.context_stack.len();
 
         // Recurse on children in exact `NodeTraversal` order (`handle_class` /
         // `handle_class_members` visit `extends` before `class_name`, and computed class
@@ -1643,17 +1629,22 @@ impl<'a> FastGuardedScanner<'a> {
                 let extends_clause = class_name.get_next(ast).unwrap();
                 let body = extends_clause.get_next(ast).unwrap();
                 let is_class_expr = NodeUtil::is_class_expression(ast, n);
-                self.walk_node(ast, cc, extends_clause, Some(n));
+                let child_ctx = if ctx.conditional.is_none() || NodeUtil::is_statement(ast, n) {
+                    FastGuardContext::EMPTY
+                } else {
+                    ctx.propagate(false)
+                };
+                self.walk_node_with_ctx(ast, cc, extends_clause, Some(n), child_ctx);
                 if !is_class_expr {
-                    self.walk_node(ast, cc, class_name, Some(n));
+                    self.walk_node_with_ctx(ast, cc, class_name, Some(n), child_ctx);
                 }
                 if !self.is_normalized {
                     self.fn_or_module_depth += 1;
                 }
                 if is_class_expr {
-                    self.walk_node(ast, cc, class_name, Some(n));
+                    self.walk_node_with_ctx(ast, cc, class_name, Some(n), child_ctx);
                 }
-                self.walk_node(ast, cc, body, Some(n));
+                self.walk_node_with_ctx(ast, cc, body, Some(n), child_ctx);
                 if !self.is_normalized {
                     self.fn_or_module_depth -= 1;
                 }
@@ -1664,7 +1655,8 @@ impl<'a> FastGuardedScanner<'a> {
                     let c_tok = c.get_token(ast);
                     if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
                         let key = c.get_first_child(ast).unwrap();
-                        self.walk_node(ast, cc, key, Some(c));
+                        let key_ctx = ctx.descend(depth, ast, cc, c, key);
+                        self.walk_node_with_ctx(ast, cc, key, Some(c), key_ctx);
                     }
                     child = c.get_next(ast);
                 }
@@ -1672,66 +1664,147 @@ impl<'a> FastGuardedScanner<'a> {
                 while let Some(c) = child {
                     let c_tok = c.get_token(ast);
                     if matches!(c_tok, Token::COMPUTED_PROP | Token::COMPUTED_FIELD_DEF) {
-                        let top = *self.context_stack.last().expect("context stack");
-                        self.context_stack.push(top.descend(
-                            self.context_stack.len(),
-                            ast,
-                            cc,
-                            n,
-                            c,
-                        ));
+                        let c_ctx = ctx.descend(depth, ast, cc, n, c);
+                        self.context_stack.push(c_ctx);
                         if c_tok == Token::COMPUTED_PROP || c.has_two_children(ast) {
                             let val = c.get_last_child(ast).unwrap();
-                            self.walk_node(ast, cc, val, Some(c));
+                            let val_ctx = c_ctx.descend(self.context_stack.len(), ast, cc, c, val);
+                            self.walk_node_with_ctx(ast, cc, val, Some(c), val_ctx);
                         }
                         self.context_stack.pop();
                     } else {
-                        self.walk_node(ast, cc, c, Some(n));
+                        let c_ctx = ctx.descend(depth, ast, cc, n, c);
+                        self.walk_node_with_ctx(ast, cc, c, Some(n), c_ctx);
                     }
                     child = c.get_next(ast);
                 }
             }
             _ => {
-                if !self.is_normalized && enters_local_container {
-                    self.fn_or_module_depth += 1;
-                }
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node(ast, cc, c, Some(n));
-                    child = c.get_next(ast);
-                }
-                if !self.is_normalized && enters_local_container {
-                    self.fn_or_module_depth -= 1;
+                if let Some(first) = n.get_first_child(ast) {
+                    let enters_local_container =
+                        matches!(tok, Token::FUNCTION | Token::MODULE_BODY);
+                    if !self.is_normalized && enters_local_container {
+                        self.fn_or_module_depth += 1;
+                    }
+                    let (first_ctx, rest_ctx) = match tok {
+                        Token::CAST => (ctx, ctx),
+                        Token::COMMA => (ctx.propagate(true), ctx.propagate(true)),
+                        Token::AND | Token::HOOK => (ctx.link(depth, n, true), ctx),
+                        Token::OR | Token::COALESCE => (ctx.link(depth, n, false), ctx),
+                        Token::IF => (ctx.link(depth, n, true), FastGuardContext::EMPTY),
+                        Token::INSTANCEOF | Token::ASSIGN => {
+                            (ctx.propagate(true), ctx.propagate(false))
+                        }
+                        Token::TYPEOF
+                        | Token::NOT
+                        | Token::EQ
+                        | Token::NE
+                        | Token::SHEQ
+                        | Token::SHNE => {
+                            let c = ctx.propagate(true);
+                            (c, c)
+                        }
+                        Token::CALL => {
+                            let first_c = ctx.propagate(false);
+                            let rest_c = if first.get_next(ast).is_some() {
+                                ctx.propagate(is_property_test_function_ast(ast, cc, n))
+                            } else {
+                                first_c
+                            };
+                            (first_c, rest_c)
+                        }
+                        Token::ROOT => (FastGuardContext::EMPTY, FastGuardContext::EMPTY),
+                        Token::OPTCHAIN_CALL
+                        | Token::OPTCHAIN_GETELEM
+                        | Token::OPTCHAIN_GETPROP => (
+                            ctx.link(depth, n, n.is_optional_chain_start(ast)),
+                            ctx.propagate(false),
+                        ),
+                        _ => {
+                            let c = if ctx.conditional.is_none() || NodeUtil::is_statement(ast, n) {
+                                FastGuardContext::EMPTY
+                            } else {
+                                ctx.propagate(false)
+                            };
+                            (c, c)
+                        }
+                    };
+                    let parent_can_have_guards = can_have_guards(tok);
+                    let is_comma = tok == Token::COMMA;
+                    let mut child = Some(first);
+                    let mut is_first = true;
+                    while let Some(c) = child {
+                        let next = c.get_next(ast);
+                        if parent_can_have_guards
+                            && !self.registered_guards.is_empty()
+                            && let Some(resources) = self.registered_guards.remove(&n)
+                        {
+                            let installed = self.installed_guards.entry(n).or_default();
+                            for res in resources {
+                                self.guarded_counts[res as usize] += 1;
+                                installed.push(res);
+                            }
+                        }
+                        let c_ctx = if is_comma {
+                            if next.is_none() {
+                                ctx
+                            } else {
+                                ctx.propagate(true)
+                            }
+                        } else if is_first {
+                            first_ctx
+                        } else {
+                            rest_ctx
+                        };
+                        is_first = false;
+                        if c.get_first_child(ast).is_none() {
+                            match c.get_token(ast) {
+                                Token::NAME => self.visit_name_with_ctx(ast, c, c_ctx),
+                                Token::RETURN | Token::THROW => {
+                                    self.promote_abrupt_returns(ast, n);
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            self.walk_node_with_ctx(ast, cc, c, Some(n), c_ctx);
+                        }
+                        child = next;
+                    }
+                    if !self.is_normalized && enters_local_container {
+                        self.fn_or_module_depth -= 1;
+                    }
+                    // Exit guard scope (mirrors `GuardedCallback::visit_before_guarded`).
+                    if parent_can_have_guards
+                        && !self.installed_guards.is_empty()
+                        && parent.is_some()
+                        && let Some(installed) = self.installed_guards.remove(&n)
+                    {
+                        for res in installed {
+                            // Exact mirror of Java `Multiset#removeAll`: clears all counts for `res`.
+                            self.guarded_counts[res as usize] = 0;
+                        }
+                    }
                 }
             }
         }
 
-        // Exit node (mirrors `GuardedCallback::visit_before_guarded`).
-        if !self.installed_guards.is_empty()
-            && parent.is_some()
-            && can_have_guards(tok)
-            && let Some(installed) = self.installed_guards.remove(&n)
-        {
-            for res in installed {
-                // Exact mirror of Java `Multiset#removeAll`: clears all counts for `res`.
-                self.guarded_counts[res as usize] = 0;
-            }
-        }
-        if matches!(tok, Token::RETURN | Token::THROW) {
-            self.promote_abrupt_returns(ast, parent.expect("abrupt node has a parent"));
-        }
-
-        // Visit guarded (mirrors `Traverser::visit_guarded` for `Guard::ONLY_UNGUARDED`).
+        // Visit guarded + abrupt return promotion.
         match tok {
-            Token::NAME => self.visit_name(ast, n),
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => self.visit_get_prop_chain(ast, n),
+            Token::NAME => self.visit_name_with_ctx(ast, n, ctx),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                self.visit_get_prop_chain_with_ctx(ast, n, ctx);
+            }
+            Token::RETURN | Token::THROW => {
+                self.promote_abrupt_returns(ast, parent.expect("abrupt node has a parent"));
+            }
             _ => {}
         }
 
         self.context_stack.pop();
     }
 
-    fn visit_name(&mut self, ast: &Ast, name_node: NodeId) {
+    #[inline]
+    fn visit_name_with_ctx(&mut self, ast: &Ast, name_node: NodeId, ctx: FastGuardContext) {
         let name_ref = name_node.get_string_ref(ast);
         if !self.polyfills.statics_bloom.may_contain(name_ref) {
             return;
@@ -1742,7 +1815,7 @@ impl<'a> FastGuardedScanner<'a> {
         if !self.is_normalized {
             self.non_explicit_static_roots.push(name_ref.clone());
         }
-        if !self.is_guarded(entry.guard_id) {
+        if !self.is_guarded_with_ctx(entry.guard_id, ctx) {
             self.usages.push(PolyfillUsage::create_non_explicit(
                 entry.polyfill.clone(),
                 name_node,
@@ -1751,7 +1824,12 @@ impl<'a> FastGuardedScanner<'a> {
         }
     }
 
-    fn visit_get_prop_chain(&mut self, ast: &Ast, get_prop_node: NodeId) {
+    fn visit_get_prop_chain_with_ctx(
+        &mut self,
+        ast: &Ast,
+        get_prop_node: NodeId,
+        ctx: FastGuardContext,
+    ) {
         let prop_name = get_prop_node.get_string_ref(ast);
         if !self.polyfills.getprop_bloom.may_contain(prop_name) {
             return;
@@ -1767,7 +1845,7 @@ impl<'a> FastGuardedScanner<'a> {
             {
                 self.non_explicit_static_roots.push(root_name);
             }
-            if !self.is_guarded(guard_id) {
+            if !self.is_guarded_with_ctx(guard_id, ctx) {
                 self.usages.push(usage);
             }
             return;
@@ -1776,7 +1854,7 @@ impl<'a> FastGuardedScanner<'a> {
         let Some(methods) = self.polyfills.methods.get(prop_name) else {
             return;
         };
-        if !self.is_guarded(methods.guard_id) {
+        if !self.is_guarded_with_ctx(methods.guard_id, ctx) {
             let property_name = get_prop_node.get_string(ast);
             for polyfill in &methods.definitions {
                 let receiver_node = get_prop_node.get_first_child(ast).unwrap();
