@@ -114,8 +114,9 @@ static VERIFY_GUARD_CACHE: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_RUC_CACHE").as_deref() == Ok("verify"));
 
 /// `CLOSURE_RS_RUC_POLYFILL_SUMMARY=off`: disables recording polyfill reference nodes in
-/// `LeafFunctionSummary` (only used when property removal is disabled, e.g. SIMPLE mode, where
-/// giant module IIFEs have empty `required_pinned_props` and hit across rounds).
+/// `LeafFunctionSummary`, which allows functions (including giant module IIFEs in both SIMPLE and
+/// ADVANCED modes) that touch polyfills to be summarized and hit across rounds regardless of
+/// polyfill-marking order.
 static POLYFILL_SUMMARY_REFS: LazyLock<bool> =
     LazyLock::new(|| std::env::var("CLOSURE_RS_RUC_POLYFILL_SUMMARY").as_deref() != Ok("off"));
 
@@ -164,6 +165,31 @@ static CLEAN_SKIP: LazyLock<CleanSkip> =
         },
     );
 
+/// `CLOSURE_RS_RUC_STAGED=off`: disables staged property-gated branch summaries for top-level
+/// functions (such as module IIFEs) that have `required_pinned_props`; `=verify`: asserts that
+/// every committed staged summary matches its flat `LeafFunctionSummary` and that every completed
+/// staged replay leaves all summary effects applied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StagedMode {
+    Off,
+    On,
+    Verify,
+}
+
+static STAGED_MODE: LazyLock<StagedMode> =
+    LazyLock::new(|| match std::env::var("CLOSURE_RS_RUC_STAGED").as_deref() {
+        Ok("off") => StagedMode::Off,
+        Ok("verify") => StagedMode::Verify,
+        _ => StagedMode::On,
+    });
+
+const MAX_STAGED_GATES: usize = 8_192;
+const MAX_STAGED_GATE_PROPS: usize = 1_024;
+const MAX_STAGED_REQ_BUF: usize = 65_536;
+const STAGED_OUTER_MARK_BIT: u16 = 0x8000;
+const STAGED_OUTER_IDX_MASK: u16 = 0x7FFF;
+const WAITER_STAGED_BIT: u64 = 1u64 << 63;
+
 /// The most functions changed since a run that changed nothing that the next run verifies
 /// instead of traversing the program (`RemoveUnusedCode::try_skip_clean_run`).
 const MAX_CLEAN_SKIP_FUNCTIONS: usize = 1_024;
@@ -177,7 +203,7 @@ pub(super) const PROP_EXTERN_BIT: u32 = 1 << 31;
 
 /// Rust-only (performance divergence): interned `"prototype"` string for 2-instruction pointer
 /// equality in `is_dot_prototype` / `is_name_dot_prototype` / `removable_is_prototype_assignment`.
-static PROTOTYPE_JS_STR: LazyLock<JsString> =
+pub(super) static PROTOTYPE_JS_STR: LazyLock<JsString> =
     LazyLock::new(|| RhinoStringPool::add_or_get("prototype"));
 
 /// Bit flags for each entry in [`LeafFunctionSummary::outer_vars`].
@@ -242,6 +268,325 @@ struct LeafFunctionSummary {
     outer_vars: Box<[(NodeId, u8)]>,
     pinned_props: Box<[u32]>,
     required_pinned_props: Box<[u32]>,
+    /// Rust-only (performance divergence): optional property-gated branch summary for top-level
+    /// functions with non-empty `required_pinned_props` (such as module IIFEs), allowing
+    /// unconditional and already-pinned prototype/property branches to fire incrementally across
+    /// mutually-recursive modules without re-traversing the AST.
+    staged: Option<Box<StagedSummary>>,
+}
+
+/// Rust-only (performance divergence): compact CSR slice descriptors for one property-gated branch
+/// of a [`StagedSummary`]. Branch `0` is always the unconditional root gate (`req_len == 0`).
+#[derive(Clone, Copy)]
+struct StagedBranchMeta {
+    req_start: u32,
+    pin_start: u32,
+    pin_len: u32,
+    outer_start: u32,
+    poly_start: u32,
+    req_len: u16,
+    outer_len: u16,
+    poly_len: u16,
+}
+
+/// Rust-only (performance divergence): compact flat-CSR staged branch execution plan attached to a
+/// top-level [`LeafFunctionSummary`].
+#[derive(Clone)]
+struct StagedSummary {
+    branches: Box<[StagedBranchMeta]>,
+    req_props: Box<[u32]>,
+    pinned_props: Box<[u32]>,
+    /// Packed `(index & 0x7FFF) | (mark ? 0x8000 : 0)` indices into `LeafFunctionSummary::outer_vars`.
+    outer_var_indices: Box<[u16]>,
+    polyfill_ref_nodes: Box<[(NodeId, u128)]>,
+    /// Parallel to `branches`, allocated only when `LeafFunctionSummary::required_used_polyfills != 0`.
+    branch_req_polyfills: Option<Box<[u128]>>,
+}
+
+impl StagedSummary {
+    #[inline]
+    fn branch_req_props(&self, branch_idx: usize) -> &[u32] {
+        let m = &self.branches[branch_idx];
+        let s = m.req_start as usize;
+        &self.req_props[s..s + m.req_len as usize]
+    }
+
+    #[inline]
+    fn branch_pinned_props(&self, branch_idx: usize) -> &[u32] {
+        let m = &self.branches[branch_idx];
+        let s = m.pin_start as usize;
+        &self.pinned_props[s..s + m.pin_len as usize]
+    }
+
+    #[inline]
+    fn branch_outer_vars(&self, branch_idx: usize) -> &[u16] {
+        let m = &self.branches[branch_idx];
+        let s = m.outer_start as usize;
+        &self.outer_var_indices[s..s + m.outer_len as usize]
+    }
+
+    #[inline]
+    fn branch_polyfill_refs(&self, branch_idx: usize) -> &[(NodeId, u128)] {
+        let m = &self.branches[branch_idx];
+        let s = m.poly_start as usize;
+        &self.polyfill_ref_nodes[s..s + m.poly_len as usize]
+    }
+
+    #[inline]
+    fn branch_req_polyfills(&self, branch_idx: usize) -> u128 {
+        self.branch_req_polyfills
+            .as_ref()
+            .map_or(0, |arr| arr[branch_idx])
+    }
+}
+
+/// Minimum source-length (in characters) of a top-level function to record a [`StagedSummary`];
+/// small top-level functions rarely have cross-module property cycles and hit directly once
+/// their few `required_pinned_props` are pinned.
+const MIN_STAGED_FN_CHARS: i32 = 12_000;
+
+/// Rust-only (performance divergence): records property-gated branch effects for an outermost
+/// [`LeafRecorder`] (`outer == NO_LEAF`) using flat event buffers (zero per-gate heap
+/// allocations). Gate `0` is always the unconditional root gate (`[]`).
+struct StagedRecorder {
+    /// Gate spans `(start, len)` into `gate_req_buf`. Gate `0` is `(0, 0)`.
+    gate_spans: Vec<(u32, u16)>,
+    gate_req_buf: Vec<u32>,
+    single_prop_gates: LookupMap<u32, u32>,
+    multi_prop_gates: LookupMap<Box<[u32]>, u32>,
+    merge_scratch: Vec<u32>,
+    pinned_events: Vec<(u32, u32)>,
+    outer_events: Vec<(u32, VarId, u8)>,
+    poly_events: Vec<(u32, NodeId, u128)>,
+    req_poly_events: Vec<(u32, u128)>,
+}
+
+impl StagedRecorder {
+    fn new() -> Self {
+        Self {
+            gate_spans: vec![(0, 0)],
+            gate_req_buf: Vec::new(),
+            single_prop_gates: LookupMap::default(),
+            multi_prop_gates: LookupMap::default(),
+            merge_scratch: Vec::new(),
+            pinned_events: Vec::new(),
+            outer_events: Vec::new(),
+            poly_events: Vec::new(),
+            req_poly_events: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn gate_req(&self, gate: u32) -> &[u32] {
+        let (start, len) = self.gate_spans[gate as usize];
+        let s = start as usize;
+        &self.gate_req_buf[s..s + len as usize]
+    }
+
+    fn intern_merged_scratch(&mut self) -> Option<u32> {
+        let len = self.merge_scratch.len();
+        if len == 0 {
+            return Some(0);
+        }
+        if len == 1 {
+            let p = self.merge_scratch[0];
+            return self.union_prop(0, p);
+        }
+        if len > MAX_STAGED_GATE_PROPS {
+            return None;
+        }
+        if let Some(&found) = self.multi_prop_gates.get(self.merge_scratch.as_slice()) {
+            return Some(found);
+        }
+        if self.gate_spans.len() >= MAX_STAGED_GATES
+            || self.gate_req_buf.len() + len > MAX_STAGED_REQ_BUF
+        {
+            return None;
+        }
+        let start = u32::try_from(self.gate_req_buf.len()).ok()?;
+        let len_u16 = u16::try_from(len).ok()?;
+        let new_id = self.gate_spans.len() as u32;
+        self.gate_req_buf.extend_from_slice(&self.merge_scratch);
+        self.gate_spans.push((start, len_u16));
+        let key: Box<[u32]> = self.merge_scratch.as_slice().into();
+        self.multi_prop_gates.insert(key, new_id);
+        Some(new_id)
+    }
+
+    /// Returns `None` if gate or property-set caps are exceeded (caller aborts staged recording).
+    fn union_prop(&mut self, gate: u32, prop_id: u32) -> Option<u32> {
+        if gate == 0 {
+            if let Some(&existing) = self.single_prop_gates.get(&prop_id) {
+                return Some(existing);
+            }
+            if self.gate_spans.len() >= MAX_STAGED_GATES
+                || self.gate_req_buf.len() >= MAX_STAGED_REQ_BUF
+            {
+                return None;
+            }
+            let start = u32::try_from(self.gate_req_buf.len()).ok()?;
+            let new_id = self.gate_spans.len() as u32;
+            self.gate_req_buf.push(prop_id);
+            self.gate_spans.push((start, 1));
+            self.single_prop_gates.insert(prop_id, new_id);
+            return Some(new_id);
+        }
+        let (start, len) = self.gate_spans[gate as usize];
+        let s = start as usize;
+        let existing = &self.gate_req_buf[s..s + len as usize];
+        let pos = match existing.binary_search(&prop_id) {
+            Ok(_) => return Some(gate),
+            Err(pos) => pos,
+        };
+        if existing.len() >= MAX_STAGED_GATE_PROPS {
+            return None;
+        }
+        self.merge_scratch.clear();
+        self.merge_scratch.reserve(existing.len() + 1);
+        self.merge_scratch.extend_from_slice(&existing[..pos]);
+        self.merge_scratch.push(prop_id);
+        self.merge_scratch.extend_from_slice(&existing[pos..]);
+        self.intern_merged_scratch()
+    }
+
+    fn union_prop_slice(&mut self, gate: u32, props: &[u32]) -> Option<u32> {
+        if props.is_empty() {
+            return Some(gate);
+        }
+        if props.len() == 1 {
+            return self.union_prop(gate, props[0]);
+        }
+        let (start, len) = self.gate_spans[gate as usize];
+        let s = start as usize;
+        let existing_len = len as usize;
+        self.merge_scratch.clear();
+        self.merge_scratch.reserve(existing_len + props.len());
+        self.merge_scratch
+            .extend_from_slice(&self.gate_req_buf[s..s + existing_len]);
+        self.merge_scratch.extend_from_slice(props);
+        self.merge_scratch.sort_unstable();
+        self.merge_scratch.dedup();
+        if self.merge_scratch.len() == existing_len {
+            return Some(gate);
+        }
+        self.intern_merged_scratch()
+    }
+
+    fn union_gates(&mut self, g1: u32, g2: u32) -> Option<u32> {
+        if g1 == 0 {
+            return Some(g2);
+        }
+        if g2 == 0 || g1 == g2 {
+            return Some(g1);
+        }
+        let (s1_start, s1_len) = self.gate_spans[g1 as usize];
+        let (s2_start, s2_len) = self.gate_spans[g2 as usize];
+        if s2_len == 1 {
+            let p = self.gate_req_buf[s2_start as usize];
+            return self.union_prop(g1, p);
+        }
+        if s1_len == 1 {
+            let p = self.gate_req_buf[s1_start as usize];
+            return self.union_prop(g2, p);
+        }
+        let s1 = &self.gate_req_buf[s1_start as usize..s1_start as usize + s1_len as usize];
+        let s2 = &self.gate_req_buf[s2_start as usize..s2_start as usize + s2_len as usize];
+        self.merge_scratch.clear();
+        self.merge_scratch.reserve(s1.len() + s2.len());
+        let (mut i, mut j) = (0, 0);
+        while i < s1.len() && j < s2.len() {
+            if s1[i] < s2[j] {
+                self.merge_scratch.push(s1[i]);
+                i += 1;
+            } else if s2[j] < s1[i] {
+                self.merge_scratch.push(s2[j]);
+                j += 1;
+            } else {
+                self.merge_scratch.push(s1[i]);
+                i += 1;
+                j += 1;
+            }
+            if self.merge_scratch.len() > MAX_STAGED_GATE_PROPS {
+                return None;
+            }
+        }
+        while i < s1.len() {
+            self.merge_scratch.push(s1[i]);
+            i += 1;
+            if self.merge_scratch.len() > MAX_STAGED_GATE_PROPS {
+                return None;
+            }
+        }
+        while j < s2.len() {
+            self.merge_scratch.push(s2[j]);
+            j += 1;
+            if self.merge_scratch.len() > MAX_STAGED_GATE_PROPS {
+                return None;
+            }
+        }
+        if self.merge_scratch.len() == s1.len() {
+            return Some(g1);
+        }
+        if self.merge_scratch.len() == s2.len() {
+            return Some(g2);
+        }
+        self.intern_merged_scratch()
+    }
+
+    #[inline]
+    fn record_pinned(&mut self, gate: u32, prop_id: u32) {
+        let entry = (gate, prop_id);
+        if self.pinned_events.last() != Some(&entry) {
+            self.pinned_events.push(entry);
+        }
+    }
+
+    #[inline]
+    fn record_outer_var(&mut self, gate: u32, var: VarId, mark_flag: u8) {
+        if let Some(last) = self.outer_events.last_mut()
+            && last.0 == gate
+            && last.1 == var
+        {
+            last.2 |= mark_flag;
+            return;
+        }
+        self.outer_events.push((gate, var, mark_flag));
+    }
+
+    #[inline]
+    fn record_polyfill_ref(&mut self, gate: u32, node: NodeId, bit: u128) -> bool {
+        if self.poly_events.len() >= MAX_LEAF_POLYFILL_REFS * 16 {
+            return false;
+        }
+        let entry = (gate, node, bit);
+        if self.poly_events.last() != Some(&entry) {
+            self.poly_events.push(entry);
+        }
+        true
+    }
+
+    #[inline]
+    fn record_required_polyfill(&mut self, gate: u32, bit: u128) {
+        if let Some(last) = self.req_poly_events.last_mut()
+            && last.0 == gate
+        {
+            last.1 |= bit;
+            return;
+        }
+        self.req_poly_events.push((gate, bit));
+    }
+}
+
+struct ActiveStagedReplay {
+    function: NodeId,
+    parent_scope: ScopeId,
+    summary: Arc<LeafFunctionSummary>,
+    resolved_outer: Option<Arc<ResolvedOuter>>,
+    fallback_outer: Box<[VarId]>,
+    remaining_branches: u32,
+    polyfills_at_start: usize,
+    marked_any_polyfill: bool,
+    active: bool,
 }
 
 /// Rust-only (performance divergence): cached resolution of a [`LeafFunctionSummary`]'s
@@ -313,6 +658,10 @@ pub(crate) struct RemoveUnusedCodeCache {
     /// unchanged functions across rounds.
     stamp_sync_mark: Option<ChangeMark>,
     stamp_valid_epoch: u32,
+    /// Rust-only (performance divergence): number of completed `RemoveUnusedCode` rounds in this
+    /// compilation (`0` on Run 1), so eager `StagedRecorder` tracking skips Run 1 (where almost
+    /// every module IIFE is mutated by dead-code removal) and runs on Run 2+.
+    run_count: u32,
     /// Rust-only (performance divergence): cached per-script and whole-root getter/setter
     /// accessor scan results for `GatherGetterAndSetterProperties`.
     pub(crate) getter_setter_cache: crate::gather_getter_and_setter_properties::GetterSetterCache,
@@ -519,6 +868,10 @@ struct LeafRecorder {
     /// was active when this one started (`NO_LEAF` for none). It keeps recording while this
     /// function is traversed: what happens in this function happens in its subtree too.
     outer: u32,
+    /// Rust-only (performance divergence): outermost ancestor recorder index (`rec_idx` itself when
+    /// `outer == NO_LEAF`), giving O(1) access to the top-level [`StagedRecorder`].
+    top_leaf: u32,
+    staged: Option<Box<StagedRecorder>>,
     parent: Option<NodeId>,
     has_name: bool,
     name_value_used: bool,
@@ -614,6 +967,7 @@ impl LeafRecorder {
 
     fn clear_buffers(&mut self) {
         self.aborted = true;
+        self.staged = None;
         self.flag_checks = Vec::new();
         self.polyfill_replay_bits = 0;
         self.polyfill_ref_bits = 0;
@@ -778,6 +1132,27 @@ impl VarInfoMap {
     }
 }
 
+/// Rust-only (performance divergence): a function whose cached `LeafFunctionSummary` was deferred
+/// because some `required_pinned_props`, `required_used_polyfills`, or
+/// `OUTER_REQUIRES_NON_REMOVABLE` preconditions were not yet satisfied when first reached.
+struct DeferredFn {
+    function: NodeId,
+    parent_scope: ScopeId,
+    leaf_owner: u32,
+    top_gate: u32,
+    next_req_idx: u32,
+    summary: Arc<LeafFunctionSummary>,
+    resolved: Option<Arc<ResolvedOuter>>,
+    active: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredStatus {
+    Ready,
+    WaitProp(u32),
+    WaitOther,
+}
+
 /// Rust-only (performance divergence): per-`ScopeId` replay table entry keyed directly by slot
 /// index so BFS worklist switches between enclosing scopes never move or re-insert maps.
 struct ReplayScopeSlot {
@@ -917,13 +1292,29 @@ pub struct RemoveUnusedCode {
     global_vars_live: Vec<u64>,
     /// Rust-only (performance divergence): functions whose cached `LeafFunctionSummary` matches
     /// everything except some `required_pinned_props`, `required_used_polyfills`, or
-    /// `OUTER_REQUIRES_NON_REMOVABLE` vars not yet satisfied when first reached; retried once
-    /// `worklist` drains.
-    deferred_req_pin: VecDeque<(NodeId, ScopeId, u32)>,
+    /// `OUTER_REQUIRES_NON_REMOVABLE` vars not yet satisfied when first reached; woken in O(1) via
+    /// watched property triggers (`deferred_by_prop`) or drained after `worklist` empties.
+    deferred_fns: Vec<DeferredFn>,
+    deferred_active_count: usize,
+    deferred_prop_bits: Vec<u64>,
+    prop_waiters: LookupMap<u32, Pending<u64>>,
+    ready_deferred: VecDeque<u32>,
+    deferred_other: Vec<u32>,
+    /// Rust-only (performance divergence): active property-gated staged replays for top-level
+    /// functions whose `required_pinned_props` were not yet all pinned when first reached.
+    staged_replays: Vec<ActiveStagedReplay>,
+    staged_active_count: usize,
+    ready_staged: VecDeque<u64>,
+    staged_other: Vec<u64>,
     force_no_defer: bool,
+    force_record_staged: bool,
+    /// Snapshot of `RemoveUnusedCodeCache::run_count` for the current pass invocation.
+    cache_run_count: u32,
     /// Recorder currently executing its own direct body (outside nested functions, summary
     /// replays, and deferred worklist continuations), or `NO_LEAF`.
     direct_pin_leaf: u32,
+    /// Current property gate index inside the active top-level [`StagedRecorder`] (`0` = root).
+    active_top_gate: u32,
 }
 
 impl RemoveUnusedCode {
@@ -998,9 +1389,21 @@ impl RemoveUnusedCode {
             global_scope: None,
             global_scope_unchanged: false,
             global_vars_live: Vec::new(),
-            deferred_req_pin: VecDeque::new(),
+            deferred_fns: Vec::new(),
+            deferred_active_count: 0,
+            deferred_prop_bits: Vec::new(),
+            prop_waiters: LookupMap::default(),
+            ready_deferred: VecDeque::new(),
+            deferred_other: Vec::new(),
+            staged_replays: Vec::new(),
+            staged_active_count: 0,
+            ready_staged: VecDeque::new(),
+            staged_other: Vec::new(),
             force_no_defer: false,
+            force_record_staged: false,
+            cache_run_count: 0,
             direct_pin_leaf: NO_LEAF,
+            active_top_gate: 0,
         };
         // All Vars that are completely unremovable will share this VarInfo instance.
         this.canonical_unremovable_var_info = this.new_var_info(VarInfo::CanonicalUnremovable);
@@ -1404,8 +1807,20 @@ impl RemoveUnusedCode {
         if self.can_use_leaf_cache {
             self.sync_global_scope_state(compiler, scope);
         }
-        self.deferred_req_pin.clear();
+        self.deferred_fns.clear();
+        self.deferred_active_count = 0;
+        self.deferred_prop_bits.clear();
+        self.prop_waiters.clear();
+        self.ready_deferred.clear();
+        self.deferred_other.clear();
+        self.staged_replays.clear();
+        self.staged_active_count = 0;
+        self.ready_staged.clear();
+        self.staged_other.clear();
         self.force_no_defer = false;
+        self.force_record_staged = false;
+        self.cache_run_count = compiler.remove_unused_code_cache.run_count;
+        self.active_top_gate = 0;
         let sizes = match compiler.remove_unused_code_cache.run_sizes {
             Some(sizes) => sizes,
             None => RunSizes::first_run(compiler),
@@ -1470,6 +1885,10 @@ impl RemoveUnusedCode {
             let commit_epoch = Self::sync_summary_stamps(compiler);
             self.commit_leaf_summaries(compiler, is_clean, commit_epoch);
         }
+        compiler.remove_unused_code_cache.run_count = compiler
+            .remove_unused_code_cache
+            .run_count
+            .saturating_add(1);
         if is_clean {
             self.leave_clean_run(compiler);
         } else if !self.is_process_once {
@@ -1559,7 +1978,7 @@ impl RemoveUnusedCode {
 
     #[inline]
     pub(super) fn use_polyfill_summary_refs(&self) -> bool {
-        *POLYFILL_SUMMARY_REFS && !self.tracks_removable_properties()
+        *POLYFILL_SUMMARY_REFS
     }
 
     /// Rust-only (performance divergence): compares the current run's global scope vars against
@@ -1744,22 +2163,538 @@ impl RemoveUnusedCode {
         self.active_leaf = self.live_leaf(leaf_owner);
     }
 
-    fn flush_deferred_before_polyfill(&mut self, compiler: &mut AbstractCompiler) {
-        let mut keep = VecDeque::new();
-        while let Some((function, parent_scope, leaf_owner)) = self.deferred_req_pin.pop_front() {
-            let polyfill_independent = compiler
-                .remove_unused_code_cache
-                .summaries
-                .get(&function)
-                .is_some_and(|slot| {
-                    slot.summary.polyfill_mask == u128::MAX
-                        && slot.summary.required_used_polyfills == 0
-                        && slot.summary.polyfill_replay_bits == 0
-                });
-            if polyfill_independent {
-                keep.push_back((function, parent_scope, leaf_owner));
+    #[inline]
+    fn pack_staged_waiter(replay_id: u32, branch_idx: u16, next_req_offset: u16) -> u64 {
+        WAITER_STAGED_BIT
+            | (((replay_id as u64) & 0x7FFF_FFFF) << 32)
+            | ((branch_idx as u64) << 16)
+            | (next_req_offset as u64)
+    }
+
+    #[inline]
+    fn unpack_staged_waiter(packed: u64) -> (u32, u16, u16) {
+        let replay_id = ((packed >> 32) & 0x7FFF_FFFF) as u32;
+        let branch_idx = ((packed >> 16) & 0xFFFF) as u16;
+        let next_req_offset = (packed & 0xFFFF) as u16;
+        (replay_id, branch_idx, next_req_offset)
+    }
+
+    /// Returns the index of the outermost active `LeafRecorder` if it is live and has an active
+    /// `StagedRecorder`.
+    #[inline]
+    fn active_top_staged(&self) -> Option<u32> {
+        if self.active_leaf == NO_LEAF {
+            return None;
+        }
+        let top = self.leaf_recorders[self.active_leaf as usize].top_leaf;
+        let rec = &self.leaf_recorders[top as usize];
+        (!rec.aborted && rec.staged.is_some()).then_some(top)
+    }
+
+    /// Same as [`Self::active_top_staged`], additionally requiring that `scope_depth` is local to
+    /// that outermost recorded function (`scope_depth >= rec_top.fparam_depth`).
+    #[inline]
+    fn active_top_staged_if_local(&self, scope_depth: i32) -> Option<u32> {
+        let top = self.active_top_staged()?;
+        (scope_depth >= self.leaf_recorders[top as usize].fparam_depth).then_some(top)
+    }
+
+    #[inline]
+    fn staged_union_prop(&mut self, top: u32, gate: u32, prop_id: u32) -> u32 {
+        let rec = &mut self.leaf_recorders[top as usize];
+        let Some(staged) = rec.staged.as_mut() else {
+            return 0;
+        };
+        if let Some(next_gate) = staged.union_prop(gate, prop_id) {
+            next_gate
+        } else {
+            rec.staged = None;
+            0
+        }
+    }
+
+    #[inline]
+    fn staged_union_gates(&mut self, top: u32, g1: u32, g2: u32) -> u32 {
+        if g1 == 0 {
+            return g2;
+        }
+        if g2 == 0 || g1 == g2 {
+            return g1;
+        }
+        let rec = &mut self.leaf_recorders[top as usize];
+        let Some(staged) = rec.staged.as_mut() else {
+            return 0;
+        };
+        if let Some(next_gate) = staged.union_gates(g1, g2) {
+            next_gate
+        } else {
+            rec.staged = None;
+            0
+        }
+    }
+
+    #[inline]
+    fn staged_union_prop_slice(&mut self, top: u32, gate: u32, props: &[u32]) -> u32 {
+        let rec = &mut self.leaf_recorders[top as usize];
+        let Some(staged) = rec.staged.as_mut() else {
+            return 0;
+        };
+        if let Some(next_gate) = staged.union_prop_slice(gate, props) {
+            next_gate
+        } else {
+            rec.staged = None;
+            0
+        }
+    }
+
+    #[inline]
+    fn stamp_removable_top_gate(&mut self, removable: RemovableId, gate: u32) {
+        match &mut self.removables[removable.0].continuations {
+            Pending::Empty => {}
+            Pending::One(c) => c.top_gate = gate,
+            Pending::Many(cs) => {
+                for c in cs {
+                    c.top_gate = gate;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn watch_prop_waiter(&mut self, prop_id: u32, waiter: u64) {
+        let word = (prop_id as usize) / 64;
+        if word >= self.deferred_prop_bits.len() {
+            self.deferred_prop_bits.resize(word + 1, 0);
+        }
+        self.deferred_prop_bits[word] |= 1u64 << (prop_id & 63);
+        self.prop_waiters.entry(prop_id).or_default().push(waiter);
+    }
+
+    #[inline]
+    fn watch_deferred_prop(&mut self, prop_id: u32, def_id: u32) {
+        self.watch_prop_waiter(prop_id, def_id as u64);
+    }
+
+    #[inline]
+    fn watch_staged_prop(
+        &mut self,
+        prop_id: u32,
+        replay_id: u32,
+        branch_idx: u16,
+        next_req_offset: u16,
+    ) {
+        self.watch_prop_waiter(
+            prop_id,
+            Self::pack_staged_waiter(replay_id, branch_idx, next_req_offset),
+        );
+    }
+
+    #[inline]
+    fn wake_deferred_for_prop(&mut self, prop_id: u32) {
+        let idx = prop_id as usize;
+        let word = idx / 64;
+        let bit = 1u64 << (idx & 63);
+        if self
+            .deferred_prop_bits
+            .get(word)
+            .is_some_and(|&w| (w & bit) != 0)
+        {
+            self.deferred_prop_bits[word] &= !bit;
+            if let Some(waiting) = self.prop_waiters.remove(&prop_id) {
+                for &waiter in waiting.as_slice() {
+                    if (waiter & WAITER_STAGED_BIT) != 0 {
+                        self.ready_staged.push_back(waiter);
+                    } else {
+                        self.ready_deferred.push_back(waiter as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_deferred_ready(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        def_id: usize,
+    ) -> DeferredStatus {
+        let (parent_scope, has_req_outer, req_poly_blocked) = {
+            let d = &mut self.deferred_fns[def_id];
+            let summary = &d.summary;
+            let can_stage = d.leaf_owner == NO_LEAF
+                && summary.staged.is_some()
+                && *STAGED_MODE != StagedMode::Off
+                && !*VERIFY_GUARD_CACHE
+                && *parallel_leaf::PARALLEL_PREFILL_MODE
+                    != parallel_leaf::ParallelPrefillMode::Verify;
+            if !can_stage {
+                let props = &summary.required_pinned_props;
+                let mut idx = d.next_req_idx as usize;
+                while idx < props.len() {
+                    let prop_id = props[idx];
+                    if !self.pinned_prop_ids[prop_id as usize] {
+                        d.next_req_idx = idx as u32;
+                        return DeferredStatus::WaitProp(prop_id);
+                    }
+                    idx += 1;
+                }
+                d.next_req_idx = idx as u32;
+            }
+            let req_poly_blocked = ((self.removable_polyfill_mask
+                & summary.required_used_polyfills)
+                & !summary.polyfill_replay_bits)
+                != 0;
+            (
+                d.parent_scope,
+                summary.has_req_non_removable_outer,
+                req_poly_blocked,
+            )
+        };
+        if req_poly_blocked {
+            return DeferredStatus::WaitOther;
+        }
+        if has_req_outer {
+            let summary = Arc::clone(&self.deferred_fns[def_id].summary);
+            let resolved = self.deferred_fns[def_id].resolved.clone();
+            if !self.req_non_removable_outer_satisfied(
+                compiler,
+                &summary,
+                resolved.as_deref(),
+                parent_scope,
+            ) {
+                return DeferredStatus::WaitOther;
+            }
+        }
+        DeferredStatus::Ready
+    }
+
+    /// Rust-only (performance divergence): begins property-gated staged replay for a top-level
+    /// function whose `StagedSummary` is cached and whose polyfill/outer preconditions already
+    /// hold, firing root (`branch 0`) immediately and registering O(1) property watches for
+    /// conditional branches.
+    fn start_staged_replay(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        function: NodeId,
+        parent_scope: ScopeId,
+        summary: Arc<LeafFunctionSummary>,
+        cached_resolved: Option<Arc<ResolvedOuter>>,
+    ) {
+        let mut resolved_outer: Option<Arc<ResolvedOuter>> = None;
+        let mut fallback_outer: Box<[VarId]> = Box::new([]);
+        if !summary.outer_vars.is_empty() {
+            let scope_slot = self.replay_scope_slot(compiler, parent_scope);
+            let chain_id = self.replay_scope_tables[scope_slot].chain_id;
+            if let Some(res) = cached_resolved
+                .filter(|res| self.resolved_outer_valid(compiler, res, parent_scope, chain_id))
+            {
+                resolved_outer = Some(res);
             } else {
-                self.activate_deferred_leaf_owner(leaf_owner);
+                let mut can_cache = chain_id.is_some();
+                let mut has_global_var = false;
+                let mut new_resolved = Vec::with_capacity(summary.outer_vars.len());
+                let mut fallback_vars = Vec::with_capacity(summary.outer_vars.len());
+                for &(name_node, outer_flags) in &summary.outer_vars {
+                    let var = if let Some(&(var, _)) = self.replay_scope_tables[scope_slot]
+                        .vars
+                        .get(name_node.get_string_ref(&compiler.ast))
+                    {
+                        var
+                    } else {
+                        self.get_var_for_name_node(compiler, name_node, parent_scope)
+                    };
+                    fallback_vars.push(var);
+                    if can_cache {
+                        if var.is_implicit(compiler) {
+                            can_cache = false;
+                        } else {
+                            if Some(var.get_scope(compiler)) == self.global_scope {
+                                has_global_var = true;
+                            }
+                            new_resolved.push((var, name_node, outer_flags));
+                        }
+                    }
+                }
+                if can_cache && let Some(cid) = chain_id {
+                    let arc = Arc::new(ResolvedOuter {
+                        parent_scope,
+                        chain_id: cid,
+                        has_global_var,
+                        vars: new_resolved.into_boxed_slice(),
+                    });
+                    if let Some(slot) = compiler
+                        .remove_unused_code_cache
+                        .summaries
+                        .get_mut(&function)
+                    {
+                        slot.resolved = Some(Arc::clone(&arc));
+                    }
+                    resolved_outer = Some(arc);
+                } else {
+                    fallback_outer = fallback_vars.into_boxed_slice();
+                }
+            }
+        }
+        let num_branches = summary.staged.as_deref().unwrap().branches.len();
+        let replay_id = self.staged_replays.len() as u32;
+        self.staged_replays.push(ActiveStagedReplay {
+            function,
+            parent_scope,
+            summary: Arc::clone(&summary),
+            resolved_outer,
+            fallback_outer,
+            remaining_branches: num_branches as u32,
+            polyfills_at_start: self.polyfill_infos.len(),
+            marked_any_polyfill: false,
+            active: true,
+        });
+        self.staged_active_count += 1;
+
+        // Fire unconditional root gate (branch 0) immediately.
+        if !self.try_fire_staged_branch(compiler, replay_id, 0) {
+            self.staged_other
+                .push(Self::pack_staged_waiter(replay_id, 0, 0));
+        }
+
+        // Register watches or enqueue already-ready conditional branches (`1..num_branches`).
+        let staged = summary.staged.as_deref().unwrap();
+        for branch_idx in 1..num_branches {
+            let req = staged.branch_req_props(branch_idx);
+            let mut blocked = None;
+            for (k, &prop_id) in req.iter().enumerate() {
+                if !self.pinned_prop_ids[prop_id as usize] {
+                    blocked = Some((prop_id, (k + 1) as u16));
+                    break;
+                }
+            }
+            if let Some((prop_id, next_offset)) = blocked {
+                self.watch_staged_prop(prop_id, replay_id, branch_idx as u16, next_offset);
+            } else {
+                self.ready_staged.push_back(Self::pack_staged_waiter(
+                    replay_id,
+                    branch_idx as u16,
+                    req.len() as u16,
+                ));
+            }
+        }
+    }
+
+    /// Fires `branch_idx` of `replay_id` if its polyfill preconditions hold; returns `false` if
+    /// it still waits on a removable polyfill (caller puts it into `staged_other`).
+    fn try_fire_staged_branch(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        replay_id: u32,
+        branch_idx: usize,
+    ) -> bool {
+        let r_idx = replay_id as usize;
+        if !self.staged_replays[r_idx].active {
+            return true;
+        }
+        let summary = Arc::clone(&self.staged_replays[r_idx].summary);
+        let staged = summary.staged.as_deref().unwrap();
+
+        let poly_refs = staged.branch_polyfill_refs(branch_idx);
+        if self.removable_polyfill_mask != 0 && !poly_refs.is_empty() {
+            let saved_leaf = std::mem::replace(&mut self.active_leaf, NO_LEAF);
+            for &(ref_node, bit) in poly_refs {
+                if (self.removable_polyfill_mask & bit) != 0 {
+                    let key_owned = ref_node.get_string(&compiler.ast);
+                    for info in self.polyfills.get(&key_owned) {
+                        if self.polyfill_infos[info.0].is_removable {
+                            self.polyfill_info_consider_possible_reference(
+                                compiler, info, ref_node,
+                            );
+                            if !self.polyfill_infos[info.0].is_removable {
+                                self.staged_replays[r_idx].marked_any_polyfill = true;
+                            }
+                        }
+                    }
+                }
+            }
+            self.active_leaf = saved_leaf;
+        }
+        let req_poly = staged.branch_req_polyfills(branch_idx);
+        if (self.removable_polyfill_mask & req_poly) != 0 {
+            return false;
+        }
+
+        let outer_indices = staged.branch_outer_vars(branch_idx);
+        let apply_name_non_local = branch_idx == 0 && summary.name_non_local;
+        if !outer_indices.is_empty() || apply_name_non_local {
+            let saved_leaf = std::mem::replace(&mut self.active_leaf, NO_LEAF);
+            if let Some(res) = self.staged_replays[r_idx].resolved_outer.clone() {
+                for &encoded in outer_indices {
+                    let idx = (encoded & STAGED_OUTER_IDX_MASK) as usize;
+                    let mark = (encoded & STAGED_OUTER_MARK_BIT) != 0;
+                    let var = res.vars[idx].0;
+                    let var_info = if self.reuse_var_classification
+                        && let Some(vi) = self.var_info_map.get(var)
+                    {
+                        vi
+                    } else {
+                        self.traverse_var(compiler, var)
+                    };
+                    if mark && self.var_info_is_removable(var_info) {
+                        self.var_info_set_is_explicitly_not_removable(compiler, var_info, |_| {
+                            String::new()
+                        });
+                    }
+                }
+                if apply_name_non_local {
+                    let var = res.vars[0].0;
+                    let var_info = if self.reuse_var_classification
+                        && let Some(vi) = self.var_info_map.get(var)
+                    {
+                        vi
+                    } else {
+                        self.traverse_var(compiler, var)
+                    };
+                    self.var_info_set_has_non_local_or_non_literal_value(var_info);
+                }
+            } else {
+                for &encoded in outer_indices {
+                    let idx = (encoded & STAGED_OUTER_IDX_MASK) as usize;
+                    let mark = (encoded & STAGED_OUTER_MARK_BIT) != 0;
+                    let var = self.staged_replays[r_idx].fallback_outer[idx];
+                    let var_info = if self.reuse_var_classification
+                        && let Some(vi) = self.var_info_map.get(var)
+                    {
+                        vi
+                    } else {
+                        self.traverse_var(compiler, var)
+                    };
+                    if mark && self.var_info_is_removable(var_info) {
+                        self.var_info_set_is_explicitly_not_removable(compiler, var_info, |_| {
+                            String::new()
+                        });
+                    }
+                }
+                if apply_name_non_local {
+                    let var = self.staged_replays[r_idx].fallback_outer[0];
+                    let var_info = if self.reuse_var_classification
+                        && let Some(vi) = self.var_info_map.get(var)
+                    {
+                        vi
+                    } else {
+                        self.traverse_var(compiler, var)
+                    };
+                    self.var_info_set_has_non_local_or_non_literal_value(var_info);
+                }
+            }
+            self.active_leaf = saved_leaf;
+        }
+
+        if self.tracks_removable_properties() {
+            for &prop_id in staged.branch_pinned_props(branch_idx) {
+                if !self.pinned_prop_ids[prop_id as usize] {
+                    self.mark_property_name_as_pinned_by_id(compiler, prop_id);
+                }
+            }
+        }
+
+        self.staged_replays[r_idx].remaining_branches -= 1;
+        true
+    }
+
+    fn process_ready_staged_branch(&mut self, compiler: &mut AbstractCompiler, packed: u64) {
+        let (replay_id, branch_idx, next_req_offset) = Self::unpack_staged_waiter(packed);
+        let r_idx = replay_id as usize;
+        if !self.staged_replays[r_idx].active {
+            return;
+        }
+        let next_watch = {
+            let staged = self.staged_replays[r_idx]
+                .summary
+                .staged
+                .as_deref()
+                .unwrap();
+            let req = staged.branch_req_props(branch_idx as usize);
+            let mut found = None;
+            for (k, &prop_id) in req.iter().enumerate().skip(next_req_offset as usize) {
+                if !self.pinned_prop_ids[prop_id as usize] {
+                    found = Some((prop_id, (k + 1) as u16));
+                    break;
+                }
+            }
+            found
+        };
+        if let Some((prop_id, next_off)) = next_watch {
+            self.watch_staged_prop(prop_id, replay_id, branch_idx, next_off);
+        } else if !self.try_fire_staged_branch(compiler, replay_id, branch_idx as usize) {
+            self.staged_other
+                .push(Self::pack_staged_waiter(replay_id, branch_idx, 0));
+        }
+    }
+
+    fn finalize_completed_staged_replays(&mut self, compiler: &AbstractCompiler) {
+        if self.staged_active_count == 0 {
+            return;
+        }
+        let verify = *STAGED_MODE == StagedMode::Verify;
+        for r in &mut self.staged_replays {
+            if !r.active || r.remaining_branches != 0 {
+                continue;
+            }
+            let all_req_pinned = r
+                .summary
+                .required_pinned_props
+                .iter()
+                .all(|&prop_id| self.pinned_prop_ids[prop_id as usize]);
+            if !all_req_pinned {
+                continue;
+            }
+            if verify {
+                for &prop_id in &r.summary.pinned_props {
+                    assert!(
+                        self.pinned_prop_ids[prop_id as usize],
+                        "CLOSURE_RS_RUC_STAGED=verify: completed staged replay missed pinned prop {} for {}",
+                        prop_id,
+                        r.function.to_string(compiler)
+                    );
+                }
+                assert_eq!(
+                    self.removable_polyfill_mask & r.summary.required_used_polyfills,
+                    0,
+                    "CLOSURE_RS_RUC_STAGED=verify: completed staged replay left required polyfill removable for {}",
+                    r.function.to_string(compiler)
+                );
+                if let Some(res) = r.resolved_outer.as_deref() {
+                    for &(var, _, flags) in &res.vars {
+                        if (flags & OUTER_MARK_NOT_REMOVABLE) != 0 {
+                            let vi = self.var_info_map.get(var).expect(
+                                "CLOSURE_RS_RUC_STAGED=verify: outer var missing from var_info_map",
+                            );
+                            assert!(
+                                !matches!(&self.var_infos[vi.0], VarInfo::Real(real) if real.is_entirely_removable),
+                                "CLOSURE_RS_RUC_STAGED=verify: outer var remained removable for {}",
+                                r.function.to_string(compiler)
+                            );
+                        }
+                    }
+                }
+            }
+            r.active = false;
+            self.staged_active_count -= 1;
+            if self.clean_skip_context && !r.marked_any_polyfill {
+                self.covered.push((r.function, r.polyfills_at_start));
+            }
+        }
+    }
+
+    fn flush_deferred_before_polyfill(&mut self, compiler: &mut AbstractCompiler) {
+        if self.staged_active_count > 0 {
+            self.finalize_completed_staged_replays(compiler);
+            let n_staged = self.staged_replays.len();
+            for r_idx in 0..n_staged {
+                if !self.staged_replays[r_idx].active {
+                    continue;
+                }
+                let function = self.staged_replays[r_idx].function;
+                let parent_scope = self.staged_replays[r_idx].parent_scope;
+                self.staged_replays[r_idx].active = false;
+                self.staged_active_count -= 1;
+                self.active_leaf = NO_LEAF;
+                self.active_top_gate = 0;
                 self.force_no_defer = true;
                 self.traverse_function(compiler, function, parent_scope);
                 self.force_no_defer = false;
@@ -1767,91 +2702,252 @@ impl RemoveUnusedCode {
                 self.active_leaf = NO_LEAF;
             }
         }
-        self.deferred_req_pin = keep;
+        if self.deferred_active_count == 0 {
+            return;
+        }
+        let n_def = self.deferred_fns.len();
+        for def_id in 0..n_def {
+            let (active, function, parent_scope, leaf_owner, top_gate, polyfill_independent) = {
+                let d = &self.deferred_fns[def_id];
+                let s = &d.summary;
+                (
+                    d.active,
+                    d.function,
+                    d.parent_scope,
+                    d.leaf_owner,
+                    d.top_gate,
+                    s.polyfill_mask == u128::MAX
+                        && s.required_used_polyfills == 0
+                        && s.polyfill_replay_bits == 0,
+                )
+            };
+            if !active {
+                continue;
+            }
+            if !polyfill_independent {
+                self.deferred_fns[def_id].active = false;
+                self.deferred_active_count -= 1;
+                self.activate_deferred_leaf_owner(leaf_owner);
+                self.active_top_gate = if self.active_leaf != NO_LEAF {
+                    top_gate
+                } else {
+                    0
+                };
+                self.force_no_defer = true;
+                self.traverse_function(compiler, function, parent_scope);
+                self.force_no_defer = false;
+                self.clear_last_outer_vars();
+                self.active_leaf = NO_LEAF;
+                self.active_top_gate = 0;
+            }
+        }
         self.active_leaf = NO_LEAF;
+        self.active_top_gate = 0;
     }
 
     /// Applies the continuations of the worklist until it is empty.
     fn drain_worklist(&mut self, compiler: &mut AbstractCompiler) {
-        let mut recheck_waves = 0u32;
+        let mut force_def_cursor = 0usize;
         loop {
             self.drain_worklist_only(compiler);
-            if self.deferred_req_pin.is_empty() {
-                break;
-            }
-            let pending = std::mem::take(&mut self.deferred_req_pin);
-            if recheck_waves < 6 {
-                let mut made_progress = false;
-                let mut still_waiting = VecDeque::new();
-                for (function, parent_scope, leaf_owner) in pending {
-                    let ready = if let Some((summary, resolved)) = compiler
-                        .remove_unused_code_cache
-                        .summaries
-                        .get(&function)
-                        .map(|slot| (Arc::clone(&slot.summary), slot.resolved.clone()))
-                    {
-                        ((self.removable_polyfill_mask & summary.required_used_polyfills)
-                            & !summary.polyfill_replay_bits)
-                            == 0
-                            && summary
-                                .required_pinned_props
-                                .iter()
-                                .all(|&prop_id| self.pinned_prop_ids[prop_id as usize])
-                            && (!summary.has_req_non_removable_outer
-                                || self.req_non_removable_outer_satisfied(
-                                    compiler,
-                                    &summary,
-                                    resolved.as_deref(),
-                                    parent_scope,
-                                ))
-                    } else {
-                        false
-                    };
-                    if ready {
-                        made_progress = true;
-                        self.activate_deferred_leaf_owner(leaf_owner);
-                        self.traverse_function(compiler, function, parent_scope);
-                        self.clear_last_outer_vars();
-                        self.active_leaf = NO_LEAF;
-                    } else {
-                        still_waiting.push_back((function, parent_scope, leaf_owner));
+
+            // 1. Drain staged branches and deferred functions woken in O(1) by newly pinned props.
+            if !self.ready_staged.is_empty() || !self.ready_deferred.is_empty() {
+                while let Some(packed) = self.ready_staged.pop_front() {
+                    self.process_ready_staged_branch(compiler, packed);
+                }
+                while let Some(def_id) = self.ready_deferred.pop_front() {
+                    let def_idx = def_id as usize;
+                    if !self.deferred_fns[def_idx].active {
+                        continue;
+                    }
+                    match self.check_deferred_ready(compiler, def_idx) {
+                        DeferredStatus::Ready => {
+                            let (function, parent_scope, leaf_owner, top_gate) = {
+                                let d = &mut self.deferred_fns[def_idx];
+                                d.active = false;
+                                (d.function, d.parent_scope, d.leaf_owner, d.top_gate)
+                            };
+                            self.deferred_active_count -= 1;
+                            self.activate_deferred_leaf_owner(leaf_owner);
+                            self.active_top_gate = if self.active_leaf != NO_LEAF {
+                                top_gate
+                            } else {
+                                0
+                            };
+                            self.traverse_function(compiler, function, parent_scope);
+                            self.clear_last_outer_vars();
+                            self.active_leaf = NO_LEAF;
+                            self.active_top_gate = 0;
+                        }
+                        DeferredStatus::WaitProp(prop_id) => {
+                            self.watch_deferred_prop(prop_id, def_id);
+                        }
+                        DeferredStatus::WaitOther => {
+                            self.deferred_other.push(def_id);
+                        }
                     }
                 }
-                if made_progress || !self.worklist.is_empty() {
-                    recheck_waves += 1;
-                    // Preserve any nested functions newly deferred while traversing `pending`.
-                    still_waiting.append(&mut self.deferred_req_pin);
-                    self.deferred_req_pin = still_waiting;
+                if !self.worklist.is_empty()
+                    || !self.ready_staged.is_empty()
+                    || !self.ready_deferred.is_empty()
+                {
                     continue;
                 }
-                // No deferred function's preconditions are satisfied: drain the remaining queue
-                // once in FIFO order with `force_no_defer = true` (strictly O(N), never O(N^2)).
-                for (function, parent_scope, leaf_owner) in still_waiting {
+            }
+
+            if self.deferred_active_count == 0 && self.staged_active_count == 0 {
+                break;
+            }
+
+            // 2. Re-check staged branches and deferred functions waiting on polyfills or outer vars.
+            if !self.staged_other.is_empty() || !self.deferred_other.is_empty() {
+                let mut made_progress = false;
+                if !self.staged_other.is_empty() {
+                    let other = std::mem::take(&mut self.staged_other);
+                    for packed in other {
+                        let (replay_id, branch_idx, _) = Self::unpack_staged_waiter(packed);
+                        if !self.staged_replays[replay_id as usize].active {
+                            continue;
+                        }
+                        if self.try_fire_staged_branch(compiler, replay_id, branch_idx as usize) {
+                            made_progress = true;
+                        } else {
+                            self.staged_other.push(packed);
+                        }
+                    }
+                }
+                if !self.deferred_other.is_empty() {
+                    let other = std::mem::take(&mut self.deferred_other);
+                    for def_id in other {
+                        let def_idx = def_id as usize;
+                        if !self.deferred_fns[def_idx].active {
+                            continue;
+                        }
+                        match self.check_deferred_ready(compiler, def_idx) {
+                            DeferredStatus::Ready => {
+                                made_progress = true;
+                                let (function, parent_scope, leaf_owner, top_gate) = {
+                                    let d = &mut self.deferred_fns[def_idx];
+                                    d.active = false;
+                                    (d.function, d.parent_scope, d.leaf_owner, d.top_gate)
+                                };
+                                self.deferred_active_count -= 1;
+                                self.activate_deferred_leaf_owner(leaf_owner);
+                                self.active_top_gate = if self.active_leaf != NO_LEAF {
+                                    top_gate
+                                } else {
+                                    0
+                                };
+                                self.traverse_function(compiler, function, parent_scope);
+                                self.clear_last_outer_vars();
+                                self.active_leaf = NO_LEAF;
+                                self.active_top_gate = 0;
+                            }
+                            DeferredStatus::WaitProp(prop_id) => {
+                                self.watch_deferred_prop(prop_id, def_id);
+                            }
+                            DeferredStatus::WaitOther => {
+                                self.deferred_other.push(def_id);
+                            }
+                        }
+                    }
+                }
+                if made_progress
+                    || !self.worklist.is_empty()
+                    || !self.ready_staged.is_empty()
+                    || !self.ready_deferred.is_empty()
+                {
+                    continue;
+                }
+            }
+
+            // 3. Finalize staged replays whose branches all fired and all required_pinned_props
+            //    are now pinned (zero AST traversal needed).
+            self.finalize_completed_staged_replays(compiler);
+
+            if self.deferred_active_count == 0 && self.staged_active_count == 0 {
+                break;
+            }
+
+            // 4. Dead-property / residual-cycle fallback: force remaining non-staged deferred
+            //    functions first (usually tiny prefilled functions) using an O(N) cursor, and
+            //    only if none remain force the smallest active staged replay, yielding back as
+            //    soon as new work is produced so forcing one small function can cascade-wake
+            //    giant module IIFEs via staged branches.
+            let mut forced_any = false;
+            if self.deferred_active_count > 0 {
+                let n_def = self.deferred_fns.len();
+                while force_def_cursor < n_def {
+                    let def_id = force_def_cursor;
+                    force_def_cursor += 1;
+                    if !self.deferred_fns[def_id].active {
+                        continue;
+                    }
+                    let (function, parent_scope, leaf_owner, top_gate) = {
+                        let d = &mut self.deferred_fns[def_id];
+                        d.active = false;
+                        (d.function, d.parent_scope, d.leaf_owner, d.top_gate)
+                    };
+                    self.deferred_active_count -= 1;
                     self.activate_deferred_leaf_owner(leaf_owner);
+                    self.active_top_gate = if self.active_leaf != NO_LEAF {
+                        top_gate
+                    } else {
+                        0
+                    };
+                    self.force_no_defer = true;
+                    self.force_record_staged = leaf_owner == NO_LEAF;
+                    self.traverse_function(compiler, function, parent_scope);
+                    self.force_no_defer = false;
+                    self.force_record_staged = false;
+                    self.clear_last_outer_vars();
+                    self.active_leaf = NO_LEAF;
+                    self.active_top_gate = 0;
+                    forced_any = true;
+                    if !self.worklist.is_empty()
+                        || !self.ready_staged.is_empty()
+                        || !self.ready_deferred.is_empty()
+                    {
+                        break;
+                    }
+                }
+                if forced_any {
+                    continue;
+                }
+            }
+            if self.staged_active_count > 0 {
+                let mut best: Option<(usize, i32)> = None;
+                for (r_idx, r) in self.staged_replays.iter().enumerate() {
+                    if !r.active {
+                        continue;
+                    }
+                    let len = r.function.get_length(compiler);
+                    if best.is_none_or(|(_, best_len)| len < best_len) {
+                        best = Some((r_idx, len));
+                    }
+                }
+                if let Some((r_idx, _)) = best {
+                    let function = self.staged_replays[r_idx].function;
+                    let parent_scope = self.staged_replays[r_idx].parent_scope;
+                    self.staged_replays[r_idx].active = false;
+                    self.staged_active_count -= 1;
+                    self.active_leaf = NO_LEAF;
+                    self.active_top_gate = 0;
                     self.force_no_defer = true;
                     self.traverse_function(compiler, function, parent_scope);
                     self.force_no_defer = false;
                     self.clear_last_outer_vars();
                     self.active_leaf = NO_LEAF;
-                    if !self.worklist.is_empty() {
-                        self.drain_worklist_only(compiler);
-                    }
+                    forced_any = true;
                 }
-            } else {
-                for (function, parent_scope, leaf_owner) in pending {
-                    self.activate_deferred_leaf_owner(leaf_owner);
-                    self.force_no_defer = true;
-                    self.traverse_function(compiler, function, parent_scope);
-                    self.force_no_defer = false;
-                    self.clear_last_outer_vars();
-                    self.active_leaf = NO_LEAF;
-                    if !self.worklist.is_empty() {
-                        self.drain_worklist_only(compiler);
-                    }
-                }
+            }
+            if !forced_any {
+                break;
             }
         }
         self.active_leaf = NO_LEAF;
+        self.active_top_gate = 0;
     }
 
     #[inline]
@@ -1912,6 +3008,7 @@ impl RemoveUnusedCode {
     fn drain_worklist_only(&mut self, compiler: &mut AbstractCompiler) {
         while let Some(continuation) = self.worklist.pop_front() {
             let prev_leaf = self.active_leaf;
+            let prev_top_gate = self.active_top_gate;
             // The continuation lies in the subtree of its owner and of the functions around it.
             let mut r = continuation.leaf_owner;
             while r != NO_LEAF {
@@ -1933,11 +3030,18 @@ impl RemoveUnusedCode {
                 r = outer;
             }
             self.active_leaf = self.live_leaf(continuation.leaf_owner);
+            self.active_top_gate = if self.active_leaf != NO_LEAF {
+                continuation.top_gate
+            } else {
+                0
+            };
             self.continuation_apply(compiler, continuation);
             self.clear_last_outer_vars();
             self.active_leaf = prev_leaf;
+            self.active_top_gate = prev_top_gate;
         }
         self.active_leaf = NO_LEAF;
+        self.active_top_gate = 0;
     }
 
     /// Rust-only (performance divergence): keeps what this run, which changed nothing, leaves
@@ -2610,6 +3714,7 @@ impl RemoveUnusedCode {
         }
         let depth = var.get_scope(compiler).get_depth(compiler);
         let is_arguments = var.is_arguments(compiler);
+        let top_gate = self.active_top_gate;
         let mut r = self.active_leaf;
         while r != NO_LEAF {
             let outer = self.leaf_recorders[r as usize].outer;
@@ -2618,10 +3723,15 @@ impl RemoveUnusedCode {
                 if depth < rec.fparam_depth {
                     if is_arguments || !rec.record_outer_var(var, node) {
                         self.abort_single_recorder(r);
-                    } else if extra_flags != 0
-                        && let Some(entry) = rec.outer_var_entry(var)
-                    {
-                        entry.2 |= extra_flags;
+                    } else {
+                        if extra_flags != 0
+                            && let Some(entry) = rec.outer_var_entry(var)
+                        {
+                            entry.2 |= extra_flags;
+                        }
+                        if let Some(staged) = rec.staged.as_mut() {
+                            staged.record_outer_var(top_gate, var, 0);
+                        }
                     }
                 } else {
                     rec.last_outer_var = None;
@@ -2653,11 +3763,15 @@ impl RemoveUnusedCode {
             self.abort_active_leaf();
             return;
         };
+        let top_gate = self.active_top_gate;
         let mut r = self.active_leaf;
         while r != NO_LEAF {
             let rec = &mut self.leaf_recorders[r as usize];
             if !rec.aborted {
                 rec.required_used_polyfills |= bit;
+                if let Some(staged) = rec.staged.as_mut() {
+                    staged.record_required_polyfill(top_gate, bit);
+                }
             }
             r = rec.outer;
         }
@@ -2683,6 +3797,7 @@ impl RemoveUnusedCode {
         is_complete_unguarded: bool,
         marked_now: bool,
     ) {
+        let top_gate = self.active_top_gate;
         let mut r = self.active_leaf;
         while r != NO_LEAF {
             let outer = self.leaf_recorders[r as usize].outer;
@@ -2696,6 +3811,10 @@ impl RemoveUnusedCode {
                     is_complete_unguarded,
                 ) {
                     self.abort_single_recorder(r);
+                } else if let Some(staged) = self.leaf_recorders[r as usize].staged.as_mut()
+                    && !staged.record_polyfill_ref(top_gate, node, bit)
+                {
+                    self.leaf_recorders[r as usize].staged = None;
                 }
             }
             r = outer;
@@ -2751,14 +3870,15 @@ impl RemoveUnusedCode {
                 continue;
             }
             if !recorders[idx].direct_pinned_props.is_empty() {
-                let direct = std::mem::take(&mut recorders[idx].direct_pinned_props);
-                if direct.len() <= 16 {
-                    recorders[idx]
-                        .required_pinned_props
-                        .retain(|prop_id| !direct.contains(prop_id));
+                if recorders[idx].direct_pinned_props.len() <= 16 {
+                    let (req, direct) = {
+                        let rec = &mut recorders[idx];
+                        (&mut rec.required_pinned_props, &rec.direct_pinned_props)
+                    };
+                    req.retain(|prop_id| !direct.contains(prop_id));
                 } else {
                     direct_set.clear();
-                    for id in direct {
+                    for &id in &recorders[idx].direct_pinned_props {
                         direct_set.insert(id);
                     }
                     recorders[idx]
@@ -2877,6 +3997,22 @@ impl RemoveUnusedCode {
             } else {
                 rec.polyfill_mask
             };
+            let staged = if !required_pinned_props.is_empty()
+                && let Some(sr) = rec.staged
+            {
+                Self::build_staged_summary(*sr, &rec.outer_vars, &rec.outer_vars_set)
+            } else if !required_pinned_props.is_empty()
+                && let Some(existing) = compiler.remove_unused_code_cache.summaries.get(&function)
+                && existing.summary.staged.is_some()
+                && existing.summary.stamp == rec.start_stamp
+                && existing.summary.flags == flags
+            {
+                // Preserve an already-built `StagedSummary` when a forced fallback re-traversed
+                // this unchanged function without re-recording staged gates.
+                existing.summary.staged.clone()
+            } else {
+                None
+            };
             let outer_vars: Box<[(NodeId, u8)]> = rec
                 .outer_vars
                 .into_iter()
@@ -2905,7 +4041,13 @@ impl RemoveUnusedCode {
                 outer_vars,
                 pinned_props,
                 required_pinned_props,
+                staged,
             };
+            if *STAGED_MODE == StagedMode::Verify
+                && let Some(staged) = summary.staged.as_deref()
+            {
+                Self::verify_staged_summary(compiler, function, &summary, staged);
+            }
             if let Some(expected) = verify {
                 Self::verify_same_summary(compiler, function, &expected, &summary);
             }
@@ -2918,6 +4060,349 @@ impl RemoveUnusedCode {
                 .remove_unused_code_cache
                 .summaries
                 .insert(function, SummarySlot::new(summary, commit_epoch));
+        }
+    }
+
+    fn build_staged_summary(
+        sr: StagedRecorder,
+        outer_vars: &[(VarId, NodeId, u8)],
+        outer_vars_set: &IndexSet<VarId>,
+    ) -> Option<Box<StagedSummary>> {
+        let num_gates = sr.gate_spans.len();
+        if num_gates == 0 {
+            return None;
+        }
+        let lookup_outer = |var: VarId| -> Option<u16> {
+            let idx = if !outer_vars_set.is_empty() {
+                outer_vars_set.get_index_of(&var)?
+            } else {
+                outer_vars.iter().position(|e| e.0 == var)?
+            };
+            (idx <= STAGED_OUTER_IDX_MASK as usize).then_some(idx as u16)
+        };
+
+        // O(N) counting-bucket grouping of flat event logs by gate index.
+        let mut pin_offsets = vec![0u32; num_gates + 1];
+        for &(g, _) in &sr.pinned_events {
+            pin_offsets[g as usize + 1] += 1;
+        }
+        for i in 1..=num_gates {
+            pin_offsets[i] += pin_offsets[i - 1];
+        }
+        let mut pin_cursor = pin_offsets[..num_gates].to_vec();
+        let mut pin_buckets = vec![0u32; sr.pinned_events.len()];
+        for &(g, prop_id) in &sr.pinned_events {
+            let dst = &mut pin_cursor[g as usize];
+            pin_buckets[*dst as usize] = prop_id;
+            *dst += 1;
+        }
+
+        let mut outer_offsets = if sr.outer_events.is_empty() {
+            Vec::new()
+        } else {
+            let mut off = vec![0u32; num_gates + 1];
+            for &(g, _, _) in &sr.outer_events {
+                off[g as usize + 1] += 1;
+            }
+            for i in 1..=num_gates {
+                off[i] += off[i - 1];
+            }
+            off
+        };
+        let mut outer_buckets: Vec<(VarId, u8)> = Vec::new();
+        if !sr.outer_events.is_empty() {
+            let mut cur = outer_offsets[..num_gates].to_vec();
+            outer_buckets.resize(sr.outer_events.len(), (sr.outer_events[0].1, 0));
+            for &(g, var, flag) in &sr.outer_events {
+                let dst = &mut cur[g as usize];
+                outer_buckets[*dst as usize] = (var, flag);
+                *dst += 1;
+            }
+        }
+
+        let mut poly_offsets = if sr.poly_events.is_empty() {
+            Vec::new()
+        } else {
+            let mut off = vec![0u32; num_gates + 1];
+            for &(g, _, _) in &sr.poly_events {
+                off[g as usize + 1] += 1;
+            }
+            for i in 1..=num_gates {
+                off[i] += off[i - 1];
+            }
+            off
+        };
+        let mut poly_buckets: Vec<(NodeId, u128)> = Vec::new();
+        if !sr.poly_events.is_empty() {
+            let mut cur = poly_offsets[..num_gates].to_vec();
+            poly_buckets.resize(sr.poly_events.len(), (sr.poly_events[0].1, 0));
+            for &(g, node, bit) in &sr.poly_events {
+                let dst = &mut cur[g as usize];
+                poly_buckets[*dst as usize] = (node, bit);
+                *dst += 1;
+            }
+        }
+
+        let mut gate_req_poly = if sr.req_poly_events.is_empty() {
+            Vec::new()
+        } else {
+            let mut v = vec![0u128; num_gates];
+            for &(g, bit) in &sr.req_poly_events {
+                v[g as usize] |= bit;
+            }
+            v
+        };
+
+        let mut branches: Vec<StagedBranchMeta> = Vec::with_capacity(num_gates.min(64));
+        let mut req_props: Vec<u32> = Vec::new();
+        let mut pinned_props: Vec<u32> = Vec::new();
+        let mut outer_var_indices: Vec<u16> = Vec::new();
+        let mut polyfill_ref_nodes: Vec<(NodeId, u128)> = Vec::new();
+        let mut branch_req_polyfills: Vec<u128> = Vec::new();
+        let mut any_req_poly = false;
+
+        // Gate 0 (unconditional root).
+        let root_pins = &pin_buckets[pin_offsets[0] as usize..pin_offsets[1] as usize];
+        let mut root_pinned_set: LookupSet<u32> = LookupSet::with_capacity(root_pins.len());
+        let root_pin_start = pinned_props.len() as u32;
+        for &prop_id in root_pins {
+            if root_pinned_set.insert(prop_id) {
+                pinned_props.push(prop_id);
+            }
+        }
+        let root_pin_len = (pinned_props.len() as u32) - root_pin_start;
+
+        // 0 = absent in root, 1 = present without mark, 2 = present with OUTER_MARK_NOT_REMOVABLE.
+        let mut root_outer_state = vec![0u8; outer_vars.len()];
+        let root_outer_start = outer_var_indices.len() as u32;
+        if !outer_offsets.is_empty() {
+            let mut root_outer_order: Vec<u16> = Vec::new();
+            for &(var, flags) in
+                &outer_buckets[outer_offsets[0] as usize..outer_offsets[1] as usize]
+            {
+                let idx = lookup_outer(var)?;
+                let mark = (flags & OUTER_MARK_NOT_REMOVABLE) != 0;
+                let state = &mut root_outer_state[idx as usize];
+                if *state == 0 {
+                    root_outer_order.push(idx);
+                }
+                let next_state = if mark { 2 } else { 1 };
+                if next_state > *state {
+                    *state = next_state;
+                }
+            }
+            for idx in root_outer_order {
+                let encoded = if root_outer_state[idx as usize] == 2 {
+                    idx | STAGED_OUTER_MARK_BIT
+                } else {
+                    idx
+                };
+                outer_var_indices.push(encoded);
+            }
+        }
+        let root_outer_len =
+            u16::try_from(outer_var_indices.len() - root_outer_start as usize).ok()?;
+
+        let root_poly_start = polyfill_ref_nodes.len() as u32;
+        if !poly_offsets.is_empty() {
+            for &(node, bit) in &poly_buckets[poly_offsets[0] as usize..poly_offsets[1] as usize] {
+                if !polyfill_ref_nodes[root_poly_start as usize..]
+                    .iter()
+                    .any(|&(n, _)| n == node)
+                {
+                    polyfill_ref_nodes.push((node, bit));
+                }
+            }
+        }
+        let root_poly_len =
+            u16::try_from(polyfill_ref_nodes.len() - root_poly_start as usize).ok()?;
+
+        let root_req_poly = gate_req_poly.first().copied().unwrap_or(0);
+        if root_req_poly != 0 {
+            any_req_poly = true;
+        }
+        branch_req_polyfills.push(root_req_poly);
+        branches.push(StagedBranchMeta {
+            req_start: 0,
+            pin_start: root_pin_start,
+            pin_len: root_pin_len,
+            outer_start: root_outer_start,
+            poly_start: root_poly_start,
+            req_len: 0,
+            outer_len: root_outer_len,
+            poly_len: root_poly_len,
+        });
+
+        let mut branch_pin_dedup: LookupSet<u32> = LookupSet::default();
+        let mut branch_outer_dedup: Vec<(u16, bool)> = Vec::new();
+        for g in 1..num_gates {
+            let g_req = sr.gate_req(g as u32);
+            let g_pins = &pin_buckets[pin_offsets[g] as usize..pin_offsets[g + 1] as usize];
+            let g_req_poly = gate_req_poly.get(g).copied().unwrap_or(0);
+            let has_outer = !outer_offsets.is_empty() && outer_offsets[g] < outer_offsets[g + 1];
+            let has_poly = !poly_offsets.is_empty() && poly_offsets[g] < poly_offsets[g + 1];
+            if g_pins.is_empty() && !has_outer && !has_poly && g_req_poly == 0 {
+                continue;
+            }
+
+            let pin_start = pinned_props.len() as u32;
+            if !g_pins.is_empty() {
+                if g_pins.len() <= 8 {
+                    for &prop_id in g_pins {
+                        if !root_pinned_set.contains(&prop_id)
+                            && g_req.binary_search(&prop_id).is_err()
+                            && !pinned_props[pin_start as usize..].contains(&prop_id)
+                        {
+                            pinned_props.push(prop_id);
+                        }
+                    }
+                } else {
+                    branch_pin_dedup.clear();
+                    for &prop_id in g_pins {
+                        if !root_pinned_set.contains(&prop_id)
+                            && g_req.binary_search(&prop_id).is_err()
+                            && branch_pin_dedup.insert(prop_id)
+                        {
+                            pinned_props.push(prop_id);
+                        }
+                    }
+                }
+            }
+            let pin_len = (pinned_props.len() as u32) - pin_start;
+
+            let outer_start = outer_var_indices.len() as u32;
+            if has_outer {
+                branch_outer_dedup.clear();
+                for &(var, flags) in
+                    &outer_buckets[outer_offsets[g] as usize..outer_offsets[g + 1] as usize]
+                {
+                    let idx = lookup_outer(var)?;
+                    let mark = (flags & OUTER_MARK_NOT_REMOVABLE) != 0;
+                    if let Some(entry) = branch_outer_dedup.iter_mut().find(|e| e.0 == idx) {
+                        entry.1 |= mark;
+                    } else {
+                        branch_outer_dedup.push((idx, mark));
+                    }
+                }
+                for &(idx, mark) in &branch_outer_dedup {
+                    let root_s = root_outer_state[idx as usize];
+                    if root_s == 2 || (!mark && root_s == 1) {
+                        continue;
+                    }
+                    let encoded = if mark {
+                        idx | STAGED_OUTER_MARK_BIT
+                    } else {
+                        idx
+                    };
+                    outer_var_indices.push(encoded);
+                }
+            }
+            let outer_len = u16::try_from(outer_var_indices.len() - outer_start as usize).ok()?;
+
+            let poly_start = polyfill_ref_nodes.len() as u32;
+            if has_poly {
+                for &(node, bit) in
+                    &poly_buckets[poly_offsets[g] as usize..poly_offsets[g + 1] as usize]
+                {
+                    if !polyfill_ref_nodes[poly_start as usize..]
+                        .iter()
+                        .any(|&(n, _)| n == node)
+                    {
+                        polyfill_ref_nodes.push((node, bit));
+                    }
+                }
+            }
+            let poly_len = u16::try_from(polyfill_ref_nodes.len() - poly_start as usize).ok()?;
+
+            if pin_len == 0 && outer_len == 0 && poly_len == 0 && g_req_poly == 0 {
+                continue;
+            }
+            if branches.len() >= u16::MAX as usize {
+                return None;
+            }
+            let req_start = req_props.len() as u32;
+            let req_len = u16::try_from(g_req.len()).ok()?;
+            req_props.extend_from_slice(g_req);
+            if g_req_poly != 0 {
+                any_req_poly = true;
+            }
+            branch_req_polyfills.push(g_req_poly);
+            branches.push(StagedBranchMeta {
+                req_start,
+                pin_start,
+                pin_len,
+                outer_start,
+                poly_start,
+                req_len,
+                outer_len,
+                poly_len,
+            });
+        }
+        let _ = (&mut outer_offsets, &mut poly_offsets, &mut gate_req_poly);
+
+        Some(Box::new(StagedSummary {
+            branches: branches.into_boxed_slice(),
+            req_props: req_props.into_boxed_slice(),
+            pinned_props: pinned_props.into_boxed_slice(),
+            outer_var_indices: outer_var_indices.into_boxed_slice(),
+            polyfill_ref_nodes: polyfill_ref_nodes.into_boxed_slice(),
+            branch_req_polyfills: any_req_poly.then(|| branch_req_polyfills.into_boxed_slice()),
+        }))
+    }
+
+    fn verify_staged_summary(
+        compiler: &AbstractCompiler,
+        function: NodeId,
+        summary: &LeafFunctionSummary,
+        staged: &StagedSummary,
+    ) {
+        let all_pinned: LookupSet<u32> = staged.pinned_props.iter().copied().collect();
+        for &prop_id in &summary.pinned_props {
+            assert!(
+                all_pinned.contains(&prop_id),
+                "CLOSURE_RS_RUC_STAGED=verify: staged summary missing pinned prop {} for {}",
+                prop_id,
+                function.to_string(compiler)
+            );
+        }
+        let req_allowed: LookupSet<u32> = summary
+            .required_pinned_props
+            .iter()
+            .copied()
+            .chain(staged.pinned_props.iter().copied())
+            .collect();
+        for &prop_id in &staged.req_props {
+            assert!(
+                req_allowed.contains(&prop_id),
+                "CLOSURE_RS_RUC_STAGED=verify: staged req_prop {} not in required/root for {}",
+                prop_id,
+                function.to_string(compiler)
+            );
+        }
+        let mut marked_outer = vec![false; summary.outer_vars.len()];
+        let mut seen_outer = vec![false; summary.outer_vars.len()];
+        for &encoded in &staged.outer_var_indices {
+            let idx = (encoded & STAGED_OUTER_IDX_MASK) as usize;
+            seen_outer[idx] = true;
+            if (encoded & STAGED_OUTER_MARK_BIT) != 0 {
+                marked_outer[idx] = true;
+            }
+        }
+        for (idx, &(_, flags)) in summary.outer_vars.iter().enumerate() {
+            assert!(
+                seen_outer[idx],
+                "CLOSURE_RS_RUC_STAGED=verify: outer var {} missing from staged summary of {}",
+                idx,
+                function.to_string(compiler)
+            );
+            if (flags & OUTER_MARK_NOT_REMOVABLE) != 0 {
+                assert!(
+                    marked_outer[idx],
+                    "CLOSURE_RS_RUC_STAGED=verify: marked outer var {} missing mark in staged summary of {}",
+                    idx,
+                    function.to_string(compiler)
+                );
+            }
         }
     }
 
@@ -2953,7 +4438,9 @@ impl RemoveUnusedCode {
         let same = expected.parent == fresh.parent
             && expected.name_value_used == fresh.name_value_used
             && expected.name_non_local == fresh.name_non_local
-            && (!expected.name_non_local || expected.outer_vars[0] == fresh.outer_vars[0])
+            && (!expected.name_non_local
+                || (expected.outer_vars[0].0 == fresh.outer_vars[0].0
+                    && expected.outer_vars[0].1 == fresh.outer_vars[0].1))
             && expected.flags == fresh.flags
             && (fresh.polyfill_mask & !expected.polyfill_mask) == 0
             && poly_match
@@ -3070,27 +4557,45 @@ impl RemoveUnusedCode {
             compiler.get_coding_convention(),
             Some(script),
             n,
+            usize::MAX,
         )
     }
 
     /// Rust-only (performance divergence): pure `&Ast` version of
     /// [`Self::can_node_be_guarded_polyfill_use`] usable both during traversal and from
     /// `parallel_leaf` worker threads. When `script` is `None`, walks up to the enclosing `SCRIPT`.
+    /// `max_block_sibs` caps preceding-sibling scans in enclosing `BLOCK`/`SCRIPT` nodes
+    /// (conservatively returning `true` when exceeded so leaf witness recording stays O(1) inside
+    /// giant module IIFEs).
     pub(super) fn can_node_be_guarded_polyfill_use_ast(
         ast: &Ast,
         cc: &dyn crate::coding_convention::CodingConvention,
         script: Option<NodeId>,
         n: NodeId,
+        max_block_sibs: usize,
     ) -> bool {
         let target = n.get_string_ref(ast);
         if target.as_units().contains(&u16::from(b'.')) {
             return true;
         }
-        let mut path: Vec<NodeId> = Vec::with_capacity(24);
+        if let Some(p) = n.get_parent(ast)
+            && matches!(
+                p.get_token(ast),
+                Token::TYPEOF | Token::NOT | Token::EQ | Token::NE | Token::SHEQ | Token::SHNE
+            )
+        {
+            return true;
+        }
+        let mut path_buf = [n; 48];
+        let mut path_len = 0usize;
         let mut cur = Some(n);
         let mut reached_script = false;
         while let Some(node) = cur {
-            path.push(node);
+            if path_len == path_buf.len() {
+                return true;
+            }
+            path_buf[path_len] = node;
+            path_len += 1;
             if Some(node) == script || (script.is_none() && node.is_script(ast)) {
                 reached_script = true;
                 break;
@@ -3100,6 +4605,7 @@ impl RemoveUnusedCode {
         if !reached_script {
             return true;
         }
+        let path = &mut path_buf[..path_len];
         path.reverse();
 
         let mut safe = false;
@@ -3156,9 +4662,11 @@ impl RemoveUnusedCode {
         }
 
         fn subtree_may_register_guard(ast: &Ast, root: NodeId, target: &JsString) -> bool {
-            let mut stack: Vec<NodeId> = Vec::with_capacity(16);
-            stack.push(root);
-            while let Some(node) = stack.pop() {
+            let mut stack = [root; 32];
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let node = stack[sp];
                 match node.get_token(ast) {
                     Token::NAME => {
                         let s = node.get_string_ref(ast);
@@ -3175,7 +4683,11 @@ impl RemoveUnusedCode {
                 }
                 let mut ch = node.get_first_child(ast);
                 while let Some(c) = ch {
-                    stack.push(c);
+                    if sp == stack.len() {
+                        return true;
+                    }
+                    stack[sp] = c;
+                    sp += 1;
                     ch = c.get_next(ast);
                 }
             }
@@ -3228,7 +4740,12 @@ impl RemoveUnusedCode {
                 }
                 Token::BLOCK | Token::SCRIPT => {
                     let mut sib = child.get_previous(ast);
+                    let mut steps = 0usize;
                     while let Some(s) = sib {
+                        if steps >= max_block_sibs {
+                            return true;
+                        }
+                        steps += 1;
                         if s.is_if(ast)
                             && if_has_direct_abrupt(ast, s)
                             && let Some(cond) = s.get_first_child(ast)
@@ -3348,7 +4865,6 @@ impl RemoveUnusedCode {
     /// for them, and traverse them lazily.
     // port: RemoveUnusedCode#traverseNode
     fn traverse_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId, scope: ScopeId) {
-        let parent = n.get_parent(compiler);
         let r#type = n.get_token(compiler);
         match r#type {
             Token::CATCH => self.traverse_catch(compiler, n, scope),
@@ -3366,7 +4882,7 @@ impl RemoveUnusedCode {
                             .add_continuation(Continuation::new(n, scope))
                             .build_function_declaration(self, compiler, n);
                         self.var_info_add_removable(compiler, var_info, function_declaration);
-                        if parent.unwrap().is_export(compiler) {
+                        if n.get_parent(compiler).unwrap().is_export(compiler) {
                             self.var_info_set_is_explicitly_not_removable(
                                 compiler,
                                 var_info,
@@ -3409,14 +4925,8 @@ impl RemoveUnusedCode {
                 let module_scope = self.scope_creator.create_scope(compiler, n, Some(scope));
                 self.traverse_children(compiler, n, module_scope)
             }
-            Token::CLASS => {
-                self.abort_active_leaf();
-                self.traverse_class(compiler, n, scope)
-            }
-            Token::CLASS_MEMBERS => {
-                self.abort_active_leaf();
-                self.traverse_class_members(compiler, n, scope)
-            }
+            Token::CLASS => self.traverse_class(compiler, n, scope),
+            Token::CLASS_MEMBERS => self.traverse_class_members(compiler, n, scope),
             Token::ARRAY_PATTERN | Token::PARAM_LIST => {
                 self.traverse_indirect_assignment_list(compiler, n, scope)
             }
@@ -3436,7 +4946,7 @@ impl RemoveUnusedCode {
                 // The only cases that should reach this point are parameter declarations and
                 // references to names. The name node does not have children in these cases.
                 check_state!(!n.has_children(compiler));
-                let parent = parent.unwrap();
+                let parent = n.get_parent(compiler).unwrap();
                 // the parameter declaration is not a read of the name
                 if !parent.is_param_list(compiler) {
                     // var|let|const name;
@@ -3561,12 +5071,27 @@ impl RemoveUnusedCode {
                             compiler.get_coding_convention(),
                             None,
                             get_prop,
+                            32,
                         )
                     {
                         self.record_polyfill_witness_in_leaves(get_prop, bit, true, false);
                     }
                 }
             }
+        }
+
+        // Rust-only (performance divergence): when `object_node` is neither `this` nor
+        // `*.prototype`, both the result-used/accessor branch and the final fallback branch perform
+        // the exact same `mark_property_name_as_pinned_node` + `traverse_node(object_node)`, so
+        // skip `is_expression_result_used` and `consider_for_accessor_side_effects`.
+        let obj_tok = object_node.get_token(compiler);
+        if obj_tok != Token::THIS
+            && !((obj_tok == Token::GETPROP || obj_tok == Token::OPTCHAIN_GETPROP)
+                && object_node.get_string_ref(compiler) == &*PROTOTYPE_JS_STR)
+        {
+            self.mark_property_name_as_pinned_node(compiler, get_prop);
+            self.traverse_node(compiler, object_node, scope);
+            return;
         }
 
         if NodeUtil::is_expression_result_used(compiler, get_prop)
@@ -3578,8 +5103,10 @@ impl RemoveUnusedCode {
         {
             // must record as reference to the property and continue traversal.
             self.mark_property_name_as_pinned_node(compiler, get_prop);
-            self.traverse_node(compiler, object_node, scope);
-        } else if object_node.is_this(compiler) {
+            if obj_tok != Token::THIS {
+                self.traverse_node(compiler, object_node, scope);
+            }
+        } else if obj_tok == Token::THIS {
             // This is probably the declaration of a class field in a constructor.
             // /** @private {number} */
             // this.propName;
@@ -3784,6 +5311,7 @@ impl RemoveUnusedCode {
                             compiler.get_coding_convention(),
                             None,
                             n,
+                            32,
                         )
                     {
                         self.record_polyfill_witness_in_leaves(n, bit, true, false);
@@ -3834,29 +5362,31 @@ impl RemoveUnusedCode {
         scope: ScopeId,
     ) {
         let callee = call_node.get_first_child(compiler).unwrap();
+        let first_arg = callee.get_next(compiler);
+        let callee_tok = callee.get_token(compiler);
 
-        if compiler
-            .get_coding_convention()
-            .is_property_rename_function(compiler, callee)
+        if let Some(property_name_node) = first_arg
+            && property_name_node.is_string_lit(compiler)
+            && compiler
+                .get_coding_convention()
+                .is_property_rename_function(compiler, callee)
         {
-            let property_name_node = callee.get_next(compiler);
-            if let Some(property_name_node) = property_name_node
-                && property_name_node.is_string_lit(compiler)
-            {
-                self.mark_property_name_as_pinned_node(compiler, property_name_node);
-            }
+            self.mark_property_name_as_pinned_node(compiler, property_name_node);
             self.traverse_children(compiler, call_node, scope);
-        } else if NodeUtil::is_object_define_properties_definition(compiler, call_node) {
+        } else if callee_tok == Token::GETPROP
+            && callee.get_string_ref(compiler).as_units().len() == 16
+            && NodeUtil::is_object_define_properties_definition(compiler, call_node)
+        {
             self.abort_active_leaf();
             // TODO(bradfordcsmith): Should also handle Object.create() and
             // Object.defineProperty().
             self.traverse_object_define_properties_call(compiler, call_node, scope);
         } else if self.remove_unused_polyfills && is_jscomp_polyfill(compiler, callee) {
             self.abort_active_leaf();
-            if !self.deferred_req_pin.is_empty() {
+            if self.deferred_active_count > 0 || self.staged_active_count > 0 {
                 self.flush_deferred_before_polyfill(compiler);
             }
-            let first_arg = callee.get_next(compiler).unwrap();
+            let first_arg = first_arg.unwrap();
             let mut polyfill_name = first_arg.get_string(compiler).to_string_lossy();
             if callee
                 .get_string(compiler)
@@ -3885,17 +5415,14 @@ impl RemoveUnusedCode {
             self.polyfills.put(key, info);
             // Only traverse the callee (to mark it as used).  The arguments may be traversed
             // later.
-            self.traverse_node(
-                compiler,
-                call_node.get_first_child(compiler).unwrap(),
-                scope,
-            );
-        } else if NodeUtil::is_goog_weak_usage_call(compiler, call_node)
+            self.traverse_node(compiler, callee, scope);
+        } else if ((callee_tok == Token::GETPROP
+            && callee.get_string_ref(compiler).as_units().len() == 9)
+            || (callee_tok == Token::NAME
+                && callee.get_string_ref(compiler).as_units().len() == 14))
+            && first_arg.is_some_and(|a| a.is_name(compiler))
             && call_node.has_two_children(compiler)
-            && call_node
-                .get_second_child(compiler)
-                .unwrap()
-                .is_name(compiler)
+            && NodeUtil::is_goog_weak_usage_call(compiler, call_node)
         {
             // goog.weakUsage() should have exactly one argument, and it should be either a name
             // or a qualified name (this is checked in ProcessClosurePrimitives.java).
@@ -4091,26 +5618,36 @@ impl RemoveUnusedCode {
 // port: RemoveUnusedCode#isJscompPolyfill
 #[inline]
 fn is_jscomp_polyfill(ast: &Ast, n: NodeId) -> bool {
+    // Reject calls whose first argument is not a `STRINGLIT` using hot `NodeLinks` alone before
+    // indexing cold `ast.strings` (95%+ of calls have non-stringlit first args).
+    let Some(first_arg) = n.get_next(ast) else {
+        return false;
+    };
+    if !first_arg.is_string_lit(ast) {
+        return false;
+    }
     match n.get_token(ast) {
         Token::NAME => {
             // Need to work correctly after CollapseProperties.
             let name = n.get_string_ref(ast);
-            name.as_units().first() == Some(&u16::from(b'$'))
+            let units = name.as_units();
+            matches!(units.len(), 13 | 16 | 32)
+                && units[0] == u16::from(b'$')
                 && (name == "$jscomp$polyfill"
                     || name == "$jscomp$patch"
                     || name == "$jscomp$polyfillTypedArrayMethod")
-                && n.get_next(ast).unwrap().is_string_lit(ast)
         }
         Token::GETPROP => {
             // Need to work correctly without CollapseProperties.
             let property_name = n.get_string_ref(ast);
-            property_name.as_units().first() == Some(&u16::from(b'p'))
+            let units = property_name.as_units();
+            matches!(units.len(), 5 | 8 | 24)
+                && units[0] == u16::from(b'p')
                 && (property_name == "polyfill"
                     || property_name == "patch"
                     || property_name == "polyfillTypedArrayMethod")
                 && n.get_first_child(ast).unwrap().is_name(ast)
                 && n.get_first_child(ast).unwrap().get_string_ref(ast) == "$jscomp"
-                && n.get_next(ast).unwrap().is_string_lit(ast)
         }
         _ => false,
     }
@@ -4135,6 +5672,7 @@ struct Continuation {
     node: NodeId,
     scope: ScopeId,
     leaf_owner: u32,
+    top_gate: u32,
 }
 
 /// Most deferred values and most variables have at most one continuation or removable.
@@ -4176,6 +5714,7 @@ impl Continuation {
             node,
             scope,
             leaf_owner: NO_LEAF,
+            top_gate: 0,
         }
     }
 }
@@ -4868,7 +6407,21 @@ impl RemoveUnusedCode {
     fn traverse_children(&mut self, compiler: &mut AbstractCompiler, n: NodeId, scope: ScopeId) {
         let mut c = n.get_first_child(compiler);
         while let Some(child) = c {
-            self.traverse_node(compiler, child, scope);
+            // Rust-only (performance divergence): skip strictly childless literal/atom leaves
+            // that have no variable, property, polyfill, or scope effects in `traverse_node`.
+            if !matches!(
+                child.get_token(compiler),
+                Token::NUMBER
+                    | Token::STRINGLIT
+                    | Token::THIS
+                    | Token::TRUE
+                    | Token::FALSE
+                    | Token::NULL
+                    | Token::EMPTY
+                    | Token::BIGINT
+            ) {
+                self.traverse_node(compiler, child, scope);
+            }
             c = child.get_next(compiler);
         }
     }
@@ -4907,6 +6460,7 @@ impl RemoveUnusedCode {
 
         let var_info = self.traverse_name_node(compiler, class_name_node, scope);
         if class_node.get_parent(compiler).unwrap().is_export(compiler) {
+            self.abort_active_leaf();
             // Cannot remove an exported class.
             self.var_info_set_is_explicitly_not_removable(compiler, var_info, |_| {
                 "exported class".to_string()
@@ -5086,7 +6640,7 @@ impl RemoveUnusedCode {
         // can also cache on the next round; on a miss, abort any outer recorder so this function
         // can record cleanly on its own.
         let can_defer = !std::mem::replace(&mut self.force_no_defer, false);
-        let mut defer_for_req_pin = false;
+        let mut defer_entry = None;
         let mut hit_marked_polyfill = false;
         let mut hit_pair: Option<(Arc<LeafFunctionSummary>, Option<Arc<ResolvedOuter>>)> = None;
         if self.can_use_leaf_cache && !self.polyfill_mask_overflow {
@@ -5228,12 +6782,29 @@ impl RemoveUnusedCode {
                     & summary.required_used_polyfills)
                     & !summary.polyfill_replay_bits)
                     == 0;
-                let req_pins_ok = req_poly_ok
-                    && summary
+                let blocking = if req_poly_ok {
+                    summary
                         .required_pinned_props
                         .iter()
-                        .all(|&prop_id| self.pinned_prop_ids[prop_id as usize]);
-                let req_outer_ok = req_pins_ok
+                        .enumerate()
+                        .find(|&(_, &prop_id)| !self.pinned_prop_ids[prop_id as usize])
+                        .map(|(i, &p)| (i as u32, p))
+                } else {
+                    None
+                };
+                let req_pins_ok = req_poly_ok && blocking.is_none();
+                let can_try_staged = can_defer
+                    && self.active_leaf == NO_LEAF
+                    && summary.staged.is_some()
+                    && *STAGED_MODE != StagedMode::Off
+                    && !*VERIFY_GUARD_CACHE
+                    && *parallel_leaf::PARALLEL_PREFILL_MODE
+                        != parallel_leaf::ParallelPrefillMode::Verify;
+                // Only check `req_non_removable_outer_satisfied` when we can actually hit or
+                // start staged replay now; when blocked on a prop without staged replay, defer
+                // directly on that prop.
+                let req_outer_only_ok = req_poly_ok
+                    && (req_pins_ok || can_try_staged)
                     && (!summary.has_req_non_removable_outer
                         || self.req_non_removable_outer_satisfied(
                             compiler,
@@ -5241,6 +6812,7 @@ impl RemoveUnusedCode {
                             resolved.as_deref(),
                             parent_scope,
                         ));
+                let req_outer_ok = req_pins_ok && req_outer_only_ok;
                 if req_outer_ok {
                     if *VERIFY_GUARD_CACHE
                         || *parallel_leaf::PARALLEL_PREFILL_MODE
@@ -5276,15 +6848,80 @@ impl RemoveUnusedCode {
                             hit_pair = Some((summary, resolved));
                         }
                     }
+                } else if can_try_staged && req_outer_only_ok {
+                    self.start_staged_replay(compiler, function, parent_scope, summary, resolved);
+                    return;
                 } else if can_defer
                     && (self.active_leaf == NO_LEAF || (*NESTED_LEAF_RECORDING && req_poly_ok))
                 {
-                    defer_for_req_pin = true;
+                    let (next_req_idx, blocking_prop) = if self.active_leaf == NO_LEAF
+                        && summary.staged.is_some()
+                        && *STAGED_MODE != StagedMode::Off
+                    {
+                        (0, None)
+                    } else if let Some((idx, prop_id)) = blocking {
+                        (idx, Some(prop_id))
+                    } else {
+                        (summary.required_pinned_props.len() as u32, None)
+                    };
+                    defer_entry = Some((summary, resolved, next_req_idx, blocking_prop));
                 }
             }
         }
         if let Some((summary, cached_resolved)) = hit_pair {
             let prev_direct_pin = std::mem::replace(&mut self.direct_pin_leaf, NO_LEAF);
+            let prev_top_gate = self.active_top_gate;
+            let mut hit_gate = prev_top_gate;
+            if let Some(top) = self.active_top_staged() {
+                if !summary.required_pinned_props.is_empty() {
+                    hit_gate =
+                        self.staged_union_prop_slice(top, hit_gate, &summary.required_pinned_props);
+                }
+                if summary.has_req_non_removable_outer
+                    && self.leaf_recorders[top as usize].staged.is_some()
+                {
+                    let top_depth = self.leaf_recorders[top as usize].fparam_depth;
+                    let scope_slot = self.replay_scope_slot(compiler, parent_scope);
+                    let chain_id = self.replay_scope_tables[scope_slot].chain_id;
+                    let resolved_hit = cached_resolved.as_ref().filter(|res| {
+                        self.resolved_outer_valid(compiler, res, parent_scope, chain_id)
+                    });
+                    if let Some(res) = resolved_hit {
+                        for &(var, _, outer_flags) in &res.vars {
+                            if (outer_flags & OUTER_REQUIRES_NON_REMOVABLE) != 0
+                                && var.get_scope(compiler).get_depth(compiler) >= top_depth
+                                && let Some(vi) = self.var_info_map.get(var)
+                                && let VarInfo::Real(real) = &self.var_infos[vi.0]
+                            {
+                                let mg = real.marked_top_gate;
+                                hit_gate = self.staged_union_gates(top, hit_gate, mg);
+                            }
+                        }
+                    } else {
+                        for &(name_node, outer_flags) in &summary.outer_vars {
+                            if (outer_flags & OUTER_REQUIRES_NON_REMOVABLE) != 0 {
+                                let var = if let Some(&(var, _)) = self.replay_scope_tables
+                                    [scope_slot]
+                                    .vars
+                                    .get(name_node.get_string_ref(&compiler.ast))
+                                {
+                                    var
+                                } else {
+                                    self.get_var_for_name_node(compiler, name_node, parent_scope)
+                                };
+                                if var.get_scope(compiler).get_depth(compiler) >= top_depth
+                                    && let Some(vi) = self.var_info_map.get(var)
+                                    && let VarInfo::Real(real) = &self.var_infos[vi.0]
+                                {
+                                    let mg = real.marked_top_gate;
+                                    hit_gate = self.staged_union_gates(top, hit_gate, mg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.active_top_gate = hit_gate;
             // Every active recorder absorbs the summary: the function lies in each one's subtree.
             // `required_pinned_props` is recorded only on the innermost active recorder and
             // propagated bottom-up in `commit_leaf_summaries` after stripping `direct_pinned_props`.
@@ -5329,6 +6966,28 @@ impl RemoveUnusedCode {
                         if !overflowed_polyfill_refs {
                             for &prop_id in &summary.pinned_props {
                                 rec.record_pinned(prop_id);
+                            }
+                            if let Some(staged) = rec.staged.as_mut() {
+                                if summary.required_used_polyfills != 0 {
+                                    staged.record_required_polyfill(
+                                        hit_gate,
+                                        summary.required_used_polyfills,
+                                    );
+                                }
+                                let mut staged_poly_ok = true;
+                                for &(ref_node, bit) in &summary.polyfill_ref_nodes {
+                                    if !staged.record_polyfill_ref(hit_gate, ref_node, bit) {
+                                        staged_poly_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !staged_poly_ok {
+                                    rec.staged = None;
+                                } else {
+                                    for &prop_id in &summary.pinned_props {
+                                        staged.record_pinned(hit_gate, prop_id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -5467,6 +7126,7 @@ impl RemoveUnusedCode {
                 self.covered.push((function, self.polyfill_infos.len()));
             }
             self.direct_pin_leaf = prev_direct_pin;
+            self.active_top_gate = prev_top_gate;
             return;
         }
         if hit_marked_polyfill {
@@ -5479,9 +7139,24 @@ impl RemoveUnusedCode {
                 r = rec.outer;
             }
         }
-        if defer_for_req_pin {
-            self.deferred_req_pin
-                .push_back((function, parent_scope, self.active_leaf));
+        if let Some((summary, resolved, next_req_idx, blocking_prop)) = defer_entry {
+            let def_id = self.deferred_fns.len() as u32;
+            self.deferred_fns.push(DeferredFn {
+                function,
+                parent_scope,
+                leaf_owner: self.active_leaf,
+                top_gate: self.active_top_gate,
+                next_req_idx,
+                summary,
+                resolved,
+                active: true,
+            });
+            self.deferred_active_count += 1;
+            if let Some(prop_id) = blocking_prop {
+                self.watch_deferred_prop(prop_id, def_id);
+            } else {
+                self.deferred_other.push(def_id);
+            }
             return;
         }
         // Rust-only (performance divergence): the recorders of the functions around this one go
@@ -5521,13 +7196,41 @@ impl RemoveUnusedCode {
         let name_node = function.get_first_child(compiler).unwrap();
         let has_name = !name_node.get_string_ref(compiler).is_empty();
         let prev_direct_pin = self.direct_pin_leaf;
+        let prev_top_gate = self.active_top_gate;
         if self.can_use_leaf_cache && !self.polyfill_mask_overflow {
             let start_stamp = compiler.syntactic_scope_cache.recorded_deep_stamp(function);
             let outer = self.live_leaf(self.active_leaf);
             let rec_idx = self.leaf_recorders.len() as u32;
+            let top_leaf = if outer == NO_LEAF {
+                rec_idx
+            } else {
+                self.leaf_recorders[outer as usize].top_leaf
+            };
+            // Rust-only (performance divergence): skip eager `StagedRecorder` tracking on Run 1
+            // (`cache_run_count == 0`, where almost every module IIFE is mutated by initial dead
+            // code removal), then record on Run 2+ for large top-level functions (`>= 12 KB`) and
+            // any deadlocked top-level function (`force_record_staged`) so stabilized IIFEs hit
+            // staged replay immediately on the following run without paying an extra deadlock run.
+            let staged = (outer == NO_LEAF
+                && self.tracks_removable_properties()
+                && match *STAGED_MODE {
+                    StagedMode::Off => false,
+                    StagedMode::On => {
+                        self.force_record_staged
+                            || (self.cache_run_count > 0
+                                && function.get_length(compiler) >= MIN_STAGED_FN_CHARS)
+                    }
+                    StagedMode::Verify => {
+                        self.force_record_staged
+                            || function.get_length(compiler) >= MIN_STAGED_FN_CHARS
+                    }
+                })
+            .then(|| Box::new(StagedRecorder::new()));
             self.leaf_recorders.push(LeafRecorder {
                 function,
                 outer,
+                top_leaf,
+                staged,
                 parent: function.get_parent(compiler),
                 has_name,
                 name_value_used: has_name
@@ -5556,6 +7259,9 @@ impl RemoveUnusedCode {
             });
             self.active_leaf = rec_idx;
             self.direct_pin_leaf = rec_idx;
+            if outer == NO_LEAF {
+                self.active_top_gate = 0;
+            }
         } else {
             self.direct_pin_leaf = NO_LEAF;
         }
@@ -5576,6 +7282,7 @@ impl RemoveUnusedCode {
         self.traverse_node(compiler, paramlist, fparam_scope);
         self.traverse_children(compiler, body, fbody_scope);
         self.direct_pin_leaf = prev_direct_pin;
+        self.active_top_gate = prev_top_gate;
         self.clear_last_outer_vars();
         self.active_leaf = self.live_leaf(outer_leaf);
 
@@ -5668,6 +7375,7 @@ impl RemoveUnusedCode {
     #[inline]
     fn pin_dense_prop_id(&mut self, prop_id: u32) {
         if self.active_leaf != NO_LEAF {
+            let top_gate = self.active_top_gate;
             let mut r = self.active_leaf;
             while r != NO_LEAF {
                 let rec = &mut self.leaf_recorders[r as usize];
@@ -5675,6 +7383,9 @@ impl RemoveUnusedCode {
                     rec.record_pinned(prop_id);
                     if r == self.direct_pin_leaf {
                         rec.record_direct_pinned(prop_id);
+                    }
+                    if let Some(staged) = rec.staged.as_mut() {
+                        staged.record_pinned(top_gate, prop_id);
                     }
                 }
                 r = rec.outer;
@@ -5685,6 +7396,7 @@ impl RemoveUnusedCode {
             return;
         }
         self.pinned_prop_ids[idx] = true;
+        self.wake_deferred_for_prop(prop_id);
         if !self.removables_by_prop_id[idx].is_empty() {
             let saved_leaf = std::mem::replace(&mut self.active_leaf, NO_LEAF);
             let rems = std::mem::take(&mut self.removables_by_prop_id[idx]);
@@ -5767,6 +7479,7 @@ impl RemoveUnusedCode {
                     property_name,
                 );
                 prop_id_known = Some(prop_id);
+                let top_gate = self.active_top_gate;
                 let mut r = self.active_leaf;
                 while r != NO_LEAF {
                     let rec = &mut self.leaf_recorders[r as usize];
@@ -5774,6 +7487,9 @@ impl RemoveUnusedCode {
                         rec.record_pinned(prop_id);
                         if r == self.direct_pin_leaf {
                             rec.record_direct_pinned(prop_id);
+                        }
+                        if let Some(staged) = rec.staged.as_mut() {
+                            staged.record_pinned(top_gate, prop_id);
                         }
                     }
                     r = rec.outer;
@@ -5787,8 +7503,10 @@ impl RemoveUnusedCode {
         if !self.pinned_prop_ids.is_empty() {
             if let Some(id) = prop_id_known {
                 self.pinned_prop_ids[id as usize] = true;
+                self.wake_deferred_for_prop(id);
             } else if let Some(idx) = cache.prop_universe.get_index_of(property_name) {
                 self.pinned_prop_ids[idx] = true;
+                self.wake_deferred_for_prop(idx as u32);
             }
         }
         if !self.removables_for_property_names.values.is_empty() {
@@ -5814,6 +7532,7 @@ impl RemoveUnusedCode {
             return;
         }
         self.pinned_prop_ids[idx] = true;
+        self.wake_deferred_for_prop(prop_id);
         if self.use_dense_props {
             if !self.removables_by_prop_id[idx].is_empty() {
                 let saved_leaf = std::mem::replace(&mut self.active_leaf, NO_LEAF);
@@ -5884,6 +7603,38 @@ impl RemoveUnusedCode {
         }
     }
 
+    #[inline]
+    fn removable_assign_var_depth(&self, removable: RemovableId) -> Option<i32> {
+        match self.removables[removable.0].kind {
+            RemovableKind::Assign {
+                var_info: Some(vi), ..
+            } => match &self.var_infos[vi.0] {
+                VarInfo::Real(real) => Some(real.scope_depth),
+                VarInfo::CanonicalUnremovable => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn check_staged_static_fn_class_gate(&mut self, removable: RemovableId) {
+        if self.remove_unused_this_properties
+            && let Some(top) = self.active_top_staged()
+            && let RemovableKind::Assign {
+                kind: Kind::NAMED_PROPERTY,
+                var_info: Some(vi),
+                ..
+            } = self.removables[removable.0].kind
+            && let VarInfo::Real(real) = &self.var_infos[vi.0]
+            && real.has_function_or_class_literal_value
+            && real.scope_depth >= self.leaf_recorders[top as usize].fparam_depth
+            && real.fn_class_top_gate != 0
+            && real.fn_class_top_gate != self.active_top_gate
+        {
+            self.leaf_recorders[top as usize].staged = None;
+        }
+    }
+
     // port: RemoveUnusedCode#considerForIndependentRemoval
     fn consider_for_independent_removal(
         &mut self,
@@ -5891,10 +7642,14 @@ impl RemoveUnusedCode {
         removable: RemovableId,
     ) {
         if !self.tracks_removable_properties() {
+            if self.active_leaf != NO_LEAF {
+                self.stamp_removable_top_gate(removable, self.active_top_gate);
+            }
             self.removable_apply_continuations(removable);
             return;
         }
         if self.removable_is_named_property(compiler, removable) {
+            self.check_staged_static_fn_class_gate(removable);
             if self.use_dense_props {
                 let packed = {
                     let property_name = Self::removable_property_name_ref(
@@ -5921,6 +7676,9 @@ impl RemoveUnusedCode {
                     }
                 };
                 if packed == PROP_EXTERN_BIT {
+                    if self.active_leaf != NO_LEAF {
+                        self.stamp_removable_top_gate(removable, self.active_top_gate);
+                    }
                     self.removable_apply_continuations(removable);
                     return;
                 }
@@ -5942,6 +7700,7 @@ impl RemoveUnusedCode {
                     }
                 };
                 if is_pinned || is_exported {
+                    let mut cont_gate = self.active_top_gate;
                     if self.active_leaf != NO_LEAF && !is_exported {
                         let is_indep = self.is_independently_removable(compiler, removable);
                         let outer_depth = if is_indep {
@@ -5954,11 +7713,15 @@ impl RemoveUnusedCode {
                             if !rec.aborted {
                                 rec.record_required_pinned(packed);
                             }
+                            if let Some(top) = self.active_top_staged() {
+                                cont_gate = self.staged_union_prop(top, cont_gate, packed);
+                            }
                         } else if let Some(depth) = outer_depth {
                             let active_rec = &mut self.leaf_recorders[self.active_leaf as usize];
                             if !active_rec.aborted && depth < active_rec.fparam_depth {
                                 active_rec.record_required_pinned(packed);
                             }
+                            let top_gate = self.active_top_gate;
                             let mut r = self.active_leaf;
                             while r != NO_LEAF {
                                 let rec = &mut self.leaf_recorders[r as usize];
@@ -5967,22 +7730,40 @@ impl RemoveUnusedCode {
                                     if r == self.direct_pin_leaf {
                                         rec.record_direct_pinned(packed);
                                     }
+                                    if let Some(staged) = rec.staged.as_mut() {
+                                        staged.record_pinned(top_gate, packed);
+                                    }
                                 }
                                 r = rec.outer;
                             }
+                            if let Some(top) = self.active_top_staged()
+                                && depth < self.leaf_recorders[top as usize].fparam_depth
+                            {
+                                cont_gate = self.staged_union_prop(top, top_gate, packed);
+                            }
                         } else {
+                            let assign_depth = self.removable_assign_var_depth(removable);
+                            let top_gate = self.active_top_gate;
                             let mut r = self.active_leaf;
                             while r != NO_LEAF {
                                 let rec = &mut self.leaf_recorders[r as usize];
                                 if !rec.aborted {
                                     rec.record_pinned(packed);
-                                    if r == self.direct_pin_leaf {
+                                    if r == self.direct_pin_leaf
+                                        && assign_depth.is_none_or(|d| d >= rec.fparam_depth)
+                                    {
                                         rec.record_direct_pinned(packed);
+                                    }
+                                    if let Some(staged) = rec.staged.as_mut() {
+                                        staged.record_pinned(top_gate, packed);
                                     }
                                 }
                                 r = rec.outer;
                             }
                         }
+                    }
+                    if self.active_leaf != NO_LEAF {
+                        self.stamp_removable_top_gate(removable, cont_gate);
                     }
                     self.removable_apply_continuations(removable);
                 } else if self.is_independently_removable(compiler, removable) {
@@ -5991,6 +7772,12 @@ impl RemoveUnusedCode {
                         if !rec.aborted {
                             rec.record_required_pinned(packed);
                         }
+                        let cont_gate = if let Some(top) = self.active_top_staged() {
+                            self.staged_union_prop(top, self.active_top_gate, packed)
+                        } else {
+                            self.active_top_gate
+                        };
+                        self.stamp_removable_top_gate(removable, cont_gate);
                     }
                     if self.removables_by_prop_id[idx].is_empty() {
                         self.unpinned_prop_order.push(packed);
@@ -6007,6 +7794,13 @@ impl RemoveUnusedCode {
                         if !rec.aborted && depth < rec.fparam_depth {
                             rec.record_required_pinned(packed);
                         }
+                        let mut cont_gate = self.active_top_gate;
+                        if let Some(top) = self.active_top_staged()
+                            && depth < self.leaf_recorders[top as usize].fparam_depth
+                        {
+                            cont_gate = self.staged_union_prop(top, cont_gate, packed);
+                        }
+                        self.stamp_removable_top_gate(removable, cont_gate);
                         self.removable_apply_continuations(removable);
                         let saved_leaf = self.active_leaf;
                         let mut r = self.active_leaf;
@@ -6020,8 +7814,21 @@ impl RemoveUnusedCode {
                         self.pin_dense_prop_id(packed);
                         self.active_leaf = saved_leaf;
                     } else {
+                        if self.active_leaf != NO_LEAF {
+                            self.stamp_removable_top_gate(removable, self.active_top_gate);
+                        }
                         self.removable_apply_continuations(removable);
+                        let suppress_direct = self.direct_pin_leaf != NO_LEAF
+                            && self.removable_assign_var_depth(removable).is_some_and(|d| {
+                                d < self.leaf_recorders[self.direct_pin_leaf as usize].fparam_depth
+                            });
+                        let saved_direct = if suppress_direct {
+                            std::mem::replace(&mut self.direct_pin_leaf, NO_LEAF)
+                        } else {
+                            self.direct_pin_leaf
+                        };
                         self.pin_dense_prop_id(packed);
+                        self.direct_pin_leaf = saved_direct;
                     }
                 }
                 return;
@@ -6039,6 +7846,7 @@ impl RemoveUnusedCode {
             };
 
             if is_pinned || is_extern || is_exported {
+                let mut cont_gate = self.active_top_gate;
                 // Referenced or exported, so not removable.
                 if self.active_leaf != NO_LEAF && !is_extern && !is_exported {
                     let is_indep = self.is_independently_removable(compiler, removable);
@@ -6063,11 +7871,15 @@ impl RemoveUnusedCode {
                         if !rec.aborted {
                             rec.record_required_pinned(prop_id);
                         }
+                        if let Some(top) = self.active_top_staged() {
+                            cont_gate = self.staged_union_prop(top, cont_gate, prop_id);
+                        }
                     } else if let Some(depth) = outer_depth {
                         let active_rec = &mut self.leaf_recorders[self.active_leaf as usize];
                         if !active_rec.aborted && depth < active_rec.fparam_depth {
                             active_rec.record_required_pinned(prop_id);
                         }
+                        let top_gate = self.active_top_gate;
                         let mut r = self.active_leaf;
                         while r != NO_LEAF {
                             let rec = &mut self.leaf_recorders[r as usize];
@@ -6076,22 +7888,40 @@ impl RemoveUnusedCode {
                                 if r == self.direct_pin_leaf {
                                     rec.record_direct_pinned(prop_id);
                                 }
+                                if let Some(staged) = rec.staged.as_mut() {
+                                    staged.record_pinned(top_gate, prop_id);
+                                }
                             }
                             r = rec.outer;
                         }
+                        if let Some(top) = self.active_top_staged()
+                            && depth < self.leaf_recorders[top as usize].fparam_depth
+                        {
+                            cont_gate = self.staged_union_prop(top, top_gate, prop_id);
+                        }
                     } else {
+                        let assign_depth = self.removable_assign_var_depth(removable);
+                        let top_gate = self.active_top_gate;
                         let mut r = self.active_leaf;
                         while r != NO_LEAF {
                             let rec = &mut self.leaf_recorders[r as usize];
                             if !rec.aborted {
                                 rec.record_pinned(prop_id);
-                                if r == self.direct_pin_leaf {
+                                if r == self.direct_pin_leaf
+                                    && assign_depth.is_none_or(|d| d >= rec.fparam_depth)
+                                {
                                     rec.record_direct_pinned(prop_id);
+                                }
+                                if let Some(staged) = rec.staged.as_mut() {
+                                    staged.record_pinned(top_gate, prop_id);
                                 }
                             }
                             r = rec.outer;
                         }
                     }
+                }
+                if self.active_leaf != NO_LEAF {
+                    self.stamp_removable_top_gate(removable, cont_gate);
                 }
                 self.removable_apply_continuations(removable);
             } else if self.is_independently_removable(compiler, removable) {
@@ -6114,6 +7944,12 @@ impl RemoveUnusedCode {
                     if !rec.aborted {
                         rec.record_required_pinned(prop_id);
                     }
+                    let cont_gate = if let Some(top) = self.active_top_staged() {
+                        self.staged_union_prop(top, self.active_top_gate, prop_id)
+                    } else {
+                        self.active_top_gate
+                    };
+                    self.stamp_removable_top_gate(removable, cont_gate);
                 }
                 // Store for possible removal later.
                 self.removables_for_property_names
@@ -6136,6 +7972,13 @@ impl RemoveUnusedCode {
                     if !rec.aborted && depth < rec.fparam_depth {
                         rec.record_required_pinned(prop_id);
                     }
+                    let mut cont_gate = self.active_top_gate;
+                    if let Some(top) = self.active_top_staged()
+                        && depth < self.leaf_recorders[top as usize].fparam_depth
+                    {
+                        cont_gate = self.staged_union_prop(top, cont_gate, prop_id);
+                    }
+                    self.stamp_removable_top_gate(removable, cont_gate);
                     self.removable_apply_continuations(removable);
                     let saved_leaf = self.active_leaf;
                     let mut r = self.active_leaf;
@@ -6149,13 +7992,29 @@ impl RemoveUnusedCode {
                     self.mark_property_name_as_pinned(compiler, &property_name);
                     self.active_leaf = saved_leaf;
                 } else {
+                    if self.active_leaf != NO_LEAF {
+                        self.stamp_removable_top_gate(removable, self.active_top_gate);
+                    }
                     self.removable_apply_continuations(removable);
+                    let suppress_direct = self.direct_pin_leaf != NO_LEAF
+                        && self.removable_assign_var_depth(removable).is_some_and(|d| {
+                            d < self.leaf_recorders[self.direct_pin_leaf as usize].fparam_depth
+                        });
+                    let saved_direct = if suppress_direct {
+                        std::mem::replace(&mut self.direct_pin_leaf, NO_LEAF)
+                    } else {
+                        self.direct_pin_leaf
+                    };
                     // This assignment counts as a reference, since we won't be removing it.
                     // This is necessary in order to preserve getters and setters for the property.
                     self.mark_property_name_as_pinned(compiler, &property_name);
+                    self.direct_pin_leaf = saved_direct;
                 }
             }
         } else {
+            if self.active_leaf != NO_LEAF {
+                self.stamp_removable_top_gate(removable, self.active_top_gate);
+            }
             self.removable_apply_continuations(removable);
         }
     }
@@ -6808,6 +8667,7 @@ struct Removable {
     is_this_dot_property_reference: bool,
 
     is_removed: bool,
+    created_top_gate: u32,
 
     kind: RemovableKind,
 }
@@ -6822,6 +8682,7 @@ impl Removable {
             is_this_dot_property_reference: builder.is_this_dot_property_reference,
             target_node,
             is_removed: false,
+            created_top_gate: 0,
             kind,
         }
     }
@@ -6830,12 +8691,17 @@ impl Removable {
 impl RemoveUnusedCode {
     fn new_removable(&mut self, mut removable: Removable) -> RemovableId {
         if self.active_leaf != NO_LEAF {
+            removable.created_top_gate = self.active_top_gate;
             match &mut removable.continuations {
                 Pending::Empty => {}
-                Pending::One(c) => c.leaf_owner = self.active_leaf,
+                Pending::One(c) => {
+                    c.leaf_owner = self.active_leaf;
+                    c.top_gate = self.active_top_gate;
+                }
                 Pending::Many(cs) => {
                     for c in cs {
                         c.leaf_owner = self.active_leaf;
+                        c.top_gate = self.active_top_gate;
                     }
                 }
             }
@@ -8359,6 +10225,13 @@ struct RealVarInfo {
     // At least one assignment to the variable is a function or class literal.
     has_function_or_class_literal_value: bool,
     requires_local_literal_value_for_removal: bool,
+    /// Rust-only (performance divergence): property gate indices in the enclosing top-level
+    /// [`StagedRecorder`] when this local variable transitioned to non-removable / non-local /
+    /// requires-local-literal.
+    marked_top_gate: u32,
+    non_local_top_gate: u32,
+    req_local_top_gate: u32,
+    fn_class_top_gate: u32,
 }
 
 impl RealVarInfo {
@@ -8373,6 +10246,10 @@ impl RealVarInfo {
             has_non_local_or_non_literal_value: false,
             has_function_or_class_literal_value: false,
             requires_local_literal_value_for_removal: false,
+            marked_top_gate: 0,
+            non_local_top_gate: 0,
+            req_local_top_gate: 0,
+            fn_class_top_gate: 0,
         }
     }
 }
@@ -8577,6 +10454,7 @@ impl RemoveUnusedCode {
         var_info: VarInfoId,
         removable: RemovableId,
     ) {
+        let scope_depth = self.real_var_info(var_info).scope_depth;
         if self.removable_is_variable_assignment(compiler, removable) {
             // class name {}
             // function name {}
@@ -8591,25 +10469,45 @@ impl RemoveUnusedCode {
                 if let Some(local_value) = local_value
                     && (local_value.is_function(compiler) || local_value.is_class(compiler))
                 {
-                    self.real_var_info(var_info)
-                        .has_function_or_class_literal_value = true;
+                    let top_gate = self.active_top_gate;
+                    let is_local_staged = self.active_top_staged_if_local(scope_depth).is_some();
+                    let real = self.real_var_info(var_info);
+                    if !real.has_function_or_class_literal_value && is_local_staged {
+                        real.fn_class_top_gate = top_gate;
+                    }
+                    real.has_function_or_class_literal_value = true;
                 }
             } else {
-                self.real_var_info(var_info)
-                    .has_non_local_or_non_literal_value = true;
+                let top_gate = self.active_top_gate;
+                let is_local_staged = self.active_top_staged_if_local(scope_depth).is_some();
+                let real = self.real_var_info(var_info);
+                if !real.has_non_local_or_non_literal_value && is_local_staged {
+                    real.non_local_top_gate = top_gate;
+                }
+                real.has_non_local_or_non_literal_value = true;
             }
         } else if self.removable_is_prototype_assignment(compiler, removable)
             && !self.removable_is_assigned_value_local(compiler, removable)
         {
             // `name.prototype = someNonLocalValue;`
-            self.real_var_info(var_info)
-                .has_non_local_or_non_literal_value = true;
+            let top_gate = self.active_top_gate;
+            let is_local_staged = self.active_top_staged_if_local(scope_depth).is_some();
+            let real = self.real_var_info(var_info);
+            if !real.has_non_local_or_non_literal_value && is_local_staged {
+                real.non_local_top_gate = top_gate;
+            }
+            real.has_non_local_or_non_literal_value = true;
         }
         if self.removable_prevents_removal_of_variable_with_non_local_value_or_prototype(
             compiler, removable,
         ) {
-            self.real_var_info(var_info)
-                .requires_local_literal_value_for_removal = true;
+            let top_gate = self.active_top_gate;
+            let is_local_staged = self.active_top_staged_if_local(scope_depth).is_some();
+            let real = self.real_var_info(var_info);
+            if !real.requires_local_literal_value_for_removal && is_local_staged {
+                real.req_local_top_gate = top_gate;
+            }
+            real.requires_local_literal_value_for_removal = true;
         }
         let trigger_not_removable = {
             let real = self.real_var_info(var_info);
@@ -8618,14 +10516,31 @@ impl RemoveUnusedCode {
                 && real.requires_local_literal_value_for_removal
         };
         if trigger_not_removable {
+            let prev_top_gate = self.active_top_gate;
+            if let Some(top) = self.active_top_staged_if_local(scope_depth) {
+                let (nl_g, rl_g) = {
+                    let real = self.real_var_info(var_info);
+                    (real.non_local_top_gate, real.req_local_top_gate)
+                };
+                self.active_top_gate = self.staged_union_gates(top, nl_g, rl_g);
+            }
             self.var_info_set_is_explicitly_not_removable(compiler, var_info, |_| {
                 "hasNonLocalOrNonLiteralValue && requiresLocalLiteralValueForRemoval".to_string()
             });
+            self.active_top_gate = prev_top_gate;
         }
 
         if self.real_var_info(var_info).is_entirely_removable {
             // Store for possible removal later.
             self.real_var_info(var_info).removables.push(removable);
+        } else if let Some(top) = self.active_top_staged_if_local(scope_depth) {
+            let prev_top_gate = self.active_top_gate;
+            let created_gate = self.removables[removable.0].created_top_gate;
+            let marked_gate = self.real_var_info(var_info).marked_top_gate;
+            let g1 = self.staged_union_gates(top, prev_top_gate, created_gate);
+            self.active_top_gate = self.staged_union_gates(top, g1, marked_gate);
+            self.consider_for_independent_removal(compiler, removable);
+            self.active_top_gate = prev_top_gate;
         } else {
             self.consider_for_independent_removal(compiler, removable);
         }
@@ -8663,6 +10578,7 @@ impl RemoveUnusedCode {
                 VarInfo::CanonicalUnremovable => None,
                 VarInfo::Real(real) => Some((real.scope_depth, real.var_id)),
             };
+            let top_gate = self.active_top_gate;
             let mut r = self.active_leaf;
             while r != NO_LEAF {
                 let outer = self.leaf_recorders[r as usize].outer;
@@ -8674,11 +10590,21 @@ impl RemoveUnusedCode {
                                 && let Some(entry) = rec.outer_var_entry(v)
                             {
                                 entry.2 |= OUTER_MARK_NOT_REMOVABLE;
+                                if let Some(staged) = rec.staged.as_mut() {
+                                    staged.record_outer_var(top_gate, v, OUTER_MARK_NOT_REMOVABLE);
+                                }
                             }
                         }
                         Some((depth, var_id)) if depth < rec.fparam_depth => {
                             if let Some(entry) = rec.outer_var_entry(var_id) {
                                 entry.2 |= OUTER_MARK_NOT_REMOVABLE;
+                                if let Some(staged) = rec.staged.as_mut() {
+                                    staged.record_outer_var(
+                                        top_gate,
+                                        var_id,
+                                        OUTER_MARK_NOT_REMOVABLE,
+                                    );
+                                }
                             } else {
                                 self.abort_single_recorder(r);
                             }
@@ -8700,6 +10626,7 @@ impl RemoveUnusedCode {
             VarInfo::Real(real) => {
                 if real.is_entirely_removable {
                     real.is_entirely_removable = false;
+                    let real_scope_depth = real.scope_depth;
                     let var_name = real.var_name.clone();
                     let removables = std::mem::take(&mut real.removables);
                     let ast: &Ast = compiler;
@@ -8712,6 +10639,7 @@ impl RemoveUnusedCode {
                         format!("{var_name}: {reason}")
                     });
                     let saved_leaf = self.active_leaf;
+                    let saved_top_gate = self.active_top_gate;
                     if let Some(depth) = suspend_depth {
                         let mut r = self.active_leaf;
                         while r != NO_LEAF
@@ -8722,10 +10650,25 @@ impl RemoveUnusedCode {
                         }
                         self.active_leaf = r;
                     }
-                    for &r in removables.as_slice() {
-                        self.consider_for_independent_removal(compiler, r);
+                    if let Some(top) = self.active_top_staged_if_local(real_scope_depth) {
+                        let mark_gate = self.active_top_gate;
+                        self.real_var_info(var_info).marked_top_gate = mark_gate;
+                        for &r in removables.as_slice() {
+                            let created_gate = self.removables[r.0].created_top_gate;
+                            self.active_top_gate =
+                                self.staged_union_gates(top, mark_gate, created_gate);
+                            self.consider_for_independent_removal(compiler, r);
+                        }
+                    } else {
+                        if self.active_leaf == NO_LEAF {
+                            self.active_top_gate = 0;
+                        }
+                        for &r in removables.as_slice() {
+                            self.consider_for_independent_removal(compiler, r);
+                        }
                     }
                     self.active_leaf = self.live_leaf(saved_leaf);
+                    self.active_top_gate = saved_top_gate;
                 }
             }
         }
@@ -8735,19 +10678,22 @@ impl RemoveUnusedCode {
     /// escapes to another scope) and / or non-literal.
     // port: RemoveUnusedCode.VarInfo#setHasNonLocalOrNonLiteralValue
     fn var_info_set_has_non_local_or_non_literal_value(&mut self, var_info: VarInfoId) {
-        match &mut self.var_infos[var_info.0] {
+        let (was_non_local, depth) = match &mut self.var_infos[var_info.0] {
             // port: RemoveUnusedCode.CanonicalUnremovableVarInfo#setHasNonLocalOrNonLiteralValue
-            VarInfo::CanonicalUnremovable => {
-                // nothing to do
-            }
+            VarInfo::CanonicalUnremovable => return,
             // port: RemoveUnusedCode.RealVarInfo#setHasNonLocalOrNonLiteralValue
             VarInfo::Real(real) => {
+                let prev = real.has_non_local_or_non_literal_value;
                 real.has_non_local_or_non_literal_value = true;
-                let depth = real.scope_depth;
-                if self.active_leaf != NO_LEAF {
-                    self.abort_leaves_inside(depth);
-                }
+                (prev, real.scope_depth)
             }
+        };
+        if !was_non_local && self.active_top_staged_if_local(depth).is_some() {
+            let top_gate = self.active_top_gate;
+            self.real_var_info(var_info).non_local_top_gate = top_gate;
+        }
+        if self.active_leaf != NO_LEAF {
+            self.abort_leaves_inside(depth);
         }
     }
 

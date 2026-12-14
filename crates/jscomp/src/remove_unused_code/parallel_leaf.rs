@@ -35,7 +35,7 @@
 use super::{
     CleanRun, FLAG_CHECK_LOCAL_VALUE, LeafFunctionSummary, MAX_FLAG_CHECKS, MAX_LEAF_OUTER_VARS,
     MAX_LEAF_POLYFILL_REFS, NESTED_LEAF_RECORDING, OUTER_MARK_NOT_REMOVABLE,
-    OUTER_REQUIRES_NON_REMOVABLE, PROP_EXTERN_BIT, RemoveUnusedCode, SummarySlot,
+    OUTER_REQUIRES_NON_REMOVABLE, PROP_EXTERN_BIT, PROTOTYPE_JS_STR, RemoveUnusedCode, SummarySlot,
     expr_reads_call_flags, expr_reads_new_flags, is_assignment_to_prototype, is_dot_prototype,
     is_jscomp_polyfill, is_name_dot_prototype, is_object_define_properties_second_argument,
     maybe_unwrap_qname_or_default_value_node,
@@ -46,7 +46,7 @@ use crate::{
     ast_analyzer::{AstAnalyzer, TypedAstAnalyzerContext},
     coding_convention::CodingConvention,
     node_util::NodeUtil,
-    parallel_parse::{parallel_thread_count, run_scoped_indexed},
+    parallel_parse::parallel_thread_count,
     syntactic_scope_cache::{DeepFunctionStamp, SyntacticScopeCache},
 };
 use closure_rhino::{
@@ -60,9 +60,91 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+
+/// Rust-only (performance divergence): tokens that are strictly childless leaf literals/atoms
+/// with no variable, property, polyfill, or scope effects in `RemoveUnusedCode`.
+#[inline]
+fn is_noop_leaf_token(tok: Token) -> bool {
+    matches!(
+        tok,
+        Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::BIGINT
+    )
+}
+
+/// Rust-only (performance divergence): parallel work-stealing helper that allocates ONE mutable
+/// worker state per thread (preserving warm `prop_cache` and deduplicated `new_props` across all
+/// work units on that thread) instead of constructing fresh scratch tables per work unit.
+fn run_scoped_with_state<T: Sync, S, R: Send>(
+    thread_name: &str,
+    threads: usize,
+    items: &[T],
+    init_state: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &T) + Sync,
+    finish: impl Fn(S) -> R + Sync,
+) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = threads.min(items.len()).max(1);
+    if worker_count < 2 {
+        let mut state = init_state();
+        for (idx, item) in items.iter().enumerate() {
+            work(&mut state, idx, item);
+        }
+        return vec![finish(state)];
+    }
+    let next = AtomicUsize::new(0);
+    let init_ref = &init_state;
+    let work_ref = &work;
+    let finish_ref = &finish;
+    std::thread::scope(|scope| {
+        let spawn_count = worker_count - 1;
+        let mut handles = Vec::with_capacity(spawn_count);
+        for _ in 0..spawn_count {
+            let next = &next;
+            let handle = std::thread::Builder::new()
+                .name(thread_name.into())
+                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
+                .spawn_scoped(scope, move || {
+                    let mut state = init_ref();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        work_ref(&mut state, idx, item);
+                    }
+                    finish_ref(state)
+                })
+                .expect("spawn scoped worker");
+            handles.push(handle);
+        }
+        let mut caller_state = init_ref();
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            work_ref(&mut caller_state, idx, item);
+        }
+        let mut results = Vec::with_capacity(worker_count);
+        results.push(finish_ref(caller_state));
+        for handle in handles {
+            results.push(handle.join().expect("scoped worker panicked"));
+        }
+        results
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParallelPrefillMode {
@@ -260,6 +342,7 @@ struct SharedCtx<'a> {
     remove_unused_this_properties: bool,
     remove_unused_polyfills: bool,
     assume_getters_are_pure: bool,
+    has_let_const: bool,
 }
 
 struct PrecomputedLeaf {
@@ -334,6 +417,9 @@ const MAX_LEAF_CHARS: i32 = 64_000;
 
 struct LocalScope<'a> {
     parent: Option<usize>,
+    /// 64-bit Bloom mask over `hash & 63` of declared local names in this scope, rejecting
+    /// outer-variable references in a single bitwise AND without scanning `vars` or probing `map`.
+    hash_mask: u64,
     /// Compact 16-byte `(hash, local_idx, name)` tuples (4 per cache line): comparing inline
     /// `hash` first avoids dereferencing cold AST node `JsString` pointers on non-matching locals.
     vars: Vec<(u32, u32, &'a JsString)>,
@@ -346,6 +432,7 @@ impl<'a> LocalScope<'a> {
     fn new(parent: Option<usize>) -> Self {
         Self {
             parent,
+            hash_mask: 0,
             vars: Vec::new(),
             map: None,
             use_map: false,
@@ -355,6 +442,7 @@ impl<'a> LocalScope<'a> {
     #[inline]
     fn reset(&mut self, parent: Option<usize>) {
         self.parent = parent;
+        self.hash_mask = 0;
         self.vars.clear();
         if self.use_map {
             self.use_map = false;
@@ -366,6 +454,9 @@ impl<'a> LocalScope<'a> {
 
     #[inline]
     fn get(&self, name: &JsString, hash: u32) -> Option<usize> {
+        if (self.hash_mask & (1u64 << (hash & 63))) == 0 {
+            return None;
+        }
         if self.use_map {
             return self.map.as_ref().unwrap().get(name).copied();
         }
@@ -384,6 +475,7 @@ impl<'a> LocalScope<'a> {
 
     #[inline]
     fn insert(&mut self, name: &'a JsString, hash: u32, idx: usize) {
+        self.hash_mask |= 1u64 << (hash & 63);
         if self.use_map {
             self.map.as_mut().unwrap().insert(name, idx);
             self.vars.push((hash, idx as u32, name));
@@ -404,6 +496,10 @@ impl<'a> LocalScope<'a> {
 /// allocations across thousands of functions in a batch.
 struct LeafSimScratch<'a> {
     locals: Vec<LocalVar>,
+    /// Number of leading entries in `locals` (`0..param_count`) that are function parameters.
+    param_count: usize,
+    /// `scopes[0]` merges parameters and body `var`/hoisted-`function` declarations into one flat
+    /// scope so `resolve_local` checks a single scope in the 99% common case.
     scopes: Vec<LocalScope<'a>>,
     block_scopes: LookupMap<NodeId, usize>,
     outer_vars: Vec<(u32, &'a JsString, NodeId, u8)>,
@@ -413,10 +509,10 @@ struct LeafSimScratch<'a> {
     flag_checks: Vec<(NodeId, u8)>,
     polyfill_ref_nodes: Vec<(NodeId, u128)>,
     scan: Vec<(NodeId, usize)>,
-    /// Batch-local cache mapping property name -> `prop_universe` / `NEW_PROP_BIT` ID (with
+    /// Worker-local cache mapping property name -> `prop_universe` / `NEW_PROP_BIT` ID (with
     /// optional `PROP_EXPORTED_*` bits), or `u32::MAX` for extern properties. Safe for `'a`
-    /// (`&'a Ast` is immutable) and turns repeat `GETPROP` / `this.prop` lookups across a batch
-    /// into a single `JsString` hash+ptr-eq hit. Cleared only between `PrecomputedBatch`es.
+    /// (`&'a Ast` is immutable) and turns repeat `GETPROP` / `this.prop` lookups across all work
+    /// units processed by a worker thread into a single `JsString` hash+ptr-eq hit.
     prop_cache: LookupMap<&'a JsString, u32>,
 }
 
@@ -424,7 +520,8 @@ impl<'a> Default for LeafSimScratch<'a> {
     fn default() -> Self {
         Self {
             locals: Vec::with_capacity(16),
-            scopes: vec![LocalScope::new(None), LocalScope::new(Some(0))],
+            param_count: 0,
+            scopes: vec![LocalScope::new(None)],
             block_scopes: LookupMap::default(),
             outer_vars: Vec::with_capacity(16),
             pinned_props: PinnedIdSet::default(),
@@ -442,14 +539,12 @@ impl<'a> LeafSimScratch<'a> {
     #[inline]
     fn reset_for_function(&mut self) {
         self.locals.clear();
-        if self.scopes.len() < 2 {
-            self.scopes.clear();
+        self.param_count = 0;
+        if self.scopes.is_empty() {
             self.scopes.push(LocalScope::new(None));
-            self.scopes.push(LocalScope::new(Some(0)));
         } else {
-            self.scopes.truncate(2);
+            self.scopes.truncate(1);
             self.scopes[0].reset(None);
-            self.scopes[1].reset(Some(0));
         }
         self.block_scopes.clear();
         self.outer_vars.clear();
@@ -481,11 +576,13 @@ fn commit_precomputed_batches(
     compiler: &mut AbstractCompiler,
     flags: u16,
     valid_epoch: u32,
-    mut ordered: Vec<(usize, PrecomputedBatch)>,
+    batches: Vec<PrecomputedBatch>,
 ) {
-    ordered.sort_unstable_by_key(|(idx, _)| *idx);
     let mut remapped: Vec<u32> = Vec::new();
-    for (_, batch) in ordered {
+    for batch in batches {
+        if batch.leaves.is_empty() {
+            continue;
+        }
         remapped.clear();
         if !batch.new_props.is_empty() {
             remapped.reserve(batch.new_props.len());
@@ -523,6 +620,7 @@ fn commit_precomputed_batches(
                 outer_vars: leaf.outer_vars,
                 pinned_props,
                 required_pinned_props,
+                staged: None,
             });
             compiler
                 .remove_unused_code_cache
@@ -851,6 +949,8 @@ impl RemoveUnusedCode {
             }
         }
 
+        let has_let_const =
+            compiler.ast.has_seen_token(Token::LET) || compiler.ast.has_seen_token(Token::CONST);
         if let Some((waves, _)) = changed_waves {
             let saw_nested_polyfill = AtomicBool::new(false);
             let discovered_polyfills: std::sync::Mutex<Vec<JsString>> =
@@ -869,20 +969,26 @@ impl RemoveUnusedCode {
                 };
                 let threads = if mode == ParallelPrefillMode::Verify {
                     parallel_thread_count(fns.len(), 1, 8).max(1)
-                } else if fns.len() < 64 && (fns.len() < 16 || wave_chars < 64_000) {
+                } else if fns.len() < 16 || wave_chars < 64_000 {
                     1
                 } else {
-                    parallel_thread_count(fns.len(), 16, 8).max(1)
+                    crate::parallel_parse::parallel_thread_count_for_chars(
+                        fns.len(),
+                        16,
+                        wave_chars,
+                        64_000,
+                        8,
+                    )
                 };
-                // Group changed functions into small chunks so each batch deduplicates brand-new
-                // property names locally (and already-interned props use zero-clone u32 IDs).
+                // Group changed functions into small work-stealing chunks while keeping one
+                // persistent `LeafSimScratch` + `new_props` table per worker thread.
                 let chunk_size = if threads <= 1 {
                     fns.len()
                 } else {
                     (fns.len() / (threads * 4)).clamp(4, 64)
                 };
                 let chunks: Vec<&[(NodeId, DeepFunctionStamp)]> = fns.chunks(chunk_size).collect();
-                let ordered: Vec<(usize, PrecomputedBatch)> = {
+                let batches: Vec<PrecomputedBatch> = {
                     let ctx = SharedCtx {
                         ast: &compiler.ast,
                         ast_analyzer: &self.ast_analyzer,
@@ -908,73 +1014,41 @@ impl RemoveUnusedCode {
                         remove_unused_this_properties: self.remove_unused_this_properties,
                         remove_unused_polyfills: self.remove_unused_polyfills,
                         assume_getters_are_pure: self.assume_getters_are_pure,
+                        has_let_const,
                     };
                     let scope_cache = &compiler.syntactic_scope_cache;
-                    if threads <= 1 {
-                        let empty_local: Vec<PrecomputedLeaf> = Vec::new();
-                        let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
-                        let mut leaves = Vec::new();
-                        let mut new_props = IndexSet::default();
-                        let mut scratch = LeafSimScratch::default();
-                        for &(f, st) in &fns {
-                            if let Some(leaf) = summarize_leaf(
-                                &ctx,
-                                scope_cache,
-                                &empty_local,
-                                &empty_map,
-                                &mut new_props,
-                                &mut scratch,
-                                f,
-                                st,
-                                &saw_nested_polyfill,
-                                Some(&discovered_polyfills),
-                            ) {
-                                leaves.push(leaf);
-                            }
-                        }
-                        if leaves.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![(0, PrecomputedBatch { leaves, new_props })]
-                        }
-                    } else {
-                        let batches =
-                            run_scoped_indexed("closure-ruc-leaf", threads, &chunks, |_, chunk| {
-                                let empty_local: Vec<PrecomputedLeaf> = Vec::new();
-                                let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
-                                let mut leaves = Vec::new();
-                                let mut new_props = IndexSet::default();
-                                let mut scratch = LeafSimScratch::default();
-                                for &(f, st) in *chunk {
-                                    if let Some(leaf) = summarize_leaf(
-                                        &ctx,
-                                        scope_cache,
-                                        &empty_local,
-                                        &empty_map,
-                                        &mut new_props,
-                                        &mut scratch,
-                                        f,
-                                        st,
-                                        &saw_nested_polyfill,
-                                        Some(&discovered_polyfills),
-                                    ) {
-                                        leaves.push(leaf);
-                                    }
+                    let empty_local: Vec<PrecomputedLeaf> = Vec::new();
+                    let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
+                    run_scoped_with_state(
+                        "closure-ruc-leaf",
+                        threads,
+                        &chunks,
+                        || (Vec::new(), IndexSet::default(), LeafSimScratch::default()),
+                        |(leaves, new_props, scratch), _, chunk| {
+                            for &(f, st) in *chunk {
+                                if let Some(leaf) = summarize_leaf(
+                                    &ctx,
+                                    scope_cache,
+                                    &empty_local,
+                                    &empty_map,
+                                    new_props,
+                                    scratch,
+                                    f,
+                                    st,
+                                    &saw_nested_polyfill,
+                                    Some(&discovered_polyfills),
+                                ) {
+                                    leaves.push(leaf);
                                 }
-                                (!leaves.is_empty())
-                                    .then_some(PrecomputedBatch { leaves, new_props })
-                            });
-                        let mut out = Vec::new();
-                        for batch in batches {
-                            out.extend(batch);
-                        }
-                        out
-                    }
+                            }
+                        },
+                        |(leaves, new_props, _)| PrecomputedBatch { leaves, new_props },
+                    )
                 };
                 if saw_nested_polyfill.load(Ordering::Relaxed) {
                     return;
                 }
-                commit_precomputed_batches(compiler, flags, valid_epoch, ordered);
+                commit_precomputed_batches(compiler, flags, valid_epoch, batches);
             }
         } else {
             // Full run (Run 1 or flags/environment reset): partition scripts/statements/sub-IIFE
@@ -1025,7 +1099,7 @@ impl RemoveUnusedCode {
 
             // Allow one retry if workers discover nested `$jscomp.polyfill(...)` keys that were
             // not direct top-level statements: add those keys to `polyfill_universe` and re-scan.
-            let mut ordered: Option<Vec<(usize, PrecomputedBatch)>> = None;
+            let mut completed_batches: Option<Vec<PrecomputedBatch>> = None;
             for attempt in 0..2 {
                 let saw_nested_polyfill = AtomicBool::new(false);
                 let discovered_polyfills: std::sync::Mutex<Vec<JsString>> =
@@ -1056,25 +1130,34 @@ impl RemoveUnusedCode {
                         remove_unused_this_properties: self.remove_unused_this_properties,
                         remove_unused_polyfills: self.remove_unused_polyfills,
                         assume_getters_are_pure: self.assume_getters_are_pure,
+                        has_let_const,
                     };
                     let scope_cache = &compiler.syntactic_scope_cache;
-                    run_scoped_indexed("closure-ruc-leaf", threads, &work_units, |_, &unit| {
-                        let batch = summarize_work_unit(
-                            &ctx,
-                            scope_cache,
-                            unit,
-                            &saw_nested_polyfill,
-                            &discovered_polyfills,
-                        );
-                        (!batch.leaves.is_empty()).then_some(batch)
-                    })
+                    run_scoped_with_state(
+                        "closure-ruc-leaf",
+                        threads,
+                        &work_units,
+                        WorkUnitWorkerState::default,
+                        |state, _, &unit| {
+                            if !saw_nested_polyfill.load(Ordering::Relaxed) {
+                                summarize_work_unit_into(
+                                    &ctx,
+                                    scope_cache,
+                                    unit,
+                                    state,
+                                    &saw_nested_polyfill,
+                                    &discovered_polyfills,
+                                );
+                            }
+                        },
+                        |state| PrecomputedBatch {
+                            leaves: state.leaves,
+                            new_props: state.new_props,
+                        },
+                    )
                 };
                 if !saw_nested_polyfill.load(Ordering::Relaxed) {
-                    let mut out = Vec::new();
-                    for batch in batches {
-                        out.extend(batch);
-                    }
-                    ordered = Some(out);
+                    completed_batches = Some(batches);
                     break;
                 }
                 let discovered = discovered_polyfills.into_inner().unwrap();
@@ -1091,10 +1174,10 @@ impl RemoveUnusedCode {
                     }
                 }
             }
-            let Some(ordered) = ordered else {
+            let Some(batches) = completed_batches else {
                 return;
             };
-            commit_precomputed_batches(compiler, flags, valid_epoch, ordered);
+            commit_precomputed_batches(compiler, flags, valid_epoch, batches);
         }
 
         compiler.remove_unused_code_cache.prefill_flags = Some(flags);
@@ -1156,15 +1239,30 @@ impl RemoveUnusedCode {
             }
         }
 
+        let cand_chars: usize = {
+            let ast: &Ast = compiler;
+            candidates
+                .iter()
+                .map(|&f| f.get_length(ast).max(0) as usize)
+                .sum()
+        };
         let threads = if mode == ParallelPrefillMode::Verify {
             parallel_thread_count(candidates.len(), 1, 8).max(1)
-        } else if candidates.len() >= 64 {
-            parallel_thread_count(candidates.len(), 16, 8).max(1)
-        } else {
+        } else if candidates.len() < 16 || cand_chars < 64_000 {
             1
+        } else {
+            crate::parallel_parse::parallel_thread_count_for_chars(
+                candidates.len(),
+                16,
+                cand_chars,
+                64_000,
+                8,
+            )
         };
 
         let valid_epoch = Self::sync_summary_stamps(compiler);
+        let has_let_const =
+            compiler.ast.has_seen_token(Token::LET) || compiler.ast.has_seen_token(Token::CONST);
         let ctx = SharedCtx {
             ast: &compiler.ast,
             ast_analyzer: &self.ast_analyzer,
@@ -1190,60 +1288,73 @@ impl RemoveUnusedCode {
             remove_unused_this_properties: self.remove_unused_this_properties,
             remove_unused_polyfills: self.remove_unused_polyfills,
             assume_getters_are_pure: self.assume_getters_are_pure,
+            has_let_const,
         };
         let scope_cache = &compiler.syntactic_scope_cache;
         let saw_nested_polyfill = AtomicBool::new(false);
         let any_mismatch = AtomicBool::new(false);
         let covered = &clean.covered;
         let clean_pinned = &clean.pinned;
+        let empty_local: Vec<PrecomputedLeaf> = Vec::new();
+        let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
 
-        let batches = run_scoped_indexed(
+        let batches = run_scoped_with_state(
             "closure-ruc-clean",
             threads,
             candidates,
-            |_, &function| -> Option<CleanVerifyOutcome> {
+            || {
+                (
+                    Vec::<(usize, CleanVerifyOutcome)>::new(),
+                    IndexSet::<JsString>::default(),
+                    LeafSimScratch::default(),
+                )
+            },
+            |(out, new_props, scratch), idx, &function| {
                 if any_mismatch.load(Ordering::Relaxed)
                     || saw_nested_polyfill.load(Ordering::Relaxed)
                 {
-                    return None;
+                    return;
                 }
-                let old = covered.get(&function)?;
+                let Some(old) = covered.get(&function) else {
+                    return;
+                };
                 if old.name_non_local
                     || old.required_used_polyfills != 0
+                    || old.polyfill_replay_bits != 0
                     || (ctx.remove_globals
                         && RemoveUnusedCode::trailing_parameter_is_empty_pattern(ctx.ast, function))
                     || !function_has_standard_enclosing_scope(ctx.ast, root, function)
                 {
-                    return Some(CleanVerifyOutcome::Fallback(function));
+                    out.push((idx, CleanVerifyOutcome::Fallback(function)));
+                    return;
                 }
                 let stamp = scope_cache.recorded_deep_stamp(function);
-                let empty_local: Vec<PrecomputedLeaf> = Vec::new();
-                let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
-                let mut new_props: IndexSet<JsString> = IndexSet::default();
-                let mut scratch = LeafSimScratch::default();
+                new_props.clear();
                 let Some(leaf) = summarize_leaf(
                     &ctx,
                     scope_cache,
                     &empty_local,
                     &empty_map,
-                    &mut new_props,
-                    &mut scratch,
+                    new_props,
+                    scratch,
                     function,
                     stamp,
                     &saw_nested_polyfill,
                     None,
                 ) else {
-                    return Some(CleanVerifyOutcome::Fallback(function));
+                    out.push((idx, CleanVerifyOutcome::Fallback(function)));
+                    return;
                 };
                 if new_props.is_empty()
                     && leaf_matches_clean_old(ctx.ast, ctx.prop_universe, clean_pinned, &leaf, old)
                 {
-                    Some(CleanVerifyOutcome::Matched(leaf))
+                    out.push((idx, CleanVerifyOutcome::Matched(leaf)));
                 } else {
                     any_mismatch.store(true, Ordering::Relaxed);
-                    Some(CleanVerifyOutcome::Mismatch)
+                    out.push((idx, CleanVerifyOutcome::Mismatch));
                 }
             },
+            |(out, _, _)| out,
         );
 
         if saw_nested_polyfill.load(Ordering::Relaxed) {
@@ -1287,6 +1398,7 @@ impl RemoveUnusedCode {
                         outer_vars: leaf.outer_vars,
                         pinned_props: leaf.pinned_props,
                         required_pinned_props: leaf.required_pinned_props,
+                        staged: None,
                     });
                     clean.covered.insert(leaf.function, Arc::clone(&summary));
                     compiler
@@ -1681,27 +1793,33 @@ fn record_nested_polyfill_call(
     saw_nested_polyfill.store(true, Ordering::Relaxed);
 }
 
-fn summarize_work_unit(
-    ctx: &SharedCtx<'_>,
-    scope_cache: &SyntacticScopeCache,
+#[derive(Default)]
+struct WorkUnitWorkerState<'a> {
+    leaves: Vec<PrecomputedLeaf>,
+    new_props: IndexSet<JsString>,
+    local_map: LookupMap<NodeId, usize>,
+    scratch: LeafSimScratch<'a>,
+    stack: Vec<(NodeId, bool)>,
+}
+
+fn summarize_work_unit_into<'a>(
+    ctx: &'a SharedCtx<'a>,
+    scope_cache: &'a SyntacticScopeCache,
     unit: WorkUnit,
+    state: &mut WorkUnitWorkerState<'a>,
     saw_nested_polyfill: &AtomicBool,
     discovered_polyfills: &std::sync::Mutex<Vec<JsString>>,
-) -> PrecomputedBatch {
+) {
     let ast = ctx.ast;
-    let mut leaves: Vec<PrecomputedLeaf> = Vec::new();
-    let mut new_props: IndexSet<JsString> = IndexSet::default();
-    let mut local_map: LookupMap<NodeId, usize> = LookupMap::default();
-    let mut scratch = LeafSimScratch::default();
-    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
+    state.local_map.clear();
     let mut cur = Some(unit.first);
     for _ in 0..unit.count {
         let Some(node) = cur else {
             break;
         };
-        stack.clear();
-        stack.push((node, false));
-        while let Some((n, is_exit)) = stack.pop() {
+        state.stack.clear();
+        state.stack.push((node, false));
+        while let Some((n, is_exit)) = state.stack.pop() {
             if is_exit {
                 let stamp = scope_cache.recorded_deep_stamp(n);
                 let parent = n.get_parent(ast);
@@ -1723,25 +1841,25 @@ fn summarize_work_unit(
                     && let Some(leaf) = summarize_leaf(
                         ctx,
                         scope_cache,
-                        &leaves,
-                        &local_map,
-                        &mut new_props,
-                        &mut scratch,
+                        &state.leaves,
+                        &state.local_map,
+                        &mut state.new_props,
+                        &mut state.scratch,
                         n,
                         stamp,
                         saw_nested_polyfill,
                         Some(discovered_polyfills),
                     )
                 {
-                    let idx = leaves.len();
-                    local_map.insert(n, idx);
-                    leaves.push(leaf);
+                    let idx = state.leaves.len();
+                    state.local_map.insert(n, idx);
+                    state.leaves.push(leaf);
                 }
                 continue;
             }
             let tok = n.get_token(ast);
             if tok == Token::FUNCTION {
-                stack.push((n, true));
+                state.stack.push((n, true));
             } else if ctx.remove_unused_polyfills
                 && (tok == Token::CALL || tok == Token::OPTCHAIN_CALL)
                 && let Some(callee) = n.get_first_child(ast)
@@ -1755,27 +1873,24 @@ fn summarize_work_unit(
                     Some(discovered_polyfills),
                 );
                 if saw_nested_polyfill.load(Ordering::Relaxed) {
-                    return PrecomputedBatch {
-                        leaves: Vec::new(),
-                        new_props: IndexSet::default(),
-                    };
+                    return;
                 }
             }
             let mut child = n.get_first_child(ast);
             while let Some(c) = child {
-                stack.push((c, false));
+                // Childless leaf nodes (e.g. `NAME`, `NUMBER`, `STRINGLIT`, `THIS`) can never be
+                // `FUNCTION`, `CALL`, or ancestors of one.
+                if c.has_children(ast) {
+                    state.stack.push((c, false));
+                }
                 child = c.get_next(ast);
             }
         }
         if saw_nested_polyfill.load(Ordering::Relaxed) {
-            return PrecomputedBatch {
-                leaves: Vec::new(),
-                new_props: IndexSet::default(),
-            };
+            return;
         }
         cur = node.get_next(ast);
     }
-    PrecomputedBatch { leaves, new_props }
 }
 
 enum NestedSummaryRef<'a, 'c> {
@@ -1954,13 +2069,17 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
     #[inline]
     fn resolve_local(&self, scope_idx: usize, name: &JsString) -> Option<usize> {
         let hash = name.hash_code() as u32;
-        let mut cur = Some(scope_idx);
+        let scope = &self.scratch.scopes[scope_idx];
+        if let Some(v) = scope.get(name, hash) {
+            return Some(v);
+        }
+        let mut cur = scope.parent;
         while let Some(idx) = cur {
-            let scope = &self.scratch.scopes[idx];
-            if let Some(v) = scope.get(name, hash) {
+            let s = &self.scratch.scopes[idx];
+            if let Some(v) = s.get(name, hash) {
                 return Some(v);
             }
-            cur = scope.parent;
+            cur = s.parent;
         }
         None
     }
@@ -2172,10 +2291,13 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
     }
 
     fn sim_children(&mut self, n: NodeId, scope_idx: usize) -> Option<()> {
-        let mut child = n.get_first_child(self.ctx.ast);
+        let ast = self.ctx.ast;
+        let mut child = n.get_first_child(ast);
         while let Some(c) = child {
-            self.sim_node(c, scope_idx)?;
-            child = c.get_next(self.ctx.ast);
+            if !is_noop_leaf_token(c.get_token(ast)) {
+                self.sim_node(c, scope_idx)?;
+            }
+            child = c.get_next(ast);
         }
         Some(())
     }
@@ -2211,7 +2333,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 self.sim_node(lhs, scope_idx)?;
                 if rhs.is_name(ast) {
                     let name = rhs.get_string_ref(ast);
-                    if name == "arguments" {
+                    if name == &*ARGUMENTS_JS_STR {
                         return None;
                     }
                     if let Some(idx) = self.resolve_local(scope_idx, name) {
@@ -2267,12 +2389,15 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 self.sim_children(n, scope_idx)
             }
             Token::SWITCH_BODY | Token::BLOCK => {
-                let next_scope = self
-                    .scratch
-                    .block_scopes
-                    .get(&n)
-                    .copied()
-                    .unwrap_or(scope_idx);
+                let next_scope = if self.scratch.block_scopes.is_empty() {
+                    scope_idx
+                } else {
+                    self.scratch
+                        .block_scopes
+                        .get(&n)
+                        .copied()
+                        .unwrap_or(scope_idx)
+                };
                 self.sim_children(n, next_scope)
             }
             Token::OBJECTLIT => {
@@ -2289,12 +2414,15 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 Some(())
             }
             Token::FOR => {
-                let for_scope = self
-                    .scratch
-                    .block_scopes
-                    .get(&n)
-                    .copied()
-                    .unwrap_or(scope_idx);
+                let for_scope = if self.scratch.block_scopes.is_empty() {
+                    scope_idx
+                } else {
+                    self.scratch
+                        .block_scopes
+                        .get(&n)
+                        .copied()
+                        .unwrap_or(scope_idx)
+                };
                 let init = n.get_first_child(ast).unwrap();
                 let cond = init.get_next(ast).unwrap();
                 let update = cond.get_next(ast).unwrap();
@@ -2309,12 +2437,15 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 self.sim_node(block, for_scope)
             }
             Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
-                let for_scope = self
-                    .scratch
-                    .block_scopes
-                    .get(&n)
-                    .copied()
-                    .unwrap_or(scope_idx);
+                let for_scope = if self.scratch.block_scopes.is_empty() {
+                    scope_idx
+                } else {
+                    self.scratch
+                        .block_scopes
+                        .get(&n)
+                        .copied()
+                        .unwrap_or(scope_idx)
+                };
                 let target = n.get_first_child(ast).unwrap();
                 let collection = target.get_next(ast).unwrap();
                 let body = collection.get_next(ast).unwrap();
@@ -2345,9 +2476,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                     let name = n.get_string_ref(ast);
                     if name == &*ARGUMENTS_JS_STR {
                         if self.ctx.remove_local_vars {
-                            let param_count = self.scratch.scopes[0].vars.len();
-                            for i in 0..param_count {
-                                let idx = self.scratch.scopes[0].vars[i].1 as usize;
+                            for idx in 0..self.scratch.param_count {
                                 self.mark_local_not_removable(idx);
                             }
                         }
@@ -2371,6 +2500,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                             self.ctx.coding_convention,
                             None,
                             n,
+                            32,
                         )
                     {
                         let complete = (self.ctx.iterator_polyfill_bits & bit) == 0;
@@ -2378,16 +2508,25 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                     }
                 }
                 let obj = n.get_first_child(ast).unwrap();
+                let obj_tok = obj.get_token(ast);
+                if obj_tok != Token::THIS
+                    && !((obj_tok == Token::GETPROP || obj_tok == Token::OPTCHAIN_GETPROP)
+                        && obj.get_string_ref(ast) == &*PROTOTYPE_JS_STR)
+                {
+                    self.pin_prop(prop_ref);
+                    return self.sim_node(obj, scope_idx);
+                }
                 if NodeUtil::is_expression_result_used(ast, n)
                     || self.consider_accessor(n, PropertyAccessKind::GETTER_ONLY)
                 {
                     self.pin_prop(prop_ref);
-                    self.sim_node(obj, scope_idx)
-                } else if obj.is_this(ast) || is_dot_prototype(ast, obj) {
-                    None
+                    if obj_tok == Token::THIS {
+                        Some(())
+                    } else {
+                        self.sim_node(obj, scope_idx)
+                    }
                 } else {
-                    self.pin_prop(prop_ref);
-                    self.sim_node(obj, scope_idx)
+                    None
                 }
             }
             _ => self.sim_children(n, scope_idx),
@@ -2581,7 +2720,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
             }
             if obj.is_name(ast) {
                 let prop = lhs.get_string_ref(ast);
-                if prop == "prototype" {
+                if prop == &*PROTOTYPE_JS_STR {
                     return None;
                 }
                 if let Some(idx) = self.resolve_local(scope_idx, obj.get_string_ref(ast)) {
@@ -2938,11 +3077,14 @@ fn summarize_leaf<'a, 'c>(
         sim.scratch.scopes[0].insert(name, hash, idx);
         param = p.get_next(ast);
     }
+    sim.scratch.param_count = sim.scratch.locals.len();
 
     // Syntax screen + scope discovery over `body`.
     let mut child = body.get_first_child(ast);
     while let Some(c) = child {
-        sim.scratch.scan.push((c, 1));
+        if !is_noop_leaf_token(c.get_token(ast)) {
+            sim.scratch.scan.push((c, 0));
+        }
         child = c.get_next(ast);
     }
     while let Some((n, cur_scope)) = sim.scratch.scan.pop() {
@@ -2958,7 +3100,7 @@ fn summarize_leaf<'a, 'c>(
                     }
                     let fn_parent = n.get_parent(ast)?;
                     let decl_scope = if fn_parent == body {
-                        1
+                        0
                     } else if let Some(&bs) = sim.scratch.block_scopes.get(&fn_parent) {
                         bs
                     } else {
@@ -2973,9 +3115,6 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let hash = fn_name.hash_code() as u32;
-                    if decl_scope == 1 && sim.scratch.scopes[0].contains(fn_name, hash) {
-                        return None;
-                    }
                     if sim.scratch.scopes[decl_scope].contains(fn_name, hash) {
                         return None;
                     }
@@ -3020,8 +3159,8 @@ fn summarize_leaf<'a, 'c>(
                 {
                     return None;
                 }
-                if (name == "arguments" && function.is_arrow_function(ast))
-                    || name == "eval"
+                if (name == &*ARGUMENTS_JS_STR && function.is_arrow_function(ast))
+                    || name == &*EVAL_JS_STR
                     || sim.may_match_polyfill(name)
                 {
                     return None;
@@ -3037,18 +3176,30 @@ fn summarize_leaf<'a, 'c>(
                     record_nested_polyfill_call(ctx, n, saw_nested_polyfill, discovered_polyfills);
                     return None;
                 }
-                if (n.has_x_children(ast, 3)
-                    && NodeUtil::is_object_define_properties_definition(ast, n))
-                    || (n.has_two_children(ast)
-                        && callee.get_next(ast).is_some_and(|a| a.is_name(ast))
-                        && NodeUtil::is_goog_weak_usage_call(ast, n))
-                    || (n.get_parent(ast).is_some_and(|p| {
-                        p.is_expr_result(ast)
-                            || (p.is_comma(ast) && p.get_first_child(ast) == Some(n))
-                    }) && ctx
-                        .coding_convention
-                        .get_classes_defined_by_call(ast, n)
-                        .is_some())
+                let callee_tok = callee.get_token(ast);
+                if callee_tok == Token::GETPROP
+                    && callee.get_string_ref(ast).as_units().len() == 16
+                    && n.has_x_children(ast, 3)
+                    && NodeUtil::is_object_define_properties_definition(ast, n)
+                {
+                    return None;
+                }
+                if ((callee_tok == Token::GETPROP
+                    && callee.get_string_ref(ast).as_units().len() == 9)
+                    || (callee_tok == Token::NAME
+                        && callee.get_string_ref(ast).as_units().len() == 14))
+                    && n.has_two_children(ast)
+                    && callee.get_next(ast).is_some_and(|a| a.is_name(ast))
+                    && NodeUtil::is_goog_weak_usage_call(ast, n)
+                {
+                    return None;
+                }
+                if n.get_parent(ast).is_some_and(|p| {
+                    p.is_expr_result(ast) || (p.is_comma(ast) && p.get_first_child(ast) == Some(n))
+                }) && ctx
+                    .coding_convention
+                    .get_classes_defined_by_call(ast, n)
+                    .is_some()
                 {
                     return None;
                 }
@@ -3075,30 +3226,33 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let hash = name.hash_code() as u32;
-                    if sim.scratch.scopes[0].contains(name, hash) {
-                        return None;
-                    }
-                    if !sim.scratch.scopes[1].contains(name, hash) {
-                        if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
-                            return None;
+                    match sim.scratch.scopes[0].get(name, hash) {
+                        Some(i) if i < sim.scratch.param_count => return None,
+                        Some(_) => {}
+                        None => {
+                            if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
+                                return None;
+                            }
+                            let is_removable = ctx.remove_local_vars
+                                && !ctx.coding_convention.is_exported(name, true);
+                            let idx = sim.scratch.locals.len();
+                            sim.scratch.locals.push(LocalVar {
+                                is_removable,
+                                has_non_local: false,
+                                has_function_literal: false,
+                                requires_local_literal: false,
+                                has_removables: false,
+                                is_benign_unused_param: false,
+                                continuations: SimPending::Empty,
+                                deferred_props: Vec::new(),
+                                had_named_prop_assign: false,
+                            });
+                            sim.scratch.scopes[0].insert(name, hash, idx);
                         }
-                        let is_removable =
-                            ctx.remove_local_vars && !ctx.coding_convention.is_exported(name, true);
-                        let idx = sim.scratch.locals.len();
-                        sim.scratch.locals.push(LocalVar {
-                            is_removable,
-                            has_non_local: false,
-                            has_function_literal: false,
-                            requires_local_literal: false,
-                            has_removables: false,
-                            is_benign_unused_param: false,
-                            continuations: SimPending::Empty,
-                            deferred_props: Vec::new(),
-                            had_named_prop_assign: false,
-                        });
-                        sim.scratch.scopes[1].insert(name, hash, idx);
                     }
-                    if let Some(init) = d.get_first_child(ast) {
+                    if let Some(init) = d.get_first_child(ast)
+                        && !is_noop_leaf_token(init.get_token(ast))
+                    {
                         sim.scratch.scan.push((init, cur_scope));
                     }
                     decl = d.get_next(ast);
@@ -3119,27 +3273,33 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let hash = name.hash_code() as u32;
-                    if !sim.scratch.scopes[cur_scope].contains(name, hash) {
-                        if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
-                            return None;
+                    match sim.scratch.scopes[cur_scope].get(name, hash) {
+                        Some(i) if cur_scope == 0 && i < sim.scratch.param_count => return None,
+                        Some(_) => {}
+                        None => {
+                            if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
+                                return None;
+                            }
+                            let is_removable = ctx.remove_local_vars
+                                && !ctx.coding_convention.is_exported(name, true);
+                            let idx = sim.scratch.locals.len();
+                            sim.scratch.locals.push(LocalVar {
+                                is_removable,
+                                has_non_local: false,
+                                has_function_literal: false,
+                                requires_local_literal: false,
+                                has_removables: false,
+                                is_benign_unused_param: false,
+                                continuations: SimPending::Empty,
+                                deferred_props: Vec::new(),
+                                had_named_prop_assign: false,
+                            });
+                            sim.scratch.scopes[cur_scope].insert(name, hash, idx);
                         }
-                        let is_removable =
-                            ctx.remove_local_vars && !ctx.coding_convention.is_exported(name, true);
-                        let idx = sim.scratch.locals.len();
-                        sim.scratch.locals.push(LocalVar {
-                            is_removable,
-                            has_non_local: false,
-                            has_function_literal: false,
-                            requires_local_literal: false,
-                            has_removables: false,
-                            is_benign_unused_param: false,
-                            continuations: SimPending::Empty,
-                            deferred_props: Vec::new(),
-                            had_named_prop_assign: false,
-                        });
-                        sim.scratch.scopes[cur_scope].insert(name, hash, idx);
                     }
-                    if let Some(init) = d.get_first_child(ast) {
+                    if let Some(init) = d.get_first_child(ast)
+                        && !is_noop_leaf_token(init.get_token(ast))
+                    {
                         sim.scratch.scan.push((init, cur_scope));
                     }
                     decl = d.get_next(ast);
@@ -3186,7 +3346,11 @@ fn summarize_leaf<'a, 'c>(
                 continue;
             }
             Token::FOR | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
-                let next_scope = if NodeUtil::creates_block_scope(ast, n) {
+                // Only allocate a block scope for `for*` when its header declares `let`/`const`.
+                let next_scope = if ctx.has_let_const
+                    && n.get_first_child(ast)
+                        .is_some_and(|c| matches!(c.get_token(ast), Token::LET | Token::CONST))
+                {
                     let id = sim.scratch.scopes.len();
                     sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
                     sim.scratch.block_scopes.insert(n, id);
@@ -3196,12 +3360,48 @@ fn summarize_leaf<'a, 'c>(
                 };
                 let mut c = n.get_first_child(ast);
                 while let Some(ch) = c {
-                    sim.scratch.scan.push((ch, next_scope));
+                    if !is_noop_leaf_token(ch.get_token(ast)) {
+                        sim.scratch.scan.push((ch, next_scope));
+                    }
                     c = ch.get_next(ast);
                 }
                 continue;
             }
-            Token::BLOCK | Token::SWITCH_BODY => {
+            Token::BLOCK => {
+                // Skip allocating empty block scopes when the block has no direct `let`/`const`/
+                // `function` or synthetic-block children.
+                let mut needs_scope = false;
+                if NodeUtil::creates_block_scope(ast, n) {
+                    let mut c = n.get_first_child(ast);
+                    while let Some(ch) = c {
+                        let ctok = ch.get_token(ast);
+                        if matches!(ctok, Token::LET | Token::CONST | Token::FUNCTION)
+                            || (ctok == Token::BLOCK && ch.is_synthetic_block(ast))
+                        {
+                            needs_scope = true;
+                            break;
+                        }
+                        c = ch.get_next(ast);
+                    }
+                }
+                let next_scope = if needs_scope {
+                    let id = sim.scratch.scopes.len();
+                    sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
+                    sim.scratch.block_scopes.insert(n, id);
+                    id
+                } else {
+                    cur_scope
+                };
+                let mut c = n.get_first_child(ast);
+                while let Some(ch) = c {
+                    if !is_noop_leaf_token(ch.get_token(ast)) {
+                        sim.scratch.scan.push((ch, next_scope));
+                    }
+                    c = ch.get_next(ast);
+                }
+                continue;
+            }
+            Token::SWITCH_BODY => {
                 let next_scope = if NodeUtil::creates_block_scope(ast, n) {
                     let id = sim.scratch.scopes.len();
                     sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
@@ -3212,7 +3412,9 @@ fn summarize_leaf<'a, 'c>(
                 };
                 let mut c = n.get_first_child(ast);
                 while let Some(ch) = c {
-                    sim.scratch.scan.push((ch, next_scope));
+                    if !is_noop_leaf_token(ch.get_token(ast)) {
+                        sim.scratch.scan.push((ch, next_scope));
+                    }
                     c = ch.get_next(ast);
                 }
                 continue;
@@ -3221,7 +3423,9 @@ fn summarize_leaf<'a, 'c>(
         }
         let mut c = n.get_first_child(ast);
         while let Some(ch) = c {
-            sim.scratch.scan.push((ch, cur_scope));
+            if !is_noop_leaf_token(ch.get_token(ast)) {
+                sim.scratch.scan.push((ch, cur_scope));
+            }
             c = ch.get_next(ast);
         }
     }
@@ -3230,7 +3434,7 @@ fn summarize_leaf<'a, 'c>(
         return None;
     }
 
-    sim.sim_children(body, 1)?;
+    sim.sim_children(body, 0)?;
     sim.in_body = false;
     while let Some(work) = sim.scratch.worklist.pop_front() {
         match work {
