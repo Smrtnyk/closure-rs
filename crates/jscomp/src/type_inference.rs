@@ -264,11 +264,29 @@ pub(crate) enum AcyclicInferenceMode {
 
 #[inline]
 pub(crate) fn acyclic_inference_mode() -> AcyclicInferenceMode {
+    #[cfg(test)]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        match acyclic_inference_for_test::MODE.load(Relaxed) {
+            1 => return AcyclicInferenceMode::On,
+            2 => return AcyclicInferenceMode::Off,
+            3 => return AcyclicInferenceMode::Verify,
+            _ => {}
+        }
+    }
     match *ACYCLIC_INFERENCE_MODE {
         SkipMode::On => AcyclicInferenceMode::On,
         SkipMode::Off => AcyclicInferenceMode::Off,
         SkipMode::Verify => AcyclicInferenceMode::Verify,
     }
+}
+
+/// Rust-only: tests can force `CLOSURE_RS_ACYCLIC_INFERENCE` to on/off/verify in-process.
+#[cfg(test)]
+pub(crate) mod acyclic_inference_for_test {
+    use std::sync::atomic::AtomicU8;
+    /// 0: env var, 1: on, 2: off, 3: verify.
+    pub(crate) static MODE: AtomicU8 = AtomicU8::new(0);
 }
 
 /// Rust-only (performance divergence): classified loop-free function body that can run direct
@@ -281,48 +299,61 @@ pub(crate) enum AcyclicFunctionBody {
 
 const MAX_ACYCLIC_DEPTH: usize = 32;
 
-fn is_acyclic_branch(ast: &Ast, node: NodeId, depth: usize) -> bool {
+/// Returns `Some(falls_through)` if `node` is an acyclic structured statement with no statically
+/// unreachable trailing statements. Static dead code after `return`/`throw` (or after an
+/// all-terminating `if`/`else` or `block`) bails out to the full CFG because `DataFlowAnalysis`
+/// still seeds dead CFG nodes in its initial worklist and runs `branch_flow` on dead `IF` nodes.
+fn classify_acyclic_branch(ast: &Ast, node: NodeId, depth: usize) -> Option<bool> {
     if depth > MAX_ACYCLIC_DEPTH {
-        return false;
+        return None;
     }
     match node.get_token(ast) {
-        Token::EMPTY | Token::DEBUGGER => !node.has_children(ast),
-        Token::EXPR_RESULT
-        | Token::VAR
-        | Token::LET
-        | Token::CONST
-        | Token::RETURN
-        | Token::THROW => !node.children(ast).any(|c| c.is_try(ast)),
-        Token::BLOCK => !node.is_synthetic_block(ast) && is_acyclic_stmt_list(ast, node, depth + 1),
-        Token::IF => {
-            let Some(cond) = node.get_first_child(ast) else {
-                return false;
-            };
-            let Some(then_branch) = cond.get_next(ast) else {
-                return false;
-            };
-            let else_branch = then_branch.get_next(ast);
-            !cond.is_try(ast)
-                && is_acyclic_branch(ast, then_branch, depth + 1)
-                && else_branch.is_none_or(|e| is_acyclic_branch(ast, e, depth + 1))
+        Token::EMPTY | Token::DEBUGGER => (!node.has_children(ast)).then_some(true),
+        Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST => {
+            (!node.children(ast).any(|c| c.is_try(ast))).then_some(true)
         }
-        _ => false,
+        Token::RETURN | Token::THROW => {
+            (!node.children(ast).any(|c| c.is_try(ast))).then_some(false)
+        }
+        Token::BLOCK => {
+            if node.is_synthetic_block(ast) {
+                return None;
+            }
+            classify_acyclic_stmt_list(ast, node, depth + 1)
+        }
+        Token::IF => {
+            let cond = node.get_first_child(ast)?;
+            let then_branch = cond.get_next(ast)?;
+            let else_branch = then_branch.get_next(ast);
+            if cond.is_try(ast) {
+                return None;
+            }
+            let then_falls_through = classify_acyclic_branch(ast, then_branch, depth + 1)?;
+            let else_falls_through = match else_branch {
+                Some(e) => classify_acyclic_branch(ast, e, depth + 1)?,
+                None => true,
+            };
+            Some(then_falls_through || else_falls_through)
+        }
+        _ => None,
     }
 }
 
-fn is_acyclic_stmt_list(ast: &Ast, block: NodeId, depth: usize) -> bool {
+fn classify_acyclic_stmt_list(ast: &Ast, block: NodeId, depth: usize) -> Option<bool> {
+    let mut falls_through = true;
     let mut child = block.get_first_child(ast);
     while let Some(stmt) = child {
         if stmt.is_function(ast) {
             child = stmt.get_next(ast);
             continue;
         }
-        if !is_acyclic_branch(ast, stmt, depth) {
-            return false;
+        if !falls_through {
+            return None;
         }
+        falls_through = classify_acyclic_branch(ast, stmt, depth)?;
         child = stmt.get_next(ast);
     }
-    true
+    Some(falls_through)
 }
 
 /// Rust-only: tests set the mode of `declare_module_imports` and count its skips.
@@ -528,7 +559,11 @@ impl<'a> TypeInference<'a> {
                 || matches!(
                     body.get_token(ast),
                     Token::TRY
+                        | Token::CATCH
                         | Token::FUNCTION
+                        | Token::IF
+                        | Token::SWITCH
+                        | Token::WITH
                         | Token::DO
                         | Token::FOR
                         | Token::FOR_IN
@@ -536,6 +571,10 @@ impl<'a> TypeInference<'a> {
                         | Token::FOR_AWAIT_OF
                         | Token::WHILE
                         | Token::LABEL
+                        | Token::BREAK
+                        | Token::CONTINUE
+                        | Token::RETURN
+                        | Token::THROW
                 )
                 || body.children(ast).any(|c| c.is_try(ast))
             {
@@ -543,7 +582,7 @@ impl<'a> TypeInference<'a> {
             }
             return Some(AcyclicFunctionBody::ArrowExpr(body));
         }
-        if body.is_synthetic_block(ast) || !is_acyclic_stmt_list(ast, body, 0) {
+        if body.is_synthetic_block(ast) || classify_acyclic_stmt_list(ast, body, 0).is_none() {
             return None;
         }
         Some(AcyclicFunctionBody::Block(body))
@@ -777,7 +816,9 @@ impl<'a> InferenceTransfer<'a> {
     /// Rust-only (performance divergence): executes an acyclic block in exact CFG topological
     /// order. Straight-line statements flow directly with zero allocation; `if`/`else` and nested
     /// blocks collect fall-through exits in exact postorder so multi-branch merges join in the
-    /// same order as `ControlFlowAnalysis` + `DataFlowAnalysis`.
+    /// same order as `ControlFlowAnalysis` + `DataFlowAnalysis`. Dynamically-bottom flows still
+    /// enter nested `BLOCK`/`IF` statements so `IF` conditions run `branch_flow` identically to
+    /// `DataFlowAnalysis::flow`.
     fn exec_acyclic_block(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -785,11 +826,11 @@ impl<'a> InferenceTransfer<'a> {
         flow: FS,
         exits: &mut Vec<FS>,
     ) {
-        let block_out = self.flow_through(compiler, block, flow);
-        if same_scope(&block_out, &self.bottom_scope) {
-            return;
-        }
-        let mut cur = Some(block_out);
+        let mut cur = if same_scope(&flow, &self.bottom_scope) {
+            flow
+        } else {
+            self.flow_through(compiler, block, flow)
+        };
         let mut local_exits: Vec<FS> = Vec::new();
         let mut child = block.get_first_child(compiler);
         while let Some(stmt) = child {
@@ -799,9 +840,6 @@ impl<'a> InferenceTransfer<'a> {
                 child = next;
                 continue;
             }
-            let Some(in_flow) = cur.take() else {
-                break;
-            };
             match token {
                 Token::EXPR_RESULT
                 | Token::VAR
@@ -809,13 +847,14 @@ impl<'a> InferenceTransfer<'a> {
                 | Token::CONST
                 | Token::EMPTY
                 | Token::DEBUGGER => {
-                    let out = self.flow_through(compiler, stmt, in_flow);
-                    if !same_scope(&out, &self.bottom_scope) {
-                        cur = Some(out);
+                    if !same_scope(&cur, &self.bottom_scope) {
+                        cur = self.flow_through(compiler, stmt, cur);
                     }
                 }
                 Token::RETURN | Token::THROW => {
-                    let _ = self.flow_through(compiler, stmt, in_flow);
+                    if !same_scope(&cur, &self.bottom_scope) {
+                        let _ = self.flow_through(compiler, stmt, cur);
+                    }
                     return;
                 }
                 Token::BLOCK | Token::IF => {
@@ -830,20 +869,22 @@ impl<'a> InferenceTransfer<'a> {
                     }
                     if has_next_stmt {
                         local_exits.clear();
-                        self.exec_acyclic_stmt(compiler, stmt, in_flow, &mut local_exits);
+                        self.exec_acyclic_stmt(compiler, stmt, cur, &mut local_exits);
                         cur = match local_exits.len() {
-                            0 => None,
-                            1 => local_exits.pop(),
+                            0 => self.bottom_scope.clone(),
+                            1 => local_exits.pop().unwrap(),
                             _ => {
                                 let mut joiner = FlowScopeJoinOp::new();
                                 for f in local_exits.drain(..) {
                                     joiner.join_linked(compiler, f);
                                 }
-                                joiner.finish_linked()
+                                joiner
+                                    .finish_linked()
+                                    .unwrap_or_else(|| self.bottom_scope.clone())
                             }
                         };
                     } else {
-                        self.exec_acyclic_stmt(compiler, stmt, in_flow, exits);
+                        self.exec_acyclic_stmt(compiler, stmt, cur, exits);
                         return;
                     }
                 }
@@ -851,8 +892,8 @@ impl<'a> InferenceTransfer<'a> {
             }
             child = next;
         }
-        if let Some(f) = cur {
-            exits.push(f);
+        if !same_scope(&cur, &self.bottom_scope) {
+            exits.push(cur);
         }
     }
 
@@ -863,9 +904,6 @@ impl<'a> InferenceTransfer<'a> {
         flow: FS,
         exits: &mut Vec<FS>,
     ) {
-        if same_scope(&flow, &self.bottom_scope) {
-            return;
-        }
         match stmt.get_token(compiler) {
             Token::EXPR_RESULT
             | Token::VAR
@@ -873,22 +911,27 @@ impl<'a> InferenceTransfer<'a> {
             | Token::CONST
             | Token::EMPTY
             | Token::DEBUGGER => {
-                let out = self.flow_through(compiler, stmt, flow);
-                if !same_scope(&out, &self.bottom_scope) {
-                    exits.push(out);
+                if !same_scope(&flow, &self.bottom_scope) {
+                    let out = self.flow_through(compiler, stmt, flow);
+                    if !same_scope(&out, &self.bottom_scope) {
+                        exits.push(out);
+                    }
                 }
             }
             Token::RETURN | Token::THROW => {
-                let _ = self.flow_through(compiler, stmt, flow);
+                if !same_scope(&flow, &self.bottom_scope) {
+                    let _ = self.flow_through(compiler, stmt, flow);
+                }
             }
             Token::BLOCK => {
                 self.exec_acyclic_block(compiler, stmt, flow, exits);
             }
             Token::IF => {
-                let base_flow = self.flow_through(compiler, stmt, flow);
-                if same_scope(&base_flow, &self.bottom_scope) {
-                    return;
-                }
+                let base_flow = if same_scope(&flow, &self.bottom_scope) {
+                    flow
+                } else {
+                    self.flow_through(compiler, stmt, flow)
+                };
                 let condition = stmt.get_first_child(compiler).unwrap();
                 let then_branch = condition.get_next(compiler).unwrap();
                 let else_branch = then_branch.get_next(compiler);
@@ -921,15 +964,11 @@ impl<'a> InferenceTransfer<'a> {
                         self.get_preciser_scope(compiler, condition, cond_flow, Outcome::FALSE);
                     (true_flow, false_flow)
                 };
-                if !same_scope(&true_flow, &self.bottom_scope) {
-                    self.exec_acyclic_stmt(compiler, then_branch, true_flow, exits);
-                }
-                if !same_scope(&false_flow, &self.bottom_scope) {
-                    if let Some(else_branch) = else_branch {
-                        self.exec_acyclic_stmt(compiler, else_branch, false_flow, exits);
-                    } else {
-                        exits.push(false_flow);
-                    }
+                self.exec_acyclic_stmt(compiler, then_branch, true_flow, exits);
+                if let Some(else_branch) = else_branch {
+                    self.exec_acyclic_stmt(compiler, else_branch, false_flow, exits);
+                } else if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push(false_flow);
                 }
             }
             other => unreachable!("non-acyclic statement token {other:?}"),
