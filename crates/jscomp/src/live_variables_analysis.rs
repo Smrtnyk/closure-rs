@@ -16,22 +16,27 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/LiveVariablesAnalysis.java.
 
-use crate::graph::adjacency_graph::AdjacencyGraph;
-use crate::graph::graph::GraphEdge;
+use crate::graph::{
+    adjacency_graph::AdjacencyGraph,
+    di_graph::{DiGraph, DiGraphNode},
+    graph::Graph,
+    graph::GraphEdge,
+    graph_node::GraphNode,
+};
 use crate::{
     AbstractCompiler, AllVarsDeclaredInFunction,
     control_flow_graph::{Branch, ControlFlowGraph},
     data_flow_analysis::{
-        DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals, compute_escaped,
+        DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals, MAX_STEPS_PER_NODE,
+        UniqueQueue, compute_escaped,
     },
     evaluation_order::EvaluationOrder,
-    graph::di_graph::DiGraph,
     node_util::NodeUtil,
     scope::ScopeId,
     scope_creator::ScopeCreator,
     var::VarId,
 };
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::{
     check_state,
     java_util::bit_set::BitSet,
@@ -40,6 +45,26 @@ use closure_rhino::{
     token::Token,
 };
 use std::fmt;
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastLivenessMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_FAST_LIVENESS=off` disables the `u128` bitmask + per-CFG-node `(gen, kill)` cache
+/// fast path in `BorrowedLiveness`; `=verify` runs both `u128` and legacy `BitSet` analyses and
+/// asserts exact per-node `in`, `out`, and `ordered_escaped_bits` parity.
+static FAST_LIVENESS_MODE: LazyLock<FastLivenessMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_FAST_LIVENESS").as_deref() {
+            Ok("off") => FastLivenessMode::Off,
+            Ok("verify") => FastLivenessMode::Verify,
+            _ => FastLivenessMode::On,
+        },
+    );
 pub const MAX_VARIABLES_TO_ANALYZE: i32 = 100;
 #[derive(Clone, Debug)]
 pub struct LiveVariableLattice {
@@ -114,34 +139,564 @@ pub(crate) struct PreparedLiveness {
     scope_variables: IndexMap<JsString, i32>,
     ordered_vars: Vec<VarId>,
     all_vars_in_fn: IndexMap<JsString, VarId>,
-    local_var_indices: IndexMap<JsString, i32>,
+    local_var_indices: LookupMap<JsString, i32>,
+    name_bits: u64,
     escaped_bits: BitSet,
     ordered_escaped_bits: BitSet,
     param_vars: Vec<(VarId, Option<i32>, Option<i32>)>,
 }
 
-/// Rust-only (performance divergence): worker-local liveness result borrowing `PreparedLiveness`
-/// metadata from the main thread so all CFG and lattice allocations stay and drop on the same
-/// worker thread (zero cross-thread frees).
+enum BorrowedLivenessInner {
+    FastU128 {
+        cfg: ControlFlowGraph<NodeId>,
+        in_bits: Vec<u128>,
+        out_bits: Vec<u128>,
+        ordered_escaped_mask: u128,
+    },
+    Legacy {
+        state: DataFlowAnalysisState<NodeId>,
+        ordered_escaped_bits: BitSet,
+    },
+}
+
+/// Rust-only (performance divergence): worker-local liveness result borrowing metadata from
+/// `PreparedLiveness` or `FunctionVars` so all CFG and lattice allocations stay and drop on the
+/// same worker thread (zero cross-thread frees).
 pub(crate) struct BorrowedLiveness {
-    state: DataFlowAnalysisState<NodeId>,
-    ordered_escaped_bits: BitSet,
+    inner: BorrowedLivenessInner,
 }
 
 impl BorrowedLiveness {
     pub(crate) fn cfg(&self) -> &ControlFlowGraph<NodeId> {
-        &self.state.cfg
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 { cfg, .. } => cfg,
+            BorrowedLivenessInner::Legacy { state, .. } => &state.cfg,
+        }
     }
 
-    pub(crate) fn flow_state(
-        &self,
-        node: crate::graph::di_graph::DiGraphNode,
-    ) -> &crate::data_flow_analysis::LinearFlowState<LiveVariableLattice> {
-        self.state.node_flow(node)
+    #[inline]
+    pub(crate) fn in_bits_u128(&self, node: DiGraphNode) -> u128 {
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 { in_bits, .. } => in_bits[node.0],
+            BorrowedLivenessInner::Legacy { state, .. } => bitset_to_u128(
+                &state
+                    .node_flow::<LiveVariableLattice>(node)
+                    .get_in()
+                    .live_set,
+            ),
+        }
     }
 
-    pub(crate) fn ordered_escaped_bits(&self) -> &BitSet {
-        &self.ordered_escaped_bits
+    #[inline]
+    pub(crate) fn out_bits_u128(&self, node: DiGraphNode) -> u128 {
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 { out_bits, .. } => out_bits[node.0],
+            BorrowedLivenessInner::Legacy { state, .. } => bitset_to_u128(
+                &state
+                    .node_flow::<LiveVariableLattice>(node)
+                    .get_out()
+                    .live_set,
+            ),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_live_in(&self, node: DiGraphNode, index: i32) -> bool {
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 { in_bits, .. } => {
+                index >= 0 && (in_bits[node.0] & (1u128 << index)) != 0
+            }
+            BorrowedLivenessInner::Legacy { state, .. } => state
+                .node_flow::<LiveVariableLattice>(node)
+                .get_in()
+                .is_live(index),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_live_out(&self, node: DiGraphNode, index: i32) -> bool {
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 { out_bits, .. } => {
+                index >= 0 && (out_bits[node.0] & (1u128 << index)) != 0
+            }
+            BorrowedLivenessInner::Legacy { state, .. } => state
+                .node_flow::<LiveVariableLattice>(node)
+                .get_out()
+                .is_live(index),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_ordered_escaped(&self, index: i32) -> bool {
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 {
+                ordered_escaped_mask,
+                ..
+            } => index >= 0 && (*ordered_escaped_mask & (1u128 << index)) != 0,
+            BorrowedLivenessInner::Legacy {
+                ordered_escaped_bits,
+                ..
+            } => ordered_escaped_bits.get(index),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ordered_escaped_mask_u128(&self) -> u128 {
+        match &self.inner {
+            BorrowedLivenessInner::FastU128 {
+                ordered_escaped_mask,
+                ..
+            } => *ordered_escaped_mask,
+            BorrowedLivenessInner::Legacy {
+                ordered_escaped_bits,
+                ..
+            } => bitset_to_u128(ordered_escaped_bits),
+        }
+    }
+}
+
+#[inline]
+fn bitset_to_u128(bits: &BitSet) -> u128 {
+    let mut mask = 0u128;
+    let mut i = bits.next_set_bit(0);
+    while (0..128).contains(&i) {
+        mask |= 1u128 << i;
+        i = bits.next_set_bit(i + 1);
+    }
+    mask
+}
+
+/// Rust-only (performance divergence): runs backward liveness in a flat `Vec<u128>` lattice with
+/// per-CFG-node `(gen, kill)` caching (invalidated only if `NAME("arguments")` dynamically escapes
+/// parameters) and parent-token conditional-child dispatch.
+#[allow(clippy::too_many_arguments)]
+fn run_liveness_u128(
+    ast: &Ast,
+    cfg: ControlFlowGraph<NodeId>,
+    name_bits: u64,
+    lookup_local: &impl Fn(&JsString) -> Option<u32>,
+    mut escaped_mask: u128,
+    mut ordered_escaped_mask: u128,
+    param_escaped_mask: u128,
+    param_ordered_escaped_mask: u128,
+) -> (ControlFlowGraph<NodeId>, Vec<u128>, Vec<u128>, u128) {
+    let node_count = cfg.get_node_count();
+    let implicit_return = cfg.get_implicit_return();
+    let mut in_bits = vec![0u128; node_count];
+    let mut out_bits = vec![0u128; node_count];
+    let mut step_counts = vec![0i32; node_count];
+    // Per-CFG-node `(gen, kill, version)` cache (`ver == 0` = uncomputed).
+    let mut gk_cache = vec![(0u128, 0u128, 0u8); node_count];
+    let mut escaped_version = 1u8;
+    let mut work_queue = UniqueQueue::for_cfg(&cfg, false);
+    work_queue.init_all_except(node_count, implicit_return);
+
+    while !work_queue.is_empty() {
+        let cur_node = work_queue.remove_first();
+        let steps = step_counts[cur_node.0];
+        step_counts[cur_node.0] = steps + 1;
+        if steps > MAX_STEPS_PER_NODE {
+            let value = cur_node.get_value(&cfg).unwrap();
+            panic!(
+                "Dataflow analysis appears to diverge around: {}",
+                value.to_string(ast)
+            );
+        }
+        let edges = cfg.node_out_edges(cur_node);
+        let mut out_val = 0u128;
+        let mut has_ex = false;
+        for &edge in edges {
+            if *cfg.edge_value(edge) == Branch::ON_EX {
+                has_ex = true;
+            }
+            let dest = cfg.edge_node_b(edge);
+            if dest != implicit_return {
+                out_val |= in_bits[dest.0];
+            }
+        }
+        if !edges.is_empty() {
+            out_bits[cur_node.0] = out_val;
+        } else {
+            out_val = out_bits[cur_node.0];
+        }
+
+        let (gen_bits, kill_bits) = {
+            let cached = gk_cache[cur_node.0];
+            if cached.2 == escaped_version {
+                (cached.0, cached.1)
+            } else {
+                let mut g = 0u128;
+                let mut k = 0u128;
+                let mut escaped_changed = false;
+                let value = cur_node.get_value(&cfg).unwrap();
+                compute_gen_kill_u128(
+                    ast,
+                    value,
+                    &mut g,
+                    &mut k,
+                    has_ex,
+                    name_bits,
+                    lookup_local,
+                    &mut escaped_mask,
+                    &mut ordered_escaped_mask,
+                    param_escaped_mask,
+                    param_ordered_escaped_mask,
+                    &mut escaped_changed,
+                );
+                if escaped_changed {
+                    escaped_version = escaped_version.wrapping_add(1).max(1);
+                    gk_cache[cur_node.0] = (0, 0, 0);
+                } else {
+                    gk_cache[cur_node.0] = (g, k, escaped_version);
+                }
+                (g, k)
+            }
+        };
+
+        let new_in = (out_val & !kill_bits) | gen_bits;
+        if new_in != in_bits[cur_node.0] {
+            in_bits[cur_node.0] = new_in;
+            for &edge in cfg.node_in_edges(cur_node) {
+                let prev = cfg.edge_node_a(edge);
+                if prev != implicit_return {
+                    work_queue.add(prev);
+                }
+            }
+        }
+    }
+    (cfg, in_bits, out_bits, ordered_escaped_mask)
+}
+
+#[inline]
+fn add_to_mask_if_local(
+    ast: &Ast,
+    node: NodeId,
+    mask: &mut u128,
+    name_bits: u64,
+    lookup_local: &impl Fn(&JsString) -> Option<u32>,
+    escaped_mask: u128,
+) {
+    check_state!(node.is_name(ast), "%s", node.to_string(ast));
+    let name = node.get_string_ref(ast);
+    let bit64 = 1u64 << (name.hash_code() as u32 & 63);
+    if (name_bits & bit64) == 0 {
+        return;
+    }
+    let Some(idx) = lookup_local(name) else {
+        return;
+    };
+    let bit = 1u128 << idx;
+    if (escaped_mask & bit) == 0 {
+        *mask |= bit;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_gen_kill_u128(
+    ast: &Ast,
+    n: NodeId,
+    r#gen: &mut u128,
+    kill: &mut u128,
+    conditional: bool,
+    name_bits: u64,
+    lookup_local: &impl Fn(&JsString) -> Option<u32>,
+    escaped_mask: &mut u128,
+    ordered_escaped_mask: &mut u128,
+    param_escaped_mask: u128,
+    param_ordered_escaped_mask: u128,
+    escaped_changed: &mut bool,
+) {
+    let token = n.get_token(ast);
+    match token {
+        Token::SCRIPT | Token::ROOT | Token::FUNCTION | Token::BLOCK => {}
+        Token::WHILE | Token::DO | Token::IF | Token::FOR => compute_gen_kill_u128(
+            ast,
+            NodeUtil::get_condition_expression(ast, n).unwrap(),
+            r#gen,
+            kill,
+            conditional,
+            name_bits,
+            lookup_local,
+            escaped_mask,
+            ordered_escaped_mask,
+            param_escaped_mask,
+            param_ordered_escaped_mask,
+            escaped_changed,
+        ),
+        Token::FOR_OF | Token::FOR_AWAIT_OF | Token::FOR_IN => {
+            let mut lhs = n.get_first_child(ast).unwrap();
+            if NodeUtil::is_name_declaration(ast, Some(lhs)) {
+                lhs = lhs.get_last_child(ast).unwrap();
+            }
+            compute_gen_kill_u128(
+                ast,
+                lhs,
+                r#gen,
+                kill,
+                conditional,
+                name_bits,
+                lookup_local,
+                escaped_mask,
+                ordered_escaped_mask,
+                param_escaped_mask,
+                param_ordered_escaped_mask,
+                escaped_changed,
+            );
+        }
+        Token::LET | Token::CONST | Token::VAR => {
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                child = c.get_next(ast);
+                if c.is_name(ast) {
+                    if let Some(init) = c.get_first_child(ast) {
+                        compute_gen_kill_u128(
+                            ast,
+                            init,
+                            r#gen,
+                            kill,
+                            conditional,
+                            name_bits,
+                            lookup_local,
+                            escaped_mask,
+                            ordered_escaped_mask,
+                            param_escaped_mask,
+                            param_ordered_escaped_mask,
+                            escaped_changed,
+                        );
+                        if !conditional {
+                            add_to_mask_if_local(
+                                ast,
+                                c,
+                                kill,
+                                name_bits,
+                                lookup_local,
+                                *escaped_mask,
+                            );
+                        }
+                    }
+                } else {
+                    check_state!(c.is_destructuring_lhs(ast), "%s", c.to_string(ast));
+                    if !conditional {
+                        let esc = *escaped_mask;
+                        NodeUtil::visit_lhs_nodes_in_node_readonly(ast, c, &mut |lhs| {
+                            add_to_mask_if_local(ast, lhs, kill, name_bits, lookup_local, esc);
+                        });
+                    }
+                    compute_gen_kill_u128(
+                        ast,
+                        c.get_first_child(ast).unwrap(),
+                        r#gen,
+                        kill,
+                        conditional,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                    );
+                    compute_gen_kill_u128(
+                        ast,
+                        c.get_second_child(ast).unwrap(),
+                        r#gen,
+                        kill,
+                        conditional,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                    );
+                }
+            }
+        }
+        Token::NAME => {
+            let name = n.get_string_ref(ast);
+            if name.length() == 9 && *name == "arguments" {
+                let before = *escaped_mask;
+                *escaped_mask |= param_escaped_mask;
+                *ordered_escaped_mask |= param_ordered_escaped_mask;
+                if *escaped_mask != before {
+                    *escaped_changed = true;
+                }
+            } else if !NodeUtil::is_lhs_by_destructuring(ast, n) {
+                add_to_mask_if_local(ast, n, r#gen, name_bits, lookup_local, *escaped_mask);
+            }
+        }
+        Token::AND
+        | Token::OR
+        | Token::COALESCE
+        | Token::HOOK
+        | Token::OPTCHAIN_GETPROP
+        | Token::OPTCHAIN_GETELEM
+        | Token::OPTCHAIN_CALL
+        | Token::DEFAULT_VALUE => {
+            if let Some(first) = n.get_first_child(ast) {
+                compute_gen_kill_u128(
+                    ast,
+                    first,
+                    r#gen,
+                    kill,
+                    conditional,
+                    name_bits,
+                    lookup_local,
+                    escaped_mask,
+                    ordered_escaped_mask,
+                    param_escaped_mask,
+                    param_ordered_escaped_mask,
+                    escaped_changed,
+                );
+                let mut child = first.get_next(ast);
+                while let Some(c) = child {
+                    child = c.get_next(ast);
+                    compute_gen_kill_u128(
+                        ast,
+                        c,
+                        r#gen,
+                        kill,
+                        true,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                    );
+                }
+            }
+        }
+        _ => {
+            if NodeUtil::is_assignment_op(ast, n) && n.get_first_child(ast).unwrap().is_name(ast) {
+                let lhs = n.get_first_child(ast).unwrap();
+                if !conditional {
+                    add_to_mask_if_local(ast, lhs, kill, name_bits, lookup_local, *escaped_mask);
+                }
+                if token != Token::ASSIGN {
+                    add_to_mask_if_local(ast, lhs, r#gen, name_bits, lookup_local, *escaped_mask);
+                }
+                let rhs_cond = conditional
+                    || matches!(
+                        token,
+                        Token::ASSIGN_AND | Token::ASSIGN_OR | Token::ASSIGN_COALESCE
+                    );
+                compute_gen_kill_u128(
+                    ast,
+                    lhs.get_next(ast).unwrap(),
+                    r#gen,
+                    kill,
+                    rhs_cond,
+                    name_bits,
+                    lookup_local,
+                    escaped_mask,
+                    ordered_escaped_mask,
+                    param_escaped_mask,
+                    param_ordered_escaped_mask,
+                    escaped_changed,
+                );
+            } else if token == Token::ASSIGN
+                && n.get_first_child(ast)
+                    .unwrap()
+                    .is_destructuring_pattern(ast)
+            {
+                if !conditional {
+                    let esc = *escaped_mask;
+                    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |child| {
+                        if child.is_name(ast) {
+                            add_to_mask_if_local(ast, child, kill, name_bits, lookup_local, esc);
+                        }
+                    });
+                }
+                compute_gen_kill_u128(
+                    ast,
+                    n.get_first_child(ast).unwrap(),
+                    r#gen,
+                    kill,
+                    conditional,
+                    name_bits,
+                    lookup_local,
+                    escaped_mask,
+                    ordered_escaped_mask,
+                    param_escaped_mask,
+                    param_ordered_escaped_mask,
+                    escaped_changed,
+                );
+                compute_gen_kill_u128(
+                    ast,
+                    n.get_second_child(ast).unwrap(),
+                    r#gen,
+                    kill,
+                    conditional,
+                    name_bits,
+                    lookup_local,
+                    escaped_mask,
+                    ordered_escaped_mask,
+                    param_escaped_mask,
+                    param_ordered_escaped_mask,
+                    escaped_changed,
+                );
+            } else if matches!(
+                token,
+                Token::ASSIGN_AND | Token::ASSIGN_OR | Token::ASSIGN_COALESCE
+            ) {
+                if let Some(first) = n.get_first_child(ast) {
+                    compute_gen_kill_u128(
+                        ast,
+                        first,
+                        r#gen,
+                        kill,
+                        conditional,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                    );
+                    let mut child = first.get_next(ast);
+                    while let Some(c) = child {
+                        child = c.get_next(ast);
+                        compute_gen_kill_u128(
+                            ast,
+                            c,
+                            r#gen,
+                            kill,
+                            true,
+                            name_bits,
+                            lookup_local,
+                            escaped_mask,
+                            ordered_escaped_mask,
+                            param_escaped_mask,
+                            param_ordered_escaped_mask,
+                            escaped_changed,
+                        );
+                    }
+                }
+            } else {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    child = c.get_next(ast);
+                    compute_gen_kill_u128(
+                        ast,
+                        c,
+                        r#gen,
+                        kill,
+                        conditional,
+                        name_bits,
+                        lookup_local,
+                        escaped_mask,
+                        ordered_escaped_mask,
+                        param_escaped_mask,
+                        param_ordered_escaped_mask,
+                        escaped_changed,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -199,8 +754,8 @@ impl PreparedLiveness {
                 ordered_escaped_bits.set(num as i32);
             }
         }
-        let mut local_var_indices = IndexMap::<JsString, i32>::default();
-        local_var_indices.reserve(all_vars_in_fn.len());
+        let mut local_var_indices = LookupMap::<JsString, i32>::with_capacity(all_vars_in_fn.len());
+        let mut name_bits = 0u64;
         let mut escaped_bits = BitSet::new(ordered_vars.len() as i32);
         for (name, &var) in &all_vars_in_fn {
             let local_scope = var.get_scope(compiler);
@@ -221,6 +776,7 @@ impl PreparedLiveness {
             };
             if local {
                 let idx = scope_variables[&var.get_name(compiler)];
+                name_bits |= 1u64 << (name.hash_code() as u32 & 63);
                 local_var_indices.insert(name.clone(), idx);
                 if is_escaped(var) {
                     escaped_bits.set(idx);
@@ -252,6 +808,7 @@ impl PreparedLiveness {
             ordered_vars,
             all_vars_in_fn,
             local_var_indices,
+            name_bits,
             escaped_bits,
             ordered_escaped_bits,
             param_vars,
@@ -290,11 +847,12 @@ impl PreparedLiveness {
         // which is the function block scope, the function scope (which is the parent of
         // `js_scope_child`), or another scope that has it as an own slot.
         let _ = js_scope_child;
-        let mut local_var_indices = IndexMap::<JsString, i32>::default();
-        local_var_indices.reserve(all_vars_in_fn.len());
+        let mut local_var_indices = LookupMap::<JsString, i32>::with_capacity(all_vars_in_fn.len());
+        let mut name_bits = 0u64;
         let mut escaped_bits = BitSet::new(ordered_vars.len() as i32);
         for (name, &var) in &all_vars_in_fn {
             let idx = scope_variables[name];
+            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
             local_var_indices.insert(name.clone(), idx);
             if escaped.contains(&var) {
                 escaped_bits.set(idx);
@@ -327,36 +885,98 @@ impl PreparedLiveness {
             ordered_vars,
             all_vars_in_fn,
             local_var_indices,
+            name_bits,
             escaped_bits,
             ordered_escaped_bits,
             param_vars,
         })
     }
 
+    /// Rust-only (performance divergence): runs liveness directly from `&FunctionVars` without
+    /// constructing `PreparedLiveness`'s five auxiliary hash maps/sets when `vars.ordered.len() <= 128`
+    /// and `CLOSURE_RS_FAST_LIVENESS=on`. Falls back to `from_function_vars` + `run_borrowed` for
+    /// `> 128` variables or `off`/`verify` modes.
+    pub(crate) fn run_for_function_vars(
+        ast: &Ast,
+        function: NodeId,
+        vars: &crate::function_vars::FunctionVars,
+        escaped: &[usize],
+        cfg: ControlFlowGraph<NodeId>,
+        escape_params_immediately: bool,
+    ) -> Option<BorrowedLiveness> {
+        let num_vars = vars.ordered.len();
+        if num_vars <= 128 && *FAST_LIVENESS_MODE == FastLivenessMode::On {
+            let params = NodeUtil::get_function_parameters(ast, function);
+            let mut param_escaped_mask = 0u128;
+            let mut param_ordered_escaped_mask = 0u128;
+            let mut child = params.get_first_child(ast);
+            while let Some(param) = child {
+                child = param.get_next(ast);
+                if param.is_name(ast) {
+                    let name = param.get_string_ref(ast);
+                    let index = vars
+                        .ordered
+                        .iter()
+                        .position(|var| var.scope == 0 && var.name == *name)?;
+                    param_ordered_escaped_mask |= 1u128 << index;
+                    if vars.all.get(name).copied() == Some(index) {
+                        param_escaped_mask |= 1u128 << index;
+                    }
+                }
+            }
+            let mut ordered_escaped_mask = 0u128;
+            for &e in escaped {
+                ordered_escaped_mask |= 1u128 << e;
+            }
+            let mut name_bits = 0u64;
+            let mut escaped_mask = 0u128;
+            for (name, &idx) in &vars.all {
+                name_bits |= 1u64 << (name.hash_code() as u32 & 63);
+                if (ordered_escaped_mask & (1u128 << idx)) != 0 {
+                    escaped_mask |= 1u128 << idx;
+                }
+            }
+            if escape_params_immediately {
+                escaped_mask |= param_escaped_mask;
+                ordered_escaped_mask |= param_ordered_escaped_mask;
+            }
+            let (cfg, in_bits, out_bits, final_ordered_escaped) = run_liveness_u128(
+                ast,
+                cfg,
+                name_bits,
+                &|name| vars.all.get(name).map(|&idx| idx as u32),
+                escaped_mask,
+                ordered_escaped_mask,
+                param_escaped_mask,
+                param_ordered_escaped_mask,
+            );
+            return Some(BorrowedLiveness {
+                inner: BorrowedLivenessInner::FastU128 {
+                    cfg,
+                    in_bits,
+                    out_bits,
+                    ordered_escaped_mask: final_ordered_escaped,
+                },
+            });
+        }
+        let prepared = Self::from_function_vars(ast, function, vars, escaped, false)?;
+        Some(prepared.run_borrowed(ast, cfg, escape_params_immediately))
+    }
+
     pub(crate) fn ordered_vars(&self) -> &[VarId] {
         &self.ordered_vars
-    }
-
-    pub(crate) fn all_vars(&self) -> &IndexMap<JsString, VarId> {
-        &self.all_vars_in_fn
-    }
-
-    pub(crate) fn var_index(&self, name: &JsString) -> i32 {
-        self.scope_variables[name]
     }
 
     pub(crate) fn into_all_vars(self) -> IndexMap<JsString, VarId> {
         self.all_vars_in_fn
     }
 
-    /// Runs backward liveness analysis borrowing this `PreparedLiveness` so worker threads perform
-    /// zero cross-thread allocations or frees of variable maps.
-    pub(crate) fn run_borrowed(
+    fn run_borrowed_legacy(
         &self,
         ast: &Ast,
         cfg: ControlFlowGraph<NodeId>,
         escape_params_immediately: bool,
-    ) -> BorrowedLiveness {
+    ) -> (DataFlowAnalysisState<NodeId>, BitSet) {
         let num_vars = self.ordered_vars.len() as i32;
         let mut state = DataFlowAnalysisState::new(cfg, false, false);
         let mut escaped_bits = self.escaped_bits.clone();
@@ -402,9 +1022,104 @@ impl PreparedLiveness {
                 input
             },
         );
+        (state, ordered_escaped_bits)
+    }
+
+    fn run_borrowed_fast_u128(
+        &self,
+        ast: &Ast,
+        cfg: ControlFlowGraph<NodeId>,
+        escape_params_immediately: bool,
+    ) -> (ControlFlowGraph<NodeId>, Vec<u128>, Vec<u128>, u128) {
+        let mut escaped_mask = bitset_to_u128(&self.escaped_bits);
+        let mut ordered_escaped_mask = bitset_to_u128(&self.ordered_escaped_bits);
+        let mut param_escaped_mask = 0u128;
+        let mut param_ordered_escaped_mask = 0u128;
+        for &(_, idx, ord_idx) in &self.param_vars {
+            if let Some(idx) = idx {
+                param_escaped_mask |= 1u128 << idx;
+            }
+            if let Some(ord_idx) = ord_idx {
+                param_ordered_escaped_mask |= 1u128 << ord_idx;
+            }
+        }
+        if escape_params_immediately {
+            escaped_mask |= param_escaped_mask;
+            ordered_escaped_mask |= param_ordered_escaped_mask;
+        }
+        run_liveness_u128(
+            ast,
+            cfg,
+            self.name_bits,
+            &|name| self.local_var_indices.get(name).map(|&idx| idx as u32),
+            escaped_mask,
+            ordered_escaped_mask,
+            param_escaped_mask,
+            param_ordered_escaped_mask,
+        )
+    }
+
+    /// Runs backward liveness analysis borrowing this `PreparedLiveness` so worker threads perform
+    /// zero cross-thread allocations or frees of variable maps.
+    pub(crate) fn run_borrowed(
+        &self,
+        ast: &Ast,
+        cfg: ControlFlowGraph<NodeId>,
+        escape_params_immediately: bool,
+    ) -> BorrowedLiveness {
+        let mode = *FAST_LIVENESS_MODE;
+        if self.ordered_vars.len() <= 128 && mode != FastLivenessMode::Off {
+            let (cfg, in_bits, out_bits, ordered_escaped_mask) =
+                self.run_borrowed_fast_u128(ast, cfg, escape_params_immediately);
+            if mode == FastLivenessMode::Verify {
+                let (legacy_state, legacy_escaped) =
+                    self.run_borrowed_legacy(ast, cfg, escape_params_immediately);
+                assert_eq!(
+                    ordered_escaped_mask,
+                    bitset_to_u128(&legacy_escaped),
+                    "CLOSURE_RS_FAST_LIVENESS=verify: ordered_escaped_bits mismatch"
+                );
+                for node_idx in 0..legacy_state.cfg.get_node_count() {
+                    let gn = DiGraphNode(node_idx);
+                    let leg = legacy_state.node_flow::<LiveVariableLattice>(gn);
+                    assert_eq!(
+                        in_bits[node_idx],
+                        bitset_to_u128(&leg.get_in().live_set),
+                        "CLOSURE_RS_FAST_LIVENESS=verify: IN mismatch at node {}",
+                        node_idx
+                    );
+                    assert_eq!(
+                        out_bits[node_idx],
+                        bitset_to_u128(&leg.get_out().live_set),
+                        "CLOSURE_RS_FAST_LIVENESS=verify: OUT mismatch at node {}",
+                        node_idx
+                    );
+                }
+                return BorrowedLiveness {
+                    inner: BorrowedLivenessInner::FastU128 {
+                        cfg: legacy_state.into_cfg(),
+                        in_bits,
+                        out_bits,
+                        ordered_escaped_mask,
+                    },
+                };
+            }
+            return BorrowedLiveness {
+                inner: BorrowedLivenessInner::FastU128 {
+                    cfg,
+                    in_bits,
+                    out_bits,
+                    ordered_escaped_mask,
+                },
+            };
+        }
+        let (state, ordered_escaped_bits) =
+            self.run_borrowed_legacy(ast, cfg, escape_params_immediately);
         BorrowedLiveness {
-            state,
-            ordered_escaped_bits,
+            inner: BorrowedLivenessInner::Legacy {
+                state,
+                ordered_escaped_bits,
+            },
         }
     }
 
@@ -432,7 +1147,7 @@ pub struct LiveVariablesAnalysis {
     /// Rust-only (performance divergence): precomputed local-variable indices, escaped bitsets,
     /// and parameter variable bindings so `compute_gen_kill`, `add_to_set_if_local`, and
     /// `mark_all_parameters_escaped` operate read-only on `&Ast` without scope lookups.
-    local_var_indices: IndexMap<JsString, i32>,
+    local_var_indices: LookupMap<JsString, i32>,
     escaped_bits: BitSet,
     ordered_escaped_bits: BitSet,
     param_vars: Vec<(VarId, Option<i32>, Option<i32>)>,
@@ -554,7 +1269,7 @@ impl LiveVariablesAnalysis {
         r#gen: &mut BitSet,
         kill: &mut BitSet,
         conditional: bool,
-        local_var_indices: &IndexMap<JsString, i32>,
+        local_var_indices: &LookupMap<JsString, i32>,
         escaped_bits: &mut BitSet,
         ordered_escaped_bits: &mut BitSet,
         param_vars: &[(VarId, Option<i32>, Option<i32>)],
@@ -581,7 +1296,7 @@ impl LiveVariablesAnalysis {
         r#gen: &mut BitSet,
         kill: &mut BitSet,
         conditional: bool,
-        local_var_indices: &IndexMap<JsString, i32>,
+        local_var_indices: &LookupMap<JsString, i32>,
         escaped_bits: &mut BitSet,
         ordered_escaped_bits: &mut BitSet,
         escaped: &mut IndexSet<VarId>,
@@ -608,7 +1323,7 @@ impl LiveVariablesAnalysis {
         r#gen: &mut BitSet,
         kill: &mut BitSet,
         conditional: bool,
-        local_var_indices: &IndexMap<JsString, i32>,
+        local_var_indices: &LookupMap<JsString, i32>,
         escaped_bits: &mut BitSet,
         ordered_escaped_bits: &mut BitSet,
         mut escaped: Option<&mut IndexSet<VarId>>,
@@ -841,7 +1556,7 @@ impl LiveVariablesAnalysis {
         r#gen: &mut BitSet,
         kill: &mut BitSet,
         conditional: bool,
-        local_var_indices: &IndexMap<JsString, i32>,
+        local_var_indices: &LookupMap<JsString, i32>,
         escaped_bits: &mut BitSet,
         ordered_escaped_bits: &mut BitSet,
         escaped: Option<&mut IndexSet<VarId>>,
@@ -866,7 +1581,7 @@ impl LiveVariablesAnalysis {
         ast: &Ast,
         node: NodeId,
         set: &mut BitSet,
-        local_var_indices: &IndexMap<JsString, i32>,
+        local_var_indices: &LookupMap<JsString, i32>,
         escaped_bits: &BitSet,
     ) {
         check_state!(node.is_name(ast), "%s", node.to_string(ast));

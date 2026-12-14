@@ -282,39 +282,52 @@ impl FunctionVars {
         let mut depth = depth;
         let mut in_non_arrow_inner = in_non_arrow_inner;
         let mut added_shadow_roots: Vec<NodeId> = Vec::new();
-        let enters_scope = if token == Token::FUNCTION {
-            if n != function {
-                depth += 1;
-                if !n.is_arrow_function(ast) {
-                    in_non_arrow_inner = true;
-                }
-                if own_name_bits != 0 {
-                    // Scan only this inner function's shallow statement tree for declarations
-                    // whose names also appear in `own_all` (the only names that can shadow outer
-                    // captures).
-                    InnerShadowCollector::scan_function(
-                        ast,
-                        n,
-                        own_name_bits,
-                        own_all,
-                        in_non_arrow_inner,
-                        inner_shadows,
-                        &mut added_shadow_roots,
-                    )?;
-                } else {
-                    let fn_name = n.get_first_child(ast)?;
-                    if !in_non_arrow_inner {
-                        InnerShadowCollector::check_implicit_name(ast, fn_name)?;
+        let enters_scope = match token {
+            Token::FUNCTION => {
+                if n != function {
+                    depth += 1;
+                    if !n.is_arrow_function(ast) {
+                        in_non_arrow_inner = true;
                     }
-                    let args = fn_name.get_next(ast)?;
-                    if !args.is_param_list(ast) {
-                        return None;
+                    if own_name_bits != 0 {
+                        // Scan only this inner function's shallow statement tree for declarations
+                        // whose names also appear in `own_all` (the only names that can shadow outer
+                        // captures).
+                        InnerShadowCollector::scan_function(
+                            ast,
+                            n,
+                            own_name_bits,
+                            own_all,
+                            in_non_arrow_inner,
+                            inner_shadows,
+                            &mut added_shadow_roots,
+                        )?;
+                    } else {
+                        let fn_name = n.get_first_child(ast)?;
+                        if !in_non_arrow_inner {
+                            InnerShadowCollector::check_implicit_name(ast, fn_name)?;
+                        }
+                        let args = fn_name.get_next(ast)?;
+                        if !args.is_param_list(ast) {
+                            return None;
+                        }
                     }
                 }
+                true
             }
-            true
-        } else {
-            Collector::traversal_creates_block_scope(ast, n)?
+            Token::BLOCK => {
+                if n.is_synthetic_block(ast) {
+                    return None;
+                }
+                n.get_parent(ast)
+                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => true,
+            _ => false,
         };
         if enters_scope {
             let is_own = depth == 0;
@@ -568,18 +581,22 @@ impl<'a> InnerShadowCollector<'a> {
         Some(())
     }
 
+    #[inline]
     fn check_implicit_name(ast: &Ast, n: NodeId) -> Option<()> {
-        if n.is_name(ast)
-            && matches!(
-                crate::abstract_scope::ImplicitVar::of(n.get_string_ref(ast)),
-                Some(
-                    crate::abstract_scope::ImplicitVar::ARGUMENTS
-                        | crate::abstract_scope::ImplicitVar::SUPER
-                        | crate::abstract_scope::ImplicitVar::THIS
+        if n.is_name(ast) {
+            let s = n.get_string_ref(ast);
+            if matches!(s.length(), 4 | 5 | 9)
+                && matches!(
+                    crate::abstract_scope::ImplicitVar::of(s),
+                    Some(
+                        crate::abstract_scope::ImplicitVar::ARGUMENTS
+                            | crate::abstract_scope::ImplicitVar::SUPER
+                            | crate::abstract_scope::ImplicitVar::THIS
+                    )
                 )
-            )
-        {
-            return None;
+            {
+                return None;
+            }
         }
         Some(())
     }
@@ -759,11 +776,16 @@ impl<'a> Collector<'a> {
 
     /// `None` for a name that may be an implicit variable (`arguments`, `exports`, `super`,
     /// `this`): scopes resolve those differently, and looking one up may create it.
+    #[inline]
     fn check_name(&self, n: NodeId) -> Option<()> {
         let ast = self.ast;
-        if n.is_name(ast) && crate::abstract_scope::ImplicitVar::of(n.get_string_ref(ast)).is_some()
-        {
-            return None;
+        if n.is_name(ast) {
+            let s = n.get_string_ref(ast);
+            if matches!(s.length(), 4 | 5 | 7 | 9)
+                && crate::abstract_scope::ImplicitVar::of(s).is_some()
+            {
+                return None;
+            }
         }
         Some(())
     }
@@ -823,11 +845,32 @@ impl<'a> Collector<'a> {
                 return Some(());
             }
             Token::CLASS => return None,
-            Token::NAME => self.check_name(n)?,
+            Token::NAME => {
+                let s = n.get_string_ref(ast);
+                if matches!(s.length(), 4 | 5 | 7 | 9)
+                    && crate::abstract_scope::ImplicitVar::of(s).is_some()
+                {
+                    return None;
+                }
+            }
+            Token::BLOCK => {
+                if n.is_synthetic_block(ast) {
+                    return None;
+                }
+                if n.get_parent(ast)
+                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+                {
+                    self.enter_block_scope(n)?;
+                }
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                self.enter_block_scope(n)?;
+            }
             _ => {}
-        }
-        if Self::traversal_creates_block_scope(ast, n)? {
-            self.enter_block_scope(n)?;
         }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {

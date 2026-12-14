@@ -43,6 +43,7 @@
 use crate::{
     AbstractCompiler,
     abstract_compiler::LifeCycleStage,
+    change_tracker::ChangeTracker,
     coding_convention::CodingConvention,
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
@@ -118,8 +119,9 @@ pub struct RenameProperties {
     prev_used_property_map: Option<Arc<VariableMap>>,
     to_remove: Vec<NodeId>,
     /// Rust-only (performance divergence): pair each candidate node with its `property_map` index
-    /// (Java keeps only the node and re-looks up the property name in `propertyMap`).
-    string_nodes_to_rename: Vec<(NodeId, usize)>,
+    /// and enclosing change scope (Java keeps only the node and re-looks up the property name in
+    /// `propertyMap` and walks parent/externs chains on every renamed node).
+    string_nodes_to_rename: Vec<(NodeId, usize, Option<NodeId>)>,
     call_node_to_parent_map: IndexMap<NodeId, NodeId>,
     reserved_first_characters: IndexSet<u16>,
     reserved_non_first_characters: IndexSet<u16>,
@@ -258,14 +260,19 @@ impl RenameProperties {
         let mut ran_parallel = false;
         if can_parallel {
             let units = parallel_parse::statement_units(&compiler.ast, root);
-            let batches = pack_rename_props_batches(&compiler.ast, &units);
+            let total_weight: u64 = units
+                .iter()
+                .map(|&u| (u.get_length(&compiler.ast).max(64)) as u64)
+                .sum();
+            let approx_batches = ((total_weight / 4096) as usize).max(1).min(units.len());
             let threads = parallel_parse::parallel_thread_count_for_chars(
-                batches.len(),
+                approx_batches,
                 1,
                 parallel_parse::root_source_chars(&compiler.ast, root),
                 500_000,
                 8,
             );
+            let batches = pack_rename_props_batches(&compiler.ast, &units, total_weight, threads);
             if mode == RenamePropsParallelMode::Verify {
                 let (constructor_externed, parallel_batches) = {
                     let mut externed_lookup: LookupSet<&JsString> =
@@ -330,9 +337,30 @@ impl RenameProperties {
                             );
                         }
                         assert_eq!(
-                            p_string_nodes, self.string_nodes_to_rename,
-                            "CLOSURE_RS_RENAME_PROPS_PARALLEL=verify: string_nodes_to_rename mismatch"
+                            p_string_nodes.len(),
+                            self.string_nodes_to_rename.len(),
+                            "CLOSURE_RS_RENAME_PROPS_PARALLEL=verify: string_nodes_to_rename len mismatch"
                         );
+                        for (&(pn, pidx, pcs), &(sn, sidx, _)) in p_string_nodes
+                            .iter()
+                            .zip(self.string_nodes_to_rename.iter())
+                        {
+                            assert_eq!(
+                                (pn, pidx),
+                                (sn, sidx),
+                                "CLOSURE_RS_RENAME_PROPS_PARALLEL=verify: string_nodes_to_rename mismatch"
+                            );
+                            if pcs.is_some() {
+                                let expected_cs = ChangeTracker::get_enclosing_change_scope_root(
+                                    &compiler.ast,
+                                    pn.get_parent(&compiler.ast),
+                                );
+                                assert_eq!(
+                                    pcs, expected_cs,
+                                    "CLOSURE_RS_RENAME_PROPS_PARALLEL=verify: change_scope mismatch"
+                                );
+                            }
+                        }
                         assert_eq!(
                             p_quoted, self.quoted_names,
                             "CLOSURE_RS_RENAME_PROPS_PARALLEL=verify: quoted_names mismatch"
@@ -378,7 +406,7 @@ impl RenameProperties {
                         }
                     }
                 }
-            } else if threads >= 2 {
+            } else {
                 let (constructor_externed, parallel_batches) = {
                     let mut externed_lookup: LookupSet<&JsString> =
                         LookupSet::with_capacity(self.externed_names.len());
@@ -387,13 +415,22 @@ impl RenameProperties {
                     }
                     let constructor_externed =
                         externed_lookup.contains(&JsString::from("constructor"));
-                    let parallel_batches = run_parallel_process_properties(
-                        &compiler.ast,
-                        compiler.get_coding_convention(),
-                        &externed_lookup,
-                        &batches,
-                        threads,
-                    );
+                    let parallel_batches = if threads >= 2 {
+                        run_parallel_process_properties(
+                            &compiler.ast,
+                            compiler.get_coding_convention(),
+                            &externed_lookup,
+                            &batches,
+                            threads,
+                        )
+                    } else {
+                        Some(vec![run_worker_props_batch(
+                            &compiler.ast,
+                            compiler.get_coding_convention(),
+                            &externed_lookup,
+                            &units,
+                        )])
+                    };
                     (constructor_externed, parallel_batches)
                 };
                 if let Some(p_batches) = parallel_batches {
@@ -425,11 +462,10 @@ impl RenameProperties {
             );
         }
 
-        let mut reserved_names: IndexSet<JsString> = IndexSet::with_capacity_and_hasher(
-            self.externed_names.len() + self.quoted_names.len(),
-            Default::default(),
-        );
-        reserved_names.extend(self.externed_names.iter().cloned());
+        // Rust-only (performance divergence): clone `externed_names`'s hash table directly instead
+        // of re-hashing every extern property name into a fresh `IndexSet`.
+        let mut reserved_names: IndexSet<JsString> = self.externed_names.clone();
+        reserved_names.reserve(self.quoted_names.len());
         reserved_names.extend(self.quoted_names.iter().cloned());
         let reserved_names: ReservedNames = Arc::new(RwLock::new(reserved_names));
 
@@ -452,8 +488,12 @@ impl RenameProperties {
         self.generate_names(&props_by_freq, &reserved_names);
 
         // Update the string nodes.
+        // Rust-only (performance divergence): deduplicate change-scope reports via pre-captured
+        // enclosing change scopes instead of walking parent/externs chains on every renamed node.
         let has_filtered = !self.filtered_out_names.is_empty();
-        for &(n, prop_idx) in &self.string_nodes_to_rename {
+        let mut last_cs: Option<NodeId> = None;
+        let mut reported_cs: LookupSet<NodeId> = LookupSet::default();
+        for &(n, prop_idx, change_scope) in &self.string_nodes_to_rename {
             let p = &self.property_map[prop_idx];
             if let Some(new_name) = &p.new_name {
                 let old_name = n.get_string_ref(compiler);
@@ -464,7 +504,16 @@ impl RenameProperties {
                 let changed = *new_name != *old_name;
                 n.set_string(compiler, new_name.clone());
                 if changed {
-                    compiler.report_change_to_enclosing_scope(n);
+                    if let Some(cs) = change_scope {
+                        if last_cs != Some(cs) {
+                            last_cs = Some(cs);
+                            if reported_cs.insert(cs) {
+                                compiler.report_change_to_change_scope(cs);
+                            }
+                        }
+                    } else {
+                        compiler.report_change_to_enclosing_scope(n);
+                    }
                 }
             }
         }
@@ -735,7 +784,7 @@ impl RenameProperties {
             self.filtered_out_names.insert(name.clone());
         }
         let prop_idx = self.count_property_occurrence_ref(name);
-        self.string_nodes_to_rename.push((n, prop_idx));
+        self.string_nodes_to_rename.push((n, prop_idx, None));
     }
 
     /// The scope and the index in its declared properties of the `#private` property `name`
@@ -1038,7 +1087,7 @@ struct DeferredPropDiag {
 
 struct WorkerPropsResult {
     local_props: IndexMap<JsString, i32>,
-    string_nodes: Vec<(NodeId, u32)>,
+    string_nodes: Vec<(NodeId, u32, Option<NodeId>)>,
     quoted_names: IndexSet<JsString>,
     call_nodes: Vec<(NodeId, NodeId)>,
     call_diags: Vec<DeferredPropDiag>,
@@ -1047,16 +1096,22 @@ struct WorkerPropsResult {
     saw_es6_constructor: bool,
 }
 
-fn pack_rename_props_batches(ast: &Ast, units: &[NodeId]) -> Vec<RenamePropsBatch> {
-    const TARGET_WEIGHT: u64 = 4096;
-    const MAX_UNITS_PER_BATCH: usize = 64;
+fn pack_rename_props_batches(
+    ast: &Ast,
+    units: &[NodeId],
+    total_weight: u64,
+    threads: usize,
+) -> Vec<RenamePropsBatch> {
+    let target_batches = (threads.max(1) * 8) as u64;
+    let target_weight = (total_weight / target_batches).max(4096);
+    let max_units_per_batch = (units.len() / target_batches as usize).max(64);
     let mut batches = Vec::new();
     let mut current_units = Vec::new();
     let mut current_weight = 0u64;
     for &unit in units {
         let w = (unit.get_length(ast).max(64)) as u64;
         if !current_units.is_empty()
-            && (current_weight + w > TARGET_WEIGHT || current_units.len() >= MAX_UNITS_PER_BATCH)
+            && (current_weight + w > target_weight || current_units.len() >= max_units_per_batch)
         {
             batches.push(RenamePropsBatch {
                 units: std::mem::take(&mut current_units),
@@ -1066,7 +1121,7 @@ fn pack_rename_props_batches(ast: &Ast, units: &[NodeId]) -> Vec<RenamePropsBatc
         }
         current_units.push(unit);
         current_weight += w;
-        if current_weight >= TARGET_WEIGHT {
+        if current_weight >= target_weight {
             batches.push(RenamePropsBatch {
                 units: std::mem::take(&mut current_units),
                 weight: current_weight,
@@ -1081,6 +1136,37 @@ fn pack_rename_props_batches(ast: &Ast, units: &[NodeId]) -> Vec<RenamePropsBatc
         });
     }
     batches
+}
+
+fn run_worker_props_batch(
+    ast: &Ast,
+    coding_convention: &dyn CodingConvention,
+    externed_names: &LookupSet<&JsString>,
+    units: &[NodeId],
+) -> WorkerPropsResult {
+    let mut worker = WorkerProcessProperties {
+        ast,
+        coding_convention,
+        externed_names,
+        current_private_scope: None,
+        current_change_scope: None,
+        out: WorkerPropsResult {
+            local_props: IndexMap::default(),
+            string_nodes: Vec::new(),
+            quoted_names: IndexSet::default(),
+            call_nodes: Vec::new(),
+            call_diags: Vec::new(),
+            to_remove: Vec::new(),
+            private_scopes: Vec::new(),
+            saw_es6_constructor: false,
+        },
+    };
+    for &unit in units {
+        let parent = unit.get_parent(ast);
+        worker.current_change_scope = ChangeTracker::get_enclosing_change_scope_root(ast, parent);
+        worker.traverse_node(unit, parent);
+    }
+    worker.out
 }
 
 fn run_parallel_process_properties(
@@ -1105,27 +1191,7 @@ fn run_parallel_process_properties(
             Some((
                 batch_idx,
                 parallel_parse::catch_unwind_quietly(|| {
-                    let mut worker = WorkerProcessProperties {
-                        ast,
-                        coding_convention,
-                        externed_names,
-                        current_private_scope: None,
-                        out: WorkerPropsResult {
-                            local_props: IndexMap::default(),
-                            string_nodes: Vec::new(),
-                            quoted_names: IndexSet::default(),
-                            call_nodes: Vec::new(),
-                            call_diags: Vec::new(),
-                            to_remove: Vec::new(),
-                            private_scopes: Vec::new(),
-                            saw_es6_constructor: false,
-                        },
-                    };
-                    for &unit in &batch.units {
-                        let parent = unit.get_parent(ast);
-                        worker.traverse_node(unit, parent);
-                    }
-                    worker.out
+                    run_worker_props_batch(ast, coding_convention, externed_names, &batch.units)
                 }),
             ))
         },
@@ -1142,7 +1208,7 @@ fn run_parallel_process_properties(
 fn merge_parallel_props(
     batches: Vec<WorkerPropsResult>,
     property_map: &mut IndexMap<JsString, Property>,
-    string_nodes_to_rename: &mut Vec<(NodeId, usize)>,
+    string_nodes_to_rename: &mut Vec<(NodeId, usize, Option<NodeId>)>,
     quoted_names: &mut IndexSet<JsString>,
     call_node_to_parent_map: &mut IndexMap<NodeId, NodeId>,
     to_remove: &mut Vec<NodeId>,
@@ -1167,8 +1233,8 @@ fn merge_parallel_props(
             };
             remap.push(idx);
         }
-        for (node, local_idx) in batch.string_nodes {
-            string_nodes_to_rename.push((node, remap[local_idx as usize]));
+        for (node, local_idx, cs) in batch.string_nodes {
+            string_nodes_to_rename.push((node, remap[local_idx as usize], cs));
         }
         for name in batch.quoted_names {
             if !quoted_names.contains(&name) {
@@ -1205,6 +1271,7 @@ struct WorkerProcessProperties<'a> {
     coding_convention: &'a dyn CodingConvention,
     externed_names: &'a LookupSet<&'a JsString>,
     current_private_scope: Option<usize>,
+    current_change_scope: Option<NodeId>,
     out: WorkerPropsResult,
 }
 
@@ -1246,7 +1313,9 @@ impl WorkerProcessProperties<'_> {
             return;
         }
         let local_idx = self.count_prop(name);
-        self.out.string_nodes.push((n, local_idx));
+        self.out
+            .string_nodes
+            .push((n, local_idx, self.current_change_scope));
     }
 
     fn count_call_candidates(&mut self, call_node: NodeId) {
@@ -1379,6 +1448,18 @@ impl WorkerProcessProperties<'_> {
 
     fn traverse_node(&mut self, n: NodeId, parent: Option<NodeId>) {
         match n.get_token(self.ast) {
+            Token::FUNCTION | Token::SCRIPT => {
+                let prev_cs = self.current_change_scope;
+                self.current_change_scope = Some(n);
+                let mut child = n.get_first_child(self.ast);
+                while let Some(c) = child {
+                    self.traverse_node(c, Some(n));
+                    child = c.get_next(self.ast);
+                }
+                self.current_change_scope = prev_cs;
+                self.visit_node(n, parent);
+                return;
+            }
             Token::CLASS => {
                 let class_name = n.get_first_child(self.ast).unwrap();
                 let extends_clause = class_name.get_next(self.ast).unwrap();

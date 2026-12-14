@@ -36,7 +36,11 @@ use closure_rhino::{
     node::{Ast, NodeId},
     token::Token,
 };
-use std::{cell::RefCell, collections::VecDeque};
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
+};
 
 pub(crate) type LinearScripts = IndexMap<NodeId, Vec<NodeId>>;
 
@@ -371,19 +375,23 @@ impl ControlFlowAnalysis {
         // astPosition.put(null, ++astPositionCounter)
         let positions = self.cfg_node_positions();
         self.priority_counter = 0;
-        self.prioritize_from_entry_node(ast, self.cfg.get_entry(), &positions);
+        let all_positioned = positions.iter().all(Option::is_some);
+        self.prioritize_from_entry_node(ast, self.cfg.get_entry(), &positions, all_positioned);
+        let node_count = self.cfg.get_node_count();
         if self.should_traverse_functions {
-            for candidate in self.cfg.get_nodes() {
+            for id in 0..node_count {
+                let candidate = DiGraphNode(id);
                 if candidate
                     .get_value(&self.cfg)
                     .is_some_and(|n| n.is_function(ast))
                 {
-                    self.prioritize_from_entry_node(ast, candidate, &positions);
+                    self.prioritize_from_entry_node(ast, candidate, &positions, all_positioned);
                 }
             }
         }
         self.ast_position = Vec::new();
-        for candidate in self.cfg.get_nodes() {
+        for id in 0..node_count {
+            let candidate = DiGraphNode(id);
             if !candidate.has_priority(&self.cfg) {
                 self.priority_counter += 1;
                 candidate.set_priority(&mut self.cfg, self.priority_counter);
@@ -536,7 +544,34 @@ impl ControlFlowAnalysis {
         ast: &Ast,
         entry: DiGraphNode,
         positions: &[Option<i32>],
+        all_positioned: bool,
     ) {
+        if all_positioned {
+            // Rust-only (performance divergence): every CFG node has a unique AST position, so
+            // a direct `BinaryHeap<Reverse<(pos, id)>>` preserves Java's exact dequeue order
+            // without closure dispatch or enqueuing already-prioritized successors.
+            if entry.has_priority(&self.cfg) {
+                return;
+            }
+            let mut worklist: BinaryHeap<Reverse<(i32, usize)>> = BinaryHeap::with_capacity(16);
+            worklist.push(Reverse((positions[entry.0].unwrap(), entry.0)));
+            while let Some(Reverse((_, id))) = worklist.pop() {
+                let current = DiGraphNode(id);
+                if current.has_priority(&self.cfg) {
+                    continue;
+                }
+                self.priority_counter += 1;
+                current.set_priority(&mut self.cfg, self.priority_counter);
+                let cfg = &self.cfg;
+                for &edge in cfg.node_out_edges(current) {
+                    let succ = cfg.edge_node_b(edge);
+                    if !succ.has_priority(cfg) {
+                        worklist.push(Reverse((positions[succ.0].unwrap(), succ.0)));
+                    }
+                }
+            }
+            return;
+        }
         let mut worklist: PriorityQueue<DiGraphNode> = PriorityQueue::new(10);
         worklist.add(
             entry,
