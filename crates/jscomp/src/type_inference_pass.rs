@@ -1087,4 +1087,159 @@ mod tests {
         );
         assert_eq!(direct, infer_with_recording(true));
     }
+
+    #[test]
+    fn acyclic_inference_matches_cfg_on_unreachable_and_dynamic_bottom() {
+        use crate::type_inference::acyclic_inference_for_test as mode_ctl;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        struct ResetMode;
+        impl Drop for ResetMode {
+            fn drop(&mut self) {
+                mode_ctl::MODE.store(0, Relaxed);
+            }
+        }
+        let _reset = ResetMode;
+
+        const CODE: &str = r#"
+            function unreachableAfterReturn(flag) {
+                return 0;
+                if (/^--?/.test()) 0;
+            }
+            function unreachableAndAfterReturn() {
+                return;
+                if (1 && 1) 0;
+            }
+            /** @constructor */
+            function EventEmitter() {
+                return;
+                if (typeof this.options.onCloseStart) 0;
+            }
+            function unreachableAfterPropAssign() {
+                this._dropTarget = 0;
+                return;
+                if (this._dropTarget) 0;
+            }
+            function unreachableInsideIfBlock(a, b) {
+                if (a === 0 && b === 0) {
+                    return;
+                    if (this.stackPointers.length < 1) return;
+                }
+                return 1;
+            }
+            function unreachableAfterBothArmsTerminate(c, x) {
+                if (c) {
+                    return 1;
+                } else {
+                    throw new Error();
+                }
+                if (x && x.foo) 0;
+            }
+            function unreachableAfterNestedBlock(x) {
+                {
+                    return 1;
+                }
+                if (x) 0;
+            }
+            function dynamicBottomNestedIf(z) {
+                /** @type {null} */ var y = null;
+                if (y !== null && y.foo) {
+                    if (z && z.bar) {
+                        var inner = 1;
+                    }
+                }
+                return z;
+            }
+            function dynamicBothArmsBottomThenIf(z) {
+                /** @type {null} */ var y = null;
+                var x = 0;
+                if (y !== null && y.a) {
+                    x = 1;
+                } else if (y !== null && y.b) {
+                    x = 2;
+                } else {
+                    return x;
+                }
+                if (z) {
+                    x = 3;
+                }
+                return x;
+            }
+            function hoistedFnAfterReturn() {
+                return helper();
+                function helper() { return 42; }
+            }
+        "#;
+
+        fn run(mode: u8) -> (InferenceResult, Vec<(String, bool)>) {
+            let mut compiler = Compiler::new();
+            let script = compiler.parse_test_code(CODE);
+            let externs = IR::root(&mut compiler, &[]);
+            let sources = IR::root(&mut compiler, &[script]);
+            let root = IR::root(&mut compiler, &[externs, sources]);
+
+            let mut classified = Vec::new();
+            let mut child = script.get_first_child(&compiler);
+            while let Some(n) = child {
+                if n.is_function(&compiler) {
+                    let name = n
+                        .get_first_child(&compiler)
+                        .unwrap()
+                        .get_string(&compiler)
+                        .to_string();
+                    let is_acyclic =
+                        TypeInference::classify_acyclic_function(&compiler, n).is_some();
+                    classified.push((name, is_acyclic));
+                }
+                child = n.get_next(&compiler);
+            }
+
+            let interpreter = compiler.get_reverse_abstract_interpreter();
+            let creator = TypedScopeCreator::new(&mut compiler);
+            let mut pass = TypeInferencePass::new(&mut compiler, interpreter, creator);
+            mode_ctl::MODE.store(mode, Relaxed);
+            pass.infer_all_scopes(&mut compiler, root);
+            mode_ctl::MODE.store(0, Relaxed);
+            (results(compiler, root, pass), classified)
+        }
+
+        let (cfg_ref, classified) = run(2);
+        let (acyclic_on, _) = run(1);
+        let (acyclic_verify, _) = run(3);
+
+        // Static dead code after return/throw/terminating-if/block must bail out to CFG, while
+        // dynamically-bottom branches and hoisted `function` decls stay on the acyclic path.
+        for (name, is_acyclic) in classified {
+            match name.as_str() {
+                "unreachableAfterReturn"
+                | "unreachableAndAfterReturn"
+                | "EventEmitter"
+                | "unreachableAfterPropAssign"
+                | "unreachableInsideIfBlock"
+                | "unreachableAfterBothArmsTerminate"
+                | "unreachableAfterNestedBlock" => {
+                    assert!(!is_acyclic, "{name} has static dead code and must bail out");
+                }
+                "dynamicBottomNestedIf"
+                | "dynamicBothArmsBottomThenIf"
+                | "hoistedFnAfterReturn" => {
+                    assert!(is_acyclic, "{name} should stay on the acyclic fast path");
+                }
+                other => panic!("unexpected function {other}"),
+            }
+        }
+
+        assert_eq!(acyclic_on, cfg_ref);
+        // `Verify` runs `fast`, undeclares newly added qualified vars, and runs `ref`, so
+        // re-declared qualified vars get fresh `TypedVar` arena indices with identical content.
+        assert_eq!(acyclic_verify.nodes, cfg_ref.nodes);
+        assert_eq!(acyclic_verify.diagnostics, cfg_ref.diagnostics);
+        let strip_var_id = |r: &InferenceResult| {
+            r.slots
+                .iter()
+                .map(|(_, scope, ty, name, inferred)| (*scope, *ty, name.clone(), *inferred))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strip_var_id(&acyclic_verify), strip_var_id(&cfg_ref));
+    }
 }
