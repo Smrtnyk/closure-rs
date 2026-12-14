@@ -106,7 +106,7 @@ pub struct ScopeArena {
 /// `ScopeArena::scopes`.
 #[derive(Debug, Default)]
 pub(crate) struct ScopeMirror {
-    pub(crate) scopes: ChunkedVec<ScopeMeta>,
+    pub(crate) scopes: Vec<ScopeMeta>,
 }
 
 /// Rust-only (performance divergence): the slot through which the compiler lends its
@@ -126,13 +126,14 @@ enum LookupName<'a> {
 /// the name and its full spelling, including when the cached result is an absent binding.
 ///
 /// Rust-only (performance divergence): hit entries are stored in a compact 16-byte `Copy` table
-/// (1024 slots = 16 KB, L1-resident) with zero `JsString` cloning or refcount traffic — verifying
+/// (2048 slots = 32 KB, L1-resident) with zero `JsString` cloning or refcount traffic — verifying
 /// the spelling directly against `ScopeArena::vars[var].name` — while unresolved (`None`) lookups
-/// use a tiny 64-slot side table allocated lazily. Entries are invalidated only when a mutated or
-/// reparented scope was actually visited in the current generation (`ScopeMeta::lookup_gen`), so
-/// reparenting unvisited reused scopes in `SyntacticScopeCache::reuse` preserves cached hits.
-const SCOPE_LOOKUP_CACHE_SIZE: usize = 1024;
-const SCOPE_MISS_CACHE_SIZE: usize = 64;
+/// use a 128-slot side table allocated lazily with a `u32` hash guard. Entries are invalidated
+/// only when a mutated or reparented scope was actually visited in the current generation
+/// (`ScopeMeta::lookup_gen`), so reparenting unvisited reused scopes in
+/// `SyntacticScopeCache::reuse` preserves cached hits.
+const SCOPE_LOOKUP_CACHE_SIZE: usize = 2048;
+const SCOPE_MISS_CACHE_SIZE: usize = 128;
 
 const fn java_hash_ascii(bytes: &[u8]) -> u32 {
     let mut h = 0u32;
@@ -168,6 +169,7 @@ struct CachedHit {
 struct CachedMiss {
     scope: ScopeId,
     name: JsString,
+    hash: u32,
     generation: u16,
 }
 
@@ -182,6 +184,11 @@ impl Default for ScopeLookupCache {
 }
 
 impl ScopeLookupCache {
+    #[inline]
+    pub(crate) fn generation(&self) -> u16 {
+        self.generation
+    }
+
     #[inline]
     fn invalidate_scope(compiler: &mut AbstractCompiler, scope: ScopeId) {
         let generation = compiler.scope_lookups.generation;
@@ -198,9 +205,8 @@ impl ScopeLookupCache {
             compiler.scope_lookups.generation = 1;
             compiler.scope_lookups.hits.fill(CachedHit::default());
             compiler.scope_lookups.misses.fill_with(|| None);
-            let len = compiler.scope_mirror.scopes.len();
-            for i in 0..len {
-                compiler.scope_mirror.scopes[i].lookup_gen = 0;
+            for meta in &mut compiler.scope_mirror.scopes {
+                meta.lookup_gen = 0;
             }
         } else {
             compiler.scope_lookups.generation = next;
@@ -284,9 +290,26 @@ impl ScopeId {
         scope
     }
 
+    /// Rust-only (performance divergence): 2-bit Bloom mask derived from the Java string hash,
+    /// cutting false-positive `VarMap::get` probes on small local scopes with zero extra memory.
+    #[inline(always)]
+    pub(crate) fn name_mask_for_hash(hash: u32) -> u64 {
+        let b1 = 1u64 << (hash & 63);
+        let b2 = 1u64 << ((hash.wrapping_mul(0x9e37_79b1) >> 26) & 63);
+        b1 | b2
+    }
+
     #[inline(always)]
     fn name_bit(name: &JsString) -> u64 {
-        1 << (name.hash_code() as u32 & 63)
+        Self::name_mask_for_hash(name.hash_code() as u32)
+    }
+
+    /// Rust-only (performance divergence): fast explicit-declaration presence check for
+    /// non-implicit names via the 2-bit Bloom mask in `ScopeMirror`.
+    #[inline(always)]
+    pub(crate) fn may_declare_explicit_hash(self, compiler: &AbstractCompiler, hash: u32) -> bool {
+        let mask = Self::name_mask_for_hash(hash);
+        (compiler.scope_mirror.scopes[self.index()].name_bits & mask) == mask
     }
 
     /// Resolve a NAME or IMPORT_STAR node in this scope. Repeated ordinary lookups
@@ -311,13 +334,13 @@ impl ScopeId {
             let name = name.clone();
             return crate::abstract_scope::abstract_scope_get_var(self, compiler, &name);
         }
-        let bit = 1u64 << (hash & 63);
+        let mask = Self::name_mask_for_hash(hash);
         // Sibling scopes that cannot declare this spelling share the same lookup.
         let mut start = self;
-        let mirror = &compiler.scope_mirror.scopes;
+        let mirror = compiler.scope_mirror.scopes.as_slice();
         loop {
             let meta = &mirror[start.index()];
-            if meta.name_bits & bit != 0 {
+            if (meta.name_bits & mask) == mask {
                 break;
             }
             start = meta.parent?;
@@ -342,6 +365,7 @@ impl ScopeId {
             .get(miss_index)
             .and_then(Option::as_ref)
             && entry.generation == generation
+            && entry.hash == hash
             && entry.scope == start
             && entry.name == *name
         {
@@ -350,13 +374,8 @@ impl ScopeId {
         // Walk from `start` up the parent chain with disjoint borrows (zero `JsString` cloning),
         // marking each visited scope with `generation` so any subsequent mutation or reparenting
         // of a scope that contributed to this cached answer invalidates `scope_lookups`.
-        let ast = &compiler.ast;
-        let name = match source {
-            LookupName::Node(node) => node.get_string_ref(ast),
-            LookupName::Spelling(name) => name,
-        };
         let arena = &compiler.scope_arena;
-        let mirror = &mut compiler.scope_mirror.scopes;
+        let mirror = compiler.scope_mirror.scopes.as_mut_slice();
         let mut current = start;
         let var = loop {
             let idx = current.index();
@@ -364,7 +383,7 @@ impl ScopeId {
             if meta.lookup_gen != generation {
                 meta.lookup_gen = generation;
             }
-            if meta.name_bits & bit != 0
+            if (meta.name_bits & mask) == mask
                 && let Some(&var) = arena.scopes[idx].abstract_scope.vars.get(name)
             {
                 break Some(var);
@@ -394,6 +413,7 @@ impl ScopeId {
             cache.misses[miss_index] = Some(CachedMiss {
                 scope: start,
                 name: name.clone(),
+                hash,
                 generation,
             });
         }
@@ -416,6 +436,48 @@ impl ScopeId {
     #[inline]
     pub fn get_parent(self, compiler: &AbstractCompiler) -> Option<Self> {
         compiler.scope_mirror.scopes[self.index()].parent
+    }
+
+    /// Rust-only (performance divergence): fast declaration entry point for
+    /// `SyntacticScopeCreator::ScopeScanner::declare_var` when `name` is non-empty, not an
+    /// implicit var, absent from `self`, and shadowing has already been verified.
+    #[inline]
+    pub(crate) fn declare_from_scanner(
+        self,
+        compiler: &mut AbstractCompiler,
+        name: JsString,
+        name_hash: u32,
+        name_node: NodeId,
+        input: Option<CompilerInput>,
+    ) -> VarId {
+        check_argument!(!name.is_empty());
+        let idx = self.index();
+        let meta = compiler.scope_mirror.scopes[idx];
+        if meta.kept || meta.lookup_gen == compiler.scope_lookups.generation {
+            self.note_mutation(compiler);
+        }
+        compiler.scope_mirror.scopes[idx].name_bits |= Self::name_mask_for_hash(name_hash);
+        VarId::check_name_node(compiler, Some(name_node));
+        let index = i32::try_from(
+            ScopeArena::read(compiler).scopes[idx]
+                .abstract_scope
+                .vars
+                .len(),
+        )
+        .unwrap();
+        let data = crate::abstract_var::AbstractVarData::new(
+            compiler,
+            name.clone(),
+            Some(name_node),
+            Some(self),
+            index,
+            input,
+            None,
+        );
+        let arena = ScopeArena::write(compiler);
+        let var = VarId::push(arena, data);
+        arena.scopes[idx].abstract_scope.vars.insert(name, var);
+        var
     }
 
     // port: Scope#declare
@@ -733,43 +795,6 @@ impl ScopeId {
                     node.get_parent(compiler).is_some() && node.get_string_ref(compiler) == name
                 }
                 _ => true,
-            })
-    }
-
-    /// Rust-only (performance divergence): collects `(name_node, name)` for every var of this
-    /// scope whose declaring `NAME` node is a child of a `Token::FUNCTION` (the only declared
-    /// names in a non-global scope that lie outside the scope's own change scope).
-    pub(crate) fn declared_function_names(
-        self,
-        compiler: &AbstractCompiler,
-    ) -> Vec<(NodeId, JsString)> {
-        let arena = ScopeArena::read(compiler);
-        let mut out = Vec::new();
-        for (name, var) in arena.scopes[self.index()].abstract_scope.vars.iter() {
-            if let Some(node) = arena.vars[var.index()].name_node
-                && node
-                    .get_parent(compiler)
-                    .is_some_and(|parent| parent.is_function(compiler))
-            {
-                out.push((node, name.clone()));
-            }
-        }
-        out
-    }
-
-    /// Rust-only (performance divergence): whether a var of this scope is the name of a function
-    /// (see `declared_names_unchanged`).
-    pub(crate) fn declares_functions(self, compiler: &AbstractCompiler) -> bool {
-        let arena = ScopeArena::read(compiler);
-        arena.scopes[self.index()]
-            .abstract_scope
-            .vars
-            .values()
-            .any(|var| {
-                arena.vars[var.index()]
-                    .name_node
-                    .and_then(|node| node.get_parent(compiler))
-                    .is_some_and(|parent| parent.is_function(compiler))
             })
     }
 
