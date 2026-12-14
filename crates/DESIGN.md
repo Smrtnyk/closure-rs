@@ -2345,3 +2345,69 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `InlineObjectLiterals` adds bottom-up clean screening and dry-run skipping, `InlineSimpleMethods`
   pre-reduces unit logs with callee Bloom masks (`CLOSURE_RS_INLINE_SIMPLE_METHODS_CACHE=off|verify`),
   and `DeadPropertyAssignmentElimination` tracks changed scopes incrementally (`CLOSURE_RS_DPAE_FAST=off|verify`).
+- `rhino/{js_string,rhino_string_pool,node,node/snapshot}.rs`,
+  `parsing/parser/{line_number_scanner,scanner,parser}.rs`,
+  `sourcemap/{base64_vlq,source_map_generator_v3}.rs`,
+  `jscomp/deps/{js_file_line_parser,js_file_line_parser/lines,js_file_regex_parser,module_names}.rs`,
+  `jscomp/modules/es_module_processor.rs`,
+  `jscomp/{es6_rewrite_modules,polyfill_usage_finder,source_map,code_consumer,code_printer,code_generator}.rs`:
+  zero-alloc UTF-16 dep scanner (`CLOSURE_RS_FAST_DEP_SCAN=off|verify`), direct `&Ast`
+  mutable-export pre-scan (`CLOSURE_RS_FAST_MUTABLE_EXPORTS=off|verify`), inline `0..=8191`
+  `NodeKindTag::InlineNumber`, interned `OriginalNameId` and SplitMix64+`ASCII1` `RhinoStringPool`
+  caching, single-shot `FastBundle` pre-reservation, borrow-based `SourceMapResolver`/`MappingNames`/
+  stack `Base64VLQ::encode_into_slice`, and `CodeGenerator`/`FastGuardedScanner`/`Parser` hot-path
+  splits.
+- `jscomp/{peephole_optimizations_pass,peephole_remove_dead_code,peephole_minimize_conditions,peephole_fold_constants,peephole_collect_property_assignments,peephole_substitute_alternate_syntax,exploit_assigns,ast_analyzer}.rs`:
+  whole function-body `BLOCK` fixpoint/prescreen skipping with `DeepFunctionStamp` reuse
+  (`CLOSURE_RS_PEEPHOLE_FN_BODY_SKIP=off|verify`), per-token prescreen tables and tightened
+  `CandidateRules`/`node_may_change`, `PeepholeRemoveDeadCode` zero-alloc comma cache
+  (`CLOSURE_RS_RDC_COMMA_CACHE=off|verify`) and trivial side-effect fast paths, stack-only
+  `PeepholeMinimizeConditions` cost pre-screen (`CLOSURE_RS_MIN_COND_FAST=off|verify`), single-spine
+  `ExploitAssigns`, and borrowed-string/single-flag `AstAnalyzer` and `PeepholeFoldConstants` fast
+  rejects.
+- `jscomp/{must_be_reaching_variable_def,maybe_reaching_variable_use,live_variables_analysis,data_flow_analysis,control_flow_graph,control_flow_analysis,function_vars,flow_sensitive_inline_variables,dead_assignments_elimination,coalesce_variable_names,normalize,make_declared_names_unique,denormalize,rename_vars,rename_properties,check_unreachable_code,check_missing_return}.rs`,
+  `jscomp/graph/{check_paths_between_nodes,linked_directed_graph}.rs`:
+  dense `Vec<u32>` `MustDef` (`CLOSURE_RS_DENSE_MUST_DEF=off|verify`) and `MaybeUse`
+  (`CLOSURE_RS_DENSE_MAYBE_USE=off|verify`) lattices, cached `Vec<u128>` `LiveVariablesAnalysis`
+  borrowing `&FunctionVars` (`CLOSURE_RS_FAST_LIVENESS=off|verify`), `BinaryHeap` DFA worklist,
+  read-only `Vec<u8>`/`Vec<bool>` CFG path and reachability checks, deduplicated change-scope
+  reporting and worker batch dedup in `RenameVars`/`RenameProperties`/`ContextualRenameInverter`/
+  `Denormalize`, and two-phase no-separator parallel string interning in `Normalize` Pass 1.
+- `jstype/{function_type,js_type,js_type_registry,js_type_registry/snapshot,object_type,property,property_map,prototype_object_type,union_type}.rs`,
+  `jscomp/{typed_scope,typed_scope_creator,typed_scope_creator/typed_externs,var_map,linked_flow_scope,type_inference,type_check,infer_js_doc_info,check_access_controls}.rs`,
+  `jscomp/disambiguate/{disambiguate_properties,color_find_property_references,cluster_propagator,ambiguate_properties}.rs`,
+  `jscomp/serialization/{convert_types_to_colors,color_pool,js_type_reconserializer,serialize_types_to_pointers,string_pool,runtime_libraries}.rs`:
+  single-pass `DisambiguateProperties`/`CompactExternCollector`/zero-extern single-cluster exit
+  (`CLOSURE_RS_FAST_DISAMBIGUATE=off|verify`) and `AmbiguateProperties` fast path
+  (`CLOSURE_RS_FAST_AMBIGUATE=off|verify`), parallel `HAS_TYPES` `UntypedScanPlan` + zero-copy
+  stack-interned `StringPool` + `SingleShardDirectReconciler`
+  (`CLOSURE_RS_FAST_TYPES_TO_COLORS`/`DIRECT_COLOR_POOL=off|verify`), bundled-extern
+  `CheckAccessControls` skip and memoized prototype walks (`CLOSURE_RS_FAST_ACCESS_CONTROLS=off|verify`),
+  1-byte `JSTypeData::unknown_state` + single-walk property lookup + non-empty `TypedScope` parent
+  skip links, memoized `add_missing_interface_properties` + expanded linear-extern inference, and
+  warning-guard-gated `TypeCheck` missing-property fast skips.
+- `jscomp/{function_injector,inline_functions,devirtualize_methods,inline_simple_methods,optimize_calls,optimize_returns,optimize_parameters,pure_function_identifier,inline_object_literals,global_namespace,cross_chunk_reference_collector,inline_properties}.rs`:
+  cached `ExpressionDecomposer` and scope-free/`NeedsDecomposerOnly` `InlineFunctions`
+  prescreening, parallel read-only `DevirtualizeMethods` screening
+  (`CLOSURE_RS_DEVIRTUALIZE_PARALLEL=off|verify`) with fused disqualifying-body and precomputed
+  chunk checks, chunked `InlineSimpleMethods` units with persistent L1 extern Bloom, statement-only
+  `OptimizeReturns` filtering + pre-interned `IdSymRecorder`/Bloom `ReferenceMapBuilder` + inline
+  64-bit `OptimizeParameters`, 500K-char parallel `PureFunctionIdentifier` with accessor Bloom,
+  clean-cache early-stop `InlineObjectLiterals`, recursive `GlobalNamespace`/`CrossChunkReferenceCollector`
+  scanners, and single-dispatch `InlineProperties` with cached 64K-bit extern Bloom.
+- `jscomp/{syntactic_scope_cache,scope,basic_block,reference,reference_collector,inline_variables,variable_reference_check,infer_consts}.rs`,
+  `jscomp/reference_collector/{function_body,clean_subtree,leaf_screen}.rs`:
+  paired `NodeStamp` and rolling `RootChangeLog` + `fn_decl_names` reuse in `SyntacticScopeCache`,
+  L1 16B `Copy` `ScopeLookupCache` with `lookup_gen` and inlined `ScopeId` accessors, unified
+  `FunctionReferenceCache` with table-driven tail-looping `FunctionBodySites`/`NameTable` and
+  parallel high-height/non-leaf `collect_delegating`, L2 present-bitset/flag-surviving/
+  `ScreenedNegative` `CleanSubtreeCache` with per-cache `last_screen_mark`, deferred pure
+  `EnterEmptyScope` replay, cached leaf `first_names` in `MissingGlobalsBehavior`, and
+  `InlineVariables`/`VariableReferenceCheck` hot-loop fast paths.
+- `jscomp/{gather_getter_and_setter_properties,remove_unused_code,remove_unused_code/parallel_leaf}.rs`:
+  per-script/whole-root `GetterSetterCache` (`CLOSURE_RS_GATHER_ACCESSORS_CACHE=off|verify`) with
+  post-optimization bypass and monomorphized `walk_nonleaf_inner`, plus `RemoveUnusedCode`
+  O(depth) guarded-polyfill screener (`CLOSURE_RS_RUC_GUARD_FAST=off|verify`), dense `prop_id`
+  removable/pinning tables (`CLOSURE_RS_RUC_DENSE_PROPS=off`), SIMPLE-mode polyfill witness
+  summaries (`CLOSURE_RS_RUC_POLYFILL_SUMMARY=off`), epoch-based summary stamp sync, and fixed
+  `&JsString` `LeafSimScratch::prop_cache`.
