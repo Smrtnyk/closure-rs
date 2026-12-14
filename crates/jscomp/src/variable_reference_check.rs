@@ -194,9 +194,11 @@ impl VariableReferenceCheck {
         reference: &Reference,
         reference_node: NodeId,
     ) {
+        // Rust-only (performance divergence): check the O(1) `added_block` flag before
+        // `is_var_declaration` (which walks up parent pointers).
         let grandparent = reference.get_grandparent(compiler).unwrap();
-        if !reference.is_var_declaration(compiler)
-            && grandparent.is_added_block(compiler)
+        if grandparent.is_added_block(compiler)
+            && !reference.is_var_declaration(compiler)
             && BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS.contains(
                 &grandparent
                     .get_parent(compiler)
@@ -602,16 +604,16 @@ impl<'a> ReferenceCheckingBehavior<'a> {
         function_scope: ScopeId,
         references: &[Reference],
     ) {
-        let name = v.get_name(compiler);
-        let maybe_param = function_scope.get_var(compiler, name.clone());
-        if let Some(maybe_param) = maybe_param
-            && maybe_param.is_param(compiler)
-            && maybe_param.get_scope(compiler) == function_scope
-        {
+        // Rust-only (performance divergence): `v` is an own variable of `function_scope`, so
+        // `function_scope.get_var(v.get_name())` is always `Some(v)` — avoid the redundant hash
+        // lookup and `JsString` clone on every function-scope variable.
+        if v.is_param(compiler) && v.get_scope(compiler) == function_scope {
+            let v_name_node = v.get_name_node(compiler);
             for r in references {
                 if (r.is_var_declaration(compiler) || r.is_hoisted_function(compiler))
-                    && Some(r.get_node()) != v.get_name_node(compiler)
+                    && Some(r.get_node()) != v_name_node
                 {
+                    let name = v.get_name(compiler);
                     let error = JSError::make(
                         compiler,
                         r.get_node(),
@@ -680,6 +682,12 @@ impl<'a> ReferenceCheckingBehavior<'a> {
             has_seen_declaration = true;
         }
 
+        let check_unused_locals = self.outer.check_unused_locals;
+        let v_is_const = v.is_const(compiler);
+        let v_is_let_or_const = v_is_const || v.is_let(compiler);
+        let v_scope = Some(v.get_scope(compiler));
+        let v_node = v.get_node(compiler);
+
         for (index, reference) in references.iter().enumerate() {
             if Some(index) == hoisted_fn {
                 continue;
@@ -688,28 +696,37 @@ impl<'a> ReferenceCheckingBehavior<'a> {
             let reference_node = reference.get_node();
             let basic_block = reference.get_basic_block().unwrap();
             let is_declaration = reference.is_declaration(compiler);
-            let is_assignment = is_declaration || reference.is_lvalue(compiler);
 
             if is_declaration {
                 // Checks for declarations
                 has_seen_declaration = true;
-                has_errors = self.outer.check_redeclaration(
-                    compiler,
-                    v,
-                    reference,
-                    reference_node,
-                    hoisted_fn.map(|i| &references[i]),
-                    basic_block,
-                );
+                // Rust-only (performance divergence): when `blocks_with_declarations` is empty and
+                // `reference_node` is `v`'s own declaring node, neither redeclaration nor
+                // var/catch shadowing can trigger.
+                has_errors = if self.outer.blocks_with_declarations.is_empty()
+                    && v_node == Some(reference_node)
+                {
+                    false
+                } else {
+                    self.outer.check_redeclaration(
+                        compiler,
+                        v,
+                        reference,
+                        reference_node,
+                        hoisted_fn.map(|i| &references[i]),
+                        basic_block,
+                    )
+                };
                 // Add the current basic block after checking redeclarations
                 self.outer.add_block_with_declaration(basic_block);
                 self.outer
                     .check_blockless_declaration(compiler, v, reference, reference_node);
 
-                if reference
-                    .get_grandparent(compiler)
-                    .unwrap()
-                    .is_export(compiler)
+                if check_unused_locals
+                    && reference
+                        .get_grandparent(compiler)
+                        .unwrap()
+                        .is_export(compiler)
                 {
                     is_read = true;
                 }
@@ -724,7 +741,7 @@ impl<'a> ReferenceCheckingBehavior<'a> {
                     );
                 }
 
-                if !has_errors && v.is_const(compiler) && reference.is_lvalue(compiler) {
+                if !has_errors && v_is_const && reference.is_lvalue(compiler) {
                     let name = v.get_name(compiler).to_string();
                     let error =
                         JSError::make(compiler, reference_node, &REASSIGNED_CONSTANT, &[&name]);
@@ -735,8 +752,8 @@ impl<'a> ReferenceCheckingBehavior<'a> {
                 // loops
                 // TODO(b/111441110): Fix this check. it causes spurious warnings on `b = a` in
                 //   for (const [a, b = a] of []) {}
-                if (v.is_let(compiler) || v.is_const(compiler))
-                    && Some(v.get_scope(compiler)) == reference.get_scope()
+                if v_is_let_or_const
+                    && v_scope == reference.get_scope()
                     && NodeUtil::is_enhanced_for(
                         compiler,
                         reference.get_scope().unwrap().get_root_node(compiler),
@@ -749,32 +766,37 @@ impl<'a> ReferenceCheckingBehavior<'a> {
                 }
             }
 
-            if is_assignment {
-                let decl = &references[0];
-                let decl_node = decl.get_node();
-                let gp = decl_node.get_grandparent(compiler).unwrap();
-                let lhs_of_for_in_loop =
-                    gp.is_for_in(compiler) && gp.get_first_first_child(compiler) == Some(decl_node);
+            // Rust-only (performance divergence): `unused_assignment` and `is_read` are only
+            // consulted when `UNUSED_LOCAL_ASSIGNMENT` is enabled (disabled by default).
+            if check_unused_locals {
+                let is_assignment = is_declaration || reference.is_lvalue(compiler);
+                if is_assignment {
+                    let decl = &references[0];
+                    let decl_node = decl.get_node();
+                    let gp = decl_node.get_grandparent(compiler).unwrap();
+                    let lhs_of_for_in_loop = gp.is_for_in(compiler)
+                        && gp.get_first_first_child(compiler) == Some(decl_node);
 
-                if decl.get_scope().unwrap().is_local(compiler)
-                    && (decl.is_var_declaration(compiler)
-                        || decl.is_let_declaration(compiler)
-                        || decl.is_const_declaration(compiler))
-                    && !decl.get_node().is_from_externs(compiler)
-                    && !lhs_of_for_in_loop
-                {
-                    unused_assignment = Some(reference);
-                }
-                let reference_parent = reference.get_parent(compiler);
-                if (reference_parent.is_dec(compiler)
-                    || reference_parent.is_inc(compiler)
-                    || NodeUtil::is_compound_assignment_op(compiler, reference_parent))
-                    && NodeUtil::is_expression_result_used(compiler, reference.get_node())
-                {
+                    if decl.get_scope().unwrap().is_local(compiler)
+                        && (decl.is_var_declaration(compiler)
+                            || decl.is_let_declaration(compiler)
+                            || decl.is_const_declaration(compiler))
+                        && !decl.get_node().is_from_externs(compiler)
+                        && !lhs_of_for_in_loop
+                    {
+                        unused_assignment = Some(reference);
+                    }
+                    let reference_parent = reference.get_parent(compiler);
+                    if (reference_parent.is_dec(compiler)
+                        || reference_parent.is_inc(compiler)
+                        || NodeUtil::is_compound_assignment_op(compiler, reference_parent))
+                        && NodeUtil::is_expression_result_used(compiler, reference.get_node())
+                    {
+                        is_read = true;
+                    }
+                } else {
                     is_read = true;
                 }
-            } else {
-                is_read = true;
             }
         }
 
@@ -950,26 +972,44 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
         let compiler = t.get_compiler();
         let vars = scope.get_var_iterable(compiler);
         let is_global = scope.is_global(compiler);
+        let is_function_scope = scope.get_root_node(compiler).is_function(compiler);
         let check_skipped = !self.bundled_scripts.is_empty() && is_global;
         if scope.is_function_block_scope(compiler) {
             self.vars_in_function_body.clear();
-            for &v in &vars {
-                self.vars_in_function_body.insert(v.get_name(compiler));
+            // Rust-only (performance divergence): `vars_in_function_body` is only read by
+            // `check_default_param` when the enclosing function has a `DEFAULT_VALUE` parameter.
+            let has_default_param = scope
+                .get_root_node(compiler)
+                .get_parent(compiler)
+                .and_then(|f| f.get_second_child(compiler))
+                .is_some_and(|params| {
+                    let mut p = params.get_first_child(compiler);
+                    while let Some(c) = p {
+                        if c.is_default_value(compiler) {
+                            return true;
+                        }
+                        p = c.get_next(compiler);
+                    }
+                    false
+                });
+            if has_default_param {
+                for &v in &vars {
+                    self.vars_in_function_body.insert(v.get_name(compiler));
+                }
             }
         }
         for v in vars {
             let reference_collection = reference_map.get_references(v);
             // TODO(moz): Figure out why this could be null
             if let Some(reference_collection) = reference_collection {
-                if scope.get_root_node(compiler).is_function(compiler)
-                    && v.is_default_param(compiler)
-                {
-                    Self::check_default_param(compiler, v, scope, &self.vars_in_function_body);
-                }
-                if scope.get_root_node(compiler).is_function(compiler) {
+                if is_function_scope {
+                    if v.is_default_param(compiler) {
+                        Self::check_default_param(compiler, v, scope, &self.vars_in_function_body);
+                    }
                     Self::check_shadow_param(compiler, v, scope, &reference_collection.references);
                 }
                 let declared_in_skipped_script = check_skipped
+                    && v.input_ref(compiler).is_some_and(|i| i.is_extern())
                     && v.get_name_node(compiler)
                         .and_then(|n| NodeUtil::get_enclosing_script(compiler, n))
                         .is_some_and(|script| self.bundled_scripts.contains(&script));

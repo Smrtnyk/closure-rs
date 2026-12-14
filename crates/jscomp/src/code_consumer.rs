@@ -196,20 +196,19 @@ pub trait CodeConsumer {
             return;
         }
         let c = newcode.char_at(0);
-        if (is_word_char(c) || c == b'\\' as u16) && is_word_char(self.get_last_char()) {
+        let last = self.get_last_char();
+        if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
             // need space to separate. This is not pretty printing.
             // For example: "return foo;"
             self.append_ascii(" ");
-        } else if c == b'/' as u16
-            && (self.get_last_char() == b'/' as u16 || self.get_last_char() == b'<' as u16)
-        {
+        } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
             // Do not allow a forward slash to appear after a DIV or LT.
             // For example,
             // REGEXP DIV REGEXP
             // is valid and should print like
             // / // / /
             self.append_ascii(" ");
-        } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(self.get_last_char()) {
+        } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
             self.maybe_insert_space();
         }
         // Iterate through the new code and add each contained line, followed by a break. Remember that
@@ -361,10 +360,55 @@ pub trait CodeConsumer {
             }
         }
     }
+    /// Rust-only (performance divergence): `add` for a `JsString` guaranteed by the caller to
+    /// contain no `'\n'`, skipping the newline scan.
+    #[inline]
+    fn add_no_newline(&mut self, newcode: &JsString) {
+        self.maybe_end_statement();
+        if newcode.is_empty() {
+            return;
+        }
+        let c = newcode.char_at(0);
+        let last = self.get_last_char();
+        if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
+            self.append_ascii(" ");
+        } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
+            self.append_ascii(" ");
+        } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
+            self.maybe_insert_space();
+        }
+        self.append(newcode);
+    }
+    /// Rust-only (performance divergence): `add_units` for a slice guaranteed by the caller to
+    /// contain no `'\n'` (e.g. escaped JS string literals), skipping the newline scan.
+    #[inline]
+    fn add_units_no_newline(&mut self, units: &[u16]) {
+        self.maybe_end_statement();
+        if units.is_empty() {
+            return;
+        }
+        let c = units[0];
+        let last = self.get_last_char();
+        if (is_word_char(c) || c == b'\\' as u16) && is_word_char(last) {
+            self.append_ascii(" ");
+        } else if c == b'/' as u16 && (last == b'/' as u16 || last == b'<' as u16) {
+            self.append_ascii(" ");
+        } else if (c == b'"' as u16 || c == b'\'' as u16) && is_word_char(last) {
+            self.maybe_insert_space();
+        }
+        self.append_units(units);
+    }
     // port: CodeConsumer#addIdentifier
     #[inline]
     fn add_identifier(&mut self, identifier: &JsString) {
         self.add(identifier);
+    }
+    /// Rust-only (performance divergence): equivalent to `add_identifier` when the caller has
+    /// verified `identifier` contains no `'\n'`. Default delegates to `add_identifier` so consumers
+    /// overriding `add_identifier` (such as `InlineCostEstimator`) observe the same calls.
+    #[inline]
+    fn add_identifier_no_newline(&mut self, identifier: &JsString) {
+        self.add_identifier(identifier);
     }
     // port: CodeConsumer#appendBlockStart
     #[inline]

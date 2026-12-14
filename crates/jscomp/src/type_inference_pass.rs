@@ -38,11 +38,11 @@ use crate::{
     scope::ScopeId,
     scope_creator::ScopeCreator,
     source_file::declarations,
-    type_inference::TypeInference,
+    type_inference::{AcyclicInferenceMode, TypeInference, acyclic_inference_mode},
     typed_scope::TypedScope,
     typed_scope_creator::TypedScopeCreator,
 };
-use closure_jstype::{JSTypeNative, TypeId};
+use closure_jstype::{JSTypeNative, TypeId, prelude::JSType};
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     check_state,
@@ -233,20 +233,258 @@ impl TypeInferencePass {
     // port: TypeInferencePass#inferScope
     fn infer_scope(&self, compiler: &mut AbstractCompiler, n: NodeId, scope: TypedScope) {
         let mut scope_creator = self.scope_creator.borrow_mut();
-        if self.use_linear_flow
-            && n == scope.get_root_node(compiler)
-            && let Some((body, statements)) = ControlFlowAnalysis::linear_function(compiler, n)
-        {
-            TypeInference::infer_linear_function(
-                compiler,
-                Arc::clone(&self.reverse_interpreter),
-                scope,
-                &mut scope_creator,
-                &self.assertion_function_lookup,
-                body,
-                &statements,
-            );
-            return;
+        if self.use_linear_flow && n == scope.get_root_node(compiler) {
+            match acyclic_inference_mode() {
+                AcyclicInferenceMode::On => {
+                    if let Some(body) = TypeInference::classify_acyclic_function(compiler, n) {
+                        TypeInference::infer_acyclic_function(
+                            compiler,
+                            Arc::clone(&self.reverse_interpreter),
+                            scope,
+                            &mut scope_creator,
+                            &self.assertion_function_lookup,
+                            body,
+                        );
+                        return;
+                    }
+                }
+                AcyclicInferenceMode::Off => {
+                    if let Some((body, statements)) =
+                        ControlFlowAnalysis::linear_function(compiler, n)
+                    {
+                        TypeInference::infer_linear_function(
+                            compiler,
+                            Arc::clone(&self.reverse_interpreter),
+                            scope,
+                            &mut scope_creator,
+                            &self.assertion_function_lookup,
+                            body,
+                            &statements,
+                        );
+                        return;
+                    }
+                }
+                AcyclicInferenceMode::Verify => {
+                    if let Some(body) = TypeInference::classify_acyclic_function(compiler, n) {
+                        fn snapshot_subtree_types(
+                            ast: &closure_rhino::node::Ast,
+                            node: NodeId,
+                            out: &mut Vec<(NodeId, Option<TypeId>)>,
+                        ) {
+                            out.push((node, node.get_jstype(ast)));
+                            let mut c = node.get_first_child(ast);
+                            while let Some(child) = c {
+                                snapshot_subtree_types(ast, child, out);
+                                c = child.get_next(ast);
+                            }
+                        }
+                        let mut before_types = Vec::new();
+                        snapshot_subtree_types(&compiler.ast, n, &mut before_types);
+                        let mut tracked_scopes: Vec<TypedScope> = Vec::new();
+                        {
+                            let mapper = scope_creator.get_node_to_scope_mapper();
+                            for &(node, _) in &before_types {
+                                if let Some(s) = mapper(Some(node))
+                                    && !tracked_scopes.contains(&s)
+                                {
+                                    tracked_scopes.push(s);
+                                }
+                            }
+                            let mut anc = scope.get_parent(compiler);
+                            while let Some(p) = anc {
+                                if p.is_global(compiler) {
+                                    break;
+                                }
+                                if !tracked_scopes.contains(&p) {
+                                    tracked_scopes.push(p);
+                                }
+                                anc = p.get_parent(compiler);
+                            }
+                        }
+                        let mut scope_snapshots: Vec<(
+                            TypedScope,
+                            Vec<crate::typed_var::TypedVar>,
+                            Vec<Option<TypeId>>,
+                        )> = tracked_scopes
+                            .iter()
+                            .map(|&s| {
+                                let vars = s.get_var_iterable(compiler);
+                                let tys = vars.iter().map(|v| v.get_type(compiler)).collect();
+                                (s, vars, tys)
+                            })
+                            .collect();
+                        let before_err_count = compiler.get_error_count();
+                        let before_prop_epoch =
+                            compiler.get_type_registry().property_mutation_epoch();
+
+                        TypeInference::infer_acyclic_function(
+                            compiler,
+                            Arc::clone(&self.reverse_interpreter),
+                            scope,
+                            &mut scope_creator,
+                            &self.assertion_function_lookup,
+                            body,
+                        );
+                        let fast_types: Vec<Option<TypeId>> = before_types
+                            .iter()
+                            .map(|&(node, _)| node.get_jstype(&compiler.ast))
+                            .collect();
+                        let fast_scope_var_types: Vec<Vec<Option<TypeId>>> = scope_snapshots
+                            .iter()
+                            .map(|(_, vars, _)| vars.iter().map(|v| v.get_type(compiler)).collect())
+                            .collect();
+                        let fast_err_count = compiler.get_error_count();
+                        let after_prop_epoch =
+                            compiler.get_type_registry().property_mutation_epoch();
+
+                        // If acyclic reported an error (e.g. REASSIGN_CLASS_PROTOTYPE) or
+                        // mutated a `JSTypeRegistry` property (which cannot be rolled back
+                        // in-place before running the reference CFG), skip the duplicate CFG run.
+                        // Otherwise restore any newly added vars and mutated TypedVar types across
+                        // `scope` and its nested block scopes so the reference CFG run starts identically.
+                        if fast_err_count == before_err_count
+                            && after_prop_epoch == before_prop_epoch
+                        {
+                            for (s, vars, orig_tys) in &mut scope_snapshots {
+                                if s.get_var_count(compiler) as usize > vars.len() {
+                                    let after_vars = s.get_var_iterable(compiler);
+                                    for v in after_vars {
+                                        if !vars.contains(&v) {
+                                            s.undeclare(compiler, v);
+                                        }
+                                    }
+                                }
+                                for (&v, &orig_ty) in vars.iter().zip(orig_tys.iter()) {
+                                    if v.get_type(compiler) != orig_ty {
+                                        v.set_type(compiler, orig_ty);
+                                    }
+                                }
+                            }
+                            for &(node, orig_ty) in &before_types {
+                                if node.get_jstype(&compiler.ast) != orig_ty {
+                                    node.set_jstype(&mut compiler.ast, orig_ty);
+                                }
+                            }
+                            let cfg = Self::compute_cfg(compiler, n);
+                            let mut ref_ti = TypeInference::new(
+                                compiler,
+                                cfg,
+                                Arc::clone(&self.reverse_interpreter),
+                                scope,
+                                &mut scope_creator,
+                                &self.assertion_function_lookup,
+                            );
+                            ref_ti.analyze_indexed(compiler);
+                            let ref_types: Vec<Option<TypeId>> = before_types
+                                .iter()
+                                .map(|&(node, _)| node.get_jstype(&compiler.ast))
+                                .collect();
+                            let ref_scope_var_types: Vec<Vec<Option<TypeId>>> = scope_snapshots
+                                .iter()
+                                .map(|(_, vars, _)| {
+                                    vars.iter().map(|v| v.get_type(compiler)).collect()
+                                })
+                                .collect();
+                            let types_eq = |compiler: &mut AbstractCompiler,
+                                            ft: Option<TypeId>,
+                                            rt: Option<TypeId>|
+                             -> bool {
+                                match (ft, rt) {
+                                    (Some(a), Some(b)) => {
+                                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                                        if a == b || a.equals(reg, ast, b) {
+                                            return true;
+                                        }
+                                        // `traverse_new` on templatized constructors (e.g. `new Set()`)
+                                        // allocates a fresh specialized constructor `FunctionType`
+                                        // per run whose nominal identity differs across runs even
+                                        // when its instance type and signature are identical.
+                                        if a.is_constructor(reg)
+                                            && b.is_constructor(reg)
+                                            && a.to_string(reg, ast) == b.to_string(reg, ast)
+                                        {
+                                            let ia = a.to_maybe_function_type(reg).and_then(|f| {
+                                                closure_jstype::function_type::FunctionType::get_instance_type(f, reg)
+                                            });
+                                            let ib = b.to_maybe_function_type(reg).and_then(|f| {
+                                                closure_jstype::function_type::FunctionType::get_instance_type(f, reg)
+                                            });
+                                            return match (ia, ib) {
+                                                (Some(x), Some(y)) => {
+                                                    x == y || x.equals(reg, ast, y)
+                                                }
+                                                (None, None) => true,
+                                                _ => false,
+                                            };
+                                        }
+                                        false
+                                    }
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                            };
+                            for (&ft, &rt) in fast_types.iter().zip(ref_types.iter()) {
+                                if !types_eq(compiler, ft, rt) {
+                                    let mut details = String::new();
+                                    for (j, (&(jn, _), (&jft, &jrt))) in before_types
+                                        .iter()
+                                        .zip(fast_types.iter().zip(ref_types.iter()))
+                                        .enumerate()
+                                    {
+                                        if !types_eq(compiler, jft, jrt) {
+                                            let (reg, ast) = compiler.get_type_registry_and_ast();
+                                            let jfs = jft
+                                                .map(|t| t.to_string(reg, ast))
+                                                .unwrap_or_else(|| "None".into());
+                                            let jrs = jrt
+                                                .map(|t| t.to_string(reg, ast))
+                                                .unwrap_or_else(|| "None".into());
+                                            use std::fmt::Write as _;
+                                            let _ = writeln!(
+                                                details,
+                                                "  [{j}] {:?} ({}): fast={jfs}, ref={jrs}",
+                                                jn.get_token(ast),
+                                                jn.to_string_with_options(ast, false, false, false),
+                                            );
+                                        }
+                                    }
+                                    let (_, ast) = compiler.get_type_registry_and_ast();
+                                    panic!(
+                                        "CLOSURE_RS_ACYCLIC_INFERENCE=verify: node JSType mismatch in fn={}:{}:\n{details}",
+                                        n.get_source_file_name(ast).unwrap_or_default(),
+                                        n.get_lineno(ast),
+                                    );
+                                }
+                            }
+                            for ((_, vars, _), (fast_vt, ref_vt)) in scope_snapshots
+                                .iter()
+                                .zip(fast_scope_var_types.iter().zip(ref_scope_var_types.iter()))
+                            {
+                                for (&v, (&ft, &rt)) in
+                                    vars.iter().zip(fast_vt.iter().zip(ref_vt.iter()))
+                                {
+                                    if !types_eq(compiler, ft, rt) {
+                                        let vname = v.get_name(compiler);
+                                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                                        let fs = ft
+                                            .map(|t| t.to_string(reg, ast))
+                                            .unwrap_or_else(|| "None".into());
+                                        let rs = rt
+                                            .map(|t| t.to_string(reg, ast))
+                                            .unwrap_or_else(|| "None".into());
+                                        panic!(
+                                            "CLOSURE_RS_ACYCLIC_INFERENCE=verify: var {vname} type mismatch in fn={}:{}: fast={fs}, ref={rs}",
+                                            n.get_source_file_name(ast).unwrap_or_default(),
+                                            n.get_lineno(ast),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
         }
         let (cfg, linear_scripts) =
             if self.use_linear_flow && n.is_root(compiler) && n.get_parent(compiler).is_none() {
@@ -848,5 +1086,160 @@ mod tests {
                 .any(|d| d.starts_with("JSC_REASSIGN_CLASS_PROTOTYPE"))
         );
         assert_eq!(direct, infer_with_recording(true));
+    }
+
+    #[test]
+    fn acyclic_inference_matches_cfg_on_unreachable_and_dynamic_bottom() {
+        use crate::type_inference::acyclic_inference_for_test as mode_ctl;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        struct ResetMode;
+        impl Drop for ResetMode {
+            fn drop(&mut self) {
+                mode_ctl::MODE.store(0, Relaxed);
+            }
+        }
+        let _reset = ResetMode;
+
+        const CODE: &str = r#"
+            function unreachableAfterReturn(flag) {
+                return 0;
+                if (/^--?/.test()) 0;
+            }
+            function unreachableAndAfterReturn() {
+                return;
+                if (1 && 1) 0;
+            }
+            /** @constructor */
+            function EventEmitter() {
+                return;
+                if (typeof this.options.onCloseStart) 0;
+            }
+            function unreachableAfterPropAssign() {
+                this._dropTarget = 0;
+                return;
+                if (this._dropTarget) 0;
+            }
+            function unreachableInsideIfBlock(a, b) {
+                if (a === 0 && b === 0) {
+                    return;
+                    if (this.stackPointers.length < 1) return;
+                }
+                return 1;
+            }
+            function unreachableAfterBothArmsTerminate(c, x) {
+                if (c) {
+                    return 1;
+                } else {
+                    throw new Error();
+                }
+                if (x && x.foo) 0;
+            }
+            function unreachableAfterNestedBlock(x) {
+                {
+                    return 1;
+                }
+                if (x) 0;
+            }
+            function dynamicBottomNestedIf(z) {
+                /** @type {null} */ var y = null;
+                if (y !== null && y.foo) {
+                    if (z && z.bar) {
+                        var inner = 1;
+                    }
+                }
+                return z;
+            }
+            function dynamicBothArmsBottomThenIf(z) {
+                /** @type {null} */ var y = null;
+                var x = 0;
+                if (y !== null && y.a) {
+                    x = 1;
+                } else if (y !== null && y.b) {
+                    x = 2;
+                } else {
+                    return x;
+                }
+                if (z) {
+                    x = 3;
+                }
+                return x;
+            }
+            function hoistedFnAfterReturn() {
+                return helper();
+                function helper() { return 42; }
+            }
+        "#;
+
+        fn run(mode: u8) -> (InferenceResult, Vec<(String, bool)>) {
+            let mut compiler = Compiler::new();
+            let script = compiler.parse_test_code(CODE);
+            let externs = IR::root(&mut compiler, &[]);
+            let sources = IR::root(&mut compiler, &[script]);
+            let root = IR::root(&mut compiler, &[externs, sources]);
+
+            let mut classified = Vec::new();
+            let mut child = script.get_first_child(&compiler);
+            while let Some(n) = child {
+                if n.is_function(&compiler) {
+                    let name = n
+                        .get_first_child(&compiler)
+                        .unwrap()
+                        .get_string(&compiler)
+                        .to_string();
+                    let is_acyclic =
+                        TypeInference::classify_acyclic_function(&compiler, n).is_some();
+                    classified.push((name, is_acyclic));
+                }
+                child = n.get_next(&compiler);
+            }
+
+            let interpreter = compiler.get_reverse_abstract_interpreter();
+            let creator = TypedScopeCreator::new(&mut compiler);
+            let mut pass = TypeInferencePass::new(&mut compiler, interpreter, creator);
+            mode_ctl::MODE.store(mode, Relaxed);
+            pass.infer_all_scopes(&mut compiler, root);
+            mode_ctl::MODE.store(0, Relaxed);
+            (results(compiler, root, pass), classified)
+        }
+
+        let (cfg_ref, classified) = run(2);
+        let (acyclic_on, _) = run(1);
+        let (acyclic_verify, _) = run(3);
+
+        // Static dead code after return/throw/terminating-if/block must bail out to CFG, while
+        // dynamically-bottom branches and hoisted `function` decls stay on the acyclic path.
+        for (name, is_acyclic) in classified {
+            match name.as_str() {
+                "unreachableAfterReturn"
+                | "unreachableAndAfterReturn"
+                | "EventEmitter"
+                | "unreachableAfterPropAssign"
+                | "unreachableInsideIfBlock"
+                | "unreachableAfterBothArmsTerminate"
+                | "unreachableAfterNestedBlock" => {
+                    assert!(!is_acyclic, "{name} has static dead code and must bail out");
+                }
+                "dynamicBottomNestedIf"
+                | "dynamicBothArmsBottomThenIf"
+                | "hoistedFnAfterReturn" => {
+                    assert!(is_acyclic, "{name} should stay on the acyclic fast path");
+                }
+                other => panic!("unexpected function {other}"),
+            }
+        }
+
+        assert_eq!(acyclic_on, cfg_ref);
+        // `Verify` runs `fast`, undeclares newly added qualified vars, and runs `ref`, so
+        // re-declared qualified vars get fresh `TypedVar` arena indices with identical content.
+        assert_eq!(acyclic_verify.nodes, cfg_ref.nodes);
+        assert_eq!(acyclic_verify.diagnostics, cfg_ref.diagnostics);
+        let strip_var_id = |r: &InferenceResult| {
+            r.slots
+                .iter()
+                .map(|(_, scope, ty, name, inferred)| (*scope, *ty, name.clone(), *inferred))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strip_var_id(&acyclic_verify), strip_var_id(&cfg_ref));
     }
 }

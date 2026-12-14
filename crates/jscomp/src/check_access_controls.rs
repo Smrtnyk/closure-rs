@@ -20,23 +20,87 @@
 //! restrictions indicated by JSDoc annotations, like `@private` and `@deprecated`.
 use crate::abstract_compiler::AbstractCompiler;
 use crate::access_control_utils::AccessControlUtils;
+use crate::black_hole_error_manager::BlackHoleErrorManager;
+use crate::check_level::CheckLevel;
 use crate::collect_file_overview_visibility::{CollectFileOverviewVisibility, FileVisibilityMap};
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;
+use crate::error_handler::ErrorHandler;
+use crate::error_manager::ErrorManager;
 use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
 use crate::scope::Scope;
+use crate::source_file::declarations;
+use crate::thread_safe_delegating_error_manager::ThreadSafeDelegatingErrorManager;
 use crate::var::Var;
 use closure_jstype::prelude::*;
 use closure_rhino::fast_hash::LookupMap;
 use closure_rhino::js_string::JsString;
 use closure_rhino::jsdoc_info::{JSDocInfo, Visibility};
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::node::{Ast, NodeId, SnapshotUse};
 use closure_rhino::static_source_file::StaticSourceFile;
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_state};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// Rust-only (performance divergence): `CLOSURE_RS_FAST_ACCESS_CONTROLS=off|verify` controls
+/// the bundled-extern fast path, prototype-walk memoization, single-lookup `NAME` checks, and
+/// hoist-scope deprecation caching in `CheckAccessControls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastAccessControlsMode {
+    Off,
+    On,
+    Verify,
+}
+
+static FAST_ACCESS_CONTROLS_MODE: LazyLock<FastAccessControlsMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_FAST_ACCESS_CONTROLS").as_deref() {
+            Ok("off") => FastAccessControlsMode::Off,
+            Ok("verify") => FastAccessControlsMode::Verify,
+            _ => FastAccessControlsMode::On,
+        },
+    );
+
+struct AccessControlsTeeErrorManager {
+    real: Arc<Mutex<ThreadSafeDelegatingErrorManager>>,
+    captured: Arc<Mutex<BlackHoleErrorManager>>,
+}
+
+impl ErrorHandler for AccessControlsTeeErrorManager {
+    fn report(&mut self, level: CheckLevel, error: JSError) {
+        self.captured.lock().unwrap().report(level, error.clone());
+        self.real.lock().unwrap().report(level, error);
+    }
+}
+
+impl ErrorManager for AccessControlsTeeErrorManager {
+    fn generate_report(&mut self, ast: &Ast) {
+        self.real.lock().unwrap().generate_report(ast);
+    }
+    fn get_error_count(&self) -> i32 {
+        self.real.lock().unwrap().get_error_count()
+    }
+    fn get_warning_count(&self) -> i32 {
+        self.real.lock().unwrap().get_warning_count()
+    }
+    fn get_errors(&self) -> Vec<JSError> {
+        self.real.lock().unwrap().get_errors()
+    }
+    fn get_warnings(&self) -> Vec<JSError> {
+        self.real.lock().unwrap().get_warnings()
+    }
+    fn set_typed_percent(&mut self, value: f64) {
+        self.real.lock().unwrap().set_typed_percent(value);
+    }
+    fn get_typed_percent(&self) -> f64 {
+        self.real.lock().unwrap().get_typed_percent()
+    }
+    fn has_halting_errors(&self) -> bool {
+        self.real.lock().unwrap().has_halting_errors()
+    }
+}
 
 // port: CheckAccessControls#DEPRECATED_NAME
 pub static DEPRECATED_NAME: DiagnosticType =
@@ -173,6 +237,7 @@ type ConstPropertyRow = (TypeId, LookupMap<JsString, ConstantDeclaration>);
 #[derive(Default)]
 struct ConstPropertyTable {
     rows: LookupMap<i32, Vec<ConstPropertyRow>>,
+    verify_log: Option<Vec<(u32, JsString, usize, Constancy)>>,
 }
 
 impl ConstPropertyTable {
@@ -222,7 +287,33 @@ impl ConstPropertyTable {
                 bucket.len() - 1
             }
         };
-        bucket[index].1.entry(column.clone()).or_insert(value);
+        let cols = &mut bucket[index].1;
+        if !cols.contains_key(column) {
+            cols.insert(column.clone(), value);
+            if let Some(log) = &mut self.verify_log {
+                log.push((
+                    row.0,
+                    column.clone(),
+                    value.node.arena_index(),
+                    value.annotation,
+                ));
+            }
+        }
+    }
+
+    fn enable_verify_log(&mut self) {
+        self.verify_log = Some(Vec::new());
+    }
+
+    /// Rust-only (verification): deterministic sorted snapshot of recorded constant declarations.
+    fn snapshot_entries(&self) -> Vec<(u32, JsString, usize, Constancy)> {
+        let mut out = self.verify_log.clone().unwrap_or_default();
+        out.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        });
+        out
     }
 }
 
@@ -240,6 +331,30 @@ pub struct CheckAccessControls {
     current_class_stack: Vec<Option<TypeId>>,
     const_property_inits: ConstPropertyTable,
     default_visibility_for_files: FileVisibilityMap,
+    /// Rust-only (performance divergence): whether any script in `root` has a `@fileoverview`
+    /// visibility other than `Visibility::INHERITED`. When `false`, every entry in
+    /// `default_visibility_for_files` is `Visibility::INHERITED`, which cannot make any
+    /// unannotated name or property private/protected/package or trigger `VISIBILITY_MISMATCH`.
+    has_non_inherited_file_visibility: bool,
+    /// Rust-only (performance divergence): whether fast-path optimizations are active for the
+    /// current run (`false` during the reference pass of `=verify` or when `=off`).
+    fast_active: bool,
+    /// Rust-only (performance divergence): `TypeId`s whose implicit prototype chain has already
+    /// been walked by `finish_prototype_walk`.
+    finished_proto_walks: Vec<bool>,
+    /// Rust-only (performance divergence): raw receiver `TypeId`s whose `boxed_or_unknown` +
+    /// `autobox` + `dereference` + `finish_prototype_walk` chain has already been executed.
+    finished_receiver_walks: Vec<bool>,
+    /// Rust-only (performance divergence): global variable names in `externs` already verified to
+    /// have neither `@private` nor `@package` visibility (valid while
+    /// `default_visibility_for_files.is_empty()`).
+    safe_global_names: LookupMap<JsString, bool>,
+    /// Rust-only (performance divergence): cached externs global `Scope` during bundled extern
+    /// traversal.
+    cached_extern_global_scope: Option<Scope>,
+    /// Rust-only (performance divergence): memoized `(closest_hoist_scope_root, result)` for
+    /// `can_access_deprecated_types` when `deprecation_depth == 0`.
+    hoist_scope_deprecated_cache: Option<(NodeId, bool)>,
 }
 
 /// The registry and the arena it reads, split-borrowed from the compiler.
@@ -262,6 +377,344 @@ impl CheckAccessControls {
             current_class_stack: Vec::new(),
             const_property_inits: ConstPropertyTable::default(),
             default_visibility_for_files: FileVisibilityMap::default(),
+            has_non_inherited_file_visibility: false,
+            fast_active: *FAST_ACCESS_CONTROLS_MODE != FastAccessControlsMode::Off,
+            finished_proto_walks: Vec::new(),
+            finished_receiver_walks: Vec::new(),
+            safe_global_names: LookupMap::default(),
+            cached_extern_global_scope: None,
+            hoist_scope_deprecated_cache: None,
+        }
+    }
+
+    fn reset_traversal_state(&mut self, fast_active: bool) {
+        self.deprecation_depth = 0;
+        self.current_class_stack.clear();
+        self.const_property_inits = ConstPropertyTable::default();
+        self.fast_active = fast_active;
+        self.finished_proto_walks.clear();
+        self.finished_receiver_walks.clear();
+        self.safe_global_names.clear();
+        self.cached_extern_global_scope = None;
+        self.hoist_scope_deprecated_cache = None;
+    }
+
+    /// Rust-only (performance divergence): `AccessControlUtils::finish_prototype_walk` memoized
+    /// per `TypeId`, since lazy prototype materialization along an acyclic prototype chain is
+    /// idempotent after the first walk.
+    #[inline]
+    fn finish_proto_walk_cached(
+        &mut self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        mut current: Option<TypeId>,
+    ) {
+        if !self.fast_active {
+            AccessControlUtils::finish_prototype_walk(reg, ast, current);
+            return;
+        }
+        while let Some(ty) = current {
+            let idx = ty.0 as usize;
+            if self.finished_proto_walks.get(idx).copied().unwrap_or(false) {
+                return;
+            }
+            if idx >= self.finished_proto_walks.len() {
+                self.finished_proto_walks.resize(idx + 1, false);
+            }
+            self.finished_proto_walks[idx] = true;
+            current = ty.get_implicit_prototype(reg, ast);
+        }
+    }
+
+    /// Rust-only (performance divergence): executes the lazy `dereference`/`autobox`/prototype
+    /// walk side effects for a `GETPROP` receiver `TypeId` at most once per distinct `TypeId`.
+    #[inline]
+    fn finish_receiver_proto_walk(
+        &mut self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        receiver_type: Option<TypeId>,
+    ) {
+        let Some(ty) = receiver_type else {
+            return;
+        };
+        let idx = ty.0 as usize;
+        if self
+            .finished_receiver_walks
+            .get(idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if idx >= self.finished_receiver_walks.len() {
+            self.finished_receiver_walks.resize(idx + 1, false);
+        }
+        self.finished_receiver_walks[idx] = true;
+        let boxed = Self::boxed_or_unknown(reg, ast, Some(ty));
+        let auto = boxed.autobox(reg, ast);
+        let obj = Self::cast_to_object(reg, Some(auto));
+        self.finish_proto_walk_cached(reg, ast, obj);
+        let deref = Self::dereference(reg, ast, Some(boxed));
+        if deref != obj {
+            self.finish_proto_walk_cached(reg, ast, deref);
+        }
+    }
+
+    /// Rust-only (performance divergence): returns true iff `node` has `IdentifierBehaviour::ES5_CLASS_NAMESPACE`
+    /// given that it is neither an invocation target nor a class `extends` target.
+    #[inline]
+    fn is_es5_class_namespace_non_invoked(reg: &JSTypeRegistry, ast: &Ast, node: NodeId) -> bool {
+        let Some(ty) = node.get_jstype(ast) else {
+            return false;
+        };
+        let Some(ctor) = ty.to_maybe_function_type(reg) else {
+            return false;
+        };
+        ctor.is_constructor(reg)
+            && !FunctionType::get_source(ctor, reg).is_some_and(|source| source.is_class(ast))
+    }
+
+    /// Rust-only (performance divergence): checks whether a global `NAME` in `externs` (when
+    /// `default_visibility_for_files` is empty) is guaranteed to produce no `check_name_visibility`
+    /// diagnostic, caching the answer per unique global variable name.
+    fn is_global_name_visibility_safe(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        name_node: NodeId,
+    ) -> bool {
+        {
+            let (reg, ast) = types(t.get_compiler());
+            if Self::is_es5_class_namespace_non_invoked(reg, ast, name_node) {
+                return true;
+            }
+        }
+        if let Some(&safe) = self.safe_global_names.get(name_node.get_string_ref(t)) {
+            return safe;
+        }
+        let scope = match self.cached_extern_global_scope {
+            Some(s) => s,
+            None => {
+                let s = t.get_scope();
+                self.cached_extern_global_scope = Some(s);
+                s
+            }
+        };
+        let name = name_node.get_string(t);
+        let compiler = t.get_compiler();
+        let safe = match scope.get_var(compiler, &name) {
+            None => true,
+            Some(var) => {
+                let vis = var
+                    .get_node(compiler)
+                    .and_then(|dn| NodeUtil::get_best_jsdoc_info_node(compiler, dn))
+                    .and_then(|dn| dn.get_jsdoc_info_ref(compiler))
+                    .map_or(Visibility::INHERITED, |d| d.get_visibility());
+                !matches!(vis, Visibility::PRIVATE | Visibility::PACKAGE)
+            }
+        };
+        self.safe_global_names.insert(name, safe);
+        safe
+    }
+
+    /// Rust-only (performance divergence): checks a `GETPROP` spine (from `leaf_gp` down to its
+    /// root `NAME`) in a bundled extern statement at top-level global scope where
+    /// `default_visibility_for_files.is_empty()` and `deprecation_depth == 0`.
+    /// When `is_bare_property_stmt` is `true`, `leaf_gp`'s parent is `EXPR_RESULT` (so it is a
+    /// non-mutating declaration); when `false`, `leaf_gp` is the LHS of an `ASSIGN` statement.
+    fn try_check_bundled_getprop_spine(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        leaf_gp: NodeId,
+        is_bare_property_stmt: bool,
+    ) -> bool {
+        let mut spine = [leaf_gp; 8];
+        let mut len = 0usize;
+        let mut cur = leaf_gp;
+        while cur.is_get_prop(t) {
+            if len >= spine.len() {
+                return false;
+            }
+            spine[len] = cur;
+            len += 1;
+            cur = cur.get_first_child(t).unwrap();
+        }
+        if !cur.is_name(t) || cur.has_children(t) {
+            return false;
+        }
+        // Reject if any property on the spine has explicit visibility annotations, or (for an
+        // assignment) if the leaf property has constant annotations (which may warn on
+        // reassignment). Cache the constant flags so we only query `property_access_annotations`
+        // once per GETPROP.
+        let mut constant_flags = [false; 8];
+        {
+            let (reg, ast) = types(t.get_compiler());
+            for (idx, &gp) in spine[..len].iter().enumerate() {
+                let ann = reg.property_access_annotations(gp.get_string_ref(ast));
+                if ann.visibility {
+                    return false;
+                }
+                constant_flags[idx] = ann.constant;
+                if !is_bare_property_stmt && idx == 0 && ann.constant {
+                    return false;
+                }
+            }
+        }
+        if !self.is_global_name_visibility_safe(t, cur) {
+            return false;
+        }
+        // Visit GETPROPs in exact post-order (from root outward to `leaf_gp`).
+        let compiler = t.get_compiler();
+        for i in (0..len).rev() {
+            let gp = spine[i];
+            let (reg, ast) = types(compiler);
+            let recv_ty = gp.get_first_child(ast).and_then(|r| r.get_jstype(ast));
+            let is_es5_ns = Self::is_es5_class_namespace_non_invoked(reg, ast, gp);
+            if is_es5_ns {
+                continue;
+            }
+            self.finish_receiver_proto_walk(reg, ast, recv_ty);
+            if is_bare_property_stmt && i == 0 && constant_flags[0] {
+                // `leaf_gp` is an extern declaration (`parent.is_expr_result()`): check whether
+                // the property is declared constant and record it in `const_property_inits`.
+                let prop_name = gp.get_string(ast);
+                let receiver_type = Self::boxed_or_unknown(reg, ast, recv_ty);
+                let object_type = Self::dereference(reg, ast, Some(receiver_type));
+                let constness =
+                    Self::is_property_declared_constant(reg, ast, object_type, &prop_name);
+                if constness != Constancy::MUTABLE {
+                    let obj = object_type.unwrap();
+                    self.record_const_property_init_fields(
+                        reg, ast, gp, &prop_name, obj, constness,
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    /// Rust-only (performance divergence): fast per-statement check for unchanged bundled browser
+    /// extern declarations (`BundledScript::declarations`) in top-level global scope with empty
+    /// `default_visibility_for_files`, falling back to full `NodeTraversal` on any non-trivial or
+    /// annotated statement.
+    fn try_check_bundled_extern_stmt(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        stmt: NodeId,
+        record: u8,
+    ) -> bool {
+        match declarations::kind(record) {
+            declarations::PROPERTY => {
+                let Some(leaf_gp) = declarations::bare_property(t, stmt) else {
+                    return false;
+                };
+                self.try_check_bundled_getprop_spine(t, leaf_gp, true)
+            }
+            declarations::ASSIGNMENT if (record & declarations::HAS_FUNCTION) != 0 => {
+                if !stmt.is_expr_result(t) || !stmt.has_one_child(t) {
+                    return false;
+                }
+                let assign = stmt.get_first_child(t).unwrap();
+                if !assign.is_assign(t) || !assign.has_two_children(t) {
+                    return false;
+                }
+                let lhs = assign.get_first_child(t).unwrap();
+                let rhs = assign.get_second_child(t).unwrap();
+                if !declarations::is_plain_stub_no_scope(record)
+                    && (!rhs.is_function(t)
+                        || !rhs
+                            .get_first_child(t)
+                            .is_some_and(|name| name.get_string_ref(t).is_empty())
+                        || !declarations::is_plain_function_stub(t, rhs)
+                        || !rhs
+                            .get_second_child(t)
+                            .unwrap()
+                            .children(t)
+                            .all(|p| p.get_jsdoc_info_ref(t).is_none()))
+                {
+                    return false;
+                }
+                let lhs_ok = if lhs.is_get_prop(t) {
+                    self.try_check_bundled_getprop_spine(t, lhs, false)
+                } else if lhs.is_name(t) && !lhs.has_children(t) {
+                    self.is_global_name_visibility_safe(t, lhs)
+                } else {
+                    false
+                };
+                if !lhs_ok {
+                    return false;
+                }
+                self.check_final_class_overrides(t.get_compiler(), rhs);
+                true
+            }
+            declarations::ASSIGNMENT => {
+                if !stmt.is_expr_result(t) || !stmt.has_one_child(t) {
+                    return false;
+                }
+                let assign = stmt.get_first_child(t).unwrap();
+                if !assign.is_assign(t) || !assign.has_two_children(t) {
+                    return false;
+                }
+                let lhs = assign.get_first_child(t).unwrap();
+                let rhs = assign.get_second_child(t).unwrap();
+                let rhs_is_inert = matches!(
+                    rhs.get_token(t),
+                    Token::NUMBER | Token::STRINGLIT | Token::TRUE | Token::FALSE | Token::NULL
+                ) || (rhs.is_object_lit(t) && !rhs.has_children(t));
+                if !rhs_is_inert {
+                    return false;
+                }
+                if lhs.is_get_prop(t) {
+                    self.try_check_bundled_getprop_spine(t, lhs, false)
+                } else if lhs.is_name(t) && !lhs.has_children(t) {
+                    self.is_global_name_visibility_safe(t, lhs)
+                } else {
+                    false
+                }
+            }
+            declarations::FUNCTION => {
+                if !declarations::is_plain_stub_no_scope(record)
+                    && (!stmt.is_function(t)
+                        || !declarations::is_plain_function_stub(t, stmt)
+                        || !stmt
+                            .get_second_child(t)
+                            .unwrap()
+                            .children(t)
+                            .all(|p| p.get_jsdoc_info_ref(t).is_none()))
+                {
+                    return false;
+                }
+                let fn_name = stmt.get_first_child(t).unwrap();
+                if !fn_name.get_string_ref(t).is_empty()
+                    && !self.is_global_name_visibility_safe(t, fn_name)
+                {
+                    return false;
+                }
+                self.check_final_class_overrides(t.get_compiler(), stmt);
+                true
+            }
+            declarations::VARIABLE => {
+                if !matches!(stmt.get_token(t), Token::VAR | Token::LET | Token::CONST)
+                    || !stmt.has_one_child(t)
+                {
+                    return false;
+                }
+                let name_node = stmt.get_first_child(t).unwrap();
+                if !name_node.is_name(t) {
+                    return false;
+                }
+                if let Some(init) = name_node.get_first_child(t) {
+                    let init_is_inert = matches!(
+                        init.get_token(t),
+                        Token::NUMBER | Token::STRINGLIT | Token::TRUE | Token::FALSE | Token::NULL
+                    ) || (init.is_object_lit(t) && !init.has_children(t));
+                    if !init_is_inert {
+                        return false;
+                    }
+                }
+                self.is_global_name_visibility_safe(t, name_node)
+            }
+            _ => false,
         }
     }
 
@@ -289,9 +742,17 @@ impl CheckAccessControls {
     /// Maps `node` to the *primary* root of an access-control scope if it is some root, or null
     /// if it is a non-root of the scope.
     // port: CheckAccessControls#primaryAccessControlScopeRootFor
-    fn primary_access_control_scope_root_for(ast: &Ast, node: NodeId) -> Option<NodeId> {
-        if Self::is_extends_target(ast, node) {
-            node.get_parent(ast)
+    #[inline]
+    fn primary_access_control_scope_root_for_with_parent(
+        ast: &Ast,
+        node: NodeId,
+        parent: Option<NodeId>,
+    ) -> Option<NodeId> {
+        if let Some(p) = parent
+            && p.is_class(ast)
+            && node.is_second_child_of(ast, Some(p))
+        {
+            Some(p)
         } else if Self::is_function_or_class(ast, node) {
             Some(node)
         } else {
@@ -547,6 +1008,20 @@ impl CheckAccessControls {
         t: &mut NodeTraversal<'_>,
         prop_ref: &PropertyReference,
     ) {
+        // Rust-only (performance divergence): when no property with this spelling has `@deprecated`
+        // anywhere in the registry, skip `should_emit_deprecation_warning_for_property` and
+        // `dereference` (`check_property_visibility` immediately follows on the same receiver type
+        // whenever `prop_ref.mutation == false` and `identifier_behaviour != ES5_CLASS_NAMESPACE`,
+        // preserving any lazy prototype-walk side effects).
+        if self.fast_active
+            && !t
+                .get_compiler()
+                .get_type_registry()
+                .property_access_annotations(&prop_ref.name)
+                .deprecated
+        {
+            return;
+        }
         if !self.should_emit_deprecation_warning_for_property(t, prop_ref) {
             return;
         }
@@ -569,7 +1044,7 @@ impl CheckAccessControls {
 
         if let Some(object_type) = object_type {
             if !reg.property_access_annotations(property_name).deprecated {
-                AccessControlUtils::finish_prototype_walk(reg, ast, Some(object_type));
+                self.finish_proto_walk_cached(reg, ast, Some(object_type));
                 return;
             }
             let deprecation_info =
@@ -596,6 +1071,84 @@ impl CheckAccessControls {
                     ));
                 }
             }
+        }
+    }
+
+    /// Rust-only (performance divergence): fused `check_name_deprecation` + `check_name_visibility`
+    /// for `Token::NAME` with `IdentifierBehaviour::NON_CONSTRUCTOR`, performing one `get_scope()`,
+    /// one `scope.get_var()`, and one borrowed JSDoc check instead of two.
+    fn check_non_constructor_name(&mut self, t: &mut NodeTraversal<'_>, node: NodeId) {
+        let scope = t.get_scope();
+        let name = node.get_string(t);
+        let compiler = t.get_compiler();
+        let Some(var) = scope.get_var(compiler, &name) else {
+            return;
+        };
+        let doc_node = var
+            .get_node(compiler)
+            .and_then(|dn| NodeUtil::get_best_jsdoc_info_node(compiler, dn));
+        let (is_deprecated, raw_visibility) =
+            match doc_node.and_then(|dn| dn.get_jsdoc_info_ref(compiler)) {
+                Some(doc) => (doc.is_deprecated(), doc.get_visibility()),
+                None => (false, Visibility::INHERITED),
+            };
+        if is_deprecated && self.should_emit_deprecation_warning(t, node) {
+            let compiler = t.get_compiler();
+            let doc = doc_node.unwrap().get_jsdoc_info_ref(compiler).unwrap();
+            if let Some(reason) = doc.get_deprecation_reason() {
+                compiler.report(JSError::make(
+                    compiler,
+                    node,
+                    &DEPRECATED_NAME_REASON,
+                    &[&js_str(&name), &js_str(&reason)],
+                ));
+            } else {
+                compiler.report(JSError::make(
+                    compiler,
+                    node,
+                    &DEPRECATED_NAME,
+                    &[&js_str(&name)],
+                ));
+            }
+        }
+        if raw_visibility == Visibility::INHERITED && !self.has_non_inherited_file_visibility {
+            return;
+        }
+        let compiler = t.get_compiler();
+        let v = AccessControlUtils::get_effective_name_visibility(
+            compiler,
+            node,
+            var,
+            &self.default_visibility_for_files,
+        );
+        match v {
+            Visibility::PACKAGE if !Self::is_package_access_allowed(compiler, var, node) => {
+                let file = var
+                    .get_source_file(compiler)
+                    .expect("NullPointerException")
+                    .get_name()
+                    .to_string();
+                compiler.report(JSError::make(
+                    compiler,
+                    node,
+                    &BAD_PACKAGE_PROPERTY_ACCESS,
+                    &[&js_str(&name), &file],
+                ));
+            }
+            Visibility::PRIVATE if !Self::is_private_access_allowed(compiler, var, node) => {
+                let file = var
+                    .get_source_file(compiler)
+                    .expect("NullPointerException")
+                    .get_name()
+                    .to_string();
+                compiler.report(JSError::make(
+                    compiler,
+                    node,
+                    &BAD_PRIVATE_GLOBAL_ACCESS,
+                    &[&js_str(&name), &file],
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -784,7 +1337,12 @@ impl CheckAccessControls {
         let property_name = &prop_ref.name;
         let source_node = prop_ref.source_node;
 
-        let constness = Self::is_property_declared_constant(reg, ast, object_type, property_name);
+        let constness = if !reg.property_access_annotations(property_name).constant {
+            self.finish_proto_walk_cached(reg, ast, object_type);
+            Constancy::MUTABLE
+        } else {
+            Self::is_property_declared_constant(reg, ast, object_type, property_name)
+        };
         if constness == Constancy::MUTABLE {
             return;
         }
@@ -894,26 +1452,45 @@ impl CheckAccessControls {
         type_: TypeId,
         annotation: Constancy,
     ) {
+        self.record_const_property_init_fields(
+            reg,
+            ast,
+            ref_.source_node,
+            &ref_.name,
+            type_,
+            annotation,
+        );
+    }
+
+    fn record_const_property_init_fields(
+        &mut self,
+        reg: &mut JSTypeRegistry,
+        ast: &Ast,
+        source_node: NodeId,
+        name: &JsString,
+        type_: TypeId,
+        annotation: Constancy,
+    ) {
         self.const_property_inits.row_put_if_absent(
             reg,
             ast,
             type_,
-            &ref_.name,
-            ConstantDeclaration::new(ref_.source_node, annotation),
+            name,
+            ConstantDeclaration::new(source_node, annotation),
         );
 
         // Add the prototype when we're looking at an instance object
         if type_.is_instance_type(reg) {
             let prototype = type_.get_implicit_prototype(reg, ast);
             if let Some(prototype) = prototype
-                && prototype.has_property(reg, ast, &ref_.name)
+                && prototype.has_property(reg, ast, name)
             {
                 self.const_property_inits.row_put_if_absent(
                     reg,
                     ast,
                     prototype,
-                    &ref_.name,
-                    ConstantDeclaration::new(ref_.source_node, annotation),
+                    name,
+                    ConstantDeclaration::new(source_node, annotation),
                 );
             }
         }
@@ -973,10 +1550,11 @@ impl CheckAccessControls {
         // and no property with this spelling has explicit visibility anywhere in the registry,
         // `get_object_type` is always `None` and `file_overview_visibility` is `None`, so this
         // check exits without diagnostics after finishing any lazy prototype chain resolution.
-        if self.default_visibility_for_files.is_empty()
+        if (self.default_visibility_for_files.is_empty()
+            || (self.fast_active && !self.has_non_inherited_file_visibility))
             && !reg.property_access_annotations(property_name).visibility
         {
-            AccessControlUtils::finish_prototype_walk(reg, ast, reference_type);
+            self.finish_proto_walk_cached(reg, ast, reference_type);
             return;
         }
 
@@ -1342,7 +1920,7 @@ impl CheckAccessControls {
 
     /// Determines whether a deprecation warning should be emitted.
     // port: CheckAccessControls#shouldEmitDeprecationWarning(NodeTraversal,Node)
-    fn should_emit_deprecation_warning(&self, t: &mut NodeTraversal<'_>, n: NodeId) -> bool {
+    fn should_emit_deprecation_warning(&mut self, t: &mut NodeTraversal<'_>, n: NodeId) -> bool {
         // In the global scope, there are only two kinds of accesses that should
         // be flagged for warnings:
         // 1) Calls of deprecated functions and methods.
@@ -1358,7 +1936,7 @@ impl CheckAccessControls {
     /// Determines whether a deprecation warning should be emitted.
     // port: CheckAccessControls#shouldEmitDeprecationWarning(NodeTraversal,PropertyReference)
     fn should_emit_deprecation_warning_for_property(
-        &self,
+        &mut self,
         t: &mut NodeTraversal<'_>,
         prop_ref: &PropertyReference,
     ) -> bool {
@@ -1392,10 +1970,21 @@ impl CheckAccessControls {
     /// 2) When we're in a deprecated class.
     /// 3) When we're in a static method of a deprecated class.
     // port: CheckAccessControls#canAccessDeprecatedTypes
-    fn can_access_deprecated_types(&self, t: &mut NodeTraversal<'_>) -> bool {
+    fn can_access_deprecated_types(&mut self, t: &mut NodeTraversal<'_>) -> bool {
+        // Case #1
+        if self.deprecation_depth > 0 {
+            return true;
+        }
         let mut scope_root = t
             .get_closest_hoist_scope_root()
             .expect("NullPointerException");
+        if self.fast_active
+            && let Some((cached_root, cached_res)) = self.hoist_scope_deprecated_cache
+            && cached_root == scope_root
+        {
+            return cached_res;
+        }
+        let orig_root = scope_root;
         let (reg, ast) = types(t.get_compiler());
         if NodeUtil::is_function_block(ast, scope_root) {
             scope_root = scope_root.get_parent(ast).unwrap();
@@ -1404,10 +1993,9 @@ impl CheckAccessControls {
 
         // Cases 2 and 3 are required to handle ES5-style class methods since they aren't nested
         // inside their class. This is tested in the CheckAccessControlsOldSyntaxTest class.
-        // Case #1
-        (self.deprecation_depth > 0)
+        let result =
             // Case #2
-            || {
+            {
                 let type_of_this = Self::get_type_of_this(reg, ast, scope_root);
                 Self::get_type_deprecation_info(reg, type_of_this).is_some()
             }
@@ -1415,7 +2003,11 @@ impl CheckAccessControls {
             || (scope_root_parent.is_some_and(|p| p.is_assign(ast)) && {
                 let best = Self::best_instance_type_for_method_or_ctor(reg, ast, scope_root);
                 Self::get_type_deprecation_info(reg, best).is_some()
-            })
+            });
+        if self.fast_active {
+            self.hoist_scope_deprecated_cache = Some((orig_root, result));
+        }
+        result
     }
 
     /// Returns whether this node roots a subtree under which references to deprecated constructs
@@ -1767,34 +2359,125 @@ impl CompilerPass for CheckAccessControls {
         let mut collect_pass = CollectFileOverviewVisibility::new(compiler);
         collect_pass.process(compiler, externs, root);
         self.default_visibility_for_files = collect_pass.get_file_overview_visibility_map();
+        let mut has_non_inherited = false;
+        if !self.default_visibility_for_files.is_empty() {
+            let mut script = root.get_first_child(compiler);
+            while let Some(s) = script {
+                if s.get_jsdoc_info_ref(compiler)
+                    .is_some_and(|d| d.get_visibility() != Visibility::INHERITED)
+                {
+                    has_non_inherited = true;
+                    break;
+                }
+                script = s.get_next(compiler);
+            }
+        }
+        self.has_non_inherited_file_visibility = has_non_inherited;
 
+        if *FAST_ACCESS_CONTROLS_MODE == FastAccessControlsMode::Verify {
+            let orig_error_manager = compiler.get_error_manager_handle();
+            compiler.set_error_manager(Box::new(BlackHoleErrorManager::new()));
+            self.reset_traversal_state(true);
+            self.const_property_inits.enable_verify_log();
+            NodeTraversal::traverse(compiler, externs, self);
+            self.cached_extern_global_scope = None;
+            NodeTraversal::traverse(compiler, root, self);
+            let fast_errors = compiler.get_errors();
+            let fast_warnings = compiler.get_warnings();
+            let fast_const_inits = self.const_property_inits.snapshot_entries();
+
+            let full_captured = Arc::new(Mutex::new(BlackHoleErrorManager::new()));
+            compiler.set_error_manager(Box::new(AccessControlsTeeErrorManager {
+                real: Arc::clone(&orig_error_manager),
+                captured: Arc::clone(&full_captured),
+            }));
+            self.reset_traversal_state(false);
+            self.const_property_inits.enable_verify_log();
+            NodeTraversal::traverse(compiler, externs, self);
+            NodeTraversal::traverse(compiler, root, self);
+            compiler.set_error_manager_handle(orig_error_manager);
+
+            let full_errors = full_captured.lock().unwrap().get_errors();
+            let full_warnings = full_captured.lock().unwrap().get_warnings();
+            let full_const_inits = self.const_property_inits.snapshot_entries();
+            assert_eq!(
+                fast_errors, full_errors,
+                "CLOSURE_RS_FAST_ACCESS_CONTROLS=verify: error diagnostics differ"
+            );
+            assert_eq!(
+                fast_warnings, full_warnings,
+                "CLOSURE_RS_FAST_ACCESS_CONTROLS=verify: warning diagnostics differ"
+            );
+            assert_eq!(
+                fast_const_inits, full_const_inits,
+                "CLOSURE_RS_FAST_ACCESS_CONTROLS=verify: const_property_inits differ"
+            );
+            return;
+        }
+
+        self.reset_traversal_state(*FAST_ACCESS_CONTROLS_MODE != FastAccessControlsMode::Off);
         NodeTraversal::traverse(compiler, externs, self);
+        self.cached_extern_global_scope = None;
         NodeTraversal::traverse(compiler, root, self);
     }
 }
 
 impl Callback for CheckAccessControls {
+    fn should_traverse_script(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        script: NodeId,
+        parent: Option<NodeId>,
+    ) -> bool {
+        if self.fast_active
+            && script.is_from_externs(t)
+            && !self.has_non_inherited_file_visibility
+            && self.deprecation_depth == 0
+            && t.in_global_scope()
+            && let Some((bundled, suffix)) =
+                t.bundled_script_prefix(script, SnapshotUse::SyntaxNamesAndJsDoc)
+        {
+            let mut stmt = script.get_first_child(t);
+            for &record in bundled.declarations {
+                let Some(s) = stmt else {
+                    break;
+                };
+                let next = s.get_next(t);
+                if !self.try_check_bundled_extern_stmt(t, s, record) {
+                    t.traverse_replayed_child(s, script, self);
+                }
+                stmt = next;
+            }
+            t.traverse_script_suffix(script, parent, suffix, self);
+            return false;
+        }
+        self.should_traverse(t, script, parent)
+    }
+
     // port: CheckAccessControls#shouldTraverse
     fn should_traverse(
         &mut self,
         traversal: &mut NodeTraversal<'_>,
         node: NodeId,
-        _parent: Option<NodeId>,
+        parent: Option<NodeId>,
     ) -> bool {
         // Rust-only (performance divergence): empty anonymous extern function stubs
         // (`Foo.prototype.bar = function(a, b) {}`) with unannotated plain parameters cannot emit
         // access-control warnings inside their parameter list or empty body when there are no
         // fileoverview visibilities. Run `check_final_class_overrides` directly and skip entering
         // the stub's scope and children.
-        if node.is_function(traversal)
+        if self.fast_active
+            && node.is_function(traversal)
             && node.is_from_externs(traversal)
-            && self.default_visibility_for_files.is_empty()
+            && !self.has_non_inherited_file_visibility
             && !NodeUtil::is_invocation_target(traversal, node)
-            && !Self::is_extends_target(traversal, node)
+            && !parent.is_some_and(|p| {
+                p.is_class(traversal) && node.is_second_child_of(traversal, Some(p))
+            })
             && node
                 .get_first_child(traversal)
                 .is_some_and(|name| name.get_string_ref(traversal).is_empty())
-            && crate::source_file::declarations::is_plain_function_stub(traversal, node)
+            && declarations::is_plain_function_stub(traversal, node)
             && node
                 .get_second_child(traversal)
                 .unwrap()
@@ -1805,7 +2488,8 @@ impl Callback for CheckAccessControls {
             return false;
         }
 
-        let access_control_root = Self::primary_access_control_scope_root_for(traversal, node);
+        let access_control_root =
+            Self::primary_access_control_scope_root_for_with_parent(traversal, node, parent);
         if let Some(access_control_root) = access_control_root {
             self.enter_access_control_scope(traversal.get_compiler(), access_control_root);
         }
@@ -1814,7 +2498,158 @@ impl Callback for CheckAccessControls {
     }
 
     // port: CheckAccessControls#visit
-    fn visit(&mut self, traversal: &mut NodeTraversal<'_>, node: NodeId, _parent: Option<NodeId>) {
+    fn visit(&mut self, traversal: &mut NodeTraversal<'_>, node: NodeId, parent: Option<NodeId>) {
+        if self.fast_active {
+            let token = node.get_token(traversal);
+            let is_extends = parent.is_some_and(|p| {
+                p.is_class(traversal) && node.is_second_child_of(traversal, Some(p))
+            });
+            // Rust-only (performance divergence): tokens that are not identifiers, property
+            // accesses/definitions, functions/classes, or `extends` targets, and can never hold a
+            // constructor `FunctionType`, have no deprecation, visibility, constant-property, or
+            // scope-exit work.
+            if !is_extends
+                && matches!(
+                    token,
+                    Token::NUMBER
+                        | Token::STRINGLIT
+                        | Token::BIGINT
+                        | Token::TRUE
+                        | Token::FALSE
+                        | Token::NULL
+                        | Token::VOID
+                        | Token::TYPEOF
+                        | Token::NOT
+                        | Token::BITNOT
+                        | Token::POS
+                        | Token::NEG
+                        | Token::INC
+                        | Token::DEC
+                        | Token::EQ
+                        | Token::NE
+                        | Token::SHEQ
+                        | Token::SHNE
+                        | Token::LT
+                        | Token::LE
+                        | Token::GT
+                        | Token::GE
+                        | Token::IN
+                        | Token::INSTANCEOF
+                        | Token::ADD
+                        | Token::SUB
+                        | Token::MUL
+                        | Token::DIV
+                        | Token::MOD
+                        | Token::EXPONENT
+                        | Token::BITOR
+                        | Token::BITXOR
+                        | Token::BITAND
+                        | Token::LSH
+                        | Token::RSH
+                        | Token::URSH
+                        | Token::DELPROP
+                        | Token::TEMPLATELIT
+                        | Token::TEMPLATELIT_STRING
+                        | Token::REGEXP
+                        | Token::ARRAYLIT
+                        | Token::OBJECTLIT
+                        | Token::EXPR_RESULT
+                        | Token::BLOCK
+                        | Token::IF
+                        | Token::WHILE
+                        | Token::DO
+                        | Token::FOR
+                        | Token::FOR_IN
+                        | Token::FOR_OF
+                        | Token::FOR_AWAIT_OF
+                        | Token::RETURN
+                        | Token::BREAK
+                        | Token::CONTINUE
+                        | Token::EMPTY
+                        | Token::VAR
+                        | Token::LET
+                        | Token::CONST
+                        | Token::PARAM_LIST
+                        | Token::SCRIPT
+                        | Token::MODULE_BODY
+                        | Token::SWITCH
+                        | Token::SWITCH_BODY
+                        | Token::CASE
+                        | Token::DEFAULT_CASE
+                        | Token::TRY
+                        | Token::CATCH
+                        | Token::THROW
+                        | Token::CLASS_MEMBERS
+                )
+            {
+                return;
+            }
+            let node_jstype = node.get_jstype(traversal);
+            let is_prop_node = matches!(
+                token,
+                Token::GETPROP
+                    | Token::STRING_KEY
+                    | Token::GETTER_DEF
+                    | Token::SETTER_DEF
+                    | Token::MEMBER_FUNCTION_DEF
+                    | Token::MEMBER_FIELD_DEF
+            );
+            let is_fn_or_class = matches!(token, Token::FUNCTION | Token::CLASS);
+            if node_jstype.is_none()
+                && token != Token::NAME
+                && !is_prop_node
+                && !is_fn_or_class
+                && !is_extends
+            {
+                return;
+            }
+            let identifier_behaviour = if let Some(ty) = node_jstype {
+                let (reg, ast) = types(traversal.get_compiler());
+                IdentifierBehaviour::select_with_type(reg, ast, node, ty)
+            } else {
+                IdentifierBehaviour::NON_CONSTRUCTOR
+            };
+            if identifier_behaviour == IdentifierBehaviour::NON_CONSTRUCTOR
+                && token != Token::NAME
+                && !is_prop_node
+                && !is_fn_or_class
+                && !is_extends
+            {
+                return;
+            }
+            if token == Token::NAME && identifier_behaviour == IdentifierBehaviour::NON_CONSTRUCTOR
+            {
+                self.check_non_constructor_name(traversal, node);
+                if is_extends {
+                    self.exit_access_control_scope(traversal, parent.unwrap());
+                }
+                return;
+            }
+            let prop_ref = if is_prop_node {
+                Self::create_property_reference(traversal.get_compiler(), node)
+            } else {
+                None
+            };
+            self.check_deprecation(node, prop_ref.as_ref(), identifier_behaviour, traversal);
+            self.check_visibility(traversal, node, prop_ref.as_ref(), identifier_behaviour);
+            if prop_ref.is_some() {
+                self.check_constant_property(
+                    traversal.get_compiler(),
+                    prop_ref.as_ref(),
+                    identifier_behaviour,
+                );
+            }
+            if is_fn_or_class {
+                self.check_final_class_overrides(traversal.get_compiler(), node);
+            }
+            if is_extends {
+                self.exit_access_control_scope(traversal, parent.unwrap());
+            } else if is_fn_or_class {
+                self.exit_access_control_scope(traversal, node);
+            }
+            return;
+        }
+
         let identifier_behaviour = {
             let (reg, ast) = types(traversal.get_compiler());
             IdentifierBehaviour::select(reg, ast, node)
@@ -1831,7 +2666,8 @@ impl Callback for CheckAccessControls {
 
         self.check_final_class_overrides(traversal.get_compiler(), node);
 
-        let access_control_root = Self::primary_access_control_scope_root_for(traversal, node);
+        let access_control_root =
+            Self::primary_access_control_scope_root_for_with_parent(traversal, node, parent);
         if let Some(access_control_root) = access_control_root {
             self.exit_access_control_scope(traversal, access_control_root);
         }
@@ -1852,13 +2688,24 @@ enum IdentifierBehaviour {
 impl IdentifierBehaviour {
     // port: CheckAccessControls.IdentifierBehaviour#select
     fn select(reg: &mut JSTypeRegistry, ast: &Ast, target: NodeId) -> IdentifierBehaviour {
-        let type_ = target.get_jstype(ast);
-        let Some(type_) = type_.filter(|t| t.is_function_type(reg)) else {
+        let Some(type_) = target.get_jstype(ast) else {
+            return IdentifierBehaviour::NON_CONSTRUCTOR;
+        };
+        Self::select_with_type(reg, ast, target, type_)
+    }
+
+    #[inline]
+    fn select_with_type(
+        reg: &JSTypeRegistry,
+        ast: &Ast,
+        target: NodeId,
+        type_: TypeId,
+    ) -> IdentifierBehaviour {
+        let Some(ctor_type) = type_.to_maybe_function_type(reg) else {
             // If we aren't sure what we're dealing with be more strict.
             return IdentifierBehaviour::NON_CONSTRUCTOR;
         };
 
-        let ctor_type = type_.to_maybe_function_type(reg).unwrap();
         if !ctor_type.is_constructor(reg) {
             return IdentifierBehaviour::NON_CONSTRUCTOR;
         }

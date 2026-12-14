@@ -100,15 +100,51 @@ impl AbstractPeepholeOptimization for PeepholeCollectPropertyAssignments {
         // and start processing there.
         let mut child = subtree.get_first_child(compiler);
         while let Some(cur) = child {
-            if !NodeUtil::is_name_declaration(compiler, Some(cur))
-                && !NodeUtil::is_expr_assign(compiler, cur)
-            {
-                child = cur.get_next(compiler);
-                continue;
+            let Some(next) = cur.get_next(compiler) else {
+                break;
+            };
+            // Rust-only (performance divergence): inline token + `{}`/`[]` value checks on
+            // single-child declarations and assignments instead of calling `get_value` on every
+            // statement, while keeping Java's precondition order for multi-declarator declarations.
+            match cur.get_token(compiler) {
+                Token::EXPR_RESULT => {
+                    let Some(assign) = cur.get_first_child(compiler) else {
+                        child = Some(next);
+                        continue;
+                    };
+                    if !assign.is_assign(compiler) {
+                        child = Some(next);
+                        continue;
+                    }
+                    let Some(val) = assign.get_last_child(compiler) else {
+                        child = Some(next);
+                        continue;
+                    };
+                    if !matches!(val.get_token(compiler), Token::OBJECTLIT | Token::ARRAYLIT) {
+                        child = Some(next);
+                        continue;
+                    }
+                }
+                Token::VAR | Token::LET | Token::CONST => {
+                    if cur.has_one_child(compiler) {
+                        let Some(val) = cur.get_first_first_child(compiler) else {
+                            child = Some(next);
+                            continue;
+                        };
+                        if !matches!(val.get_token(compiler), Token::OBJECTLIT | Token::ARRAYLIT) {
+                            child = Some(next);
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    child = Some(next);
+                    continue;
+                }
             }
-            if !Self::is_property_assignment_to_name(compiler, cur.get_next(compiler)) {
+            if !Self::is_property_assignment_to_name(compiler, Some(next)) {
                 // Quick check to see if there's anything to collapse.
-                child = cur.get_next(compiler);
+                child = Some(next);
                 continue;
             }
 
@@ -128,10 +164,10 @@ impl AbstractPeepholeOptimization for PeepholeCollectPropertyAssignments {
                 continue;
             };
 
+            let name_string = name.get_string(compiler);
             while let Some(property_candidate) = cur.get_next(compiler) {
                 // This does not infinitely loop because collectProperty always
                 // removes propertyCandidate from its parent when it returns true.
-                let name_string = name.get_string(compiler);
                 if !self.collect_property(compiler, property_candidate, &name_string, value) {
                     break;
                 }
@@ -213,7 +249,12 @@ impl PeepholeCollectPropertyAssignments {
 
         let lhs = property_candidate.get_first_first_child(compiler).unwrap();
         // Must be an assignment to the recent variable...
-        if *name != lhs.get_first_child(compiler).unwrap().get_string(compiler) {
+        if *name
+            != *lhs
+                .get_first_child(compiler)
+                .unwrap()
+                .get_string_ref(compiler)
+        {
             return false;
         }
 

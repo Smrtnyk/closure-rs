@@ -1023,6 +1023,25 @@ pub(crate) fn is_explicitly_voidable(t: TypeId, reg: &mut JSTypeRegistry, ast: &
 }
 // port: UnionType#isUnknownType
 pub(crate) fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
+    // Rust-only (performance divergence): fast-scan resolved union alternates via cached
+    // `JSTypeData::unknown_state` without cloning `UnionAlternates` when no alternate needs
+    // lazy resolution. Stops immediately on `UNKNOWN_SLOW` so any side effect matches Java order.
+    if t.is_resolved(reg) || data(t, reg).alternates_resolved_before_build {
+        let mut needs_slow = false;
+        for &alt in data(t, reg).alternates.iter() {
+            let state = reg.data(alt).unknown_state;
+            if state == crate::js_type::UNKNOWN_TRUE {
+                return true;
+            }
+            if state == crate::js_type::UNKNOWN_SLOW {
+                needs_slow = true;
+                break;
+            }
+        }
+        if !needs_slow {
+            return false;
+        }
+    }
     for t in get_alternates_inline(t, reg, ast).iter().copied() {
         if t.is_unknown_type(reg, ast) {
             return true;

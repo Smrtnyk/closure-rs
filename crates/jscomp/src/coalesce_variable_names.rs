@@ -41,14 +41,14 @@ use crate::{
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::DataFlowAnalysis,
-    evaluation_order::EvaluationOrder,
     function_vars::{
         CollectedVars, FunctionVar, FunctionVars, IIFE_SPLIT_MAX_DEPTH, IIFE_SPLIT_MIN_CHARS,
         callee_iife_function, lpt_indices, splittable_iife_body, unwrap_iife_call,
     },
-    graph::{adjacency_graph::AdjacencyGraph, graph_node::GraphNode},
+    graph::{adjacency_graph::AdjacencyGraph, di_graph::DiGraphNode, graph_node::GraphNode},
     live_variables_analysis::{
-        LiveVariableLattice, LiveVariablesAnalysis, MAX_VARIABLES_TO_ANALYZE, PreparedLiveness,
+        BorrowedLiveness, LiveVariableLattice, LiveVariablesAnalysis, MAX_VARIABLES_TO_ANALYZE,
+        PreparedLiveness,
     },
     memoized_scope_creator::MemoizedScopeCreator,
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
@@ -409,6 +409,7 @@ struct PreparedCoalesceJob {
     prepared: PreparedLiveness,
     es3_escape_2_params: bool,
     variables_by_name: LookupMap<JsString, u128>,
+    name_bits: u64,
     base_eligible: u128,
     parameters: u128,
     var_indices: Vec<i32>,
@@ -422,6 +423,100 @@ struct CompactColoringOutput {
     color_by_var: [u8; MAX_VARIABLES_TO_ANALYZE as usize],
     num_colors: u8,
     live_uninit_mask: u128,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_coalesce_coloring(
+    ast: &Ast,
+    borrowed: &BorrowedLiveness,
+    num_vars: usize,
+    base_eligible: u128,
+    parameters: u128,
+    var_indices: &[i32],
+    uninit_loop_lets: &[(usize, NodeId, i32)],
+    var_lookup: VarBitLookup<'_>,
+    name_bits: u64,
+) -> Option<CompactColoringOutput> {
+    let eligible = base_eligible & !borrowed.ordered_escaped_mask_u128();
+    if eligible.count_ones() < 2 {
+        return None;
+    }
+    let parameters = parameters & eligible;
+    let cfg_ref = borrowed.cfg();
+    let implicit_return = cfg_ref.get_implicit_return();
+    let mut neighbors = [0u128; MAX_VARIABLES_TO_ANALYZE as usize];
+    let neighbors = &mut neighbors[..num_vars];
+    for id in 0..cfg_ref.get_node_count() {
+        let cfg_node = DiGraphNode(id);
+        if cfg_node == implicit_return {
+            continue;
+        }
+        let live_in = borrowed.in_bits_u128(cfg_node);
+        let live_out = borrowed.out_bits_u128(cfg_node);
+        mark_conflicts(neighbors, live_in, live_in);
+        mark_conflicts(neighbors, live_out, live_out);
+        let root = cfg_node.get_value(cfg_ref).unwrap();
+        let mut live_range_checker = LiveRangeChecker {
+            vars: var_lookup,
+            name_bits,
+            writes: 0,
+            reads: 0,
+        };
+        live_range_checker.check(ast, root, root.get_parent(ast));
+        live_range_checker.set_crossing_variables(neighbors, live_out);
+    }
+    for (index, row) in neighbors.iter_mut().enumerate() {
+        *row &= eligible;
+        if parameters & (1u128 << index) != 0 {
+            *row |= parameters;
+        }
+    }
+    let mut order: [(usize, std::cmp::Reverse<u32>, i32); MAX_VARIABLES_TO_ANALYZE as usize] =
+        [(0, std::cmp::Reverse(0), 0); MAX_VARIABLES_TO_ANALYZE as usize];
+    let mut order_len = 0usize;
+    for (index, &row) in neighbors.iter().enumerate().take(num_vars) {
+        let bit = 1u128 << index;
+        if eligible & bit != 0 {
+            let degree = row.count_ones() + u32::from(row & bit != 0);
+            order[order_len] = (index, std::cmp::Reverse(degree), var_indices[index]);
+            order_len += 1;
+        }
+    }
+    let order = &mut order[..order_len];
+    order.sort_by_key(|&(_, degree, tie)| (degree, tie));
+    let mut color_by_var = [u8::MAX; MAX_VARIABLES_TO_ANALYZE as usize];
+    let mut num_colors = 0u8;
+    let mut remaining = eligible;
+    while remaining != 0 {
+        let mut blocked = 0u128;
+        for &(index, _, _) in order.iter() {
+            let bit = 1u128 << index;
+            if remaining & bit != 0 && blocked & bit == 0 {
+                color_by_var[index] = num_colors;
+                remaining &= !bit;
+                blocked |= neighbors[index];
+            }
+        }
+        num_colors += 1;
+    }
+    // When every color group has size 1, no variable is renamed to another representative.
+    if usize::from(num_colors) == order_len {
+        return None;
+    }
+    let mut live_uninit_mask = 0u128;
+    for &(var_ord_idx, let_node, var_index) in uninit_loop_lets {
+        if var_index >= 0
+            && let Some(cfg_node) = cfg_ref.get_node(&Some(let_node))
+            && borrowed.is_live_out(cfg_node, var_index)
+        {
+            live_uninit_mask |= 1u128 << var_ord_idx;
+        }
+    }
+    Some(CompactColoringOutput {
+        color_by_var,
+        num_colors,
+        live_uninit_mask,
+    })
 }
 
 impl PreparedCoalesceJob {
@@ -440,92 +535,17 @@ impl PreparedCoalesceJob {
         let borrowed = self
             .prepared
             .run_borrowed(ast, cfg, self.es3_escape_2_params);
-        let variables = self.prepared.ordered_vars();
-        let mut eligible = self.base_eligible;
-        let escaped_bits = borrowed.ordered_escaped_bits();
-        for index in 0..variables.len() {
-            if escaped_bits.get(index as i32) {
-                eligible &= !(1u128 << index);
-            }
-        }
-        if eligible.count_ones() < 2 {
-            return None;
-        }
-        let parameters = self.parameters & eligible;
-        let cfg_ref = borrowed.cfg();
-        let mut neighbors = [0u128; MAX_VARIABLES_TO_ANALYZE as usize];
-        let neighbors = &mut neighbors[..variables.len()];
-        for cfg_node in cfg_ref.get_nodes() {
-            if cfg_ref.is_implicit_return(cfg_node) {
-                continue;
-            }
-            let state = borrowed.flow_state(cfg_node);
-            let live_in = live_bits(state.get_in());
-            let live_out = live_bits(state.get_out());
-            mark_conflicts(neighbors, live_in, live_in);
-            mark_conflicts(neighbors, live_out, live_out);
-            let root = cfg_node.get_value(cfg_ref).unwrap();
-            let mut live_range_checker = LiveRangeChecker {
-                root,
-                variables_by_name: &self.variables_by_name,
-                writes: 0,
-                reads: 0,
-            };
-            live_range_checker.check(ast, root);
-            live_range_checker.set_crossing_variables(neighbors, live_out);
-        }
-        for (index, row) in neighbors.iter_mut().enumerate() {
-            *row &= eligible;
-            if parameters & (1u128 << index) != 0 {
-                *row |= parameters;
-            }
-        }
-        let mut order: [(usize, std::cmp::Reverse<u32>, i32); MAX_VARIABLES_TO_ANALYZE as usize] =
-            [(0, std::cmp::Reverse(0), 0); MAX_VARIABLES_TO_ANALYZE as usize];
-        let mut order_len = 0usize;
-        for (index, &row) in neighbors.iter().enumerate().take(variables.len()) {
-            let bit = 1u128 << index;
-            if eligible & bit != 0 {
-                let degree = row.count_ones() + u32::from(row & bit != 0);
-                order[order_len] = (index, std::cmp::Reverse(degree), self.var_indices[index]);
-                order_len += 1;
-            }
-        }
-        let order = &mut order[..order_len];
-        order.sort_by_key(|&(_, degree, tie)| (degree, tie));
-        let mut color_by_var = [u8::MAX; MAX_VARIABLES_TO_ANALYZE as usize];
-        let mut num_colors = 0u8;
-        let mut remaining = eligible;
-        while remaining != 0 {
-            let mut blocked = 0u128;
-            for &(index, _, _) in order.iter() {
-                let bit = 1u128 << index;
-                if remaining & bit != 0 && blocked & bit == 0 {
-                    color_by_var[index] = num_colors;
-                    remaining &= !bit;
-                    blocked |= neighbors[index];
-                }
-            }
-            num_colors += 1;
-        }
-        // When every color group has size 1, no variable is renamed to another representative.
-        if usize::from(num_colors) == order_len {
-            return None;
-        }
-        let mut live_uninit_mask = 0u128;
-        for &(var_ord_idx, let_node, var_index) in &self.uninit_loop_lets {
-            if var_index >= 0
-                && let Some(cfg_node) = cfg_ref.get_node(&Some(let_node))
-                && borrowed.flow_state(cfg_node).get_out().is_live(var_index)
-            {
-                live_uninit_mask |= 1u128 << var_ord_idx;
-            }
-        }
-        Some(CompactColoringOutput {
-            color_by_var,
-            num_colors,
-            live_uninit_mask,
-        })
+        run_coalesce_coloring(
+            ast,
+            &borrowed,
+            self.prepared.ordered_vars().len(),
+            self.base_eligible,
+            self.parameters,
+            &self.var_indices,
+            &self.uninit_loop_lets,
+            VarBitLookup::MaskMap(&self.variables_by_name),
+            self.name_bits,
+        )
     }
 
     fn materialize(self, out: CompactColoringOutput) -> FunctionColoring {
@@ -871,11 +891,13 @@ impl CoalesceVariableNames {
         let variables = liveness.get_all_variables_in_order();
         let mut eligible = 0u128;
         let mut parameters = 0u128;
+        let mut name_bits = 0u64;
         let mut variables_by_name = LookupMap::<JsString, u128>::with_capacity(variables.len());
         let mut var_indices = Vec::with_capacity(variables.len());
         for (index, &v) in variables.iter().enumerate() {
             let bit = 1u128 << index;
             let name = v.get_name(compiler);
+            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
             var_indices.push(liveness.get_var_index(&name));
             // LiveRangeChecker matches by spelling, including declarations in different scopes.
             *variables_by_name.entry(name).or_default() |= bit;
@@ -923,6 +945,7 @@ impl CoalesceVariableNames {
             &compiler.ast,
             liveness,
             &variables_by_name,
+            name_bits,
             eligible,
             parameters,
             &var_indices,
@@ -933,6 +956,7 @@ impl CoalesceVariableNames {
         ast: &Ast,
         liveness: &LiveVariablesAnalysis,
         variables_by_name: &LookupMap<JsString, u128>,
+        name_bits: u64,
         eligible: u128,
         parameters: u128,
         var_indices: &[i32],
@@ -942,7 +966,8 @@ impl CoalesceVariableNames {
         let mut neighbors = vec![0u128; variables.len()];
         // Go through every CFG node in the program and look at variables that are live.
         // Set the pair of live variables in interferenceBitSet so we can add an edge between them.
-        for cfg_node in cfg.get_nodes() {
+        for cfg_idx in 0..cfg.get_node_count() {
+            let cfg_node = DiGraphNode(cfg_idx);
             if cfg.is_implicit_return(cfg_node) {
                 continue;
             }
@@ -959,12 +984,12 @@ impl CoalesceVariableNames {
 
             let root = cfg_node.get_value(cfg).unwrap();
             let mut live_range_checker = LiveRangeChecker {
-                root,
-                variables_by_name,
+                vars: VarBitLookup::MaskMap(variables_by_name),
+                name_bits,
                 writes: 0,
                 reads: 0,
             };
-            live_range_checker.check(ast, root);
+            live_range_checker.check(ast, root, root.get_parent(ast));
             live_range_checker.set_crossing_variables(&mut neighbors, live_out);
         }
 
@@ -1236,21 +1261,26 @@ impl CoalesceVariableNames {
             CollectedVars::Vars(vars) => vars,
         };
         let escaped = vars.escaped(convention);
-        let prepared = PreparedLiveness::from_function_vars(ast, fn_node, &vars, &escaped, false)?;
+        let unique_names = vars.has_unique_names();
         let mut base_eligible = 0u128;
         let mut parameters = 0u128;
-        let mut variables_by_name = LookupMap::<JsString, u128>::with_capacity(vars.ordered.len());
-        let mut var_indices = Vec::with_capacity(vars.ordered.len());
+        let mut name_bits = 0u64;
+        let mut var_indices = [0i32; MAX_VARIABLES_TO_ANALYZE as usize];
         let mut uninit_loop_lets = Vec::new();
-        let mut name_to_index = LookupMap::<JsString, i32>::with_capacity(vars.ordered.len());
-        for (idx, v) in vars.ordered.iter().enumerate() {
-            name_to_index.insert(v.name.clone(), idx as i32);
-        }
+        let mut dup_variables_by_name: Option<LookupMap<JsString, u128>> =
+            (!unique_names).then(|| LookupMap::with_capacity(vars.ordered.len()));
         for (index, v) in vars.ordered.iter().enumerate() {
             let bit = 1u128 << index;
-            let var_index = *name_to_index.get(&v.name).unwrap();
-            var_indices.push(var_index);
-            *variables_by_name.entry(v.name.clone()).or_default() |= bit;
+            name_bits |= 1u64 << (v.name.hash_code() as u32 & 63);
+            let var_index = if unique_names {
+                index as i32
+            } else {
+                *vars.all.get(&v.name).unwrap() as i32
+            };
+            var_indices[index] = var_index;
+            if let Some(map) = &mut dup_variables_by_name {
+                *map.entry(v.name.clone()).or_default() |= bit;
+            }
             if Self::is_uninitialized_let_name_in_loop_body(ast, v.name_node) {
                 let let_node = v.name_node.get_parent(ast)?;
                 uninit_loop_lets.push((index, let_node, var_index));
@@ -1267,19 +1297,45 @@ impl CoalesceVariableNames {
                 parameters |= bit;
             }
         }
+        let mut quick_eligible = base_eligible;
+        for &e in &escaped {
+            quick_eligible &= !(1u128 << e);
+        }
+        if quick_eligible.count_ones() < 2 || (quick_eligible & !parameters) == 0 {
+            return Some(Screened::NoMerge);
+        }
         let es3_escape_2_params =
             is_es3 && NodeUtil::get_function_parameters(ast, fn_node).has_two_children(ast);
-        let job = PreparedCoalesceJob {
+        let cfg = ControlFlowAnalysis::compute_cfg_readonly(
+            ast,
+            can_continue_after_errors,
             fn_node,
-            prepared,
+            false,
+            true,
+        );
+        let borrowed = PreparedLiveness::run_for_function_vars(
+            ast,
+            fn_node,
+            &vars,
+            &escaped,
+            cfg,
             es3_escape_2_params,
-            variables_by_name,
+        )?;
+        let var_lookup = match &dup_variables_by_name {
+            Some(map) => VarBitLookup::MaskMap(map),
+            None => VarBitLookup::UniqueVars(&vars.all),
+        };
+        match run_coalesce_coloring(
+            ast,
+            &borrowed,
+            vars.ordered.len(),
             base_eligible,
             parameters,
-            var_indices,
-            uninit_loop_lets,
-        };
-        match job.run_borrowed(ast, can_continue_after_errors) {
+            &var_indices[..vars.ordered.len()],
+            &uninit_loop_lets,
+            var_lookup,
+            name_bits,
+        ) {
             None => Some(Screened::NoMerge),
             Some(out) => {
                 if vars.has_unique_names() {
@@ -1620,8 +1676,42 @@ impl CoalesceVariableNames {
     }
 
     fn collect_functions(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
-        if n.is_function(ast) {
-            out.push(n);
+        match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        Self::collect_functions(ast, c, out);
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    Self::collect_functions(ast, c, out);
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                out.push(n);
+            }
+            _ => {}
         }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
@@ -2063,9 +2153,11 @@ impl CompilerPass for CoalesceVariableNames {
                         for (idx, &v) in ordered.iter().enumerate() {
                             name_to_index.insert(v.get_name(compiler), idx as i32);
                         }
+                        let mut name_bits = 0u64;
                         for (index, &v) in ordered.iter().enumerate() {
                             let bit = 1u128 << index;
                             let name = v.get_name(compiler);
+                            name_bits |= 1u64 << (name.hash_code() as u32 & 63);
                             let var_index = *name_to_index.get(&name).unwrap();
                             var_indices.push(var_index);
                             *variables_by_name.entry(name).or_default() |= bit;
@@ -2096,6 +2188,7 @@ impl CompilerPass for CoalesceVariableNames {
                                 prepared,
                                 es3_escape_2_params,
                                 variables_by_name,
+                                name_bits,
                                 base_eligible,
                                 parameters,
                                 var_indices,
@@ -2456,59 +2549,161 @@ fn mark_conflicts(rows: &mut [u128], mut variables: u128, conflicts: u128) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum VarBitLookup<'a> {
+    UniqueVars(&'a IndexMap<JsString, usize>),
+    MaskMap(&'a LookupMap<JsString, u128>),
+}
+
+impl VarBitLookup<'_> {
+    #[inline]
+    fn get(self, name: &JsString) -> u128 {
+        match self {
+            Self::UniqueVars(all) => all.get(name).map_or(0, |&idx| 1u128 << idx),
+            Self::MaskMap(map) => map.get(name).copied().unwrap_or(0),
+        }
+    }
+}
+
 /// Track writes and the reads that follow the first write in one CFG node.
 struct LiveRangeChecker<'a> {
-    root: NodeId,
-    variables_by_name: &'a LookupMap<JsString, u128>,
+    vars: VarBitLookup<'a>,
+    name_bits: u64,
     writes: u128,
     reads: u128,
 }
 
 impl LiveRangeChecker<'_> {
     // port: CoalesceVariableNames.LiveRangeChecker#check
-    fn check(&mut self, compiler: &Ast, n: NodeId) {
-        // Traverse the subtree in postorder, visiting children in the order they are evaluated.
-        if n == self.root || !ControlFlowGraph::is_entering_new_cfg_node(compiler, n) {
-            let mut c = EvaluationOrder::get_first_evaluated_child(compiler, n);
-            while let Some(cur) = c {
-                self.check(compiler, cur);
-                c = EvaluationOrder::get_next_evaluated_sibling(compiler, cur);
+    fn check(&mut self, compiler: &Ast, n: NodeId, parent: Option<NodeId>) {
+        // Rust-only (performance divergence): dispatch once on `n`'s token to both prune
+        // children that enter new CFG nodes and visit children in exact `EvaluationOrder`,
+        // avoiding per-child `get_parent()` calls in `is_entering_new_cfg_node` and
+        // `get_next_evaluated_sibling`.
+        let token = n.get_token(compiler);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(compiler) {
+                    self.check(compiler, c, Some(n));
+                }
+                return;
             }
-            if Self::should_visit(compiler, n) {
-                self.visit(compiler, n, n.get_parent(compiler).unwrap());
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(compiler) {
+                    loop {
+                        self.check(compiler, c, Some(n));
+                        let Some(next) = c.get_next(compiler) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                if let Some(p) = parent {
+                    // port: CoalesceVariableNames.LiveRangeChecker#isAssignTo
+                    let ptok = p.get_token(compiler);
+                    let is_write = ptok == Token::PARAM_LIST
+                        || (matches!(ptok, Token::VAR | Token::LET | Token::CONST)
+                            && n.has_children(compiler))
+                        || NodeUtil::is_lhs_by_destructuring(compiler, n);
+                    if is_write || self.writes != 0 {
+                        let name = n.get_string_ref(compiler);
+                        if (self.name_bits & (1u64 << (name.hash_code() as u32 & 63))) != 0 {
+                            let bits = self.vars.get(name);
+                            if bits != 0 {
+                                if is_write {
+                                    self.writes |= bits;
+                                }
+                                // port: CoalesceVariableNames.LiveRangeChecker#isReadFrom
+                                if self.writes != 0
+                                    && !NodeUtil::is_name_decl_or_simple_assign_lhs(compiler, n, p)
+                                {
+                                    self.reads |= bits;
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            t if ControlFlowGraph::children_start_new_cfg_nodes(t) => {}
+            Token::FUNCTION | Token::FOR => {
+                if let Some(second) = n.get_second_child(compiler) {
+                    self.check(compiler, second, Some(n));
+                }
+            }
+            Token::WHILE
+            | Token::IF
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::CASE
+            | Token::CATCH
+            | Token::WITH => {
+                if let Some(first) = n.get_first_child(compiler) {
+                    self.check(compiler, first, Some(n));
+                }
+            }
+            Token::DO => {
+                if let Some(last) = n.get_last_child(compiler) {
+                    self.check(compiler, last, Some(n));
+                }
+            }
+            Token::DESTRUCTURING_LHS if n.has_two_children(compiler) => {
+                let first = n.get_first_child(compiler).unwrap();
+                let second = first.get_next(compiler).unwrap();
+                self.check(compiler, second, Some(n));
+                self.check(compiler, first, Some(n));
+            }
+            Token::ASSIGN
+                if n.get_first_child(compiler)
+                    .unwrap()
+                    .is_destructuring_pattern(compiler) =>
+            {
+                let first = n.get_first_child(compiler).unwrap();
+                let second = first.get_next(compiler).unwrap();
+                self.check(compiler, second, Some(n));
+                self.check(compiler, first, Some(n));
+            }
+            Token::DEFAULT_VALUE
+                if {
+                    let target = n.get_first_child(compiler).unwrap();
+                    target.is_name(compiler) || target.is_destructuring_pattern(compiler)
+                } =>
+            {
+                let first = n.get_first_child(compiler).unwrap();
+                let second = first.get_next(compiler).unwrap();
+                self.check(compiler, second, Some(n));
+                self.check(compiler, first, Some(n));
+            }
+            _ => {
+                let mut c = n.get_first_child(compiler);
+                while let Some(cur) = c {
+                    self.check(compiler, cur, Some(n));
+                    c = cur.get_next(compiler);
+                }
             }
         }
-    }
-
-    // port: CoalesceVariableNames.LiveRangeChecker#visit
-    fn visit(&mut self, compiler: &Ast, n: NodeId, parent: NodeId) {
-        // port: CoalesceVariableNames.LiveRangeChecker#isAssignTo
-        if n.is_name(compiler) {
-            let bits = self
-                .variables_by_name
-                .get(n.get_string_ref(compiler))
-                .copied()
-                .unwrap_or(0);
-            if parent.is_param_list(compiler)
-                || (NodeUtil::is_name_declaration(compiler, Some(parent))
-                    && n.has_children(compiler))
-                || NodeUtil::is_lhs_by_destructuring(compiler, n)
-            {
-                self.writes |= bits;
-            }
-            // port: CoalesceVariableNames.LiveRangeChecker#isReadFrom
-            if self.writes != 0 && !NodeUtil::is_name_decl_or_simple_assign_lhs(compiler, n, parent)
-            {
-                self.reads |= bits;
-            }
-        } else if NodeUtil::is_assignment_op(compiler, n) {
+        // port: CoalesceVariableNames.LiveRangeChecker#visit
+        if NodeUtil::is_assignment_op(compiler, n) {
             let lhs = n.get_first_child(compiler).unwrap();
             if lhs.is_name(compiler) {
-                self.writes |= self
-                    .variables_by_name
-                    .get(lhs.get_string_ref(compiler))
-                    .copied()
-                    .unwrap_or(0);
+                let name = lhs.get_string_ref(compiler);
+                if (self.name_bits & (1u64 << (name.hash_code() as u32 & 63))) != 0 {
+                    self.writes |= self.vars.get(name);
+                }
             }
         }
     }
@@ -2521,13 +2716,6 @@ impl LiveRangeChecker<'_> {
             mark_conflicts(rows, self.writes, reads);
             mark_conflicts(rows, reads, self.writes);
         }
-    }
-
-    /// Returns whether any LiveRangeChecker would be interested in the node.
-    // port: CoalesceVariableNames.LiveRangeChecker#shouldVisit
-    fn should_visit(compiler: &Ast, n: NodeId) -> bool {
-        n.is_name(compiler)
-            || (n.has_children(compiler) && n.get_first_child(compiler).unwrap().is_name(compiler))
     }
 }
 

@@ -18,15 +18,12 @@
 //! block whose descendants use NodeTraversal's plain child loop. The block itself still
 //! runs through NodeTraversal, including scope creation and its mutating exit callback.
 
-use super::clean_subtree::{CacheOf, CleanSubtreeCache};
-use super::is_non_local_module_specifier_name;
+use super::clean_subtree::{CacheLookup, CacheOf, CleanSubtreeCache};
 use super::leaf_screen::{self, LeafScreen, PreScreenedLeaf};
 use crate::abstract_compiler::AbstractCompiler;
 use crate::basic_block::BasicBlock;
 use crate::diagnostic_type::DiagnosticType;
-use crate::evaluation_order::EvaluationOrder;
 use crate::js_error::JSError;
-use crate::node_traversal::has_traversal_handler;
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::ParallelAnalysisMode;
 use crate::reference::Reference;
@@ -117,6 +114,7 @@ pub(super) enum PrecomputePlan {
 pub(super) struct PrecomputeOutput {
     pub(super) screened: LookupMap<NodeId, Option<PreScreenedLeaf>>,
     pub(super) infer_leaves: LookupMap<NodeId, PrecomputedInferConstLeaf>,
+    pub(super) infer_leaves_precomputed: bool,
     pub(super) vrc_leaves: LookupMap<NodeId, PrecomputedVrcLeaf>,
 }
 
@@ -148,7 +146,9 @@ pub(super) enum SiteKind {
     Reference(NodeId, u32),
     EnterBlock(NodeId),
     ExitBlock(NodeId),
-    EnterEmptyScope(NodeId),
+    /// An empty nested block scope (`needs_push = true` when it encloses a `Delegate` or declaring
+    /// `EnterScope` and therefore must be pushed onto `NodeTraversal`'s scope stack).
+    EnterEmptyScope(NodeId, bool),
     ExitEmptyScope,
     /// A nested scope that declares `let`/`const` bindings.
     EnterScope(NodeId),
@@ -174,8 +174,8 @@ impl Site {
     }
 
     #[inline]
-    fn enter_empty_scope(node: NodeId) -> Self {
-        Self(node, TAG_ENTER_EMPTY_SCOPE)
+    fn enter_empty_scope(node: NodeId, needs_push: bool) -> Self {
+        Self(node, TAG_ENTER_EMPTY_SCOPE | u32::from(needs_push))
     }
 
     #[inline]
@@ -204,7 +204,7 @@ impl Site {
             TAG_REFERENCE => SiteKind::Reference(self.0, self.1 & PAYLOAD_MASK),
             TAG_ENTER_BLOCK => SiteKind::EnterBlock(self.0),
             TAG_EXIT_BLOCK => SiteKind::ExitBlock(self.0),
-            TAG_ENTER_EMPTY_SCOPE => SiteKind::EnterEmptyScope(self.0),
+            TAG_ENTER_EMPTY_SCOPE => SiteKind::EnterEmptyScope(self.0, (self.1 & 1) != 0),
             TAG_EXIT_EMPTY_SCOPE => SiteKind::ExitEmptyScope,
             TAG_ENTER_SCOPE => SiteKind::EnterScope(self.0),
             TAG_EXIT_SCOPE => SiteKind::ExitScope,
@@ -235,41 +235,135 @@ pub(crate) struct FunctionBodySites {
 
 /// The innermost scope around a node of a function body.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Nested {
     /// The scope of the body itself.
-    No,
+    No = 0,
     /// A nested scope without bindings.
-    Empty,
+    Empty = 1,
     /// A nested scope that declares `let`/`const` bindings.
-    Declaring,
+    Declaring = 2,
 }
 
-/// Rust-only (performance divergence): reusable per-thread spelling->slot table for
-/// `FunctionBodySites::collect_sites`. Functions with at most `INLINE_NAMES` distinct spellings
-/// scan a small Vec directly without hashing or clearing a hash table; larger functions spill into
-/// a reused `LookupMap` (single-indirection `hashbrown`, capped in capacity on return).
+/// Rust-only (performance divergence): single-byte token classification table for
+/// `FunctionBodySites::collect_node`, collapsing traversal-handler checks, scope creation,
+/// delegation, `ASSIGN`/`LET`/`CONST`/`IMPORT`/`EXPORT`/`NAME` checks, and parent-driven
+/// `BasicBlock::is_block_boundary` classification into one L1 table lookup per AST node.
+const TC_NAME: u8 = 1 << 0;
+const TC_DELEGATED: u8 = 1 << 1;
+const TC_STOP: u8 = 1 << 2;
+const TC_SCOPE: u8 = 1 << 3;
+const TC_ASSIGN: u8 = 1 << 4;
+const TC_NESTED_CHECK: u8 = 1 << 5;
+const TC_CB_ALL: u8 = 1 << 6;
+const TC_CB_NON_FIRST: u8 = 2 << 6;
+const TC_CB_MASK: u8 = 3 << 6;
+
+const SITE_TOKEN_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[Token::NAME as usize] |= TC_NAME;
+    t[Token::IMPORT_STAR as usize] |= TC_NAME;
+
+    t[Token::FUNCTION as usize] |= TC_DELEGATED;
+    t[Token::CLASS as usize] |= TC_DELEGATED | TC_CB_ALL;
+    t[Token::CATCH as usize] |= TC_DELEGATED;
+    t[Token::DEFAULT_VALUE as usize] |= TC_DELEGATED | TC_CB_NON_FIRST;
+    t[Token::DESTRUCTURING_LHS as usize] |= TC_DELEGATED;
+
+    t[Token::SCRIPT as usize] |= TC_STOP;
+    t[Token::MODULE_BODY as usize] |= TC_STOP;
+    t[Token::CLASS_MEMBERS as usize] |= TC_STOP;
+
+    t[Token::BLOCK as usize] |= TC_SCOPE;
+    t[Token::FOR as usize] |= TC_SCOPE | TC_CB_ALL;
+    t[Token::FOR_IN as usize] |= TC_SCOPE | TC_CB_ALL;
+    t[Token::FOR_OF as usize] |= TC_SCOPE | TC_CB_ALL;
+    t[Token::FOR_AWAIT_OF as usize] |= TC_SCOPE | TC_CB_ALL;
+    t[Token::SWITCH_BODY as usize] |= TC_SCOPE | TC_CB_ALL;
+
+    t[Token::ASSIGN as usize] |= TC_ASSIGN;
+
+    t[Token::LET as usize] |= TC_NESTED_CHECK;
+    t[Token::CONST as usize] |= TC_NESTED_CHECK;
+    t[Token::IMPORT as usize] |= TC_NESTED_CHECK;
+    t[Token::EXPORT as usize] |= TC_NESTED_CHECK;
+
+    t[Token::DO as usize] |= TC_CB_ALL;
+    t[Token::TRY as usize] |= TC_CB_ALL;
+    t[Token::WHILE as usize] |= TC_CB_ALL;
+    t[Token::WITH as usize] |= TC_CB_ALL;
+
+    t[Token::IF as usize] |= TC_CB_NON_FIRST;
+    t[Token::LABEL as usize] |= TC_CB_NON_FIRST;
+    t[Token::CASE as usize] |= TC_CB_NON_FIRST;
+    t[Token::AND as usize] |= TC_CB_NON_FIRST;
+    t[Token::OR as usize] |= TC_CB_NON_FIRST;
+    t[Token::COALESCE as usize] |= TC_CB_NON_FIRST;
+    t[Token::ASSIGN_AND as usize] |= TC_CB_NON_FIRST;
+    t[Token::ASSIGN_OR as usize] |= TC_CB_NON_FIRST;
+    t[Token::ASSIGN_COALESCE as usize] |= TC_CB_NON_FIRST;
+    t[Token::HOOK as usize] |= TC_CB_NON_FIRST;
+    t[Token::OPTCHAIN_GETPROP as usize] |= TC_CB_NON_FIRST;
+    t[Token::OPTCHAIN_GETELEM as usize] |= TC_CB_NON_FIRST;
+    t[Token::OPTCHAIN_CALL as usize] |= TC_CB_NON_FIRST;
+    t
+};
+
+#[inline(always)]
+fn site_token_class(token: Token) -> u8 {
+    SITE_TOKEN_CLASS
+        .get(token as usize)
+        .copied()
+        .unwrap_or(TC_STOP)
+}
+
+#[inline(always)]
+fn is_non_local_module_specifier_fast(
+    ast: &Ast,
+    n: NodeId,
+    parent: NodeId,
+    parent_token: Token,
+) -> bool {
+    (parent_token == Token::IMPORT_SPEC && Some(n) != parent.get_last_child(ast))
+        || (parent_token == Token::EXPORT_SPEC && Some(n) != parent.get_first_child(ast))
+}
+
+/// Rust-only (performance divergence): zero-clone, zero-drop reusable per-thread spelling->slot
+/// table for `FunctionBodySites::collect_sites`. Functions with at most `INLINE_NAMES` distinct
+/// spellings scan compact cached Java hashes directly (comparing against `first_nodes[i]` in the
+/// AST only on hash match); larger functions spill into a reusable open-addressed `(hash, slot+1)`
+/// table with no `JsString` clones or atomic reference-count traffic.
 #[derive(Default)]
 struct NameTable {
-    inline_names: Vec<JsString>,
+    inline_hashes: [u32; Self::INLINE_NAMES],
+    inline_len: usize,
     first_nodes: Vec<NodeId>,
-    spilled: LookupMap<JsString, u32>,
-    is_spilled: bool,
+    table: Vec<(u32, u32)>,
+    mask: usize,
 }
 
 impl NameTable {
-    const INLINE_NAMES: usize = 8;
+    const INLINE_NAMES: usize = 12;
+    const INITIAL_TABLE_LEN: usize = 64;
+
+    #[inline(always)]
+    fn mix(hash: u32, mask: usize) -> usize {
+        let h = hash.wrapping_mul(0x9e37_79b1);
+        ((h ^ (h >> 16)) as usize) & mask
+    }
 
     #[inline]
     fn clear(&mut self) {
-        self.inline_names.clear();
+        self.inline_len = 0;
         self.first_nodes.clear();
-        if self.is_spilled {
-            if self.spilled.capacity() > 256 {
-                self.spilled = LookupMap::with_capacity(64);
+        if self.mask != 0 {
+            if self.table.len() > 1024 {
+                self.table.clear();
+                self.table.shrink_to(256);
             } else {
-                self.spilled.clear();
+                self.table.fill((0, 0));
             }
-            self.is_spilled = false;
+            self.mask = 0;
         }
     }
 
@@ -278,41 +372,130 @@ impl NameTable {
         self.first_nodes.len()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn spill_and_insert(&mut self, hash: u32, node: NodeId) -> Option<u32> {
+        let slot = u32::try_from(self.first_nodes.len()).ok()?;
+        if slot > PAYLOAD_MASK {
+            return None;
+        }
+        if self.table.len() < Self::INITIAL_TABLE_LEN {
+            self.table.resize(Self::INITIAL_TABLE_LEN, (0, 0));
+        }
+        let mask = self.table.len() - 1;
+        self.mask = mask;
+        for (i, &h) in self.inline_hashes[..self.inline_len].iter().enumerate() {
+            let mut idx = Self::mix(h, mask);
+            while self.table[idx].1 != 0 {
+                idx = (idx + 1) & mask;
+            }
+            self.table[idx] = (h, (i as u32) + 1);
+        }
+        let mut idx = Self::mix(hash, mask);
+        while self.table[idx].1 != 0 {
+            idx = (idx + 1) & mask;
+        }
+        self.table[idx] = (hash, slot + 1);
+        self.first_nodes.push(node);
+        Some(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_table(&mut self) {
+        let new_len = (self.table.len() * 2).max(Self::INITIAL_TABLE_LEN);
+        let new_mask = new_len - 1;
+        let old = std::mem::replace(&mut self.table, vec![(0, 0); new_len]);
+        for (h, slot_p1) in old {
+            if slot_p1 != 0 {
+                let mut idx = Self::mix(h, new_mask);
+                while self.table[idx].1 != 0 {
+                    idx = (idx + 1) & new_mask;
+                }
+                self.table[idx] = (h, slot_p1);
+            }
+        }
+        self.mask = new_mask;
+    }
+
     #[inline]
-    fn intern(&mut self, spelling: &JsString, node: NodeId) -> Option<u32> {
-        if !self.is_spilled {
-            for (i, existing) in self.inline_names.iter().enumerate() {
-                if existing == spelling {
+    fn intern(&mut self, ast: &Ast, spelling: &JsString, node: NodeId) -> Option<u32> {
+        let hash = spelling.hash_code() as u32;
+        if self.mask == 0 {
+            for (i, &existing_hash) in self.inline_hashes[..self.inline_len].iter().enumerate() {
+                if existing_hash == hash
+                    && self.first_nodes[i].string_payload(ast) == Some(spelling)
+                {
                     return Some(i as u32);
                 }
             }
-            let slot = self.first_nodes.len() as u32;
-            if self.inline_names.len() < Self::INLINE_NAMES {
-                self.inline_names.push(spelling.clone());
+            let slot = self.inline_len;
+            if slot < Self::INLINE_NAMES {
+                self.inline_hashes[slot] = hash;
+                self.inline_len = slot + 1;
                 self.first_nodes.push(node);
-                return Some(slot);
+                return Some(slot as u32);
             }
-            self.is_spilled = true;
-            for (i, existing) in self.inline_names.drain(..).enumerate() {
-                self.spilled.insert(existing, i as u32);
-            }
-            self.spilled.insert(spelling.clone(), slot);
-            self.first_nodes.push(node);
-            return Some(slot);
+            return self.spill_and_insert(hash, node);
         }
-        if let Some(&slot) = self.spilled.get(spelling) {
-            return Some(slot);
+        let mask = self.mask;
+        let mut idx = Self::mix(hash, mask);
+        loop {
+            let (entry_hash, slot_p1) = self.table[idx];
+            if slot_p1 == 0 {
+                break;
+            }
+            if entry_hash == hash
+                && self.first_nodes[(slot_p1 - 1) as usize].string_payload(ast) == Some(spelling)
+            {
+                return Some(slot_p1 - 1);
+            }
+            idx = (idx + 1) & mask;
         }
         let slot = u32::try_from(self.first_nodes.len()).ok()?;
-        self.spilled.insert(spelling.clone(), slot);
+        if slot > PAYLOAD_MASK {
+            return None;
+        }
+        if (self.first_nodes.len() + 1) * 2 > self.table.len() {
+            self.grow_table();
+            let mask = self.mask;
+            idx = Self::mix(hash, mask);
+            while self.table[idx].1 != 0 {
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.table[idx] = (hash, slot + 1);
         self.first_nodes.push(node);
         Some(slot)
     }
 }
 
+/// Rust-only (performance divergence): mutable collection buffers passed as a single pointer
+/// argument into recursive `collect_node` calls so all parameters stay in CPU registers.
+#[derive(Default)]
+struct CollectState {
+    sites: Vec<Site>,
+    names: NameTable,
+    declares_in_nested_scopes: bool,
+    has_delegates: bool,
+    /// Whether the current `EnterEmptyScope` encloses a declaring `EnterScope` or `Delegate`.
+    has_pushed_descendant: bool,
+}
+
+impl CollectState {
+    #[inline]
+    fn reset(&mut self) {
+        self.sites.clear();
+        self.names.clear();
+        self.declares_in_nested_scopes = false;
+        self.has_delegates = false;
+        self.has_pushed_descendant = false;
+    }
+}
+
 impl FunctionBodySites {
     fn collect(ast: &Ast, body: NodeId) -> Option<Self> {
-        Self::collect_in_mode(ast, body, false)
+        Self::collect_in_mode::<false>(ast, body)
     }
 
     /// Rust-only (performance divergence): the sites of a block that also holds functions,
@@ -322,52 +505,74 @@ impl FunctionBodySites {
     /// before; the sites cover the rest of the block. A function or class declared in a nested
     /// scope makes that scope one that declares bindings.
     fn collect_delegating(ast: &Ast, body: NodeId) -> Option<Self> {
-        Self::collect_in_mode(ast, body, true)
+        Self::collect_in_mode::<true>(ast, body)
     }
 
-    fn collect_in_mode(ast: &Ast, body: NodeId, delegate: bool) -> Option<Self> {
+    fn collect_in_mode<const DELEGATE: bool>(ast: &Ast, body: NodeId) -> Option<Self> {
         thread_local! {
             /// Rust-only (performance divergence): the buffers the sites and spellings of a body
             /// are collected in, kept between bodies so that they do not grow by doubling for
             /// each one; the outputs are copied out at their exact size.
-            static SCRATCH: std::cell::Cell<Option<(Vec<Site>, NameTable)>> =
+            static SCRATCH: std::cell::Cell<Option<CollectState>> =
                 const { std::cell::Cell::new(None) };
         }
-        let (mut sites, mut names) = SCRATCH.take().unwrap_or_default();
-        sites.clear();
-        names.clear();
-        let collected = Self::collect_sites(ast, body, delegate, &mut names, &mut sites);
-        names.clear();
-        SCRATCH.set(Some((sites, names)));
+        let mut state = SCRATCH.take().unwrap_or_default();
+        state.reset();
+        let collected = Self::collect_sites::<DELEGATE>(ast, body, &mut state);
+        state.reset();
+        SCRATCH.set(Some(state));
         collected
     }
 
-    fn collect_sites(
+    fn collect_sites<const DELEGATE: bool>(
         ast: &Ast,
         body: NodeId,
-        delegate: bool,
-        names: &mut NameTable,
-        sites: &mut Vec<Site>,
+        state: &mut CollectState,
     ) -> Option<Self> {
-        let mut child = body.get_first_child(ast);
-        while let Some(n) = child {
-            if !Self::collect_node(ast, n, body, Nested::No, delegate, names, sites) {
-                return None;
+        let body_token = body.get_token(ast);
+        let child_cb = site_token_class(body_token) & TC_CB_MASK;
+        if let Some(first) = body.get_first_child(ast) {
+            if child_cb == 0 {
+                if !Self::collect_plain_children::<DELEGATE>(ast, body, body_token, first, 0, state)
+                {
+                    return None;
+                }
+            } else if child_cb == TC_CB_ALL {
+                let mut child = Some(first);
+                while let Some(n) = child {
+                    let token = n.get_token(ast);
+                    let cls = site_token_class(token);
+                    if !Self::collect_node_general::<DELEGATE>(
+                        ast, n, body, body_token, token, cls, 1, state,
+                    ) {
+                        return None;
+                    }
+                    child = n.get_next(ast);
+                }
+            } else {
+                if !Self::collect_single_plain::<DELEGATE>(ast, first, body, body_token, 0, state) {
+                    return None;
+                }
+                let mut child = first.get_next(ast);
+                while let Some(n) = child {
+                    let token = n.get_token(ast);
+                    let cls = site_token_class(token);
+                    if !Self::collect_node_general::<DELEGATE>(
+                        ast, n, body, body_token, token, cls, 1, state,
+                    ) {
+                        return None;
+                    }
+                    child = n.get_next(ast);
+                }
             }
-            child = n.get_next(ast);
         }
-        let declares_in_nested_scopes = sites
-            .iter()
-            .any(|site| matches!(site.decode(), SiteKind::EnterScope(_)));
-        let nested_names_escape =
-            declares_in_nested_scopes && Self::nested_declaration_escapes(ast, sites, names.len());
-        let has_delegates = delegate
-            && sites
-                .iter()
-                .any(|site| matches!(site.decode(), SiteKind::Delegate(_)));
+        let declares_in_nested_scopes = state.declares_in_nested_scopes;
+        let nested_names_escape = declares_in_nested_scopes
+            && Self::nested_declaration_escapes(ast, &state.sites, state.names.len());
+        let has_delegates = DELEGATE && state.has_delegates;
         Some(Self {
-            first_names: names.first_nodes.as_slice().into(),
-            sites: sites.as_slice().into(),
+            first_names: state.names.first_nodes.as_slice().into(),
+            sites: state.sites.as_slice().into(),
             declares_in_nested_scopes,
             nested_names_escape,
             has_delegates,
@@ -451,18 +656,6 @@ impl FunctionBodySites {
         }
     }
 
-    /// Whether a delegating collection hands `n` (with token `token`) back to the traversal.
-    fn is_delegated(token: Token) -> bool {
-        matches!(
-            token,
-            Token::FUNCTION
-                | Token::CLASS
-                | Token::CATCH
-                | Token::DEFAULT_VALUE
-                | Token::DESTRUCTURING_LHS
-        )
-    }
-
     /// Whether the scope rooted at `n` declares `let` or `const` bindings: as statements of a
     /// block, in the head of a loop, or as statements of the cases of a switch. Classes and
     /// function declarations end the collection of a body, so they need not be looked for.
@@ -504,123 +697,335 @@ impl FunctionBodySites {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_node(
+    /// Rust-only (performance divergence): walks a non-boundary sibling chain (`flags & 1 == 0`)
+    /// with inline handling for childless expression leaves (`NUMBER`, `STRING`, `THIS`, etc.)
+    /// and `NAME` references plus last-child tail-looping, eliminating recursive stack frames for
+    /// ~75% of AST nodes while preserving exact visit order.
+    fn collect_plain_children<const DELEGATE: bool>(
+        ast: &Ast,
+        mut parent: NodeId,
+        mut parent_token: Token,
+        mut child: NodeId,
+        flags: u8,
+        state: &mut CollectState,
+    ) -> bool {
+        loop {
+            let next = child.get_next(ast);
+            let c_token = child.get_token(ast);
+            let c_cls = site_token_class(c_token);
+            if c_cls == 0 {
+                if let Some(gc) = child.get_first_child(ast) {
+                    if let Some(sibling) = next {
+                        if !Self::collect_plain_children::<DELEGATE>(
+                            ast, child, c_token, gc, flags, state,
+                        ) {
+                            return false;
+                        }
+                        child = sibling;
+                        continue;
+                    }
+                    // Tail-loop into the only/last child with zero stack frame.
+                    parent = child;
+                    parent_token = c_token;
+                    child = gc;
+                    continue;
+                }
+            } else if c_cls == TC_NAME {
+                if let Some(gc) = child.get_first_child(ast)
+                    && !Self::collect_plain_children::<DELEGATE>(
+                        ast, child, c_token, gc, flags, state,
+                    )
+                {
+                    return false;
+                }
+                if (parent_token != Token::IMPORT_SPEC && parent_token != Token::EXPORT_SPEC)
+                    || !is_non_local_module_specifier_fast(ast, child, parent, parent_token)
+                {
+                    let Some(spelling) = child.string_payload(ast) else {
+                        // The ordinary walk validates malformed public NAME nodes at their visit.
+                        return false;
+                    };
+                    let Some(site) = state
+                        .names
+                        .intern(ast, spelling, child)
+                        .and_then(|s| Site::reference(child, s))
+                    else {
+                        return false;
+                    };
+                    state.sites.push(site);
+                }
+            } else if !Self::collect_node_general::<DELEGATE>(
+                ast,
+                child,
+                parent,
+                parent_token,
+                c_token,
+                c_cls,
+                flags,
+                state,
+            ) {
+                return false;
+            }
+            let Some(sibling) = next else {
+                return true;
+            };
+            child = sibling;
+        }
+    }
+
+    #[inline(always)]
+    fn collect_single_plain<const DELEGATE: bool>(
         ast: &Ast,
         n: NodeId,
         parent: NodeId,
-        nested: Nested,
-        delegate: bool,
-        names: &mut NameTable,
-        sites: &mut Vec<Site>,
+        parent_token: Token,
+        flags: u8,
+        state: &mut CollectState,
     ) -> bool {
         let token = n.get_token(ast);
-        if delegate && Self::is_delegated(token) {
-            // A declaration in a nested scope that was not found to declare bindings.
-            if nested == Nested::Empty
-                && (NodeUtil::is_function_declaration(ast, n)
-                    || NodeUtil::is_class_declaration(ast, n))
+        let cls = site_token_class(token);
+        if cls == 0 {
+            if let Some(gc) = n.get_first_child(ast) {
+                return Self::collect_plain_children::<DELEGATE>(ast, n, token, gc, flags, state);
+            }
+            return true;
+        }
+        if cls == TC_NAME {
+            if let Some(gc) = n.get_first_child(ast)
+                && !Self::collect_plain_children::<DELEGATE>(ast, n, token, gc, flags, state)
             {
                 return false;
             }
-            sites.push(Site::delegate(n));
+            if (parent_token != Token::IMPORT_SPEC && parent_token != Token::EXPORT_SPEC)
+                || !is_non_local_module_specifier_fast(ast, n, parent, parent_token)
+            {
+                let Some(spelling) = n.string_payload(ast) else {
+                    return false;
+                };
+                let Some(site) = state
+                    .names
+                    .intern(ast, spelling, n)
+                    .and_then(|s| Site::reference(n, s))
+                else {
+                    return false;
+                };
+                state.sites.push(site);
+            }
             return true;
         }
-        // An ASSIGN is the one handled token whose handler (taken by the reference collector's
-        // traversal for a destructuring target) only changes the order of the children, which the
-        // child loop below follows.
-        if (has_traversal_handler(token) && token != Token::ASSIGN) || token == Token::CATCH {
+        Self::collect_node_general::<DELEGATE>(
+            ast,
+            n,
+            parent,
+            parent_token,
+            token,
+            cls,
+            flags,
+            state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_node_general<const DELEGATE: bool>(
+        ast: &Ast,
+        n: NodeId,
+        parent: NodeId,
+        parent_token: Token,
+        token: Token,
+        cls: u8,
+        flags: u8,
+        state: &mut CollectState,
+    ) -> bool {
+        debug_assert_eq!(
+            crate::node_traversal::has_traversal_handler(token),
+            ((cls & (TC_DELEGATED | TC_STOP | TC_ASSIGN)) != 0) && token != Token::CATCH
+        );
+        let nested_bits = flags >> 1;
+        if (cls & TC_DELEGATED) != 0 {
+            if DELEGATE {
+                // A declaration in a nested scope that was not found to declare bindings.
+                if nested_bits == Nested::Empty as u8
+                    && (NodeUtil::is_function_declaration(ast, n)
+                        || NodeUtil::is_class_declaration(ast, n))
+                {
+                    return false;
+                }
+                state.has_delegates = true;
+                state.has_pushed_descendant = true;
+                state.sites.push(Site::delegate(n));
+                return true;
+            }
             return false;
         }
-        if nested != Nested::No && matches!(token, Token::IMPORT | Token::EXPORT) {
+        if (cls & TC_STOP) != 0 {
             return false;
         }
-        // A `let`/`const` in a nested scope belongs to the innermost scope, which was found to
-        // declare bindings when it was entered; anywhere else it is not understood here.
-        if nested == Nested::Empty && matches!(token, Token::LET | Token::CONST) {
-            return false;
+        if (cls & TC_NESTED_CHECK) != 0 {
+            if nested_bits != Nested::No as u8 && matches!(token, Token::IMPORT | Token::EXPORT) {
+                return false;
+            }
+            // A `let`/`const` in a nested scope belongs to the innermost scope, which was found to
+            // declare bindings when it was entered; anywhere else it is not understood here.
+            if nested_bits == Nested::Empty as u8 && matches!(token, Token::LET | Token::CONST) {
+                return false;
+            }
         }
         // Rust-only (performance divergence): nested BLOCK/FOR/SWITCH_BODY subtrees that declare
         // no lexical bindings resolve every NAME identically to `body`'s scope and have no-op
         // empty scope exits, while `EnterEmptyScope`/`ExitEmptyScope` reconstruct each Reference's
         // exact ScopeId lazily.
-        let creates_scope = match token {
-            Token::BLOCK => {
+        let creates_scope = if (cls & TC_SCOPE) != 0 {
+            if token == Token::BLOCK {
                 if n.is_synthetic_block(ast) {
                     return false;
                 }
-                !NodeUtil::is_switch_case(ast, parent) && !parent.is_catch(ast)
+                !matches!(
+                    parent_token,
+                    Token::CASE | Token::DEFAULT_CASE | Token::CATCH
+                )
+            } else {
+                true
             }
-            Token::FOR
-            | Token::FOR_IN
-            | Token::FOR_OF
-            | Token::FOR_AWAIT_OF
-            | Token::SWITCH_BODY => true,
-            _ => false,
+        } else {
+            false
         };
         let declares = creates_scope && Self::declares_lexical_bindings(ast, n, token);
-        let boundary = BasicBlock::is_block_boundary(ast, n, Some(parent));
-        let start = sites.len();
+        let boundary = ((flags & 1) != 0) || token == Token::CASE;
+        let has_frame = boundary || creates_scope;
+        let start = state.sites.len();
         if boundary {
-            sites.push(Site::enter_block(n));
+            state.sites.push(Site::enter_block(n));
         }
+        let saved_pushed_desc = state.has_pushed_descendant;
+        let empty_scope_idx = state.sites.len();
         if declares {
-            sites.push(Site::enter_scope(n));
+            state.sites.push(Site::enter_scope(n));
         } else if creates_scope {
-            sites.push(Site::enter_empty_scope(n));
+            state.has_pushed_descendant = false;
+            state.sites.push(Site::enter_empty_scope(n, false));
         }
-        let content_start = sites.len();
-        let child_nested = if declares {
-            Nested::Declaring
+        let content_start = state.sites.len();
+        let child_nested_bits = if declares {
+            Nested::Declaring as u8
         } else if creates_scope {
-            Nested::Empty
+            Nested::Empty as u8
         } else {
-            nested
+            nested_bits
         };
-        if token == Token::ASSIGN && EvaluationOrder::evaluates_last_child_first(ast, n) {
+        let child_nested_shifted = child_nested_bits << 1;
+        if (cls & TC_ASSIGN) != 0
+            && n.get_first_child(ast)
+                .is_some_and(|first| first.is_destructuring_pattern(ast))
+        {
             // `[x] = rhs`: the reference collector's traversal obeys the evaluation order and
             // visits `rhs` before the pattern (NodeTraversal#handleDestructuringOrDefaultValue).
             let first = n.get_first_child(ast).unwrap();
             let second = n.get_last_child(ast).unwrap();
-            if !Self::collect_node(ast, second, n, child_nested, delegate, names, sites)
-                || !Self::collect_node(ast, first, n, child_nested, delegate, names, sites)
-            {
+            if !Self::collect_single_plain::<DELEGATE>(
+                ast,
+                second,
+                n,
+                token,
+                child_nested_shifted,
+                state,
+            ) || !Self::collect_single_plain::<DELEGATE>(
+                ast,
+                first,
+                n,
+                token,
+                child_nested_shifted,
+                state,
+            ) {
                 return false;
             }
-        } else {
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                if !Self::collect_node(ast, c, n, child_nested, delegate, names, sites) {
+        } else if let Some(first) = n.get_first_child(ast) {
+            let child_cb = cls & TC_CB_MASK;
+            if child_cb == 0 {
+                if !Self::collect_plain_children::<DELEGATE>(
+                    ast,
+                    n,
+                    token,
+                    first,
+                    child_nested_shifted,
+                    state,
+                ) {
                     return false;
                 }
-                child = c.get_next(ast);
+            } else if child_cb == TC_CB_ALL {
+                let cf = child_nested_shifted | 1;
+                let mut child = Some(first);
+                while let Some(c) = child {
+                    let c_token = c.get_token(ast);
+                    let c_cls = site_token_class(c_token);
+                    if !Self::collect_node_general::<DELEGATE>(
+                        ast, c, n, token, c_token, c_cls, cf, state,
+                    ) {
+                        return false;
+                    }
+                    child = c.get_next(ast);
+                }
+            } else {
+                if !Self::collect_single_plain::<DELEGATE>(
+                    ast,
+                    first,
+                    n,
+                    token,
+                    child_nested_shifted,
+                    state,
+                ) {
+                    return false;
+                }
+                let cf = child_nested_shifted | 1;
+                let mut child = first.get_next(ast);
+                while let Some(c) = child {
+                    let c_token = c.get_token(ast);
+                    let c_cls = site_token_class(c_token);
+                    if !Self::collect_node_general::<DELEGATE>(
+                        ast, c, n, token, c_token, c_cls, cf, state,
+                    ) {
+                        return false;
+                    }
+                    child = c.get_next(ast);
+                }
             }
         }
-        if (token == Token::NAME || token == Token::IMPORT_STAR)
-            && !is_non_local_module_specifier_name(ast, n, parent)
+        if (cls & TC_NAME) != 0 && !is_non_local_module_specifier_fast(ast, n, parent, parent_token)
         {
             let Some(spelling) = n.string_payload(ast) else {
                 // The ordinary walk validates malformed public NAME nodes at their visit.
                 return false;
             };
-            let Some(site) = names
-                .intern(spelling, n)
+            let Some(site) = state
+                .names
+                .intern(ast, spelling, n)
                 .and_then(|s| Site::reference(n, s))
             else {
                 return false;
             };
-            sites.push(site);
+            state.sites.push(site);
         }
-        if sites.len() == content_start {
-            sites.truncate(start);
-        } else {
-            if declares {
-                sites.push(Site::exit_scope(n));
-            } else if creates_scope {
-                sites.push(Site::exit_empty_scope(n));
-            }
-            if boundary {
-                sites.push(Site::exit_block(n));
+        if has_frame {
+            if state.sites.len() == content_start {
+                state.sites.truncate(start);
+                if creates_scope && !declares {
+                    state.has_pushed_descendant = saved_pushed_desc;
+                }
+            } else {
+                if declares {
+                    state.declares_in_nested_scopes = true;
+                    state.has_pushed_descendant = true;
+                    state.sites.push(Site::exit_scope(n));
+                } else if creates_scope {
+                    let needs_push = state.has_pushed_descendant;
+                    if needs_push {
+                        state.sites[empty_scope_idx] = Site::enter_empty_scope(n, true);
+                    }
+                    state.has_pushed_descendant = saved_pushed_desc || needs_push;
+                    state.sites.push(Site::exit_empty_scope(n));
+                }
+                if boundary {
+                    state.sites.push(Site::exit_block(n));
+                }
             }
         }
         true
@@ -656,7 +1061,7 @@ impl FunctionBodySites {
                     }
                 }
                 SiteKind::EnterBlock(_)
-                | SiteKind::EnterEmptyScope(_)
+                | SiteKind::EnterEmptyScope(_, _)
                 | SiteKind::EnterScope(_) => {
                     frames.push(out.len());
                     out.push(site);
@@ -682,17 +1087,19 @@ pub(crate) struct FunctionReferenceCache {
     /// Rust-only (performance divergence): the clean function subtrees of
     /// `CrossChunkReferenceCollector` (`super::clean_subtree`).
     pub(crate) cross_chunk_subtrees: super::clean_subtree::CleanSubtreeCache,
+    /// Rust-only (performance divergence): unified cache of `FunctionBodySites` per block. When
+    /// delegating sites are enabled (default), each entry stores `collect_delegating(body)`:
+    /// entries with `!has_delegates` are exact non-delegating body sites and entries with
+    /// `has_delegates` are delegating sites, eliminating the double walk of failing `collect`
+    /// followed by `collect_delegating`.
     bodies: LookupMap<NodeId, (u32, Option<Arc<FunctionBodySites>>)>,
-    /// Rust-only (performance divergence): the delegating sites (`collect_delegating`) of
-    /// blocks without sites of their own, by the same stamp.
-    delegating: LookupMap<NodeId, (u32, Option<Arc<FunctionBodySites>>)>,
 }
 
 impl FunctionReferenceCache {
     pub(crate) fn has_cached_sites(&self, body: NodeId) -> bool {
         self.bodies
             .get(&body)
-            .is_some_and(|(_, sites)| sites.is_some())
+            .is_some_and(|(_, sites)| sites.as_ref().is_some_and(|s| !s.has_delegates))
     }
 
     /// Whether `body` has cached sites in which a spelling names one variable or none
@@ -701,7 +1108,7 @@ impl FunctionReferenceCache {
         self.bodies.get(&body).is_some_and(|(_, sites)| {
             sites
                 .as_ref()
-                .is_some_and(|sites| !sites.nested_names_escape)
+                .is_some_and(|sites| !sites.has_delegates && !sites.nested_names_escape)
         })
     }
 
@@ -710,7 +1117,7 @@ impl FunctionReferenceCache {
         self.bodies.get(&body).is_some_and(|(_, sites)| {
             sites
                 .as_ref()
-                .is_some_and(|sites| !sites.declares_in_nested_scopes)
+                .is_some_and(|sites| !sites.has_delegates && !sites.declares_in_nested_scopes)
         })
     }
 
@@ -719,9 +1126,28 @@ impl FunctionReferenceCache {
         body: NodeId,
         stamp: u32,
     ) -> Option<Arc<FunctionBodySites>> {
-        self.bodies
-            .get(&body)
-            .and_then(|(old_stamp, sites)| (*old_stamp == stamp).then(|| sites.clone()).flatten())
+        self.bodies.get(&body).and_then(|(old_stamp, sites)| {
+            (*old_stamp == stamp)
+                .then(|| sites.as_ref().filter(|s| !s.has_delegates).cloned())
+                .flatten()
+        })
+    }
+
+    /// Rust-only (performance divergence): borrows the deduplicated `first_names` of a cached
+    /// non-delegating (leaf) function body matching `stamp` without cloning `Arc`, for read-only
+    /// parallel AST scans such as `MissingGlobalsBehavior::new`.
+    #[inline]
+    pub(crate) fn cached_leaf_first_names(&self, body: NodeId, stamp: u32) -> Option<&[NodeId]> {
+        self.bodies.get(&body).and_then(|(old_stamp, sites)| {
+            (*old_stamp == stamp)
+                .then(|| {
+                    sites
+                        .as_deref()
+                        .filter(|s| !s.has_delegates)
+                        .map(|s| &s.first_names[..])
+                })
+                .flatten()
+        })
     }
 
     pub(crate) fn sites(
@@ -732,29 +1158,35 @@ impl FunctionReferenceCache {
         if let Some((old_stamp, sites)) = compiler.function_reference_sites.bodies.get(&body)
             && *old_stamp == stamp
         {
-            return sites.clone();
+            return sites.as_ref().filter(|s| !s.has_delegates).cloned();
         }
-        let sites = FunctionBodySites::collect(compiler, body).map(Arc::new);
+        let collected = if *super::DELEGATING_SITES {
+            FunctionBodySites::collect_delegating(compiler, body)
+        } else {
+            FunctionBodySites::collect(compiler, body)
+        };
+        let sites = collected.map(Arc::new);
         compiler
             .function_reference_sites
             .bodies
             .insert(body, (stamp, sites.clone()));
-        sites
+        sites.filter(|s| !s.has_delegates)
     }
 
-    /// Rust-only (performance divergence): the delegating sites of `body` (`collect_delegating`).
-    /// The stamp of the block covers the place of every delegated node (a nested function is a
-    /// change scope of its own, but moving or removing it changes its parent), and the sites
-    /// cover nothing inside a delegated node.
-    pub(crate) fn delegating_sites(
+    /// Rust-only (performance divergence): returns the cached sites of `body`, whether plain
+    /// (`!has_delegates`) or delegating (`has_delegates`), with a single cache probe and at most
+    /// a single AST walk. The stamp of the block covers the place of every delegated node (a
+    /// nested function is a change scope of its own, but moving or removing it changes its parent),
+    /// and the sites cover nothing inside a delegated node.
+    pub(crate) fn sites_or_delegating(
         compiler: &mut AbstractCompiler,
         body: NodeId,
     ) -> Option<Arc<FunctionBodySites>> {
         let stamp = SyntacticScopeCache::subtree_stamp(compiler, body);
-        if let Some((old_stamp, sites)) = compiler.function_reference_sites.delegating.get(&body)
+        if let Some((old_stamp, sites)) = compiler.function_reference_sites.bodies.get(&body)
             && *old_stamp == stamp
         {
-            if verifying_delegating_sites() {
+            if verifying_delegating_sites() && sites.as_ref().is_some_and(|s| s.has_delegates) {
                 Self::verify_delegating_sites(compiler, body, sites.as_deref());
             }
             return sites.clone();
@@ -762,7 +1194,7 @@ impl FunctionReferenceCache {
         let sites = FunctionBodySites::collect_delegating(compiler, body).map(Arc::new);
         compiler
             .function_reference_sites
-            .delegating
+            .bodies
             .insert(body, (stamp, sites.clone()));
         sites
     }
@@ -894,32 +1326,58 @@ impl FunctionReferenceCache {
 
         fn collect_leaf_functions_in(
             ast: &Ast,
-            n: NodeId,
+            mut n: NodeId,
             include_empty: bool,
             skip_externs: bool,
             out: &mut Vec<(NodeId, NodeId)>,
         ) -> bool {
-            if skip_externs && n.is_from_externs(ast) {
-                return false;
-            }
             let mut has_nested_fn = false;
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                has_nested_fn |=
-                    collect_leaf_functions_in(ast, c, include_empty, skip_externs, out);
-                child = c.get_next(ast);
-            }
-            if n.is_function(ast) {
-                if !has_nested_fn
-                    && let Some(body) = n.get_last_child(ast)
-                    && body.is_block(ast)
-                    && (include_empty || body.has_children(ast))
-                {
-                    out.push((n, body));
+            loop {
+                let token = n.get_token(ast);
+                if token == Token::FUNCTION {
+                    if skip_externs && n.is_from_externs(ast) {
+                        return has_nested_fn;
+                    }
+                    let mut fn_has_nested = false;
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if c.get_first_child(ast).is_some() || c.is_function(ast) {
+                            fn_has_nested |=
+                                collect_leaf_functions_in(ast, c, include_empty, skip_externs, out);
+                        }
+                        child = c.get_next(ast);
+                    }
+                    if !fn_has_nested
+                        && let Some(body) = n.get_last_child(ast)
+                        && body.is_block(ast)
+                        && (include_empty || body.has_children(ast))
+                    {
+                        out.push((n, body));
+                    }
+                    return true;
                 }
-                return true;
+                if skip_externs && token == Token::SCRIPT && n.is_from_externs(ast) {
+                    return has_nested_fn;
+                }
+                let mut child = n.get_first_child(ast);
+                let mut tail = None;
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    if c.get_first_child(ast).is_some() || c.is_function(ast) {
+                        if next.is_none() {
+                            tail = Some(c);
+                            break;
+                        }
+                        has_nested_fn |=
+                            collect_leaf_functions_in(ast, c, include_empty, skip_externs, out);
+                    }
+                    child = next;
+                }
+                match tail {
+                    Some(c) => n = c,
+                    None => return has_nested_fn,
+                }
             }
-            has_nested_fn
         }
 
         fn collect_all_leaf_functions(
@@ -959,42 +1417,161 @@ impl FunctionReferenceCache {
             out
         }
 
+        fn collect_all_functions_tagged_in(
+            ast: &Ast,
+            mut n: NodeId,
+            out: &mut Vec<(NodeId, NodeId, bool)>,
+        ) -> bool {
+            let mut has_nested_fn = false;
+            loop {
+                let token = n.get_token(ast);
+                if token == Token::FUNCTION {
+                    let mut fn_has_nested = false;
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if c.get_first_child(ast).is_some() || c.is_function(ast) {
+                            fn_has_nested |= collect_all_functions_tagged_in(ast, c, out);
+                        }
+                        child = c.get_next(ast);
+                    }
+                    if let Some(body) = n.get_last_child(ast)
+                        && body.is_block(ast)
+                        && body.has_children(ast)
+                    {
+                        out.push((n, body, !fn_has_nested));
+                    }
+                    return true;
+                }
+                let mut child = n.get_first_child(ast);
+                let mut tail = None;
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    if c.get_first_child(ast).is_some() || c.is_function(ast) {
+                        if next.is_none() {
+                            tail = Some(c);
+                            break;
+                        }
+                        has_nested_fn |= collect_all_functions_tagged_in(ast, c, out);
+                    }
+                    child = next;
+                }
+                match tail {
+                    Some(c) => n = c,
+                    None => return has_nested_fn,
+                }
+            }
+        }
+
+        fn collect_all_functions_tagged(ast: &Ast, root: NodeId) -> Vec<(NodeId, NodeId, bool)> {
+            let root_chars = crate::parallel_parse::root_source_chars(ast, root);
+            if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
+                && root_chars >= 1_000_000
+                && crate::parallel_parse::parallel_thread_count(usize::MAX, 2, 8) > 1
+            {
+                let (units, split_iifes) = split_units_with_iifes(ast, root);
+                let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+                    units.len(),
+                    2,
+                    root_chars,
+                    500_000,
+                    8,
+                );
+                if threads > 1
+                    && let Some(mut fns) = crate::parallel_parse::collect_in_unit_order(
+                        "closure-reffns-all",
+                        threads,
+                        &units,
+                        |unit, out| {
+                            collect_all_functions_tagged_in(ast, unit, out);
+                        },
+                    )
+                {
+                    for (fn_node, body, _, _) in split_iifes {
+                        fns.push((fn_node, body, false));
+                    }
+                    return fns;
+                }
+            }
+            let mut out = Vec::new();
+            collect_all_functions_tagged_in(ast, root, &mut out);
+            out
+        }
+
         fn collect_functions_by_height_in(
             ast: &Ast,
-            n: NodeId,
+            mut n: NodeId,
             include_empty: bool,
             skip_externs: bool,
             out: &mut Vec<(u16, NodeId, NodeId)>,
         ) -> Option<u16> {
-            if skip_externs && n.is_from_externs(ast) {
-                return None;
-            }
             let mut max_child: Option<u16> = None;
-            let mut child = n.get_first_child(ast);
-            while let Some(c) = child {
-                if let Some(h) =
-                    collect_functions_by_height_in(ast, c, include_empty, skip_externs, out)
-                {
-                    max_child = Some(max_child.map_or(h, |prev| prev.max(h)));
+            loop {
+                let token = n.get_token(ast);
+                if token == Token::FUNCTION {
+                    if skip_externs && n.is_from_externs(ast) {
+                        return max_child;
+                    }
+                    let mut fn_max: Option<u16> = None;
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if (c.get_first_child(ast).is_some() || c.is_function(ast))
+                            && let Some(h) = collect_functions_by_height_in(
+                                ast,
+                                c,
+                                include_empty,
+                                skip_externs,
+                                out,
+                            )
+                        {
+                            fn_max = Some(fn_max.map_or(h, |prev| prev.max(h)));
+                        }
+                        child = c.get_next(ast);
+                    }
+                    let height = fn_max.map_or(0, |h| h.saturating_add(1));
+                    if let Some(body) = n.get_last_child(ast)
+                        && body.is_block(ast)
+                    {
+                        if height <= MAX_BOTTOM_UP_HEIGHT {
+                            if include_empty || body.has_children(ast) {
+                                out.push((height, n, body));
+                            }
+                        } else if body.has_children(ast) {
+                            out.push((MAX_BOTTOM_UP_HEIGHT + 1, n, body));
+                        }
+                    }
+                    return Some(max_child.map_or(height, |prev| prev.max(height)));
                 }
-                child = c.get_next(ast);
-            }
-            if n.is_function(ast) {
-                let height = max_child.map_or(0, |h| h.saturating_add(1));
-                if height <= MAX_BOTTOM_UP_HEIGHT
-                    && let Some(body) = n.get_last_child(ast)
-                    && body.is_block(ast)
-                    && (include_empty || body.has_children(ast))
-                {
-                    out.push((height, n, body));
+                if skip_externs && token == Token::SCRIPT && n.is_from_externs(ast) {
+                    return max_child;
                 }
-                return Some(height);
+                let mut child = n.get_first_child(ast);
+                let mut tail = None;
+                while let Some(c) = child {
+                    let next = c.get_next(ast);
+                    if c.get_first_child(ast).is_some() || c.is_function(ast) {
+                        if next.is_none() {
+                            tail = Some(c);
+                            break;
+                        }
+                        if let Some(h) =
+                            collect_functions_by_height_in(ast, c, include_empty, skip_externs, out)
+                        {
+                            max_child = Some(max_child.map_or(h, |prev| prev.max(h)));
+                        }
+                    }
+                    child = next;
+                }
+                match tail {
+                    Some(c) => n = c,
+                    None => return max_child,
+                }
             }
-            max_child
         }
 
         /// Collects all candidate functions under `root` grouped by function nesting height
-        /// (`0` = leaf, `1..=MAX_BOTTOM_UP_HEIGHT` = non-leaf).
+        /// (`0` = leaf, `1..=MAX_BOTTOM_UP_HEIGHT` = non-leaf bottom-up levels, and
+        /// `MAX_BOTTOM_UP_HEIGHT + 1` = deeper non-leaf bodies whose delegating sites can be
+        /// precomputed in parallel).
         fn collect_all_functions_by_height(
             ast: &Ast,
             root: NodeId,
@@ -1002,7 +1579,7 @@ impl FunctionReferenceCache {
             skip_externs: bool,
         ) -> Vec<Vec<(NodeId, NodeId)>> {
             let mut levels: Vec<Vec<(NodeId, NodeId)>> =
-                vec![Vec::new(); (MAX_BOTTOM_UP_HEIGHT as usize) + 1];
+                vec![Vec::new(); (MAX_BOTTOM_UP_HEIGHT as usize) + 2];
             let root_chars = crate::parallel_parse::root_source_chars(ast, root);
             if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
                 && root_chars >= 1_000_000
@@ -1063,9 +1640,8 @@ impl FunctionReferenceCache {
                             }
                         }
                         let height = max_child.map_or(0, |h| h.saturating_add(1));
-                        if height <= MAX_BOTTOM_UP_HEIGHT {
-                            levels[height as usize].push((fn_node, body));
-                        }
+                        let bucket = height.min(MAX_BOTTOM_UP_HEIGHT + 1);
+                        levels[bucket as usize].push((fn_node, body));
                     }
                     return levels;
                 }
@@ -1076,6 +1652,53 @@ impl FunctionReferenceCache {
                 levels[h as usize].push((fn_node, body));
             }
             levels
+        }
+
+        fn precompute_delegating_bodies_parallel(
+            compiler: &mut AbstractCompiler,
+            fns: &[(NodeId, NodeId)],
+            skip_externs: bool,
+        ) {
+            if !*super::DELEGATING_SITES || fns.is_empty() {
+                return;
+            }
+            let mut dirty: Vec<(NodeId, u32)> = Vec::new();
+            for &(fn_node, body) in fns {
+                if skip_externs && fn_node.is_from_externs(compiler) {
+                    continue;
+                }
+                let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
+                let up_to_date = compiler
+                    .function_reference_sites
+                    .bodies
+                    .get(&body)
+                    .is_some_and(|(old_stamp, _)| *old_stamp == stamp);
+                if !up_to_date {
+                    dirty.push((body, stamp));
+                }
+            }
+            let threads = crate::parallel_parse::parallel_thread_count(dirty.len(), 8, 8);
+            if threads < 2 {
+                return;
+            }
+            let ast = &compiler.ast;
+            let batches = crate::parallel_parse::run_scoped_indexed(
+                "closure-refsites-hi",
+                threads,
+                &dirty,
+                |_idx, &(body, stamp)| {
+                    let sites = FunctionBodySites::collect_delegating(ast, body).map(Arc::new);
+                    Some((body, stamp, sites))
+                },
+            );
+            for batch in batches {
+                for (_idx, (body, stamp, sites)) in batch {
+                    compiler
+                        .function_reference_sites
+                        .bodies
+                        .insert(body, (stamp, sites));
+                }
+            }
         }
 
         let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
@@ -1130,12 +1753,18 @@ impl FunctionReferenceCache {
                     return PrecomputeOutput::default();
                 }
                 let ast = &compiler.ast;
+                let allow_delegating = *super::DELEGATING_SITES;
                 let batches = crate::parallel_parse::run_scoped_indexed(
                     "closure-refsites",
                     threads,
                     &dirty,
                     |_idx, &(body, stamp)| {
-                        let sites = FunctionBodySites::collect(ast, body).map(Arc::new);
+                        let sites = if allow_delegating {
+                            FunctionBodySites::collect_delegating(ast, body)
+                        } else {
+                            FunctionBodySites::collect(ast, body)
+                        }
+                        .map(Arc::new);
                         Some((body, stamp, sites))
                     },
                 );
@@ -1163,33 +1792,57 @@ impl FunctionReferenceCache {
                 let normalized = compiler.get_life_cycle_stage().is_normalized();
                 // On the first run of an `InlineVariables` mode (`seed_all`), scan all leaf
                 // functions under `root` in parallel so Run 1 screens every clean leaf; on
-                // subsequent runs, inspect only `take_changed_functions` so Runs 2..N avoid
-                // walking the entire AST.
-                let changed_fns = SyntacticScopeCache::take_changed_functions(compiler);
-                let candidate_fns: Vec<(NodeId, NodeId)> = match (seed_all, changed_fns) {
+                // subsequent runs, query `SyntacticScopeCache::nodes_changed_since` from this
+                // cache's own `last_screen_mark` so intervening `SitesOnly` passes (such as
+                // `collapseObjectLiterals`) never steal changed functions.
+                let prev_mark = cache(compiler).last_screen_mark();
+                let changed_nodes = if !seed_all {
+                    prev_mark.and_then(|mark| {
+                        let mut structural =
+                            SyntacticScopeCache::nodes_changed_since(compiler, &mark, false)?;
+                        if let Some(flags) =
+                            SyntacticScopeCache::nodes_changed_since(compiler, &mark, true)
+                        {
+                            structural.extend(flags);
+                        }
+                        Some(structural)
+                    })
+                } else {
+                    None
+                };
+                let now_mark = SyntacticScopeCache::change_mark(compiler);
+                cache(compiler).set_last_screen_mark(now_mark);
+                let mut out = PrecomputeOutput::default();
+                let candidate_fns: Vec<(NodeId, NodeId, bool)> = match (seed_all, changed_nodes) {
                     (false, Some(changed)) => {
                         let mut seen = LookupSet::<NodeId>::default();
-                        let mut out = Vec::with_capacity(changed.len());
+                        let mut cands = Vec::with_capacity(changed.len());
                         for fn_node in changed {
-                            if seen.insert(fn_node)
-                                && fn_node.is_function(compiler)
+                            if fn_node.is_function(compiler)
+                                && seen.insert(fn_node)
                                 && fn_node.get_parent(compiler).is_some()
                                 && let Some(body) = fn_node.get_last_child(compiler)
                                 && body.is_block(compiler)
                                 && body.has_children(compiler)
                             {
-                                out.push((fn_node, body));
+                                cands.push((fn_node, body, true));
                             }
                         }
-                        out
+                        cands
                     }
-                    _ => collect_all_leaf_functions(&compiler.ast, root, false, false),
+                    _ => collect_all_functions_tagged(&compiler.ast, root),
                 };
                 type CachedSites = Option<Option<Arc<FunctionBodySites>>>;
-                let mut work: Vec<(NodeId, NodeId, u32, CachedSites)> = Vec::new();
+                let mut work: Vec<(NodeId, NodeId, u32, bool, CachedSites)> = Vec::new();
                 SyntacticScopeCache::drain_changes(compiler);
-                for (fn_node, body) in candidate_fns {
-                    if !seed_all && CleanSubtreeCache::current(compiler, cache, fn_node).is_some() {
+                let allow_delegating = *super::DELEGATING_SITES;
+                for (fn_node, body, maybe_leaf) in candidate_fns {
+                    if !seed_all
+                        && !matches!(
+                            CleanSubtreeCache::lookup(compiler, cache, fn_node),
+                            CacheLookup::Miss
+                        )
+                    {
                         continue;
                     }
                     let stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, body);
@@ -1200,37 +1853,64 @@ impl FunctionReferenceCache {
                         .and_then(|(old_stamp, sites)| {
                             (*old_stamp == stamp).then(|| sites.clone())
                         });
-                    let can_screen = leaf_screen::may_screen(compiler, fn_node);
-                    // Skip functions that already have current sites and cannot be screened, or
-                    // already-known non-leaf bodies (`Some(None)`).
-                    if matches!(&cached, Some(None)) || (cached.is_some() && !can_screen) {
+                    if !maybe_leaf {
+                        out.screened.insert(fn_node, None);
+                        if allow_delegating && cached.is_none() {
+                            work.push((fn_node, body, stamp, false, None));
+                        }
                         continue;
                     }
-                    work.push((fn_node, body, stamp, cached));
+                    let can_screen = leaf_screen::may_screen(compiler, fn_node);
+                    if matches!(&cached, Some(None))
+                        || matches!(&cached, Some(Some(s)) if s.has_delegates)
+                        || (cached.is_some() && !can_screen)
+                    {
+                        out.screened.insert(fn_node, None);
+                        continue;
+                    }
+                    work.push((fn_node, body, stamp, can_screen, cached));
                 }
                 let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
                 if threads < 2 {
-                    return PrecomputeOutput::default();
+                    return out;
                 }
                 let ast = &compiler.ast;
                 let batches = crate::parallel_parse::run_scoped_indexed(
                     "closure-leafscreen",
                     threads,
                     &work,
-                    |_idx, &(fn_node, body, stamp, ref cached)| {
+                    |_idx, &(fn_node, body, stamp, can_screen, ref cached)| {
                         let (fresh_sites, sites) = match cached {
                             Some(existing) => (false, existing.clone()),
-                            None => (true, FunctionBodySites::collect(ast, body).map(Arc::new)),
+                            None => {
+                                let collected = if allow_delegating {
+                                    FunctionBodySites::collect_delegating(ast, body)
+                                } else {
+                                    FunctionBodySites::collect(ast, body)
+                                };
+                                (true, collected.map(Arc::new))
+                            }
                         };
-                        let screened = sites.clone().map(|sites_arc| {
-                            leaf_screen::precompute(
-                                ast, fn_node, stamp, sites_arc, normalized, kind,
-                            )
-                        });
+                        let screened = if can_screen {
+                            sites
+                                .as_ref()
+                                .filter(|s| !s.has_delegates)
+                                .and_then(|sites_arc| {
+                                    leaf_screen::precompute(
+                                        ast,
+                                        fn_node,
+                                        stamp,
+                                        Arc::clone(sites_arc),
+                                        normalized,
+                                        kind,
+                                    )
+                                })
+                        } else {
+                            None
+                        };
                         Some((fn_node, body, stamp, fresh_sites, sites, screened))
                     },
                 );
-                let mut out = PrecomputeOutput::default();
                 out.screened.reserve(work.len());
                 for batch in batches {
                     for (_idx, (fn_node, body, stamp, fresh_sites, sites, screened)) in batch {
@@ -1240,9 +1920,7 @@ impl FunctionReferenceCache {
                                 .bodies
                                 .insert(body, (stamp, sites));
                         }
-                        if let Some(screened) = screened {
-                            out.screened.insert(fn_node, screened);
-                        }
+                        out.screened.insert(fn_node, screened);
                     }
                 }
                 out
@@ -1259,7 +1937,8 @@ impl FunctionReferenceCache {
                     return PrecomputeOutput::default();
                 }
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
-                let levels = collect_all_functions_by_height(&compiler.ast, root, true, false);
+                let mut levels = collect_all_functions_by_height(&compiler.ast, root, true, false);
+                let high_fns = levels.pop().unwrap_or_default();
                 let total_fns: usize = levels.iter().map(Vec::len).sum();
                 if !verify_force_small
                     && crate::parallel_parse::parallel_thread_count(total_fns, 64, 8) < 2
@@ -1276,6 +1955,8 @@ impl FunctionReferenceCache {
                 );
                 let mut out = PrecomputeOutput::default();
                 out.infer_leaves.reserve(total_fns);
+                out.infer_leaves_precomputed =
+                    mode == ParallelAnalysisMode::On || verify_force_small;
                 SyntacticScopeCache::drain_changes(compiler);
                 for (height, level_fns) in levels.into_iter().enumerate() {
                     if level_fns.is_empty() {
@@ -1290,14 +1971,6 @@ impl FunctionReferenceCache {
                             .then(|| compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node));
                         let cached = if !non_empty {
                             Some(None)
-                        } else if is_nonleaf {
-                            compiler
-                                .function_reference_sites
-                                .delegating
-                                .get(&body)
-                                .and_then(|(old_stamp, sites)| {
-                                    (*old_stamp == stamp).then(|| sites.clone())
-                                })
                         } else {
                             compiler
                                 .function_reference_sites
@@ -1318,6 +1991,7 @@ impl FunctionReferenceCache {
                     let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
                     let ast = &compiler.ast;
                     let completed = &out.infer_leaves;
+                    let allow_delegating = is_nonleaf || *super::DELEGATING_SITES;
                     let process_item =
                         |&(fn_node, body, stamp, deep_stamp, non_empty, ref cached): &WorkItem| {
                             let (fresh_sites, sites) = if !non_empty {
@@ -1326,7 +2000,7 @@ impl FunctionReferenceCache {
                                 match cached {
                                     Some(existing) => (false, existing.clone()),
                                     None => {
-                                        let collected = if is_nonleaf {
+                                        let collected = if allow_delegating {
                                             FunctionBodySites::collect_delegating(ast, body)
                                         } else {
                                             FunctionBodySites::collect(ast, body)
@@ -1372,23 +2046,17 @@ impl FunctionReferenceCache {
                     };
                     for (fn_node, body, stamp, fresh_sites, sites, leaf) in results {
                         if fresh_sites {
-                            if is_nonleaf {
-                                compiler
-                                    .function_reference_sites
-                                    .delegating
-                                    .insert(body, (stamp, sites));
-                            } else {
-                                compiler
-                                    .function_reference_sites
-                                    .bodies
-                                    .insert(body, (stamp, sites));
-                            }
+                            compiler
+                                .function_reference_sites
+                                .bodies
+                                .insert(body, (stamp, sites));
                         }
                         if let Some(leaf) = leaf {
                             out.infer_leaves.insert(fn_node, leaf);
                         }
                     }
                 }
+                precompute_delegating_bodies_parallel(compiler, &high_fns, false);
                 out
             }
             PrecomputePlan::VrcLeaf { want_handoff } => {
@@ -1403,7 +2071,8 @@ impl FunctionReferenceCache {
                     return PrecomputeOutput::default();
                 }
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
-                let levels = collect_all_functions_by_height(&compiler.ast, root, true, true);
+                let mut levels = collect_all_functions_by_height(&compiler.ast, root, true, true);
+                let high_fns = levels.pop().unwrap_or_default();
                 let total_fns: usize = levels.iter().map(Vec::len).sum();
                 if mode == ParallelAnalysisMode::On
                     && crate::parallel_parse::parallel_thread_count(total_fns, 64, 8) < 2
@@ -1437,14 +2106,6 @@ impl FunctionReferenceCache {
                             .then(|| compiler.syntactic_scope_cache.recorded_deep_stamp(fn_node));
                         let cached = if !non_empty {
                             Some(None)
-                        } else if is_nonleaf {
-                            compiler
-                                .function_reference_sites
-                                .delegating
-                                .get(&body)
-                                .and_then(|(old_stamp, sites)| {
-                                    (*old_stamp == stamp).then(|| sites.clone())
-                                })
                         } else {
                             compiler
                                 .function_reference_sites
@@ -1465,6 +2126,7 @@ impl FunctionReferenceCache {
                     let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
                     let ast = &compiler.ast;
                     let completed = &out.vrc_leaves;
+                    let allow_delegating = is_nonleaf || *super::DELEGATING_SITES;
                     let process_item =
                         |&(fn_node, body, stamp, deep_stamp, non_empty, ref cached): &WorkItem| {
                             let (fresh_sites, sites) = if !non_empty {
@@ -1473,7 +2135,7 @@ impl FunctionReferenceCache {
                                 match cached {
                                     Some(existing) => (false, existing.clone()),
                                     None => {
-                                        let collected = if is_nonleaf {
+                                        let collected = if allow_delegating {
                                             FunctionBodySites::collect_delegating(ast, body)
                                         } else {
                                             FunctionBodySites::collect(ast, body)
@@ -1526,23 +2188,17 @@ impl FunctionReferenceCache {
                     };
                     for (fn_node, body, stamp, fresh_sites, sites, leaf) in results {
                         if fresh_sites {
-                            if is_nonleaf {
-                                compiler
-                                    .function_reference_sites
-                                    .delegating
-                                    .insert(body, (stamp, sites));
-                            } else {
-                                compiler
-                                    .function_reference_sites
-                                    .bodies
-                                    .insert(body, (stamp, sites));
-                            }
+                            compiler
+                                .function_reference_sites
+                                .bodies
+                                .insert(body, (stamp, sites));
                         }
                         if let Some(leaf) = leaf {
                             out.vrc_leaves.insert(fn_node, leaf);
                         }
                     }
                 }
+                precompute_delegating_bodies_parallel(compiler, &high_fns, true);
                 out
             }
         }
@@ -1551,9 +2207,28 @@ impl FunctionReferenceCache {
 
 #[derive(Clone, Copy)]
 struct LeafBlock {
+    root: NodeId,
     parent: u32,
     in_loop: bool,
+    is_loop_self: bool,
     is_case_body: bool,
+}
+
+/// Rust-only (performance divergence): matches `ReferenceCollection::is_assigned_once_in_lifetime`'s
+/// loop walk stopping when `block.get_root() == scope_root`.
+#[inline]
+fn leaf_block_in_loop_for_scope(blocks: &[LeafBlock], mut b: u32, scope_root: NodeId) -> bool {
+    while b != u32::MAX {
+        let blk = blocks[b as usize];
+        if blk.root == scope_root {
+            return false;
+        }
+        if blk.is_loop_self {
+            return true;
+        }
+        b = blk.parent;
+    }
+    false
 }
 
 #[inline]
@@ -1591,6 +2266,7 @@ fn compute_infer_const_fn(
     struct LocalState {
         decl_node: NodeId,
         decl_token: Token,
+        decl_scope_root: NodeId,
         assign_count: u8,
         assign_in_loop: bool,
         seen_first_ref: bool,
@@ -1627,7 +2303,7 @@ fn compute_infer_const_fn(
     }
 
     if let Some(sites) = body_sites {
-        if sites.declares_in_nested_scopes {
+        if sites.declares_in_nested_scopes && (sites.nested_names_escape || sites.has_delegates) {
             return None;
         }
         if sites.has_delegates {
@@ -1657,6 +2333,7 @@ fn compute_infer_const_fn(
             locals.push(LocalState {
                 decl_node: p,
                 decl_token: Token::PARAM_LIST,
+                decl_scope_root: fn_node,
                 assign_count: 1,
                 assign_in_loop: false,
                 seen_first_ref: true,
@@ -1678,6 +2355,7 @@ fn compute_infer_const_fn(
             locals.push(LocalState {
                 decl_node: fn_name,
                 decl_token: Token::FUNCTION,
+                decl_scope_root: fn_node,
                 assign_count: 1,
                 assign_in_loop: false,
                 seen_first_ref: true,
@@ -1697,67 +2375,95 @@ fn compute_infer_const_fn(
 
     if let Some(sites) = body_sites {
         let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
+        let mut scope_root_stack: Vec<NodeId> = vec![body];
         for &site in &sites.sites {
-            let SiteKind::Reference(node, slot) = site.decode() else {
-                continue;
-            };
-            if node.is_import_star(ast) {
-                return None;
-            }
-            let p = node.get_parent(ast)?;
-            let pt = p.get_token(ast);
-            match pt {
-                Token::VAR | Token::LET | Token::CONST => {
-                    let spelling = node.get_string_ref(ast);
-                    if spelling.is_empty() || spelling == "arguments" {
+            match site.decode() {
+                SiteKind::EnterScope(root) => {
+                    scope_root_stack.push(root);
+                    continue;
+                }
+                SiteKind::ExitScope => {
+                    scope_root_stack.pop();
+                    continue;
+                }
+                SiteKind::Reference(node, slot) => {
+                    if node.is_import_star(ast) {
                         return None;
                     }
-                    if slot_map[slot as usize] != SLOT_UNASSIGNED {
-                        continue;
-                    }
-                    if let Some((idx, existing)) = locals[..fn_scope_local_count]
-                        .iter()
-                        .enumerate()
-                        .find(|(_, l)| l.decl_node.get_string_ref(ast) == spelling)
-                    {
-                        if existing.decl_token == Token::PARAM_LIST {
-                            slot_map[slot as usize] = idx as u32;
-                        } else {
+                    let p = node.get_parent(ast)?;
+                    let pt = p.get_token(ast);
+                    match pt {
+                        Token::VAR | Token::LET | Token::CONST => {
+                            let spelling = node.get_string_ref(ast);
+                            if spelling.is_empty() || spelling == "arguments" {
+                                return None;
+                            }
+                            let target_scope_root = if pt == Token::VAR {
+                                body
+                            } else {
+                                *scope_root_stack.last().expect("scope root")
+                            };
+                            if slot_map[slot as usize] != SLOT_UNASSIGNED {
+                                let existing_idx = slot_map[slot as usize] as usize;
+                                if target_scope_root != body
+                                    || locals[existing_idx].decl_scope_root != target_scope_root
+                                {
+                                    // Nested lexical shadowing or mixed var/nested-let: fall back.
+                                    if locals[existing_idx].decl_scope_root != target_scope_root {
+                                        return None;
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some((idx, existing)) = locals[..fn_scope_local_count]
+                                .iter()
+                                .enumerate()
+                                .find(|(_, l)| l.decl_node.get_string_ref(ast) == spelling)
+                            {
+                                if target_scope_root == body
+                                    && existing.decl_token == Token::PARAM_LIST
+                                {
+                                    slot_map[slot as usize] = idx as u32;
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                let idx = locals.len() as u32;
+                                locals.push(LocalState {
+                                    decl_node: node,
+                                    decl_token: pt,
+                                    decl_scope_root: target_scope_root,
+                                    assign_count: 0,
+                                    assign_in_loop: false,
+                                    seen_first_ref: false,
+                                    first_is_init_decl: false,
+                                    init_block_id: 0,
+                                    well_defined: true,
+                                });
+                                slot_map[slot as usize] = idx;
+                            }
+                        }
+                        Token::ARRAY_PATTERN
+                        | Token::OBJECT_PATTERN
+                        | Token::STRING_KEY
+                        | Token::COMPUTED_PROP
+                        | Token::ITER_REST
+                        | Token::OBJECT_REST
+                        | Token::DEFAULT_VALUE
+                        | Token::DESTRUCTURING_LHS
+                        | Token::IMPORT
+                        | Token::IMPORT_SPEC
+                        | Token::CLASS
+                        | Token::FUNCTION
+                        | Token::CATCH
+                            if Reference::is_declaration_node(ast, node) =>
+                        {
                             return None;
                         }
-                    } else {
-                        let idx = locals.len() as u32;
-                        locals.push(LocalState {
-                            decl_node: node,
-                            decl_token: pt,
-                            assign_count: 0,
-                            assign_in_loop: false,
-                            seen_first_ref: false,
-                            first_is_init_decl: false,
-                            init_block_id: 0,
-                            well_defined: true,
-                        });
-                        slot_map[slot as usize] = idx;
+                        _ => {}
                     }
                 }
-                Token::ARRAY_PATTERN
-                | Token::OBJECT_PATTERN
-                | Token::STRING_KEY
-                | Token::COMPUTED_PROP
-                | Token::ITER_REST
-                | Token::OBJECT_REST
-                | Token::DEFAULT_VALUE
-                | Token::DESTRUCTURING_LHS
-                | Token::IMPORT
-                | Token::IMPORT_SPEC
-                | Token::CLASS
-                | Token::FUNCTION
-                | Token::CATCH
-                    if Reference::is_declaration_node(ast, node) =>
-                {
-                    return None;
-                }
-                _ => {}
+                _ => continue,
             }
         }
 
@@ -1804,8 +2510,10 @@ fn compute_infer_const_fn(
         let mut child_slot_map: Vec<u32> = Vec::new();
 
         let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
+            root: body,
             parent: u32::MAX,
             in_loop: false,
+            is_loop_self: false,
             is_case_body: false,
         }];
         let mut block_stack: Vec<u32> = vec![0];
@@ -1849,7 +2557,18 @@ fn compute_infer_const_fn(
                         }
                         if is_assign {
                             local.assign_count = local.assign_count.saturating_add(1);
-                            if blocks[cur_block as usize].in_loop {
+                            let in_loop = if local.decl_scope_root == body
+                                || local.decl_scope_root == fn_node
+                            {
+                                blocks[cur_block as usize].in_loop
+                            } else {
+                                leaf_block_in_loop_for_scope(
+                                    &blocks,
+                                    cur_block,
+                                    local.decl_scope_root,
+                                )
+                            };
+                            if in_loop {
                                 local.assign_in_loop = true;
                             }
                         }
@@ -1928,8 +2647,10 @@ fn compute_infer_const_fn(
                         .is_some_and(|p| p.is_case(ast) && n.is_block(ast));
                     let id = blocks.len() as u32;
                     blocks.push(LeafBlock {
+                        root: n,
                         parent: parent_id,
                         in_loop: blocks[parent_id as usize].in_loop || is_loop,
+                        is_loop_self: is_loop,
                         is_case_body,
                     });
                     block_stack.push(id);
@@ -1937,7 +2658,7 @@ fn compute_infer_const_fn(
                 SiteKind::ExitBlock(_) => {
                     block_stack.pop();
                 }
-                SiteKind::EnterEmptyScope(_)
+                SiteKind::EnterEmptyScope(_, _)
                 | SiteKind::ExitEmptyScope
                 | SiteKind::EnterScope(_)
                 | SiteKind::ExitScope => {}
@@ -2040,7 +2761,7 @@ fn compute_vrc_fn(
     }
 
     if let Some(sites) = body_sites {
-        if sites.declares_in_nested_scopes {
+        if sites.declares_in_nested_scopes && (sites.nested_names_escape || sites.has_delegates) {
             return None;
         }
         if sites.has_delegates {
@@ -2059,7 +2780,10 @@ fn compute_vrc_fn(
 
     let mut diags: Vec<VrcLeafDiag> = Vec::new();
     let mut infer_consts_decisions: Vec<(NodeId, bool, bool)> = Vec::new();
-    let mut body_locals: Vec<(NodeId, Token)> = Vec::new();
+    // `(decl_node, decl_token, scope_id)` where `scope_id == 0` is `body_scope` and `> 0` are
+    // nested lexical scopes (`SiteKind::EnterScope`).
+    let mut body_locals: Vec<(NodeId, Token, u32)> = Vec::new();
+    let mut scope_roots: Vec<NodeId> = vec![body];
     // `(ref_node, block_id, from_nested_fn)`
     let mut body_local_refs: Vec<Vec<(NodeId, u32, bool)>> = Vec::new();
     let mut fn_local_assign_count: Vec<u8> = vec![1; fn_locals.len()];
@@ -2069,60 +2793,261 @@ fn compute_vrc_fn(
     let mut free_refs: Vec<(NodeId, u32)> = Vec::new();
     let mut has_free_lvalues = false;
     let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
+        root: body,
         parent: u32::MAX,
         in_loop: false,
+        is_loop_self: false,
         is_case_body: false,
     }];
+    let mut blocks_with_decl: Vec<u32> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_vrc_local(
+        ast: &Ast,
+        body: NodeId,
+        decl_node: NodeId,
+        decl_token: Token,
+        decl_scope_root: NodeId,
+        refs: &[(NodeId, u32, bool)],
+        blocks: &[LeafBlock],
+        blocks_with_decl: &mut Vec<u32>,
+        want_handoff: bool,
+        diags: &mut Vec<VrcLeafDiag>,
+        infer_consts_decisions: &mut Vec<(NodeId, bool, bool)>,
+    ) -> Option<()> {
+        if refs.is_empty() {
+            return Some(());
+        }
+        blocks_with_decl.clear();
+        let name_ref = decl_node.get_string_ref(ast);
+        let mut name_str: Option<String> = None;
+        let mut has_seen_declaration = false;
+        let mut has_errors = false;
+
+        let mut assign_count: u8 = 0;
+        let mut assign_in_loop = false;
+        let first_is_init_decl =
+            !refs[0].2 && Reference::is_initializing_declaration_node(ast, refs[0].0);
+        let first_block = refs[0].1;
+        let mut well_defined = true;
+
+        for (i, &(ref_node, block_id, from_nested_fn)) in refs.iter().enumerate() {
+            let is_declaration = !from_nested_fn && Reference::is_declaration_node(ast, ref_node);
+            if is_declaration {
+                has_seen_declaration = true;
+                let p_tok = ref_node.get_parent(ast).unwrap().get_token(ast);
+                if decl_token == Token::VAR && matches!(p_tok, Token::LET | Token::CONST) {
+                    return None;
+                }
+                let is_redecl = blocks_with_decl
+                    .iter()
+                    .any(|&prev| block_provably_executes_before(blocks, prev, block_id));
+                if is_redecl {
+                    if decl_token == Token::CONST {
+                        return None;
+                    }
+                    let diagnostic_type = if decl_token == Token::LET {
+                        &REDECLARED_VARIABLE_ERROR
+                    } else {
+                        &REDECLARED_VARIABLE
+                    };
+                    let name = name_str.get_or_insert_with(|| name_ref.to_string()).clone();
+                    diags.push(VrcLeafDiag::Redeclaration {
+                        ref_node,
+                        orig_decl: decl_node,
+                        diagnostic_type,
+                        name,
+                    });
+                } else {
+                    has_errors = false;
+                }
+                if !blocks_with_decl.contains(&block_id) {
+                    blocks_with_decl.push(block_id);
+                }
+                if p_tok != Token::VAR {
+                    let gp = ref_node.get_grandparent(ast).unwrap();
+                    if gp.is_added_block(ast)
+                        && BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS
+                            .contains(&gp.get_parent(ast).unwrap().get_token(ast))
+                    {
+                        let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                        diags.push(VrcLeafDiag::Error(JSError::make(
+                            ast,
+                            ref_node,
+                            &DECLARATION_NOT_DIRECTLY_IN_BLOCK,
+                            &[name.as_str()],
+                        )));
+                    }
+                }
+            } else {
+                if !has_seen_declaration {
+                    if from_nested_fn {
+                        has_errors = false;
+                    } else {
+                        let mut bypass = false;
+                        if decl_token == Token::VAR {
+                            let mut curr = ref_node.get_parent(ast).unwrap();
+                            while curr.is_or(ast)
+                                && curr.get_parent(ast).unwrap().get_first_child(ast) == Some(curr)
+                            {
+                                curr = curr.get_parent(ast).unwrap();
+                            }
+                            if curr.is_name(ast) && curr.get_string_ref(ast) == name_ref {
+                                bypass = true;
+                            }
+                        }
+                        if !bypass && name_ref != "goog" {
+                            let diag = if matches!(decl_token, Token::LET | Token::CONST) {
+                                &EARLY_REFERENCE_ERROR
+                            } else {
+                                &EARLY_REFERENCE
+                            };
+                            let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                            diags.push(VrcLeafDiag::Error(JSError::make(
+                                ast,
+                                ref_node,
+                                diag,
+                                &[name.as_str()],
+                            )));
+                            has_errors = true;
+                        } else {
+                            has_errors = false;
+                        }
+                    }
+                }
+                if !has_errors
+                    && decl_token == Token::CONST
+                    && Reference::is_lvalue_node(ast, ref_node)
+                {
+                    let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                    diags.push(VrcLeafDiag::Error(JSError::make(
+                        ast,
+                        ref_node,
+                        &REASSIGNED_CONSTANT,
+                        &[name.as_str()],
+                    )));
+                }
+            }
+
+            if want_handoff {
+                let is_init_decl =
+                    !from_nested_fn && Reference::is_initializing_declaration_node(ast, ref_node);
+                if is_init_decl || Reference::is_lvalue_node(ast, ref_node) {
+                    assign_count = assign_count.saturating_add(1);
+                    let in_loop = from_nested_fn
+                        || if decl_scope_root == body {
+                            blocks[block_id as usize].in_loop
+                        } else {
+                            leaf_block_in_loop_for_scope(blocks, block_id, decl_scope_root)
+                        };
+                    if in_loop {
+                        assign_in_loop = true;
+                    }
+                }
+                if i > 0
+                    && well_defined
+                    && !block_provably_executes_before(blocks, first_block, block_id)
+                {
+                    well_defined = false;
+                }
+            }
+        }
+
+        if want_handoff {
+            let declared = !decl_node.is_declared_constant_var(ast)
+                && (decl_token == Token::CONST
+                    || NodeUtil::get_best_jsdoc_info(ast, decl_node)
+                        .is_some_and(|d| d.is_constant()));
+            let inferred = !decl_node.is_inferred_constant_var(ast)
+                && assign_count == 1
+                && !assign_in_loop
+                && match decl_token {
+                    Token::CONST => true,
+                    Token::LET => {
+                        !decl_node.get_parent(ast).unwrap().is_let(ast)
+                            || decl_node.has_children(ast)
+                    }
+                    Token::VAR => first_is_init_decl && well_defined,
+                    _ => false,
+                };
+            if declared || inferred {
+                infer_consts_decisions.push((decl_node, declared, inferred));
+            }
+        }
+        Some(())
+    }
 
     if let Some(sites) = body_sites {
         let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
+        let mut scope_id_stack: Vec<u32> = vec![0];
         for &site in &sites.sites {
-            let SiteKind::Reference(node, slot) = site.decode() else {
-                continue;
-            };
-            if node.is_import_star(ast) {
-                return None;
-            }
-            let p = node.get_parent(ast)?;
-            let pt = p.get_token(ast);
-            match pt {
-                Token::VAR | Token::LET | Token::CONST => {
-                    let spelling = node.get_string_ref(ast);
-                    if spelling.is_empty() || spelling == "arguments" {
+            match site.decode() {
+                SiteKind::EnterScope(root) => {
+                    let sid = scope_roots.len() as u32;
+                    scope_roots.push(root);
+                    scope_id_stack.push(sid);
+                    continue;
+                }
+                SiteKind::ExitScope => {
+                    scope_id_stack.pop();
+                    continue;
+                }
+                SiteKind::Reference(node, slot) => {
+                    if node.is_import_star(ast) {
                         return None;
                     }
-                    // Parameter shadowing (`check_shadow_param`) or shadowed fn expr name: fall back.
-                    if fn_locals
-                        .iter()
-                        .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
-                    {
-                        return None;
+                    let p = node.get_parent(ast)?;
+                    let pt = p.get_token(ast);
+                    match pt {
+                        Token::VAR | Token::LET | Token::CONST => {
+                            let spelling = node.get_string_ref(ast);
+                            if spelling.is_empty() || spelling == "arguments" {
+                                return None;
+                            }
+                            // Parameter shadowing (`check_shadow_param`) or shadowed fn expr name: fall back.
+                            if fn_locals
+                                .iter()
+                                .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
+                            {
+                                return None;
+                            }
+                            let target_sid = if pt == Token::VAR {
+                                0
+                            } else {
+                                *scope_id_stack.last().expect("scope id")
+                            };
+                            if slot_map[slot as usize] != SLOT_UNASSIGNED {
+                                let existing_idx = slot_map[slot as usize] as usize;
+                                if body_locals[existing_idx].2 != target_sid {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            let idx = body_locals.len() as u32;
+                            body_locals.push((node, pt, target_sid));
+                            slot_map[slot as usize] = idx;
+                        }
+                        Token::ARRAY_PATTERN
+                        | Token::OBJECT_PATTERN
+                        | Token::STRING_KEY
+                        | Token::COMPUTED_PROP
+                        | Token::ITER_REST
+                        | Token::OBJECT_REST
+                        | Token::DEFAULT_VALUE
+                        | Token::DESTRUCTURING_LHS
+                        | Token::IMPORT
+                        | Token::IMPORT_SPEC
+                        | Token::CLASS
+                        | Token::FUNCTION
+                        | Token::CATCH
+                            if Reference::is_declaration_node(ast, node) =>
+                        {
+                            return None;
+                        }
+                        _ => {}
                     }
-                    if slot_map[slot as usize] != SLOT_UNASSIGNED {
-                        continue;
-                    }
-                    let idx = body_locals.len() as u32;
-                    body_locals.push((node, pt));
-                    slot_map[slot as usize] = idx;
                 }
-                Token::ARRAY_PATTERN
-                | Token::OBJECT_PATTERN
-                | Token::STRING_KEY
-                | Token::COMPUTED_PROP
-                | Token::ITER_REST
-                | Token::OBJECT_REST
-                | Token::DEFAULT_VALUE
-                | Token::DESTRUCTURING_LHS
-                | Token::IMPORT
-                | Token::IMPORT_SPEC
-                | Token::CLASS
-                | Token::FUNCTION
-                | Token::CATCH
-                    if Reference::is_declaration_node(ast, node) =>
-                {
-                    return None;
-                }
-                _ => {}
+                _ => continue,
             }
         }
 
@@ -2161,7 +3086,7 @@ fn compute_vrc_fn(
                     SLOT_FN_LOCAL_BIT | (idx as u32),
                 );
             }
-            for (idx, &(decl_node, _)) in body_locals.iter().enumerate() {
+            for (idx, &(decl_node, _, _)) in body_locals.iter().enumerate() {
                 map.insert(decl_node.get_string_ref(ast), idx as u32);
             }
             for (free_idx, &first_name) in free_first_names.iter().enumerate() {
@@ -2178,6 +3103,8 @@ fn compute_vrc_fn(
 
         body_local_refs.resize_with(body_locals.len(), Vec::new);
         let mut block_stack: Vec<u32> = vec![0];
+        let mut pass2_scope_stack: Vec<u32> = vec![0];
+        let mut next_pass2_sid: u32 = 1;
         for &site in &sites.sites {
             match site.decode() {
                 SiteKind::Reference(node, slot) => {
@@ -2276,8 +3203,10 @@ fn compute_vrc_fn(
                         .is_some_and(|p| p.is_case(ast) && n.is_block(ast));
                     let id = blocks.len() as u32;
                     blocks.push(LeafBlock {
+                        root: n,
                         parent: parent_id,
                         in_loop: blocks[parent_id as usize].in_loop || is_loop,
+                        is_loop_self: is_loop,
                         is_case_body,
                     });
                     block_stack.push(id);
@@ -2285,173 +3214,56 @@ fn compute_vrc_fn(
                 SiteKind::ExitBlock(_) => {
                     block_stack.pop();
                 }
-                SiteKind::EnterEmptyScope(_)
-                | SiteKind::ExitEmptyScope
-                | SiteKind::EnterScope(_)
-                | SiteKind::ExitScope => {}
+                SiteKind::EnterEmptyScope(_, _) | SiteKind::ExitEmptyScope => {}
+                SiteKind::EnterScope(_) => {
+                    let sid = next_pass2_sid;
+                    next_pass2_sid += 1;
+                    pass2_scope_stack.push(sid);
+                }
+                SiteKind::ExitScope => {
+                    let exiting_sid = pass2_scope_stack.pop().expect("scope");
+                    let exiting_root = scope_roots[exiting_sid as usize];
+                    for (local_idx, &(decl_node, decl_token, sid)) in body_locals.iter().enumerate()
+                    {
+                        if sid == exiting_sid {
+                            check_vrc_local(
+                                ast,
+                                body,
+                                decl_node,
+                                decl_token,
+                                exiting_root,
+                                &body_local_refs[local_idx],
+                                &blocks,
+                                &mut blocks_with_decl,
+                                want_handoff,
+                                &mut diags,
+                                &mut infer_consts_decisions,
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }
 
-    let mut blocks_with_decl: Vec<u32> = Vec::new();
-
     // 1. Check `body_scope` locals in exact declaration order (`after_exit_scope(body_scope)`).
-    for (&(decl_node, decl_token), refs) in body_locals.iter().zip(&body_local_refs) {
-        if refs.is_empty() {
+    for (local_idx, &(decl_node, decl_token, sid)) in body_locals.iter().enumerate() {
+        if sid != 0 {
             continue;
         }
-        blocks_with_decl.clear();
-        let name_ref = decl_node.get_string_ref(ast);
-        let mut name_str: Option<String> = None;
-        let mut has_seen_declaration = false;
-        let mut has_errors = false;
-
-        let mut assign_count: u8 = 0;
-        let mut assign_in_loop = false;
-        let first_is_init_decl =
-            !refs[0].2 && Reference::is_initializing_declaration_node(ast, refs[0].0);
-        let first_block = refs[0].1;
-        let mut well_defined = true;
-
-        for (i, &(ref_node, block_id, from_nested_fn)) in refs.iter().enumerate() {
-            let is_declaration = !from_nested_fn && Reference::is_declaration_node(ast, ref_node);
-            if is_declaration {
-                has_seen_declaration = true;
-                let p_tok = ref_node.get_parent(ast).unwrap().get_token(ast);
-                if decl_token == Token::VAR && matches!(p_tok, Token::LET | Token::CONST) {
-                    return None;
-                }
-                let is_redecl = blocks_with_decl
-                    .iter()
-                    .any(|&prev| block_provably_executes_before(&blocks, prev, block_id));
-                if is_redecl {
-                    if decl_token == Token::CONST {
-                        return None;
-                    }
-                    let diagnostic_type = if decl_token == Token::LET {
-                        &REDECLARED_VARIABLE_ERROR
-                    } else {
-                        &REDECLARED_VARIABLE
-                    };
-                    let name = name_str.get_or_insert_with(|| name_ref.to_string()).clone();
-                    diags.push(VrcLeafDiag::Redeclaration {
-                        ref_node,
-                        orig_decl: decl_node,
-                        diagnostic_type,
-                        name,
-                    });
-                } else {
-                    has_errors = false;
-                }
-                if !blocks_with_decl.contains(&block_id) {
-                    blocks_with_decl.push(block_id);
-                }
-                if p_tok != Token::VAR {
-                    let gp = ref_node.get_grandparent(ast).unwrap();
-                    if gp.is_added_block(ast)
-                        && BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS
-                            .contains(&gp.get_parent(ast).unwrap().get_token(ast))
-                    {
-                        let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                        diags.push(VrcLeafDiag::Error(JSError::make(
-                            ast,
-                            ref_node,
-                            &DECLARATION_NOT_DIRECTLY_IN_BLOCK,
-                            &[name.as_str()],
-                        )));
-                    }
-                }
-            } else {
-                if !has_seen_declaration {
-                    if from_nested_fn {
-                        // A reference in a nested function has a different container scope, so
-                        // `check_early_reference` always returns false.
-                        has_errors = false;
-                    } else {
-                        let mut bypass = false;
-                        if decl_token == Token::VAR {
-                            let mut curr = ref_node.get_parent(ast).unwrap();
-                            while curr.is_or(ast)
-                                && curr.get_parent(ast).unwrap().get_first_child(ast) == Some(curr)
-                            {
-                                curr = curr.get_parent(ast).unwrap();
-                            }
-                            if curr.is_name(ast) && curr.get_string_ref(ast) == name_ref {
-                                bypass = true;
-                            }
-                        }
-                        if !bypass && name_ref != "goog" {
-                            let diag = if matches!(decl_token, Token::LET | Token::CONST) {
-                                &EARLY_REFERENCE_ERROR
-                            } else {
-                                &EARLY_REFERENCE
-                            };
-                            let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                            diags.push(VrcLeafDiag::Error(JSError::make(
-                                ast,
-                                ref_node,
-                                diag,
-                                &[name.as_str()],
-                            )));
-                            has_errors = true;
-                        } else {
-                            has_errors = false;
-                        }
-                    }
-                }
-                if !has_errors
-                    && decl_token == Token::CONST
-                    && Reference::is_lvalue_node(ast, ref_node)
-                {
-                    let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                    diags.push(VrcLeafDiag::Error(JSError::make(
-                        ast,
-                        ref_node,
-                        &REASSIGNED_CONSTANT,
-                        &[name.as_str()],
-                    )));
-                }
-            }
-
-            if want_handoff {
-                let is_init_decl =
-                    !from_nested_fn && Reference::is_initializing_declaration_node(ast, ref_node);
-                if is_init_decl || Reference::is_lvalue_node(ast, ref_node) {
-                    assign_count = assign_count.saturating_add(1);
-                    if from_nested_fn || blocks[block_id as usize].in_loop {
-                        assign_in_loop = true;
-                    }
-                }
-                if i > 0
-                    && well_defined
-                    && !block_provably_executes_before(&blocks, first_block, block_id)
-                {
-                    well_defined = false;
-                }
-            }
-        }
-
-        if want_handoff {
-            let declared = !decl_node.is_declared_constant_var(ast)
-                && (decl_token == Token::CONST
-                    || NodeUtil::get_best_jsdoc_info(ast, decl_node)
-                        .is_some_and(|d| d.is_constant()));
-            let inferred = !decl_node.is_inferred_constant_var(ast)
-                && assign_count == 1
-                && !assign_in_loop
-                && match decl_token {
-                    Token::CONST => true,
-                    Token::LET => {
-                        !decl_node.get_parent(ast).unwrap().is_let(ast)
-                            || decl_node.has_children(ast)
-                    }
-                    Token::VAR => first_is_init_decl && well_defined,
-                    _ => false,
-                };
-            if declared || inferred {
-                infer_consts_decisions.push((decl_node, declared, inferred));
-            }
-        }
+        check_vrc_local(
+            ast,
+            body,
+            decl_node,
+            decl_token,
+            body,
+            &body_local_refs[local_idx],
+            &blocks,
+            &mut blocks_with_decl,
+            want_handoff,
+            &mut diags,
+            &mut infer_consts_decisions,
+        )?;
     }
 
     // 2. `fn_scope` locals (params + bleeding fn expr name) emit no VRC diagnostics (eligibility

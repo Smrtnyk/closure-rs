@@ -88,6 +88,18 @@ pub(crate) struct FlatContextualRenamer {
     name_usage: LookupMap<JsString, i32>,
     entries: Vec<(JsString, Option<JsString>)>,
     frames: Vec<FlatFrame>,
+    /// Rust-only (performance divergence): true if any source/extern reserved or declared name
+    /// contains `"$jscomp$"`. When false across all units, generated names `<name>$jscomp$<id>`
+    /// cannot collide with any declared name or each other.
+    has_separator_name: bool,
+    /// Rust-only (performance divergence): count of generated `<name>$jscomp$<id>` names skipped
+    /// from insertion into `name_usage` under `allocate_unique_id_no_sep`, keeping
+    /// `name_usage_len()` exact.
+    generated_count: usize,
+    /// Rust-only (performance divergence): set once the caller has verified that NO reserved or
+    /// declared name anywhere in the remaining compilation contains `"$jscomp$"`, so even
+    /// fallback `allocate_unique_name` calls skip inserting generated names into `name_usage`.
+    no_separator_mode: bool,
 }
 
 impl FlatContextualRenamer {
@@ -96,7 +108,20 @@ impl FlatContextualRenamer {
             name_usage: LookupMap::default(),
             entries: Vec::new(),
             frames: Vec::new(),
+            has_separator_name: false,
+            generated_count: 0,
+            no_separator_mode: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_separator_name(&self) -> bool {
+        self.has_separator_name
+    }
+
+    #[inline]
+    pub(crate) fn set_no_separator_mode(&mut self, enabled: bool) {
+        self.no_separator_mode = enabled;
     }
 
     #[inline]
@@ -263,6 +288,14 @@ impl FlatContextualRenamer {
 
     #[inline]
     fn reserve_name(&mut self, name: &JsString) {
+        if contains_jscomp_separator(name) {
+            self.has_separator_name = true;
+        }
+        self.reserve_generated_name(name);
+    }
+
+    #[inline]
+    fn reserve_generated_name(&mut self, name: &JsString) {
         if let Some(count) = self.name_usage.get_mut(name) {
             if *count == 0 {
                 *count = 1;
@@ -274,6 +307,9 @@ impl FlatContextualRenamer {
 
     #[inline]
     fn increment_name_count(&mut self, name: &JsString) -> i32 {
+        if contains_jscomp_separator(name) {
+            self.has_separator_name = true;
+        }
         if let Some(count) = self.name_usage.get_mut(name) {
             let old_count = *count;
             *count = old_count + 1;
@@ -286,6 +322,10 @@ impl FlatContextualRenamer {
 
     #[inline]
     pub(crate) fn allocate_unique_name(&mut self, name: &JsString) -> Option<JsString> {
+        if self.no_separator_mode {
+            let id = self.allocate_unique_id_no_sep(name);
+            return (id > 0).then(|| ContextualRenamer::get_unique_name(name, id));
+        }
         let mut id = self.increment_name_count(name);
         if id == 0 {
             return None;
@@ -299,8 +339,30 @@ impl FlatContextualRenamer {
             id = self.increment_name_count(&unique_name);
             unique_name = ContextualRenamer::get_unique_name(name, id);
         }
-        self.reserve_name(&unique_name);
+        self.reserve_generated_name(&unique_name);
         Some(unique_name)
+    }
+
+    /// Rust-only (performance divergence): fast counter-only allocation when NO reserved or
+    /// declared name in the compilation contains `"$jscomp$"`. Since generated `<name>$jscomp$<id>`
+    /// names cannot collide with any declared name or each other, we avoid inserting generated
+    /// strings into `name_usage` (keeping it compact) and defer string formatting/interning so it
+    /// can run in parallel across worker threads.
+    #[inline]
+    pub(crate) fn allocate_unique_id_no_sep(&mut self, name: &JsString) -> i32 {
+        debug_assert!(!self.has_separator_name && !contains_jscomp_separator(name));
+        let id = if let Some(count) = self.name_usage.get_mut(name) {
+            let old_count = *count;
+            *count = old_count + 1;
+            old_count
+        } else {
+            self.name_usage.insert(name.clone(), 1);
+            0
+        };
+        if id > 0 {
+            self.generated_count += 1;
+        }
+        id
     }
 
     #[inline]
@@ -331,7 +393,7 @@ impl FlatContextualRenamer {
 
     #[inline]
     pub(crate) fn name_usage_len(&self) -> usize {
-        self.name_usage.len()
+        self.name_usage.len() + self.generated_count
     }
 
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
@@ -1763,7 +1825,7 @@ impl ContextualRenamer {
 
     /// Given a name and the associated id, create a new unique name.
     // port: MakeDeclaredNamesUnique.ContextualRenamer#getUniqueName
-    fn get_unique_name(name: &JsString, id: i32) -> JsString {
+    pub(crate) fn get_unique_name(name: &JsString, id: i32) -> JsString {
         const SEP: &[u16] = &[
             b'$' as u16,
             b'j' as u16,
@@ -2989,7 +3051,6 @@ impl ContextualRenameInverter {
                         changed_scopes,
                     } => {
                         for (nodes, new_name) in renames {
-                            let new_name = RhinoStringPool::add_or_get(new_name);
                             for reference_node in nodes {
                                 reference_node.set_string(compiler, new_name.clone());
                             }
@@ -3000,7 +3061,6 @@ impl ContextualRenameInverter {
                     }
                     InvertUnitResult::IifeChunk(mut chunk) => {
                         for (nodes, new_name) in std::mem::take(&mut chunk.pending_renames) {
-                            let new_name = RhinoStringPool::add_or_get(new_name);
                             for reference_node in nodes {
                                 reference_node.set_string(compiler, new_name.clone());
                             }
@@ -3019,18 +3079,16 @@ impl ContextualRenameInverter {
                                 &chunk_refs,
                                 &mut iife_renames,
                             );
+                            let iife_changed_scopes =
+                                collect_changed_scopes_for_renames(&compiler.ast, &iife_renames);
                             for (nodes, new_name) in iife_renames.drain(..) {
                                 let new_name = RhinoStringPool::add_or_get(new_name);
                                 for reference_node in nodes {
                                     reference_node.set_string(compiler, new_name.clone());
-                                    compiler.report_change_to_enclosing_scope(reference_node);
-                                    let parent = reference_node.get_parent(compiler).unwrap();
-                                    if parent.is_function(compiler)
-                                        && NodeUtil::is_function_declaration(compiler, parent)
-                                    {
-                                        compiler.report_change_to_enclosing_scope(parent);
-                                    }
                                 }
+                            }
+                            for cs in iife_changed_scopes {
+                                compiler.report_change_to_change_scope(cs);
                             }
                         }
                     }
@@ -3173,18 +3231,39 @@ fn push_invert_stmt_chunks(
     true
 }
 
-/// Fast check: whether `s` contains `"$jscomp$"` at index > 0.
+/// Rust-only (performance divergence): fast check whether `s` contains `"$jscomp$"` at any
+/// position (including index 0).
 #[inline]
-fn has_jscomp_separator_str(s: &JsString) -> bool {
+pub(crate) fn contains_jscomp_separator(s: &JsString) -> bool {
+    let units = s.as_units();
+    if units.len() < 8 {
+        return false;
+    }
+    if !units.contains(&(b'$' as u16)) {
+        return false;
+    }
+    ContextualRenameInverter::index_of_separator(s) >= 0
+}
+
+/// Fast check: returns `Some(idx)` iff `s` contains `"$jscomp$"` at index > 0.
+#[inline]
+fn jscomp_separator_index(s: &JsString) -> Option<usize> {
     let units = s.as_units();
     if units.len() <= 8 {
-        return false;
+        return None;
     }
     // Check if any '$' occurs after index 0 before running `last_index_of`.
     if !units[1..].contains(&(b'$' as u16)) {
-        return false;
+        return None;
     }
-    ContextualRenameInverter::index_of_separator(s) > 0
+    let idx = ContextualRenameInverter::index_of_separator(s);
+    (idx > 0).then_some(idx as usize)
+}
+
+/// Fast check: whether `s` contains `"$jscomp$"` at index > 0.
+#[inline]
+fn has_jscomp_separator_str(s: &JsString) -> bool {
+    jscomp_separator_index(s).is_some()
 }
 
 /// Fast pre-scan over a top-level local scope subtree: returns `true` iff any `NAME` or
@@ -3349,6 +3428,9 @@ struct LocalScopeContext {
     /// `renaming_info` is `Some(_)`, avoiding O(total_declared) inner loops in giant scopes.
     renamable_declared_variable_infos: Vec<VariableInfoId>,
     has_renamable_declared: bool,
+    /// Rust-only (performance divergence): true iff this scope or any ancestor scope in
+    /// `scope_context_stack` declares at least one renamable (`$jscomp$`) variable.
+    any_renamable_in_chain: bool,
     referenced_variables: FastVarRefSet,
     /// Populated only for `Token::FUNCTION` scopes so their child function-block scope can check
     /// `SyntacticScopeCreator::is_shadowing_allowed`.
@@ -3371,6 +3453,9 @@ impl LocalScopeContext {
             &variable_infos[referenced_variable.0],
             LocalVariableInfo::Declared(d) if d.renaming_info.is_some()
         );
+        if fast && !ref_renamable && !self.any_renamable_in_chain {
+            return;
+        }
         for ctx in std::iter::once(self).chain(parents.iter().rev()) {
             if ctx.scope_depth < referenced_decl_depth {
                 break;
@@ -3668,8 +3753,30 @@ impl<'h> LocalInverter<'h> {
         n: NodeId,
         parent: Option<NodeId>,
     ) -> Result<(), ()> {
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
             Token::MODULE_BODY | Token::IMPORT | Token::EXPORT => return Err(()),
+            Token::NAME | Token::IMPORT_STAR => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.traverse_local_node(ast, c, Some(n))?;
+                    child = c.get_next(ast);
+                }
+                if token == Token::IMPORT_STAR || NodeUtil::is_reference_name(ast, n) {
+                    let name = n.get_string_ref(ast);
+                    let variable_info = self.get_or_create_current_variable_info(name);
+                    self.variable_infos[variable_info.0].add_reference_node(n);
+                    if let Some(top) = self.scope_context_stack.last_mut() {
+                        top.referenced_variables.insert(variable_info);
+                    } else if self.base_depth > 0 {
+                        self.chunk_body_refs.insert(variable_info);
+                        if self.variable_infos[variable_info.0].get_scope_depth() <= 1 {
+                            self.chunk_fn_refs.insert(variable_info);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             Token::FUNCTION => {
                 return self.traverse_function(ast, n, parent);
             }
@@ -3735,7 +3842,15 @@ impl<'h> LocalInverter<'h> {
             _ => {}
         }
 
-        let creates_block = NodeUtil::creates_block_scope(ast, n);
+        let creates_block = matches!(
+            token,
+            Token::BLOCK
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY
+        ) && NodeUtil::creates_block_scope(ast, n);
         if creates_block {
             self.enter_local_scope(ast, n)?;
         }
@@ -3746,20 +3861,6 @@ impl<'h> LocalInverter<'h> {
         }
         if creates_block {
             self.exit_local_scope();
-        }
-
-        if NodeUtil::is_reference_name(ast, n) || n.is_import_star(ast) {
-            let name = n.get_string_ref(ast);
-            let variable_info = self.get_or_create_current_variable_info(name);
-            self.variable_infos[variable_info.0].add_reference_node(n);
-            if let Some(top) = self.scope_context_stack.last_mut() {
-                top.referenced_variables.insert(variable_info);
-            } else if self.base_depth > 0 {
-                self.chunk_body_refs.insert(variable_info);
-                if self.variable_infos[variable_info.0].get_scope_depth() <= 1 {
-                    self.chunk_fn_refs.insert(variable_info);
-                }
-            }
         }
         Ok(())
     }
@@ -3852,15 +3953,14 @@ impl<'h> LocalInverter<'h> {
         let mut renamable_declared_variable_infos = Vec::new();
         let mut has_renamable_declared = false;
         for current_name in declared_names {
-            let renaming_info = if has_jscomp_separator_str(&current_name) {
-                let index_of_separator =
-                    ContextualRenameInverter::index_of_separator(&current_name);
-                has_renamable_declared = true;
-                let inverted_name = current_name.substring(0, index_of_separator as usize);
-                Some(RenamingInfo::new(current_name.clone(), inverted_name))
-            } else {
-                None
-            };
+            let renaming_info =
+                if let Some(index_of_separator) = jscomp_separator_index(&current_name) {
+                    has_renamable_declared = true;
+                    let inverted_name = current_name.substring(0, index_of_separator);
+                    Some(RenamingInfo::new(current_name.clone(), inverted_name))
+                } else {
+                    None
+                };
             let is_renamable = renaming_info.is_some();
             let id =
                 self.new_variable_info(LocalVariableInfo::Declared(LocalDeclaredVariableInfo {
@@ -3876,11 +3976,17 @@ impl<'h> LocalInverter<'h> {
             self.push_var_info_on_stack(id);
         }
 
+        let any_renamable_in_chain = has_renamable_declared
+            || self
+                .scope_context_stack
+                .last()
+                .is_some_and(|p| p.any_renamable_in_chain);
         self.scope_context_stack.push(LocalScopeContext {
             scope_depth,
             declared_variable_infos,
             renamable_declared_variable_infos,
             has_renamable_declared,
+            any_renamable_in_chain,
             referenced_variables: FastVarRefSet::default(),
             param_names,
         });
@@ -3969,6 +4075,9 @@ impl<'h> LocalInverter<'h> {
             unreachable!();
         };
         if changed {
+            // Rust-only (performance divergence): intern on worker threads so main-thread apply
+            // avoids serial string-pool lookups across every renamed local variable.
+            let new_name = RhinoStringPool::add_or_get(new_name);
             let nodes =
                 std::mem::take(&mut declared.renaming_info.as_mut().unwrap().reference_nodes);
             self.pending_renames.push((nodes, new_name.clone()));

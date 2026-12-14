@@ -17,7 +17,7 @@
 //   src/com/google/javascript/jscomp/SourceMap.java.
 
 #![allow(clippy::collapsible_if, clippy::unnecessary_unwrap)] // Retain Java nested conditionals and null checks.
-use crate::{node_util::NodeUtil, source_file_mapping::SourceFileMapping};
+use crate::source_file_mapping::SourceFileMapping;
 use closure_rhino::fast_hash::LookupMap;
 use closure_rhino::{
     js_string::JsString,
@@ -78,18 +78,26 @@ impl DetailLevel {
     }
     // port: SourceMap.DetailLevel.ALL#apply
     // port: SourceMap.DetailLevel.SYMBOLS#apply
+    #[inline]
     pub fn apply(self, ast: &Ast, node: NodeId) -> bool {
         match self {
             Self::ALL => true,
-            Self::SYMBOLS => {
-                node.is_call(ast)
-                    || node.is_new(ast)
-                    || node.is_function(ast)
-                    || node.is_name(ast)
-                    || NodeUtil::is_normal_or_opt_chain_get(ast, node)
-                    || NodeUtil::may_be_object_lit_key(ast, node)
-                    || node.is_tagged_template_lit(ast)
-            }
+            Self::SYMBOLS => matches!(
+                node.get_token(ast),
+                closure_rhino::token::Token::CALL
+                    | closure_rhino::token::Token::NEW
+                    | closure_rhino::token::Token::FUNCTION
+                    | closure_rhino::token::Token::NAME
+                    | closure_rhino::token::Token::GETPROP
+                    | closure_rhino::token::Token::GETELEM
+                    | closure_rhino::token::Token::OPTCHAIN_GETPROP
+                    | closure_rhino::token::Token::OPTCHAIN_GETELEM
+                    | closure_rhino::token::Token::STRING_KEY
+                    | closure_rhino::token::Token::GETTER_DEF
+                    | closure_rhino::token::Token::SETTER_DEF
+                    | closure_rhino::token::Token::MEMBER_FUNCTION_DEF
+                    | closure_rhino::token::Token::TAGGED_TEMPLATELIT
+            ),
         }
     }
 }
@@ -196,8 +204,10 @@ pub struct SourceMapResolver {
     prefix_mappings: std::sync::Arc<[Box<dyn LocationMapping>]>,
     source_location_fixup_cache: LookupMap<JsString, JsString>,
     mapping: Option<Box<dyn SourceFileMapping + Send>>,
+    last_source_file_id: u16,
     last_source_file_ptr: usize,
     last_source_file_name: Option<(String, JsString, JsString)>,
+    last_source_has_no_input_map: bool,
     mapping_cache: crate::source_file_mapping::SourceMappingCache,
 }
 
@@ -226,33 +236,49 @@ impl SourceMapResolver {
     #[allow(clippy::unnecessary_unwrap)]
     pub fn add_mapping(&mut self, ast: &Ast, mapping: &Mapping, builder: &mut SliceSegmentBuilder) {
         let node = mapping.node;
-        let source_file = node.get_static_source_file_ref(ast);
-        if source_file.is_none() || node.get_lineno(ast) < 0 {
+        // Rust-only (performance divergence): single `Ast::cold` lookup reads `(lineno, charno,
+        // original_name_key)` together, early-returning when `lineno == -1` before touching
+        // `source_file_table` on inline-ID misses.
+        let Some((mut line_no, mut char_no, orig_direct)) =
+            node.source_pos_and_original_name_key(ast)
+        else {
             return;
-        }
-        let source_file = source_file.unwrap();
-        let ptr = std::sync::Arc::as_ptr(source_file) as *const () as usize;
-        if ptr != self.last_source_file_ptr || self.last_source_file_name.is_none() {
-            let name = source_file.get_name();
-            if self
-                .last_source_file_name
-                .as_ref()
-                .is_none_or(|(prev, _, _)| prev != name)
-            {
-                let js_name = RhinoStringPool::add_or_get(name);
-                let fixed_name = if self.prefix_mappings.is_empty() {
-                    js_name.clone()
-                } else {
-                    self.fixup_source_location(&js_name)
-                };
-                self.last_source_file_name = Some((name.to_owned(), js_name, fixed_name));
+        };
+        // Rust-only (performance divergence): consecutive mappings within a script almost always
+        // share the same inline `source_file_id`, avoiding `source_file_table` lookups and `Arc`
+        // pointer checks.
+        let inline_id = node.inline_source_file_id(ast);
+        if inline_id == 0 || inline_id != self.last_source_file_id {
+            let Some(source_file) = node.get_static_source_file_ref(ast) else {
+                return;
+            };
+            let ptr = std::sync::Arc::as_ptr(source_file) as *const () as usize;
+            if ptr != self.last_source_file_ptr || self.last_source_file_name.is_none() {
+                let name = source_file.get_name();
+                if self
+                    .last_source_file_name
+                    .as_ref()
+                    .is_none_or(|(prev, _, _)| prev != name)
+                {
+                    let js_name = RhinoStringPool::add_or_get(name);
+                    let fixed_name = if self.prefix_mappings.is_empty() {
+                        js_name.clone()
+                    } else {
+                        self.fixup_source_location(&js_name)
+                    };
+                    self.last_source_file_name = Some((name.to_owned(), js_name, fixed_name));
+                    self.last_source_has_no_input_map = false;
+                }
+                self.last_source_file_ptr = ptr;
             }
-            self.last_source_file_ptr = ptr;
+            self.last_source_file_id = inline_id;
         }
-        let mut line_no = node.get_lineno(ast);
-        let mut char_no = node.get_charno(ast);
-        let mut original_name = SourceMap::get_original_name(ast, node);
-        let source_file_name = if let Some(input_mapping) = &self.mapping {
+        let original_name_key =
+            orig_direct.or_else(|| SourceMap::get_fallback_original_name_key(ast, node));
+        let line_base_offset = 1;
+        if let Some(input_mapping) = &self.mapping
+            && !self.last_source_has_no_input_map
+        {
             let raw_source_file_name = &self.last_source_file_name.as_ref().unwrap().1;
             let source_mapping = input_mapping.get_source_mapping_cached(
                 &mut self.mapping_cache,
@@ -261,7 +287,13 @@ impl SourceMapResolver {
                 char_no,
             );
             if source_mapping.is_none() {
-                self.last_source_file_name.as_ref().unwrap().2.clone()
+                if let Some(cur) = self.mapping_cache.current
+                    && let Some((cached_name, entry)) = self.mapping_cache.files.get_index(cur)
+                    && cached_name == raw_source_file_name
+                    && entry.consumer.is_none()
+                {
+                    self.last_source_has_no_input_map = true;
+                }
             } else if source_mapping.as_ref().unwrap() == OriginalMapping::get_default_instance() {
                 return;
             } else {
@@ -270,21 +302,33 @@ impl SourceMapResolver {
                 line_no = source_mapping.get_line_number();
                 char_no = source_mapping.get_column_position();
                 let identifier = source_mapping.get_identifier();
-                if source_mapping.has_identifier() && !identifier.is_empty() {
-                    original_name = Some(identifier);
-                }
+                let override_name = if source_mapping.has_identifier() && !identifier.is_empty() {
+                    Some(identifier)
+                } else {
+                    None
+                };
                 if !self.prefix_mappings.is_empty() {
                     mapped_file = self.fixup_source_location(&mapped_file);
                 }
-                mapped_file
+                let sym = match &override_name {
+                    Some(name) => Some(closure_rhino::node::OriginalNameRef::Other(name)),
+                    None => original_name_key,
+                };
+                builder.add_mapping_resolved(
+                    &mapped_file,
+                    sym,
+                    FilePosition::new(line_no - line_base_offset, char_no),
+                    mapping.start,
+                    mapping
+                        .end
+                        .expect("NullPointerException: source mapping end"),
+                );
+                return;
             }
-        } else {
-            self.last_source_file_name.as_ref().unwrap().2.clone()
-        };
-        let line_base_offset = 1;
-        builder.add_mapping(
-            Some(source_file_name),
-            original_name,
+        }
+        builder.add_mapping_resolved(
+            &self.last_source_file_name.as_ref().unwrap().2,
+            original_name_key,
             FilePosition::new(line_no - line_base_offset, char_no),
             mapping.start,
             mapping
@@ -312,6 +356,7 @@ pub struct SourceMap {
     /// Rust-only: the last source file name seen by `add_mapping_for_node`, its `JsString`, and
     /// its prefix-fixed `JsString`.
     last_source_file_name: Option<(String, JsString, JsString)>,
+    last_source_has_no_input_map: bool,
     /// Rust-only (performance divergence): what `mapping` found for the previous node.
     mapping_cache: crate::source_file_mapping::SourceMappingCache,
 }
@@ -323,6 +368,7 @@ impl SourceMap {
             prefix_mappings: std::sync::Arc::new([]),
             source_location_fixup_cache: LookupMap::default(),
             last_source_file_name: None,
+            last_source_has_no_input_map: false,
             mapping: None,
             mapping_cache: Default::default(),
         }
@@ -333,6 +379,7 @@ impl SourceMap {
             prefix_mappings: std::sync::Arc::new([]),
             source_location_fixup_cache: LookupMap::default(),
             last_source_file_name: None,
+            last_source_has_no_input_map: false,
             mapping: None,
             mapping_cache: Default::default(),
         }
@@ -357,6 +404,7 @@ impl SourceMap {
             source_location_fixup_cache: self.source_location_fixup_cache.clone(),
             mapping,
             last_source_file_name: self.last_source_file_name.clone(),
+            last_source_has_no_input_map: false,
             mapping_cache: self.mapping_cache.clone(),
         })
     }
@@ -371,8 +419,10 @@ impl SourceMap {
             prefix_mappings: self.prefix_mappings.clone(),
             source_location_fixup_cache: self.source_location_fixup_cache.clone(),
             mapping,
+            last_source_file_id: 0,
             last_source_file_ptr: 0,
             last_source_file_name: self.last_source_file_name.clone(),
+            last_source_has_no_input_map: false,
             mapping_cache: self.mapping_cache.clone(),
         })
     }
@@ -455,11 +505,15 @@ impl SourceMap {
                 self.fixup_source_location(&js_name)
             };
             self.last_source_file_name = Some((name.to_owned(), js_name, fixed_name));
+            self.last_source_has_no_input_map = false;
         }
         let mut line_no = node.get_lineno(ast);
         let mut char_no = node.get_charno(ast);
-        let mut original_name = Self::get_original_name(ast, node);
-        let source_file_name = if let Some(mapping) = &self.mapping {
+        let original_name_ref = Self::get_original_name_ref(ast, node);
+        let mut mapped_owned: Option<(JsString, Option<JsString>)> = None;
+        if let Some(mapping) = &self.mapping
+            && !self.last_source_has_no_input_map
+        {
             let raw_source_file_name = &self.last_source_file_name.as_ref().unwrap().1;
             let source_mapping = mapping.get_source_mapping_cached(
                 &mut self.mapping_cache,
@@ -470,7 +524,13 @@ impl SourceMap {
             if source_mapping.is_none() {
                 // The source file does not have a input map. We consider this to be an
                 // original source range and include it in the output map.
-                self.last_source_file_name.as_ref().unwrap().2.clone()
+                if let Some(cur) = self.mapping_cache.current
+                    && let Some((cached_name, entry)) = self.mapping_cache.files.get_index(cur)
+                    && cached_name == raw_source_file_name
+                    && entry.consumer.is_none()
+                {
+                    self.last_source_has_no_input_map = true;
+                }
             } else if source_mapping.as_ref().unwrap() == OriginalMapping::get_default_instance() {
                 // The source file does have an input map, but it does not map the
                 // location. We consider this to be a synthetic code range and do not
@@ -484,16 +544,25 @@ impl SourceMap {
                 line_no = source_mapping.get_line_number();
                 char_no = source_mapping.get_column_position();
                 let identifier = source_mapping.get_identifier();
-                if source_mapping.has_identifier() && !identifier.is_empty() {
-                    original_name = Some(identifier);
-                }
+                let override_name = if source_mapping.has_identifier() && !identifier.is_empty() {
+                    Some(identifier)
+                } else {
+                    None
+                };
                 if !self.prefix_mappings.is_empty() {
                     mapped_file = self.fixup_source_location(&mapped_file);
                 }
-                mapped_file
+                mapped_owned = Some((mapped_file, override_name));
             }
-        } else {
-            self.last_source_file_name.as_ref().unwrap().2.clone()
+        }
+        let (source_file_name, original_name) = match &mapped_owned {
+            Some((mapped_file, override_name)) => {
+                (mapped_file, override_name.as_ref().or(original_name_ref))
+            }
+            None => (
+                &self.last_source_file_name.as_ref().unwrap().2,
+                original_name_ref,
+            ),
         };
         // Rhino source lines are one based but for v3 source maps, we make
         // them zero based.
@@ -502,7 +571,7 @@ impl SourceMap {
         let end = output_end_position.expect("NullPointerException: source mapping end");
         match &mut self.generator {
             Generator::V3(v3) => {
-                v3.add_mapping(
+                v3.add_mapping_ref(
                     Some(source_file_name),
                     original_name,
                     orig,
@@ -512,8 +581,8 @@ impl SourceMap {
             }
             Generator::Dynamic(g) => {
                 g.add_mapping(
-                    Some(source_file_name),
-                    original_name,
+                    Some(source_file_name.clone()),
+                    original_name.cloned(),
                     orig,
                     output_start_position,
                     end,
@@ -565,8 +634,11 @@ impl SourceMap {
         }
     }
     // port: SourceMap#getOriginalName
-    fn get_original_name(ast: &Ast, node: NodeId) -> Option<JsString> {
-        if let Some(original_name) = node.get_original_name(ast) {
+    /// Rust-only (performance divergence): borrows original name directly without cloning
+    /// `JsString` and dispatches on `node.get_token(ast)` once.
+    #[inline]
+    fn get_original_name_ref(ast: &Ast, node: NodeId) -> Option<&JsString> {
+        if let Some(original_name) = node.get_original_name_ref(ast) {
             return Some(original_name);
         }
         // If this is the name identifier of a function declaration/expression and the name node itself
@@ -576,17 +648,46 @@ impl SourceMap {
         // NAME nodes but always annotates the FUNCTION node. When the renaming pass later fills in the
         // NAME, the node's originalName remains null. The FUNCTION node's originalName is the correct
         // original name to use.
-        if node.is_name(ast) {
-            if let Some(parent) = node.get_parent(ast) {
-                if parent.is_function(ast) && parent.get_first_child(ast) == Some(node) {
-                    return parent.get_original_name(ast);
+        match node.get_token(ast) {
+            closure_rhino::token::Token::NAME => {
+                if let Some(parent) = node.get_parent(ast)
+                    && parent.is_function(ast)
+                    && parent.get_first_child(ast) == Some(node)
+                {
+                    return parent.get_original_name_ref(ast);
                 }
+                None
             }
+            closure_rhino::token::Token::MEMBER_FUNCTION_DEF => node
+                .get_first_child(ast)
+                .unwrap()
+                .get_original_name_ref(ast),
+            _ => None,
         }
-        if node.is_member_function_def(ast) {
-            return node.get_first_child(ast).unwrap().get_original_name(ast);
+    }
+    /// Rust-only (performance divergence): fallback original-name key for `NAME` (enclosing
+    /// `FUNCTION` name) and `MEMBER_FUNCTION_DEF` when `node`'s own `original_name` is absent.
+    #[inline]
+    fn get_fallback_original_name_key(
+        ast: &Ast,
+        node: NodeId,
+    ) -> Option<closure_rhino::node::OriginalNameRef<'_>> {
+        match node.get_token(ast) {
+            closure_rhino::token::Token::NAME => {
+                if let Some(parent) = node.get_parent(ast)
+                    && parent.is_function(ast)
+                    && parent.get_first_child(ast) == Some(node)
+                {
+                    return parent.get_original_name_key(ast);
+                }
+                None
+            }
+            closure_rhino::token::Token::MEMBER_FUNCTION_DEF => node
+                .get_first_child(ast)
+                .unwrap()
+                .get_original_name_key(ast),
+            _ => None,
         }
-        None
     }
     /// @param sourceFile The source file location to fixup.
     /// @return a remapped source file.
@@ -634,6 +735,7 @@ impl SourceMap {
         }
         self.source_location_fixup_cache.clear();
         self.last_source_file_name = None;
+        self.last_source_has_no_input_map = false;
     }
     // port: SourceMap#setStartingPosition
     pub fn set_starting_position(&mut self, offset_line: i32, offset_index: i32) {
@@ -688,10 +790,12 @@ impl SourceMap {
     ) {
         self.prefix_mappings = source_map_location_mappings.into();
         self.last_source_file_name = None;
+        self.last_source_has_no_input_map = false;
     }
     // port: SourceMap#setSourceFileMapping
     pub fn set_source_file_mapping(&mut self, mapping: Option<Box<dyn SourceFileMapping + Send>>) {
         self.mapping = mapping;
         self.mapping_cache = Default::default();
+        self.last_source_has_no_input_map = false;
     }
 }

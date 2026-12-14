@@ -267,7 +267,18 @@ pub(crate) struct InlineVarsEnvKey {
 }
 
 impl InlineVarsEnvKey {
-    fn matches(&self, other: &Self) -> bool {
+    /// Rust-only (performance divergence): whether mode (`CONSTANTS_ONLY` vs `ALL|LOCALS_ONLY`),
+    /// `goog.weakUsage` presence, and normalization state still match. Changing these requires a
+    /// full cache clear; changing only side-effect analyzer settings (`assume_getters_are_pure`,
+    /// `has_reg_exp_global_references`, `accessor_summary`) only invalidates `screened_kind == 0`
+    /// entries that actually consulted `canMoveModerately`.
+    fn structural_matches(&self, other: &Self) -> bool {
+        self.mode_tag == other.mode_tag
+            && self.has_goog_weak_usage == other.has_goog_weak_usage
+            && self.is_normalized == other.is_normalized
+    }
+
+    fn side_effect_matches(&self, other: &Self) -> bool {
         let accessor_same = match (&self.accessor_summary, &other.accessor_summary) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
             (None, None) => true,
@@ -276,12 +287,9 @@ impl InlineVarsEnvKey {
         // Rust-only (performance divergence): `AstAnalyzer` that assumes getters are pure never
         // reads the accessor summary (`AstAnalyzer::get_property_kind`), which changes between
         // the runs of the pass (`GatherGetterAndSetterProperties`).
-        self.mode_tag == other.mode_tag
-            && self.assume_getters_are_pure == other.assume_getters_are_pure
+        self.assume_getters_are_pure == other.assume_getters_are_pure
             && self.has_reg_exp_global_references == other.has_reg_exp_global_references
             && (self.assume_getters_are_pure || accessor_same)
-            && self.has_goog_weak_usage == other.has_goog_weak_usage
-            && self.is_normalized == other.is_normalized
     }
 }
 
@@ -326,8 +334,19 @@ pub(crate) struct InlineVarsCleanCache {
 
 impl InlineVarsCleanCache {
     fn sync_environment(&mut self, key: InlineVarsEnvKey) {
-        if !self.env.as_ref().is_some_and(|prev| prev.matches(&key)) {
-            self.clear();
+        match &self.env {
+            Some(prev) if prev.structural_matches(&key) => {
+                if !prev.side_effect_matches(&key) {
+                    // Rust-only (performance divergence): retain flag-insensitive clean subtrees
+                    // (`screened_kind == 1 | 2`) across `accessor_summary` / `RegExp` updates so
+                    // `GatherGetterAndSetterProperties` does not force re-screening 50K+ functions.
+                    self.clean_leaves.clear();
+                    self.clean_locals_only_global_fns.clear();
+                    self.motion_memos.clear();
+                    self.clean_subtrees.evict_flag_sensitive();
+                }
+            }
+            _ => self.clear(),
         }
         self.env = Some(key);
     }
@@ -381,15 +400,18 @@ impl CompilerPass for InlineVariables {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
         let mode = self.mode;
-        let mode_tag = match mode {
-            Mode::CONSTANTS_ONLY => 0,
-            Mode::LOCALS_ONLY => 1,
-            Mode::ALL => 2,
+        let expert_mode_idx = match mode {
+            Mode::CONSTANTS_ONLY => 0usize,
+            Mode::LOCALS_ONLY => 1usize,
+            Mode::ALL => 2usize,
         };
+        // `LOCALS_ONLY` and `ALL` behave identically inside every function (every binding declared
+        // inside a function is local), so they share clean-subtree cache entries.
+        let subtree_mode_tag = u8::from(mode != Mode::CONSTANTS_ONLY);
         let use_cache = *INLINE_VARS_CACHE_ENABLED;
         if use_cache {
             let env = InlineVarsEnvKey {
-                mode_tag,
+                mode_tag: subtree_mode_tag,
                 assume_getters_are_pure: compiler
                     .get_options_opt()
                     .is_some_and(|o| o.get_assume_getters_are_pure()),
@@ -414,7 +436,7 @@ impl CompilerPass for InlineVariables {
                 // bundles needed per node outside the externs.
                 // Otherwise an eighth more than the last run (a run that needs a few more would
                 // copy the full arena once).
-                compiler.inline_vars_clean_cache.expert_counts[mode_tag as usize]
+                compiler.inline_vars_clean_cache.expert_counts[expert_mode_idx]
                     .map_or_else(|| compiler.estimated_program_nodes() / 24, |n| n + n / 8),
             ),
             &mut scope_creator,
@@ -426,7 +448,7 @@ impl CompilerPass for InlineVariables {
         callback.reuse_reference_sites();
         callback.skip_externs_when_unread();
         CompilerPass::process(&mut callback, compiler, externs, root);
-        compiler.inline_vars_clean_cache.expert_counts[mode_tag as usize] =
+        compiler.inline_vars_clean_cache.expert_counts[expert_mode_idx] =
             Some(callback.into_behavior().experts.len());
     }
 }
@@ -606,6 +628,15 @@ struct InliningBehavior {
     /// Rust-only (verify mode): outer variables classified as read-saturated in skipped clean
     /// subtrees when `CLOSURE_RS_INLINE_VARS_SKIP_EXTERN=verify`.
     verify_read_saturated: LookupSet<VarId>,
+    /// Rust-only (performance divergence): per-spelling memo of
+    /// `(is_property_rename_function, is_exported_local, is_exported_global)` for `Token::NAME`
+    /// variables during one pass, avoiding repeated virtual `CodingConvention` calls and
+    /// `JsString` cloning in `create_var_expert` (only used when `export_tests_are_pure` or
+    /// for `is_property_rename_function`).
+    name_convention_cache: LookupMap<JsString, u8>,
+    /// Rust-only (performance divergence): local `(decl_node, is_constant)` pairs observed during
+    /// the current `do_inlines_for_scope`, read by `ReferenceCollector::after_scope_exit_report`.
+    checked_decls_scratch: Vec<(NodeId, bool)>,
 }
 
 impl Behavior for InliningBehavior {
@@ -665,6 +696,14 @@ impl Behavior for InliningBehavior {
 
     fn take_scope_exit_report(&mut self) -> ScopeExitReport {
         std::mem::take(&mut self.exit_report)
+    }
+
+    fn scope_exit_checked_decls(&self) -> &[(NodeId, bool)] {
+        &self.checked_decls_scratch
+    }
+
+    fn var_acceptance_is_invariant(&self) -> bool {
+        true
     }
 
     // Rust-only (performance divergence): `leaf_screen` decides as `do_inlines_for_scope` does in
@@ -791,6 +830,8 @@ impl InliningBehavior {
             prune_frames_scratch: Vec::new(),
             prune_out_scratch: Vec::new(),
             verify_read_saturated: LookupSet::default(),
+            name_convention_cache: LookupMap::default(),
+            checked_decls_scratch: Vec::new(),
         }
     }
 
@@ -802,11 +843,15 @@ impl InliningBehavior {
     #[inline]
     fn should_skip_extern_or_exported(&self, compiler: &AbstractCompiler, var: VarId) -> bool {
         let data = var.var_data(compiler);
-        if data.name == "arguments" && data.scope.is_some_and(|s| s.is_function_scope(compiler)) {
-            return false;
-        }
-        if data.input.as_ref().is_none_or(|input| input.is_extern()) {
-            return true;
+        match &data.input {
+            None => {
+                // Only implicit `arguments` inside a function scope has `input: None` and must
+                // still be collected so `vars_in_this_scope_may_be_modified_using_arguments` sees it.
+                return !(data.name == "arguments"
+                    && data.scope.is_some_and(|s| s.is_function_scope(compiler)));
+            }
+            Some(input) if input.is_extern() => return true,
+            Some(_) => {}
         }
         self.export_tests_are_pure
             && compiler
@@ -920,8 +965,10 @@ impl InliningBehavior {
         // so we can clear this map.
         self.current_scope_handled_var_analyses_map.clear();
         self.current_scope_did_inline = false;
+        self.checked_decls_scratch.clear();
         let scope = t.get_scope();
         let compiler = t.get_compiler();
+        let track_checked_decls = self.use_cache && !scope.is_global(compiler);
         let track_clean_leaves =
             self.use_cache && !crate::reference_collector::clean_subtrees_enabled();
         let is_body_scope = track_clean_leaves && scope.is_function_block_scope(compiler);
@@ -980,6 +1027,21 @@ impl InliningBehavior {
         self.current_scope_handled_var_analyses_map
             .reserve(vars.len());
         for &v in &vars {
+            if track_checked_decls
+                && !self.exit_report.flag_sensitive
+                && let Some(name_node) = v.get_node(compiler)
+                && !name_node
+                    .get_parent(compiler)
+                    .is_some_and(|p| p.is_param_list(compiler))
+            {
+                if self.checked_decls_scratch.len() < 64 {
+                    self.checked_decls_scratch
+                        .push((name_node, v.is_declared_or_inferred_const(compiler)));
+                } else {
+                    self.exit_report.flag_sensitive = true;
+                    self.checked_decls_scratch.clear();
+                }
+            }
             let reference_info = reference_map.shared_references(v);
             if !nested_outer_dep
                 && let Some(fn_scope) = nested_fn_scope
@@ -1338,20 +1400,54 @@ impl InliningBehavior {
             return VarExpert::NoInlineSelfOrAliases;
         }
 
-        if compiler.get_coding_convention().is_exported(
-            &v.get_name(compiler),
-            /* local= */ v.is_local(compiler),
-        ) {
+        let is_local = v.is_local(compiler);
+        let name_node = check_not_null!(v.get_name_node(compiler));
+        // Rust-only (performance divergence): memoize `is_exported` (when pure) and
+        // `is_property_rename_function` per unique `Token::NAME` spelling to avoid per-var
+        // `JsString` clones and virtual `CodingConvention` dispatch across ~100k local vars.
+        let (is_exported, is_prop_rename) = if name_node.is_name(compiler) {
+            let spelling = &v.var_data(compiler).name;
+            if let Some(&bits) = self.name_convention_cache.get(spelling) {
+                let exported = if self.export_tests_are_pure {
+                    (bits & if is_local { 2 } else { 4 }) != 0
+                } else {
+                    compiler
+                        .get_coding_convention()
+                        .is_exported(spelling, is_local)
+                };
+                (exported, (bits & 1) != 0)
+            } else {
+                let cc = compiler.get_coding_convention();
+                let prop_rename = cc.is_property_rename_function(compiler, name_node);
+                let (exported, bits) = if self.export_tests_are_pure {
+                    let exp_local = cc.is_exported(spelling, true);
+                    let exp_global = cc.is_exported(spelling, false);
+                    let b = u8::from(prop_rename)
+                        | (u8::from(exp_local) << 1)
+                        | (u8::from(exp_global) << 2);
+                    (if is_local { exp_local } else { exp_global }, b)
+                } else {
+                    (cc.is_exported(spelling, is_local), u8::from(prop_rename))
+                };
+                self.name_convention_cache.insert(spelling.clone(), bits);
+                (exported, prop_rename)
+            }
+        } else {
+            let cc = compiler.get_coding_convention();
+            (
+                cc.is_exported(&v.var_data(compiler).name, is_local),
+                cc.is_property_rename_function(compiler, name_node),
+            )
+        };
+
+        if is_exported {
             // If the variable is exported, it might be assigned a new value by code we cannot
             // see, so aliases to it are creating snapshots of its state.
             // We cannot inline this variable or its aliases.
             return VarExpert::NoInlineSelfOrAliases;
         }
 
-        if compiler
-            .get_coding_convention()
-            .is_property_rename_function(compiler, check_not_null!(v.get_name_node(compiler)))
-        {
+        if is_prop_rename {
             // It's not terribly likely that anything creates an alias of our special property
             // rename function, but its value never changes, so it should be safe to inline
             // aliases to it.
@@ -1524,6 +1620,7 @@ impl InliningBehavior {
         initialization: &Reference,
         reference: &Reference,
         init_value: Option<NodeId>,
+        flag_sensitive: &mut bool,
     ) -> bool {
         // If the value is read more than once, skip it.
         // VAR declarations and EXPR_RESULT don't need the value, but other
@@ -1596,8 +1693,11 @@ impl InliningBehavior {
             return false;
         }
 
-        Self::can_move_aggressively(compiler, init_value)
-            || Self::can_move_moderately(compiler, initialization, reference)
+        if Self::can_move_aggressively(compiler, init_value) {
+            return true;
+        }
+        *flag_sensitive = true;
+        Self::can_move_moderately(compiler, initialization, reference)
     }
 
     /// If the value is a literal, we can cross more boundaries to inline it.
@@ -1866,6 +1966,9 @@ struct StandardVarExpert {
     /// Rust-only (performance divergence): the depth of the scope declaring the variable the
     /// initial value names (0: none), when an analysis since the last report looked it up.
     alias_read_depth: Option<i32>,
+    /// Rust-only (performance divergence): whether this expert consulted `canMoveModerately`
+    /// (`SIDE_EFFECT_FLAGS`, `accessor_summary`) or observed `@noinline` (`JSDOC_INFO`).
+    flag_sensitive: bool,
 }
 
 impl StandardVarExpert {
@@ -1890,14 +1993,18 @@ impl StandardVarExpert {
             mode,
             index,
             alias_read_depth: None,
+            flag_sensitive: false,
         }
     }
 
-    /// Rust-only (performance divergence): adds the variable lookup of the last analyses to
-    /// `report` (`Behavior::take_scope_exit_report`).
+    /// Rust-only (performance divergence): adds the variable lookup and flag sensitivity of the
+    /// last analyses to `report` (`Behavior::take_scope_exit_report`).
     fn report_alias_lookup(&mut self, report: &mut ScopeExitReport) {
         if let Some(depth) = self.alias_read_depth.take() {
             report.read_depth = Some(report.read_depth.map_or(depth, |d| d.min(depth)));
+        }
+        if self.flag_sensitive {
+            report.flag_sensitive = true;
         }
     }
 
@@ -2059,7 +2166,11 @@ impl StandardVarExpert {
             // An alias still checks assignment and use of arguments on demand.
             return self.get_negative_inline_var_analysis();
         }
-        if has_no_inline_annotation(compiler, self.v) || self.is_referenced_weakly(compiler) {
+        if has_no_inline_annotation(compiler, self.v) {
+            self.flag_sensitive = true;
+            return self.get_negative_inline_var_analysis();
+        }
+        if self.is_referenced_weakly(compiler) {
             return self.get_negative_inline_var_analysis();
         }
         let initialization = self.get_initialization(compiler);
@@ -2121,10 +2232,14 @@ impl StandardVarExpert {
                     inliner: Inliner::Undefined,
                 };
             }
-            if self.is_well_defined(compiler)
-                && (initial_value_analysis.is_immutable_value(compiler)
-                    || (check_not_null!(init_value).is_this(compiler)
-                        && !self.reference_info.is_this_rebound(compiler)))
+            // Rust-only (performance divergence): check the O(1) immutable/`this` value
+            // predicate before walking all references in `is_well_defined` (which is pure and
+            // only needed when the value is immutable or `this`).
+            let is_immutable = initial_value_analysis.is_immutable_value(compiler);
+            let is_this = !is_immutable && init_value.is_some_and(|v| v.is_this(compiler));
+            if (is_immutable || is_this)
+                && self.is_well_defined(compiler)
+                && (is_immutable || !self.reference_info.is_this_rebound(compiler))
             {
                 // if the variable is referenced more than once, we can only
                 // inline it if it's immutable and never defined before referenced.
@@ -2148,13 +2263,17 @@ impl StandardVarExpert {
                 // heuristics.
                 let single_read_reference = first_read_ref_index;
                 let initialization = check_not_null!(initialization);
-                if InliningBehavior::can_inline(
+                let mut flag_sensitive = self.flag_sensitive;
+                let can_inline = InliningBehavior::can_inline(
                     compiler,
                     self.reference(self.declaration),
                     self.reference(initialization),
                     self.reference(single_read_reference),
                     init_value,
-                ) {
+                    &mut flag_sensitive,
+                );
+                self.flag_sensitive = flag_sensitive;
+                if can_inline {
                     // A custom inline method is needed for this case.
                     return InlineVarAnalysis::Positive {
                         expert: self.index,

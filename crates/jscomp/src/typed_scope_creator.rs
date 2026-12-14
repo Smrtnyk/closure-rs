@@ -320,9 +320,10 @@ pub struct TypedScopeCreator {
     // Includes both simple and qualified names.
     escaped_var_names: LookupSet<Simple>,
     // Count of how many times each variable is assigned, for marking effectively final.
-    // (Java HashMultiset: element -> count; only add, count and remove are used;
-    // `typed_externs::input_digest` iterates it.)
-    assigned_var_names: IndexMap<Simple, i32>,
+    // Rust-only (performance divergence): `LookupMap` instead of `IndexMap` avoids indirection
+    // and swap-back rehashing on removal in `AbstractScopeBuilder::declare`; `typed_externs::
+    // input_digest` sorts its entries deterministically.
+    assigned_var_names: LookupMap<Simple, i32>,
 
     // For convenience
     unknown_type: TypeId,
@@ -396,7 +397,7 @@ impl TypedScopeCreator {
             reserved_names_for_scope: LookupMap::default(),
             functions_with_non_empty_returns: LookupSet::default(),
             escaped_var_names: LookupSet::default(),
-            assigned_var_names: IndexMap::<_, _>::default(),
+            assigned_var_names: LookupMap::default(),
             unknown_type,
             weak_imports: Vec::new(),
             unresolved_nodes: Vec::new(),
@@ -568,36 +569,27 @@ impl TypedScopeCreator {
             // is shadowed.
             // Java HashMap#remove; the map is never iterated, so the O(1) swap_remove keeps
             // the output (shift_remove is O(n) per call).
-            let mut reserved_names = match self.reserved_names_for_scope.remove(&root) {
-                Some(names) if !names.is_empty() => {
-                    let mut set =
-                        IndexSet::with_capacity_and_hasher(names.len(), Default::default());
-                    set.extend(names);
-                    set
-                }
-                _ => IndexSet::default(),
-            };
-            if module.is_some() && module.as_ref().unwrap().metadata().is_goog_module() {
-                // TypedScopeCreator treats default export assignments, like `exports = class {};`,
-                // as declarations. However, the untyped scope only contains an implicit slot for
-                // `exports`.
-                reserved_names.insert(JsString::from("exports"));
-            } else if root.is_function(compiler)
+            let add_exports =
+                module.is_some() && module.as_ref().unwrap().metadata().is_goog_module();
+            let remove_exports = !add_exports
+                && root.is_function(compiler)
                 && NodeUtil::is_bundled_goog_module_call(
                     compiler,
                     root.get_parent(compiler).expect("NullPointerException"),
-                )
-            {
-                // Pretend that 'exports' is declared in the block of goog.loadModule
-                // functions, not the function scope. See the above comment for why.
-                reserved_names.shift_remove(&JsString::from("exports"));
-            }
+                );
+            let reserved_names = match self.reserved_names_for_scope.remove(&root) {
+                Some(names) if !names.is_empty() || add_exports => {
+                    ReservedNames::from_vec(names, add_exports, remove_exports)
+                }
+                _ if add_exports => ReservedNames::from_vec(Vec::new(), true, false),
+                _ => ReservedNames::Empty,
+            };
 
             new_scope = TypedScope::new_child(
                 compiler,
                 typed_parent.unwrap(),
                 root,
-                ReservedNames::new(reserved_names),
+                reserved_names,
                 module.clone(),
             );
             // Rust-only (performance divergence): an empty non-synthetic BLOCK outside a module
@@ -956,6 +948,7 @@ impl TypedScopeCreator {
         // free up memory. we no longer need this state now that all scopes have been visited
         self.clear_common_state();
         self.stage = Stage::FROZEN;
+        crate::typed_scope::TypedScopeArena::write(compiler).freeze_non_empty_parents();
 
         // we must keep the 'memoized' set of TypedScopes around, since later passes will use it.
     }
@@ -965,7 +958,7 @@ impl TypedScopeCreator {
         self.reserved_names_for_scope = LookupMap::default();
         self.functions_with_non_empty_returns = LookupSet::default();
         self.escaped_var_names = LookupSet::default();
-        self.assigned_var_names = IndexMap::<_, _>::default();
+        self.assigned_var_names = LookupMap::default();
         self.weak_imports = Vec::new();
         self.unresolved_nodes = Vec::new();
         self.undeclared_names_for_closure = LookupSet::default();
@@ -1043,6 +1036,10 @@ struct AbstractScopeBuilder<'a> {
     /// The InputId of the current node.
     input_id: Option<Arc<InputId>>,
 
+    /// Rust-only (performance divergence): cached `CompilerInput` matching `input_id` so
+    /// `get_compiler_input` avoids an `IndexMap<InputId, CompilerInput>` lookup per variable.
+    cached_input: Option<CompilerInput>,
+
     /// Some actions need to be deferred, such as analyzing object literals with lends
     /// annotations, or resolving type-less stubs. These actions are added to this map, keyed by
     /// the node that should be waited for before running.
@@ -1075,6 +1072,7 @@ impl<'a> AbstractScopeBuilder<'a> {
                 .expect("NullPointerException"),
             has_source_name: false,
             input_id: None,
+            cached_input: None,
             deferred_actions: Vec::new(),
             deferred_statements: IndexSet::default(),
             bundled_declarations: None,
@@ -1084,8 +1082,8 @@ impl<'a> AbstractScopeBuilder<'a> {
 
     /// Returns the current compiler input.
     // port: TypedScopeCreator.AbstractScopeBuilder#getCompilerInput
-    fn get_compiler_input(&self, compiler: &AbstractCompiler) -> Option<CompilerInput> {
-        compiler.get_input(self.input_id.as_deref()?).cloned()
+    fn get_compiler_input(&self, _compiler: &AbstractCompiler) -> Option<CompilerInput> {
+        self.cached_input.clone()
     }
 
     // port: TypedScopeCreator.AbstractScopeBuilder#getModule
@@ -1110,6 +1108,10 @@ impl<'a> AbstractScopeBuilder<'a> {
         {
             self.input_id = NodeUtil::get_input_id(compiler, root);
             check_not_null!(self.input_id.as_ref());
+            self.cached_input = self
+                .input_id
+                .as_deref()
+                .and_then(|id| compiler.get_input(id).cloned());
             self.has_source_name = NodeUtil::get_source_file_ref(compiler, Some(root)).is_some();
             self.handle_function_inputs(compiler);
             return;
@@ -3040,6 +3042,10 @@ impl Callback for AbstractScopeBuilder<'_> {
         // script or starting at a scope within it. Descendant callbacks share that input.
         if parent.is_none() || n.is_script(t) {
             self.input_id = t.get_input_id();
+            self.cached_input = self
+                .input_id
+                .as_deref()
+                .and_then(|id| t.get_compiler().get_input(id).cloned());
         }
 
         let compiler = t.get_compiler();
@@ -5780,7 +5786,7 @@ impl SlotDefiner {
             "declaration node must be an lvalue or goog.provide call, found %s",
             declaration_node.to_string(compiler)
         );
-        let variable_name = check_not_null!(self.variable_name.clone(), "variableName not set");
+        let variable_name = check_not_null!(self.variable_name, "variableName not set");
         check_state!(
             self.allow_later_type_inference || self.type_.is_some(),
             "null type but inference not allowed"
@@ -5806,7 +5812,7 @@ impl SlotDefiner {
         // We may be able to get by with checking a "declared" function's source for jsdoc.
         if scope_to_declare_in != builder.current_hoist_scope
             && scope_to_declare_in.is_global(compiler)
-            && scope_to_declare_in.has_own_slot(compiler, variable_name.clone())
+            && scope_to_declare_in.has_own_slot(compiler, &variable_name)
             && !self.for_goog_provided_name
         {
             scope_to_declare_in = builder.current_hoist_scope;
@@ -5817,8 +5823,8 @@ impl SlotDefiner {
 
         // declared in closest scope?
         let input = builder.get_compiler_input(compiler);
-        if !scope_to_declare_in.can_declare(compiler, variable_name.clone()) {
-            let old_var = scope_to_declare_in.get_var(compiler, variable_name.clone());
+        if !scope_to_declare_in.can_declare(compiler, &variable_name) {
+            let old_var = scope_to_declare_in.get_var(compiler, &variable_name);
             let validator = builder.creator.validator.clone();
             // Java's sourceName parameter is unused by the method body.
             validator.expect_undeclared_variable(
@@ -5956,27 +5962,23 @@ impl AbstractScopeBuilder<'_> {
     ) -> TypedVar {
         let var = scope.declare(compiler, name.clone(), n, type_, input, inferred);
         let scoped_name = <dyn ScopedName>::of(name, Some(scope.get_root_node(compiler)));
-        if self.creator.escaped_var_names.contains(&scoped_name) {
+        if !self.creator.escaped_var_names.is_empty()
+            && self.creator.escaped_var_names.contains(&scoped_name)
+        {
             var.mark_escaped(compiler);
         }
-        if self
-            .creator
-            .assigned_var_names
-            .get(&scoped_name)
-            .copied()
-            .unwrap_or(0)
-            == 1
-        {
-            var.mark_assigned_exactly_once(compiler);
-        }
-        // assignedVarNames.remove(scopedName): Multiset#remove removes one occurrence.
-        if let Some(count) = self.creator.assigned_var_names.get_mut(&scoped_name) {
-            *count -= 1;
-            if *count == 0 {
-                // Never iterated: O(1) swap_remove instead of Java-order shift_remove.
-                self.creator.assigned_var_names.swap_remove(&scoped_name);
+        // Rust-only (performance divergence): single flat `LookupMap::remove` probe handles the
+        // common absent and `count == 1` cases without extra lookups or `IndexMap` swap-back
+        // rehashing (equivalent to Java's `count == 1` + `HashMultiset#remove`).
+        if let Some(count) = self.creator.assigned_var_names.remove(&scoped_name) {
+            if count == 1 {
+                var.mark_assigned_exactly_once(compiler);
+            } else if count > 1 {
+                self.creator
+                    .assigned_var_names
+                    .insert(scoped_name, count - 1);
             }
-        } // free up memory
+        }
         var
     }
 
@@ -6170,13 +6172,19 @@ impl ScopedCallback for FirstOrderFunctionAnalyzer<'_> {
     fn enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
         let scope = t.get_scope();
         let compiler = t.get_compiler();
+        if scope.get_var_count(compiler) == 0 {
+            return;
+        }
         let root = scope.get_root_node(compiler);
-        for symbol in scope.get_var_iterable(compiler) {
-            self.creator
-                .reserved_names_for_scope
-                .entry(root)
-                .or_default()
-                .push(symbol.get_name(compiler));
+        let vars = scope.get_var_iterable(compiler);
+        let entry = self
+            .creator
+            .reserved_names_for_scope
+            .entry(root)
+            .or_default();
+        entry.reserve(vars.len());
+        for symbol in vars {
+            entry.push(symbol.get_name(compiler));
         }
     }
 
@@ -6208,10 +6216,11 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
     }
 
     // port: TypedScopeCreator.FirstOrderFunctionAnalyzer#visit
-    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
+    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        let token = n.get_token(t);
         // Rust-only (performance divergence): see `js_enum_statements`. Every scope on the stack
         // exists (`enter_scope` asked for the current one), so asking for it has no effect.
-        if self.in_js && IdentifyEnumsAndTypedefsAsNonNullable::visits(n.get_token(t)) {
+        if self.in_js && IdentifyEnumsAndTypedefsAsNonNullable::visits(token) {
             let scope = t.get_scope();
             self.js_enum_statements.push((n, scope));
         }
@@ -6240,63 +6249,76 @@ impl Callback for FirstOrderFunctionAnalyzer<'_> {
             None => panic!("NullPointerException"),
         };
 
-        // Record function with returns or arrow functions without bodies
-        if (n.is_return(t) && n.has_children(t))
-            || NodeUtil::is_blockless_arrow_function_result(t, n)
-        {
+        // Record function with returns or arrow functions without bodies.
+        // Rust-only (performance divergence): inline the parent-is-FUNCTION check before calling
+        // `is_blockless_arrow_function_result`, and dispatch on `token` once.
+        let is_non_empty_return = (token == Token::RETURN && n.has_children(t))
+            || (parent.is_some_and(|p| p.is_function(t))
+                && NodeUtil::is_blockless_arrow_function_result(t, n));
+        if is_non_empty_return {
             let root = container_scope(t).get_root_node(t.get_compiler());
             self.creator.functions_with_non_empty_returns.insert(root);
         }
 
         // Be careful of bleeding functions, which create variables
         // in the inner scope, not the scope where the name appears.
-        if n.is_name(t) && NodeUtil::is_l_value(t, n) && !NodeUtil::is_bleeding_function_name(t, n)
-        {
-            let name = n.get_string(t);
-            let scope = t.get_scope();
-            let compiler = t.get_compiler();
-            let var = scope.get_var(compiler, name.clone());
-            // TODO(sdh): consider checking hasSameHoistScope instead of container scope here and
-            // below. This will detect function(a) { a.foo = bar } as an escaped qualified name,
-            // which seems like the right thing to do (but could possibly break things?)
-            // Doing so will allow removing the warning on TypeCheckTest#testIssue1024b.
-            if let Some(var) = var {
-                let owner_scope = var.get_scope(compiler);
-                if owner_scope.is_local(compiler) {
-                    let scoped_name =
-                        <dyn ScopedName>::of(name, Some(owner_scope.get_root_node(compiler)));
-                    *self
-                        .creator
-                        .assigned_var_names
-                        .entry(scoped_name.clone())
-                        .or_insert(0) += 1;
-                    let container_scope = container_scope(t);
+        match token {
+            Token::NAME => {
+                if NodeUtil::is_l_value(t, n) && !NodeUtil::is_bleeding_function_name(t, n) {
+                    let name = n.get_string(t);
+                    let scope = t.get_scope();
                     let compiler = t.get_compiler();
-                    if !container_scope.has_same_container_scope(compiler, owner_scope) {
-                        self.creator.escaped_var_names.insert(scoped_name);
+                    let var = scope.get_var(compiler, &name);
+                    // TODO(sdh): consider checking hasSameHoistScope instead of container scope here and
+                    // below. This will detect function(a) { a.foo = bar } as an escaped qualified name,
+                    // which seems like the right thing to do (but could possibly break things?)
+                    // Doing so will allow removing the warning on TypeCheckTest#testIssue1024b.
+                    if let Some(var) = var {
+                        let owner_scope = var.get_scope(compiler);
+                        if owner_scope.is_local(compiler) {
+                            let owner_root = owner_scope.get_root_node(compiler);
+                            let container_scope = container_scope(t);
+                            let compiler = t.get_compiler();
+                            let escaped =
+                                !container_scope.has_same_container_scope(compiler, owner_scope);
+                            let scoped_name = <dyn ScopedName>::of(name, Some(owner_root));
+                            if escaped {
+                                self.creator.escaped_var_names.insert(scoped_name.clone());
+                            }
+                            *self
+                                .creator
+                                .assigned_var_names
+                                .entry(scoped_name)
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
             }
-        } else if n.is_get_prop(t) && n.is_unscoped_qualified_name(t) && NodeUtil::is_l_value(t, n)
-        {
-            let name = NodeUtil::get_root_of_qualified_name(t, n).get_string(t);
-            let scope = t.get_scope();
-            let compiler = t.get_compiler();
-            let var = scope.get_var(compiler, name);
-            if let Some(var) = var {
-                let owner_scope = var.get_scope(compiler);
-                if owner_scope.is_local(compiler) && {
-                    let container_scope = container_scope(t);
-                    !container_scope.has_same_container_scope(t.get_compiler(), owner_scope)
-                } {
+            Token::GETPROP => {
+                // Rust-only (performance divergence): check cheap `is_l_value` before walking the
+                // `GETPROP` spine in `is_unscoped_qualified_name`.
+                if NodeUtil::is_l_value(t, n) && n.is_unscoped_qualified_name(t) {
+                    let name = NodeUtil::get_root_of_qualified_name(t, n).get_string(t);
+                    let scope = t.get_scope();
                     let compiler = t.get_compiler();
-                    self.creator.escaped_var_names.insert(<dyn ScopedName>::of(
-                        n.get_qualified_name(compiler)
-                            .expect("NullPointerException"),
-                        Some(owner_scope.get_root_node(compiler)),
-                    ));
+                    let var = scope.get_var(compiler, &name);
+                    if let Some(var) = var {
+                        let owner_scope = var.get_scope(compiler);
+                        if owner_scope.is_local(compiler) && {
+                            let container_scope = container_scope(t);
+                            !container_scope.has_same_container_scope(t.get_compiler(), owner_scope)
+                        } {
+                            let compiler = t.get_compiler();
+                            self.creator.escaped_var_names.insert(<dyn ScopedName>::of(
+                                n.get_qualified_name(compiler)
+                                    .expect("NullPointerException"),
+                                Some(owner_scope.get_root_node(compiler)),
+                            ));
+                        }
+                    }
                 }
             }
+            _ => {}
         }
     }
 

@@ -63,6 +63,86 @@ const DYNAMIC_CALLEE_BIT: u16 = u16::MAX;
 const IIFE_SPLIT_MIN_CHARS: usize = 16_000;
 const IIFE_SPLIT_TOTAL_MIN_CHARS: usize = 200_000;
 const IIFE_SPLIT_MAX_DEPTH: u8 = 4;
+const ISM_CHUNK_STMTS: usize = 48;
+const ISM_CHUNK_CHARS: usize = 24_000;
+
+/// Rust-only (performance divergence): 32K-bit (4 KB, L1-resident) 2-hash Bloom filter over
+/// `extern_properties` (~10K browser extern properties), rejecting >93% of user properties in 2
+/// cycles without probing the large `IndexSet<JsString>`.
+/// Rust-only (performance divergence): exact `interned_pool_id` bitset plus L1 Bloom fallback
+/// over `extern_properties` (~10K browser extern properties), resolving both extern hits and
+/// non-extern misses in a single bit test without probing the large `IndexSet<JsString>`.
+struct ExternPropFilter {
+    bloom: [u64; 512],
+    pool_bits: Vec<u64>,
+    has_non_interned: bool,
+}
+
+impl ExternPropFilter {
+    fn build(extern_properties: &IndexSet<JsString>) -> Self {
+        let mut bloom = [0u64; 512];
+        let mut pool_bits: Vec<u64> = Vec::new();
+        let mut has_non_interned = false;
+        for name in extern_properties {
+            let (i1, m1, i2, m2) = extern_bloom_bits(name);
+            bloom[i1] |= m1;
+            bloom[i2] |= m2;
+            if let Some(pid) = name.interned_pool_id() {
+                let word = (pid >> 6) as usize;
+                if word >= pool_bits.len() {
+                    pool_bits.resize(word + 1, 0);
+                }
+                pool_bits[word] |= 1u64 << (pid & 63);
+            } else {
+                has_non_interned = true;
+            }
+        }
+        Self {
+            bloom,
+            pool_bits,
+            has_non_interned,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, extern_properties: &IndexSet<JsString>, name: &JsString) -> bool {
+        if let Some(pid) = name.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.pool_bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return true;
+            }
+            if !self.has_non_interned {
+                return false;
+            }
+        }
+        extern_bloom_may_contain(&self.bloom, name) && extern_properties.contains(name)
+    }
+}
+
+#[inline]
+fn prototype_js() -> &'static JsString {
+    static PROTO: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    PROTO.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("prototype"))
+}
+
+#[inline]
+fn extern_bloom_bits(name: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = name.hash_code() as u32;
+    let h2 = h1.wrapping_mul(0x9E37_79B1) ^ (h1 >> 16);
+    let idx1 = ((h1 >> 6) & 511) as usize;
+    let mask1 = 1u64 << (h1 & 63);
+    let idx2 = ((h2 >> 6) & 511) as usize;
+    let mask2 = 1u64 << (h2 & 63);
+    (idx1, mask1, idx2, mask2)
+}
+
+#[inline]
+fn extern_bloom_may_contain(bloom: &[u64; 512], name: &JsString) -> bool {
+    let (i1, m1, i2, m2) = extern_bloom_bits(name);
+    (bloom[i1] & m1) != 0 && (bloom[i2] & m2) != 0
+}
 
 #[inline]
 fn name_bloom_bit(name: &JsString) -> u16 {
@@ -270,10 +350,11 @@ fn may_ever_be_inlineable_fn(ast: &Ast, fn_node: NodeId) -> bool {
 struct UnitSignatures {
     /// The unit's parent when it was walked.
     parent: Option<NodeId>,
-    /// The unit, optional enclosing `ASSIGN` for a split LHS, and every function in the unit,
-    /// with the change stamp of each (`SyntacticScopeCache::cached_subtree_stamp`): a change
-    /// anywhere in the unit advances one of them.
-    stamps: Vec<(NodeId, u32)>,
+    /// Extra statement nodes in a chunked unit beyond `nodes[0]`, verified on cache hit.
+    extra_nodes: Option<Box<[NodeId]>>,
+    /// Deep change stamps (`SyntacticScopeCache::recorded_deep_stamp`) of every root node in the
+    /// unit plus optional enclosing `ASSIGN` for a split LHS.
+    stamps: Box<[(NodeId, crate::syntactic_scope_cache::DeepFunctionStamp)]>,
     /// Deduplicated non-inlineable property names (excluding `extern_properties`) with their
     /// 12-bit Bloom index, including property rename function arguments and non-trivial methods.
     not_inlineable: Vec<(JsString, u16)>,
@@ -294,28 +375,37 @@ struct UnitSignatures {
 
 impl UnitSignatures {
     /// Whether nothing the walk of the unit read has changed since.
-    fn is_current(&self, compiler: &AbstractCompiler, unit: NodeId) -> bool {
-        self.parent == unit.get_parent(compiler)
-            && self.stamps.iter().all(|&(n, stamp)| {
-                crate::syntactic_scope_cache::SyntacticScopeCache::cached_subtree_stamp(compiler, n)
-                    == stamp
-            })
+    fn is_current(
+        &self,
+        ast: &Ast,
+        scope_cache: &crate::syntactic_scope_cache::SyntacticScopeCache,
+        nodes: &[NodeId],
+        parent: Option<NodeId>,
+    ) -> bool {
+        self.parent == parent
+            && self.extra_nodes.as_deref().unwrap_or(&[]) == &nodes[1..]
+            && self.parent == nodes[0].get_parent(ast)
+            && self
+                .stamps
+                .iter()
+                .all(|&(n, stamp)| scope_cache.recorded_deep_stamp(n) == stamp)
     }
 }
 
 /// Rust-only (performance divergence): the `UnitSignatures` of the units of the last run, by unit
-/// node.
+/// node, plus a persistent L1 Bloom filter for `extern_properties`.
 #[derive(Default)]
 pub(crate) struct InlineSimpleMethodsCache {
     /// The extern property set the units were walked with.
     extern_properties: Option<Arc<IndexSet<JsString>>>,
+    extern_filter: Option<Arc<ExternPropFilter>>,
     units: LookupMap<NodeId, Arc<UnitSignatures>>,
 }
 
 /// Rust-only: one unit emitted by `signature_units` in exact AST post-order.
 enum SignatureUnit {
     Subtree {
-        node: NodeId,
+        nodes: Vec<NodeId>,
         parent: Option<NodeId>,
         extra_stamp: Option<NodeId>,
         script: Option<NodeId>,
@@ -1049,6 +1139,8 @@ struct UnitWalker<'a> {
     ast: &'a Ast,
     coding_convention: &'a dyn CodingConvention,
     extern_properties: &'a IndexSet<JsString>,
+    extern_filter: &'a ExternPropFilter,
+    proto_js: &'static JsString,
     collect_calls: bool,
     record: UnitSignatures,
     not_inlineable_set: LookupSet<JsString>,
@@ -1062,23 +1154,22 @@ impl<'a> UnitWalker<'a> {
         ast: &'a Ast,
         coding_convention: &'a dyn CodingConvention,
         extern_properties: &'a IndexSet<JsString>,
-        unit: NodeId,
-        extra_stamp: Option<NodeId>,
+        extern_filter: &'a ExternPropFilter,
+        nodes: &[NodeId],
+        parent: Option<NodeId>,
         collect_calls: bool,
     ) -> Self {
-        let mut stamps = Vec::with_capacity(if extra_stamp.is_some() { 2 } else { 1 });
-        stamps.push((unit, 0));
-        if let Some(extra) = extra_stamp {
-            stamps.push((extra, 0));
-        }
+        let extra_nodes = (nodes.len() > 1).then(|| nodes[1..].to_vec().into_boxed_slice());
         Self {
             ast,
             coding_convention,
             extern_properties,
+            extern_filter,
+            proto_js: prototype_js(),
             collect_calls,
             record: UnitSignatures {
-                parent: unit.get_parent(ast),
-                stamps,
+                parent,
+                extra_nodes,
                 ..UnitSignatures::default()
             },
             not_inlineable_set: LookupSet::default(),
@@ -1086,6 +1177,16 @@ impl<'a> UnitWalker<'a> {
             raw_calls: Vec::new(),
             current_node: None,
         }
+    }
+
+    #[inline]
+    fn is_extern_prop(&self, name: &JsString) -> bool {
+        self.extern_filter.contains(self.extern_properties, name)
+    }
+
+    #[inline]
+    fn is_not_inlineable(&self, name: &JsString) -> bool {
+        !self.not_inlineable_set.is_empty() && self.not_inlineable_set.contains(name)
     }
 
     fn finish(mut self) -> UnitSignatures {
@@ -1098,13 +1199,13 @@ impl<'a> UnitWalker<'a> {
         }
         if self.collect_calls && !self.raw_calls.is_empty() {
             self.record.calls.reserve(self.raw_calls.len());
+            let has_not_inlineable = !self.not_inlineable_set.is_empty();
             for call in self.raw_calls {
                 let callee = call.get_first_child(ast).unwrap();
                 if callee.is_get_prop(ast) {
                     let name = callee.get_string_ref(ast);
-                    if !self.extern_properties.contains(name)
-                        && !self.not_inlineable_set.contains(name)
-                    {
+                    // `extern_properties` was already filtered out in `visit` before pushing.
+                    if !has_not_inlineable || !self.not_inlineable_set.contains(name) {
                         let bit = name_bloom_bit(name);
                         self.record.calls.push((call, bit));
                         self.record.callee_bloom.insert(bit);
@@ -1119,7 +1220,7 @@ impl<'a> UnitWalker<'a> {
 
     #[inline]
     fn mark_not_inlineable(&mut self, name: &JsString) {
-        if !self.extern_properties.contains(name) && !self.not_inlineable_set.contains(name) {
+        if !self.is_extern_prop(name) && !self.is_not_inlineable(name) {
             let owned = name.clone();
             let bit = name_bloom_bit(&owned);
             self.not_inlineable_set.insert(owned.clone());
@@ -1128,19 +1229,119 @@ impl<'a> UnitWalker<'a> {
         }
     }
 
+    #[inline]
+    fn is_prototype_name(&self, name: &JsString) -> bool {
+        name.ptr_eq(self.proto_js) || (name.as_units().len() == 9 && *name == "prototype")
+    }
+
     fn walk_node(&mut self, n: NodeId, parent: Option<NodeId>) {
         let ast = self.ast;
         let token = n.get_token(ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::THIS
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => {}
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        self.walk_node(c, Some(n));
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+            }
+            Token::GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_node(c, Some(n));
+                }
+                let name = n.get_string_ref(ast);
+                let parent = parent.unwrap();
+                if self.is_prototype_name(name) {
+                    self.process_prototype_parent(parent);
+                } else if parent.is_assign(ast) && parent.get_first_child(ast) == Some(n) {
+                    let next = n.get_next(ast);
+                    self.add_possible_signature(name, next);
+                }
+            }
+            Token::GETELEM => {
+                let first = n.get_first_child(ast);
+                if let Some(c1) = first {
+                    self.walk_node(c1, Some(n));
+                    let mut c = c1.get_next(ast);
+                    while let Some(ch) = c {
+                        self.walk_node(ch, Some(n));
+                        c = ch.get_next(ast);
+                    }
+                    if let Some(key) = c1.get_next(ast)
+                        && key.is_string_lit(ast)
+                    {
+                        let name = key.get_string_ref(ast);
+                        let parent = parent.unwrap();
+                        if self.is_prototype_name(name) {
+                            self.process_prototype_parent(parent);
+                        } else if parent.is_assign(ast) && parent.get_first_child(ast) == Some(n) {
+                            let next = n.get_next(ast);
+                            self.add_possible_signature(name, next);
+                        }
+                    }
+                }
+            }
+            Token::CALL => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node(c, Some(n));
+                    child = c.get_next(ast);
+                }
+                let callee = n.get_first_child(ast).unwrap();
+                if self
+                    .coding_convention
+                    .is_property_rename_function(ast, callee)
+                {
+                    let name = n.get_second_child(ast).unwrap().get_string_ref(ast);
+                    self.mark_not_inlineable(name);
+                }
+                if self.collect_calls {
+                    match callee.get_token(ast) {
+                        Token::GETPROP => {
+                            let name = callee.get_string_ref(ast);
+                            if !self.is_extern_prop(name) && !self.is_not_inlineable(name) {
+                                self.raw_calls.push(n);
+                            }
+                        }
+                        Token::CALL => {
+                            self.raw_calls.push(n);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Token::OBJECTLIT => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node(c, Some(n));
+                    child = c.get_next(ast);
+                }
+                self.visit(n, parent, token);
+            }
             Token::SCRIPT => {
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     self.walk_node(c, Some(n));
                     child = c.get_next(ast);
                 }
-                return;
             }
-            Token::FUNCTION => self.record.stamps.push((n, 0)),
             Token::CLASS => {
                 let class_name = n.get_first_child(ast).unwrap();
                 let extends_clause = class_name.get_next(ast).unwrap();
@@ -1148,7 +1349,6 @@ impl<'a> UnitWalker<'a> {
                 self.walk_node(extends_clause, Some(n));
                 self.walk_node(class_name, Some(n));
                 self.walk_node(body, Some(n));
-                return;
             }
             Token::CLASS_MEMBERS => {
                 let mut child = n.get_first_child(ast);
@@ -1174,16 +1374,15 @@ impl<'a> UnitWalker<'a> {
                     child = c.get_next(ast);
                 }
                 self.visit(n, parent, token);
-                return;
             }
-            _ => {}
+            _ => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node(c, Some(n));
+                    child = c.get_next(ast);
+                }
+            }
         }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            self.walk_node(c, Some(n));
-            child = c.get_next(ast);
-        }
-        self.visit(n, parent, token);
     }
 
     // port: InlineSimpleMethods#addPossibleSignature
@@ -1193,7 +1392,7 @@ impl<'a> UnitWalker<'a> {
                 self.mark_not_inlineable(name);
                 return;
             }
-            if !self.extern_properties.contains(name) && !self.not_inlineable_set.contains(name) {
+            if !self.is_extern_prop(name) && !self.not_inlineable_set.contains(name) {
                 if let Some(&idx) = self.def_indices.get(name) {
                     let defs = &mut self.record.definitions[idx].1;
                     if defs.last() != Some(&fn_node) && !defs.contains(&fn_node) {
@@ -1287,9 +1486,7 @@ impl<'a> UnitWalker<'a> {
                     // pass) can ever match `callee.is_get_prop` in `InlineTrivialAccessors`.
                     if callee.is_get_prop(ast) {
                         let name = callee.get_string_ref(ast);
-                        if !self.extern_properties.contains(name)
-                            && !self.not_inlineable_set.contains(name)
-                        {
+                        if !self.is_extern_prop(name) && !self.not_inlineable_set.contains(name) {
                             self.raw_calls.push(n);
                         }
                     } else if callee.is_call(ast) {
@@ -1303,136 +1500,154 @@ impl<'a> UnitWalker<'a> {
 }
 
 impl InlineSimpleMethods {
-    /// Rust-only (performance divergence): splits giant top-level IIFE statements into
-    /// per-statement cache units (plus a trailing `ShallowCall` for the outer IIFE call) in exact
-    /// AST post-order so edits in one method do not invalidate the whole IIFE and Run 1 scales
-    /// cleanly across worker threads.
-    fn push_split_units(
+    /// Rust-only (performance divergence): emits a sequence of sibling statements (from a script
+    /// or a split giant IIFE body), batching consecutive non-split small statements into chunks
+    /// (`ISM_CHUNK_STMTS` / `ISM_CHUNK_CHARS`) so unit-cache maps stay compact (~500 units instead
+    /// of ~20,000 single-statement units) while keeping giant IIFE edits localized.
+    fn push_chunked_split_siblings(
         ast: &Ast,
-        stmt: NodeId,
+        first_stmt: Option<NodeId>,
         parent: Option<NodeId>,
         script: Option<NodeId>,
         allow_split: bool,
         depth: u8,
         out: &mut Vec<SignatureUnit>,
     ) {
-        if allow_split
-            && depth < IIFE_SPLIT_MAX_DEPTH
-            && (stmt.get_length(ast).max(0) as usize) >= IIFE_SPLIT_MIN_CHARS
-            && let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt)
-            && let Some(callee) = call.get_first_child(ast)
-        {
-            let callee_fn = callee_iife_function(ast, callee)
-                .and_then(|f| splittable_iife_body(ast, f).map(|body| (f, body)));
-            let mut any_splittable_arg = false;
-            if callee_fn.is_none() {
-                let mut arg = callee.get_next(ast);
-                while let Some(a) = arg {
-                    if a.is_function(ast) && splittable_iife_body(ast, a).is_some() {
-                        any_splittable_arg = true;
-                        break;
-                    }
-                    arg = a.get_next(ast);
-                }
-            }
-            if callee_fn.is_some() || any_splittable_arg {
-                if let Some(lhs) = assign_lhs
-                    && !(lhs.is_name(ast) && !lhs.has_children(ast))
-                {
-                    let assign = lhs.get_parent(ast);
+        let mut chunk: Vec<NodeId> = Vec::new();
+        let mut chunk_chars = 0usize;
+        let flush_chunk =
+            |out: &mut Vec<SignatureUnit>, chunk: &mut Vec<NodeId>, chunk_chars: &mut usize| {
+                if !chunk.is_empty() {
                     out.push(SignatureUnit::Subtree {
-                        node: lhs,
-                        parent: assign,
-                        extra_stamp: assign,
+                        nodes: std::mem::take(chunk),
+                        parent,
+                        extra_stamp: None,
                         script,
                         is_extern: false,
                     });
+                    *chunk_chars = 0;
                 }
-                if let Some((f, body)) = callee_fn {
-                    if let Some(params) = f.get_second_child(ast)
-                        && params.has_children(ast)
+            };
+        let mut st = first_stmt;
+        while let Some(stmt) = st {
+            let len = stmt.get_length(ast).max(0) as usize;
+            if allow_split
+                && depth < IIFE_SPLIT_MAX_DEPTH
+                && len >= IIFE_SPLIT_MIN_CHARS
+                && let Some((call, assign_lhs)) = unwrap_iife_call(ast, stmt)
+                && let Some(callee) = call.get_first_child(ast)
+            {
+                let callee_fn = callee_iife_function(ast, callee)
+                    .and_then(|f| splittable_iife_body(ast, f).map(|body| (f, body)));
+                let mut any_splittable_arg = false;
+                if callee_fn.is_none() {
+                    let mut arg = callee.get_next(ast);
+                    while let Some(a) = arg {
+                        if a.is_function(ast) && splittable_iife_body(ast, a).is_some() {
+                            any_splittable_arg = true;
+                            break;
+                        }
+                        arg = a.get_next(ast);
+                    }
+                }
+                if callee_fn.is_some() || any_splittable_arg {
+                    flush_chunk(out, &mut chunk, &mut chunk_chars);
+                    if let Some(lhs) = assign_lhs
+                        && !(lhs.is_name(ast) && !lhs.has_children(ast))
                     {
+                        let assign = lhs.get_parent(ast);
                         out.push(SignatureUnit::Subtree {
-                            node: params,
-                            parent: Some(f),
-                            extra_stamp: None,
+                            nodes: vec![lhs],
+                            parent: assign,
+                            extra_stamp: assign,
                             script,
                             is_extern: false,
                         });
                     }
-                    let mut s = body.get_first_child(ast);
-                    while let Some(cur) = s {
-                        Self::push_split_units(
+                    if let Some((f, body)) = callee_fn {
+                        if let Some(params) = f.get_second_child(ast)
+                            && params.has_children(ast)
+                        {
+                            out.push(SignatureUnit::Subtree {
+                                nodes: vec![params],
+                                parent: Some(f),
+                                extra_stamp: None,
+                                script,
+                                is_extern: false,
+                            });
+                        }
+                        Self::push_chunked_split_siblings(
                             ast,
-                            cur,
+                            body.get_first_child(ast),
                             Some(body),
                             script,
                             allow_split,
                             depth + 1,
                             out,
                         );
-                        s = cur.get_next(ast);
-                    }
-                } else {
-                    out.push(SignatureUnit::Subtree {
-                        node: callee,
-                        parent: Some(call),
-                        extra_stamp: None,
-                        script,
-                        is_extern: false,
-                    });
-                }
-                let mut arg = callee.get_next(ast);
-                while let Some(a) = arg {
-                    if a.is_function(ast)
-                        && let Some(body) = splittable_iife_body(ast, a)
-                    {
-                        if let Some(params) = a.get_second_child(ast)
-                            && params.has_children(ast)
-                        {
-                            out.push(SignatureUnit::Subtree {
-                                node: params,
-                                parent: Some(a),
-                                extra_stamp: None,
-                                script,
-                                is_extern: false,
-                            });
-                        }
-                        let mut s = body.get_first_child(ast);
-                        while let Some(cur) = s {
-                            Self::push_split_units(
-                                ast,
-                                cur,
-                                Some(body),
-                                script,
-                                allow_split,
-                                depth + 1,
-                                out,
-                            );
-                            s = cur.get_next(ast);
-                        }
                     } else {
                         out.push(SignatureUnit::Subtree {
-                            node: a,
+                            nodes: vec![callee],
                             parent: Some(call),
                             extra_stamp: None,
                             script,
                             is_extern: false,
                         });
                     }
-                    arg = a.get_next(ast);
+                    let mut arg = callee.get_next(ast);
+                    while let Some(a) = arg {
+                        if a.is_function(ast)
+                            && let Some(body) = splittable_iife_body(ast, a)
+                        {
+                            if let Some(params) = a.get_second_child(ast)
+                                && params.has_children(ast)
+                            {
+                                out.push(SignatureUnit::Subtree {
+                                    nodes: vec![params],
+                                    parent: Some(a),
+                                    extra_stamp: None,
+                                    script,
+                                    is_extern: false,
+                                });
+                            }
+                            Self::push_chunked_split_siblings(
+                                ast,
+                                body.get_first_child(ast),
+                                Some(body),
+                                script,
+                                allow_split,
+                                depth + 1,
+                                out,
+                            );
+                        } else {
+                            out.push(SignatureUnit::Subtree {
+                                nodes: vec![a],
+                                parent: Some(call),
+                                extra_stamp: None,
+                                script,
+                                is_extern: false,
+                            });
+                        }
+                        arg = a.get_next(ast);
+                    }
+                    out.push(SignatureUnit::ShallowCall { call, script });
+                    st = stmt.get_next(ast);
+                    continue;
                 }
-                out.push(SignatureUnit::ShallowCall { call, script });
-                return;
             }
+            if !chunk.is_empty()
+                && (chunk.len() >= ISM_CHUNK_STMTS || chunk_chars + len >= ISM_CHUNK_CHARS)
+            {
+                flush_chunk(out, &mut chunk, &mut chunk_chars);
+            }
+            chunk.push(stmt);
+            chunk_chars += len;
+            if chunk_chars >= ISM_CHUNK_CHARS {
+                flush_chunk(out, &mut chunk, &mut chunk_chars);
+            }
+            st = stmt.get_next(ast);
         }
-        out.push(SignatureUnit::Subtree {
-            node: stmt,
-            parent,
-            extra_stamp: None,
-            script,
-            is_extern: false,
-        });
+        flush_chunk(out, &mut chunk, &mut chunk_chars);
     }
 
     /// Rust-only (performance divergence): the top-level (and split-IIFE) units of `externs` and
@@ -1468,16 +1683,20 @@ impl InlineSimpleMethods {
                             .all(|&p| self.extern_properties.contains(&JsString::from(p)))
                     {
                         last_script = Some(c);
+                        let mut suffix_nodes = Vec::new();
                         let mut st = suffix;
                         while let Some(s) = st {
+                            suffix_nodes.push(s);
+                            st = s.get_next(compiler);
+                        }
+                        if !suffix_nodes.is_empty() {
                             units.push(SignatureUnit::Subtree {
-                                node: s,
+                                nodes: suffix_nodes,
                                 parent: Some(c),
                                 extra_stamp: None,
                                 script: Some(c),
                                 is_extern: true,
                             });
-                            st = s.get_next(compiler);
                         }
                         child = c.get_next(compiler);
                         continue;
@@ -1489,19 +1708,15 @@ impl InlineSimpleMethods {
                     {
                         last_script = Some(c);
                         let ast = &compiler.ast;
-                        let mut st = Some(first);
-                        while let Some(s) = st {
-                            Self::push_split_units(
-                                ast,
-                                s,
-                                Some(c),
-                                Some(c),
-                                allow_split,
-                                0,
-                                &mut units,
-                            );
-                            st = s.get_next(ast);
-                        }
+                        Self::push_chunked_split_siblings(
+                            ast,
+                            Some(first),
+                            Some(c),
+                            Some(c),
+                            allow_split,
+                            0,
+                            &mut units,
+                        );
                     } else {
                         let script = if c.is_script(compiler) {
                             last_script = Some(c);
@@ -1510,7 +1725,7 @@ impl InlineSimpleMethods {
                             last_script
                         };
                         units.push(SignatureUnit::Subtree {
-                            node: c,
+                            nodes: vec![c],
                             parent: Some(tree),
                             extra_stamp: None,
                             script,
@@ -1526,7 +1741,7 @@ impl InlineSimpleMethods {
                     None
                 };
                 units.push(SignatureUnit::Subtree {
-                    node: tree,
+                    nodes: vec![tree],
                     parent: tree.get_parent(compiler),
                     extra_stamp: None,
                     script,
@@ -1552,40 +1767,43 @@ impl InlineSimpleMethods {
     ) {
         use crate::syntactic_scope_cache::SyntacticScopeCache;
         let (units, extern_units) = self.signature_units(compiler, externs, root);
-        // Brings the change stamps up to date.
-        if let Some(first) = units.first() {
-            let any_node = match *first {
-                SignatureUnit::Subtree { node, .. } => node,
-                SignatureUnit::ShallowCall { call, .. } => call,
-            };
-            SyntacticScopeCache::subtree_stamp(compiler, any_node);
-        }
+        // Brings the change stamps (including `nested_stamps`) up to date.
+        SyntacticScopeCache::drain_changes(compiler);
         let mut cache = std::mem::take(&mut compiler.inline_simple_methods_cache);
-        if !cache
+        let same_externs = cache
             .extern_properties
             .as_ref()
-            .is_some_and(|e| Arc::ptr_eq(e, &self.extern_properties))
-        {
+            .is_some_and(|e| Arc::ptr_eq(e, &self.extern_properties));
+        if !same_externs {
             cache.units.clear();
+            cache.extern_filter = None;
         }
+        let extern_filter: Arc<ExternPropFilter> = cache
+            .extern_filter
+            .take()
+            .unwrap_or_else(|| Arc::new(ExternPropFilter::build(&self.extern_properties)));
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
         let mut entries: Vec<Option<Arc<UnitSignatures>>> = Vec::with_capacity(units.len());
         let mut stale: Vec<usize> = Vec::new();
-        for (i, unit) in units.iter().enumerate() {
-            match *unit {
-                SignatureUnit::Subtree { node, .. } => {
-                    let kept = cache
-                        .units
-                        .get(&node)
-                        .filter(|entry| entry.is_current(compiler, node))
-                        .cloned();
-                    if verify || kept.is_none() {
-                        stale.push(i);
+        {
+            let ast = &compiler.ast;
+            let scope_cache = &compiler.syntactic_scope_cache;
+            for (i, unit) in units.iter().enumerate() {
+                match unit {
+                    SignatureUnit::Subtree { nodes, parent, .. } => {
+                        let kept = cache
+                            .units
+                            .get(&nodes[0])
+                            .filter(|entry| entry.is_current(ast, scope_cache, nodes, *parent))
+                            .cloned();
+                        if verify || kept.is_none() {
+                            stale.push(i);
+                        }
+                        entries.push(kept);
                     }
-                    entries.push(kept);
-                }
-                SignatureUnit::ShallowCall { .. } => {
-                    entries.push(None);
+                    SignatureUnit::ShallowCall { .. } => {
+                        entries.push(None);
+                    }
                 }
             }
         }
@@ -1593,15 +1811,16 @@ impl InlineSimpleMethods {
         let walk_unit = |ast: &Ast,
                          coding_convention: &dyn CodingConvention,
                          extern_properties: &IndexSet<JsString>,
+                         extern_filter: &ExternPropFilter,
                          i: usize|
          -> Result<UnitSignatures, WalkFailure> {
             let SignatureUnit::Subtree {
-                node,
+                nodes,
                 parent,
-                extra_stamp,
                 script,
                 is_extern,
-            } = units[i]
+                ..
+            } = &units[i]
             else {
                 unreachable!("only Subtree units are scheduled in stale");
             };
@@ -1609,14 +1828,19 @@ impl InlineSimpleMethods {
                 ast,
                 coding_convention,
                 extern_properties,
-                node,
-                extra_stamp,
-                !is_extern,
+                extern_filter,
+                nodes,
+                *parent,
+                !*is_extern,
             );
-            match catch_unwind(AssertUnwindSafe(|| walker.walk_node(node, parent))) {
+            match catch_unwind(AssertUnwindSafe(|| {
+                for &node in nodes {
+                    walker.walk_node(node, *parent);
+                }
+            })) {
                 Ok(()) => Ok(walker.finish()),
                 Err(payload) => Err(WalkFailure {
-                    script,
+                    script: *script,
                     node: walker.current_node,
                     payload,
                 }),
@@ -1625,10 +1849,11 @@ impl InlineSimpleMethods {
 
         let stale_chars: usize = stale
             .iter()
-            .map(|&i| match units[i] {
-                SignatureUnit::Subtree { node, .. } => {
-                    node.get_length(&compiler.ast).max(0) as usize
-                }
+            .map(|&i| match &units[i] {
+                SignatureUnit::Subtree { nodes, .. } => nodes
+                    .iter()
+                    .map(|&n| n.get_length(&compiler.ast).max(0) as usize)
+                    .sum(),
                 SignatureUnit::ShallowCall { .. } => 0,
             })
             .sum();
@@ -1643,9 +1868,16 @@ impl InlineSimpleMethods {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
             let extern_properties = &*self.extern_properties;
+            let extern_filter_ref: &ExternPropFilter = &extern_filter;
             if threads <= 1 {
                 for (slot, &i) in fresh.iter_mut().zip(&stale) {
-                    let result = walk_unit(ast, coding_convention, extern_properties, i);
+                    let result = walk_unit(
+                        ast,
+                        coding_convention,
+                        extern_properties,
+                        extern_filter_ref,
+                        i,
+                    );
                     let failed = result.is_err();
                     *slot = Some(result);
                     if failed {
@@ -1653,11 +1885,14 @@ impl InlineSimpleMethods {
                     }
                 }
             } else {
-                let max_items = stale.len().div_ceil((threads * 8).max(1)).clamp(1, 256);
+                let max_items = stale.len().div_ceil((threads * 8).max(1)).clamp(1, 64);
                 let max_chars = (stale_chars / (threads * 8).max(1)).clamp(64_000, 250_000);
                 let runs = lpt_char_runs(stale.len(), max_items, max_chars, |k| {
-                    match units[stale[k]] {
-                        SignatureUnit::Subtree { node, .. } => node.get_length(ast).max(0) as usize,
+                    match &units[stale[k]] {
+                        SignatureUnit::Subtree { nodes, .. } => nodes
+                            .iter()
+                            .map(|&n| n.get_length(ast).max(0) as usize)
+                            .sum(),
                         SignatureUnit::ShallowCall { .. } => 0,
                     }
                 });
@@ -1668,7 +1903,13 @@ impl InlineSimpleMethods {
                     |_idx, &(_run_idx, start, end)| {
                         let mut out = Vec::with_capacity(end - start);
                         for &i in &stale[start..end] {
-                            let result = walk_unit(ast, coding_convention, extern_properties, i);
+                            let result = walk_unit(
+                                ast,
+                                coding_convention,
+                                extern_properties,
+                                extern_filter_ref,
+                                i,
+                            );
                             let failed = result.is_err();
                             out.push(result);
                             if failed {
@@ -1692,8 +1933,20 @@ impl InlineSimpleMethods {
         for (k, &i) in stale.iter().enumerate() {
             match fresh[k].take() {
                 Some(Ok(mut walked)) => {
-                    for (n, stamp) in &mut walked.stamps {
-                        *stamp = SyntacticScopeCache::cached_subtree_stamp(compiler, *n);
+                    if let SignatureUnit::Subtree {
+                        nodes, extra_stamp, ..
+                    } = &units[i]
+                    {
+                        let scope_cache = &compiler.syntactic_scope_cache;
+                        let mut stamps =
+                            Vec::with_capacity(nodes.len() + usize::from(extra_stamp.is_some()));
+                        for &n in nodes {
+                            stamps.push((n, scope_cache.recorded_deep_stamp(n)));
+                        }
+                        if let Some(extra) = *extra_stamp {
+                            stamps.push((extra, scope_cache.recorded_deep_stamp(extra)));
+                        }
+                        walked.stamps = stamps.into_boxed_slice();
                     }
                     if let Some(kept) = &entries[i] {
                         assert!(
@@ -1703,8 +1956,9 @@ impl InlineSimpleMethods {
                                 && kept.callee_bloom == walked.callee_bloom,
                             "CLOSURE_RS_INLINE_SIMPLE_METHODS_CACHE=verify: the kept walk of {} \
                              differs from a new walk",
-                            match units[i] {
-                                SignatureUnit::Subtree { node, .. } => node.to_string(compiler),
+                            match &units[i] {
+                                SignatureUnit::Subtree { nodes, .. } =>
+                                    nodes[0].to_string(compiler),
                                 SignatureUnit::ShallowCall { call, .. } => call.to_string(compiler),
                             }
                         );
@@ -1784,15 +2038,16 @@ impl InlineSimpleMethods {
             }
         }
 
-        // Rebuild the unit cache map using `LookupMap`.
+        // Rebuild the compact unit cache map using `LookupMap`.
         let mut next_units = LookupMap::with_capacity(entries.len());
         for (unit, entry) in units.iter().zip(&entries) {
-            if let (SignatureUnit::Subtree { node, .. }, Some(entry)) = (unit, entry) {
-                next_units.insert(*node, Arc::clone(entry));
+            if let (SignatureUnit::Subtree { nodes, .. }, Some(entry)) = (unit, entry) {
+                next_units.insert(nodes[0], Arc::clone(entry));
             }
         }
         compiler.inline_simple_methods_cache = InlineSimpleMethodsCache {
             extern_properties: Some(Arc::clone(&self.extern_properties)),
+            extern_filter: Some(extern_filter),
             units: next_units,
         };
 

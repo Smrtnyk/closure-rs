@@ -93,6 +93,7 @@ impl ConvertTypesToColors {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UntypedHitKind {
+    None,
     ClearTypeDeclOnly,
     DropJsdoc { clear_type_decl: bool },
     TagsOnly { mask: u32, clear_type_decl: bool },
@@ -102,24 +103,40 @@ enum UntypedHitKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct UntypedHit {
     node: NodeId,
+    clear_jstype: bool,
     kind: UntypedHitKind,
 }
 
 #[inline]
-fn classify_untyped_hit(ast: &Ast, n: NodeId) -> UntypedHit {
+fn classify_untyped_hit(ast: &Ast, n: NodeId, clear_jstype: bool, has_prop: bool) -> UntypedHit {
+    if !has_prop {
+        return UntypedHit {
+            node: n,
+            clear_jstype,
+            kind: UntypedHitKind::None,
+        };
+    }
     let clear_type_decl = ast.node_has_any_prop(n, TYPE_DECL_MASK);
-    let kind = match n.get_jsdoc_info_ref(ast) {
-        None => UntypedHitKind::ClearTypeDeclOnly,
-        Some(jsdoc) => match jsdoc.optimization_tags_key() {
-            OptimizationTagsKey::Empty => UntypedHitKind::DropJsdoc { clear_type_decl },
-            OptimizationTagsKey::TagsOnly(mask) => UntypedHitKind::TagsOnly {
-                mask,
-                clear_type_decl,
+    let kind = if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
+        match n.get_jsdoc_info_ref(ast) {
+            None => UntypedHitKind::ClearTypeDeclOnly,
+            Some(jsdoc) => match jsdoc.optimization_tags_key() {
+                OptimizationTagsKey::Empty => UntypedHitKind::DropJsdoc { clear_type_decl },
+                OptimizationTagsKey::TagsOnly(mask) => UntypedHitKind::TagsOnly {
+                    mask,
+                    clear_type_decl,
+                },
+                OptimizationTagsKey::HasPayload => UntypedHitKind::HasPayload { clear_type_decl },
             },
-            OptimizationTagsKey::HasPayload => UntypedHitKind::HasPayload { clear_type_decl },
-        },
+        }
+    } else {
+        UntypedHitKind::ClearTypeDeclOnly
     };
-    UntypedHit { node: n, kind }
+    UntypedHit {
+        node: n,
+        clear_jstype,
+        kind,
+    }
 }
 
 /// Rust-only (performance divergence): read-only work plan for parallel untyped `RemoveTypes`
@@ -220,7 +237,11 @@ impl UntypedScanPlan {
         }
     }
 
-    fn collect_parallel(&self, ast: &Ast, threads: usize) -> Vec<UntypedHit> {
+    fn collect_parallel<const HAS_TYPES: bool>(
+        &self,
+        ast: &Ast,
+        threads: usize,
+    ) -> Vec<UntypedHit> {
         let flat_roots = &self.flat_roots;
         let unit_ranges = &self.unit_ranges;
         // Dispatch largest units first (LPT) so huge scripts start immediately at t=0, then
@@ -236,7 +257,7 @@ impl UntypedScanPlan {
                 let range = &unit_ranges[orig_idx].0;
                 let mut local = Vec::new();
                 for &root in &flat_roots[range.clone()] {
-                    collect_relevant_postorder(ast, root, &mut local);
+                    collect_relevant_postorder::<HAS_TYPES>(ast, root, &mut local);
                 }
                 if local.is_empty() {
                     None
@@ -258,8 +279,10 @@ impl UntypedScanPlan {
         for (unit_idx, hits) in by_unit.into_iter().enumerate() {
             while post_idx < self.post_nodes.len() && self.post_nodes[post_idx].0 == unit_idx {
                 let node = self.post_nodes[post_idx].1;
-                if ast.node_has_any_prop(node, UNTYPED_RELEVANT_MASK) {
-                    ordered.push(classify_untyped_hit(ast, node));
+                let clear_jstype = HAS_TYPES && node.get_jstype(ast).is_some();
+                let has_prop = ast.node_has_any_prop(node, UNTYPED_RELEVANT_MASK);
+                if clear_jstype || has_prop {
+                    ordered.push(classify_untyped_hit(ast, node, clear_jstype, has_prop));
                 }
                 post_idx += 1;
             }
@@ -267,8 +290,10 @@ impl UntypedScanPlan {
         }
         while post_idx < self.post_nodes.len() {
             let node = self.post_nodes[post_idx].1;
-            if ast.node_has_any_prop(node, UNTYPED_RELEVANT_MASK) {
-                ordered.push(classify_untyped_hit(ast, node));
+            let clear_jstype = HAS_TYPES && node.get_jstype(ast).is_some();
+            let has_prop = ast.node_has_any_prop(node, UNTYPED_RELEVANT_MASK);
+            if clear_jstype || has_prop {
+                ordered.push(classify_untyped_hit(ast, node, clear_jstype, has_prop));
             }
             post_idx += 1;
         }
@@ -276,14 +301,20 @@ impl UntypedScanPlan {
     }
 }
 
-fn collect_relevant_postorder(ast: &Ast, n: NodeId, out: &mut Vec<UntypedHit>) {
+fn collect_relevant_postorder<const HAS_TYPES: bool>(
+    ast: &Ast,
+    n: NodeId,
+    out: &mut Vec<UntypedHit>,
+) {
     let mut child = n.get_first_child(ast);
     while let Some(c) = child {
-        collect_relevant_postorder(ast, c, out);
+        collect_relevant_postorder::<HAS_TYPES>(ast, c, out);
         child = c.get_next(ast);
     }
-    if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
-        out.push(classify_untyped_hit(ast, n));
+    let clear_jstype = HAS_TYPES && n.get_jstype(ast).is_some();
+    let has_prop = ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK);
+    if clear_jstype || has_prop {
+        out.push(classify_untyped_hit(ast, n, clear_jstype, has_prop));
     }
 }
 
@@ -335,7 +366,11 @@ impl RemoveTypes {
         hit: UntypedHit,
         jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
     ) {
+        if hit.clear_jstype {
+            hit.node.set_jstype(ast, None);
+        }
         match hit.kind {
+            UntypedHitKind::None => {}
             UntypedHitKind::ClearTypeDeclOnly => {
                 hit.node.clear_type_declaration_props(ast);
             }
@@ -386,30 +421,46 @@ impl RemoveTypes {
         if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
             n.clear_type_declaration_props(ast);
         }
-        Self::convert_jsdoc(ast, n, jsdoc_cache);
+        if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
+            Self::convert_jsdoc(ast, n, jsdoc_cache);
+        }
     }
 
     /// Rust-only (performance divergence): walk `n` directly in post-order without building a
-    /// `NodeTraversal`, skipping nodes with no types, type-declaration props, or JSDoc via one
-    /// dense bitmask check when the arena is untyped, and parallelizing the read-only scan on
-    /// large untyped ASTs (`>= 200_000` user-code chars).
+    /// `NodeTraversal`, skipping nodes with no types, type-declaration props, or JSDoc via dense
+    /// checks, and parallelizing the read-only scan on large untyped ASTs (`>= 200_000` user-code
+    /// chars) even when earlier passes attached sparse `JSType`s to a few nodes.
     fn traverse(ast: &mut Ast, externs_and_js_root: NodeId, js_root: NodeId) {
         let mut jsdoc_cache = LookupMap::default();
-        if ast.has_types() {
-            Self::traverse_with_cache(ast, externs_and_js_root, &mut jsdoc_cache);
-            return;
-        }
+        let has_types = ast.has_types();
         match fast_types_to_colors_mode() {
             FastTypesToColorsMode::Off => {
-                Self::traverse_untyped_with_cache(ast, externs_and_js_root, &mut jsdoc_cache);
+                if has_types {
+                    Self::traverse_with_cache(ast, externs_and_js_root, &mut jsdoc_cache);
+                } else {
+                    Self::traverse_untyped_with_cache::<false>(
+                        ast,
+                        externs_and_js_root,
+                        &mut jsdoc_cache,
+                    );
+                }
             }
             FastTypesToColorsMode::Verify => {
-                Self::traverse_untyped_verified(
-                    ast,
-                    externs_and_js_root,
-                    js_root,
-                    &mut jsdoc_cache,
-                );
+                if has_types {
+                    Self::traverse_untyped_verified::<true>(
+                        ast,
+                        externs_and_js_root,
+                        js_root,
+                        &mut jsdoc_cache,
+                    );
+                } else {
+                    Self::traverse_untyped_verified::<false>(
+                        ast,
+                        externs_and_js_root,
+                        js_root,
+                        &mut jsdoc_cache,
+                    );
+                }
             }
             FastTypesToColorsMode::On => {
                 let user_chars = crate::parallel_parse::root_source_chars(ast, js_root);
@@ -423,19 +474,35 @@ impl RemoveTypes {
                         8,
                     );
                     if threads >= 2 {
-                        let hits = plan.collect_parallel(ast, threads);
+                        let hits = if has_types {
+                            plan.collect_parallel::<true>(ast, threads)
+                        } else {
+                            plan.collect_parallel::<false>(ast, threads)
+                        };
                         for hit in hits {
                             Self::apply_untyped_hit(ast, hit, &mut jsdoc_cache);
                         }
                         return;
                     }
                 }
-                Self::traverse_untyped_with_cache(ast, externs_and_js_root, &mut jsdoc_cache);
+                if has_types {
+                    Self::traverse_untyped_with_cache::<true>(
+                        ast,
+                        externs_and_js_root,
+                        &mut jsdoc_cache,
+                    );
+                } else {
+                    Self::traverse_untyped_with_cache::<false>(
+                        ast,
+                        externs_and_js_root,
+                        &mut jsdoc_cache,
+                    );
+                }
             }
         }
     }
 
-    fn traverse_untyped_verified(
+    fn traverse_untyped_verified<const HAS_TYPES: bool>(
         ast: &mut Ast,
         externs_and_js_root: NodeId,
         js_root: NodeId,
@@ -451,9 +518,9 @@ impl RemoveTypes {
             8,
         )
         .max(2);
-        let parallel_hits = plan.collect_parallel(ast, threads);
+        let parallel_hits = plan.collect_parallel::<HAS_TYPES>(ast, threads);
         let mut serial_hits = Vec::new();
-        collect_relevant_postorder(ast, externs_and_js_root, &mut serial_hits);
+        collect_relevant_postorder::<HAS_TYPES>(ast, externs_and_js_root, &mut serial_hits);
         assert_eq!(
             parallel_hits, serial_hits,
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: untyped parallel hit list mismatch"
@@ -488,7 +555,7 @@ impl RemoveTypes {
         assert_clean(ast, externs_and_js_root);
     }
 
-    fn traverse_untyped_with_cache(
+    fn traverse_untyped_with_cache<const HAS_TYPES: bool>(
         ast: &mut Ast,
         n: NodeId,
         jsdoc_cache: &mut LookupMap<u32, Arc<JSDocInfo>>,
@@ -496,11 +563,19 @@ impl RemoveTypes {
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
             let next = c.get_next(ast);
-            Self::traverse_untyped_with_cache(ast, c, jsdoc_cache);
+            Self::traverse_untyped_with_cache::<HAS_TYPES>(ast, c, jsdoc_cache);
             child = next;
         }
+        if HAS_TYPES && n.get_jstype(ast).is_some() {
+            n.set_jstype(ast, None);
+        }
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
-            Self::visit_node(ast, n, jsdoc_cache);
+            if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
+                n.clear_type_declaration_props(ast);
+            }
+            if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
+                Self::convert_jsdoc(ast, n, jsdoc_cache);
+            }
         }
     }
 
@@ -547,6 +622,9 @@ static DIRECT_COLOR_POOL: std::sync::LazyLock<MemoMode> =
         },
     );
 
+const SLOT_UNCACHED: u32 = u32::MAX;
+const SLOT_NONE: u32 = u32::MAX - 1;
+
 /// port: ConvertTypesToColors.RemoveTypesAndApplyColors
 struct RemoveTypesAndApplyColors {
     // TypeId is an index in this compiler's type registry. Resolve the immutable shard
@@ -556,7 +634,8 @@ struct RemoveTypesAndApplyColors {
     /// got it (`Ast::color_slot_of`), so later nodes of the type skip finding the slot by the
     /// color's address. `CLOSURE_RS_COLOR_SLOT_MEMO=off` finds it every time, `=verify` finds it
     /// on a hit too and compares.
-    slots: Vec<Option<u32>>,
+    slots: Vec<u32>,
+    slot_memo_mode: MemoMode,
     jsdoc_cache: LookupMap<u32, Arc<JSDocInfo>>,
 }
 
@@ -575,9 +654,20 @@ impl RemoveTypesAndApplyColors {
     }
 
     fn from_colors(colors: Vec<Option<Color>>) -> Self {
+        let slots = colors
+            .iter()
+            .map(|c| {
+                if c.is_some() {
+                    SLOT_UNCACHED
+                } else {
+                    SLOT_NONE
+                }
+            })
+            .collect();
         Self {
-            slots: vec![None; colors.len()],
+            slots,
             colors,
+            slot_memo_mode: *COLOR_SLOT_MEMO,
             jsdoc_cache: LookupMap::default(),
         }
     }
@@ -585,54 +675,63 @@ impl RemoveTypesAndApplyColors {
     #[inline]
     fn apply_color(&mut self, ast: &mut Ast, n: NodeId, old_type: TypeId) {
         let id = old_type.0 as usize;
-        if let Some(color) = self.colors.get(id).and_then(Option::as_ref) {
-            // Rust-only (performance divergence): the color is lent (see `NodeId::set_color_ref`).
-            match (*COLOR_SLOT_MEMO, self.slots[id]) {
-                (MemoMode::Off, _) => {
-                    n.set_color_ref(ast, Some(color));
-                }
-                (mode, Some(slot)) => {
-                    if mode == MemoMode::Verify {
-                        assert_eq!(
-                            slot,
-                            ast.color_slot_of(color),
-                            "CLOSURE_RS_COLOR_SLOT_MEMO=verify"
-                        );
-                    }
-                    n.set_color_slot(ast, slot);
-                }
-                (_, None) => {
-                    let slot = ast.color_slot_of(color);
-                    self.slots[id] = Some(slot);
-                    n.set_color_slot(ast, slot);
-                }
+        let Some(&slot) = self.slots.get(id) else {
+            return;
+        };
+        if slot == SLOT_NONE {
+            return;
+        }
+        if self.slot_memo_mode == MemoMode::On && slot != SLOT_UNCACHED {
+            n.set_color_slot(ast, slot);
+            return;
+        }
+        self.apply_color_slow(ast, n, id, slot);
+    }
+
+    #[cold]
+    fn apply_color_slow(&mut self, ast: &mut Ast, n: NodeId, id: usize, slot: u32) {
+        let Some(color) = self.colors[id].as_ref() else {
+            return;
+        };
+        match (self.slot_memo_mode, slot) {
+            (MemoMode::Off, _) => {
+                n.set_color_ref(ast, Some(color));
+            }
+            (MemoMode::Verify, s) if s != SLOT_UNCACHED => {
+                assert_eq!(
+                    s,
+                    ast.color_slot_of(color),
+                    "CLOSURE_RS_COLOR_SLOT_MEMO=verify"
+                );
+                n.set_color_slot(ast, s);
+            }
+            _ => {
+                let s = ast.color_slot_of(color);
+                self.slots[id] = s;
+                n.set_color_slot(ast, s);
             }
         }
     }
 
     #[inline]
     fn visit_fast(&mut self, ast: &mut Ast, n: NodeId) {
-        let old_type = n.get_jstype(ast);
+        if let Some(old_type) = n.get_jstype(ast) {
+            n.set_jstype(ast, None);
+            self.apply_color(ast, n, old_type);
+        }
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
             let old_type_before_cast = ast.node_has_any_prop(n, 1 << Prop::TYPE_BEFORE_CAST as u8);
-            if old_type.is_some() {
-                n.set_jstype(ast, None);
-            }
             if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
                 n.clear_type_declaration_props(ast);
             }
-            RemoveTypes::convert_jsdoc(ast, n, &mut self.jsdoc_cache);
-            if let Some(old_type) = old_type {
-                self.apply_color(ast, n, old_type);
+            if ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8) {
+                RemoveTypes::convert_jsdoc(ast, n, &mut self.jsdoc_cache);
             }
             if old_type_before_cast {
                 // used by FunctionInjector and InlineVariables when inlining as a hint that a
                 // node has a more specific color
                 n.set_color_from_type_cast(ast);
             }
-        } else if let Some(old_type) = old_type {
-            n.set_jstype(ast, None);
-            self.apply_color(ast, n, old_type);
         }
     }
 
@@ -790,6 +889,7 @@ impl CompilerPass for ConvertTypesToColors {
                     SerializeTypesToPointers::gather_and_lower_direct_with_verify(
                         compiler,
                         externs_and_js_root,
+                        root,
                         self.serialization_options.clone(),
                         &mut color_pool_builder,
                     );
@@ -822,6 +922,7 @@ impl CompilerPass for ConvertTypesToColors {
             let (color_pool, colors) = SerializeTypesToPointers::gather_and_lower_direct(
                 compiler,
                 externs_and_js_root,
+                root,
                 self.serialization_options.clone(),
                 &mut color_pool_builder,
             );
@@ -967,5 +1068,14 @@ fn verify_direct_matches_reference(
             .and_then(Option::as_ref)
             .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing direct color for TypeId");
         assert_color_exact(dc, &rc, "ast TypeId");
+    }
+    for rt_id in direct_pool.lazy_runtime_color_ids() {
+        let dc = direct_pool
+            .get_color(rt_id)
+            .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing lazy runtime color");
+        let rc = ref_pool
+            .get_color(rt_id)
+            .expect("CLOSURE_RS_DIRECT_COLOR_POOL=verify: missing ref runtime color");
+        assert_color_exact(&dc, &rc, "lazy runtime color");
     }
 }

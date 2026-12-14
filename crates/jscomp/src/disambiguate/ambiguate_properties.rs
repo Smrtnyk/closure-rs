@@ -24,6 +24,7 @@ use super::{
     color_graph_builder::{ColorGraph, ColorGraphBuilder, EdgeReason},
     color_graph_node::{ColorGraphNodeId, DisambiguateArena},
     color_graph_node_factory::ColorGraphNodeFactory,
+    disambiguate_properties::DisambiguateProperties,
 };
 use crate::{
     AbstractCompiler,
@@ -56,8 +57,28 @@ use closure_rhino::{
 };
 use std::{
     cmp::Ordering,
-    sync::{Arc, RwLock},
+    sync::{Arc, LazyLock, RwLock},
 };
+
+/// Rust-only (performance divergence): `CLOSURE_RS_FAST_AMBIGUATE=off` disables the direct AST
+/// walk, zero-candidate early exit before `ColorGraphBuilder`, and no-op
+/// `GatherGetterAndSetterProperties::update` skipping; `=verify` cross-checks skipped
+/// `AccessorSummary` updates against the full update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastAmbiguateMode {
+    Off,
+    On,
+    Verify,
+}
+
+static FAST_AMBIGUATE_MODE: LazyLock<FastAmbiguateMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_FAST_AMBIGUATE").as_deref() {
+            Ok("off") => FastAmbiguateMode::Off,
+            Ok("verify") => FastAmbiguateMode::Verify,
+            _ => FastAmbiguateMode::On,
+        },
+    );
 
 /// Renames unrelated properties to the same name, using {@link Color}s provided by the
 /// typechecker. This allows better compression as more properties can be given short names.
@@ -120,9 +141,11 @@ impl AmbiguateProperties {
         extern_properties: &IndexSet<JsString>,
     ) -> Self {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        let mut externed_names = IndexSet::<_>::default();
+        // Rust-only (performance divergence): clone `extern_properties` directly to copy the
+        // backing hash table without re-hashing ~8,600 extern property strings; `externed_names`
+        // is only queried for set membership.
+        let mut externed_names = extern_properties.clone();
         externed_names.insert(JsString::from("prototype"));
-        externed_names.extend(extern_properties.iter().cloned());
         Self {
             string_nodes_to_rename: Vec::new(),
             reserved_first_characters,
@@ -168,6 +191,7 @@ impl AmbiguateProperties {
 impl CompilerPass for AmbiguateProperties {
     // port: AmbiguateProperties#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
+        let fast_mode = *FAST_AMBIGUATE_MODE;
         self.graph_node_factory = Some(ColorGraphNodeFactory::create_factory(
             &mut self.arena,
             Arc::clone(&self.color_registry),
@@ -175,11 +199,56 @@ impl CompilerPass for AmbiguateProperties {
 
         // Find all property references and record the types on which they occur.
         // Populate stringNodesToRename, propertyMap, quotedNames.
-        NodeTraversal::traverse(
-            compiler,
-            root,
-            &mut ProcessPropertiesAndConstructors { outer: self },
-        );
+        let mut js_has_potential_accessor = true;
+        if fast_mode != FastAmbiguateMode::Off {
+            js_has_potential_accessor = false;
+            let mut collector = ProcessPropertiesAndConstructors { outer: self };
+            collector.traverse_fast(compiler, root, None, &mut js_has_potential_accessor);
+        } else {
+            NodeTraversal::traverse(
+                compiler,
+                root,
+                &mut ProcessPropertiesAndConstructors { outer: self },
+            );
+        }
+
+        // Rust-only (performance divergence): when zero properties are eligible for ambiguation
+        // and debug `.dot` logging is disabled, skip building the `ColorGraph`, transitive
+        // subtype bitsets, `reserved_names`, `PropertyGraph`, and `DefaultNameGenerator`.
+        let has_ambiguatable_prop = self.property_map.values().any(|p| !p.skip_ambiguating);
+        if fast_mode != FastAmbiguateMode::Off
+            && !has_ambiguatable_prop
+            && !compiler.is_debug_logging_enabled()
+        {
+            let final_num_skipped_property_names = self.property_map.len();
+            let can_skip_accessors = DisambiguateProperties::can_skip_accessor_update(
+                compiler,
+                false,
+                js_has_potential_accessor,
+            );
+            if !can_skip_accessors || fast_mode == FastAmbiguateMode::Verify {
+                let before_accessor = (fast_mode == FastAmbiguateMode::Verify
+                    && can_skip_accessors)
+                    .then(|| compiler.get_accessor_summary().cloned());
+                GatherGetterAndSetterProperties::update(compiler, externs, root);
+                if let Some(before) = before_accessor {
+                    assert_eq!(
+                        before.as_deref(),
+                        compiler.get_accessor_summary().map(Arc::as_ref),
+                        "CLOSURE_RS_FAST_AMBIGUATE=verify: AccessorSummary changed when fast path would skip update"
+                    );
+                }
+            }
+            let summary_supplier = || {
+                format!(
+                    "Collapsed 0 properties into \
+                     1 and skipped renaming \
+                     {final_num_skipped_property_names} properties."
+                )
+            };
+            compiler.report_ambiguate_properties_summary(summary_supplier);
+            return;
+        }
 
         let graph_node_factory = self.graph_node_factory.as_mut().unwrap();
         let mut graph_builder = ColorGraphBuilder::new(
@@ -249,8 +318,10 @@ impl CompilerPass for AmbiguateProperties {
             prop.related_colors_seeds = None;
         }
 
-        let mut reserved_names = IndexSet::<_>::default();
-        reserved_names.extend(self.externed_names.iter().cloned());
+        // Rust-only (performance divergence): clone `externed_names` directly instead of
+        // re-hashing ~8,600 extern property strings into an empty `IndexSet`.
+        let mut reserved_names = self.externed_names.clone();
+        reserved_names.reserve(self.quoted_names.len());
         reserved_names.extend(self.quoted_names.iter().cloned());
         let mut num_renamed_property_names = 0;
         let mut num_skipped_property_names = 0;
@@ -307,23 +378,43 @@ impl CompilerPass for AmbiguateProperties {
         }
 
         // Actually assign the new names to the relevant STRING nodes in the AST.
+        let mut mutated_any = false;
         for n in self.string_nodes_to_rename.iter().copied() {
-            let old_name = n.get_string(compiler);
-            let p = self.property_map.get(&old_name);
+            let old_name = n.get_string_ref(compiler);
+            let p = self.property_map.get(old_name);
             if let Some(p) = p
                 && let Some(new_name) = &p.new_name
             {
-                check_state!(old_name == p.old_name);
-                if *new_name != old_name {
-                    n.set_string(compiler, new_name.clone());
+                check_state!(old_name == &p.old_name);
+                if new_name != old_name {
+                    let new_name = new_name.clone();
+                    n.set_string(compiler, new_name);
                     compiler.report_change_to_enclosing_scope(n);
+                    mutated_any = true;
                 }
             }
         }
 
         // We may have renamed getter / setter properties.
         // TODO(b/161947315): this shouldn't be the responsibility of AmbiguateProperties
-        GatherGetterAndSetterProperties::update(compiler, externs, root);
+        let can_skip_accessors = fast_mode != FastAmbiguateMode::Off
+            && DisambiguateProperties::can_skip_accessor_update(
+                compiler,
+                mutated_any,
+                js_has_potential_accessor,
+            );
+        if !can_skip_accessors || fast_mode == FastAmbiguateMode::Verify {
+            let before_accessor = (fast_mode == FastAmbiguateMode::Verify && can_skip_accessors)
+                .then(|| compiler.get_accessor_summary().cloned());
+            GatherGetterAndSetterProperties::update(compiler, externs, root);
+            if let Some(before) = before_accessor {
+                assert_eq!(
+                    before.as_deref(),
+                    compiler.get_accessor_summary().map(Arc::as_ref),
+                    "CLOSURE_RS_FAST_AMBIGUATE=verify: AccessorSummary changed when fast path would skip update"
+                );
+            }
+        }
 
         let summary_supplier = || {
             format!(
@@ -552,6 +643,61 @@ impl Callback for ProcessPropertiesAndConstructors<'_> {
 }
 
 impl ProcessPropertiesAndConstructors<'_> {
+    /// Rust-only (performance divergence): direct post-order walk avoiding `NodeTraversal`
+    /// overhead while tracking whether `root` contains any getter/setter or
+    /// `Object.{defineProperty,defineProperties,create}` reference.
+    fn traverse_fast(
+        &mut self,
+        compiler: &AbstractCompiler,
+        n: NodeId,
+        parent: Option<NodeId>,
+        saw_potential_accessor: &mut bool,
+    ) {
+        let mut child = n.get_first_child(compiler);
+        while let Some(c) = child {
+            self.traverse_fast(compiler, c, Some(n), saw_potential_accessor);
+            child = c.get_next(compiler);
+        }
+        let token = n.get_token(compiler);
+        match token {
+            Token::GETTER_DEF | Token::SETTER_DEF => {
+                *saw_potential_accessor = true;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if token == Token::GETPROP
+                    && !*saw_potential_accessor
+                    && n.string_payload(compiler).is_some_and(|name| {
+                        name == "defineProperty" || name == "defineProperties" || name == "create"
+                    })
+                {
+                    *saw_potential_accessor = true;
+                }
+                self.process_get_prop(compiler, n);
+            }
+            Token::CALL => {
+                self.process_call_compiler(compiler, n);
+            }
+            // handle ES5-style classes
+            Token::NAME
+                if NodeUtil::is_name_declaration(compiler, parent)
+                    || parent.unwrap().is_function(compiler) =>
+            {
+                let color = AmbiguateProperties::get_color(compiler, n);
+                self.outer.create_node(color);
+            }
+            Token::OBJECTLIT | Token::OBJECT_PATTERN => {
+                self.process_object_lit_or_pattern(compiler, n);
+            }
+            Token::GETELEM => {
+                self.process_get_elem(compiler, n);
+            }
+            Token::CLASS => {
+                self.process_class(compiler, n);
+            }
+            _ => {}
+        }
+    }
+
     // port: AmbiguateProperties.ProcessPropertiesAndConstructors#processGetProp
     fn process_get_prop(&mut self, ast: &Ast, get_prop: NodeId) {
         let r#type = AmbiguateProperties::get_color(ast, get_prop.get_first_child(ast).unwrap());
@@ -565,39 +711,42 @@ impl ProcessPropertiesAndConstructors<'_> {
 
     // port: AmbiguateProperties.ProcessPropertiesAndConstructors#processCall
     fn process_call(&mut self, t: &mut NodeTraversal<'_>, call: NodeId) {
-        let target = call.get_first_child(t).unwrap();
-        if !target.is_qualified_name(t) {
+        self.process_call_compiler(t.get_compiler(), call);
+    }
+
+    fn process_call_compiler(&mut self, compiler: &AbstractCompiler, call: NodeId) {
+        let target = call.get_first_child(compiler).unwrap();
+        if !target.is_qualified_name(compiler) {
             return;
         }
 
-        let compiler = t.get_compiler();
         if compiler
             .get_coding_convention()
             .is_property_rename_function(compiler, target)
         {
-            let prop_name = call.get_second_child(t);
-            let Some(prop_name) = prop_name.filter(|p| p.is_string_lit(t)) else {
+            let prop_name = call.get_second_child(compiler);
+            let Some(prop_name) = prop_name.filter(|p| p.is_string_lit(compiler)) else {
                 return;
             };
 
             // Skip ambiguation for properties in renaming calls
             // NOTE (lharker@) - I'm not sure if this behavior is necessary, or if we could safely
             // ambiguate the property as long as we also updated the property renaming call
-            let p = self.outer.get_property(prop_name.get_string(t));
+            let p = self.outer.get_property(prop_name.get_string(compiler));
             p.skip_ambiguating = true;
-        } else if NodeUtil::is_object_define_properties_definition(t, call) {
-            let type_obj = call.get_second_child(t).unwrap();
-            let r#type = AmbiguateProperties::get_color(t, type_obj);
-            let object_literal = type_obj.get_next(t).unwrap();
+        } else if NodeUtil::is_object_define_properties_definition(compiler, call) {
+            let type_obj = call.get_second_child(compiler).unwrap();
+            let r#type = AmbiguateProperties::get_color(compiler, type_obj);
+            let object_literal = type_obj.get_next(compiler).unwrap();
 
-            if !object_literal.is_object_lit(t) {
+            if !object_literal.is_object_lit(compiler) {
                 return;
             }
 
-            let mut key = object_literal.get_first_child(t);
+            let mut key = object_literal.get_first_child(compiler);
             while let Some(k) = key {
-                self.process_object_property(t, object_literal, k, r#type);
-                key = k.get_next(t);
+                self.process_object_property(compiler, object_literal, k, r#type);
+                key = k.get_next(compiler);
             }
         }
     }
@@ -750,21 +899,26 @@ impl ProcessPropertiesAndConstructors<'_> {
     /// @param n The STRING node for a property
     // port: AmbiguateProperties.ProcessPropertiesAndConstructors#maybeMarkCandidate
     fn maybe_mark_candidate(&mut self, ast: &Ast, n: NodeId, r#type: &Color) {
-        let name = n.get_string(ast);
+        let name = n.get_string_ref(ast);
         // Private identifiers are lexically scoped and renamed per class by RenameProperties.
-        if !self.outer.externed_names.contains(&name) && !n.is_private_identifier(ast) {
+        if !self.outer.externed_names.contains(name) && !n.is_private_identifier(ast) {
             self.outer.string_nodes_to_rename.push(n);
-            self.record_property(name, r#type);
+            self.record_property_ref(name, r#type);
         }
     }
 
     // port: AmbiguateProperties.ProcessPropertiesAndConstructors#recordProperty
-    fn record_property(&mut self, name: JsString, color: &Color) {
+    fn record_property_ref(&mut self, name: &JsString, color: &Color) {
         let outer = &mut *self.outer;
-        let prop = outer
-            .property_map
-            .entry(name.clone())
-            .or_insert_with(|| Property::new(name));
+        let prop = if let Some(prop) = outer.property_map.get_mut(name) {
+            prop
+        } else {
+            let owned = name.clone();
+            outer
+                .property_map
+                .entry(owned.clone())
+                .or_insert_with(|| Property::new(owned))
+        };
         prop.add_related_color(
             outer.graph_node_factory.as_mut().unwrap(),
             &mut outer.arena,

@@ -1050,6 +1050,7 @@ fn write_arena(w: &mut Writer, env: &mut Env<'_>, arena: &TypedScopeArena) -> Sn
         scopes,
         vars,
         watch: _,
+        non_empty_parents_valid: _,
     } = arena;
     w.label(|| "arena: scopes".into());
     w.u(scopes.len() as u64);
@@ -1064,10 +1065,12 @@ fn write_arena(w: &mut Writer, env: &mut Env<'_>, arena: &TypedScopeArena) -> Sn
                     root_node,
                 },
             parent,
+            non_empty_parent: _,
             module,
             is_bottom,
             reserved_names,
             qualified_roots,
+            qualified_prop_mask: _,
             has_this_qualified,
             view: _,
         } = scope;
@@ -1156,6 +1159,7 @@ fn write_arena(w: &mut Writer, env: &mut Env<'_>, arena: &TypedScopeArena) -> Sn
 fn read_arena(r: &mut Reader<'_>, env: &mut Env<'_>, arena: &mut TypedScopeArena, headroom: usize) {
     // The restore rewrites vars wholesale: whatever watches them must look again.
     arena.watch.bump();
+    arena.non_empty_parents_valid = false;
     let synthetic = env.synthetic;
     let scope_count = r.u() as usize;
     assert_eq!(
@@ -1169,10 +1173,7 @@ fn read_arena(r: &mut Reader<'_>, env: &mut Env<'_>, arena: &mut TypedScopeArena
         let total = len + if is_global { synthetic.vars.len() } else { 0 };
         let mut vars = if total > 2 {
             let extra = if is_global { headroom / 8 } else { 0 };
-            crate::var_map::VarMap::Map(IndexMap::with_capacity_and_hasher(
-                total + extra,
-                Default::default(),
-            ))
+            crate::var_map::VarMap::with_map_capacity(total + extra)
         } else {
             crate::var_map::VarMap::default()
         };
@@ -1216,6 +1217,11 @@ fn read_arena(r: &mut Reader<'_>, env: &mut Env<'_>, arena: &mut TypedScopeArena
         scope.is_bottom = r.b();
         scope.reserved_names = ReservedNames::new(read_string_set(r));
         scope.qualified_roots = read_string_set(r);
+        scope.qualified_prop_mask = if scope.qualified_roots.is_empty() {
+            0
+        } else {
+            u64::MAX
+        };
         scope.has_this_qualified = r.b();
     }
     let start = synthetic.var_start as usize;
@@ -1364,6 +1370,7 @@ fn write_builder(
         current_hoist_scope,
         has_source_name,
         input_id,
+        cached_input: _,
         deferred_actions,
         deferred_statements,
         bundled_declarations: _,
@@ -1662,7 +1669,7 @@ fn encode_state(
 }
 
 /// The creator fields `write_creator` leaves out, which the segment must not change.
-fn input_digest(creator: &TypedScopeCreator, compiler: &AbstractCompiler) -> Vec<String> {
+fn input_digest(creator: &mut TypedScopeCreator, compiler: &AbstractCompiler) -> Vec<String> {
     let mut out = compiler
         .type_registry_if_present()
         .map(JSTypeRegistry::snapshot_input_digest)
@@ -1679,9 +1686,13 @@ fn input_digest(creator: &TypedScopeCreator, compiler: &AbstractCompiler) -> Vec
         creator.undeclared_names_for_closure.len(),
         creator.provided_names_from_call.len()
     ));
-    for (k, v) in &creator.assigned_var_names {
-        out.push(format!("assigned {} {v}", k.get_name(compiler)));
-    }
+    let mut assigned: Vec<String> = Vec::with_capacity(creator.assigned_var_names.len());
+    creator.assigned_var_names.retain(|k, v| {
+        assigned.push(format!("assigned {} {v}", k.get_name(compiler)));
+        true
+    });
+    assigned.sort_unstable();
+    out.extend(assigned);
     out.push(format!(
         "reports {} pending {} mismatches {}",
         compiler.reports_made(),
@@ -2086,6 +2097,7 @@ fn verify_arena(v: &mut Verifier<'_>, env: &mut PreVerifyEnv<'_>, arena: &TypedS
         scopes,
         vars,
         watch: _,
+        non_empty_parents_valid: _,
     } = arena;
     if !v.check_u(scopes.len() as u64) {
         return false;
@@ -2099,10 +2111,12 @@ fn verify_arena(v: &mut Verifier<'_>, env: &mut PreVerifyEnv<'_>, arena: &TypedS
                     root_node,
                 },
             parent,
+            non_empty_parent: _,
             module,
             is_bottom,
             reserved_names,
             qualified_roots,
+            qualified_prop_mask: _,
             has_this_qualified,
             view: _,
         } = scope;
@@ -2264,6 +2278,7 @@ fn verify_builder(
         current_hoist_scope,
         has_source_name,
         input_id,
+        cached_input: _,
         deferred_actions,
         deferred_statements,
         bundled_declarations: _,
@@ -2627,6 +2642,10 @@ fn restore(
     rest.reserve_scopes(compiler);
     read_creator(&mut r, &mut env, builder.creator);
     read_builder(&mut r, &mut env, builder);
+    builder.cached_input = builder
+        .input_id
+        .as_deref()
+        .and_then(|id| compiler.get_input(id).cloned());
     read_node_types(&mut r, layout, compiler);
     let props = read_node_props(&mut r, &mut env, compiler);
     assert!(r.at_end(), "typed externs: trailing data");

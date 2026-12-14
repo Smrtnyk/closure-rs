@@ -270,6 +270,14 @@ const GN_PARALLEL_MIN_CHARS: usize = 750_000;
 struct ShadowScanSpec<'a> {
     names: &'a LookupSet<JsString>,
     names_len: usize,
+    /// Rust-only (performance divergence): exact `interned_pool_id` bitset over `names` so
+    /// `matches_name` / `contains_name` resolve interned identifiers in 1 bit test with zero
+    /// hashing or `LookupSet` probes.
+    pool_bits: Vec<u64>,
+    has_non_interned: bool,
+    goog_pool_id: Option<u32>,
+    has_own_prop_pid: Option<u32>,
+    prop_is_enum_pid: Option<u32>,
     check_goog: bool,
     check_modules: bool,
     /// When `true`, also match any `hasOwnProperty`/`propertyIsEnumerable` call and detect
@@ -282,50 +290,162 @@ struct ShadowScanSpec<'a> {
     saw_provide: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-impl ShadowScanSpec<'_> {
+impl<'a> ShadowScanSpec<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        names: &'a LookupSet<JsString>,
+        names_len: usize,
+        pool_bits: Vec<u64>,
+        has_non_interned: bool,
+        check_goog: bool,
+        check_modules: bool,
+        unfiltered_extras: bool,
+        ignore_shadowed_has_own_prop: bool,
+        saw_provide: Option<&'a std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let goog_pool_id = if check_goog {
+            static GOOG_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+            *GOOG_PID.get_or_init(|| {
+                closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("goog")
+                    .interned_pool_id()
+            })
+        } else {
+            None
+        };
+        let (has_own_prop_pid, prop_is_enum_pid) = if unfiltered_extras
+            || !ignore_shadowed_has_own_prop
+        {
+            static PROP_PIDS: std::sync::OnceLock<(Option<u32>, Option<u32>)> =
+                std::sync::OnceLock::new();
+            *PROP_PIDS.get_or_init(|| {
+                (
+                    closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("hasOwnProperty")
+                        .interned_pool_id(),
+                    closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(
+                        "propertyIsEnumerable",
+                    )
+                    .interned_pool_id(),
+                )
+            })
+        } else {
+            (None, None)
+        };
+        Self {
+            names,
+            names_len,
+            pool_bits,
+            has_non_interned,
+            goog_pool_id,
+            has_own_prop_pid,
+            prop_is_enum_pid,
+            check_goog,
+            check_modules,
+            unfiltered_extras,
+            ignore_shadowed_has_own_prop,
+            saw_provide,
+        }
+    }
+
     #[inline]
-    fn matches_node<'a>(&self, ast: &'a Ast, n: NodeId, shadowed: &[&'a JsString]) -> bool {
-        match n.get_token(ast) {
-            Token::NAME => {
-                let s = n.get_string_ref(ast);
-                if self.check_goog && s == "goog" {
-                    return true;
-                }
-                if !self.names.contains(s) {
-                    return false;
-                }
-                shadowed.is_empty() || !shadowed.contains(&s)
+    fn contains_name(&self, s: &JsString) -> bool {
+        if let Some(pid) = s.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.pool_bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return true;
             }
+            if !self.has_non_interned {
+                return false;
+            }
+        }
+        self.names.contains(s)
+    }
+
+    #[inline]
+    fn matches_name<'b>(&self, ast: &'b Ast, n: NodeId, shadowed: &[&'b JsString]) -> bool {
+        let s = n.get_string_ref(ast);
+        if let Some(pid) = s.interned_pool_id() {
+            if self.check_goog && self.goog_pool_id == Some(pid) {
+                return true;
+            }
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.pool_bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return shadowed.is_empty() || !shadowed.contains(&s);
+            }
+            if !self.has_non_interned {
+                return false;
+            }
+        } else if self.check_goog && s == "goog" {
+            return true;
+        }
+        if !self.names.contains(s) {
+            return false;
+        }
+        shadowed.is_empty() || !shadowed.contains(&s)
+    }
+
+    #[inline]
+    fn matches_getprop(&self, ast: &Ast, n: NodeId) -> bool {
+        let s = n.get_string_ref(ast);
+        let is_target_prop = if let Some(pid) = s.interned_pool_id() {
+            self.has_own_prop_pid == Some(pid) || self.prop_is_enum_pid == Some(pid)
+        } else {
+            let first = s.as_units().first().copied();
+            (first == Some(b'h' as u16) && s == "hasOwnProperty")
+                || (first == Some(b'p' as u16) && s == "propertyIsEnumerable")
+        };
+        if !is_target_prop {
+            return false;
+        }
+        if self.unfiltered_extras {
+            return true;
+        }
+        // `BuildGlobalNamespace::is_object_has_own_property_call` creates/flags a global
+        // name without checking whether the receiver's root identifier is shadowed by a
+        // local parameter, so keep `hasOwnProperty`/`propertyIsEnumerable` on watched roots
+        // even when the root identifier is shadowed.
+        let mut base = n.get_first_child(ast);
+        while let Some(b) = base {
+            if b.is_get_prop(ast) {
+                base = b.get_first_child(ast);
+            } else {
+                return b.is_name(ast) && self.contains_name(b.get_string_ref(ast));
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn matches_node<'b>(&self, ast: &'b Ast, n: NodeId, shadowed: &[&'b JsString]) -> bool {
+        self.matches_node_with_token(ast, n, n.get_token(ast), shadowed)
+    }
+
+    #[inline]
+    fn matches_node_with_token<'b>(
+        &self,
+        ast: &'b Ast,
+        n: NodeId,
+        tok: Token,
+        shadowed: &[&'b JsString],
+    ) -> bool {
+        match tok {
+            Token::NAME => self.matches_name(ast, n, shadowed),
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
                 if !self.unfiltered_extras
                     && (self.ignore_shadowed_has_own_prop || shadowed.is_empty())
                 {
                     return false;
                 }
-                let s = n.get_string_ref(ast);
-                if s != "hasOwnProperty" && s != "propertyIsEnumerable" {
-                    return false;
-                }
-                if self.unfiltered_extras {
-                    return true;
-                }
-                // `BuildGlobalNamespace::is_object_has_own_property_call` creates/flags a global
-                // name without checking whether the receiver's root identifier is shadowed by a
-                // local parameter, so keep `hasOwnProperty`/`propertyIsEnumerable` on watched roots
-                // even when the root identifier is shadowed.
-                let mut base = n.get_first_child(ast);
-                while let Some(b) = base {
-                    if b.is_get_prop(ast) {
-                        base = b.get_first_child(ast);
-                    } else {
-                        return b.is_name(ast) && self.names.contains(b.get_string_ref(ast));
-                    }
-                }
-                false
+                self.matches_getprop(ast, n)
             }
             Token::MODULE_BODY if self.check_modules => true,
             Token::BLOCK
-                if self.check_modules && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
+                if self.check_modules
+                    && self.check_goog
+                    && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
             {
                 true
             }
@@ -413,7 +533,7 @@ fn push_function_param_shadows<'a>(
             if !s.is_empty()
                 && s != "exports"
                 && s != "goog"
-                && spec.names.contains(s)
+                && spec.contains_name(s)
                 && !shadowed.contains(&s)
             {
                 shadowed.push(s);
@@ -433,6 +553,7 @@ fn scan_param_list_non_plain<'a>(
     shadowed: &mut Vec<&'a JsString>,
     out: &mut Vec<NodeId>,
     spec: &ShadowScanSpec<'_>,
+    depth: u32,
 ) {
     let mut param = param_list.get_first_child(ast);
     while let Some(p) = param {
@@ -441,10 +562,10 @@ fn scan_param_list_non_plain<'a>(
             Token::DEFAULT_VALUE => {
                 if let Some(target) = p.get_first_child(ast) {
                     if !target.is_name(ast) {
-                        scan_subtree_shadowed(ast, target, shadowed, out, spec);
+                        scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, depth);
                     }
                     if let Some(default_expr) = target.get_next(ast) {
-                        scan_subtree_shadowed(ast, default_expr, shadowed, out, spec);
+                        scan_subtree_shadowed_rec(ast, default_expr, shadowed, out, spec, depth);
                     }
                 }
             }
@@ -452,11 +573,11 @@ fn scan_param_list_non_plain<'a>(
                 if let Some(target) = p.get_first_child(ast)
                     && !target.is_name(ast)
                 {
-                    scan_subtree_shadowed(ast, target, shadowed, out, spec);
+                    scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, depth);
                 }
             }
             _ => {
-                scan_subtree_shadowed(ast, p, shadowed, out, spec);
+                scan_subtree_shadowed_rec(ast, p, shadowed, out, spec, depth);
             }
         }
         param = p.get_next(ast);
@@ -468,7 +589,130 @@ enum ScanFrame {
     PopShadow(usize),
 }
 
+const GN_REC_MAX_DEPTH: u32 = 512;
+
+/// Rust-only (performance divergence): direct recursive shadow-aware scanner (eliminates heap
+/// `ScanFrame` push/pop traffic on the hot path), falling back to an explicit stack only if AST
+/// nesting exceeds `GN_REC_MAX_DEPTH`.
 fn scan_subtree_shadowed<'a>(
+    ast: &'a Ast,
+    start: NodeId,
+    shadowed: &mut Vec<&'a JsString>,
+    out: &mut Vec<NodeId>,
+    spec: &ShadowScanSpec<'_>,
+) {
+    scan_subtree_shadowed_rec(ast, start, shadowed, out, spec, 0);
+}
+
+fn scan_subtree_shadowed_rec<'a>(
+    ast: &'a Ast,
+    n: NodeId,
+    shadowed: &mut Vec<&'a JsString>,
+    out: &mut Vec<NodeId>,
+    spec: &ShadowScanSpec<'_>,
+    depth: u32,
+) {
+    if depth >= GN_REC_MAX_DEPTH {
+        scan_subtree_shadowed_iter(ast, n, shadowed, out, spec);
+        return;
+    }
+    let tok = n.get_token(ast);
+    match tok {
+        Token::NUMBER
+        | Token::STRINGLIT
+        | Token::THIS
+        | Token::TRUE
+        | Token::FALSE
+        | Token::NULL
+        | Token::EMPTY
+        | Token::REGEXP
+        | Token::TEMPLATELIT_STRING
+        | Token::BIGINT
+        | Token::BREAK
+        | Token::CONTINUE
+        | Token::DEBUGGER => return,
+        Token::NAME => {
+            if !spec.all_names_shadowed(shadowed) && spec.matches_name(ast, n, shadowed) {
+                out.push(n);
+            }
+            if let Some(c) = n.get_first_child(ast) {
+                let mut child = Some(c);
+                while let Some(ch) = child {
+                    scan_subtree_shadowed_rec(ast, ch, shadowed, out, spec, depth + 1);
+                    child = ch.get_next(ast);
+                }
+            }
+            return;
+        }
+        Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+            if (spec.unfiltered_extras
+                || (!spec.ignore_shadowed_has_own_prop && !shadowed.is_empty()))
+                && spec.matches_getprop(ast, n)
+            {
+                out.push(n);
+            }
+            if let Some(c) = n.get_first_child(ast) {
+                scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, depth + 1);
+            }
+            return;
+        }
+        Token::FUNCTION => {
+            if let Some(name_node) = n.get_first_child(ast) {
+                if spec.matches_node(ast, name_node, shadowed) {
+                    out.push(name_node);
+                }
+                if let Some(param_list) = name_node.get_next(ast)
+                    && let Some(body) = param_list.get_next(ast)
+                {
+                    scan_param_list_non_plain(ast, param_list, shadowed, out, spec, depth + 1);
+                    let prev_len = shadowed.len();
+                    let pushed = push_function_param_shadows(ast, param_list, body, spec, shadowed);
+                    if !spec.can_skip_body_when_shadowed(shadowed) {
+                        scan_subtree_shadowed_rec(ast, body, shadowed, out, spec, depth + 1);
+                    }
+                    if pushed > 0 {
+                        shadowed.truncate(prev_len);
+                    }
+                    return;
+                }
+            }
+        }
+        Token::MODULE_BODY => {
+            if spec.check_modules {
+                out.push(n);
+            }
+        }
+        Token::BLOCK => {
+            if spec.check_modules
+                && spec.check_goog
+                && NodeUtil::is_bundled_goog_module_scope_root(ast, n)
+            {
+                out.push(n);
+            }
+        }
+        Token::CALL
+            if spec.unfiltered_extras
+                && spec.check_goog
+                && n.get_first_child(ast)
+                    .is_some_and(|callee| GOOG_PROVIDE.matches(ast, callee)) =>
+        {
+            if let Some(flag) = spec.saw_provide {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            out.push(n);
+        }
+        _ => {}
+    }
+
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, depth + 1);
+        child = c.get_next(ast);
+    }
+}
+
+#[cold]
+fn scan_subtree_shadowed_iter<'a>(
     ast: &'a Ast,
     start: NodeId,
     shadowed: &mut Vec<&'a JsString>,
@@ -494,7 +738,7 @@ fn scan_subtree_shadowed<'a>(
             if let Some(param_list) = name_node.get_next(ast)
                 && let Some(body) = param_list.get_next(ast)
             {
-                scan_param_list_non_plain(ast, param_list, shadowed, out, spec);
+                scan_param_list_non_plain(ast, param_list, shadowed, out, spec, GN_REC_MAX_DEPTH);
                 let prev_len = shadowed.len();
                 let pushed = push_function_param_shadows(ast, param_list, body, spec, shadowed);
                 if spec.can_skip_body_when_shadowed(shadowed) {
@@ -510,14 +754,12 @@ fn scan_subtree_shadowed<'a>(
         }
 
         if spec.all_names_shadowed(shadowed) {
-            // All watched roots are shadowed and neither `goog` nor module boundaries are active;
-            // only `hasOwnProperty`/`propertyIsEnumerable` calls on watched roots can still match.
             if matches!(tok, Token::GETPROP | Token::OPTCHAIN_GETPROP)
-                && spec.matches_node(ast, n, shadowed)
+                && spec.matches_node_with_token(ast, n, tok, shadowed)
             {
                 out.push(n);
             }
-        } else if spec.matches_node(ast, n, shadowed) {
+        } else if spec.matches_node_with_token(ast, n, tok, shadowed) {
             out.push(n);
         }
 
@@ -598,7 +840,7 @@ fn push_scan_siblings_shadowed<'a>(
                 if spec.matches_node(ast, name_node, cur_shadow) {
                     direct_hits.push(name_node);
                 }
-                scan_param_list_non_plain(ast, param_list, cur_shadow, direct_hits, spec);
+                scan_param_list_non_plain(ast, param_list, cur_shadow, direct_hits, spec, 0);
                 let prev_len = cur_shadow.len();
                 push_function_param_shadows(ast, param_list, body, spec, cur_shadow);
                 if !spec.can_skip_body_when_shadowed(cur_shadow) {
@@ -859,16 +1101,34 @@ impl WatchedRootsFilter {
         let root_chars = parallel_parse::root_source_chars(ast, root);
         let mut hits = Vec::new();
         if fast {
-            let spec = ShadowScanSpec {
-                names: &roots,
-                names_len: root_list.len(),
+            let mut pool_bits: Vec<u64> = Vec::new();
+            let mut has_non_interned = false;
+            for name in &root_list {
+                if let Some(pid) = name.interned_pool_id() {
+                    let word = (pid >> 6) as usize;
+                    if word >= pool_bits.len() {
+                        pool_bits.resize(word + 1, 0);
+                    }
+                    pool_bits[word] |= 1u64 << (pid & 63);
+                } else {
+                    has_non_interned = true;
+                }
+            }
+            let spec = ShadowScanSpec::new(
+                &roots,
+                root_list.len(),
+                pool_bits,
+                has_non_interned,
                 check_goog,
-                check_modules: check_exports,
-                unfiltered_extras: false,
+                check_exports,
+                false,
                 ignore_shadowed_has_own_prop,
-                saw_provide: None,
-            };
-            if root_chars >= GN_PARALLEL_MIN_CHARS {
+                None,
+            );
+            if root_chars >= GN_PARALLEL_MIN_CHARS
+                && parallel_parse::parallel_thread_count_for_chars(1024, 4, root_chars, 500_000, 8)
+                    >= 2
+            {
                 let mut cur_shadow: Vec<&JsString> = Vec::new();
                 let mut shadow_pool: Vec<&JsString> = Vec::new();
                 let mut work_units: Vec<ScanUnit> = Vec::new();
@@ -1404,7 +1664,11 @@ impl GlobalNamespace {
             }
             child = s.get_next(compiler);
         }
-        if traversed_chars < GN_PARALLEL_MIN_CHARS || traversed_scripts.is_empty() {
+        if traversed_chars < GN_PARALLEL_MIN_CHARS
+            || traversed_scripts.is_empty()
+            || parallel_parse::parallel_thread_count_for_chars(1024, 4, traversed_chars, 500_000, 8)
+                < 2
+        {
             return (None, None);
         }
 
@@ -1426,8 +1690,20 @@ impl GlobalNamespace {
         let symbols = global_scope.get_all_symbols(compiler);
         let mut global_var_names: LookupSet<JsString> = LookupSet::with_capacity(symbols.len());
         let mut global_var_names_len = 0usize;
+        let mut pool_bits: Vec<u64> = Vec::new();
+        let mut has_non_interned = false;
         for var in symbols {
-            if global_var_names.insert(var.get_name(compiler)) {
+            let name = var.get_name(compiler);
+            if let Some(pid) = name.interned_pool_id() {
+                let word = (pid >> 6) as usize;
+                if word >= pool_bits.len() {
+                    pool_bits.resize(word + 1, 0);
+                }
+                pool_bits[word] |= 1u64 << (pid & 63);
+            } else {
+                has_non_interned = true;
+            }
+            if global_var_names.insert(name) {
                 global_var_names_len += 1;
             }
         }
@@ -1438,15 +1714,17 @@ impl GlobalNamespace {
         // `goog.provide` call (which can synthesize `IS_PROVIDED` global roots outside
         // `global_var_names`).
         let saw_provide = std::sync::atomic::AtomicBool::new(false);
-        let spec = ShadowScanSpec {
-            names: &global_var_names,
-            names_len: global_var_names_len,
+        let spec = ShadowScanSpec::new(
+            &global_var_names,
+            global_var_names_len,
+            pool_bits,
+            has_non_interned,
             check_goog,
-            check_modules: true,
-            unfiltered_extras: true,
-            ignore_shadowed_has_own_prop: false,
-            saw_provide: Some(&saw_provide),
-        };
+            true,
+            true,
+            false,
+            Some(&saw_provide),
+        );
 
         let mut cur_shadow: Vec<&JsString> = Vec::new();
         let mut shadow_pool: Vec<&JsString> = Vec::new();

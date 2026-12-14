@@ -34,6 +34,7 @@
 use crate::{
     AbstractCompiler,
     abstract_scope::ImplicitVar,
+    change_tracker::ChangeTracker,
     compiler_pass::CompilerPass,
     evaluation_order::EvaluationOrder,
     node_traversal::{Callback, NodeTraversal},
@@ -1052,6 +1053,31 @@ impl Denormalize {
     }
 
     fn apply_pass1_rewrites(&self, compiler: &mut AbstractCompiler, rewrites: &[Pass1Rewrite]) {
+        // Rust-only (performance divergence): deduplicate change-scope reports across Pass 1
+        // rewrites so repeated collapses inside the same function/script record a change once.
+        let mut last_cs: Option<NodeId> = None;
+        let mut reported_cs: LookupSet<NodeId> = LookupSet::default();
+        let mut report_enclosing = |compiler: &mut AbstractCompiler, n: NodeId| {
+            let cs = if n.is_script(compiler) {
+                Some(n)
+            } else {
+                ChangeTracker::get_enclosing_change_scope_root(
+                    &compiler.ast,
+                    n.get_parent(compiler),
+                )
+            };
+            if let Some(cs) = cs {
+                if last_cs != Some(cs) {
+                    last_cs = Some(cs);
+                    if reported_cs.insert(cs) {
+                        compiler.report_change_to_change_scope(cs);
+                    }
+                }
+            } else {
+                compiler.report_change_to_enclosing_scope(n);
+            }
+        };
+
         for &rw in rewrites {
             match rw.kind {
                 Pass1RewriteKind::CollapseForInOrOf => {
@@ -1072,7 +1098,7 @@ impl Denormalize {
                         {
                             n.detach(compiler);
                             for_var.replace_with(compiler, n);
-                            compiler.report_change_to_enclosing_scope(parent);
+                            report_enclosing(compiler, parent);
                         }
                     }
                 }
@@ -1100,7 +1126,7 @@ impl Denormalize {
                         new_initializer
                     };
                     old_initializer.replace_with(compiler, new_initializer);
-                    compiler.report_change_to_enclosing_scope(for_node);
+                    report_enclosing(compiler, for_node);
                 }
                 Pass1RewriteKind::CollapseLogicalAssign => {
                     let n = rw.node;
@@ -1129,7 +1155,7 @@ impl Denormalize {
                         .or_else(|| NodeUtil::get_enclosing_script(compiler, rw.parent))
                         .unwrap();
                     NodeUtil::add_feature_to_script(compiler, script, Feature::LOGICAL_ASSIGNMENT);
-                    compiler.report_change_to_enclosing_scope(rw.parent);
+                    report_enclosing(compiler, rw.parent);
                 }
                 Pass1RewriteKind::CollapseAssign => {
                     let n = rw.node;
@@ -1153,7 +1179,7 @@ impl Denormalize {
                     let info = n.get_jsdoc_info(compiler);
                     op_detached.set_jsdoc_info(compiler, info);
                     n.replace_with(compiler, op_detached);
-                    compiler.report_change_to_enclosing_scope(rw.parent);
+                    report_enclosing(compiler, rw.parent);
                 }
             }
         }

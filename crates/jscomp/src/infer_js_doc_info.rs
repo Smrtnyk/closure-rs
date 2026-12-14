@@ -322,16 +322,19 @@ impl InferJSDocInfo {
         let Some(lhs_jstype) = n.get_first_child(compiler).unwrap().get_jstype(compiler) else {
             return;
         };
-        let prop_name = n.get_string(compiler);
         let (reg, ast) = compiler.get_type_registry_and_ast();
         let Some(lhs_type) = Self::dereferenced(reg, ast, Some(lhs_jstype)) else {
             return;
         };
 
         // Put the JSDoc in the property slot, if there is one.
+        // Rust-only (performance divergence): borrow the property name directly from the AST node
+        // to avoid cloning `JsString` on every extern/JS property JSDoc check.
         let mut type_doc: Option<Arc<JSDocInfo>> = None;
         let mut log = log;
-        let own_slot = lhs_type.get_own_slot(reg, ast, prop_name.clone());
+        let prop_name_ref = n.get_string_ref(ast);
+        let own_slot =
+            closure_jstype::object_type::get_own_slot_by_name_ref(lhs_type, reg, prop_name_ref);
         if let Some(slot) = own_slot
             && slot.get_jsdoc_info(reg).is_none()
         {
@@ -343,27 +346,42 @@ impl InferJSDocInfo {
             type_doc = Some(doc);
         }
 
+        // Rust-only (performance divergence): when `own_slot` was already found and `lhs_type` is
+        // not `Templatized` (and `prop_name != "prototype"` for functions, whose `"prototype"`
+        // slot is separate from `PropertyMap`), `get_property_type` returns `slot.get_type(reg)`
+        // directly (since `has_own_property` is already true, `FunctionType::get_property_type`
+        // skips lazy `call`/`bind`/`apply` synthesis).
         let prop_jstype = if let Some(slot) = own_slot
-            && !lhs_type.is_templatized_type(reg)
-            && !lhs_type.is_function_type(reg)
-            && !lhs_type.is_no_object_type(reg)
-            && !lhs_type.is_no_type(reg)
+            && lhs_type.get_type_class(reg) != JSTypeClass::TEMPLATIZED
+            && (lhs_type.get_type_class(reg) != JSTypeClass::FUNCTION
+                || prop_name_ref != "prototype")
         {
             slot.get_type(reg)
         } else {
-            lhs_type.get_property_type(reg, ast, prop_name)
+            lhs_type.get_property_type(reg, ast, prop_name_ref.clone())
         };
         if !may_attach_jsdoc_to_nominal_or_shape(reg, prop_jstype) {
             return;
         }
         let prop_type = Self::dereferenced(reg, ast, Some(prop_jstype));
         if Self::should_attach_jsdoc_to_nominal_type_or_shape(reg, ast, prop_type, aliased_type) {
+            let obj_type = prop_type.unwrap();
             let doc = type_doc.unwrap_or_else(|| doc_node.get_jsdoc_info(ast).unwrap());
-            // Rust-only: Java computes the qualified name up front; it is only used here.
-            let q_name = n.get_qualified_name(ast);
+            // Rust-only (performance divergence): `attach_jsdoc_info_to_nominal_type_or_shape`
+            // only uses `q_name` for constructors, interfaces, and enums; skip allocating
+            // `n.get_qualified_name(ast)` for ordinary function types (the common extern method
+            // case).
+            let q_name = if obj_type.is_constructor(reg)
+                || obj_type.is_interface(reg)
+                || obj_type.is_enum_type(reg)
+            {
+                n.get_qualified_name(ast)
+            } else {
+                None
+            };
             Self::attach_jsdoc_info_to_nominal_type_or_shape(
                 reg,
-                prop_type.unwrap(),
+                obj_type,
                 doc,
                 q_name.as_ref(),
                 log,

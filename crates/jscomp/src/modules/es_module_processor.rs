@@ -44,7 +44,112 @@ use crate::{
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{check_state, js_string::JsString, node::NodeId, token::Token};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, LazyLock},
+};
+
+/// Rust-only (performance divergence): controls the direct `&Ast` pre-scan that skips
+/// `NodeTraversal` (`FindMutableExports`) when no exported local name is assigned inside a
+/// function or static block (`CLOSURE_RS_FAST_MUTABLE_EXPORTS=off|verify`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastMutableExportsMode {
+    On,
+    Off,
+    Verify,
+}
+
+static FAST_MUTABLE_EXPORTS_MODE: LazyLock<FastMutableExportsMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_FAST_MUTABLE_EXPORTS").as_deref() {
+            Ok("off") => FastMutableExportsMode::Off,
+            Ok("verify") => FastMutableExportsMode::Verify,
+            _ => FastMutableExportsMode::On,
+        },
+    );
+
+/// Rust-only (performance divergence): fast read-only `&Ast` pre-scan equivalent to checking
+/// whether `FindMutableExports` can possibly find any candidate mutation inside a non-module hoist
+/// scope (`FUNCTION` or class `STATIC_BLOCK`). Conservative: returns `true` whenever any exported
+/// local name appears as an l-value inside a nested hoist scope, falling back to full
+/// `NodeTraversal` for exact lexical shadowing resolution.
+fn may_have_mutable_local_export(
+    ast: &closure_rhino::node::Ast,
+    root: NodeId,
+    local_exports: &[Export],
+) -> bool {
+    let mut names: Vec<&JsString> = Vec::with_capacity(local_exports.len());
+    for e in local_exports {
+        if let Some(name) = e.local_name() {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return false;
+    }
+    let name_set: Option<closure_rhino::fast_hash::LookupSet<&JsString>> = if names.len() > 12 {
+        Some(names.iter().copied().collect())
+    } else {
+        None
+    };
+
+    fn walk(
+        ast: &closure_rhino::node::Ast,
+        n: NodeId,
+        parent_tok: Token,
+        hoist_depth: usize,
+        names: &[&JsString],
+        name_set: Option<&closure_rhino::fast_hash::LookupSet<&JsString>>,
+    ) -> bool {
+        let tok = n.get_token(ast);
+        if hoist_depth > 0 && tok == Token::NAME {
+            let s = n.get_string_ref(ast);
+            let is_exported = match name_set {
+                Some(set) => set.contains(s),
+                None => names.contains(&s),
+            };
+            if is_exported && NodeUtil::is_l_value(ast, n) {
+                return true;
+            }
+            return false;
+        }
+        if tok == Token::FUNCTION {
+            // A function declaration's own name belongs to the enclosing scope (module scope when
+            // `hoist_depth == 0`), while parameters and body belong to the function's hoist scope.
+            let is_decl = NodeUtil::is_function_declaration(ast, n);
+            let mut child = n.get_first_child(ast);
+            let mut first = true;
+            while let Some(c) = child {
+                let child_depth = if first && is_decl {
+                    hoist_depth
+                } else {
+                    hoist_depth + 1
+                };
+                if walk(ast, c, tok, child_depth, names, name_set) {
+                    return true;
+                }
+                first = false;
+                child = c.get_next(ast);
+            }
+            return false;
+        }
+        let next_depth = if tok == Token::BLOCK && parent_tok == Token::CLASS_MEMBERS {
+            hoist_depth + 1
+        } else {
+            hoist_depth
+        };
+        let mut child = n.get_first_child(ast);
+        while let Some(c) = child {
+            if walk(ast, c, tok, next_depth, names, name_set) {
+                return true;
+            }
+            child = c.get_next(ast);
+        }
+        false
+    }
+
+    walk(ast, root, Token::ROOT, 0, &names, name_set.as_ref())
+}
 
 /// Error occurs when there is an ambiguous export, which can happen if there are multiple
 /// `export * from` statements. If two modules that were `export * from`'d have the same key as an
@@ -288,13 +393,45 @@ impl UnresolvedModuleBuilder {
         }
 
         // Rust-only (performance divergence): skip FindMutableExports traversal when a module has
-        // no local exports.
+        // no local exports, or when the fast `&Ast` pre-scan proves no exported local name is
+        // assigned inside any function or class static block.
         if !local_exports.is_empty() {
-            NodeTraversal::traverse(
-                compiler,
-                self.root,
-                &mut FindMutableExports::new(&mut local_exports),
-            );
+            match *FAST_MUTABLE_EXPORTS_MODE {
+                FastMutableExportsMode::Off => {
+                    NodeTraversal::traverse(
+                        compiler,
+                        self.root,
+                        &mut FindMutableExports::new(&mut local_exports),
+                    );
+                }
+                FastMutableExportsMode::On => {
+                    if may_have_mutable_local_export(&compiler.ast, self.root, &local_exports) {
+                        NodeTraversal::traverse(
+                            compiler,
+                            self.root,
+                            &mut FindMutableExports::new(&mut local_exports),
+                        );
+                    }
+                }
+                FastMutableExportsMode::Verify => {
+                    let may_mutate =
+                        may_have_mutable_local_export(&compiler.ast, self.root, &local_exports);
+                    let mut expected = local_exports.clone();
+                    NodeTraversal::traverse(
+                        compiler,
+                        self.root,
+                        &mut FindMutableExports::new(&mut expected),
+                    );
+                    if may_mutate {
+                        local_exports = expected;
+                    } else {
+                        assert_eq!(
+                            local_exports, expected,
+                            "CLOSURE_RS_FAST_MUTABLE_EXPORTS=verify: skipped FindMutableExports missed a mutable export"
+                        );
+                    }
+                }
+            }
         }
 
         UnresolvedModule::Es(UnresolvedEsModule::new(

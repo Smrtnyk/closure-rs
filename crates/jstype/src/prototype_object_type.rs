@@ -195,6 +195,7 @@ impl PrototypeObjectType for TypeId {
     fn set_implicit_prototype(self, reg: &mut JSTypeRegistry, implicit_prototype: Option<TypeId>) {
         check_state!(!self.has_cached_values(reg));
         reg.prototype_data_mut(self).implicit_prototype_fallback = implicit_prototype;
+        reg.bump_prototype_mutation_epoch();
         if let Some(proto) = implicit_prototype {
             self.maybe_loosen_typechecking_due_to_forward_referenced_supertype(reg, proto);
         }
@@ -518,7 +519,11 @@ pub fn resolve_internal(
 ) -> TypeId {
     if let Some(implicit_prototype) = t.get_implicit_prototype(reg, ast) {
         let resolved = implicit_prototype.resolve_with_reporter(reg, ast, reporter);
-        reg.prototype_data_mut(t).implicit_prototype_fallback = resolved.to_object_type(reg);
+        let new_fallback = resolved.to_object_type(reg);
+        if reg.prototype_data(t).implicit_prototype_fallback != new_fallback {
+            reg.prototype_data_mut(t).implicit_prototype_fallback = new_fallback;
+            reg.bump_prototype_mutation_epoch();
+        }
     }
     for prop in reg.prototype_data(t).properties.values() {
         let type_ = prop.get_type(reg).resolve_with_reporter(reg, ast, reporter);

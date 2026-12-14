@@ -36,11 +36,6 @@ use crate::check_level::CheckLevel;
 use crate::coding_convention::{Cache, CodingConvention};
 use crate::compiler_pass::CompilerPass;
 use crate::diagnostic_type::DiagnosticType;
-use crate::graph::di_graph::DiGraphNode;
-use crate::graph::fixed_point_graph_traversal::FixedPointGraphTraversal;
-use crate::graph::graph::Graph;
-use crate::graph::graphviz_graph::GraphvizValue;
-use crate::graph::linked_directed_graph::LinkedDirectedGraph;
 use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
@@ -60,8 +55,14 @@ use closure_rhino::node::{Ast, NodeId, SideEffectFlags};
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn anonymous_summary_name() -> JsString {
+    static NAME: OnceLock<JsString> = OnceLock::new();
+    NAME.get_or_init(|| JsString::from("<anonymous>")).clone()
+}
 
 // port: PureFunctionIdentifier#UNUSED_ARTIFICIAL_PURE_ANNOTATION
 // Enable this error if you are debugging why a `@nosideeffects` annotation seems to be ignored.
@@ -130,7 +131,10 @@ pub struct PureFunctionIdentifier {
     /// Each node represents an aggregate summary of every function with a particular name. The
     /// edge values indicate the details of the invocation necessary to propagate function
     /// impurity from callee to caller.
-    reverse_call_graph: LinkedDirectedGraph<SummaryId, SideEffectPropagation>,
+    /// Rust-only (performance divergence): dense adjacency list indexed by callee `SummaryId.0`,
+    /// replacing `LinkedDirectedGraph` + `FixedPointGraphTraversal` to eliminate per-node/edge
+    /// allocations and accelerate fixed-point propagation.
+    reverse_call_edges: Vec<Vec<(SummaryId, SideEffectPropagation)>>,
 
     /// A summary for a function for which no definition was found.
     ///
@@ -202,10 +206,10 @@ impl PureFunctionIdentifier {
         implicit_pure_fn: NodeId,
     ) -> Self {
         let mut summaries = Vec::new();
-        let mut reverse_call_graph = LinkedDirectedGraph::create_without_annotations();
+        let mut reverse_call_edges = Vec::new();
         let unknown_function_summary = AmbiguatedFunctionSummary::create_in_graph(
             &mut summaries,
-            &mut reverse_call_graph,
+            &mut reverse_call_edges,
             JsString::from("<unknown>"),
         );
         summaries[unknown_function_summary.0]
@@ -220,7 +224,7 @@ impl PureFunctionIdentifier {
             extern_functions_with_summaries: Vec::new(),
             artificially_pure_literals_for_debugging: IndexSet::<_>::default(),
             all_function_calls: Vec::new(),
-            reverse_call_graph,
+            reverse_call_edges,
             unknown_function_summary,
             implicit_pure_fn,
             assume_getters_are_pure,
@@ -725,7 +729,7 @@ impl PureFunctionIdentifier {
             .filter(|(key, _)| matches!(key, ReferenceKey::Prop(_)))
             .count();
         self.summaries.reserve(2 * names + 1);
-        self.reverse_call_graph.reserve(2 * names + 1, 0);
+        self.reverse_call_edges.reserve(2 * names + 1);
         self.summaries_by_name.reserve(names - props);
         self.summaries_by_prop_name.reserve(props);
         // Create and store a summary for all known names.
@@ -735,7 +739,7 @@ impl PureFunctionIdentifier {
                 ReferenceKey::Name(name) => {
                     let summary = AmbiguatedFunctionSummary::create_in_graph(
                         &mut self.summaries,
-                        &mut self.reverse_call_graph,
+                        &mut self.reverse_call_edges,
                         name.clone(),
                     );
                     self.summaries_by_name.insert(name.clone(), summary);
@@ -744,7 +748,7 @@ impl PureFunctionIdentifier {
                 ReferenceKey::Prop(name) => {
                     let summary = AmbiguatedFunctionSummary::create_in_graph(
                         &mut self.summaries,
-                        &mut self.reverse_call_graph,
+                        &mut self.reverse_call_edges,
                         name.clone(),
                     );
                     self.summaries[summary.0].name_is_prop = true;
@@ -755,27 +759,29 @@ impl PureFunctionIdentifier {
             summaries_for_names.push(summary);
         }
 
-        let pop_threads = if !self.validate_artificial_purity {
-            match mode {
-                PfiParallelMode::Off => 1,
-                PfiParallelMode::Verify if references_by_name.len() >= 2 => {
-                    parallel_thread_count(references_by_name.len(), 1, 8).max(2)
-                }
-                PfiParallelMode::Verify => 1,
-                PfiParallelMode::On => parallel_thread_count_for_chars(
-                    references_by_name.len(),
-                    7_000,
-                    root_chars,
-                    10_000_000,
-                    8,
-                ),
+        let _ = root_chars;
+        let pop_threads = match mode {
+            PfiParallelMode::Off => 1,
+            PfiParallelMode::Verify if references_by_name.len() >= 2 => {
+                parallel_thread_count(references_by_name.len(), 1, 8).max(2)
             }
-        } else {
-            1
+            PfiParallelMode::Verify => 1,
+            // Rust-only (performance divergence): `references_by_name` includes all browser extern
+            // globals/properties in addition to user code, so scale worker count with user program
+            // size (single-threaded on small < 200K compiles to avoid per-thread mimalloc arena
+            // RSS spikes, up to 8 threads on medium/large compiles).
+            PfiParallelMode::On => {
+                if root_chars < 200_000 {
+                    1
+                } else {
+                    parallel_thread_count(references_by_name.len(), 1_000, 8)
+                }
+            }
         };
         if pop_threads >= 2 {
             enum PopDefOutcome {
                 InvalidOrEmpty,
+                Single(NodeId),
                 Callables(Vec<NodeId>),
                 NeedsSerial,
             }
@@ -788,12 +794,13 @@ impl PureFunctionIdentifier {
                 ranges.push((s, e));
                 s = e;
             }
-            let mut chunk_outcomes: Vec<Vec<PopDefOutcome>> =
+            let mut chunk_outcomes: Vec<Vec<(PopDefOutcome, Vec<NodeId>)>> =
                 (0..ranges.len()).map(|_| Vec::new()).collect();
             {
                 let ast: &Ast = &compiler.ast;
                 let ast_analyzer = &self.ast_analyzer;
                 let implicit_pure_fn = self.implicit_pure_fn;
+                let validate_artificial_purity = self.validate_artificial_purity;
                 let use_types = compiler
                     .get_options()
                     .should_use_types_for_local_optimization();
@@ -801,10 +808,12 @@ impl PureFunctionIdentifier {
                 let batches =
                     run_scoped_indexed("pfi-pop-defs", pop_threads, &ranges, |_, &(start, end)| {
                         let mut out = Vec::with_capacity(end - start);
+                        let mut callables_buf: Vec<NodeId> = Vec::with_capacity(8);
                         for (_, refs) in &refs_slice[start..end] {
                             let mut invalid = false;
                             let mut needs_serial = false;
-                            let mut all_callables: Vec<NodeId> = Vec::new();
+                            let mut art_pure: Vec<NodeId> = Vec::new();
+                            callables_buf.clear();
                             for &reference in *refs {
                                 if !Self::is_definitely_r_value(ast, reference) {
                                     let Some(rvalue) =
@@ -813,15 +822,28 @@ impl PureFunctionIdentifier {
                                         invalid = true;
                                         break;
                                     };
+                                    let prev_len = callables_buf.len();
                                     match collect_callable_leaves_readonly_ast(
                                         ast,
                                         ast_analyzer,
                                         implicit_pure_fn,
                                         use_types,
                                         rvalue,
-                                        &mut all_callables,
+                                        &mut callables_buf,
                                     ) {
-                                        Ok(true) => {}
+                                        Ok(true) => {
+                                            if validate_artificial_purity
+                                                && !reference.is_from_externs(ast)
+                                            {
+                                                for &callable in &callables_buf[prev_len..] {
+                                                    if NodeUtil::get_best_jsdoc_info(ast, callable)
+                                                        .is_some_and(|j| j.is_no_side_effects())
+                                                    {
+                                                        art_pure.push(callable);
+                                                    }
+                                                }
+                                            }
+                                        }
                                         Ok(false) => {
                                             invalid = true;
                                             break;
@@ -833,13 +855,17 @@ impl PureFunctionIdentifier {
                                     }
                                 }
                             }
-                            if needs_serial {
-                                out.push(PopDefOutcome::NeedsSerial);
-                            } else if invalid || all_callables.is_empty() {
-                                out.push(PopDefOutcome::InvalidOrEmpty);
+                            let outcome = if needs_serial {
+                                art_pure.clear();
+                                PopDefOutcome::NeedsSerial
+                            } else if invalid || callables_buf.is_empty() {
+                                PopDefOutcome::InvalidOrEmpty
+                            } else if callables_buf.len() == 1 {
+                                PopDefOutcome::Single(callables_buf[0])
                             } else {
-                                out.push(PopDefOutcome::Callables(all_callables));
-                            }
+                                PopDefOutcome::Callables(callables_buf.clone())
+                            };
+                            out.push((outcome, art_pure));
                         }
                         Some(out)
                     });
@@ -852,12 +878,29 @@ impl PureFunctionIdentifier {
 
             let mut idx = 0usize;
             for chunk in chunk_outcomes {
-                for outcome in chunk {
+                for (outcome, art_pure) in chunk {
                     let summary_for_name = summaries_for_names[idx];
+                    if !art_pure.is_empty() {
+                        for callable in art_pure {
+                            self.artificially_pure_literals_for_debugging
+                                .insert(callable);
+                        }
+                        self.summaries[summary_for_name.0].set_collect_impure_debugging_reason();
+                    }
                     match outcome {
                         PopDefOutcome::InvalidOrEmpty => {
                             self.summaries[summary_for_name.0]
                                 .set_mutates_global_state_and_all_other_flags(compiler, None);
+                        }
+                        PopDefOutcome::Single(rvalue) => {
+                            if rvalue.is_function(compiler) {
+                                self.put_summary_for_function(compiler, rvalue, summary_for_name);
+                            } else if !NodeUtil::is_undefined(compiler, rvalue) {
+                                let rvalue_summary =
+                                    self.lookup_summary_for_reference(compiler, rvalue);
+                                self.reverse_call_edges[rvalue_summary.0]
+                                    .push((summary_for_name, SideEffectPropagation::for_alias()));
+                            }
                         }
                         PopDefOutcome::Callables(callables) => {
                             for rvalue in callables {
@@ -871,11 +914,10 @@ impl PureFunctionIdentifier {
                                 } else {
                                     let rvalue_summary =
                                         self.lookup_summary_for_reference(compiler, rvalue);
-                                    self.reverse_call_graph.connect_nodes(
-                                        self.summaries[rvalue_summary.0].graph_node,
+                                    self.reverse_call_edges[rvalue_summary.0].push((
+                                        summary_for_name,
                                         SideEffectPropagation::for_alias(),
-                                        self.summaries[summary_for_name.0].graph_node,
-                                    );
+                                    ));
                                 }
                             }
                         }
@@ -894,7 +936,7 @@ impl PureFunctionIdentifier {
         }
         let implicit = AmbiguatedFunctionSummary::create_in_graph(
             &mut self.summaries,
-            &mut self.reverse_call_graph,
+            &mut self.reverse_call_edges,
             JsString::from("<implicit pure class ctor"),
         );
         self.put_summary_for_function(compiler, self.implicit_pure_fn, implicit);
@@ -915,7 +957,7 @@ impl PureFunctionIdentifier {
         // analysis.
 
         let mut invalid = false;
-        let mut rvalues_assigned_to_name: Vec<Vec<NodeId>> = Vec::new();
+        let mut rvalues_assigned_to_name: Vec<NodeId> = Vec::new();
         for &reference in references {
             // Eliminate any references that we're sure are R-values themselves. Otherwise
             // there's a high probability we'll inspect an R-value for futher R-values. We wouldn't
@@ -955,7 +997,7 @@ impl PureFunctionIdentifier {
                     }
                 }
 
-                rvalues_assigned_to_name.push(callables);
+                rvalues_assigned_to_name.extend(callables);
             }
         }
 
@@ -967,42 +1009,52 @@ impl PureFunctionIdentifier {
             self.summaries[summary_for_name.0]
                 .set_mutates_global_state_and_all_other_flags(compiler, None);
         } else {
-            for callables in rvalues_assigned_to_name {
-                for rvalue in callables {
-                    if rvalue.is_function(compiler) {
-                        self.put_summary_for_function(compiler, rvalue, summary_for_name);
-                    } else if NodeUtil::is_undefined(compiler, rvalue) {
-                    } else {
-                        let rvalue_summary = self.lookup_summary_for_reference(compiler, rvalue);
+            for rvalue in rvalues_assigned_to_name {
+                if rvalue.is_function(compiler) {
+                    self.put_summary_for_function(compiler, rvalue, summary_for_name);
+                } else if NodeUtil::is_undefined(compiler, rvalue) {
+                } else {
+                    let rvalue_summary = self.lookup_summary_for_reference(compiler, rvalue);
 
-                        self.reverse_call_graph.connect_nodes(
-                            self.summaries[rvalue_summary.0].graph_node,
-                            SideEffectPropagation::for_alias(),
-                            self.summaries[summary_for_name.0].graph_node,
-                        );
-                    }
+                    self.reverse_call_edges[rvalue_summary.0]
+                        .push((summary_for_name, SideEffectPropagation::for_alias()));
                 }
             }
         }
     }
 
-    /// Propagate side effect information in `reverse_call_graph` from callees to callers.
+    /// Propagate side effect information in `reverse_call_edges` from callees to callers.
     ///
     /// This is an iterative process executed until a fixed point, where no caller summary would
-    /// be given new side-effects from from any callee summary, is reached.
+    /// be given new side-effects from any callee summary, is reached.
     // port: PureFunctionIdentifier#propagateSideEffects
     fn propagate_side_effects(&mut self, compiler: &mut AbstractCompiler) {
+        let n = self.summaries.len();
+        let mut queue = VecDeque::with_capacity(n);
+        let mut in_queue = vec![false; n];
+        for i in 0..n {
+            if !self.reverse_call_edges[i].is_empty()
+                && (self.summaries[i].bitmask != 0 || self.summaries[i].mutated_param_mask != 0)
+            {
+                in_queue[i] = true;
+                queue.push_back(SummaryId(i));
+            }
+        }
         let summaries = &mut self.summaries;
         let entries = &self.function_stack_entries;
-        FixedPointGraphTraversal::new_traversal(
-            |_graph: &mut LinkedDirectedGraph<SummaryId, SideEffectPropagation>,
-             source: SummaryId,
-             edge: SideEffectPropagation,
-             destination: SummaryId| {
-                edge.propagate(compiler, entries, summaries, source, destination)
-            },
-        )
-        .compute_fixed_point(&mut self.reverse_call_graph);
+        let edges = &self.reverse_call_edges;
+        while let Some(source) = queue.pop_front() {
+            in_queue[source.0] = false;
+            for &(dest, ref edge) in &edges[source.0] {
+                if edge.propagate(compiler, entries, summaries, source, dest)
+                    && !in_queue[dest.0]
+                    && !edges[dest.0].is_empty()
+                {
+                    in_queue[dest.0] = true;
+                    queue.push_back(dest);
+                }
+            }
+        }
     }
 
     /// Rust-only (performance divergence): compute `SideEffectFlags` for one invocation without
@@ -1126,13 +1178,23 @@ impl PureFunctionIdentifier {
         call_node: NodeId,
     ) -> Result<SideEffectFlags, ()> {
         let mut flags = SideEffectFlags::new();
-        let is_call_or_ttl = Self::is_call_or_tagged_template_lit(ast, call_node);
+        let call_tok = call_node.get_token(ast);
+        let is_call_or_ttl = matches!(
+            call_tok,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::TAGGED_TEMPLATELIT
+        );
         let first_child = call_node.get_first_child(ast).unwrap();
-        let is_via_call_or_apply = Self::is_invocation_via_call_or_apply(ast, call_node);
+        let first_tok = first_child.get_token(ast);
+        let is_via_call_or_apply =
+            first_tok != Token::NAME && Self::is_invocation_via_call_or_apply(ast, call_node);
 
-        let cache_call = convention.describe_caching_call(ast, call_node);
+        let cache_call = if call_tok == Token::CALL {
+            convention.describe_caching_call(ast, call_node)
+        } else {
+            None
+        };
         let fast_summary = if matches!(
-            first_child.get_token(ast),
+            first_tok,
             Token::NAME | Token::GETPROP | Token::OPTCHAIN_GETPROP
         ) && !is_via_call_or_apply
             && cache_call.is_none()
@@ -1286,7 +1348,7 @@ impl PureFunctionIdentifier {
             PfiParallelMode::Verify if total >= 2 => parallel_thread_count(total, 1, 8).max(2),
             PfiParallelMode::Verify => 1,
             PfiParallelMode::On => {
-                parallel_thread_count_for_chars(total, 20_000, root_chars, 10_000_000, 8)
+                parallel_thread_count_for_chars(total, 3_000, root_chars, 200_000, 8)
             }
         };
 
@@ -2295,11 +2357,7 @@ impl<'a> FunctionBodyAnalyzer<'a> {
                 arguments_match_parameters,
                 propagates_throws,
             );
-            self.pfi.reverse_call_graph.connect_nodes(
-                self.pfi.summaries[callee_info.0].graph_node,
-                edge,
-                self.pfi.summaries[caller_info.0].graph_node,
-            );
+            self.pfi.reverse_call_edges[callee_info.0].push((caller_info, edge));
         }
     }
 
@@ -2410,8 +2468,8 @@ impl ScopedCallback for FunctionBodyAnalyzer<'_> {
             // populateDatastructuresForAnalysisTraversal. For example, an anonymous function.
             let summary = AmbiguatedFunctionSummary::create_in_graph(
                 &mut self.pfi.summaries,
-                &mut self.pfi.reverse_call_graph,
-                JsString::from("<anonymous>"),
+                &mut self.pfi.reverse_call_edges,
+                anonymous_summary_name(),
             );
             self.pfi.put_summary_for_function(t, function, summary);
         }
@@ -2538,13 +2596,6 @@ struct SideEffectPropagation {
     /// Rust-only (performance divergence): precomputed locality when created by the parallel
     /// `&Ast` analyzer (`call_scope` and `caller_entry` are `None`).
     precomputed: Option<PrecomputedCallLocality>,
-}
-
-impl GraphvizValue for SideEffectPropagation {
-    // Java's default `Object#toString`; this pass never prints the graph.
-    fn to_graphviz_string(&self) -> String {
-        format!("{self:?}")
-    }
 }
 
 impl SideEffectPropagation {
@@ -2822,8 +2873,9 @@ struct AmbiguatedFunctionSummary {
     /// Rust-only (performance divergence): `name` is a property name, which Java's name carries
     /// with `PROP_NAME_PREFIX` (see `populate_datastructures_for_analysis_traversal`).
     name_is_prop: bool,
-    // The node holding this summary in the reverse call graph.
-    graph_node: DiGraphNode,
+    // The dense index holding this summary in `PureFunctionIdentifier::summaries` and
+    // `reverse_call_edges`.
+    id: SummaryId,
     // The side effect flags for this set of functions.
     // TODO(nickreid): Replace this with a `Node.SideEffectFlags`.
     bitmask: i32,
@@ -2845,29 +2897,25 @@ impl AmbiguatedFunctionSummary {
     const MUTATES_THIS: i32 = 1 << 2;
     const MUTATES_ARGUMENTS: i32 = 1 << 3;
 
-    /// Adds a new summary node to `graph`, storing the node and returning the summary.
+    /// Adds a new summary slot to `summaries` and `reverse_call_edges`.
     // port: PureFunctionIdentifier.AmbiguatedFunctionSummary#createInGraph
     fn create_in_graph(
         summaries: &mut Vec<AmbiguatedFunctionSummary>,
-        graph: &mut LinkedDirectedGraph<SummaryId, SideEffectPropagation>,
+        reverse_call_edges: &mut Vec<Vec<(SummaryId, SideEffectPropagation)>>,
         name: JsString,
     ) -> SummaryId {
         let id = SummaryId(summaries.len());
-        let summary = Self::new(graph, id, name);
-        summaries.push(summary);
+        summaries.push(Self::new(id, name));
+        reverse_call_edges.push(Vec::new());
         id
     }
 
     // port: PureFunctionIdentifier.AmbiguatedFunctionSummary#AmbiguatedFunctionSummary
-    fn new(
-        graph: &mut LinkedDirectedGraph<SummaryId, SideEffectPropagation>,
-        id: SummaryId,
-        name: JsString,
-    ) -> Self {
+    fn new(id: SummaryId, name: JsString) -> Self {
         Self {
             name,
             name_is_prop: false,
-            graph_node: graph.create_node(id),
+            id,
             bitmask: 0,
             mutated_param_mask: 0,
             collect_impure_debugging_reason: false,
@@ -3008,7 +3056,7 @@ impl fmt::Display for AmbiguatedFunctionSummary {
             f,
             "AmbiguatedFunctionSummary{{name={}, graphNode={}, sideEffects={}}}",
             self.java_name().to_string_lossy(),
-            self.graph_node.0,
+            self.id.0,
             self.side_effects_to_string()
         )
     }
@@ -3306,11 +3354,40 @@ fn pfi_name_bit(name: &JsString) -> u64 {
     1u64 << ((h >> 58) as u32)
 }
 
+const PFI_BLOOM32K_WORDS: usize = 512;
+
+#[inline]
+fn pfi_bloom32k_hashes(s: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    let h2 = h1.rotate_right(17).wrapping_mul(0x85eb_ca6b);
+    (
+        ((h1 >> 23) & 511) as usize,
+        1u64 << ((h1 >> 17) & 63),
+        ((h2 >> 23) & 511) as usize,
+        1u64 << ((h2 >> 17) & 63),
+    )
+}
+
+#[inline]
+fn pfi_bloom32k_insert(bloom: &mut [u64; PFI_BLOOM32K_WORDS], s: &JsString) {
+    let (w1, b1, w2, b2) = pfi_bloom32k_hashes(s);
+    bloom[w1] |= b1;
+    bloom[w2] |= b2;
+}
+
+#[inline]
+fn pfi_bloom32k_contains(bloom: &[u64; PFI_BLOOM32K_WORDS], s: &JsString) -> bool {
+    let (w1, b1, w2, b2) = pfi_bloom32k_hashes(s);
+    (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
+}
+
 struct PfiShared<'a> {
     ast: &'a Ast,
     convention: &'a dyn CodingConvention,
     ast_analyzer: &'a AstAnalyzer,
     accessor_summary: Option<&'a AccessorSummary>,
+    has_accessors: bool,
+    accessor_bloom: Box<[u64; PFI_BLOOM32K_WORDS]>,
     assume_getters_are_pure: bool,
     use_types_for_local_optimization: bool,
     implicit_pure_fn: NodeId,
@@ -3324,7 +3401,10 @@ struct PfiShared<'a> {
 impl PfiShared<'_> {
     #[inline]
     fn get_property_kind(&self, name: &JsString) -> PropertyAccessKind {
-        if self.assume_getters_are_pure {
+        if self.assume_getters_are_pure
+            || !self.has_accessors
+            || !pfi_bloom32k_contains(&self.accessor_bloom, name)
+        {
             PropertyAccessKind::NORMAL
         } else {
             self.accessor_summary
@@ -3574,8 +3654,13 @@ impl<'a> PfiWorker<'a> {
         self.shared.ast
     }
 
-    fn traversal_creates_block_scope(ast: &Ast, n: NodeId) -> Result<bool, ()> {
-        Ok(match n.get_token(ast) {
+    #[inline]
+    fn traversal_creates_block_scope_for_token(
+        ast: &Ast,
+        n: NodeId,
+        token: Token,
+    ) -> Result<bool, ()> {
+        Ok(match token {
             Token::BLOCK => {
                 if n.is_synthetic_block(ast) {
                     return Err(());
@@ -3592,28 +3677,49 @@ impl<'a> PfiWorker<'a> {
         })
     }
 
-    fn add_to_catch_depth_if_try_block(&mut self, n: NodeId, delta: i32) {
+    #[inline]
+    fn is_try_block_with_catch(&self, block_node: NodeId) -> bool {
         let ast = self.ast();
-        let Some(parent) = n.get_parent(ast) else {
-            return;
+        let Some(parent) = block_node.get_parent(ast) else {
+            return false;
         };
-        if !n.is_block(ast) || !parent.is_try(ast) || !n.is_first_child_of(ast, Some(parent)) {
-            return;
+        if !parent.is_try(ast) || !block_node.is_first_child_of(ast, Some(parent)) {
+            return false;
         }
-        let js_catch = n.get_next(ast).unwrap().get_first_child(ast);
-        if js_catch.is_none() {
-            return;
-        }
-        if let Some(frame) = self.fn_stack.last_mut() {
-            frame.catch_depth += delta;
-        }
+        block_node
+            .get_next(ast)
+            .unwrap()
+            .get_first_child(ast)
+            .is_some()
     }
 
     /// Exact post-order invocation collector matching `NodeTraversal` (including `CLASS` and
     /// `CLASS_MEMBERS` child ordering).
     fn collect_calls_only(&mut self, n: NodeId) {
         let ast = self.ast();
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.collect_calls_only(c);
+                    child = c.get_next(ast);
+                }
+                return;
+            }
             Token::CLASS => {
                 let class_name = n.get_first_child(ast).unwrap();
                 let extends_clause = class_name.get_next(ast).unwrap();
@@ -3621,9 +3727,11 @@ impl<'a> PfiWorker<'a> {
                 self.collect_calls_only(extends_clause);
                 self.collect_calls_only(class_name);
                 self.collect_calls_only_class_members(body);
+                return;
             }
             Token::CLASS_MEMBERS => {
                 self.collect_calls_only_class_members(n);
+                return;
             }
             _ => {
                 let mut child = n.get_first_child(ast);
@@ -3633,7 +3741,10 @@ impl<'a> PfiWorker<'a> {
                 }
             }
         }
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
     }
@@ -3671,7 +3782,29 @@ impl<'a> PfiWorker<'a> {
 
     fn walk_global_node(&mut self, n: NodeId) {
         let ast = self.ast();
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_global_node(c);
+                    child = c.get_next(ast);
+                }
+                return;
+            }
             Token::FUNCTION => {
                 self.walk_function(n);
                 return;
@@ -3696,7 +3829,10 @@ impl<'a> PfiWorker<'a> {
             self.walk_global_node(c);
             child = c.get_next(ast);
         }
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
     }
@@ -3901,7 +4037,39 @@ impl<'a> PfiWorker<'a> {
 
     fn walk_skip_node(&mut self, n: NodeId) -> Result<(), ()> {
         let ast = self.ast();
-        match n.get_token(ast) {
+        let token = n.get_token(ast);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        self.walk_skip_node(c)?;
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return Ok(());
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_skip_node(c)?;
+                }
+                return Ok(());
+            }
             Token::FUNCTION => {
                 self.walk_function(n);
                 return Ok(());
@@ -3926,7 +4094,10 @@ impl<'a> PfiWorker<'a> {
             self.walk_skip_node(c)?;
             child = c.get_next(ast);
         }
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
         Ok(())
@@ -4031,6 +4202,26 @@ impl<'a> PfiWorker<'a> {
         {
             return self.declare_var(scope_idx, first);
         }
+        // Fast path for plain `PARAM_LIST(NAME, NAME, ...)` without allocating a `Vec`.
+        if n.is_param_list(ast) {
+            let mut all_plain = true;
+            let mut c = n.get_first_child(ast);
+            while let Some(ch) = c {
+                if !ch.is_name(ast) {
+                    all_plain = false;
+                    break;
+                }
+                c = ch.get_next(ast);
+            }
+            if all_plain {
+                let mut c = n.get_first_child(ast);
+                while let Some(ch) = c {
+                    self.declare_var(scope_idx, ch)?;
+                    c = ch.get_next(ast);
+                }
+                return Ok(());
+            }
+        }
         let mut lhs_nodes = Vec::new();
         NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| lhs_nodes.push(lhs));
         for lhs in lhs_nodes {
@@ -4116,6 +4307,13 @@ impl<'a> PfiWorker<'a> {
     ) -> Result<(), ()> {
         let ast = self.ast();
         match n.get_token(ast) {
+            Token::EXPR_RESULT
+            | Token::RETURN
+            | Token::THROW
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::EMPTY
+            | Token::DEBUGGER => return Ok(()),
             Token::VAR => {
                 if let Some(hs) = hoist_scope {
                     self.declare_lhs(hs, n)?;
@@ -4283,27 +4481,142 @@ impl<'a> PfiWorker<'a> {
     fn walk_fn_node(&mut self, n: NodeId) -> Result<(), ()> {
         let ast = self.ast();
         let token = n.get_token(ast);
-        if token == Token::FUNCTION {
-            self.walk_function(n);
-            return Ok(());
-        }
-        if token == Token::CLASS {
-            if self.fn_stack.last().unwrap().hit_global_mutation {
-                return self.walk_skip_node(n);
+        match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::NAME => {
+                let Some(value) = n.get_first_child(ast) else {
+                    return Ok(());
+                };
+                let mut child = Some(value);
+                while let Some(c) = child {
+                    self.walk_fn_node(c)?;
+                    child = c.get_next(ast);
+                }
+                if !self.fn_stack.last().unwrap().hit_global_mutation
+                    && NodeUtil::is_name_declaration(ast, n.get_parent(ast))
+                    && !NodeUtil::evaluates_to_local_value(ast, value)
+                    && let Some(var_idx) = self.resolve_local_var(n)?
+                {
+                    self.mark_skiplisted(var_idx);
+                }
+                return Ok(());
             }
-            return Err(());
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_fn_node(c)?;
+                }
+                if !self.fn_stack.last().unwrap().hit_global_mutation
+                    && self
+                        .shared
+                        .get_property_kind(n.get_string_ref(ast))
+                        .has_getter_or_setter()
+                {
+                    self.set_global_mutation();
+                }
+                return Ok(());
+            }
+            Token::FUNCTION => {
+                self.walk_function(n);
+                return Ok(());
+            }
+            Token::CLASS => {
+                if self.fn_stack.last().unwrap().hit_global_mutation {
+                    return self.walk_skip_node(n);
+                }
+                return Err(());
+            }
+            Token::EXPR_RESULT
+            | Token::RETURN
+            | Token::IF
+            | Token::WHILE
+            | Token::DO
+            | Token::LABEL
+            | Token::TRY
+            | Token::COMMA
+            | Token::HOOK
+            | Token::AND
+            | Token::OR
+            | Token::COALESCE
+            | Token::ADD
+            | Token::SUB
+            | Token::MUL
+            | Token::DIV
+            | Token::MOD
+            | Token::EXPONENT
+            | Token::EQ
+            | Token::NE
+            | Token::SHEQ
+            | Token::SHNE
+            | Token::LT
+            | Token::LE
+            | Token::GT
+            | Token::GE
+            | Token::NOT
+            | Token::NEG
+            | Token::POS
+            | Token::BITNOT
+            | Token::BITAND
+            | Token::BITOR
+            | Token::BITXOR
+            | Token::LSH
+            | Token::RSH
+            | Token::URSH
+            | Token::TYPEOF
+            | Token::VOID
+            | Token::INSTANCEOF
+            | Token::IN
+            | Token::ARRAYLIT
+            | Token::OBJECTLIT
+            | Token::GETELEM
+            | Token::OPTCHAIN_GETELEM
+            | Token::PARAM_LIST
+            | Token::CASE
+            | Token::DEFAULT_CASE
+            | Token::SWITCH
+            | Token::VAR
+            | Token::LET
+            | Token::CONST => {
+                let mut child = n.get_first_child(ast);
+                if self.fn_stack.last().unwrap().hit_global_mutation {
+                    while let Some(c) = child {
+                        self.walk_skip_node(c)?;
+                        child = c.get_next(ast);
+                    }
+                } else {
+                    while let Some(c) = child {
+                        self.walk_fn_node(c)?;
+                        child = c.get_next(ast);
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
         }
 
-        let is_global_mut = self.fn_stack.last().unwrap().hit_global_mutation;
-        if is_global_mut {
+        if self.fn_stack.last().unwrap().hit_global_mutation {
             return self.walk_skip_node(n);
         }
 
-        self.add_to_catch_depth_if_try_block(n, 1);
+        let is_try_block = token == Token::BLOCK && self.is_try_block_with_catch(n);
+        if is_try_block {
+            self.fn_stack.last_mut().unwrap().catch_depth += 1;
+        }
 
-        let creates_scope = Self::traversal_creates_block_scope(ast, n)?;
+        let creates_scope = Self::traversal_creates_block_scope_for_token(ast, n, token)?;
         let pushed_scope = if creates_scope {
-            let is_fn_block = NodeUtil::is_function_block(ast, n);
+            let is_fn_block = token == Token::BLOCK && NodeUtil::is_function_block(ast, n);
             let sc_idx = self.push_empty_scope(is_fn_block);
             let hoist = is_fn_block.then_some(sc_idx);
             self.scan_vars(n, hoist, Some(sc_idx), n)?;
@@ -4326,21 +4639,26 @@ impl<'a> PfiWorker<'a> {
             self.scopes.pop();
         }
 
-        self.add_to_catch_depth_if_try_block(n, -1);
+        if is_try_block {
+            self.fn_stack.last_mut().unwrap().catch_depth -= 1;
+        }
 
-        if NodeUtil::is_invocation(ast, n) {
+        if matches!(
+            token,
+            Token::CALL | Token::OPTCHAIN_CALL | Token::NEW | Token::TAGGED_TEMPLATELIT
+        ) {
             self.all_function_calls.push(n);
         }
 
         if !self.fn_stack.last().unwrap().hit_global_mutation {
-            self.visit_node_in_fn(n)?;
+            self.visit_node_in_fn(n, token)?;
         }
         Ok(())
     }
 
-    fn visit_node_in_fn(&mut self, node: NodeId) -> Result<(), ()> {
+    fn visit_node_in_fn(&mut self, node: NodeId, token: Token) -> Result<(), ()> {
         let ast = self.ast();
-        match node.get_token(ast) {
+        match token {
             Token::ASSIGN => {
                 let lhs = node.get_first_child(ast).unwrap();
                 if matches!(
@@ -5181,7 +5499,7 @@ impl PureFunctionIdentifier {
         let max_threads = if verify {
             parallel_thread_count(16, 1, 8).max(2)
         } else {
-            parallel_thread_count_for_chars(16, 2, root_chars, 500_000, 8)
+            parallel_thread_count_for_chars(16, 2, root_chars, 250_000, 8)
         };
         let allow_split = verify || max_threads >= 2;
         let split_params = if verify {
@@ -5210,11 +5528,27 @@ impl PureFunctionIdentifier {
             .map(AmbiguatedFunctionSummary::mutates_global_state)
             .collect();
 
+        let accessor_summary = compiler.get_accessor_summary().map(|v| &**v);
+        let mut accessor_bloom = Box::new([0u64; PFI_BLOOM32K_WORDS]);
+        let has_accessors = if !self.assume_getters_are_pure
+            && let Some(acc) = accessor_summary
+            && !acc.get_accessors().is_empty()
+        {
+            for k in acc.get_accessors().keys() {
+                pfi_bloom32k_insert(&mut accessor_bloom, k);
+            }
+            true
+        } else {
+            false
+        };
+
         let shared = PfiShared {
             ast: &compiler.ast,
             convention: compiler.get_coding_convention(),
             ast_analyzer: &self.ast_analyzer,
-            accessor_summary: compiler.get_accessor_summary().map(|v| &**v),
+            accessor_summary,
+            has_accessors,
+            accessor_bloom,
             assume_getters_are_pure: self.assume_getters_are_pure,
             use_types_for_local_optimization: compiler
                 .get_options()
@@ -5620,8 +5954,8 @@ impl PureFunctionIdentifier {
                         {
                             let summary = AmbiguatedFunctionSummary::create_in_graph(
                                 &mut self.summaries,
-                                &mut self.reverse_call_graph,
-                                JsString::from("<anonymous>"),
+                                &mut self.reverse_call_edges,
+                                anonymous_summary_name(),
                             );
                             self.put_summary_for_function(compiler, header.fn_node, summary);
                         }
@@ -5778,10 +6112,6 @@ impl PureFunctionIdentifier {
 
         // Merge pass 2: connect reverse call graph edges for summaries that do not already have
         // `MUTATES_GLOBAL_STATE`.
-        let total_pending_edges: usize = pending_fn_edges.iter().map(|(_, e)| e.len()).sum();
-        if total_pending_edges > 0 {
-            self.reverse_call_graph.reserve(0, total_pending_edges);
-        }
         for (caller_fn, edges) in pending_fn_edges {
             let Some(caller_summaries) = self
                 .summaries_for_all_names_of_function_by_node
@@ -5793,7 +6123,6 @@ impl PureFunctionIdentifier {
                 if self.summaries[caller_summary.0].mutates_global_state() {
                     continue;
                 }
-                let caller_graph_node = self.summaries[caller_summary.0].graph_node;
                 for edge in &edges {
                     let prop = SideEffectPropagation::for_precomputed_invocation(
                         edge.invocation,
@@ -5804,12 +6133,7 @@ impl PureFunctionIdentifier {
                     );
                     match edge.callee {
                         CalleeTarget::Summary(callee_summary) => {
-                            let callee_graph_node = self.summaries[callee_summary.0].graph_node;
-                            self.reverse_call_graph.connect_nodes(
-                                callee_graph_node,
-                                prop,
-                                caller_graph_node,
-                            );
+                            self.reverse_call_edges[callee_summary.0].push((caller_summary, prop));
                         }
                         CalleeTarget::Function(callee_fn) => {
                             let callee_summaries = self
@@ -5821,12 +6145,8 @@ impl PureFunctionIdentifier {
                                 callee_fn.to_string(compiler)
                             );
                             for &callee_summary in callee_summaries.unwrap() {
-                                let callee_graph_node = self.summaries[callee_summary.0].graph_node;
-                                self.reverse_call_graph.connect_nodes(
-                                    callee_graph_node,
-                                    prop,
-                                    caller_graph_node,
-                                );
+                                self.reverse_call_edges[callee_summary.0]
+                                    .push((caller_summary, prop));
                             }
                         }
                     }
@@ -5874,8 +6194,8 @@ impl PureFunctionIdentifier {
             {
                 let summary = AmbiguatedFunctionSummary::create_in_graph(
                     &mut self.summaries,
-                    &mut self.reverse_call_graph,
-                    JsString::from("<anonymous>"),
+                    &mut self.reverse_call_edges,
+                    anonymous_summary_name(),
                 );
                 self.put_summary_for_function(ast, res.function, summary);
             }

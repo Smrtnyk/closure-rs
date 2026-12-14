@@ -87,7 +87,7 @@ impl CodingConvention for Proxy {
     }
     // port: CodingConventions.Proxy#isExported(String)
     fn is_exported_name(&self, name: &JsString) -> bool {
-        self.is_exported(name, true) || self.is_exported(name, false)
+        self.next_convention.is_exported_name(name)
     }
     // port: CodingConventions.Proxy#isConstant
     fn is_constant(&self, name: &JsString) -> bool {
@@ -268,7 +268,7 @@ impl CodingConvention for DefaultCodingConvention {
     }
     // port: CodingConventions.DefaultCodingConvention#isExported(String)
     fn is_exported_name(&self, name: &JsString) -> bool {
-        self.is_exported(name, true) || self.is_exported(name, false)
+        name.starts_with("$super")
     }
     // port: CodingConventions.DefaultCodingConvention#isConstant
     fn is_constant(&self, _name: &JsString) -> bool {

@@ -152,7 +152,7 @@ impl CheckMissingReturn<'_> {
                     Self::goes_through_true_condition(ast, graph, input)
                 },
             );
-            test.all_paths_satisfy_predicate(cfg)
+            test.all_paths_satisfy_predicate_cfg(cfg)
         };
 
         if !all_paths_satisfy_predicate {

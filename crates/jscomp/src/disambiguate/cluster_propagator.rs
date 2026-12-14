@@ -148,6 +148,26 @@ impl RenamePropagation {
         arena: &mut DisambiguateArena,
         graph: &ColorGraph,
     ) -> (Self, Vec<ColorGraphNodeId>) {
+        Self::new_for_graph_inner(arena, graph, None)
+    }
+
+    /// Rust-only (performance divergence): like [`Self::new_for_graph`], plus injects compact
+    /// extern-only property IDs from `ExternOnlyTracker` directly into each node's sorted
+    /// `(word, bits)` vector without allocating `PropertyClustering` structs for extern-only names.
+    pub(super) fn new_for_graph_with_externs(
+        arena: &mut DisambiguateArena,
+        graph: &ColorGraph,
+        node_extern_props: &[Vec<u32>],
+        extern_invalidated: &[bool],
+    ) -> (Self, Vec<ColorGraphNodeId>) {
+        Self::new_for_graph_inner(arena, graph, Some((node_extern_props, extern_invalidated)))
+    }
+
+    fn new_for_graph_inner(
+        arena: &mut DisambiguateArena,
+        graph: &ColorGraph,
+        compact_externs: Option<(&[Vec<u32>], &[bool])>,
+    ) -> (Self, Vec<ColorGraphNodeId>) {
         let n = arena.nodes.len();
         let mut nodes: Vec<PropagatedProperties> =
             (0..n).map(|_| PropagatedProperties::default()).collect();
@@ -171,6 +191,25 @@ impl RenamePropagation {
                     }
                 } else {
                     properties.source.insert(prop);
+                }
+            }
+            if let Some((node_extern_props, extern_invalidated)) = compact_externs
+                && let Some(ext_ids) = node_extern_props.get(i)
+            {
+                for &ext_id in ext_ids {
+                    if extern_invalidated
+                        .get(ext_id as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let word = ext_id / 64;
+                    let bit = 1u64 << (ext_id % 64);
+                    match properties.externs.binary_search_by_key(&word, |&(w, _)| w) {
+                        Ok(pos) => properties.externs[pos].1 |= bit,
+                        Err(pos) => properties.externs.insert(pos, (word, bit)),
+                    }
                 }
             }
             if !properties.source.is_empty() {

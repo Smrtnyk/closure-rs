@@ -790,6 +790,7 @@ impl ObjectType for TypeId {
             crate::function_type::clear_cached_values(self, reg);
         } else {
             reg.object_data_mut(self).unknown = true;
+            reg.data_mut(self).unknown_state = crate::js_type::UNKNOWN_SLOW;
         }
     }
     // port: ObjectType#getOwnerFunction
@@ -893,6 +894,25 @@ pub fn for_each_own_property_name(t: TypeId, reg: &JSTypeRegistry, visit: impl F
     }
 }
 
+/// Rust-only (performance divergence): visits own property names matching `pred` in Java
+/// `getOwnPropertyNames()` order without allocating or sorting keys rejected by `pred`.
+pub fn for_each_own_property_name_filtered(
+    t: TypeId,
+    reg: &JSTypeRegistry,
+    pred: impl FnMut(&JsString) -> bool,
+    visit: impl FnMut(&JsString),
+) {
+    if matches!(
+        reg.data(t).kind,
+        JSTypeKind::Function(_) | JSTypeKind::NoObject(_) | JSTypeKind::No(_)
+    ) {
+        crate::function_type::for_each_own_property_name_filtered(t, reg, pred, visit);
+    } else {
+        t.get_property_map(reg)
+            .for_each_own_property_name_filtered(pred, visit);
+    }
+}
+
 // port: ObjectType#getPropertyMap
 pub fn get_property_map(t: TypeId, reg: &JSTypeRegistry) -> &PropertyMap {
     if matches!(reg.data(t).kind, JSTypeKind::EnumElement(_)) {
@@ -964,8 +984,29 @@ pub fn find_property_type_without_considering_template_types(
     ast: &Ast,
     name: &PropertyKey,
 ) -> Option<TypeId> {
-    t.has_property(reg, ast, name.clone())
-        .then(|| t.get_property_type(reg, ast, name.clone()))
+    // Rust-only (performance divergence): fuse `has_property` + `get_property_type` so non-empty,
+    // non-unknown objects walk their prototype chain once instead of twice, and skip slot lookup
+    // altogether for `UnknownType`.
+    if let JSTypeKind::Unknown(d) = &reg.data(t).kind {
+        return Some(reg.get_native_type(if d.is_checked {
+            JSTypeNative::CHECKED_UNKNOWN_TYPE
+        } else {
+            JSTypeNative::UNKNOWN_TYPE
+        }));
+    }
+    if t.is_empty_type(reg) || t.is_unknown_type(reg, ast) {
+        return Some(t.get_property_type(reg, ast, name.clone()));
+    }
+    let is_function = matches!(reg.data(t).kind, JSTypeKind::Function(_));
+    let slot = if is_function {
+        crate::function_type::get_slot(t, reg, ast, name)?
+    } else {
+        get_slot(t, reg, ast, name)?
+    };
+    if is_function && (name.matches("call") || name.matches("bind") || name.matches("apply")) {
+        return Some(crate::function_type::get_property_type(t, reg, ast, name));
+    }
+    Some(slot.get_type(reg))
 }
 // port: ObjectType#getPropertyType
 pub fn get_property_type(
@@ -1043,20 +1084,35 @@ pub fn get_possible_to_boolean_outcomes(_t: TypeId, _reg: &JSTypeRegistry) -> Bo
 pub fn is_unknown_type(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> bool {
     if reg.object_data(t).unknown {
         let implicit_proto = t.get_implicit_prototype(reg, ast);
-        if implicit_proto.is_none_or(|p| p.is_native_object_type(reg)) {
+        let unknown = if implicit_proto.is_none_or(|p| p.is_native_object_type(reg)) {
             reg.object_data_mut(t).unknown = false;
+            reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
+            let mut found_unknown = false;
             for interface_type in t.get_ctor_extended_interfaces(reg, ast) {
                 if interface_type.is_unknown_type(reg, ast) {
-                    reg.object_data_mut(t).unknown = true;
+                    found_unknown = true;
                     break;
                 }
             }
+            if found_unknown {
+                reg.object_data_mut(t).unknown = true;
+                reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_SLOW;
+            }
+            found_unknown
         } else {
             let unknown = implicit_proto.unwrap().is_unknown_type(reg, ast);
             reg.object_data_mut(t).unknown = unknown;
-        }
+            reg.data_mut(t).unknown_state = if unknown {
+                crate::js_type::UNKNOWN_SLOW
+            } else {
+                crate::js_type::UNKNOWN_FALSE
+            };
+            unknown
+        };
+        return unknown;
     }
-    reg.object_data(t).unknown
+    reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_FALSE;
+    false
 }
 // port: ObjectType#isObject
 pub fn is_object(_t: TypeId, _reg: &JSTypeRegistry) -> bool {
@@ -1092,6 +1148,32 @@ pub fn cast(reg: &JSTypeRegistry, type_: Option<TypeId>) -> Option<TypeId> {
 // port: ObjectType#isFunctionPrototypeType
 pub fn is_function_prototype_type(t: TypeId, reg: &JSTypeRegistry) -> bool {
     t.get_owner_function(reg).is_some()
+}
+
+/// Rust-only (performance divergence): look up an own string property slot by `&JsString`
+/// without cloning the property name or wrapping it in `PropertyKey`.
+#[inline]
+pub fn get_own_slot_by_name_ref(
+    t: TypeId,
+    reg: &JSTypeRegistry,
+    name: &JsString,
+) -> Option<PropertyId> {
+    get_property_map(t, reg).properties.get(name)
+}
+
+/// Rust-only (performance divergence): borrow the direct `class_name` of an unwrapped native
+/// object type without cloning `JsString` or synthesizing `"Foo.prototype"` strings.
+#[inline]
+pub(crate) fn direct_class_name_ref(t: TypeId, reg: &JSTypeRegistry) -> Option<&JsString> {
+    match &reg.data(t).kind {
+        JSTypeKind::InstanceObject(d) => direct_class_name_ref(d.constructor, reg),
+        JSTypeKind::NoResolved(d) => Some(&d.reference_name),
+        JSTypeKind::Function(_)
+        | JSTypeKind::PrototypeObject(_)
+        | JSTypeKind::Record(_)
+        | JSTypeKind::Enum(_) => reg.prototype_data(t).class_name.as_ref(),
+        _ => None,
+    }
 }
 
 pub fn get_reference_name(t: TypeId, reg: &JSTypeRegistry) -> Option<JsString> {

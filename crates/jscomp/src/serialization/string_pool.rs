@@ -17,13 +17,49 @@
 //   src/com/google/javascript/jscomp/serialization/StringPool.java.
 
 //! Port of serialization/StringPool.java.
+use super::protobuf::CodedInputStream;
 use super::typed_ast_proto::StringPoolProto;
 use super::wtf8::Wtf8;
 use closure_rhino::check_state;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::js_string::JsString;
-use closure_rhino::rhino_string_pool::LazyInternedStringList;
-use std::sync::{Arc, LazyLock};
+use closure_rhino::rhino_string_pool::{LazyInternedStringList, RhinoStringPool};
+use std::sync::{Arc, LazyLock, OnceLock};
+
+enum StringPoolStorage {
+    Eager(LazyInternedStringList),
+    /// Rust-only (performance divergence): zero-copy slices into embedded `runtime_libs.typedast`
+    /// bytes decoded and interned lazily per offset on `get(offset)`, materializing a full
+    /// `LazyInternedStringList` only if `get_interned_strings()` is called.
+    LazyStatic {
+        slices: Box<[&'static [u8]]>,
+        interned: Box<[OnceLock<JsString>]>,
+        eager_list: OnceLock<LazyInternedStringList>,
+    },
+}
+
+/// Rust-only (performance divergence): decodes and interns an ASCII slice via a stack buffer and
+/// `RhinoStringPool::add_or_get_slice`, avoiding temporary `Vec<u16>` + `JsString` heap
+/// allocations on pool hits.
+#[inline]
+fn intern_wtf8_slice(encoded: &[u8]) -> JsString {
+    if encoded.is_empty() {
+        return JsString::from("");
+    }
+    if encoded.is_ascii() {
+        if encoded.len() <= 64 {
+            let mut buf = [0u16; 64];
+            for (dst, &b) in buf.iter_mut().zip(encoded.iter()) {
+                *dst = u16::from(b);
+            }
+            return RhinoStringPool::add_or_get_slice(&buf[..encoded.len()]);
+        }
+        let mut units = Vec::with_capacity(encoded.len());
+        units.extend(encoded.iter().map(|&b| u16::from(b)));
+        return RhinoStringPool::add_or_get_slice(&units);
+    }
+    RhinoStringPool::add_or_get(Wtf8::decoder(encoded.len() as i32).decode(encoded))
+}
 
 /// port: StringPool
 ///
@@ -37,7 +73,7 @@ use std::sync::{Arc, LazyLock};
 pub struct StringPool {
     /// max length of any individual string in the pool
     max_length: i32,
-    pool: LazyInternedStringList,
+    storage: StringPoolStorage,
 }
 
 static EMPTY: LazyLock<Arc<StringPool>> = LazyLock::new(|| Arc::new(StringPool::builder().build()));
@@ -47,14 +83,52 @@ impl StringPool {
     pub fn from_proto(proto: &StringPoolProto) -> Self {
         let mut decoder = Wtf8::decoder(proto.get_max_length());
 
-        let mut pool: Vec<JsString> = Vec::new();
-        pool.push(JsString::from(""));
         let strings_list = proto.get_strings_list();
+        let mut pool: Vec<JsString> = Vec::with_capacity(strings_list.len() + 1);
+        pool.push(JsString::from(""));
         for s in strings_list {
             pool.push(decoder.decode(s));
         }
 
         Self::new(proto.get_max_length(), pool)
+    }
+
+    /// Rust-only (performance divergence): parses a serialized `StringPoolProto` from static
+    /// bytes without allocating `Vec<u8>`s or eagerly decoding WTF-8 strings. Individual offsets
+    /// decode on demand in `get(offset)`.
+    pub(super) fn from_static_proto_bytes(bytes: &'static [u8]) -> Self {
+        let mut slices: Vec<&'static [u8]> = Vec::with_capacity(bytes.len() / 16 + 1);
+        slices.push(b"");
+        let mut max_length = 0i32;
+        let mut input = CodedInputStream::new_instance(bytes);
+        loop {
+            let tag = input.read_tag().expect("valid StringPoolProto tag");
+            match tag {
+                0 => break,
+                10 => {
+                    let slen = input.read_uint32().expect("valid string length") as usize;
+                    slices.push(input.read_raw_bytes(slen).expect("valid string bytes"));
+                }
+                16 => {
+                    max_length = input.read_int32().expect("valid max_length");
+                }
+                _ => {
+                    if !input.skip_field(tag).expect("valid skip_field") {
+                        break;
+                    }
+                }
+            }
+        }
+        let interned: Box<[OnceLock<JsString>]> =
+            (0..slices.len()).map(|_| OnceLock::new()).collect();
+        Self {
+            max_length,
+            storage: StringPoolStorage::LazyStatic {
+                slices: slices.into_boxed_slice(),
+                interned,
+                eager_list: OnceLock::new(),
+            },
+        }
     }
 
     // port: StringPool#empty
@@ -67,7 +141,7 @@ impl StringPool {
         let first_is_empty = pool[0].is_empty();
         let this = Self {
             max_length,
-            pool: LazyInternedStringList::new(pool),
+            storage: StringPoolStorage::Eager(LazyInternedStringList::new(pool)),
         };
 
         check_state!(first_is_empty);
@@ -76,18 +150,52 @@ impl StringPool {
 
     // port: StringPool#get
     pub fn get(&self, offset: i32) -> JsString {
-        self.pool.get(offset)
+        match &self.storage {
+            StringPoolStorage::Eager(pool) => pool.get(offset),
+            StringPoolStorage::LazyStatic {
+                slices, interned, ..
+            } => {
+                let idx = offset as usize;
+                interned[idx]
+                    .get_or_init(|| intern_wtf8_slice(slices[idx]))
+                    .clone()
+            }
+        }
     }
 
     // port: StringPool#getInternedStrings
     pub fn get_interned_strings(&self) -> &LazyInternedStringList {
-        &self.pool
+        match &self.storage {
+            StringPoolStorage::Eager(pool) => pool,
+            StringPoolStorage::LazyStatic {
+                slices,
+                interned,
+                eager_list,
+            } => eager_list.get_or_init(|| {
+                let mut decoder = Wtf8::decoder(self.max_length);
+                let mut pool = Vec::with_capacity(slices.len());
+                for (i, &s) in slices.iter().enumerate() {
+                    if let Some(existing) = interned[i].get() {
+                        pool.push(existing.clone());
+                    } else if s.is_empty() {
+                        pool.push(JsString::from(""));
+                    } else if s.is_ascii() {
+                        let mut units = Vec::with_capacity(s.len());
+                        units.extend(s.iter().map(|&b| u16::from(b)));
+                        pool.push(JsString::from_units(units));
+                    } else {
+                        pool.push(decoder.decode(s));
+                    }
+                }
+                LazyInternedStringList::new(pool)
+            }),
+        }
     }
 
     // port: StringPool#toProto
     pub fn to_proto(&self) -> StringPoolProto {
         let mut builder = StringPoolProto::new_builder().set_max_length(self.max_length);
-        for s in self.pool.stream().skip(1) {
+        for s in self.get_interned_strings().stream().skip(1) {
             builder = builder.add_strings(Wtf8::encode_to_wtf8(&s));
         }
         builder.build()

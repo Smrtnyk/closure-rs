@@ -92,7 +92,7 @@ pub(crate) fn empty_static() -> Option<&'static JsString> {
 }
 /// Rust-only (performance divergence): the length from which a string's key is not its
 /// `hashCode()` (see `JsString`).
-const LONG: usize = 512;
+pub(crate) const LONG: usize = 512;
 impl JsString {
     pub fn from_units(units: impl Into<Vec<u16>>) -> Self {
         let units: Vec<u16> = units.into();
@@ -106,8 +106,9 @@ impl JsString {
     /// (ISO-8859-1, and ASCII text in any ASCII-compatible charset), made straight in an array of
     /// the exact size: one allocation and no copy of a buffer (`from_units` copies its vector).
     pub fn from_latin1(bytes: &[u8]) -> Self {
+        let key = Self::key_of_narrow_bytes(bytes);
         let units: Arc<[u16]> = bytes.iter().map(|&b| u16::from(b)).collect();
-        Self(Repr::Shared(Self::key(&units), units))
+        Self(Repr::Shared(key, units))
     }
     /// Rust-only (performance divergence): the string of `len` code units that `fill` writes,
     /// made in an array of the exact size (zeroed first: the array is not shared yet, so `fill`
@@ -120,6 +121,31 @@ impl JsString {
     /// Rust-only: the key of a string of the code units `units` (see `JsString`): their
     /// `hashCode()` if there are fewer than `LONG`, else a mix of the length and sixteen units
     /// (eight from the start, eight from the end; `long_key`).
+    #[inline]
+    pub(crate) fn key_of_units(units: &[u16]) -> u32 {
+        Self::key(units)
+    }
+    /// Rust-only (performance divergence): exact same key as `key_of_units` computed directly on
+    /// narrow (Latin-1 / ASCII) byte data without expanding to `Vec<u16>`.
+    #[inline]
+    pub(crate) fn key_of_narrow_bytes(bytes: &[u8]) -> u32 {
+        if bytes.len() < LONG {
+            Self::java_hash_narrow(bytes)
+        } else {
+            Self::long_key_narrow(bytes)
+        }
+    }
+    /// Rust-only (performance divergence): exact same key as `key_of_units` computed directly on
+    /// little-endian UTF-16 bytes without expanding to `Vec<u16>`.
+    #[inline]
+    pub(crate) fn key_of_wide_le_bytes(bytes: &[u8]) -> u32 {
+        let len = bytes.len() / 2;
+        if len < LONG {
+            Self::java_hash_wide_le(bytes)
+        } else {
+            Self::long_key_wide_le(bytes)
+        }
+    }
     #[inline]
     fn key(units: &[u16]) -> u32 {
         if units.len() < LONG {
@@ -134,6 +160,50 @@ impl JsString {
         head.iter().chain(tail).fold(units.len() as u32, |k, &u| {
             k.wrapping_mul(31).wrapping_add(u32::from(u))
         })
+    }
+    #[inline(never)]
+    fn long_key_narrow(bytes: &[u8]) -> u32 {
+        let (head, tail) = (&bytes[..8], &bytes[bytes.len() - 8..]);
+        head.iter().chain(tail).fold(bytes.len() as u32, |k, &b| {
+            k.wrapping_mul(31).wrapping_add(u32::from(b))
+        })
+    }
+    #[inline(never)]
+    fn long_key_wide_le(bytes: &[u8]) -> u32 {
+        let len = bytes.len() / 2;
+        let head = bytes[..16].as_chunks::<2>().0;
+        let tail = bytes[bytes.len() - 16..].as_chunks::<2>().0;
+        head.iter().chain(tail).fold(len as u32, |k, &pair| {
+            k.wrapping_mul(31)
+                .wrapping_add(u32::from(u16::from_le_bytes(pair)))
+        })
+    }
+    fn java_hash_narrow(bytes: &[u8]) -> u32 {
+        const P2: i32 = 31 * 31;
+        const P3: i32 = P2 * 31;
+        const P4: i32 = P3 * 31;
+        let (chunks, tail) = bytes.as_chunks::<4>();
+        let mut h = 0i32;
+        for c in chunks {
+            h = h
+                .wrapping_mul(P4)
+                .wrapping_add(i32::from(c[0]).wrapping_mul(P3))
+                .wrapping_add(i32::from(c[1]).wrapping_mul(P2))
+                .wrapping_add(i32::from(c[2]).wrapping_mul(31))
+                .wrapping_add(i32::from(c[3]));
+        }
+        tail.iter()
+            .fold(h, |h, &b| h.wrapping_mul(31).wrapping_add(i32::from(b))) as u32
+    }
+    fn java_hash_wide_le(bytes: &[u8]) -> u32 {
+        let (pairs, _) = bytes.as_chunks::<2>();
+        let mut h = 0i32;
+        for &pair in pairs {
+            h = h
+                .wrapping_mul(31)
+                .wrapping_add(i32::from(u16::from_le_bytes(pair)));
+        }
+        h as u32
     }
     /// Rust-only: `String#hashCode` of `units`, `Σ units[i]·31^(n-1-i)` (mod 2^32).
     fn java_hash(units: &[u16]) -> u32 {
@@ -179,6 +249,30 @@ impl JsString {
     pub(crate) fn is_interned(&self) -> bool {
         matches!(self.0, Repr::Interned(..))
     }
+    /// Rust-only (performance divergence): 24-bit pool ID of an interned string (`None` for
+    /// non-interned `Shared` strings), allowing compact ID tables (such as `Ast::original_name`
+    /// and source-map `MappingNames`) without hashing or cloning `JsString`s.
+    #[inline]
+    pub fn interned_pool_id(&self) -> Option<u32> {
+        match self.0 {
+            Repr::Interned(_, id, _) => {
+                Some(u32::from(id[0]) | (u32::from(id[1]) << 8) | (u32::from(id[2]) << 16))
+            }
+            Repr::Shared(..) => None,
+        }
+    }
+    /// Rust-only (performance divergence): recover the canonical `&'static JsString` for an
+    /// `interned_pool_id` returned by `RhinoStringPool`.
+    #[inline]
+    pub fn from_interned_id_ref(idx: u32) -> &'static JsString {
+        let idx = idx as usize;
+        let chunk = INTERNED_CHUNKS[idx >> POOL_CHUNK_BITS]
+            .get()
+            .expect("valid interned chunk");
+        chunk[idx & (POOL_CHUNK_LEN - 1)]
+            .get()
+            .expect("valid interned slot")
+    }
     /// Rust-only (performance divergence): canonical `&'static JsString` handle for an interned
     /// string, allowing `Ast::strings` to store an 8-byte pointer per node instead of a 24-byte
     /// inline `JsString`.
@@ -199,9 +293,17 @@ impl JsString {
     pub(crate) fn leak_interned(&self) -> Self {
         register_interned(self.hash_bits(), self.as_units())
     }
-    /// A pool entry for code units read directly from a snapshot.
-    pub(crate) fn interned_copy(units: &[u16]) -> Self {
-        register_interned(Self::key(units), units)
+    /// A pool entry for code units with a precomputed `JsString::key_of_units` hash.
+    pub(crate) fn interned_copy_with_key(hash: u32, units: &[u16]) -> Self {
+        register_interned(hash, units)
+    }
+    /// A non-interned string for code units with a precomputed `JsString::key_of_units` hash.
+    pub(crate) fn from_slice_with_key(hash: u32, units: &[u16]) -> Self {
+        Self(Repr::Shared(hash, units.into()))
+    }
+    #[inline]
+    pub(crate) fn hash_bits_u32(&self) -> u32 {
+        self.hash_bits()
     }
     #[inline]
     fn hash_bits(&self) -> u32 {
@@ -260,21 +362,16 @@ impl JsString {
         self.substring(b, self.length())
     }
     // port: String#indexOf(String)
+    #[inline]
     pub fn index_of(&self, needle: impl JsStrLike) -> i32 {
         self.index_of_from(needle, 0)
     }
     // port: String#indexOf(String, int)
+    #[inline]
     pub fn index_of_from(&self, needle: impl JsStrLike, from: i32) -> i32 {
-        needle.with_units(|needle| {
-            let b = (from.max(0) as usize).min(self.length());
-            if needle.is_empty() {
-                return b as i32;
-            }
-            if needle.len() > self.length() - b {
-                return -1;
-            }
-            find_units(&self.as_units()[b..], needle).map_or(-1, |i| (b + i) as i32)
-        })
+        let units = self.as_units();
+        let b = (from.max(0) as usize).min(units.len());
+        needle.find_in(&units[b..]).map_or(-1, |i| (b + i) as i32)
     }
     // port: String#indexOf(int)
     pub fn index_of_char(&self, c: u16) -> i32 {
@@ -306,15 +403,18 @@ impl JsString {
         })
     }
     // port: String#startsWith
+    #[inline]
     pub fn starts_with(&self, s: impl JsStrLike) -> bool {
         // (Any string form: callers need not allocate a JsString for a literal.)
         s.is_prefix_of(self.as_units())
     }
     // port: String#endsWith
+    #[inline]
     pub fn ends_with(&self, s: impl JsStrLike) -> bool {
         s.is_suffix_of(self.as_units())
     }
     // port: String#isEmpty
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.as_units().is_empty()
     }
@@ -419,6 +519,28 @@ fn find_units(hay: &[u16], needle: &[u16]) -> Option<usize> {
     }
     None
 }
+/// Rust-only (performance divergence): find an ASCII needle directly in a UTF-16 slice without
+/// copying the needle into a temporary UTF-16 buffer.
+#[inline]
+fn find_ascii_in_units(hay: &[u16], needle: &[u8]) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let first_u16 = u16::from(first);
+    let last_start = hay.len().checked_sub(needle.len())?;
+    let mut i = 0;
+    while i <= last_start {
+        let off = hay[i..=last_start].iter().position(|&u| u == first_u16)?;
+        let at = i + off;
+        if hay[at + 1..at + needle.len()]
+            .iter()
+            .zip(rest)
+            .all(|(&u, &b)| u == u16::from(b))
+        {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
 /// Rust-only: a string argument compared against JS strings without allocating a `JsString`
 /// (Java passes `String`s, which need no conversion).
 pub trait JsStrLike {
@@ -436,16 +558,47 @@ pub trait JsStrLike {
     fn equals_units(&self, units: &[u16]) -> bool {
         self.with_units(|s| s == units)
     }
+    /// First index of this string's code units in `hay`, or `None`.
+    fn find_in(&self, hay: &[u16]) -> Option<usize> {
+        self.with_units(|needle| {
+            if needle.is_empty() {
+                return Some(0);
+            }
+            if needle.len() > hay.len() {
+                return None;
+            }
+            find_units(hay, needle)
+        })
+    }
 }
 /// Whether the code units of `s`, which is not ASCII, are `units`.
+#[cold]
 #[inline(never)]
 fn non_ascii_equals_units(s: &str, units: &[u16]) -> bool {
     units.iter().copied().eq(s.encode_utf16())
 }
-/// Rust-only fast path (performance divergence): an ASCII str has one code unit per byte, so it is
-/// compared with code units without converting it.
-fn ascii_units_eq(units: &[u16], s: &str) -> bool {
-    units.len() == s.len() && units.iter().zip(s.bytes()).all(|(a, b)| *a == u16::from(b))
+#[cold]
+#[inline(never)]
+fn non_ascii_is_prefix_of(s: &str, units: &[u16]) -> bool {
+    s.with_units(|own| units.starts_with(own))
+}
+#[cold]
+#[inline(never)]
+fn non_ascii_is_suffix_of(s: &str, units: &[u16]) -> bool {
+    s.with_units(|own| units.ends_with(own))
+}
+#[cold]
+#[inline(never)]
+fn non_ascii_find_in(s: &str, hay: &[u16]) -> Option<usize> {
+    s.with_units(|needle| {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        if needle.len() > hay.len() {
+            return None;
+        }
+        find_units(hay, needle)
+    })
 }
 impl JsStrLike for str {
     /// Rust-only (performance divergence): inlined, so that for a literal (nearly every caller)
@@ -462,26 +615,55 @@ impl JsStrLike for str {
         }
         units.len() < self.len() && !self.is_ascii() && non_ascii_equals_units(self, units)
     }
+    /// Rust-only (performance divergence): inlined so literal prefixes constant-fold `is_ascii()`,
+    /// length, and first unit into a 2-instruction fast rejection.
+    #[inline]
     fn is_prefix_of(&self, units: &[u16]) -> bool {
-        // Rust-only (performance divergence): an ASCII first byte is the first code unit, so a
-        // different first unit decides at once (most names do not start with a given prefix).
-        if let Some(&first) = self.as_bytes().first()
-            && first.is_ascii()
-            && units.first() != Some(&u16::from(first))
-        {
-            return false;
-        }
         if self.is_ascii() {
-            return units.len() >= self.len() && ascii_units_eq(&units[..self.len()], self);
+            let bytes = self.as_bytes();
+            if bytes.is_empty() {
+                return true;
+            }
+            if units.len() < bytes.len() || units[0] != u16::from(bytes[0]) {
+                return false;
+            }
+            return bytes[1..]
+                .iter()
+                .zip(&units[1..bytes.len()])
+                .all(|(&b, &u)| u == u16::from(b));
         }
-        self.with_units(|s| units.starts_with(s))
+        non_ascii_is_prefix_of(self, units)
     }
+    #[inline]
     fn is_suffix_of(&self, units: &[u16]) -> bool {
         if self.is_ascii() {
-            return units.len() >= self.len()
-                && ascii_units_eq(&units[units.len() - self.len()..], self);
+            let bytes = self.as_bytes();
+            if bytes.is_empty() {
+                return true;
+            }
+            if units.len() < bytes.len()
+                || units[units.len() - 1] != u16::from(bytes[bytes.len() - 1])
+            {
+                return false;
+            }
+            let start = units.len() - bytes.len();
+            return bytes[..bytes.len() - 1]
+                .iter()
+                .zip(&units[start..units.len() - 1])
+                .all(|(&b, &u)| u == u16::from(b));
         }
-        self.with_units(|s| units.ends_with(s))
+        non_ascii_is_suffix_of(self, units)
+    }
+    #[inline]
+    fn find_in(&self, hay: &[u16]) -> Option<usize> {
+        if self.is_ascii() {
+            let bytes = self.as_bytes();
+            if bytes.is_empty() {
+                return Some(0);
+            }
+            return find_ascii_in_units(hay, bytes);
+        }
+        non_ascii_find_in(self, hay)
     }
     fn with_units<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
         // A str of n bytes has at most n UTF-16 code units.
@@ -502,33 +684,49 @@ impl JsStrLike for String {
     fn with_units<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
         self.as_str().with_units(f)
     }
+    #[inline]
     fn equals_units(&self, units: &[u16]) -> bool {
         self.as_str().equals_units(units)
     }
+    #[inline]
     fn is_prefix_of(&self, units: &[u16]) -> bool {
         self.as_str().is_prefix_of(units)
     }
+    #[inline]
     fn is_suffix_of(&self, units: &[u16]) -> bool {
         self.as_str().is_suffix_of(units)
     }
+    #[inline]
+    fn find_in(&self, hay: &[u16]) -> Option<usize> {
+        self.as_str().find_in(hay)
+    }
 }
 impl JsStrLike for JsString {
+    #[inline]
     fn with_units<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
         f(self.as_units())
     }
 }
 impl<T: JsStrLike + ?Sized> JsStrLike for &T {
+    #[inline]
     fn with_units<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
         (**self).with_units(f)
     }
+    #[inline]
     fn equals_units(&self, units: &[u16]) -> bool {
         (**self).equals_units(units)
     }
+    #[inline]
     fn is_prefix_of(&self, units: &[u16]) -> bool {
         (**self).is_prefix_of(units)
     }
+    #[inline]
     fn is_suffix_of(&self, units: &[u16]) -> bool {
         (**self).is_suffix_of(units)
+    }
+    #[inline]
+    fn find_in(&self, hay: &[u16]) -> Option<usize> {
+        (**self).find_in(hay)
     }
 }
 impl From<&str> for JsString {
@@ -542,8 +740,9 @@ impl From<&str> for JsString {
         // so the code units go straight into an array of the exact size (one allocation, no
         // re-growth).
         if s.is_ascii() {
+            let key = Self::key_of_narrow_bytes(s.as_bytes());
             let units: Arc<[u16]> = s.bytes().map(u16::from).collect();
-            return Self(Repr::Shared(Self::key(&units), units));
+            return Self(Repr::Shared(key, units));
         }
         let mut units = Vec::with_capacity(s.len());
         units.extend(s.encode_utf16());

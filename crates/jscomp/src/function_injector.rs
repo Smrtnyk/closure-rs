@@ -80,6 +80,14 @@ pub struct FunctionInjector {
     /// `start_logging_decomposer_reads`).
     decomposer_reads: std::cell::RefCell<Option<Vec<(NodeId, bool)>>>,
     logged_decomposer_uses: std::sync::atomic::AtomicU64,
+
+    /// Rust-only (performance divergence): reusable `ExpressionDecomposer` instances so
+    /// `classify_call_site` and `CallSiteType::prepare` do not clone `known_constant_functions`
+    /// and construct a fresh `AstFactory` / `Workaround` set on every call site. Two slots keep
+    /// logging vs non-logging decomposers cleanly separated, and both are cleared when
+    /// `set_known_constant_functions` populates the set.
+    cached_decomposer: std::cell::RefCell<Option<ExpressionDecomposer>>,
+    cached_logging_decomposer: std::cell::RefCell<Option<ExpressionDecomposer>>,
 }
 
 impl FunctionInjector {
@@ -101,6 +109,8 @@ impl FunctionInjector {
             decomposer_uses: std::sync::atomic::AtomicU64::new(0),
             decomposer_reads: std::cell::RefCell::new(None),
             logged_decomposer_uses: std::sync::atomic::AtomicU64::new(0),
+            cached_decomposer: std::cell::RefCell::new(None),
+            cached_logging_decomposer: std::cell::RefCell::new(None),
         }
     }
 }
@@ -287,9 +297,9 @@ impl CallSiteType {
             // port: FunctionInjector.CallSiteType.EXPRESSION#prepare
             CallSiteType::EXPRESSION => {
                 let call_node = r#ref.call_node;
-                injector
-                    .get_decomposer(compiler, r#ref.scope)
-                    .move_expression(compiler, call_node);
+                injector.with_decomposer(compiler, r#ref.scope, false, |decomposer, compiler| {
+                    decomposer.move_expression(compiler, call_node);
+                });
 
                 // Reclassify after move
                 let call_site_type = injector.classify_call_site(compiler, r#ref);
@@ -299,9 +309,9 @@ impl CallSiteType {
             // port: FunctionInjector.CallSiteType.DECOMPOSABLE_EXPRESSION#prepare
             CallSiteType::DECOMPOSABLE_EXPRESSION => {
                 let call_node = r#ref.call_node;
-                injector
-                    .get_decomposer(compiler, r#ref.scope)
-                    .maybe_expose_expression(compiler, call_node);
+                injector.with_decomposer(compiler, r#ref.scope, false, |decomposer, compiler| {
+                    decomposer.maybe_expose_expression(compiler, call_node);
+                });
 
                 // Reclassify after decomposition
                 let call_site_type = injector.classify_call_site(compiler, r#ref);
@@ -403,34 +413,102 @@ impl FunctionInjector {
         // 3) It references "eval". Inline a function containing eval can have
         //    large performance implications.
 
-        let fn_recursion_name = fn_node.get_first_child(ast).unwrap().get_string(ast);
+        let fn_recursion_name = fn_node.get_first_child(ast).unwrap().get_string_ref(ast);
+        let check_fn_name = !fn_name.is_empty();
+        let check_rec_name = !fn_recursion_name.is_empty() && fn_recursion_name != fn_name;
 
-        // If the function references "arguments" directly in the function or in an arrow
-        // function
-        let references_arguments = NodeUtil::is_name_referenced_with_predicate(
-            ast,
-            block,
-            "arguments",
-            &NodeUtil::MATCH_ANYTHING_BUT_NON_ARROW_FUNCTION,
-        );
-
-        let blocks_injection = |ast: &Ast, n: NodeId| -> bool {
-            if n.is_name(ast) {
-                // References "eval" or one of its names anywhere.
-                let name = n.get_string(ast);
-                name == "eval"
-                    || (!fn_name.is_empty() && name == *fn_name)
-                    || (!fn_recursion_name.is_empty() && name == fn_recursion_name)
-            } else if n.is_super(ast) || n.get_token(ast) == Token::NEW_TARGET {
-                // Don't inline if this function or its inner functions contains super or
-                // new.target
-                true
-            } else {
+        // Rust-only (performance divergence): single direct AST walk checking `arguments` (outside
+        // nested non-arrow functions), `eval`, recursion names, `super`, and `new.target` with
+        // zero `JsString` cloning and leaf short-circuiting.
+        struct MinReqCheck<'a> {
+            ast: &'a Ast,
+            fn_name: &'a JsString,
+            check_fn_name: bool,
+            fn_recursion_name: &'a JsString,
+            check_rec_name: bool,
+            eval_js: &'a JsString,
+            args_js: &'a JsString,
+        }
+        impl MinReqCheck<'_> {
+            fn blocks(&self, n: NodeId, in_nested_non_arrow: bool) -> bool {
+                let ast = self.ast;
+                match n.get_token(ast) {
+                    Token::NUMBER
+                    | Token::STRINGLIT
+                    | Token::THIS
+                    | Token::TRUE
+                    | Token::FALSE
+                    | Token::NULL
+                    | Token::EMPTY
+                    | Token::REGEXP
+                    | Token::TEMPLATELIT_STRING
+                    | Token::BIGINT
+                    | Token::BREAK
+                    | Token::CONTINUE
+                    | Token::DEBUGGER => return false,
+                    Token::SUPER | Token::NEW_TARGET => return true,
+                    Token::NAME => {
+                        let s = n.get_string_ref(ast);
+                        if (!in_nested_non_arrow && (s.ptr_eq(self.args_js) || s == "arguments"))
+                            || s.ptr_eq(self.eval_js)
+                            || s == "eval"
+                            || (self.check_fn_name && s == self.fn_name)
+                            || (self.check_rec_name && s == self.fn_recursion_name)
+                        {
+                            return true;
+                        }
+                        if let Some(mut c) = n.get_first_child(ast) {
+                            loop {
+                                if self.blocks(c, in_nested_non_arrow) {
+                                    return true;
+                                }
+                                let Some(next) = c.get_next(ast) else {
+                                    break;
+                                };
+                                c = next;
+                            }
+                        }
+                        return false;
+                    }
+                    Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                        return n
+                            .get_first_child(ast)
+                            .is_some_and(|c| self.blocks(c, in_nested_non_arrow));
+                    }
+                    Token::FUNCTION => {
+                        let next_non_arrow = in_nested_non_arrow || !n.is_arrow_function(ast);
+                        let mut c = n.get_first_child(ast);
+                        while let Some(ch) = c {
+                            if self.blocks(ch, next_non_arrow) {
+                                return true;
+                            }
+                            c = ch.get_next(ast);
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+                let mut c = n.get_first_child(ast);
+                while let Some(ch) = c {
+                    if self.blocks(ch, in_nested_non_arrow) {
+                        return true;
+                    }
+                    c = ch.get_next(ast);
+                }
                 false
             }
-        };
+        }
 
-        !references_arguments && !NodeUtil::has(ast, block, &blocks_injection, &|_, _| true)
+        let check = MinReqCheck {
+            ast,
+            fn_name,
+            check_fn_name,
+            fn_recursion_name,
+            check_rec_name,
+            eval_js: eval_interned_js(),
+            args_js: arguments_interned_js(),
+        };
+        !check.blocks(block, false)
     }
 
     /// Returns whether the inlining can occur.
@@ -692,16 +770,18 @@ impl FunctionInjector {
             // left-hand-side of the assignments and handling them as EXPRESSION?
             return CallSiteType::VAR_DECL_SIMPLE_ASSIGNMENT;
         } else {
-            let mut decomposer = self.get_decomposer(compiler, r#ref.scope);
             let logging = self.decomposer_reads.borrow().is_some();
             if logging {
                 self.logged_decomposer_uses.fetch_add(1, Ordering::Relaxed);
-                decomposer.start_logging_side_effected_reads();
             }
-            let exposure = decomposer.can_expose_expression(compiler, call_node);
-            if logging && let Some(reads) = self.decomposer_reads.borrow_mut().as_mut() {
-                reads.extend(decomposer.take_side_effected_reads());
-            }
+            let exposure =
+                self.with_decomposer(compiler, r#ref.scope, logging, |decomposer, compiler| {
+                    let exposure = decomposer.can_expose_expression(compiler, call_node);
+                    if logging && let Some(reads) = self.decomposer_reads.borrow_mut().as_mut() {
+                        reads.extend(decomposer.take_side_effected_reads());
+                    }
+                    exposure
+                });
             match exposure {
                 DecompositionType::MOVABLE => {
                     return CallSiteType::EXPRESSION;
@@ -716,18 +796,42 @@ impl FunctionInjector {
         CallSiteType::UNSUPPORTED
     }
 
+    /// Rust-only (performance divergence): runs `f` with a reusable `ExpressionDecomposer` whose
+    /// scope is updated to `scope`, avoiding per-call-site `known_constant_functions.clone()` and
+    /// `AstFactory` allocations while keeping `decomposer_uses` accounting exact.
     // port: FunctionInjector#getDecomposer
-    fn get_decomposer(
+    fn with_decomposer<R>(
         &self,
         compiler: &mut AbstractCompiler,
         scope: Scope,
-    ) -> ExpressionDecomposer {
+        logging: bool,
+        f: impl FnOnce(&mut ExpressionDecomposer, &mut AbstractCompiler) -> R,
+    ) -> R {
         self.decomposer_uses.fetch_add(1, Ordering::Relaxed);
-        compiler.create_expression_decomposer(
-            self.safe_name_id_supplier.clone(),
-            self.known_constant_functions.clone(),
-            scope,
-        )
+        let slot = if logging {
+            &self.cached_logging_decomposer
+        } else {
+            &self.cached_decomposer
+        };
+        let mut guard = slot.borrow_mut();
+        let decomposer = match guard.as_mut() {
+            Some(d) => {
+                d.set_scope(scope);
+                d
+            }
+            None => {
+                let mut d = compiler.create_expression_decomposer(
+                    self.safe_name_id_supplier.clone(),
+                    self.known_constant_functions.clone(),
+                    scope,
+                );
+                if logging {
+                    d.start_logging_side_effected_reads();
+                }
+                guard.insert(d)
+            }
+        };
+        f(decomposer, compiler)
     }
 
     /// Rust-only: how often this injector made an expression decomposer. A decomposer reads the
@@ -921,6 +1025,99 @@ impl FunctionInjector {
         false
     }
 
+    /// Rust-only (performance divergence): fast read-only rejection of call sites that fail
+    /// `can_inline_reference_to_function`'s pre-mode checks without needing a materialized `Scope`.
+    pub(crate) fn quick_reject_call_without_scope(
+        &self,
+        ast: &Ast,
+        call_node: NodeId,
+        fn_node: NodeId,
+        is_global_scope: bool,
+        references_this: bool,
+        contains_closures: bool,
+    ) -> bool {
+        if !self.is_supported_call_type(ast, call_node, fn_node)
+            || Self::has_spread_call_argument(ast, call_node)
+        {
+            return true;
+        }
+        if contains_closures && (!is_global_scope || NodeUtil::is_within_loop(ast, call_node)) {
+            return true;
+        }
+        references_this && !NodeUtil::is_function_object_call(ast, call_node)
+    }
+
+    /// Rust-only (performance divergence): evaluates `DIRECT` inlining eligibility without
+    /// materializing a `Scope` (which `can_inline_reference_directly` never reads).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn can_inline_reference_directly_without_scope(
+        &self,
+        compiler: &mut AbstractCompiler,
+        call_node: NodeId,
+        fn_node: NodeId,
+        names_to_alias: &IndexSet<JsString>,
+        is_global_scope: bool,
+        references_this: bool,
+        contains_closures: bool,
+    ) -> CanInlineResult {
+        if self.quick_reject_call_without_scope(
+            compiler,
+            call_node,
+            fn_node,
+            is_global_scope,
+            references_this,
+            contains_closures,
+        ) {
+            return CanInlineResult::NO;
+        }
+        self.can_inline_reference_directly_node(compiler, call_node, fn_node, names_to_alias)
+    }
+
+    /// Rust-only (performance divergence): runs only `classify_call_site` + `allow_decomposition`
+    /// for a `BLOCK` call site whose pre-mode checks and `call_meets_block_inlining_requirements`
+    /// already passed during parallel pre-screening.
+    pub(crate) fn can_inline_block_with_prechecked_reqs(
+        &self,
+        compiler: &mut AbstractCompiler,
+        r#ref: &Reference,
+    ) -> CanInlineResult {
+        let call_site_type = self.classify_call_site(compiler, r#ref);
+        if call_site_type == CallSiteType::UNSUPPORTED {
+            return CanInlineResult::NO;
+        }
+        if call_site_type == CallSiteType::DECOMPOSABLE_EXPRESSION
+            || call_site_type == CallSiteType::EXPRESSION
+        {
+            if !self.allow_decomposition {
+                CanInlineResult::NO
+            } else {
+                CanInlineResult::AFTER_PREPARATION
+            }
+        } else {
+            CanInlineResult::YES
+        }
+    }
+
+    /// Rust-only (performance divergence): seeds `inner_function_cache` and `references_eval_cache`
+    /// from persistent `InlineFunctions` caller facts so serial fallback does not re-walk unchanged
+    /// caller functions.
+    pub(crate) fn seed_caller_facts(
+        &mut self,
+        caller_fn: NodeId,
+        inner_fn: Option<Option<NodeId>>,
+        references_eval: Option<bool>,
+    ) {
+        let mapped = match inner_fn {
+            Some(None) => InnerFunction::NoFunctions,
+            Some(Some(n)) => InnerFunction::One(n),
+            None => InnerFunction::MultipleFunctions,
+        };
+        self.inner_function_cache.entry(caller_fn).or_insert(mapped);
+        if let Some(eval) = references_eval {
+            self.references_eval_cache.entry(caller_fn).or_insert(eval);
+        }
+    }
+
     /// Determines whether a function can be inlined at a particular call site. There are several
     /// criteria that the function and reference must hold in order for the functions to be
     /// inlined: - It must be a simple call, or assignment, or var initialization.
@@ -975,12 +1172,7 @@ impl FunctionInjector {
             return cached;
         }
 
-        let result = NodeUtil::has(
-            ast,
-            r#fn,
-            &|ast, n| n.is_name(ast) && n.get_string_ref(ast) == "eval", // Match predicate
-            &|ast, n| !n.is_function(ast) || n == r#fn,                  // Explore node predicate
-        );
+        let result = references_eval_fast(ast, r#fn);
         self.references_eval_cache.insert(r#fn, result);
         result
     }
@@ -1001,22 +1193,33 @@ impl FunctionInjector {
             return cached;
         }
 
-        let mut inner_fns: Vec<NodeId> = Vec::new();
-        NodeUtil::visit_pre_order(ast, container_fn, &mut |ast: &mut Ast, n: NodeId| {
-            if n == container_fn {
-                return;
+        // Rust-only (performance divergence): short-circuit as soon as a 2nd inner function or
+        // non-static class field initializer is seen instead of walking the entire subtree and
+        // collecting every inner function into a Vec.
+        fn walk(ast: &Ast, n: NodeId, container_fn: NodeId, found: &mut InnerFunction) {
+            if n != container_fn
+                && NodeUtil::is_function_or_non_static_class_field_initializer(ast, n)
+            {
+                match *found {
+                    InnerFunction::NoFunctions => *found = InnerFunction::One(n),
+                    InnerFunction::One(_) => {
+                        *found = InnerFunction::MultipleFunctions;
+                        return;
+                    }
+                    InnerFunction::MultipleFunctions => return,
+                }
             }
-
-            if NodeUtil::is_function_or_non_static_class_field_initializer(ast, n) {
-                inner_fns.push(n);
+            let mut c = n.get_first_child(ast);
+            while let Some(child) = c {
+                walk(ast, child, container_fn, found);
+                if *found == InnerFunction::MultipleFunctions {
+                    return;
+                }
+                c = child.get_next(ast);
             }
-        });
-
-        let cached = match inner_fns.len() {
-            0 => InnerFunction::NoFunctions,
-            1 => InnerFunction::One(inner_fns[0]),
-            _ => InnerFunction::MultipleFunctions,
-        };
+        }
+        let mut cached = InnerFunction::NoFunctions;
+        walk(ast, container_fn, container_fn, &mut cached);
 
         self.inner_function_cache.insert(container_fn, cached);
         cached
@@ -1062,13 +1265,16 @@ impl FunctionInjector {
 
             // Don't allow any new vars into a scope that contains eval or one
             // that contains functions (excluding the function being inlined).
-            if self.references_eval(compiler, caller_fn) {
+            // Rust-only (performance divergence): check `inner_function_of` (short-circuiting on
+            // the 2nd inner function) BEFORE `references_eval` (which must scan the entire caller
+            // body when no `eval` is present). Both are pure predicates so order is irrelevant.
+            let inner_fn = self.inner_function_of(compiler, caller_fn);
+            let callee_is_only_inner_fn =
+                inner_fn == InnerFunction::NoFunctions || inner_fn == InnerFunction::One(callee_fn);
+            if !callee_is_only_inner_fn {
                 forbid_temps = true;
             } else {
-                let inner_fn = self.inner_function_of(compiler, caller_fn);
-                let callee_is_only_inner_fn = inner_fn == InnerFunction::NoFunctions
-                    || inner_fn == InnerFunction::One(callee_fn);
-                forbid_temps = !callee_is_only_inner_fn;
+                forbid_temps = self.references_eval(compiler, caller_fn);
             }
         }
 
@@ -1129,12 +1335,21 @@ impl FunctionInjector {
         fn_node: NodeId,
         names_to_alias: &IndexSet<JsString>,
     ) -> CanInlineResult {
+        self.can_inline_reference_directly_node(compiler, r#ref.call_node, fn_node, names_to_alias)
+    }
+
+    fn can_inline_reference_directly_node(
+        &self,
+        compiler: &mut AbstractCompiler,
+        call_node: NodeId,
+        fn_node: NodeId,
+        names_to_alias: &IndexSet<JsString>,
+    ) -> CanInlineResult {
         if !Self::is_direct_call_node_replacement_possible(compiler, fn_node) {
             return CanInlineResult::NO;
         }
 
         // CALL NODE: [ NAME, ARG1, ARG2, ... ]
-        let call_node = r#ref.call_node;
         let mut c_arg = call_node.get_second_child(compiler);
 
         // Functions called via 'call' and 'apply' have a this-object as
@@ -1420,5 +1635,76 @@ impl FunctionInjector {
         // when evaluating call-sites and inlining calls.
         check_state!(self.known_constant_functions.is_empty());
         self.known_constant_functions = known_constant_functions;
+        *self.cached_decomposer.borrow_mut() = None;
+        *self.cached_logging_decomposer.borrow_mut() = None;
     }
+}
+
+#[inline]
+fn eval_interned_js() -> &'static JsString {
+    static EVAL: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    EVAL.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("eval"))
+}
+
+#[inline]
+fn arguments_interned_js() -> &'static JsString {
+    static ARGS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("arguments"))
+}
+
+/// Rust-only (performance divergence): direct leaf-skipping scan matching `NodeUtil::has(ast,
+/// fn_node, NAME("eval"), !FUNCTION || n == fn_node)` with cached interned `ptr_eq`.
+pub(crate) fn references_eval_fast(ast: &Ast, fn_node: NodeId) -> bool {
+    let eval_js = eval_interned_js();
+    fn walk(ast: &Ast, n: NodeId, root_fn: NodeId, eval_js: &JsString) -> bool {
+        match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return false,
+            Token::NAME => {
+                let s = n.get_string_ref(ast);
+                if s.ptr_eq(eval_js) || s == "eval" {
+                    return true;
+                }
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        if walk(ast, c, root_fn, eval_js) {
+                            return true;
+                        }
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return false;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                return n
+                    .get_first_child(ast)
+                    .is_some_and(|c| walk(ast, c, root_fn, eval_js));
+            }
+            Token::FUNCTION if n != root_fn => return false,
+            _ => {}
+        }
+        let mut c = n.get_first_child(ast);
+        while let Some(ch) = c {
+            if walk(ast, ch, root_fn, eval_js) {
+                return true;
+            }
+            c = ch.get_next(ast);
+        }
+        false
+    }
+    walk(ast, fn_node, fn_node, eval_js)
 }

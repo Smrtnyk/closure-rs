@@ -24,6 +24,8 @@ use crate::{
     graph::{
         adjacency_graph::AdjacencyGraph,
         annotatable::Annotatable,
+        di_graph::{DiGraph, DiGraphNode},
+        graph::Graph,
         graph_node::GraphNode,
         graph_reachability::{EdgeTuple, GraphReachability, Reachable},
     },
@@ -290,25 +292,69 @@ impl CheckUnreachableCode<'_> {
         Some(batches.into_iter().flatten().map(|(_, r)| r).collect())
     }
 
+    /// Rust-only (performance divergence): dense `Vec<bool>` reachability traversal matching
+    /// `GraphReachability::compute` with `Self::is_reachable`, avoiding per-node `Box<Reachable>`
+    /// allocations and `FixedPointGraphTraversal` overhead.
+    fn compute_reachable_bitmap(ast: &Ast, cfg: &ControlFlowGraph<NodeId>) -> Vec<bool> {
+        let count = cfg.get_node_count();
+        let mut visited = vec![false; count];
+        let entry = cfg.get_entry();
+        visited[entry.0] = true;
+        let mut stack = Vec::with_capacity(count.min(64));
+        stack.push(entry);
+        while let Some(src) = stack.pop() {
+            let source_node = *cfg.node_value(src);
+            for &edge in cfg.node_out_edges(src) {
+                let dst = cfg.edge_node_b(edge);
+                if visited[dst.0] {
+                    continue;
+                }
+                let branch = *cfg.edge_value(edge);
+                if Self::is_reachable(
+                    ast,
+                    &EdgeTuple {
+                        source_node,
+                        edge: branch,
+                    },
+                ) {
+                    visited[dst.0] = true;
+                    stack.push(dst);
+                }
+            }
+        }
+        visited
+    }
+
     /// Rust-only (performance divergence): whether the graph of `cfg_root`, marked as `initScope`
     /// marks it, has no node that `shouldTraverse` would report.
     fn reports_nothing(ast: &Ast, can_continue_after_errors: bool, cfg_root: NodeId) -> bool {
-        let mut cfg = crate::control_flow_analysis::ControlFlowAnalysis::compute_cfg_readonly(
+        let cfg = crate::control_flow_analysis::ControlFlowAnalysis::compute_cfg_readonly(
             ast,
             can_continue_after_errors,
             cfg_root,
             false,
-            true,
+            false,
         );
-        Self::init_scope(ast, &mut cfg);
-        Self::graph_reports_nothing(ast, &cfg)
+        let visited = Self::compute_reachable_bitmap(ast, &cfg);
+        for (idx, &is_vis) in visited.iter().enumerate() {
+            if !is_vis
+                && let Some(n) = *cfg.node_value(DiGraphNode(idx))
+                && n.get_lineno(ast) != -1
+                && !n.is_empty(ast)
+                && !n.is_break(ast)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Rust-only (performance divergence): see `reports_nothing`.
     fn graph_reports_nothing(ast: &Ast, cfg: &ControlFlowGraph<NodeId>) -> bool {
         // `init_scope` notes a graph whose valued nodes are all reachable.
         cfg.all_valued_nodes_reachable
-            || cfg.get_nodes().into_iter().all(|g_node| {
+            || (0..cfg.get_node_count()).all(|idx| {
+                let g_node = DiGraphNode(idx);
                 let Some(n) = *g_node.get_value(cfg) else {
                     return true;
                 };
@@ -423,18 +469,26 @@ impl CheckUnreachableCode<'_> {
 
     // port: CheckUnreachableCode#initScope
     fn init_scope(ast: &Ast, control_flow_graph: &mut ControlFlowGraph<NodeId>) {
-        let entry = *control_flow_graph.get_entry().get_value(control_flow_graph);
-        GraphReachability::with_edge_predicate(Some(Box::new(move |input| {
-            Self::is_reachable(ast, input)
-        })))
-        .compute(control_flow_graph, entry);
-        control_flow_graph.all_valued_nodes_reachable =
-            control_flow_graph.get_nodes().into_iter().all(|node| {
-                node.get_value(control_flow_graph).is_none()
-                    || node
-                        .get_annotation(control_flow_graph)
-                        .is_some_and(|a| a.as_any().is::<Reachable>())
-            });
+        // Rust-only (performance divergence): compute reachability in a dense `Vec<bool>` first;
+        // when every valued node is reachable (the common case), skip all per-node `Box<Reachable>`
+        // annotation writes since `should_traverse` short-circuits on `all_valued_nodes_reachable`.
+        let visited = Self::compute_reachable_bitmap(ast, control_flow_graph);
+        let mut all_valued = true;
+        for (idx, &is_vis) in visited.iter().enumerate() {
+            if !is_vis && control_flow_graph.node_value(DiGraphNode(idx)).is_some() {
+                all_valued = false;
+                break;
+            }
+        }
+        control_flow_graph.all_valued_nodes_reachable = all_valued;
+        if !all_valued {
+            control_flow_graph.clear_node_annotations();
+            for (idx, &is_vis) in visited.iter().enumerate() {
+                if is_vis {
+                    DiGraphNode(idx).set_annotation(control_flow_graph, Some(Box::new(Reachable)));
+                }
+            }
+        }
     }
 
     // port: CheckUnreachableCode#isReachable

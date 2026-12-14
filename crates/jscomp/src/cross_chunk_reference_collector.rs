@@ -69,22 +69,31 @@ pub(crate) fn cccm_fast_mode() -> CccmFastMode {
     *CCCM_FAST_MODE
 }
 
+const CCCM_BLOOM_WORDS: usize = 512;
+
 #[inline]
-fn bloom_word_bit(name: &JsString) -> (usize, u64) {
-    let h = (name.hash_code() as u32).wrapping_mul(0x9e37_79b1);
-    (((h >> 26) & 63) as usize, 1u64 << ((h >> 20) & 63))
+fn bloom_hashes(name: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = (name.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    let h2 = h1.rotate_right(17).wrapping_mul(0x85eb_ca6b);
+    (
+        ((h1 >> 23) & 511) as usize,
+        1u64 << ((h1 >> 17) & 63),
+        ((h2 >> 23) & 511) as usize,
+        1u64 << ((h2 >> 17) & 63),
+    )
 }
 
 #[inline]
-fn bloom_insert(bloom: &mut [u64; 64], name: &JsString) {
-    let (word, bit) = bloom_word_bit(name);
-    bloom[word] |= bit;
+fn bloom_insert(bloom: &mut [u64; CCCM_BLOOM_WORDS], name: &JsString) {
+    let (w1, b1, w2, b2) = bloom_hashes(name);
+    bloom[w1] |= b1;
+    bloom[w2] |= b2;
 }
 
 #[inline]
-fn bloom_contains(bloom: &[u64; 64], name: &JsString) -> bool {
-    let (word, bit) = bloom_word_bit(name);
-    bloom[word] & bit != 0
+fn bloom_contains(bloom: &[u64; CCCM_BLOOM_WORDS], name: &JsString) -> bool {
+    let (w1, b1, w2, b2) = bloom_hashes(name);
+    (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +220,7 @@ fn scan_subtree_hits(
 /// stays exact).
 struct SelectiveGlobalFilter {
     needed_names: LookupSet<JsString>,
-    bloom: [u64; 64],
+    bloom: Box<[u64; CCCM_BLOOM_WORDS]>,
     fns_to_enter: LookupSet<NodeId>,
 }
 
@@ -221,7 +230,7 @@ impl SelectiveGlobalFilter {
         let global_scope = scope_creator.create_scope(compiler, root, None);
         let symbols = global_scope.get_all_symbols(compiler);
         let mut needed_names: LookupSet<JsString> = LookupSet::with_capacity(symbols.len());
-        let mut bloom = [0u64; 64];
+        let mut bloom = Box::new([0u64; CCCM_BLOOM_WORDS]);
         for var in symbols {
             let name = var.get_name(compiler);
             if !compiler
@@ -544,7 +553,7 @@ pub(crate) fn has_instanceof_rhs_in_set(
     names_list: &[JsString],
     names: &LookupSet<JsString>,
 ) -> bool {
-    let mut bloom = [0u64; 64];
+    let mut bloom = Box::new([0u64; CCCM_BLOOM_WORDS]);
     for name in names_list {
         bloom_insert(&mut bloom, name);
     }
@@ -836,16 +845,11 @@ fn push_stmt_scan_siblings(
     flush(&mut chunk_first, &mut chunk_count, &mut chunk_chars, units);
 }
 
-enum PostOrderFrame {
-    Node(NodeId),
-    EmitName(NodeId),
-}
-
 #[inline]
 fn check_and_record_name(
     ast: &Ast,
     n: NodeId,
-    bloom: &[u64; 64],
+    bloom: &[u64; CCCM_BLOOM_WORDS],
     globals: &LookupMap<JsString, VarId>,
     saw_shadowing: &AtomicBool,
     out: &mut Vec<(NodeId, VarId)>,
@@ -865,138 +869,127 @@ fn check_and_record_name(
     true
 }
 
-/// Scans `start` in exact `NodeTraversal` post-order, recording `(NodeId, VarId)` hits for
-/// `globals` and setting `saw_shadowing` if any matched `NAME` is a local binding declaration.
-#[allow(clippy::too_many_arguments)]
+/// Rust-only (performance divergence): direct recursive post-order walker matching `NodeTraversal`
+/// order without heap `Vec<PostOrderFrame>` or `children_buf` overhead, short-circuiting leaf
+/// tokens and childless `NAME` nodes.
 fn scan_postorder_subtree(
     ast: &Ast,
-    start: NodeId,
-    bloom: &[u64; 64],
+    n: NodeId,
+    bloom: &[u64; CCCM_BLOOM_WORDS],
     globals: &LookupMap<JsString, VarId>,
     saw_shadowing: &AtomicBool,
-    stack: &mut Vec<PostOrderFrame>,
-    children_buf: &mut Vec<NodeId>,
     out: &mut Vec<(NodeId, VarId)>,
 ) -> bool {
-    stack.clear();
-    stack.push(PostOrderFrame::Node(start));
-    while let Some(frame) = stack.pop() {
-        let n = match frame {
-            PostOrderFrame::EmitName(n) => {
-                if !check_and_record_name(ast, n, bloom, globals, saw_shadowing, out) {
-                    return false;
-                }
-                continue;
-            }
-            PostOrderFrame::Node(n) => n,
-        };
-        let tok = n.get_token(ast);
-        match tok {
-            Token::NAME => {
-                if !n.has_children(ast) {
-                    if !check_and_record_name(ast, n, bloom, globals, saw_shadowing, out) {
+    let tok = n.get_token(ast);
+    match tok {
+        Token::NUMBER
+        | Token::STRINGLIT
+        | Token::THIS
+        | Token::TRUE
+        | Token::FALSE
+        | Token::NULL
+        | Token::EMPTY
+        | Token::REGEXP
+        | Token::TEMPLATELIT_STRING
+        | Token::BIGINT
+        | Token::BREAK
+        | Token::CONTINUE
+        | Token::DEBUGGER => true,
+        Token::NAME => {
+            if let Some(first) = n.get_first_child(ast) {
+                let mut c = Some(first);
+                while let Some(ch) = c {
+                    if !scan_postorder_subtree(ast, ch, bloom, globals, saw_shadowing, out) {
                         return false;
                     }
-                    continue;
-                }
-                stack.push(PostOrderFrame::EmitName(n));
-                children_buf.clear();
-                let mut c = n.get_first_child(ast);
-                while let Some(ch) = c {
-                    children_buf.push(ch);
                     c = ch.get_next(ast);
                 }
-                for &ch in children_buf.iter().rev() {
-                    stack.push(PostOrderFrame::Node(ch));
-                }
             }
-            Token::CLASS => {
-                // `NodeTraversal::handle_class` visits `extends_clause`, then `class_name`, then `body`.
-                if let Some(class_name) = n.get_first_child(ast)
-                    && let Some(extends_clause) = class_name.get_next(ast)
-                    && let Some(body) = extends_clause.get_next(ast)
-                {
-                    stack.push(PostOrderFrame::Node(body));
-                    stack.push(PostOrderFrame::Node(class_name));
-                    stack.push(PostOrderFrame::Node(extends_clause));
-                }
-            }
-            Token::CLASS_MEMBERS => {
-                // `NodeTraversal::handle_class_members` visits all computed keys first, then member bodies.
-                children_buf.clear();
-                let mut c = n.get_first_child(ast);
-                while let Some(ch) = c {
-                    children_buf.push(ch);
-                    c = ch.get_next(ast);
-                }
-                // Push phase 2 (member bodies) in reverse first so it pops AFTER phase 1.
-                for &ch in children_buf.iter().rev() {
-                    match ch.get_token(ast) {
-                        Token::COMPUTED_PROP => {
-                            if let Some(val) = ch.get_last_child(ast) {
-                                stack.push(PostOrderFrame::Node(val));
-                            }
-                        }
-                        Token::COMPUTED_FIELD_DEF => {
-                            if ch.has_two_children(ast)
-                                && let Some(val) = ch.get_last_child(ast)
-                            {
-                                stack.push(PostOrderFrame::Node(val));
-                            }
-                        }
-                        _ => {
-                            stack.push(PostOrderFrame::Node(ch));
-                        }
-                    }
-                }
-                // Push phase 1 (computed keys) in reverse so they pop FIRST left-to-right.
-                for &ch in children_buf.iter().rev() {
-                    if (ch.is_computed_prop(ast) || ch.is_computed_field_def(ast))
-                        && let Some(key) = ch.get_first_child(ast)
-                    {
-                        stack.push(PostOrderFrame::Node(key));
-                    }
-                }
-            }
-            Token::DEFAULT_VALUE | Token::DESTRUCTURING_LHS | Token::ASSIGN
-                if EvaluationOrder::evaluates_last_child_first(ast, n) =>
+            check_and_record_name(ast, n, bloom, globals, saw_shadowing, out)
+        }
+        Token::CLASS => {
+            if let Some(class_name) = n.get_first_child(ast)
+                && let Some(extends_clause) = class_name.get_next(ast)
+                && let Some(body) = extends_clause.get_next(ast)
             {
-                if let Some(first) = n.get_first_child(ast) {
-                    stack.push(PostOrderFrame::Node(first));
-                    if let Some(second) = first.get_next(ast) {
-                        stack.push(PostOrderFrame::Node(second));
-                    }
+                if !scan_postorder_subtree(ast, extends_clause, bloom, globals, saw_shadowing, out)
+                {
+                    return false;
                 }
+                if !scan_postorder_subtree(ast, class_name, bloom, globals, saw_shadowing, out) {
+                    return false;
+                }
+                return scan_postorder_subtree(ast, body, bloom, globals, saw_shadowing, out);
             }
-            _ => {
-                let first = n.get_first_child(ast);
-                if let Some(first) = first {
-                    let second = first.get_next(ast);
-                    if let Some(second) = second {
-                        if let Some(third) = second.get_next(ast) {
-                            children_buf.clear();
-                            children_buf.push(first);
-                            children_buf.push(second);
-                            let mut c = Some(third);
-                            while let Some(ch) = c {
-                                children_buf.push(ch);
-                                c = ch.get_next(ast);
-                            }
-                            for &ch in children_buf.iter().rev() {
-                                stack.push(PostOrderFrame::Node(ch));
-                            }
-                        } else {
-                            stack.push(PostOrderFrame::Node(second));
-                            stack.push(PostOrderFrame::Node(first));
+            true
+        }
+        Token::CLASS_MEMBERS => {
+            // `NodeTraversal::handle_class_members` visits all computed keys first, then member
+            // bodies.
+            let mut c = n.get_first_child(ast);
+            while let Some(ch) = c {
+                if (ch.is_computed_prop(ast) || ch.is_computed_field_def(ast))
+                    && let Some(key) = ch.get_first_child(ast)
+                    && !scan_postorder_subtree(ast, key, bloom, globals, saw_shadowing, out)
+                {
+                    return false;
+                }
+                c = ch.get_next(ast);
+            }
+            let mut c = n.get_first_child(ast);
+            while let Some(ch) = c {
+                match ch.get_token(ast) {
+                    Token::COMPUTED_PROP => {
+                        if let Some(val) = ch.get_last_child(ast)
+                            && !scan_postorder_subtree(ast, val, bloom, globals, saw_shadowing, out)
+                        {
+                            return false;
                         }
-                    } else {
-                        stack.push(PostOrderFrame::Node(first));
+                    }
+                    Token::COMPUTED_FIELD_DEF => {
+                        if ch.has_two_children(ast)
+                            && let Some(val) = ch.get_last_child(ast)
+                            && !scan_postorder_subtree(ast, val, bloom, globals, saw_shadowing, out)
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if !scan_postorder_subtree(ast, ch, bloom, globals, saw_shadowing, out) {
+                            return false;
+                        }
                     }
                 }
+                c = ch.get_next(ast);
             }
+            true
+        }
+        Token::DEFAULT_VALUE | Token::DESTRUCTURING_LHS | Token::ASSIGN
+            if EvaluationOrder::evaluates_last_child_first(ast, n) =>
+        {
+            if let Some(first) = n.get_first_child(ast) {
+                if let Some(second) = first.get_next(ast)
+                    && !scan_postorder_subtree(ast, second, bloom, globals, saw_shadowing, out)
+                {
+                    return false;
+                }
+                if !scan_postorder_subtree(ast, first, bloom, globals, saw_shadowing, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => {
+            let mut c = n.get_first_child(ast);
+            while let Some(ch) = c {
+                if !scan_postorder_subtree(ast, ch, bloom, globals, saw_shadowing, out) {
+                    return false;
+                }
+                c = ch.get_next(ast);
+            }
+            true
         }
     }
-    true
 }
 
 fn collect_value_name_vars(
@@ -1253,7 +1246,7 @@ impl FastCrossChunkCollector {
         let symbols = global_scope.get_all_symbols(compiler);
         let mut non_exported_globals: LookupMap<JsString, VarId> =
             LookupMap::with_capacity(symbols.len());
-        let mut bloom = [0u64; 64];
+        let mut bloom = Box::new([0u64; CCCM_BLOOM_WORDS]);
         for var in symbols {
             let name = var.get_name(compiler);
             if !compiler
@@ -1371,8 +1364,6 @@ impl FastCrossChunkCollector {
                             return None;
                         }
                         let mut local = Vec::new();
-                        let mut stack = Vec::new();
-                        let mut children_buf = Vec::new();
                         if unit.count == 0 {
                             check_and_record_name(
                                 ast,
@@ -1394,8 +1385,6 @@ impl FastCrossChunkCollector {
                                     &bloom,
                                     &non_exported_globals,
                                     &saw_shadowing,
-                                    &mut stack,
-                                    &mut children_buf,
                                     &mut local,
                                 ) {
                                     return None;
@@ -1432,8 +1421,6 @@ impl FastCrossChunkCollector {
                     }
                 }
             } else {
-                let mut stack = Vec::new();
-                let mut children_buf = Vec::new();
                 let mut local = Vec::new();
                 for stmt in &mut top_level_statements {
                     local.clear();
@@ -1443,8 +1430,6 @@ impl FastCrossChunkCollector {
                         &bloom,
                         &non_exported_globals,
                         &saw_shadowing,
-                        &mut stack,
-                        &mut children_buf,
                         &mut local,
                     ) {
                         return None;
@@ -1465,8 +1450,6 @@ impl FastCrossChunkCollector {
                 }
             }
         } else {
-            let mut stack = Vec::new();
-            let mut children_buf = Vec::new();
             let mut local = Vec::new();
             for stmt in &mut top_level_statements {
                 local.clear();
@@ -1476,8 +1459,6 @@ impl FastCrossChunkCollector {
                     &bloom,
                     &non_exported_globals,
                     &saw_shadowing,
-                    &mut stack,
-                    &mut children_buf,
                     &mut local,
                 ) {
                     return None;

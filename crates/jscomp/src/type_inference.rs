@@ -34,12 +34,14 @@ use crate::{
     },
     destructured_target::DestructuredTarget,
     diagnostic_type::DiagnosticType,
-    flow_scope::{FlowScope, FlowSlot},
+    flow_scope::FlowScope,
     graph::{annotation::Annotation, graph_node::GraphNode},
     invocation_template_type_matcher::InvocationTemplateTypeMatcher,
     js_error::JSError,
     js_iterables::JsIterables,
-    linked_flow_scope::{CowFlowScopeMode, FlowScopeJoinOp, LinkedFlowScope, cow_flow_scope_mode},
+    linked_flow_scope::{
+        CowFlowScopeMode, FlowScopeJoinOp, LinkedFlowScope, SlotLookup, cow_flow_scope_mode,
+    },
     module_import_resolver::ModuleImportResolver,
     modules::{export::Export, module::Module, module_metadata_map::ModuleType},
     node_util::NodeUtil,
@@ -47,7 +49,7 @@ use crate::{
     reverse_abstract_interpreter::ReverseAbstractInterpreter,
     type_check::TypeCheck,
     type_transformation::TypeTransformation,
-    typed_scope::TypedScope,
+    typed_scope::{TypedScope, prop_name_bit},
     typed_scope_creator::TypedScopeCreator,
     typed_var::TypedVar,
 };
@@ -241,6 +243,119 @@ static INFERENCE_MODULE_MEMO: LazyLock<SkipMode> =
         },
     );
 
+/// Rust-only: `CLOSURE_RS_ACYCLIC_INFERENCE` (`TypeInferencePass::infer_scope` structured
+/// loop-free direct inference covering expression-bodied arrow functions and `if`/`else`/`block`/
+/// `return`/`throw` functions without constructing a `ControlFlowGraph`).
+static ACYCLIC_INFERENCE_MODE: LazyLock<SkipMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_ACYCLIC_INFERENCE").as_deref() {
+            Ok("off") => SkipMode::Off,
+            Ok("verify") => SkipMode::Verify,
+            _ => SkipMode::On,
+        },
+    );
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcyclicInferenceMode {
+    On,
+    Off,
+    Verify,
+}
+
+#[inline]
+pub(crate) fn acyclic_inference_mode() -> AcyclicInferenceMode {
+    #[cfg(test)]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        match acyclic_inference_for_test::MODE.load(Relaxed) {
+            1 => return AcyclicInferenceMode::On,
+            2 => return AcyclicInferenceMode::Off,
+            3 => return AcyclicInferenceMode::Verify,
+            _ => {}
+        }
+    }
+    match *ACYCLIC_INFERENCE_MODE {
+        SkipMode::On => AcyclicInferenceMode::On,
+        SkipMode::Off => AcyclicInferenceMode::Off,
+        SkipMode::Verify => AcyclicInferenceMode::Verify,
+    }
+}
+
+/// Rust-only: tests can force `CLOSURE_RS_ACYCLIC_INFERENCE` to on/off/verify in-process.
+#[cfg(test)]
+pub(crate) mod acyclic_inference_for_test {
+    use std::sync::atomic::AtomicU8;
+    /// 0: env var, 1: on, 2: off, 3: verify.
+    pub(crate) static MODE: AtomicU8 = AtomicU8::new(0);
+}
+
+/// Rust-only (performance divergence): classified loop-free function body that can run direct
+/// structured type inference without constructing a `ControlFlowGraph` or `DataFlowAnalysisState`.
+#[derive(Clone, Copy)]
+pub(crate) enum AcyclicFunctionBody {
+    ArrowExpr(NodeId),
+    Block(NodeId),
+}
+
+const MAX_ACYCLIC_DEPTH: usize = 32;
+
+/// Returns `Some(falls_through)` if `node` is an acyclic structured statement with no statically
+/// unreachable trailing statements. Static dead code after `return`/`throw` (or after an
+/// all-terminating `if`/`else` or `block`) bails out to the full CFG because `DataFlowAnalysis`
+/// still seeds dead CFG nodes in its initial worklist and runs `branch_flow` on dead `IF` nodes.
+fn classify_acyclic_branch(ast: &Ast, node: NodeId, depth: usize) -> Option<bool> {
+    if depth > MAX_ACYCLIC_DEPTH {
+        return None;
+    }
+    match node.get_token(ast) {
+        Token::EMPTY | Token::DEBUGGER => (!node.has_children(ast)).then_some(true),
+        Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST => {
+            (!node.children(ast).any(|c| c.is_try(ast))).then_some(true)
+        }
+        Token::RETURN | Token::THROW => {
+            (!node.children(ast).any(|c| c.is_try(ast))).then_some(false)
+        }
+        Token::BLOCK => {
+            if node.is_synthetic_block(ast) {
+                return None;
+            }
+            classify_acyclic_stmt_list(ast, node, depth + 1)
+        }
+        Token::IF => {
+            let cond = node.get_first_child(ast)?;
+            let then_branch = cond.get_next(ast)?;
+            let else_branch = then_branch.get_next(ast);
+            if cond.is_try(ast) {
+                return None;
+            }
+            let then_falls_through = classify_acyclic_branch(ast, then_branch, depth + 1)?;
+            let else_falls_through = match else_branch {
+                Some(e) => classify_acyclic_branch(ast, e, depth + 1)?,
+                None => true,
+            };
+            Some(then_falls_through || else_falls_through)
+        }
+        _ => None,
+    }
+}
+
+fn classify_acyclic_stmt_list(ast: &Ast, block: NodeId, depth: usize) -> Option<bool> {
+    let mut falls_through = true;
+    let mut child = block.get_first_child(ast);
+    while let Some(stmt) = child {
+        if stmt.is_function(ast) {
+            child = stmt.get_next(ast);
+            continue;
+        }
+        if !falls_through {
+            return None;
+        }
+        falls_through = classify_acyclic_branch(ast, stmt, depth)?;
+        child = stmt.get_next(ast);
+    }
+    Some(falls_through)
+}
+
 /// Rust-only: tests set the mode of `declare_module_imports` and count its skips.
 #[cfg(test)]
 pub(crate) mod module_import_cache_for_test {
@@ -273,6 +388,9 @@ pub struct TypeInference<'a> {
     transfer: InferenceTransfer<'a>,
     pub(crate) linear_scripts: Option<Box<crate::control_flow_analysis::LinearScripts>>,
 }
+
+type EnsuredInterfacePropsCache =
+    LookupMap<(TypeId, TypeId), (u64, Arc<std::collections::BTreeSet<JsString>>)>;
 
 /// Type inference at the entry and each reachable CFG node. The compiler pass can also
 /// run these operations directly when CFA proves that every edge is unconditional.
@@ -314,6 +432,10 @@ struct InferenceTransfer<'a> {
     /// skip allocating `"Foo.prototype.<prop>"` and probing `global_scope` when no such var exists.
     global_var_count: i32,
     proto_qvar_roots: LookupSet<JsString>,
+    /// Rust-only (performance divergence): memoizes `(proto, interf) -> (prototype_mutation_epoch,
+    /// interf_keys)` pairs already verified by `add_missing_interface_properties` so subclasses
+    /// and `DeclaredGlobalExternsOnWindow` assignments skip re-checking inherited interfaces.
+    ensured_interface_props: EnsuredInterfacePropsCache,
 
     // For convenience
     unknown_type: TypeId,
@@ -328,6 +450,18 @@ struct CachedExternProto {
     proto_type: TypeId,
     proto_obj: TypeId,
     proto_has_templates: bool,
+}
+
+/// Rust-only (performance divergence): single-entry cache for consecutive `Foo.<prop>;` and
+/// `window.<prop> = <prop>;` statements in linear extern scripts.
+struct CachedExternRoot {
+    root_name: JsString,
+    root_type: TypeId,
+    root_obj: TypeId,
+    root_has_templates: bool,
+    has_qvar: bool,
+    is_struct: bool,
+    is_native_obj: bool,
 }
 
 static PROTOTYPE_JS_STRING: LazyLock<JsString> = LazyLock::new(|| JsString::from("prototype"));
@@ -403,6 +537,108 @@ impl<'a> TypeInference<'a> {
         InferenceTransfer::get_big_int_presence(compiler, type_)
     }
 
+    /// Rust-only (performance divergence): classify functions whose CFG is a structured DAG
+    /// (expression-bodied arrow functions and block functions containing only straight-line
+    /// statements, nested blocks, `if`/`else`, `return`, `throw`, `empty`, `debugger`, and
+    /// skipped nested `function` declarations).
+    pub(crate) fn classify_acyclic_function(
+        ast: &Ast,
+        function: NodeId,
+    ) -> Option<AcyclicFunctionBody> {
+        if !function.is_function(ast) {
+            return None;
+        }
+        let name = function.get_first_child(ast)?;
+        let params = name.get_next(ast)?;
+        let body = params.get_next(ast)?;
+        if !name.is_name(ast) || !params.is_param_list(ast) || body.get_next(ast).is_some() {
+            return None;
+        }
+        if !body.is_block(ast) {
+            if !function.is_arrow_function(ast)
+                || matches!(
+                    body.get_token(ast),
+                    Token::TRY
+                        | Token::CATCH
+                        | Token::FUNCTION
+                        | Token::IF
+                        | Token::SWITCH
+                        | Token::WITH
+                        | Token::DO
+                        | Token::FOR
+                        | Token::FOR_IN
+                        | Token::FOR_OF
+                        | Token::FOR_AWAIT_OF
+                        | Token::WHILE
+                        | Token::LABEL
+                        | Token::BREAK
+                        | Token::CONTINUE
+                        | Token::RETURN
+                        | Token::THROW
+                )
+                || body.children(ast).any(|c| c.is_try(ast))
+            {
+                return None;
+            }
+            return Some(AcyclicFunctionBody::ArrowExpr(body));
+        }
+        if body.is_synthetic_block(ast) || classify_acyclic_stmt_list(ast, body, 0).is_none() {
+            return None;
+        }
+        Some(AcyclicFunctionBody::Block(body))
+    }
+
+    /// Rust-only (performance divergence): direct structured type inference for acyclic functions,
+    /// eliminating `ControlFlowGraph`, `DataFlowAnalysisState`, `UniqueQueue`, and fixpoint
+    /// lattice equality checks while keeping `Arc<LinkedFlowScope>` uniquely owned for COW updates.
+    pub(crate) fn infer_acyclic_function(
+        compiler: &mut AbstractCompiler,
+        reverse_interpreter: Arc<dyn ReverseAbstractInterpreter>,
+        scope: TypedScope,
+        scope_creator: &'a mut TypedScopeCreator,
+        assertion_function_lookup: &'a AssertionFunctionLookup,
+        body: AcyclicFunctionBody,
+    ) {
+        let function = scope.get_root_node(compiler);
+        if let AcyclicFunctionBody::Block(block) = body
+            && !block.has_children(compiler)
+            && function.is_from_externs(compiler)
+            && function.get_parent(compiler).is_some_and(|p| {
+                matches!(
+                    p.get_token(compiler),
+                    Token::SCRIPT | Token::NAME | Token::ASSIGN
+                )
+            })
+        {
+            let params = function.get_second_child(compiler).unwrap();
+            if params
+                .children(compiler)
+                .all(|p| p.is_name(compiler) && !p.has_children(compiler))
+            {
+                Self::infer_extern_stub_parameters(compiler, function, scope, params);
+                return;
+            }
+        }
+        let mut transfer = InferenceTransfer::new(
+            compiler,
+            reverse_interpreter,
+            scope,
+            scope_creator,
+            assertion_function_lookup,
+        );
+        let entry = transfer.create_entry_lattice(compiler);
+        let function_output = transfer.flow_through(compiler, function, entry);
+        match body {
+            AcyclicFunctionBody::ArrowExpr(expr) => {
+                let _ = transfer.flow_through(compiler, expr, function_output);
+            }
+            AcyclicFunctionBody::Block(block) => {
+                let mut exits = Vec::new();
+                transfer.exec_acyclic_block(compiler, block, function_output, &mut exits);
+            }
+        }
+    }
+
     pub(crate) fn infer_linear_function(
         compiler: &mut AbstractCompiler,
         reverse_interpreter: Arc<dyn ReverseAbstractInterpreter>,
@@ -453,21 +689,28 @@ impl<'a> TypeInference<'a> {
         scope: TypedScope,
         params: NodeId,
     ) {
-        let function_type = function.get_jstype(compiler);
-        let registry = compiler.get_type_registry();
-        let signature =
-            closure_jstype::js_type::to_maybe_function_type(registry, function_type).unwrap();
-        let parameters = signature.get_parameters(registry);
-        let unknown = registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
         let mut node = params.get_first_child(compiler);
-        let mut types = parameters.iter();
+        if node.is_none() {
+            return;
+        }
+        let function_type = function.get_jstype(compiler);
+        let (signature, unknown) = {
+            let registry = compiler.get_type_registry();
+            (
+                closure_jstype::js_type::to_maybe_function_type(registry, function_type).unwrap(),
+                registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE),
+            )
+        };
+        let mut param_idx = 0usize;
         while let Some(param) = node {
-            let inferred = types
-                .next()
-                .map(|parameter| parameter.get_jstype())
+            let inferred = signature
+                .get_parameters_ref(compiler.get_type_registry())
+                .get(param_idx)
+                .map(closure_jstype::function_type::Parameter::get_jstype)
                 .or_else(|| param.get_jstype(compiler))
                 .unwrap_or(unknown);
             InferenceTransfer::set_named_parameter_type(compiler, scope, param, Some(inferred));
+            param_idx += 1;
             node = param.get_next(compiler);
         }
     }
@@ -484,20 +727,24 @@ impl<'a> TypeInference<'a> {
             return;
         }
         let function_type = function.get_jstype(compiler);
-        let registry = compiler.get_type_registry();
-        let unknown = registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
-        if let Some(signature) =
-            closure_jstype::js_type::to_maybe_function_type(registry, function_type)
-        {
-            let parameters = signature.get_parameters(registry);
-            let mut types = parameters.iter();
+        let (signature, unknown) = {
+            let registry = compiler.get_type_registry();
+            (
+                closure_jstype::js_type::to_maybe_function_type(registry, function_type),
+                registry.get_native_object_type(JSTypeNative::UNKNOWN_TYPE),
+            )
+        };
+        if let Some(signature) = signature {
+            let mut param_idx = 0usize;
             while let Some(param) = node {
-                let inferred = types
-                    .next()
-                    .map(|parameter| parameter.get_jstype())
+                let inferred = signature
+                    .get_parameters_ref(compiler.get_type_registry())
+                    .get(param_idx)
+                    .map(closure_jstype::function_type::Parameter::get_jstype)
                     .or_else(|| param.get_jstype(compiler))
                     .unwrap_or(unknown);
                 param.set_jstype(compiler, Some(inferred));
+                param_idx += 1;
                 node = param.get_next(compiler);
             }
         } else {
@@ -551,6 +798,7 @@ impl<'a> InferenceTransfer<'a> {
             module_exports: LookupMap::default(),
             global_var_count,
             proto_qvar_roots,
+            ensured_interface_props: LookupMap::default(),
             unknown_type,
             number_addition_supertype,
         }
@@ -563,6 +811,168 @@ impl<'a> InferenceTransfer<'a> {
         let entry_scope = self.infer_declaratively_unbound_vars_without_types(compiler, entry);
 
         self.infer_parameters(compiler, entry_scope)
+    }
+
+    /// Rust-only (performance divergence): executes an acyclic block in exact CFG topological
+    /// order. Straight-line statements flow directly with zero allocation; `if`/`else` and nested
+    /// blocks collect fall-through exits in exact postorder so multi-branch merges join in the
+    /// same order as `ControlFlowAnalysis` + `DataFlowAnalysis`. Dynamically-bottom flows still
+    /// enter nested `BLOCK`/`IF` statements so `IF` conditions run `branch_flow` identically to
+    /// `DataFlowAnalysis::flow`.
+    fn exec_acyclic_block(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        block: NodeId,
+        flow: FS,
+        exits: &mut Vec<FS>,
+    ) {
+        let mut cur = if same_scope(&flow, &self.bottom_scope) {
+            flow
+        } else {
+            self.flow_through(compiler, block, flow)
+        };
+        let mut local_exits: Vec<FS> = Vec::new();
+        let mut child = block.get_first_child(compiler);
+        while let Some(stmt) = child {
+            let next = stmt.get_next(compiler);
+            let token = stmt.get_token(compiler);
+            if token == Token::FUNCTION {
+                child = next;
+                continue;
+            }
+            match token {
+                Token::EXPR_RESULT
+                | Token::VAR
+                | Token::LET
+                | Token::CONST
+                | Token::EMPTY
+                | Token::DEBUGGER => {
+                    if !same_scope(&cur, &self.bottom_scope) {
+                        cur = self.flow_through(compiler, stmt, cur);
+                    }
+                }
+                Token::RETURN | Token::THROW => {
+                    if !same_scope(&cur, &self.bottom_scope) {
+                        let _ = self.flow_through(compiler, stmt, cur);
+                    }
+                    return;
+                }
+                Token::BLOCK | Token::IF => {
+                    let mut has_next_stmt = false;
+                    let mut scan = next;
+                    while let Some(s) = scan {
+                        if !s.is_function(compiler) {
+                            has_next_stmt = true;
+                            break;
+                        }
+                        scan = s.get_next(compiler);
+                    }
+                    if has_next_stmt {
+                        local_exits.clear();
+                        self.exec_acyclic_stmt(compiler, stmt, cur, &mut local_exits);
+                        cur = match local_exits.len() {
+                            0 => self.bottom_scope.clone(),
+                            1 => local_exits.pop().unwrap(),
+                            _ => {
+                                let mut joiner = FlowScopeJoinOp::new();
+                                for f in local_exits.drain(..) {
+                                    joiner.join_linked(compiler, f);
+                                }
+                                joiner
+                                    .finish_linked()
+                                    .unwrap_or_else(|| self.bottom_scope.clone())
+                            }
+                        };
+                    } else {
+                        self.exec_acyclic_stmt(compiler, stmt, cur, exits);
+                        return;
+                    }
+                }
+                _ => unreachable!("non-acyclic statement token {token:?}"),
+            }
+            child = next;
+        }
+        if !same_scope(&cur, &self.bottom_scope) {
+            exits.push(cur);
+        }
+    }
+
+    fn exec_acyclic_stmt(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        stmt: NodeId,
+        flow: FS,
+        exits: &mut Vec<FS>,
+    ) {
+        match stmt.get_token(compiler) {
+            Token::EXPR_RESULT
+            | Token::VAR
+            | Token::LET
+            | Token::CONST
+            | Token::EMPTY
+            | Token::DEBUGGER => {
+                if !same_scope(&flow, &self.bottom_scope) {
+                    let out = self.flow_through(compiler, stmt, flow);
+                    if !same_scope(&out, &self.bottom_scope) {
+                        exits.push(out);
+                    }
+                }
+            }
+            Token::RETURN | Token::THROW => {
+                if !same_scope(&flow, &self.bottom_scope) {
+                    let _ = self.flow_through(compiler, stmt, flow);
+                }
+            }
+            Token::BLOCK => {
+                self.exec_acyclic_block(compiler, stmt, flow, exits);
+            }
+            Token::IF => {
+                let base_flow = if same_scope(&flow, &self.bottom_scope) {
+                    flow
+                } else {
+                    self.flow_through(compiler, stmt, flow)
+                };
+                let condition = stmt.get_first_child(compiler).unwrap();
+                let then_branch = condition.get_next(compiler).unwrap();
+                let else_branch = then_branch.get_next(compiler);
+                let (true_flow, false_flow) = if condition.is_and(compiler)
+                    || condition.is_or(compiler)
+                {
+                    let mut outcomes = if condition.is_and(compiler) {
+                        self.traverse_and(compiler, condition, base_flow)
+                    } else {
+                        self.traverse_or(compiler, condition, base_flow)
+                    };
+                    let cond_tok = condition.get_token(compiler);
+                    let true_raw = outcomes.get_outcome_flow_scope(self, compiler, cond_tok, true);
+                    let true_flow =
+                        self.get_preciser_scope(compiler, condition, true_raw, Outcome::TRUE);
+                    let false_raw =
+                        outcomes.get_outcome_flow_scope(self, compiler, cond_tok, false);
+                    let false_flow =
+                        self.get_preciser_scope(compiler, condition, false_raw, Outcome::FALSE);
+                    (true_flow, false_flow)
+                } else {
+                    let cond_flow = self.traverse(compiler, condition, base_flow);
+                    let true_flow = self.get_preciser_scope(
+                        compiler,
+                        condition,
+                        cond_flow.clone(),
+                        Outcome::TRUE,
+                    );
+                    let false_flow =
+                        self.get_preciser_scope(compiler, condition, cond_flow, Outcome::FALSE);
+                    (true_flow, false_flow)
+                };
+                self.exec_acyclic_stmt(compiler, then_branch, true_flow, exits);
+                if let Some(else_branch) = else_branch {
+                    self.exec_acyclic_stmt(compiler, else_branch, false_flow, exits);
+                } else if !same_scope(&false_flow, &self.bottom_scope) {
+                    exits.push(false_flow);
+                }
+            }
+            other => unreachable!("non-acyclic statement token {other:?}"),
+        }
     }
 
     // port: TypeInference#flowThrough
@@ -724,11 +1134,68 @@ impl<'a> InferenceTransfer<'a> {
         cached.as_ref()
     }
 
-    /// Rust-only (performance divergence): fast-paths consecutive `Foo.prototype.<prop>;` and
-    /// `Foo.prototype.<prop> = function(...) {};` declarations in linear extern scripts by
-    /// caching the resolved `(Foo, Foo.prototype)` pair and probing `proto_obj.get_own_slot`
-    /// once per statement instead of allocating `"Foo.prototype.<prop>"` strings and probing
-    /// `global_scope` / `PropertyMap` multiple times. Gated by `CLOSURE_RS_COW_FLOW_SCOPE`.
+    fn resolve_cached_extern_root<'b>(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        cached: &'b mut Option<CachedExternRoot>,
+        root_node: NodeId,
+    ) -> Option<&'b CachedExternRoot> {
+        let same = cached
+            .as_ref()
+            .is_some_and(|c| c.root_name == *root_node.get_string_ref(compiler));
+        if same {
+            return cached.as_ref();
+        }
+        let root_name = root_node.get_string(compiler);
+        if ImplicitVar::of(&root_name).is_some() {
+            return None;
+        }
+        let (has_qvar, root_var) = self
+            .container_scope
+            .may_have_qualified_name(compiler, &root_name);
+        let var = root_var?;
+        if var.is_type_inferred(compiler) {
+            return None;
+        }
+        let root_type = var.get_type(compiler).unwrap_or(self.unknown_type);
+        let (root_obj, root_has_templates, is_struct, is_native_obj) = {
+            let (reg, ast) = compiler.get_type_registry_and_ast();
+            let restricted = root_type.restrict_by_not_null_or_undefined(reg, ast);
+            let root_obj = object_type::cast(reg, Some(restricted))?;
+            if root_obj != root_type
+                || !matches!(
+                    root_obj.get_type_class(reg),
+                    JSTypeClass::PROTOTYPE_OBJECT
+                        | JSTypeClass::INSTANCE_OBJECT
+                        | JSTypeClass::FUNCTION
+                )
+                || root_obj.is_templatized_type(reg)
+                || root_obj.is_named_type(reg)
+            {
+                return None;
+            }
+            let root_has_templates = !root_obj.get_template_type_map(reg).is_empty();
+            let is_struct = root_type.is_struct(reg, ast);
+            let is_native_obj = root_obj.is_native_object_type(reg);
+            (root_obj, root_has_templates, is_struct, is_native_obj)
+        };
+        *cached = Some(CachedExternRoot {
+            root_name,
+            root_type,
+            root_obj,
+            root_has_templates,
+            has_qvar,
+            is_struct,
+            is_native_obj,
+        });
+        cached.as_ref()
+    }
+
+    /// Rust-only (performance divergence): fast-paths consecutive `Foo.prototype.<prop>;`,
+    /// `Foo.prototype.<prop> = function(...) {};`, `Foo.<prop>;`, `window.<prop> = <prop>;`, and
+    /// top-level `function Foo(...) {}` declarations in linear extern scripts by caching the
+    /// resolved root/prototype pair and avoiding redundant qualified-name allocations and scope
+    /// probes. Gated by `CLOSURE_RS_COW_FLOW_SCOPE`.
     fn traverse_linear_extern_statements(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -737,7 +1204,12 @@ impl<'a> InferenceTransfer<'a> {
     ) -> FS {
         let verify = cow_flow_scope_mode() == CowFlowScopeMode::Verify;
         let mut cached: Option<CachedExternProto> = None;
+        let mut cached_root: Option<CachedExternRoot> = None;
         for &statement in statements {
+            // Top-level `function Foo(...) {}` is a control-flow-only no-op in `traverse`.
+            if statement.is_function(compiler) {
+                continue;
+            }
             if output.is_empty_overlay()
                 && statement.is_expr_result(compiler)
                 && self.container_scope.get_var_count(compiler) == self.global_var_count
@@ -760,21 +1232,22 @@ impl<'a> InferenceTransfer<'a> {
                         entry.proto_obj,
                         entry.proto_has_templates,
                     );
-                    let prop_name = first.get_string(compiler);
                     let slot_ty = {
                         let (reg, ast) = compiler.get_type_registry_and_ast();
-                        proto_obj
-                            .get_own_slot(reg, ast, prop_name)
-                            .and_then(|slot| {
-                                let ty = slot.get_type(reg);
-                                if !ty.is_unknown_type(reg, ast)
-                                    && !(proto_has_templates && ty.has_any_template_types(reg, ast))
-                                {
-                                    Some(ty)
-                                } else {
-                                    None
-                                }
-                            })
+                        let prop_name = first.get_string_ref(ast);
+                        closure_jstype::object_type::get_own_slot_by_name_ref(
+                            proto_obj, reg, prop_name,
+                        )
+                        .and_then(|slot| {
+                            let ty = slot.get_type(reg);
+                            if !ty.is_unknown_type(reg, ast)
+                                && !(proto_has_templates && ty.has_any_template_types(reg, ast))
+                            {
+                                Some(ty)
+                            } else {
+                                None
+                            }
+                        })
                     };
                     if let Some(prop_ty) = slot_ty {
                         if verify {
@@ -806,6 +1279,120 @@ impl<'a> InferenceTransfer<'a> {
                         }
                         continue;
                     }
+                } else if first.is_get_prop(compiler)
+                    && first.get_string_ref(compiler) != "prototype"
+                    && let Some(root_node) = first.get_first_child(compiler)
+                    && root_node.is_name(compiler)
+                    && !root_node.get_string_ref(compiler).is_empty()
+                    && let Some(entry) =
+                        self.resolve_cached_extern_root(compiler, &mut cached_root, root_node)
+                    && !entry.has_qvar
+                {
+                    let (root_ty, root_obj, root_has_templates) =
+                        (entry.root_type, entry.root_obj, entry.root_has_templates);
+                    let slot_ty = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        let prop_name = first.get_string_ref(ast);
+                        closure_jstype::object_type::get_own_slot_by_name_ref(
+                            root_obj, reg, prop_name,
+                        )
+                        .and_then(|slot| {
+                            let ty = slot.get_type(reg);
+                            if !ty.is_unknown_type(reg, ast)
+                                && !(root_has_templates && ty.has_any_template_types(reg, ast))
+                            {
+                                Some(ty)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(prop_ty) = slot_ty {
+                        if verify {
+                            let ref_out = self.traverse(compiler, statement, output.clone());
+                            assert_eq!(
+                                root_node.get_jstype(compiler),
+                                Some(root_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root prop root type mismatch"
+                            );
+                            assert_eq!(
+                                first.get_jstype(compiler),
+                                Some(prop_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root prop type mismatch"
+                            );
+                            assert!(
+                                ref_out.equals_linked(compiler, &output),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root prop flow scope mismatch"
+                            );
+                            output = ref_out;
+                        } else {
+                            root_node.set_jstype(compiler, Some(root_ty));
+                            first.set_jstype(compiler, Some(prop_ty));
+                        }
+                        continue;
+                    }
+                } else if first.is_assign(compiler)
+                    && let Some(target) = first.get_first_child(compiler)
+                    && let Some(value) = first.get_last_child(compiler)
+                    && value.is_function(compiler)
+                    && target.is_get_prop(compiler)
+                    && target.get_string_ref(compiler) != "prototype"
+                    && let Some(root_node) = target.get_first_child(compiler)
+                    && root_node.is_name(compiler)
+                    && !root_node.get_string_ref(compiler).is_empty()
+                    && let Some(entry) =
+                        self.resolve_cached_extern_root(compiler, &mut cached_root, root_node)
+                    && !entry.has_qvar
+                {
+                    let (root_ty, root_obj, root_has_templates) =
+                        (entry.root_type, entry.root_obj, entry.root_has_templates);
+                    let slot_ok = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        let prop_name = target.get_string_ref(ast);
+                        closure_jstype::object_type::get_own_slot_by_name_ref(
+                            root_obj, reg, prop_name,
+                        )
+                        .is_some_and(|slot| {
+                            if slot.is_type_inferred(reg) {
+                                return false;
+                            }
+                            let ty = slot.get_type(reg);
+                            !ty.is_unknown_type(reg, ast)
+                                && !ty.is_constructor(reg)
+                                && !(root_has_templates && ty.has_any_template_types(reg, ast))
+                        })
+                    };
+                    if slot_ok {
+                        let assign_ty = self.get_js_type(compiler, value);
+                        if verify {
+                            let ref_out = self.traverse(compiler, statement, output.clone());
+                            assert_eq!(
+                                root_node.get_jstype(compiler),
+                                Some(root_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign root type mismatch"
+                            );
+                            assert_eq!(
+                                target.get_jstype(compiler),
+                                Some(assign_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign target type mismatch"
+                            );
+                            assert_eq!(
+                                first.get_jstype(compiler),
+                                Some(assign_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign expr type mismatch"
+                            );
+                            assert!(
+                                ref_out.equals_linked(compiler, &output),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign flow scope mismatch"
+                            );
+                            output = ref_out;
+                        } else {
+                            root_node.set_jstype(compiler, Some(root_ty));
+                            target.set_jstype(compiler, Some(assign_ty));
+                            first.set_jstype(compiler, Some(assign_ty));
+                        }
+                        continue;
+                    }
                 } else if first.is_assign(compiler)
                     && let Some(target) = first.get_first_child(compiler)
                     && let Some(value) = first.get_last_child(compiler)
@@ -827,25 +1414,26 @@ impl<'a> InferenceTransfer<'a> {
                         entry.proto_obj,
                         entry.proto_has_templates,
                     );
-                    let prop_name = target.get_string(compiler);
                     let slot_ty = {
                         let (reg, ast) = compiler.get_type_registry_and_ast();
-                        proto_obj
-                            .get_own_slot(reg, ast, prop_name)
-                            .and_then(|slot| {
-                                if slot.is_type_inferred(reg) {
-                                    return None;
-                                }
-                                let ty = slot.get_type(reg);
-                                if !ty.is_unknown_type(reg, ast)
-                                    && !ty.is_constructor(reg)
-                                    && !(proto_has_templates && ty.has_any_template_types(reg, ast))
-                                {
-                                    Some(ty)
-                                } else {
-                                    None
-                                }
-                            })
+                        let prop_name = target.get_string_ref(ast);
+                        closure_jstype::object_type::get_own_slot_by_name_ref(
+                            proto_obj, reg, prop_name,
+                        )
+                        .and_then(|slot| {
+                            if slot.is_type_inferred(reg) {
+                                return None;
+                            }
+                            let ty = slot.get_type(reg);
+                            if !ty.is_unknown_type(reg, ast)
+                                && !ty.is_constructor(reg)
+                                && !(proto_has_templates && ty.has_any_template_types(reg, ast))
+                            {
+                                Some(ty)
+                            } else {
+                                None
+                            }
+                        })
                     };
                     if slot_ty.is_some() {
                         let assign_ty = self.get_js_type(compiler, value);
@@ -884,9 +1472,174 @@ impl<'a> InferenceTransfer<'a> {
                         }
                         continue;
                     }
+                } else if first.is_assign(compiler)
+                    && let Some(target) = first.get_first_child(compiler)
+                    && let Some(value) = first.get_last_child(compiler)
+                    && value.is_function(compiler)
+                    && target.is_get_prop(compiler)
+                    && target.get_string_ref(compiler) != "prototype"
+                    && let Some(root_node) = target.get_first_child(compiler)
+                    && root_node.is_name(compiler)
+                    && !root_node.get_string_ref(compiler).is_empty()
+                    && let Some(entry) =
+                        self.resolve_cached_extern_root(compiler, &mut cached_root, root_node)
+                    && !entry.has_qvar
+                {
+                    let (root_ty, root_obj, root_has_templates) =
+                        (entry.root_type, entry.root_obj, entry.root_has_templates);
+                    let slot_ok = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        let prop_name = target.get_string_ref(ast);
+                        closure_jstype::object_type::get_own_slot_by_name_ref(
+                            root_obj, reg, prop_name,
+                        )
+                        .is_some_and(|slot| {
+                            if slot.is_type_inferred(reg) {
+                                return false;
+                            }
+                            let ty = slot.get_type(reg);
+                            !ty.is_unknown_type(reg, ast)
+                                && !ty.is_constructor(reg)
+                                && !(root_has_templates && ty.has_any_template_types(reg, ast))
+                        })
+                    };
+                    if slot_ok {
+                        let assign_ty = self.get_js_type(compiler, value);
+                        if verify {
+                            let ref_out = self.traverse(compiler, statement, output.clone());
+                            assert_eq!(
+                                root_node.get_jstype(compiler),
+                                Some(root_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign root type mismatch"
+                            );
+                            assert_eq!(
+                                target.get_jstype(compiler),
+                                Some(assign_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign target type mismatch"
+                            );
+                            assert_eq!(
+                                first.get_jstype(compiler),
+                                Some(assign_ty),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign expr type mismatch"
+                            );
+                            assert!(
+                                ref_out.equals_linked(compiler, &output),
+                                "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root fn assign flow scope mismatch"
+                            );
+                            output = ref_out;
+                        } else {
+                            root_node.set_jstype(compiler, Some(root_ty));
+                            target.set_jstype(compiler, Some(assign_ty));
+                            first.set_jstype(compiler, Some(assign_ty));
+                        }
+                        continue;
+                    }
+                } else if first.is_assign(compiler)
+                    && let Some(target) = first.get_first_child(compiler)
+                    && let Some(value) = first.get_last_child(compiler)
+                    && value.is_name(compiler)
+                    && !value.has_children(compiler)
+                    && target.is_get_prop(compiler)
+                    && target.get_string_ref(compiler) != "prototype"
+                    && let Some(root_node) = target.get_first_child(compiler)
+                    && root_node.is_name(compiler)
+                    && !root_node.get_string_ref(compiler).is_empty()
+                    && let Some(entry) =
+                        self.resolve_cached_extern_root(compiler, &mut cached_root, root_node)
+                    && !entry.is_struct
+                    && !entry.is_native_obj
+                {
+                    let (root_ty, root_obj) = (entry.root_type, entry.root_obj);
+                    let value_var = {
+                        let vname = value.get_string(compiler);
+                        if vname.is_empty() || ImplicitVar::of(&vname).is_some() {
+                            None
+                        } else {
+                            self.container_scope.get_var(compiler, vname)
+                        }
+                    };
+                    if let Some(value_var) = value_var
+                        && !value_var.is_type_inferred(compiler)
+                        && let Some(qname) = target.get_qualified_name(compiler)
+                        && let Some(qvar) = self.container_scope.get_var(compiler, qname)
+                        && !qvar.is_type_inferred(compiler)
+                        && qvar.is_extern(compiler)
+                        && let Some(qvar_ty) = qvar.get_type(compiler)
+                    {
+                        let value_ty = value_var.get_type(compiler).unwrap_or(self.unknown_type);
+                        let prop_name = target.get_string(compiler);
+                        let (qvar_ok, already_has_own, already_declared) = {
+                            let (reg, ast) = compiler.get_type_registry_and_ast();
+                            let ok = !qvar_ty.is_unknown_type(reg, ast);
+                            if ok {
+                                let has_own =
+                                    root_obj.has_own_property(reg, ast, prop_name.clone());
+                                let declared = has_own
+                                    && root_obj.is_property_type_declared(
+                                        reg,
+                                        ast,
+                                        prop_name.clone(),
+                                    );
+                                (true, has_own, declared)
+                            } else {
+                                (false, false, false)
+                            }
+                        };
+                        if qvar_ok && (!already_has_own || already_declared) {
+                            if verify {
+                                let ref_out = self.traverse(compiler, statement, output.clone());
+                                assert_eq!(
+                                    root_node.get_jstype(compiler),
+                                    Some(root_ty),
+                                    "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root assign root type mismatch"
+                                );
+                                assert_eq!(
+                                    value.get_jstype(compiler),
+                                    Some(value_ty),
+                                    "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root assign value type mismatch"
+                                );
+                                assert_eq!(
+                                    target.get_jstype(compiler),
+                                    Some(value_ty),
+                                    "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root assign target type mismatch"
+                                );
+                                assert_eq!(
+                                    first.get_jstype(compiler),
+                                    Some(value_ty),
+                                    "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root assign expr type mismatch"
+                                );
+                                assert!(
+                                    ref_out.equals_linked(compiler, &output),
+                                    "CLOSURE_RS_COW_FLOW_SCOPE=verify: extern root assign flow scope mismatch"
+                                );
+                                output = ref_out;
+                            } else {
+                                root_node.set_jstype(compiler, Some(root_ty));
+                                value.set_jstype(compiler, Some(value_ty));
+                                target.set_jstype(compiler, Some(value_ty));
+                                first.set_jstype(compiler, Some(value_ty));
+                                if qvar_ty.is_constructor(compiler.get_type_registry()) {
+                                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                                    self.add_missing_interface_properties(reg, ast, Some(qvar_ty));
+                                }
+                                if !already_has_own {
+                                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                                    root_obj.define_declared_property(
+                                        reg,
+                                        ast,
+                                        prop_name,
+                                        qvar_ty,
+                                        Some(target),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             cached = None;
+            cached_root = None;
             output = self.traverse(compiler, statement, output);
         }
         output
@@ -1054,23 +1807,25 @@ impl<'a> InferenceTransfer<'a> {
             return entry_flow_scope;
         }
         let ast_parameters = function_node.get_second_child(compiler).unwrap();
+        let mut ast_param_itr = ast_parameters.get_first_child(compiler);
+        let function_type = {
+            let fn_jstype = function_node.get_jstype(compiler);
+            let reg = compiler.get_type_registry();
+            closure_jstype::js_type::to_maybe_function_type(reg, fn_jstype).unwrap()
+        };
+        if ast_param_itr.is_none() {
+            return entry_flow_scope;
+        }
+
         let mut iife_argument_node: Option<NodeId> = None;
 
         if NodeUtil::is_invocation_target(compiler, function_node) {
             iife_argument_node = function_node.get_next(compiler);
         }
 
-        let function_type = {
-            let fn_jstype = function_node.get_jstype(compiler);
-            let reg = compiler.get_type_registry();
-            closure_jstype::js_type::to_maybe_function_type(reg, fn_jstype)
-        };
-        let parameter_types = {
-            let reg = compiler.get_type_registry();
-            function_type.unwrap().get_parameters(reg)
-        };
-        let mut parameter_types = parameter_types.into_iter();
-        let mut parameter = parameter_types.next();
+        // Rust-only (performance divergence): index into the arrow type's parameter slice directly
+        // without cloning `Vec<Parameter>` on every function scope entry.
+        let mut param_idx = 0usize;
 
         // This really iterates over three different things at once:
         //   - the actual AST parameter nodes (which may be REST, DEFAULT_VALUE, etc.)
@@ -1078,8 +1833,11 @@ impl<'a> InferenceTransfer<'a> {
         //   - the parameter type nodes from the FunctionType on the FUNCTION node
         // Always visit every AST parameter once, regardless of how many IIFE arguments or
         // FunctionType param nodes there are.
-        let mut ast_param_itr = ast_parameters.get_first_child(compiler);
         while let Some(ast_param_cur) = ast_param_itr {
+            let parameter = function_type
+                .get_parameters_ref(compiler.get_type_registry())
+                .get(param_idx)
+                .copied();
             let mut ast_param = ast_param_cur;
             if iife_argument_node.is_some_and(|n| n.is_spread(compiler)) {
                 // block inference on all parameters that might possibly be set by a spread, e.g.
@@ -1148,7 +1906,7 @@ impl<'a> InferenceTransfer<'a> {
                 );
             }
 
-            parameter = parameter_types.next();
+            param_idx += 1;
             iife_argument_node = iife_argument_node.and_then(|n| n.get_next(compiler));
             ast_param_itr = ast_param_cur.get_next(compiler);
         }
@@ -2230,6 +2988,7 @@ impl<'a> InferenceTransfer<'a> {
     /// The constructor implements at least one interface. If the constructor is missing some
     /// properties of the inherited interfaces, this method declares these properties.
     fn add_missing_interface_properties(
+        &mut self,
         reg: &mut JSTypeRegistry,
         ast: &Ast,
         constructor: Option<TypeId>,
@@ -2241,13 +3000,63 @@ impl<'a> InferenceTransfer<'a> {
             return;
         }
         let f = constructor.to_maybe_function_type(reg).unwrap();
+        // Rust-only (performance divergence): walk the superclass chain borrowing
+        // `implemented_interfaces` slices so constructors with no implemented interfaces avoid
+        // allocating a `Vec`, iterate cached `Arc<BTreeSet<JsString>>` without cloning, and skip
+        // `(proto_or_ancestor, interf)` pairs already verified at the same
+        // `prototype_mutation_epoch` and exact `AllKeys` `Arc`.
+        let mut interfs: Vec<TypeId> = Vec::new();
+        let mut cur = Some(f);
+        while let Some(c) = cur {
+            let own = closure_jstype::function_type::own_implemented_interfaces_slice(c, reg);
+            if !own.is_empty() {
+                interfs.extend_from_slice(own);
+            }
+            cur = c.get_super_class_constructor(reg, ast);
+        }
+        if interfs.is_empty() {
+            return;
+        }
         let proto = f.get_prototype(reg, ast);
-        for interf in f.get_implemented_interfaces(reg, ast) {
-            for pname in interf.get_property_names(reg, ast) {
-                if !proto.has_property(reg, ast, pname.clone()) {
-                    let ptype = interf.get_property_type(reg, ast, pname.clone());
-                    proto.define_declared_property(reg, ast, pname, ptype, None);
+        let mode = cow_flow_scope_mode();
+        for interf in interfs {
+            let all_keys = interf.get_all_keys(reg, ast).string_keys;
+            let proto_epoch = reg.prototype_mutation_epoch();
+            let mut cached_hit = false;
+            if mode != CowFlowScopeMode::Off {
+                let mut check_proto = Some(proto);
+                while let Some(p) = check_proto {
+                    if let Some((cached_epoch, cached_keys)) =
+                        self.ensured_interface_props.get(&(p, interf))
+                        && *cached_epoch == proto_epoch
+                        && Arc::ptr_eq(cached_keys, &all_keys)
+                    {
+                        cached_hit = true;
+                        break;
+                    }
+                    check_proto = p.get_implicit_prototype(reg, ast);
                 }
+                if cached_hit && mode == CowFlowScopeMode::On {
+                    continue;
+                }
+            }
+            for pname in all_keys.iter() {
+                if !proto.has_property(reg, ast, pname.clone()) {
+                    assert!(
+                        !cached_hit,
+                        "CLOSURE_RS_COW_FLOW_SCOPE=verify: add_missing_interface_properties cache missed {pname}"
+                    );
+                    let ptype = interf.get_property_type(reg, ast, pname.clone());
+                    proto.define_declared_property(reg, ast, pname.clone(), ptype, None);
+                }
+            }
+            if mode != CowFlowScopeMode::Off
+                && !proto.is_empty_type(reg)
+                && !proto.is_unknown_type(reg, ast)
+            {
+                let done_epoch = reg.prototype_mutation_epoch();
+                self.ensured_interface_props
+                    .insert((proto, interf), (done_epoch, all_keys));
             }
         }
     }
@@ -2700,7 +3509,7 @@ impl InferenceTransfer<'_> {
             let right = NodeUtil::get_r_value_of_l_value(compiler, target);
             if Self::is_possible_mixin_application(compiler, target, right) {
                 let (reg, ast) = compiler.get_type_registry_and_ast();
-                Self::add_missing_interface_properties(reg, ast, Some(target_type));
+                self.add_missing_interface_properties(reg, ast, Some(target_type));
             }
         }
 
@@ -3225,7 +4034,6 @@ impl InferenceTransfer<'_> {
 
     // port: TypeInference#traverseName
     fn traverse_name(&mut self, compiler: &mut AbstractCompiler, n: NodeId, mut scope: FS) -> FS {
-        let var_name = n.get_string(compiler);
         let value = n.get_first_child(compiler);
         let mut type_ = n.get_jstype(compiler);
         if let Some(value) = value {
@@ -3250,7 +4058,7 @@ impl InferenceTransfer<'_> {
             && Self::is_possible_mixin_application(compiler, n, /* rvalue= */ None)
         {
             let (reg, ast) = compiler.get_type_registry_and_ast();
-            Self::add_missing_interface_properties(reg, ast, Some(ctor_type));
+            self.add_missing_interface_properties(reg, ast, Some(ctor_type));
         }
 
         if parent.is_let(compiler) {
@@ -3273,7 +4081,7 @@ impl InferenceTransfer<'_> {
             );
             type_ = Some(result_type);
         } else {
-            let (var, declaration) = scope.get_slot_with_declaration_linked(compiler, &var_name);
+            let (var, declaration) = scope.get_slot_info_for_name_node(compiler, n);
             if let Some(var) = var {
                 // There are two situations where we don't want to use type information
                 // from the scope, even if we have it.
@@ -3282,8 +4090,10 @@ impl InferenceTransfer<'_> {
                 // function f() { var x = 3; function g() { x = null } (x); }
                 let is_inferred = var.is_type_inferred(compiler);
                 let unflowable = is_inferred && {
-                    let declared =
-                        declaration.or_else(|| Self::get_declared_var(compiler, &scope, &var_name));
+                    let declared = declaration.or_else(|| {
+                        let var_name = n.get_string(compiler);
+                        Self::get_declared_var(compiler, &scope, &var_name)
+                    });
                     self.is_unflowable_opt(compiler, declared)
                 };
 
@@ -3304,23 +4114,28 @@ impl InferenceTransfer<'_> {
                 // a TypedVar declared outside the container scope (the outer var is declared in
                 // the container's parent or above, so it can only equal such a var). Otherwise it
                 // is skipped, unless it could make an implicit var.
-                let outer_may_equal = match &var {
-                    FlowSlot::Var(v) => {
-                        !self.declared_within_container(compiler, v.get_scope(compiler))
-                    }
-                    FlowSlot::Overlay(_) => false,
-                } || ImplicitVar::of(&var_name).is_some();
-                let maybe_outer_var =
-                    if is_inferred && outer_may_equal && self.container_scope.is_local(compiler) {
+                let maybe_outer_var = if is_inferred && self.container_scope.is_local(compiler) {
+                    let outer_may_equal = match var {
+                        SlotLookup::Var(v) => {
+                            !self.declared_within_container(compiler, v.get_scope(compiler))
+                        }
+                        SlotLookup::Overlay(_) => false,
+                    } || ImplicitVar::of(n.get_string_ref(compiler))
+                        .is_some();
+                    if outer_may_equal {
                         let parent_scope = self.container_scope.get_parent(compiler).unwrap();
-                        parent_scope.get_var(compiler, var_name.clone())
+                        let var_name = n.get_string(compiler);
+                        parent_scope.get_var(compiler, var_name)
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
                 // Java's `var.equals(maybeOuterVar)`: a TypedVar compares as a ScopedName, an
                 // overlay slot by identity.
-                let non_local_inferred_slot = match (&var, maybe_outer_var) {
-                    (FlowSlot::Var(v), Some(outer)) => {
+                let non_local_inferred_slot = match (var, maybe_outer_var) {
+                    (SlotLookup::Var(v), Some(outer)) => {
                         v.equals(compiler, outer)
                             && !outer.is_marked_assigned_exactly_once(compiler)
                     }
@@ -4972,18 +5787,19 @@ impl InferenceTransfer<'_> {
         let mut cached_root_var: Option<Option<TypedVar>> = None;
         if is_qname {
             let declaration_scope = scope.get_declaration_scope_linked();
+            let prop_bit = prop_name_bit(prop_name);
             let may_have_slot = match root_token {
                 Token::NAME => {
-                    let root_str = root_node.get_string(compiler);
-                    if scope.may_have_qualified_overlay_for_root_linked(&root_str)
-                        || ImplicitVar::of(&root_str).is_some()
+                    let root_str = root_node.get_string_ref(compiler);
+                    if scope.may_have_qualified_overlay_for_root_and_prop_linked(root_str, prop_bit)
+                        || ImplicitVar::of(root_str).is_some()
                     {
                         true
                     } else if self.container_scope_is_global
                         && declaration_scope == self.container_scope
                         && cow_flow_scope_mode() != CowFlowScopeMode::Off
                         && declaration_scope.get_var_count(compiler) == self.global_var_count
-                        && !self.proto_qvar_roots.contains(&root_str)
+                        && !self.proto_qvar_roots.contains(root_str)
                         && n.get_first_child(compiler).is_some_and(|parent| {
                             parent.is_get_prop(compiler)
                                 && parent.get_string_ref(compiler) == "prototype"
@@ -4991,22 +5807,23 @@ impl InferenceTransfer<'_> {
                     {
                         false
                     } else {
-                        let (has, root_var) =
-                            declaration_scope.may_have_qualified_name(compiler, &root_str);
+                        let (has, root_var) = declaration_scope
+                            .may_have_qualified_name_with_prop_bit(compiler, root_str, prop_bit);
                         cached_root_var = Some(root_var);
                         has
                     }
                 }
                 Token::THIS => {
-                    scope.may_have_qualified_overlay_for_this_linked()
-                        || declaration_scope.may_have_this_qualified_name(compiler)
+                    scope.may_have_qualified_overlay_for_this_and_prop_linked(prop_bit)
+                        || declaration_scope
+                            .may_have_this_qualified_name_with_prop_bit(compiler, prop_bit)
                 }
                 _ => true,
             };
             if may_have_slot {
                 qualified_name = n.get_qualified_name(compiler);
                 let (var, declaration) = match &qualified_name {
-                    Some(name) => scope.get_slot_with_declaration_linked(compiler, name),
+                    Some(name) => scope.get_slot_info_linked(compiler, name),
                     None => (None, None),
                 };
                 if let Some(var) = var {
@@ -5022,8 +5839,8 @@ impl InferenceTransfer<'_> {
                         });
                         // Java's `var != getDeclaredVar(scope, qualifiedName)` (object identity).
                         is_locally_inferred = !matches!(
-                            (&var, declared_var),
-                            (FlowSlot::Var(v), Some(d)) if *v == d
+                            (var, declared_var),
+                            (SlotLookup::Var(v), Some(d)) if v == d
                         );
                         if is_declared || is_locally_inferred {
                             property_type = Some(var_type);
@@ -5036,35 +5853,46 @@ impl InferenceTransfer<'_> {
         if property_type.is_none()
             && let Some(obj_type) = obj_type
         {
-            let (reg, ast) = compiler.get_type_registry_and_ast();
-            let found_type = obj_type.find_property_type(reg, ast, prop_name.clone());
-            if found_type.is_some() {
-                property_type = found_type;
+            if obj_type == self.unknown_type {
+                property_type = Some(self.unknown_type);
+            } else {
+                let (reg, ast) = compiler.get_type_registry_and_ast();
+                let found_type = obj_type.find_property_type(reg, ast, prop_name.clone());
+                if found_type.is_some() {
+                    property_type = found_type;
+                }
             }
         }
 
         if is_qname
             && property_type.is_none_or(|t| {
-                let (reg, ast) = compiler.get_type_registry_and_ast();
-                t.is_unknown_type(reg, ast)
+                if t == self.unknown_type {
+                    true
+                } else {
+                    let (reg, ast) = compiler.get_type_registry_and_ast();
+                    t.is_unknown_type(reg, ast)
+                }
             })
         {
             let should_check_registry = match root_token {
                 Token::NAME => {
-                    let root_str = root_node.get_string(compiler);
-                    let reg = compiler.get_type_registry();
-                    if reg.has_closure_namespaces()
-                        || reg.has_qualified_type_root(&root_str)
-                        || ImplicitVar::of(&root_str).is_some()
-                    {
+                    let reg_hit = {
+                        let (reg, ast) = compiler.get_type_registry_and_ast();
+                        let root_str = root_node.get_string_ref(ast);
+                        reg.has_closure_namespaces()
+                            || reg.has_qualified_type_root(root_str)
+                            || ImplicitVar::of(root_str).is_some()
+                    };
+                    if reg_hit {
                         true
                     } else {
                         let root_var = match cached_root_var {
                             Some(v) => v,
                             None => {
+                                let root_str = root_node.get_string_ref(compiler);
                                 scope
                                     .get_declaration_scope_linked()
-                                    .may_have_qualified_name(compiler, &root_str)
+                                    .may_have_qualified_name(compiler, root_str)
                                     .1
                             }
                         };
@@ -5072,10 +5900,31 @@ impl InferenceTransfer<'_> {
                             .and_then(|v| v.get_type(compiler))
                             .is_some_and(|t| {
                                 let (reg, ast) = compiler.get_type_registry_and_ast();
-                                !t.is_all_type(reg)
-                                    && !t.is_no_type(reg)
-                                    && !matches!(t.get_type_class(reg), JSTypeClass::UNKNOWN)
-                                    && t.is_object_type(reg, ast)
+                                if t.is_all_type(reg)
+                                    || t.is_no_type(reg)
+                                    || matches!(t.get_type_class(reg), JSTypeClass::UNKNOWN)
+                                {
+                                    return false;
+                                }
+                                let Some(root_obj) = t.to_maybe_object_type(reg) else {
+                                    return false;
+                                };
+                                // Rust-only (performance divergence): for 1-level `root.prop`,
+                                // `resolve_via_properties` requires `root_obj.has_own_property(prop)`.
+                                // If `obj_type == Some(t)` and `property_type.is_none()`,
+                                // `find_property_type` already proved the property is absent;
+                                // otherwise check `get_own_slot_by_name_ref` directly without
+                                // allocating a qualified name or calling `reg.get_type`.
+                                if n.get_first_child(ast) == Some(root_node) {
+                                    if property_type.is_none() && obj_type == Some(t) {
+                                        return false;
+                                    }
+                                    return object_type::get_own_slot_by_name_ref(
+                                        root_obj, reg, prop_name,
+                                    )
+                                    .is_some();
+                                }
+                                true
                             })
                     }
                 }

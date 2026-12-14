@@ -2559,18 +2559,65 @@ impl NodeUtil {
     }
     // port: NodeUtil#referencesArgumentsHelper
     pub fn references_arguments_helper(ast: &Ast, node: NodeId) -> bool {
-        if node.is_name(ast) && node.get_string_ref(ast) == "arguments" {
-            return true;
-        }
-        if Self::is_non_arrow_function(ast, node) {
-            return false;
-        }
-        for c in node.children(ast) {
-            if Self::references_arguments_helper(ast, c) {
-                return true;
+        // Rust-only (performance divergence): single-dispatch leaf/GETPROP/NAME fast walker with
+        // cached interned `"arguments"` `ptr_eq`.
+        static ARGS_JS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+        let args_js = ARGS_JS.get_or_init(|| {
+            closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("arguments")
+        });
+        fn walk(ast: &Ast, node: NodeId, args_js: &JsString) -> bool {
+            match node.get_token(ast) {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => return false,
+                Token::NAME => {
+                    let s = node.get_string_ref(ast);
+                    if s.ptr_eq(args_js) || s == "arguments" {
+                        return true;
+                    }
+                    if let Some(mut c) = node.get_first_child(ast) {
+                        loop {
+                            if walk(ast, c, args_js) {
+                                return true;
+                            }
+                            let Some(next) = c.get_next(ast) else {
+                                break;
+                            };
+                            c = next;
+                        }
+                    }
+                    return false;
+                }
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    return node
+                        .get_first_child(ast)
+                        .is_some_and(|c| walk(ast, c, args_js));
+                }
+                Token::FUNCTION if !node.is_arrow_function(ast) => {
+                    return false;
+                }
+                _ => {}
             }
+            let mut c = node.get_first_child(ast);
+            while let Some(ch) = c {
+                if walk(ast, ch, args_js) {
+                    return true;
+                }
+                c = ch.get_next(ast);
+            }
+            false
         }
-        false
+        walk(ast, node, args_js)
     }
     // port: NodeUtil#isObjectCallMethod
     pub fn is_object_call_method(ast: &Ast, call_node: NodeId, method_name: &JsString) -> bool {
@@ -4563,45 +4610,46 @@ impl NodeUtil {
         Self::get_best_js_doc_info_node_internal(ast, n)
     }
     // port: NodeUtil#getBestJsDocInfoNodeInternal
-    #[allow(clippy::if_same_then_else)] // Retain Java control flow.
-    fn get_best_js_doc_info_node_internal(ast: &Ast, n: NodeId) -> Option<NodeId> {
-        if n.is_expr_result(ast) {
-            return Self::get_best_jsdoc_info_node(ast, n.get_first_child(ast).unwrap());
-        }
-        let info = n.get_jsdoc_info_ref(ast);
-        if info.is_none() {
-            let parent = n.get_parent(ast);
-            if parent.is_none() || n.is_expr_result(ast) {
-                return None;
+    fn get_best_js_doc_info_node_internal(ast: &Ast, mut n: NodeId) -> Option<NodeId> {
+        // Rust-only (performance divergence): iterative single-dispatch rewrite of the recursive
+        // parent-climbing chain (removes ~18 sequential `parent.is_*` token checks per step).
+        loop {
+            if n.is_expr_result(ast) {
+                n = n.get_first_child(ast).unwrap();
+                continue;
             }
-            let parent = parent.unwrap();
-            if parent.is_name(ast)
-                || parent.is_export(ast)
-                || parent.is_var(ast)
-                || parent.is_let(ast)
-                || parent.is_const(ast)
-                || parent.is_declare(ast)
-            {
-                return Self::get_best_jsdoc_info_node(ast, parent);
-            } else if parent.is_assign(ast) {
-                return Self::get_best_jsdoc_info_node(ast, parent);
-            } else if Self::may_be_object_lit_key(ast, parent) || parent.is_computed_prop(ast) {
-                return Some(parent);
-            } else if (parent.is_function(ast) || parent.is_class(ast))
-                && Some(n) == parent.get_first_child(ast)
-            {
-                return Self::get_best_jsdoc_info_node(ast, parent);
-            } else if Self::is_name_declaration(ast, Some(parent)) && parent.has_one_child(ast) {
-                return Some(parent);
-            } else if (parent.is_hook(ast) && parent.get_first_child(ast) != Some(n))
-                || parent.is_or(ast)
-                || parent.is_and(ast)
-                || (parent.is_comma(ast) && parent.get_first_child(ast) != Some(n))
-            {
-                return Self::get_best_jsdoc_info_node(ast, parent);
+            if n.get_jsdoc_info_ref(ast).is_some() {
+                return Some(n);
+            }
+            let parent = n.get_parent(ast)?;
+            match parent.get_token(ast) {
+                Token::NAME
+                | Token::EXPORT
+                | Token::VAR
+                | Token::LET
+                | Token::CONST
+                | Token::DECLARE
+                | Token::ASSIGN
+                | Token::OR
+                | Token::AND => {
+                    n = parent;
+                }
+                Token::STRING_KEY
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::COMPUTED_PROP => {
+                    return Some(parent);
+                }
+                Token::FUNCTION | Token::CLASS if Some(n) == parent.get_first_child(ast) => {
+                    n = parent;
+                }
+                Token::HOOK | Token::COMMA if parent.get_first_child(ast) != Some(n) => {
+                    n = parent;
+                }
+                _ => return Some(n),
             }
         }
-        Some(n)
     }
     // port: NodeUtil#getBestLValue
     #[allow(clippy::if_same_then_else)] // Retain Java control flow.

@@ -16,12 +16,20 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
 //   src/com/google/javascript/jscomp/MaybeReachingVariableUse.java.
 
-use crate::graph::{adjacency_graph::AdjacencyGraph, graph::GraphEdge};
+use crate::graph::{
+    adjacency_graph::AdjacencyGraph,
+    di_graph::{DiGraph, DiGraphNode},
+    graph::{Graph, GraphEdge},
+    graph_node::GraphNode,
+};
 use crate::{
     AbstractCompiler,
     control_flow_graph::{Branch, ControlFlowGraph},
-    data_flow_analysis::{DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals},
-    graph::di_graph::DiGraph,
+    data_flow_analysis::{
+        DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals, MAX_STEPS_PER_NODE,
+        UniqueQueue,
+    },
+    must_be_reaching_variable_def::PreparedMustDef,
     node_util::NodeUtil,
     var::VarId,
 };
@@ -33,6 +41,44 @@ use closure_rhino::{
     node::{Ast, NodeId},
     token::Token,
 };
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DenseMaybeUseMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_DENSE_MAYBE_USE=off` disables the exact dense `{Empty, One(cfg_node), Many}`
+/// lattice in `BorrowedReachingUses`; `=verify` runs both dense and legacy `HamtPMap` lattices
+/// and asserts exact `has_single_use` parity on every CFG node and variable.
+static DENSE_MAYBE_USE_MODE: LazyLock<DenseMaybeUseMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_DENSE_MAYBE_USE").as_deref() {
+            Ok("off") => DenseMaybeUseMode::Off,
+            Ok("verify") => DenseMaybeUseMode::Verify,
+            _ => DenseMaybeUseMode::On,
+        },
+    );
+
+pub(crate) fn dense_maybe_use_needs_legacy() -> bool {
+    *DENSE_MAYBE_USE_MODE != DenseMaybeUseMode::On
+}
+
+/// Exact homomorphic abstraction of `Powerset(CfgNode)` for `has_single_use`:
+/// `USE_EMPTY` = empty set, `0..USE_MANY` = singleton `{DiGraphNode(id)}`, `USE_MANY` = `|S| >= 2`.
+const USE_EMPTY: u32 = u32::MAX;
+const USE_MANY: u32 = u32::MAX - 1;
+
+#[inline]
+fn join_use_slot(dst: &mut u32, src: u32) {
+    let d = *dst;
+    if src == USE_EMPTY || d == USE_MANY || d == src {
+        return;
+    }
+    *dst = if d == USE_EMPTY { src } else { USE_MANY };
+}
 /// A variable with one reaching read needs only its CFG node. A second distinct
 /// node promotes it to the same persistent set used for larger unions.
 #[derive(Clone, PartialEq)]
@@ -156,26 +202,56 @@ impl FlowJoiner<ReachingUses> for ReachingUsesJoinOp {
     }
 }
 /// Rust-only (performance divergence): worker-local reaching-use analysis borrowing variable
-/// metadata from the main thread so CFG and `ReachingUses` drop on the same worker thread.
-pub(crate) struct BorrowedReachingUses<'a> {
-    state: DataFlowAnalysisState<NodeId>,
-    all_vars_in_fn: &'a IndexMap<JsString, VarId>,
+/// metadata from `PreparedMustDef` so CFG and flat dense state drop on the same worker thread
+/// with zero `HamtPMap` allocations.
+enum BorrowedReachingUsesInner {
+    Dense {
+        cfg: ControlFlowGraph<NodeId>,
+        /// Flat `node_count * num_vars` table of `OUT` slots (`USE_EMPTY`, `USE_MANY`, or `cfg_idx`).
+        out_slots: Vec<u32>,
+    },
+    Legacy {
+        state: DataFlowAnalysisState<NodeId>,
+    },
 }
 
-impl BorrowedReachingUses<'_> {
-    pub(crate) fn has_single_use(&self, name: &JsString, def_node: NodeId) -> bool {
-        let Some(n) = self.state.cfg.get_node(&Some(def_node)) else {
-            return false;
-        };
-        matches!(
-            self.all_vars_in_fn.get(name).and_then(|var| self
-                .state
-                .node_flow::<ReachingUses>(n)
-                .get_out()
-                .may_use_pmap
-                .get(var)),
-            Some(UseSites::One(_))
-        )
+pub(crate) struct BorrowedReachingUses<'a> {
+    inner: BorrowedReachingUsesInner,
+    prepared: &'a PreparedMustDef<'a>,
+}
+
+impl<'a> BorrowedReachingUses<'a> {
+    pub(crate) fn cfg(&self) -> &ControlFlowGraph<NodeId> {
+        match &self.inner {
+            BorrowedReachingUsesInner::Dense { cfg, .. } => cfg,
+            BorrowedReachingUsesInner::Legacy { state } => &state.cfg,
+        }
+    }
+
+    pub(crate) fn has_single_use_slot(&self, slot: usize, def_node: NodeId) -> bool {
+        match &self.inner {
+            BorrowedReachingUsesInner::Dense { cfg, out_slots } => {
+                let Some(n) = cfg.get_node(&Some(def_node)) else {
+                    return false;
+                };
+                out_slots[n.0 * self.prepared.num_vars() + slot] < USE_MANY
+            }
+            BorrowedReachingUsesInner::Legacy { state } => {
+                let Some(n) = state.cfg.get_node(&Some(def_node)) else {
+                    return false;
+                };
+                let (_, all_vars_in_fn) = self.prepared.legacy_parts();
+                let name = self.prepared.slot_name(slot);
+                matches!(
+                    all_vars_in_fn.get(name).and_then(|var| state
+                        .node_flow::<ReachingUses>(n)
+                        .get_out()
+                        .may_use_pmap
+                        .get(var)),
+                    Some(UseSites::One(_))
+                )
+            }
+        }
     }
 }
 
@@ -212,12 +288,12 @@ impl MaybeReachingVariableUse {
             all_vars_in_fn,
         }
     }
-    pub(crate) fn run_borrowed<'a>(
+    fn run_borrowed_legacy(
         ast: &Ast,
         cfg: ControlFlowGraph<NodeId>,
         escaped_var_ids: &IndexSet<VarId>,
-        all_vars_in_fn: &'a IndexMap<JsString, VarId>,
-    ) -> BorrowedReachingUses<'a> {
+        all_vars_in_fn: &IndexMap<JsString, VarId>,
+    ) -> DataFlowAnalysisState<NodeId> {
         let mut state = DataFlowAnalysisState::new(cfg, false, false);
         state.run_indexed_readonly(
             ast,
@@ -242,9 +318,376 @@ impl MaybeReachingVariableUse {
                 output
             },
         );
-        BorrowedReachingUses {
-            state,
-            all_vars_in_fn,
+        state
+    }
+
+    fn run_borrowed_dense(
+        ast: &Ast,
+        cfg: ControlFlowGraph<NodeId>,
+        prepared: &PreparedMustDef<'_>,
+    ) -> (ControlFlowGraph<NodeId>, Vec<u32>) {
+        let node_count = cfg.get_node_count();
+        let num_vars = prepared.num_vars();
+        let implicit_return = cfg.get_implicit_return();
+        let total_slots = node_count * num_vars;
+        let mut in_slots = vec![USE_EMPTY; total_slots];
+        let mut out_slots = vec![USE_EMPTY; total_slots];
+        let mut step_counts = vec![0i32; node_count];
+        let mut tmp = vec![USE_EMPTY; num_vars];
+        let mut work_queue = UniqueQueue::for_cfg(&cfg, false);
+        work_queue.init_all_except(node_count, implicit_return);
+
+        while !work_queue.is_empty() {
+            let cur_node = work_queue.remove_first();
+            let steps = step_counts[cur_node.0];
+            step_counts[cur_node.0] = steps + 1;
+            if steps > MAX_STEPS_PER_NODE {
+                let value = cur_node.get_value(&cfg).unwrap();
+                panic!(
+                    "Dataflow analysis appears to diverge around: {}",
+                    value.to_string(ast)
+                );
+            }
+            let base = cur_node.0 * num_vars;
+            let edges = cfg.node_out_edges(cur_node);
+            let mut conditional = false;
+            for &edge in edges {
+                if *cfg.edge_value(edge) == Branch::ON_EX {
+                    conditional = true;
+                    break;
+                }
+            }
+            match edges.len() {
+                0 => {}
+                1 => {
+                    let dest = cfg.edge_node_b(edges[0]);
+                    let dst = &mut out_slots[base..base + num_vars];
+                    if dest == implicit_return {
+                        dst.fill(USE_EMPTY);
+                    } else {
+                        let src_base = dest.0 * num_vars;
+                        dst.copy_from_slice(&in_slots[src_base..src_base + num_vars]);
+                    }
+                }
+                _ => {
+                    let dst = &mut out_slots[base..base + num_vars];
+                    let first_dest = cfg.edge_node_b(edges[0]);
+                    if first_dest == implicit_return {
+                        dst.fill(USE_EMPTY);
+                    } else {
+                        let src_base = first_dest.0 * num_vars;
+                        dst.copy_from_slice(&in_slots[src_base..src_base + num_vars]);
+                    }
+                    for &edge in &edges[1..] {
+                        let dest = cfg.edge_node_b(edge);
+                        if dest != implicit_return {
+                            let src_base = dest.0 * num_vars;
+                            let src = &in_slots[src_base..src_base + num_vars];
+                            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                                join_use_slot(d, s);
+                            }
+                        }
+                    }
+                }
+            }
+
+            tmp.copy_from_slice(&out_slots[base..base + num_vars]);
+            let value = cur_node.get_value(&cfg).unwrap();
+            Self::compute_may_use_dense(
+                ast,
+                value,
+                cur_node.0 as u32,
+                &mut tmp,
+                conditional,
+                prepared,
+            );
+            let in_slice = &mut in_slots[base..base + num_vars];
+            if in_slice != tmp.as_slice() {
+                in_slice.copy_from_slice(&tmp);
+                for &edge in cfg.node_in_edges(cur_node) {
+                    let prev_node = cfg.edge_node_a(edge);
+                    if prev_node != implicit_return {
+                        work_queue.add(prev_node);
+                    }
+                }
+            }
+        }
+        (cfg, out_slots)
+    }
+
+    pub(crate) fn run_borrowed<'a>(
+        ast: &Ast,
+        cfg: ControlFlowGraph<NodeId>,
+        prepared: &'a PreparedMustDef<'a>,
+    ) -> BorrowedReachingUses<'a> {
+        match *DENSE_MAYBE_USE_MODE {
+            DenseMaybeUseMode::Off => {
+                let (escaped_var_ids, all_vars_in_fn) = prepared.legacy_parts();
+                BorrowedReachingUses {
+                    inner: BorrowedReachingUsesInner::Legacy {
+                        state: Self::run_borrowed_legacy(ast, cfg, escaped_var_ids, all_vars_in_fn),
+                    },
+                    prepared,
+                }
+            }
+            DenseMaybeUseMode::On => {
+                let (cfg, out_slots) = Self::run_borrowed_dense(ast, cfg, prepared);
+                BorrowedReachingUses {
+                    inner: BorrowedReachingUsesInner::Dense { cfg, out_slots },
+                    prepared,
+                }
+            }
+            DenseMaybeUseMode::Verify => {
+                let (cfg, out_slots) = Self::run_borrowed_dense(ast, cfg, prepared);
+                let (escaped_var_ids, all_vars_in_fn) = prepared.legacy_parts();
+                let legacy_state =
+                    Self::run_borrowed_legacy(ast, cfg, escaped_var_ids, all_vars_in_fn);
+                let node_count = legacy_state.cfg.get_node_count();
+                let num_vars = prepared.num_vars();
+                for node_idx in 0..node_count {
+                    let gn = DiGraphNode(node_idx);
+                    let leg_out = &legacy_state
+                        .node_flow::<ReachingUses>(gn)
+                        .get_out()
+                        .may_use_pmap;
+                    for slot in 0..num_vars {
+                        let name = prepared.slot_name(slot);
+                        let var = all_vars_in_fn.get(name).unwrap();
+                        let dense_one = out_slots[node_idx * num_vars + slot] < USE_MANY;
+                        let legacy_one = matches!(leg_out.get(var), Some(UseSites::One(_)));
+                        assert_eq!(
+                            dense_one, legacy_one,
+                            "CLOSURE_RS_DENSE_MAYBE_USE=verify: mismatch for {} at node {}",
+                            name, node_idx
+                        );
+                    }
+                }
+                BorrowedReachingUses {
+                    inner: BorrowedReachingUsesInner::Dense {
+                        cfg: legacy_state.into_cfg(),
+                        out_slots,
+                    },
+                    prepared,
+                }
+            }
+        }
+    }
+
+    fn compute_may_use_dense(
+        ast: &Ast,
+        n: NodeId,
+        cfg_idx: u32,
+        output: &mut [u32],
+        conditional: bool,
+        prepared: &PreparedMustDef<'_>,
+    ) {
+        match n.get_token(ast) {
+            Token::BLOCK | Token::ROOT | Token::FUNCTION => {}
+            Token::NAME => {
+                if NodeUtil::is_lhs_by_destructuring(ast, n) {
+                    if !conditional
+                        && let Some(slot) = prepared.lookup_non_escaped_slot(n.get_string_ref(ast))
+                    {
+                        output[slot] = USE_EMPTY;
+                    }
+                } else if let Some(slot) = prepared.lookup_non_escaped_slot(n.get_string_ref(ast)) {
+                    join_use_slot(&mut output[slot], cfg_idx);
+                }
+            }
+            Token::WHILE | Token::DO | Token::IF | Token::FOR => {
+                let cond = NodeUtil::get_condition_expression(ast, n).unwrap();
+                Self::compute_may_use_dense(ast, cond, cfg_idx, output, conditional, prepared);
+            }
+            Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                let mut lhs = n.get_first_child(ast).unwrap();
+                let rhs = lhs.get_next(ast).unwrap();
+                if NodeUtil::is_name_declaration(ast, Some(lhs)) {
+                    lhs = lhs.get_last_child(ast).unwrap();
+                    if lhs.is_destructuring_lhs(ast) {
+                        lhs = lhs.get_first_child(ast).unwrap();
+                    }
+                }
+                if lhs.is_destructuring_pattern(ast) {
+                    Self::compute_may_use_dense(ast, lhs, cfg_idx, output, true, prepared);
+                }
+                Self::compute_may_use_dense(ast, rhs, cfg_idx, output, conditional, prepared);
+            }
+            Token::AND
+            | Token::OR
+            | Token::COALESCE
+            | Token::OPTCHAIN_GETPROP
+            | Token::OPTCHAIN_GETELEM => {
+                Self::compute_may_use_dense(
+                    ast,
+                    n.get_last_child(ast).unwrap(),
+                    cfg_idx,
+                    output,
+                    true,
+                    prepared,
+                );
+                Self::compute_may_use_dense(
+                    ast,
+                    n.get_first_child(ast).unwrap(),
+                    cfg_idx,
+                    output,
+                    conditional,
+                    prepared,
+                );
+            }
+            Token::OPTCHAIN_CALL => {
+                let first = n.get_first_child(ast);
+                let mut c = n.get_last_child(ast);
+                while c != first {
+                    let child = c.unwrap();
+                    Self::compute_may_use_dense(ast, child, cfg_idx, output, true, prepared);
+                    c = child.get_previous(ast);
+                }
+                Self::compute_may_use_dense(
+                    ast,
+                    first.unwrap(),
+                    cfg_idx,
+                    output,
+                    conditional,
+                    prepared,
+                );
+            }
+            Token::HOOK => {
+                Self::compute_may_use_dense(
+                    ast,
+                    n.get_last_child(ast).unwrap(),
+                    cfg_idx,
+                    output,
+                    true,
+                    prepared,
+                );
+                Self::compute_may_use_dense(
+                    ast,
+                    n.get_second_child(ast).unwrap(),
+                    cfg_idx,
+                    output,
+                    true,
+                    prepared,
+                );
+                Self::compute_may_use_dense(
+                    ast,
+                    n.get_first_child(ast).unwrap(),
+                    cfg_idx,
+                    output,
+                    conditional,
+                    prepared,
+                );
+            }
+            Token::VAR | Token::LET | Token::CONST => {
+                check_state!(
+                    n.has_children(ast),
+                    "AST should be normalized (%s)",
+                    n.to_string(ast)
+                );
+                let var_name = n.get_first_child(ast).unwrap();
+                if var_name.is_destructuring_lhs(ast) {
+                    Self::compute_may_use_dense(
+                        ast,
+                        var_name.get_first_child(ast).unwrap(),
+                        cfg_idx,
+                        output,
+                        conditional,
+                        prepared,
+                    );
+                    Self::compute_may_use_dense(
+                        ast,
+                        var_name.get_second_child(ast).unwrap(),
+                        cfg_idx,
+                        output,
+                        conditional,
+                        prepared,
+                    );
+                } else if let Some(child) = var_name.get_first_child(ast) {
+                    Self::compute_may_use_dense(ast, child, cfg_idx, output, conditional, prepared);
+                    if !conditional
+                        && let Some(slot) =
+                            prepared.lookup_non_escaped_slot(var_name.get_string_ref(ast))
+                    {
+                        output[slot] = USE_EMPTY;
+                    }
+                }
+            }
+            Token::DEFAULT_VALUE => {
+                let first = n.get_first_child(ast).unwrap();
+                let second = n.get_second_child(ast).unwrap();
+                if first.is_destructuring_pattern(ast) {
+                    Self::compute_may_use_dense(ast, first, cfg_idx, output, conditional, prepared);
+                    Self::compute_may_use_dense(ast, second, cfg_idx, output, true, prepared);
+                } else if first.is_name(ast) {
+                    if !conditional
+                        && let Some(slot) =
+                            prepared.lookup_non_escaped_slot(first.get_string_ref(ast))
+                    {
+                        output[slot] = USE_EMPTY;
+                    }
+                    Self::compute_may_use_dense(ast, second, cfg_idx, output, true, prepared);
+                } else {
+                    Self::compute_may_use_dense(ast, second, cfg_idx, output, true, prepared);
+                    Self::compute_may_use_dense(ast, first, cfg_idx, output, conditional, prepared);
+                }
+            }
+            _ => {
+                if NodeUtil::is_assignment_op(ast, n)
+                    && n.get_first_child(ast).unwrap().is_name(ast)
+                {
+                    check_state!(!NodeUtil::is_logical_assignment_op(ast, n));
+                    let name = n.get_first_child(ast).unwrap();
+                    if let Some(slot) = prepared.lookup_non_escaped_slot(name.get_string_ref(ast)) {
+                        if !conditional {
+                            output[slot] = USE_EMPTY;
+                        }
+                        if !n.is_assign(ast) {
+                            join_use_slot(&mut output[slot], cfg_idx);
+                        }
+                    }
+                    Self::compute_may_use_dense(
+                        ast,
+                        name.get_next(ast).unwrap(),
+                        cfg_idx,
+                        output,
+                        conditional,
+                        prepared,
+                    );
+                } else if n.is_assign(ast)
+                    && n.get_first_child(ast)
+                        .unwrap()
+                        .is_destructuring_pattern(ast)
+                {
+                    Self::compute_may_use_dense(
+                        ast,
+                        n.get_first_child(ast).unwrap(),
+                        cfg_idx,
+                        output,
+                        conditional,
+                        prepared,
+                    );
+                    Self::compute_may_use_dense(
+                        ast,
+                        n.get_second_child(ast).unwrap(),
+                        cfg_idx,
+                        output,
+                        conditional,
+                        prepared,
+                    );
+                } else {
+                    let mut c = n.get_last_child(ast);
+                    while let Some(child) = c {
+                        Self::compute_may_use_dense(
+                            ast,
+                            child,
+                            cfg_idx,
+                            output,
+                            conditional,
+                            prepared,
+                        );
+                        c = child.get_previous(ast);
+                    }
+                }
+            }
         }
     }
     pub(crate) fn analyze_readonly(&mut self, ast: &Ast, escaped_var_ids: &IndexSet<VarId>) {

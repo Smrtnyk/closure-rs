@@ -1318,43 +1318,42 @@ impl InlineFunctions {
 
     /// Returns whether the name is used in a way that might be a candidate for inlining.
     // port: InlineFunctions#isCandidateUsage
+    #[inline]
     fn is_candidate_usage(ast: &Ast, name: NodeId) -> bool {
         let parent = name.get_parent(ast).unwrap();
+        Self::is_candidate_usage_with_parent(ast, name, parent)
+    }
+
+    /// Rust-only (performance divergence): single-dispatch `is_candidate_usage` taking the
+    /// already-known `parent` node from the walker.
+    #[inline]
+    fn is_candidate_usage_with_parent(ast: &Ast, name: NodeId, parent: NodeId) -> bool {
         check_state!(name.is_name(ast));
-        if NodeUtil::is_name_declaration(ast, Some(parent)) || parent.is_function(ast) {
-            // This is a declaration.  Duplicate declarations are handle during
-            // function candidate gathering.
-            return true;
-        }
-
-        if NodeUtil::is_normal_or_opt_chain_call(ast, parent)
-            && parent.get_first_child(ast) == Some(name)
-        {
-            // This is a normal reference to the function.
-            return true;
-        }
-
-        // Check for a ".call" to the named function:
-        //   CALL
-        //     GETPROP/GETELEM
-        //       NAME
-        //       STRING == "call"
-        //     This-Value
-        //     Function-parameter-1
-        //     ...
-        if (parent.is_get_elem(ast)
-            && Some(name) == parent.get_first_child(ast)
-            && parent.get_second_child(ast).unwrap().is_string_lit(ast)
-            && parent.get_second_child(ast).unwrap().get_string_ref(ast) == "call")
-            || (parent.is_get_prop(ast) && parent.get_string_ref(ast) == "call")
-        {
-            let grandparent = name.get_ancestor(ast, 2).unwrap();
-            if grandparent.is_call(ast) && grandparent.get_first_child(ast) == Some(parent) {
-                // Yep, a ".call".
-                return true;
+        match parent.get_token(ast) {
+            Token::VAR | Token::LET | Token::CONST | Token::FUNCTION => true,
+            Token::CALL | Token::OPTCHAIN_CALL => parent.get_first_child(ast) == Some(name),
+            Token::GETPROP => {
+                if parent.get_string_ref(ast) == "call" {
+                    let grandparent = parent.get_parent(ast).unwrap();
+                    grandparent.is_call(ast) && grandparent.get_first_child(ast) == Some(parent)
+                } else {
+                    false
+                }
             }
+            Token::GETELEM => {
+                if Some(name) == parent.get_first_child(ast)
+                    && let Some(second) = name.get_next(ast)
+                    && second.is_string_lit(ast)
+                    && second.get_string_ref(ast) == "call"
+                {
+                    let grandparent = parent.get_parent(ast).unwrap();
+                    grandparent.is_call(ast) && grandparent.get_first_child(ast) == Some(parent)
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
-        false
     }
 
     /// Remove entries that aren't a valid inline candidates, from the list of encountered names.
@@ -2202,6 +2201,8 @@ impl InlineFunctions {
         let debug_logging = compiler.is_debug_logging_enabled();
         let mut cand_bloom = [0u64; 64];
         let mut cand_small_bloom = 0u64;
+        let mut cand_pool_bits: Vec<u64> = Vec::new();
+        let mut cand_has_non_interned = false;
         let mut candidate_names: LookupSet<JsString> = LookupSet::with_capacity(self.fns.len());
         for (name, fs) in &self.fns {
             if debug_logging || fs.can_inline() {
@@ -2209,13 +2210,28 @@ impl InlineFunctions {
                 let bit = 1u64 << (h & 63);
                 cand_small_bloom |= bit;
                 cand_bloom[(h >> 6) & 63] |= bit;
+                if let Some(pid) = name.interned_pool_id() {
+                    let word = (pid >> 6) as usize;
+                    if word >= cand_pool_bits.len() {
+                        cand_pool_bits.resize(word + 1, 0);
+                    }
+                    cand_pool_bits[word] |= 1u64 << (pid & 63);
+                } else {
+                    cand_has_non_interned = true;
+                }
                 candidate_names.insert(name.clone());
             }
         }
+        let cand_filter = CandNameFilter {
+            bloom: &cand_bloom,
+            pool_bits: &cand_pool_bits,
+            has_non_interned: cand_has_non_interned,
+            names: &candidate_names,
+        };
         let has_active_anon_fns = self
             .anon_fns
             .values()
-            .any(|name| candidate_names.contains(name));
+            .any(|name| cand_filter.contains(name));
         enum FilteredRefItem {
             Event(CandidateRefEvent),
             /// Rust-only (performance divergence): deduplicated non-lvalue `Name` event when
@@ -2234,7 +2250,7 @@ impl InlineFunctions {
         let filtered_batches: Vec<Vec<FilteredRefItem>> = {
             let ast = &compiler.ast;
             let anon_fns = &self.anon_fns;
-            let candidate_names = &candidate_names;
+            let cand_filter_ref = &cand_filter;
             let units_ref = units;
             let entries_ref = &entries;
             let filter_range = |start: usize, end: usize| -> Vec<FilteredRefItem> {
@@ -2265,13 +2281,7 @@ impl InlineFunctions {
                                 scope_root: unit.scope_root,
                                 script: unit.script,
                             };
-                            if ref_event_matches_candidates(
-                                ast,
-                                &ev,
-                                &cand_bloom,
-                                candidate_names,
-                                anon_fns,
-                            ) {
+                            if ref_event_matches_candidates(ast, &ev, cand_filter_ref, anon_fns) {
                                 out.push(FilteredRefItem::Event(ev));
                             }
                         }
@@ -2290,8 +2300,7 @@ impl InlineFunctions {
                                                 !ref_event_matches_candidates(
                                                     ast,
                                                     ev,
-                                                    &cand_bloom,
-                                                    candidate_names,
+                                                    cand_filter_ref,
                                                     anon_fns,
                                                 ),
                                                 "CLOSURE_RS_INLINE_FUNCTIONS_UNIT_CACHE=verify: \
@@ -2305,8 +2314,7 @@ impl InlineFunctions {
                                     if ref_event_matches_candidates(
                                         ast,
                                         ev,
-                                        &cand_bloom,
-                                        candidate_names,
+                                        cand_filter_ref,
                                         anon_fns,
                                     ) {
                                         if !debug_logging
@@ -2468,7 +2476,7 @@ impl InlineFunctions {
         root: NodeId,
         root_chars: usize,
         calls: impl Iterator<Item = (NodeId, Option<NodeId>, NodeId)>,
-    ) -> LookupMap<(NodeId, NodeId, bool), CanInlineResult> {
+    ) -> LookupMap<(NodeId, NodeId, bool), PrescreenResult> {
         SyntacticScopeCache::drain_changes(compiler);
         let ast = &compiler.ast;
         let scope_cache = &compiler.syntactic_scope_cache;
@@ -2630,7 +2638,7 @@ impl InlineFunctions {
                 if item.try_direct {
                     if let Some(res) = prescreen_call_site(&env, &mut state, item, true) {
                         answers.push(((item.call_node, item.fn_node, true), res));
-                        if res != CanInlineResult::NO {
+                        if !matches!(res, PrescreenResult::Answer(CanInlineResult::NO)) {
                             try_block = false;
                         }
                     } else {
@@ -2669,7 +2677,7 @@ impl InlineFunctions {
             outs
         };
 
-        let mut prescreened: LookupMap<(NodeId, NodeId, bool), CanInlineResult> =
+        let mut prescreened: LookupMap<(NodeId, NodeId, bool), PrescreenResult> =
             LookupMap::with_capacity(items.len());
         let facts_cache = &mut compiler.inline_functions_facts;
         if enforce_max_size && use_facts_cache && facts_cache.ast_size_limit != max_size {
@@ -3118,7 +3126,14 @@ fn is_splittable_iife_function(ast: &Ast, f: NodeId) -> bool {
     if !body.is_block(ast) || body.is_synthetic_block(ast) {
         return false;
     }
-    let len = f.get_length(ast).max(0) as usize;
+    // Rust-only (performance divergence): parsed functions under 2 KB are cheap to cache whole,
+    // so skip walking up to 64 body children for the ~95% small functions (`raw_len <= 0` covers
+    // synthetic/inlined functions whose source length is unset).
+    let raw_len = f.get_length(ast);
+    let len = raw_len.max(0) as usize;
+    if raw_len > 0 && len < 2048 {
+        return false;
+    }
     if len < SUB_IIFE_SPLIT_CHARS && !has_at_least_n_children(ast, body, 64) {
         return false;
     }
@@ -3141,7 +3156,11 @@ fn is_splittable_block(ast: &Ast, block: NodeId) -> bool {
     if !block.is_block(ast) || block.is_synthetic_block(ast) {
         return false;
     }
-    let len = block.get_length(ast).max(0) as usize;
+    let raw_len = block.get_length(ast);
+    let len = raw_len.max(0) as usize;
+    if raw_len > 0 && len < 1024 {
+        return false;
+    }
     (len >= SUB_IIFE_SPLIT_CHARS && has_at_least_n_children(ast, block, 4))
         || has_at_least_n_children(ast, block, 32)
 }
@@ -3161,6 +3180,68 @@ fn call_has_splittable_fn(ast: &Ast, call: NodeId, callee_fn: Option<NodeId>) ->
         arg = a.get_next(ast);
     }
     false
+}
+
+/// Rust-only (performance divergence): fast predicate matching `try_push_split_stmt` so
+/// `push_chunked_statements` flushes accumulated non-split statements BEFORE pushing split units,
+/// eliminating `Vec::split_off` + `SplitFnExit::body_start_idx` index shifting on every split.
+fn will_split_stmt(ast: &Ast, ctx: SplitCtx, stmt: NodeId) -> bool {
+    if ctx.depth >= MAX_SPLIT_DEPTH {
+        return false;
+    }
+    match stmt.get_token(ast) {
+        Token::EXPR_RESULT => {
+            let Some(expr) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            if expr.is_assign(ast)
+                && let Some(lhs) = expr.get_first_child(ast)
+                && let Some(rhs) = lhs.get_next(ast)
+                && rhs.get_next(ast).is_none()
+            {
+                if let Some((call, callee_fn)) = unwrap_splittable_iife_expr(ast, rhs)
+                    && call_has_splittable_fn(ast, call, callee_fn)
+                {
+                    return true;
+                }
+                return rhs.is_function(ast) && is_splittable_iife_function(ast, rhs);
+            }
+            unwrap_splittable_iife_expr(ast, expr)
+                .is_some_and(|(call, callee_fn)| call_has_splittable_fn(ast, call, callee_fn))
+        }
+        Token::VAR | Token::LET | Token::CONST => {
+            if !NodeUtil::is_statement(ast, stmt) || !stmt.has_one_child(ast) {
+                return false;
+            }
+            let Some(name_node) = stmt.get_first_child(ast) else {
+                return false;
+            };
+            if !name_node.is_name(ast) {
+                return false;
+            }
+            let Some(init) = name_node.get_first_child(ast) else {
+                return false;
+            };
+            if let Some((call, callee_fn)) = unwrap_splittable_iife_expr(ast, init)
+                && call_has_splittable_fn(ast, call, callee_fn)
+            {
+                return true;
+            }
+            init.is_function(ast) && is_splittable_iife_function(ast, init)
+        }
+        Token::FUNCTION => {
+            NodeUtil::is_statement(ast, stmt)
+                && NodeUtil::is_function_declaration(ast, stmt)
+                && is_splittable_iife_function(ast, stmt)
+        }
+        Token::BLOCK => is_splittable_block(ast, stmt),
+        Token::LABEL => {
+            stmt.has_two_children(ast)
+                && stmt.get_first_child(ast).unwrap().is_label_name(ast)
+                && is_splittable_block(ast, stmt.get_second_child(ast).unwrap())
+        }
+        _ => false,
+    }
 }
 
 fn push_chunked_statements(
@@ -3189,20 +3270,10 @@ fn push_chunked_statements(
     let mut st = container.get_first_child(ast);
     while let Some(s) = st {
         let len = s.get_length(ast).max(0) as usize;
-        let before_len = units.len();
-        if try_push_split_stmt(ast, ctx, container, s, units) {
-            if !chunk.is_empty() {
-                // Emit the accumulated statements in exact source order before the split
-                // statement, shifting every nested `SplitFnExit::body_start_idx` by +1 to match.
-                let mut split_tail = units.split_off(before_len);
-                flush_chunk(units, &mut chunk, &mut chunk_chars);
-                for u in &mut split_tail {
-                    if let CacheUnitKind::SplitFnExit { body_start_idx, .. } = &mut u.kind {
-                        *body_start_idx += 1;
-                    }
-                }
-                units.extend(split_tail);
-            }
+        if will_split_stmt(ast, ctx, s) {
+            flush_chunk(units, &mut chunk, &mut chunk_chars);
+            let did_split = try_push_split_stmt(ast, ctx, container, s, units);
+            debug_assert!(did_split);
         } else {
             if !chunk.is_empty()
                 && (chunk.len() >= SUB_IIFE_CHUNK_STMTS
@@ -3639,300 +3710,228 @@ fn scan_candidate_functions_unit_listing(
     events: &mut Vec<CandidateFnEvent>,
     functions: &mut Option<&mut Vec<NodeId>>,
 ) {
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        ast: &Ast,
-        n: NodeId,
-        parent: Option<NodeId>,
-        in_global_hoist_scope: bool,
+    struct FnScanner<'a, 'f> {
+        ast: &'a Ast,
         reach_includes_globals: bool,
-        current_script: Option<NodeId>,
-        events: &mut Vec<CandidateFnEvent>,
-        functions: &mut Option<&mut Vec<NodeId>>,
-    ) {
-        let token = n.get_token(ast);
-        if token == Token::FUNCTION
-            && let Some(functions) = functions
-        {
-            functions.push(n);
-        }
-        match token {
-            Token::SCRIPT => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    walk(
-                        ast,
-                        c,
+        events: &'a mut Vec<CandidateFnEvent>,
+        functions: &'a mut Option<&'f mut Vec<NodeId>>,
+    }
+    impl FnScanner<'_, '_> {
+        fn walk(
+            &mut self,
+            n: NodeId,
+            parent: Option<NodeId>,
+            in_global_hoist_scope: bool,
+            current_script: Option<NodeId>,
+        ) {
+            let ast = self.ast;
+            let token = n.get_token(ast);
+            match token {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::THIS
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => {}
+                Token::NAME => {
+                    if let Some(mut c) = n.get_first_child(ast) {
+                        loop {
+                            self.walk(c, Some(n), in_global_hoist_scope, current_script);
+                            let Some(next) = c.get_next(ast) else {
+                                break;
+                            };
+                            c = next;
+                        }
+                    }
+                }
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if let Some(c) = n.get_first_child(ast) {
+                        self.walk(c, Some(n), in_global_hoist_scope, current_script);
+                    }
+                }
+                Token::SCRIPT => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk(c, Some(n), in_global_hoist_scope, Some(n));
+                        child = c.get_next(ast);
+                    }
+                }
+                Token::FUNCTION => {
+                    if let Some(functions) = self.functions {
+                        functions.push(n);
+                    }
+                    let fn_name = n.get_first_child(ast).unwrap();
+                    let args = fn_name.get_next(ast).unwrap();
+                    let body = args.get_next(ast).unwrap();
+                    let is_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+                    self.walk(
+                        fn_name,
+                        Some(n),
+                        if is_decl {
+                            in_global_hoist_scope
+                        } else {
+                            false
+                        },
+                        current_script,
+                    );
+                    self.walk(args, Some(n), false, current_script);
+                    self.walk(body, Some(n), false, current_script);
+                    if (self.reach_includes_globals || !in_global_hoist_scope)
+                        && NodeUtil::is_statement(ast, n)
+                    {
+                        self.events.push(CandidateFnEvent::Named {
+                            node: n,
+                            parent,
+                            script: current_script,
+                        });
+                    }
+                }
+                Token::MODULE_BODY => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk(c, Some(n), false, current_script);
+                        child = c.get_next(ast);
+                    }
+                }
+                Token::CLASS => {
+                    let class_name = n.get_first_child(ast).unwrap();
+                    let extends_clause = class_name.get_next(ast).unwrap();
+                    let body = extends_clause.get_next(ast).unwrap();
+                    self.walk(
+                        extends_clause,
                         Some(n),
                         in_global_hoist_scope,
-                        reach_includes_globals,
-                        Some(n),
-                        events,
-                        functions,
-                    );
-                    child = c.get_next(ast);
-                }
-                return;
-            }
-            Token::FUNCTION => {
-                let fn_name = n.get_first_child(ast).unwrap();
-                let args = fn_name.get_next(ast).unwrap();
-                let body = args.get_next(ast).unwrap();
-                let is_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
-                walk(
-                    ast,
-                    fn_name,
-                    Some(n),
-                    if is_decl {
-                        in_global_hoist_scope
-                    } else {
-                        false
-                    },
-                    reach_includes_globals,
-                    current_script,
-                    events,
-                    functions,
-                );
-                walk(
-                    ast,
-                    args,
-                    Some(n),
-                    false,
-                    reach_includes_globals,
-                    current_script,
-                    events,
-                    functions,
-                );
-                walk(
-                    ast,
-                    body,
-                    Some(n),
-                    false,
-                    reach_includes_globals,
-                    current_script,
-                    events,
-                    functions,
-                );
-            }
-            Token::MODULE_BODY => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    walk(
-                        ast,
-                        c,
-                        Some(n),
-                        false,
-                        reach_includes_globals,
                         current_script,
-                        events,
-                        functions,
                     );
-                    child = c.get_next(ast);
+                    self.walk(class_name, Some(n), in_global_hoist_scope, current_script);
+                    self.walk(body, Some(n), in_global_hoist_scope, current_script);
                 }
-                return;
-            }
-            Token::CLASS => {
-                let class_name = n.get_first_child(ast).unwrap();
-                let extends_clause = class_name.get_next(ast).unwrap();
-                let body = extends_clause.get_next(ast).unwrap();
-                walk(
-                    ast,
-                    extends_clause,
-                    Some(n),
-                    in_global_hoist_scope,
-                    reach_includes_globals,
-                    current_script,
-                    events,
-                    functions,
-                );
-                walk(
-                    ast,
-                    class_name,
-                    Some(n),
-                    in_global_hoist_scope,
-                    reach_includes_globals,
-                    current_script,
-                    events,
-                    functions,
-                );
-                walk(
-                    ast,
-                    body,
-                    Some(n),
-                    in_global_hoist_scope,
-                    reach_includes_globals,
-                    current_script,
-                    events,
-                    functions,
-                );
-                return;
-            }
-            Token::CLASS_MEMBERS => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        walk(
-                            ast,
-                            c.get_first_child(ast).unwrap(),
-                            Some(c),
-                            in_global_hoist_scope,
-                            reach_includes_globals,
-                            current_script,
-                            events,
-                            functions,
-                        );
-                    }
-                    child = c.get_next(ast);
-                }
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    match c.get_token(ast) {
-                        Token::COMPUTED_PROP => {
-                            walk(
-                                ast,
-                                c.get_last_child(ast).unwrap(),
+                Token::CLASS_MEMBERS => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                            self.walk(
+                                c.get_first_child(ast).unwrap(),
                                 Some(c),
                                 in_global_hoist_scope,
-                                reach_includes_globals,
                                 current_script,
-                                events,
-                                functions,
                             );
                         }
-                        Token::COMPUTED_FIELD_DEF => {
-                            if c.has_two_children(ast) {
-                                walk(
-                                    ast,
+                        child = c.get_next(ast);
+                    }
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        match c.get_token(ast) {
+                            Token::COMPUTED_PROP => {
+                                self.walk(
                                     c.get_last_child(ast).unwrap(),
                                     Some(c),
-                                    false,
-                                    reach_includes_globals,
+                                    in_global_hoist_scope,
                                     current_script,
-                                    events,
-                                    functions,
                                 );
                             }
+                            Token::COMPUTED_FIELD_DEF => {
+                                if c.has_two_children(ast) {
+                                    self.walk(
+                                        c.get_last_child(ast).unwrap(),
+                                        Some(c),
+                                        false,
+                                        current_script,
+                                    );
+                                }
+                            }
+                            Token::MEMBER_FIELD_DEF => {
+                                self.walk(c, Some(n), false, current_script);
+                            }
+                            _ => self.walk(c, Some(n), in_global_hoist_scope, current_script),
                         }
-                        Token::MEMBER_FIELD_DEF => {
-                            walk(
-                                ast,
-                                c,
-                                Some(n),
-                                false,
-                                reach_includes_globals,
-                                current_script,
-                                events,
-                                functions,
-                            );
-                        }
-                        _ => walk(
-                            ast,
-                            c,
-                            Some(n),
-                            in_global_hoist_scope,
-                            reach_includes_globals,
-                            current_script,
-                            events,
-                            functions,
-                        ),
+                        child = c.get_next(ast);
                     }
-                    child = c.get_next(ast);
                 }
-                return;
-            }
-            Token::BLOCK => {
-                let child_global =
-                    in_global_hoist_scope && !NodeUtil::is_class_static_block(ast, n);
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    walk(
-                        ast,
-                        c,
-                        Some(n),
-                        child_global,
-                        reach_includes_globals,
-                        current_script,
-                        events,
-                        functions,
-                    );
-                    child = c.get_next(ast);
+                Token::BLOCK => {
+                    let child_global =
+                        in_global_hoist_scope && !NodeUtil::is_class_static_block(ast, n);
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk(c, Some(n), child_global, current_script);
+                        child = c.get_next(ast);
+                    }
                 }
-                return;
-            }
-            _ => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    walk(
-                        ast,
-                        c,
-                        Some(n),
-                        in_global_hoist_scope,
-                        reach_includes_globals,
-                        current_script,
-                        events,
-                        functions,
-                    );
-                    child = c.get_next(ast);
+                Token::VAR | Token::LET | Token::CONST => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk(c, Some(n), in_global_hoist_scope, current_script);
+                        child = c.get_next(ast);
+                    }
+                    if (self.reach_includes_globals || !in_global_hoist_scope)
+                        && NodeUtil::is_statement(ast, n)
+                    {
+                        if !n.has_one_child(ast) {
+                            self.events.push(CandidateFnEvent::Named {
+                                node: n,
+                                parent,
+                                script: current_script,
+                            });
+                        } else if let Some(name_node) = n.get_first_child(ast)
+                            && name_node.is_name(ast)
+                            && name_node.has_children(ast)
+                            && name_node.get_first_child(ast).unwrap().is_function(ast)
+                        {
+                            self.events.push(CandidateFnEvent::Named {
+                                node: n,
+                                parent,
+                                script: current_script,
+                            });
+                        }
+                    }
                 }
-            }
-        }
-        if !reach_includes_globals && in_global_hoist_scope {
-            return;
-        }
-        match token {
-            Token::VAR | Token::LET | Token::CONST if NodeUtil::is_statement(ast, n) => {
-                if !n.has_one_child(ast) {
-                    events.push(CandidateFnEvent::Named {
-                        node: n,
-                        parent,
-                        script: current_script,
-                    });
-                } else if let Some(name_node) = n.get_first_child(ast)
-                    && name_node.is_name(ast)
-                    && name_node.has_children(ast)
-                    && name_node.get_first_child(ast).unwrap().is_function(ast)
-                {
-                    events.push(CandidateFnEvent::Named {
-                        node: n,
-                        parent,
-                        script: current_script,
-                    });
+                Token::OPTCHAIN_CALL | Token::CALL => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk(c, Some(n), in_global_hoist_scope, current_script);
+                        child = c.get_next(ast);
+                    }
+                    if self.reach_includes_globals || !in_global_hoist_scope {
+                        let first = n.get_first_child(ast).unwrap();
+                        let is_cand = first.is_function(ast)
+                            || (first
+                                .get_first_child(ast)
+                                .is_some_and(|c| c.is_function(ast))
+                                && NodeUtil::is_function_object_call(ast, n));
+                        if is_cand {
+                            self.events.push(CandidateFnEvent::Expr {
+                                call_node: n,
+                                script: current_script,
+                            });
+                        }
+                    }
                 }
-            }
-            Token::FUNCTION if NodeUtil::is_statement(ast, n) => {
-                events.push(CandidateFnEvent::Named {
-                    node: n,
-                    parent,
-                    script: current_script,
-                });
-            }
-            Token::OPTCHAIN_CALL | Token::CALL => {
-                let first = n.get_first_child(ast).unwrap();
-                let is_cand = first.is_function(ast)
-                    || (NodeUtil::is_function_object_call(ast, n)
-                        && n.get_first_first_child(ast).unwrap().is_function(ast));
-                if is_cand {
-                    events.push(CandidateFnEvent::Expr {
-                        call_node: n,
-                        script: current_script,
-                    });
+                _ => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk(c, Some(n), in_global_hoist_scope, current_script);
+                        child = c.get_next(ast);
+                    }
                 }
             }
-            _ => {}
         }
     }
 
+    let mut scanner = FnScanner {
+        ast,
+        reach_includes_globals,
+        events,
+        functions,
+    };
     for &node in &unit.nodes {
-        walk(
-            ast,
-            node,
-            unit.parent,
-            unit.in_global_hoist_scope,
-            reach_includes_globals,
-            unit.script,
-            events,
-            functions,
-        );
+        scanner.walk(node, unit.parent, unit.in_global_hoist_scope, unit.script);
     }
 }
 
@@ -3960,46 +3959,66 @@ fn bloom_may_contain(bloom: &[u64; 64], name: &JsString) -> bool {
     (bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
 }
 
+/// Rust-only (performance divergence): exact `interned_pool_id` bitset plus Bloom fallback for
+/// active inlineable candidate names in `find_candidate_references_with_unit_cache`.
+struct CandNameFilter<'a> {
+    bloom: &'a [u64; 64],
+    pool_bits: &'a [u64],
+    has_non_interned: bool,
+    names: &'a LookupSet<JsString>,
+}
+
+impl CandNameFilter<'_> {
+    #[inline]
+    fn contains(&self, name: &JsString) -> bool {
+        if let Some(pid) = name.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.pool_bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return true;
+            }
+            if !self.has_non_interned {
+                return false;
+            }
+        }
+        bloom_may_contain(self.bloom, name) && self.names.contains(name)
+    }
+}
+
 #[inline]
 fn ref_event_matches_candidates(
     ast: &Ast,
     event: &CandidateRefEvent,
-    name_bloom: &[u64; 64],
-    candidate_names: &LookupSet<JsString>,
+    cand_filter: &CandNameFilter<'_>,
     anon_fns: &IndexMap<NodeId, JsString>,
 ) -> bool {
     match *event {
-        CandidateRefEvent::Name { node, .. } => {
-            let name = node.get_string_ref(ast);
-            bloom_may_contain(name_bloom, name) && candidate_names.contains(name)
-        }
+        CandidateRefEvent::Name { node, .. } => cand_filter.contains(node.get_string_ref(ast)),
         CandidateRefEvent::Call { call_node, .. } => {
             let Some(child) = call_node.get_first_child(ast) else {
                 return true;
             };
-            if child.is_name(ast) {
-                let name = child.get_string_ref(ast);
-                bloom_may_contain(name_bloom, name) && candidate_names.contains(name)
-            } else if child.is_function(ast) {
-                anon_fns
+            match child.get_token(ast) {
+                Token::NAME => cand_filter.contains(child.get_string_ref(ast)),
+                Token::FUNCTION => anon_fns
                     .get(&child)
-                    .is_some_and(|name| candidate_names.contains(name))
-            } else if NodeUtil::is_function_object_call(ast, call_node) {
-                let Some(fn_id) = child.get_first_child(ast) else {
-                    return true;
-                };
-                if fn_id.is_name(ast) {
-                    let name = fn_id.get_string_ref(ast);
-                    bloom_may_contain(name_bloom, name) && candidate_names.contains(name)
-                } else if fn_id.is_function(ast) {
-                    anon_fns
-                        .get(&fn_id)
-                        .is_some_and(|name| candidate_names.contains(name))
-                } else {
-                    false
+                    .is_some_and(|name| cand_filter.contains(name)),
+                Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::GETELEM
+                    if NodeUtil::is_function_object_call(ast, call_node) =>
+                {
+                    let Some(fn_id) = child.get_first_child(ast) else {
+                        return true;
+                    };
+                    match fn_id.get_token(ast) {
+                        Token::NAME => cand_filter.contains(fn_id.get_string_ref(ast)),
+                        Token::FUNCTION => anon_fns
+                            .get(&fn_id)
+                            .is_some_and(|name| cand_filter.contains(name)),
+                        _ => false,
+                    }
                 }
-            } else {
-                false
+                _ => false,
             }
         }
         CandidateRefEvent::TaggedTemplateFn { .. } => true,
@@ -4086,7 +4105,6 @@ fn scan_candidate_refs_unit_in(
         anon_fns: &'a IndexMap<NodeId, JsString>,
         tagged_fns: IndexSet<NodeId>,
         events: &'a mut Vec<CandidateRefEvent>,
-        superset: bool,
         functions: &'a mut Option<&'f mut Vec<NodeId>>,
         unit_small_bloom: u64,
         unit_large_bloom: [u64; 64],
@@ -4107,7 +4125,7 @@ fn scan_candidate_refs_unit_in(
             self.unit_large_bloom[(h >> 6) & 63] |= bit;
         }
 
-        fn walk(
+        fn walk<const SUPERSET: bool>(
             &mut self,
             n: NodeId,
             parent: Option<NodeId>,
@@ -4117,149 +4135,65 @@ fn scan_candidate_refs_unit_in(
         ) {
             let ast = self.ast;
             let token = n.get_token(ast);
-            if token == Token::FUNCTION
-                && let Some(functions) = self.functions
-            {
-                functions.push(n);
-            }
             match token {
-                Token::SCRIPT => {
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        self.walk(c, Some(n), enclosing_fn, scope_root, Some(n));
-                        child = c.get_next(ast);
-                    }
-                    return;
-                }
-                Token::FUNCTION => {
-                    let fn_name = n.get_first_child(ast).unwrap();
-                    let args = fn_name.get_next(ast).unwrap();
-                    let body = args.get_next(ast).unwrap();
-                    let is_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
-                    if is_decl {
-                        self.walk(fn_name, Some(n), enclosing_fn, scope_root, current_script);
-                    } else {
-                        self.walk(fn_name, Some(n), Some(n), n, current_script);
-                    }
-                    self.walk(args, Some(n), Some(n), n, current_script);
-                    self.walk(body, Some(n), Some(n), n, current_script);
-                }
-                Token::MODULE_BODY => {
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        self.walk(c, Some(n), enclosing_fn, n, current_script);
-                        child = c.get_next(ast);
-                    }
-                    return;
-                }
-                Token::CLASS => {
-                    let class_name = n.get_first_child(ast).unwrap();
-                    let extends_clause = class_name.get_next(ast).unwrap();
-                    let body = extends_clause.get_next(ast).unwrap();
-                    let is_expr = NodeUtil::is_class_expression(ast, n);
-                    self.walk(
-                        extends_clause,
-                        Some(n),
-                        enclosing_fn,
-                        scope_root,
-                        current_script,
-                    );
-                    self.walk(
-                        class_name,
-                        Some(n),
-                        enclosing_fn,
-                        if is_expr { n } else { scope_root },
-                        current_script,
-                    );
-                    self.walk(body, Some(n), enclosing_fn, n, current_script);
-                    return;
-                }
-                Token::CLASS_MEMBERS => {
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                            self.walk(
-                                c.get_first_child(ast).unwrap(),
-                                Some(c),
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::THIS
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => {}
+                Token::NAME => {
+                    if let Some(mut c) = n.get_first_child(ast) {
+                        loop {
+                            self.walk::<SUPERSET>(
+                                c,
+                                Some(n),
                                 enclosing_fn,
                                 scope_root,
                                 current_script,
                             );
+                            let Some(next) = c.get_next(ast) else {
+                                break;
+                            };
+                            c = next;
                         }
-                        child = c.get_next(ast);
                     }
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        match c.get_token(ast) {
-                            Token::COMPUTED_PROP => {
-                                self.walk(
-                                    c.get_last_child(ast).unwrap(),
-                                    Some(c),
-                                    enclosing_fn,
-                                    scope_root,
-                                    current_script,
-                                );
-                            }
-                            Token::COMPUTED_FIELD_DEF => {
-                                if c.has_two_children(ast) {
-                                    self.walk(
-                                        c.get_last_child(ast).unwrap(),
-                                        Some(c),
-                                        enclosing_fn,
-                                        c,
-                                        current_script,
-                                    );
-                                }
-                            }
-                            Token::MEMBER_FIELD_DEF => {
-                                self.walk(c, Some(n), enclosing_fn, c, current_script);
-                            }
-                            _ => self.walk(c, Some(n), enclosing_fn, scope_root, current_script),
-                        }
-                        child = c.get_next(ast);
-                    }
-                    return;
-                }
-                Token::BLOCK => {
-                    let child_scope = if !n.is_synthetic_block(ast)
-                        && parent
-                            .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+                    let name = n.get_string_ref(ast);
+                    let parent_node = parent.unwrap();
+                    if (SUPERSET
+                        || (self.may_contain_name(name) && self.candidate_names.contains(name)))
+                        && !InlineFunctions::is_candidate_usage_with_parent(ast, n, parent_node)
                     {
-                        n
-                    } else {
-                        scope_root
-                    };
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        self.walk(c, Some(n), enclosing_fn, child_scope, current_script);
-                        child = c.get_next(ast);
-                    }
-                    return;
-                }
-                Token::FOR
-                | Token::FOR_IN
-                | Token::FOR_OF
-                | Token::FOR_AWAIT_OF
-                | Token::SWITCH_BODY => {
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        self.walk(c, Some(n), enclosing_fn, n, current_script);
-                        child = c.get_next(ast);
-                    }
-                    return;
-                }
-                _ => {
-                    let mut child = n.get_first_child(ast);
-                    while let Some(c) = child {
-                        self.walk(c, Some(n), enclosing_fn, scope_root, current_script);
-                        child = c.get_next(ast);
+                        if SUPERSET {
+                            self.record_unit_name(name);
+                        }
+                        self.events.push(CandidateRefEvent::Name {
+                            node: n,
+                            parent: parent_node,
+                            script: current_script,
+                        });
                     }
                 }
-            }
-            match token {
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if let Some(c) = n.get_first_child(ast) {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, scope_root, current_script);
+                    }
+                }
                 Token::OPTCHAIN_CALL | Token::CALL => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, scope_root, current_script);
+                        child = c.get_next(ast);
+                    }
                     let child = n.get_first_child(ast).unwrap();
-                    let matched = if self.superset {
+                    let matched = if SUPERSET {
                         if child.is_name(ast) {
                             self.record_unit_name(child.get_string_ref(ast));
                             true
@@ -4311,38 +4245,171 @@ fn scan_candidate_refs_unit_in(
                         });
                     }
                 }
-                Token::NAME => {
-                    let name = n.get_string_ref(ast);
-                    if (self.superset
-                        || (self.may_contain_name(name) && self.candidate_names.contains(name)))
-                        && !InlineFunctions::is_candidate_usage(ast, n)
-                    {
-                        if self.superset {
-                            self.record_unit_name(name);
+                Token::SCRIPT => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, scope_root, Some(n));
+                        child = c.get_next(ast);
+                    }
+                }
+                Token::FUNCTION => {
+                    if let Some(functions) = self.functions {
+                        functions.push(n);
+                    }
+                    let fn_name = n.get_first_child(ast).unwrap();
+                    let args = fn_name.get_next(ast).unwrap();
+                    let body = args.get_next(ast).unwrap();
+                    let is_decl = parent.is_some() && NodeUtil::is_function_declaration(ast, n);
+                    if is_decl {
+                        self.walk::<SUPERSET>(
+                            fn_name,
+                            Some(n),
+                            enclosing_fn,
+                            scope_root,
+                            current_script,
+                        );
+                    } else {
+                        self.walk::<SUPERSET>(fn_name, Some(n), Some(n), n, current_script);
+                    }
+                    self.walk::<SUPERSET>(args, Some(n), Some(n), n, current_script);
+                    self.walk::<SUPERSET>(body, Some(n), Some(n), n, current_script);
+                    if !self.tagged_fns.is_empty() && self.tagged_fns.shift_remove(&n) {
+                        self.has_tagged_template = true;
+                        self.events
+                            .push(CandidateRefEvent::TaggedTemplateFn { fn_node: n });
+                        if let Some(ef) = enclosing_fn {
+                            self.tagged_fns.insert(ef);
                         }
-                        self.events.push(CandidateRefEvent::Name {
-                            node: n,
-                            parent: parent.unwrap(),
-                            script: current_script,
-                        });
+                    }
+                }
+                Token::MODULE_BODY => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, n, current_script);
+                        child = c.get_next(ast);
+                    }
+                }
+                Token::CLASS => {
+                    let class_name = n.get_first_child(ast).unwrap();
+                    let extends_clause = class_name.get_next(ast).unwrap();
+                    let body = extends_clause.get_next(ast).unwrap();
+                    let is_expr = NodeUtil::is_class_expression(ast, n);
+                    self.walk::<SUPERSET>(
+                        extends_clause,
+                        Some(n),
+                        enclosing_fn,
+                        scope_root,
+                        current_script,
+                    );
+                    self.walk::<SUPERSET>(
+                        class_name,
+                        Some(n),
+                        enclosing_fn,
+                        if is_expr { n } else { scope_root },
+                        current_script,
+                    );
+                    self.walk::<SUPERSET>(body, Some(n), enclosing_fn, n, current_script);
+                }
+                Token::CLASS_MEMBERS => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                            self.walk::<SUPERSET>(
+                                c.get_first_child(ast).unwrap(),
+                                Some(c),
+                                enclosing_fn,
+                                scope_root,
+                                current_script,
+                            );
+                        }
+                        child = c.get_next(ast);
+                    }
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        match c.get_token(ast) {
+                            Token::COMPUTED_PROP => {
+                                self.walk::<SUPERSET>(
+                                    c.get_last_child(ast).unwrap(),
+                                    Some(c),
+                                    enclosing_fn,
+                                    scope_root,
+                                    current_script,
+                                );
+                            }
+                            Token::COMPUTED_FIELD_DEF => {
+                                if c.has_two_children(ast) {
+                                    self.walk::<SUPERSET>(
+                                        c.get_last_child(ast).unwrap(),
+                                        Some(c),
+                                        enclosing_fn,
+                                        c,
+                                        current_script,
+                                    );
+                                }
+                            }
+                            Token::MEMBER_FIELD_DEF => {
+                                self.walk::<SUPERSET>(c, Some(n), enclosing_fn, c, current_script);
+                            }
+                            _ => self.walk::<SUPERSET>(
+                                c,
+                                Some(n),
+                                enclosing_fn,
+                                scope_root,
+                                current_script,
+                            ),
+                        }
+                        child = c.get_next(ast);
+                    }
+                }
+                Token::BLOCK => {
+                    let child_scope = if !n.is_synthetic_block(ast)
+                        && parent
+                            .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
+                    {
+                        n
+                    } else {
+                        scope_root
+                    };
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(
+                            c,
+                            Some(n),
+                            enclosing_fn,
+                            child_scope,
+                            current_script,
+                        );
+                        child = c.get_next(ast);
+                    }
+                }
+                Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::SWITCH_BODY => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, n, current_script);
+                        child = c.get_next(ast);
                     }
                 }
                 Token::TAGGED_TEMPLATELIT => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, scope_root, current_script);
+                        child = c.get_next(ast);
+                    }
                     if let Some(ef) = enclosing_fn {
                         self.tagged_fns.insert(ef);
                     }
                 }
-                Token::FUNCTION
-                    if !self.tagged_fns.is_empty() && self.tagged_fns.shift_remove(&n) =>
-                {
-                    self.has_tagged_template = true;
-                    self.events
-                        .push(CandidateRefEvent::TaggedTemplateFn { fn_node: n });
-                    if let Some(ef) = enclosing_fn {
-                        self.tagged_fns.insert(ef);
+                _ => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, scope_root, current_script);
+                        child = c.get_next(ast);
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -4355,21 +4422,32 @@ fn scan_candidate_refs_unit_in(
         anon_fns,
         tagged_fns: IndexSet::default(),
         events,
-        superset,
         functions,
         unit_small_bloom: 0,
         unit_large_bloom: [0; 64],
         has_anon_call: false,
         has_tagged_template: false,
     };
-    for &node in &unit.nodes {
-        scanner.walk(
-            node,
-            unit.parent,
-            unit.enclosing_fn,
-            unit.scope_root,
-            unit.script,
-        );
+    if superset {
+        for &node in &unit.nodes {
+            scanner.walk::<true>(
+                node,
+                unit.parent,
+                unit.enclosing_fn,
+                unit.scope_root,
+                unit.script,
+            );
+        }
+    } else {
+        for &node in &unit.nodes {
+            scanner.walk::<false>(
+                node,
+                unit.parent,
+                unit.enclosing_fn,
+                unit.scope_root,
+                unit.script,
+            );
+        }
     }
     let tagged_enclosing_fn = unit
         .enclosing_fn
@@ -4834,16 +4912,102 @@ fn hoist_scope_caller_fn(ast: &Ast, root: NodeId, scope_root: NodeId) -> Option<
 /// `FunctionInjector::inner_function_of`, stopping as soon as 2 inner functions/initializers are
 /// found.
 fn inner_function_of_fast(ast: &Ast, container_fn: NodeId) -> CachedInnerFunction {
+    #[inline]
+    fn record(n: NodeId, found: &mut CachedInnerFunction) -> bool {
+        match *found {
+            CachedInnerFunction::NoFunctions => {
+                *found = CachedInnerFunction::One(n);
+                false
+            }
+            CachedInnerFunction::One(_) | CachedInnerFunction::MultipleFunctions => {
+                *found = CachedInnerFunction::MultipleFunctions;
+                true
+            }
+        }
+    }
+    // Rust-only (performance divergence): detect non-static class field initializers at their
+    // `MEMBER_FIELD_DEF` / `COMPUTED_FIELD_DEF` parent so leaf and `GETPROP` nodes short-circuit
+    // without touching `get_parent`.
     fn walk(ast: &Ast, n: NodeId, container_fn: NodeId, found: &mut CachedInnerFunction) {
-        if n != container_fn && NodeUtil::is_function_or_non_static_class_field_initializer(ast, n)
-        {
-            match *found {
-                CachedInnerFunction::NoFunctions => *found = CachedInnerFunction::One(n),
-                CachedInnerFunction::One(_) | CachedInnerFunction::MultipleFunctions => {
-                    *found = CachedInnerFunction::MultipleFunctions;
+        match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        walk(ast, c, container_fn, found);
+                        if *found == CachedInnerFunction::MultipleFunctions {
+                            return;
+                        }
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    walk(ast, c, container_fn, found);
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                if n != container_fn && record(n, found) {
                     return;
                 }
             }
+            Token::MEMBER_FIELD_DEF => {
+                let non_static = !n.is_static_member(ast);
+                let mut c = n.get_first_child(ast);
+                while let Some(child) = c {
+                    if non_static
+                        && child != container_fn
+                        && !child.is_function(ast)
+                        && record(child, found)
+                    {
+                        return;
+                    }
+                    walk(ast, child, container_fn, found);
+                    if *found == CachedInnerFunction::MultipleFunctions {
+                        return;
+                    }
+                    c = child.get_next(ast);
+                }
+                return;
+            }
+            Token::COMPUTED_FIELD_DEF => {
+                if let Some(key) = n.get_first_child(ast) {
+                    walk(ast, key, container_fn, found);
+                    if *found == CachedInnerFunction::MultipleFunctions {
+                        return;
+                    }
+                    if let Some(init) = key.get_next(ast) {
+                        if !n.is_static_member(ast)
+                            && init != container_fn
+                            && !init.is_function(ast)
+                            && record(init, found)
+                        {
+                            return;
+                        }
+                        walk(ast, init, container_fn, found);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         let mut c = n.get_first_child(ast);
         while let Some(child) = c {
@@ -4860,12 +5024,7 @@ fn inner_function_of_fast(ast: &Ast, container_fn: NodeId) -> CachedInnerFunctio
 }
 
 fn references_eval_readonly(ast: &Ast, container_fn: NodeId) -> bool {
-    NodeUtil::has(
-        ast,
-        container_fn,
-        &|ast, n| n.is_name(ast) && n.get_string_ref(ast) == "eval",
-        &|ast, n| !n.is_function(ast) || n == container_fn,
-    )
+    crate::function_injector::references_eval_fast(ast, container_fn)
 }
 
 #[derive(Clone, Copy)]
@@ -5238,8 +5397,18 @@ struct PrescreenWorkerState {
     local_body_decls: IndexMap<NodeId, bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrescreenResult {
+    Answer(CanInlineResult),
+    /// Rust-only (performance divergence): `BLOCK` mode pre-checks and
+    /// `call_meets_block_inlining_requirements` already passed in parallel; only
+    /// `ExpressionDecomposer` classification (`classify_call_site` + `allow_decomposition`)
+    /// remains on the main thread.
+    NeedsDecomposerOnly,
+}
+
 struct PrescreenWorkerOut {
-    answers: Vec<((NodeId, NodeId, bool), CanInlineResult)>,
+    answers: Vec<((NodeId, NodeId, bool), PrescreenResult)>,
     new_caller_facts: IndexMap<NodeId, (CachedInnerFunction, Option<bool>)>,
     new_ast_sizes: IndexMap<NodeId, i32>,
     new_body_decls: IndexMap<NodeId, bool>,
@@ -5272,7 +5441,7 @@ fn prescreen_call_site(
     state: &mut PrescreenWorkerState,
     item: &PrescreenCallItem,
     is_direct: bool,
-) -> Option<CanInlineResult> {
+) -> Option<PrescreenResult> {
     let ast = env.ast;
     let call_node = item.call_node;
     let fn_node = item.fn_node;
@@ -5289,7 +5458,7 @@ fn prescreen_call_site(
         };
         let target_fun_size = prescreen_ast_size(env, state, containing_fn);
         if inlined_fun_size + target_fun_size > env.max_size {
-            return Some(CanInlineResult::NO);
+            return Some(PrescreenResult::Answer(CanInlineResult::NO));
         }
     }
 
@@ -5300,11 +5469,11 @@ fn prescreen_call_site(
             if !env.assume_strict_this && !fn_node.is_arrow_function(ast) {
                 let this_value = call_node.get_second_child(ast);
                 if this_value.is_none_or(|v| !v.is_this(ast)) {
-                    return Some(CanInlineResult::NO);
+                    return Some(PrescreenResult::Answer(CanInlineResult::NO));
                 }
             }
         } else if NodeUtil::is_function_object_apply(ast, call_node) {
-            return Some(CanInlineResult::NO);
+            return Some(PrescreenResult::Answer(CanInlineResult::NO));
         }
     }
 
@@ -5312,7 +5481,7 @@ fn prescreen_call_site(
     let mut arg = call_node.get_second_child(ast);
     while let Some(cur) = arg {
         if cur.is_spread(ast) {
-            return Some(CanInlineResult::NO);
+            return Some(PrescreenResult::Answer(CanInlineResult::NO));
         }
         arg = cur.get_next(ast);
     }
@@ -5321,24 +5490,24 @@ fn prescreen_call_site(
     if info.has_inner_closures
         && (item.scope_root != env.root || NodeUtil::is_within_loop(ast, call_node))
     {
-        return Some(CanInlineResult::NO);
+        return Some(PrescreenResult::Answer(CanInlineResult::NO));
     }
 
     // 5. references_this
     if info.references_this && !NodeUtil::is_function_object_call(ast, call_node) {
-        return Some(CanInlineResult::NO);
+        return Some(PrescreenResult::Answer(CanInlineResult::NO));
     }
 
     if is_direct {
         // can_inline_reference_directly
         if !FunctionInjector::is_direct_call_node_replacement_possible(ast, fn_node) {
-            return Some(CanInlineResult::NO);
+            return Some(PrescreenResult::Answer(CanInlineResult::NO));
         }
         if !first.is_name(ast) {
             if NodeUtil::is_function_object_call(ast, call_node) {
                 let c_arg = call_node.get_second_child(ast);
                 if !fn_node.is_arrow_function(ast) && c_arg.is_none_or(|a| !a.is_this(ast)) {
-                    return Some(CanInlineResult::NO);
+                    return Some(PrescreenResult::Answer(CanInlineResult::NO));
                 }
             } else if NodeUtil::is_function_object_apply(ast, call_node) {
                 return None;
@@ -5351,11 +5520,11 @@ fn prescreen_call_site(
             info.has_names_to_alias,
             false,
         )?;
-        return Some(if no_temps {
+        return Some(PrescreenResult::Answer(if no_temps {
             CanInlineResult::YES
         } else {
             CanInlineResult::NO
-        });
+        }));
     }
 
     // BLOCK mode: evaluate `call_meets_block_inlining_requirements` FIRST (pure `&Ast`, zero
@@ -5413,7 +5582,7 @@ fn prescreen_call_site(
     };
 
     if callee_contains_vars && forbid_temps {
-        return Some(CanInlineResult::NO);
+        return Some(PrescreenResult::Answer(CanInlineResult::NO));
     }
 
     if forbid_temps {
@@ -5425,7 +5594,7 @@ fn prescreen_call_site(
             true,
         )?;
         if !no_temps {
-            return Some(CanInlineResult::NO);
+            return Some(PrescreenResult::Answer(CanInlineResult::NO));
         }
     }
 
@@ -5440,11 +5609,11 @@ fn prescreen_call_site(
             && !NodeUtil::is_constant_name(ast, parent)
             && grand_parent.is_some_and(|gp| gp.is_var(ast) && gp.has_one_child(ast)));
     if !is_simple_non_decomposer {
-        // Needs ExpressionDecomposer -> defer to serial replay.
-        return None;
+        // Needs ExpressionDecomposer only; skip re-checking block requirements on the main thread.
+        return Some(PrescreenResult::NeedsDecomposerOnly);
     }
 
-    Some(CanInlineResult::YES)
+    Some(PrescreenResult::Answer(CanInlineResult::YES))
 }
 
 /// Find references to functions that are inlinable.
@@ -5463,7 +5632,7 @@ struct FindCandidatesReferences<'a> {
     functions_with_tagged_template_lit: IndexSet<NodeId>,
     scope_creator: &'a mut SyntacticScopeCreator<'static>,
     scope_memo: &'a mut IndexMap<NodeId, Scope>,
-    prescreened: LookupMap<(NodeId, NodeId, bool), CanInlineResult>,
+    prescreened: LookupMap<(NodeId, NodeId, bool), PrescreenResult>,
     current_script: Option<NodeId>,
     current_chunk: Option<JSChunk>,
     current_node: Option<NodeId>,
@@ -5556,7 +5725,7 @@ impl<'a> FindCandidatesReferences<'a> {
         supplier_calls: Arc<std::sync::atomic::AtomicU64>,
         scope_creator: &'a mut SyntacticScopeCreator<'static>,
         scope_memo: &'a mut IndexMap<NodeId, Scope>,
-        prescreened: LookupMap<(NodeId, NodeId, bool), CanInlineResult>,
+        prescreened: LookupMap<(NodeId, NodeId, bool), PrescreenResult>,
     ) -> Self {
         SyntacticScopeCache::drain_changes(compiler);
         let debug_logging = compiler.is_debug_logging_enabled();
@@ -6119,10 +6288,11 @@ impl<'a> FindCandidatesReferences<'a> {
         }
         // Rust-only (performance divergence): consume parallel read-only pre-screen answer for
         // non-decomposer call sites without creating scopes or mutating the AST.
-        let prescreened_answer = self.prescreened.get(&key).copied();
-        if let Some(answer) = prescreened_answer
-            && *CALLSITE_PRESCREEN_MODE != CallsitePrescreenMode::Verify
-            && *FUNCTION_FACTS_MODE != Some(true)
+        let prescreened_item = self.prescreened.get(&key).copied();
+        let verify_prescreen = *CALLSITE_PRESCREEN_MODE == CallsitePrescreenMode::Verify
+            || *FUNCTION_FACTS_MODE == Some(true);
+        if let Some(PrescreenResult::Answer(answer)) = prescreened_item
+            && !verify_prescreen
         {
             if let Some((root, fn_node, key, _)) = site {
                 let kept = KeptSite {
@@ -6149,16 +6319,40 @@ impl<'a> FindCandidatesReferences<'a> {
         if log_reads {
             self.injector.start_logging_decomposer_reads();
         }
-        let result = self.add_reference_using_mode(
-            compiler,
-            fn_key,
-            call_node,
-            chunk,
-            mode,
-            enclosing_fn,
-            scope_root,
-        );
-        if let Some(expected) = prescreened_answer {
+        let prechecked_block_reqs = !verify_prescreen
+            && matches!(prescreened_item, Some(PrescreenResult::NeedsDecomposerOnly));
+        let result = if prechecked_block_reqs {
+            let scope = ensure_ancestor_scope(
+                compiler,
+                self.scope_creator,
+                self.scope_memo,
+                self.root,
+                scope_root,
+            );
+            let mut candidate = Reference::new(call_node, scope, chunk, mode);
+            let result = self
+                .injector
+                .can_inline_block_with_prechecked_reqs(compiler, &candidate.base);
+            if result != CanInlineResult::NO {
+                candidate.set_requires_decomposition(result == CanInlineResult::AFTER_PREPARATION);
+                self.function_map
+                    .get_mut(fn_key)
+                    .unwrap()
+                    .add_reference(candidate);
+            }
+            result
+        } else {
+            self.add_reference_using_mode(
+                compiler,
+                fn_key,
+                call_node,
+                chunk,
+                mode,
+                enclosing_fn,
+                scope_root,
+            )
+        };
+        if let Some(PrescreenResult::Answer(expected)) = prescreened_item {
             assert!(
                 result == expected,
                 "CLOSURE_RS_INLINE_CALLSITE_PRESCREEN=verify: pre-screened answer {:?} for call \
@@ -6166,6 +6360,29 @@ impl<'a> FindCandidatesReferences<'a> {
                 expected,
                 call_node.to_string(&compiler.ast),
                 mode,
+                fn_key.to_string_lossy(),
+                result
+            );
+        } else if let Some(PrescreenResult::NeedsDecomposerOnly) = prescreened_item
+            && verify_prescreen
+        {
+            let scope = ensure_ancestor_scope(
+                compiler,
+                self.scope_creator,
+                self.scope_memo,
+                self.root,
+                scope_root,
+            );
+            let candidate = Reference::new(call_node, scope, None, mode);
+            let fast = self
+                .injector
+                .can_inline_block_with_prechecked_reqs(compiler, &candidate.base);
+            assert!(
+                result == fast,
+                "CLOSURE_RS_INLINE_CALLSITE_PRESCREEN=verify: pre-checked block answer {:?} for \
+                 call site {} (fn={}) differs from serial computation {:?}",
+                fast,
+                call_node.to_string(&compiler.ast),
                 fn_key.to_string_lossy(),
                 result
             );
@@ -6250,6 +6467,58 @@ impl<'a> FindCandidatesReferences<'a> {
             return CanInlineResult::NO;
         }
 
+        let function_state = &self.function_map[fn_key];
+        let fn_node = function_state.get_fn().get_function_node(compiler);
+        let references_this = function_state.get_references_this();
+        let has_inner_closures = function_state.has_inner_closures();
+        let names_to_alias = function_state.names_to_alias.clone();
+        let empty_names = IndexSet::default();
+        let names_ref: &IndexSet<JsString> = names_to_alias.as_deref().unwrap_or(&empty_names);
+        let is_global_scope = scope_root == self.root;
+
+        // Rust-only (performance divergence): evaluate `DIRECT` mode and fast pre-mode rejections
+        // without materializing `Scope` via `ensure_ancestor_scope`.
+        if mode == InliningMode::DIRECT {
+            let result = self.injector.can_inline_reference_directly_without_scope(
+                compiler,
+                call_node,
+                fn_node,
+                names_ref,
+                is_global_scope,
+                references_this,
+                has_inner_closures,
+            );
+            if result != CanInlineResult::NO {
+                self.add_kept_reference(fn_key, call_node, chunk, mode, scope_root, result);
+            }
+            return result;
+        }
+        if self.injector.quick_reject_call_without_scope(
+            compiler,
+            call_node,
+            fn_node,
+            is_global_scope,
+            references_this,
+            has_inner_closures,
+        ) {
+            return CanInlineResult::NO;
+        }
+        if let Some(Some(caller_fn)) = hoist_scope_caller_fn(compiler, self.root, scope_root)
+            && let Some(cf) = compiler.inline_functions_facts.caller_facts.get(&caller_fn)
+            && cf.stamp
+                == compiler
+                    .syntactic_scope_cache
+                    .recorded_deep_stamp(caller_fn)
+        {
+            let inner = match cf.inner_fn {
+                CachedInnerFunction::NoFunctions => Some(None),
+                CachedInnerFunction::One(n) => Some(Some(n)),
+                CachedInnerFunction::MultipleFunctions => None,
+            };
+            self.injector
+                .seed_caller_facts(caller_fn, inner, cf.references_eval);
+        }
+
         let scope = ensure_ancestor_scope(
             compiler,
             self.scope_creator,
@@ -6258,15 +6527,13 @@ impl<'a> FindCandidatesReferences<'a> {
             scope_root,
         );
         let mut candidate = Reference::new(call_node, scope, chunk, mode);
-        let function_state = &self.function_map[fn_key];
-        let fn_node = function_state.get_fn().get_function_node(compiler);
         let result = self.injector.can_inline_reference_to_function(
             compiler,
             &candidate.base,
             fn_node,
-            &function_state.get_names_to_alias(),
-            function_state.get_references_this(),
-            function_state.has_inner_closures(),
+            names_ref,
+            references_this,
+            has_inner_closures,
         );
         if result != CanInlineResult::NO {
             // Yeah!

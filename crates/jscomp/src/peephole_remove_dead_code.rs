@@ -36,14 +36,56 @@ use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
     jscomp_base::Tri,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, SideEffectFlags},
     token::Token,
 };
 use std::collections::VecDeque;
+use std::sync::LazyLock;
+
+/// Rust-only (performance divergence): `CLOSURE_RS_RDC_COMMA_CACHE=off` disables the zero-alloc
+/// fixed-point unused-expression fast path and `COMMA` memoization; `=verify` cross-checks every
+/// fast-path hit against the full `VecDeque` scan and `may_have_side_effects`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommaCacheMode {
+    Off,
+    On,
+    Verify,
+}
+
+static COMMA_CACHE_MODE: LazyLock<CommaCacheMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_RDC_COMMA_CACHE").as_deref() {
+            Ok("off") => CommaCacheMode::Off,
+            Ok("verify") => CommaCacheMode::Verify,
+            _ => CommaCacheMode::On,
+        },
+    );
+
+const COMMA_CACHE_SIZE: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct CommaCacheEntry {
+    /// `node.arena_index() as u32 + 1`, or `0` for empty.
+    node_plus_one: u32,
+    /// `ChangeTracker::get_change_stamp()` when proven.
+    change_stamp: i32,
+    /// `(round, flag_round, resets)` of `SyntacticScopeCache::change_clock` when proven.
+    clock_round: u32,
+    clock_flag_round: u32,
+    clock_resets: u32,
+    /// Whether `AstAnalyzer::may_have_side_effects(node)` was also proven `true`.
+    has_side_effects: bool,
+    /// Whether `clock_*` is valid for `SyntacticScopeCache::unchanged_since`.
+    has_clock: bool,
+}
 
 #[derive(Default)]
 pub struct PeepholeRemoveDeadCode {
     fields: AbstractPeepholeOptimizationFields,
+    /// Rust-only (performance divergence): direct-mapped per-traversal cache of `COMMA` nodes
+    /// proven at fixed point for `try_simplify_unused_result`, avoiding O(N^2) re-scans of
+    /// left-leaning `StatementFusion` comma trees. Cleared in `begin_traversal`/`end_traversal`.
+    comma_cache: Option<Box<[CommaCacheEntry; COMMA_CACHE_SIZE]>>,
 }
 
 /// Rust-only (performance divergence): `try_optimize_block` asks `may_have_side_effects` of every
@@ -67,6 +109,10 @@ pub(crate) struct StatementSideEffects {
     verify: bool,
     analyzer: Option<AstAnalyzer>,
     resets: u32,
+    /// `ChangeTracker::get_change_stamp()` right after `FixpointRun::start` drained changes.
+    /// While the current change stamp matches this value, `SyntacticScopeCache` has zero pending
+    /// changes, so cached answers are validated in O(1) without calling `record_changes()`.
+    clean_change_stamp: i32,
     /// Per arena index of a statement: 0 for none, else (1 + the index in `clocks` of the change
     /// clock when the answer was computed) × 2 + the answer.
     entries: crate::peephole_optimizations_pass::StatementTable<u32>,
@@ -80,7 +126,13 @@ pub(crate) struct StatementSideEffects {
 impl StatementSideEffects {
     /// Starts a traversal whose optimizations ask `analyzer` (one made by
     /// `AbstractCompiler::get_ast_analyzer` now) with the stamp resets at `resets`.
-    pub(crate) fn begin(&mut self, analyzer: AstAnalyzer, resets: u32, verify: bool) {
+    pub(crate) fn begin(
+        &mut self,
+        analyzer: AstAnalyzer,
+        resets: u32,
+        clean_change_stamp: i32,
+        verify: bool,
+    ) {
         if self.resets != resets
             || self
                 .analyzer
@@ -92,6 +144,7 @@ impl StatementSideEffects {
         }
         self.analyzer = Some(analyzer);
         self.resets = resets;
+        self.clean_change_stamp = clean_change_stamp;
         self.verify = verify;
         self.active = true;
     }
@@ -280,7 +333,7 @@ impl PeepholeRemoveDeadCode {
         let right = subtree.get_last_child(compiler).unwrap();
         if left.is_name(compiler)
             && right.is_name(compiler)
-            && left.get_string(compiler) == right.get_string(compiler)
+            && left.get_string_ref(compiler) == right.get_string_ref(compiler)
         {
             // Only names
             let detached = right.detach(compiler);
@@ -328,7 +381,11 @@ impl PeepholeRemoveDeadCode {
     ///
     /// Returns the replacement node, if changed, or the original if not
     // port: PeepholeRemoveDeadCode#tryFoldExpr
-    fn try_fold_expr(&self, compiler: &mut AbstractCompiler, subtree: NodeId) -> Option<NodeId> {
+    fn try_fold_expr(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        subtree: NodeId,
+    ) -> Option<NodeId> {
         let first_child = subtree.get_first_child(compiler).unwrap();
         let result = self.try_simplify_unused_result(compiler, first_child);
         if result.is_none() {
@@ -346,6 +403,454 @@ impl PeepholeRemoveDeadCode {
         Some(subtree)
     }
 
+    /// Rust-only (performance divergence): returns `true` iff `statement` is guaranteed to have
+    /// `AstAnalyzer::may_have_side_effects(statement) == true` without touching the analyzer or
+    /// `StatementSideEffects` cache.
+    #[inline]
+    fn statement_trivially_has_side_effects(ast: &Ast, statement: NodeId, token: Token) -> bool {
+        Self::statement_trivially_has_side_effects_depth(ast, statement, token, 3)
+    }
+
+    fn statement_trivially_has_side_effects_depth(
+        ast: &Ast,
+        statement: NodeId,
+        token: Token,
+        depth: u8,
+    ) -> bool {
+        match token {
+            Token::VAR
+            | Token::LET
+            | Token::CONST
+            | Token::RETURN
+            | Token::THROW
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::FOR
+            | Token::WHILE
+            | Token::DO
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::WITH
+            | Token::DEBUGGER
+            | Token::EXPORT
+            | Token::LABEL => true,
+            Token::FUNCTION => NodeUtil::is_function_declaration(ast, statement),
+            Token::CLASS => NodeUtil::is_class_declaration(ast, statement),
+            Token::EXPR_RESULT => statement
+                .get_first_child(ast)
+                .is_some_and(|e| Self::expr_trivially_has_side_effects_depth(ast, e, depth)),
+            // `AstAnalyzer::check_for_state_change_helper` checks children of `SWITCH` and
+            // `SWITCH_BODY` falls into `_ => true`.
+            Token::SWITCH => statement
+                .get_second_child(ast)
+                .is_some_and(|sb| sb.is_switch_body(ast)),
+            Token::TRY if depth > 0 => {
+                if let Some(try_block) = statement.get_first_child(ast) {
+                    if let Some(catch_block) = try_block.get_next(ast) {
+                        // A non-empty `catch_block` holds a `Token::CATCH`, which falls into
+                        // `_ => true` in `AstAnalyzer::check_for_state_change_helper`.
+                        if catch_block.has_children(ast) {
+                            return true;
+                        }
+                        if let Some(finally_block) = catch_block.get_next(ast)
+                            && Self::statement_trivially_has_side_effects_depth(
+                                ast,
+                                finally_block,
+                                finally_block.get_token(ast),
+                                depth - 1,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                    return Self::statement_trivially_has_side_effects_depth(
+                        ast,
+                        try_block,
+                        try_block.get_token(ast),
+                        depth - 1,
+                    );
+                }
+                false
+            }
+            Token::IF if depth > 0 => {
+                if let Some(cond) = statement.get_first_child(ast) {
+                    if let Some(then_body) = cond.get_next(ast) {
+                        if Self::statement_trivially_has_side_effects_depth(
+                            ast,
+                            then_body,
+                            then_body.get_token(ast),
+                            depth - 1,
+                        ) {
+                            return true;
+                        }
+                        if let Some(else_body) = then_body.get_next(ast)
+                            && Self::statement_trivially_has_side_effects_depth(
+                                ast,
+                                else_body,
+                                else_body.get_token(ast),
+                                depth - 1,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                    return Self::expr_trivially_has_side_effects_depth(ast, cond, depth - 1);
+                }
+                false
+            }
+            Token::BLOCK if depth > 0 => {
+                let mut child = statement.get_first_child(ast);
+                while let Some(c) = child {
+                    if Self::statement_trivially_has_side_effects_depth(
+                        ast,
+                        c,
+                        c.get_token(ast),
+                        depth - 1,
+                    ) {
+                        return true;
+                    }
+                    child = c.get_next(ast);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Rust-only (performance divergence): conservative check guaranteeing
+    /// `AstAnalyzer::may_have_side_effects(expr) == true` regardless of compiler options.
+    #[inline]
+    fn expr_trivially_has_side_effects(ast: &Ast, expr: NodeId) -> bool {
+        Self::expr_trivially_has_side_effects_depth(ast, expr, 3)
+    }
+
+    fn expr_trivially_has_side_effects_depth(ast: &Ast, expr: NodeId, depth: u8) -> bool {
+        match expr.get_token(ast) {
+            Token::INC
+            | Token::DEC
+            | Token::DELPROP
+            | Token::AWAIT
+            | Token::YIELD
+            | Token::THROW
+            | Token::DYNAMIC_IMPORT => true,
+            Token::ASSIGN
+            | Token::ASSIGN_BITOR
+            | Token::ASSIGN_BITXOR
+            | Token::ASSIGN_BITAND
+            | Token::ASSIGN_LSH
+            | Token::ASSIGN_RSH
+            | Token::ASSIGN_URSH
+            | Token::ASSIGN_ADD
+            | Token::ASSIGN_SUB
+            | Token::ASSIGN_MUL
+            | Token::ASSIGN_EXPONENT
+            | Token::ASSIGN_DIV
+            | Token::ASSIGN_MOD
+            | Token::ASSIGN_OR
+            | Token::ASSIGN_AND
+            | Token::ASSIGN_COALESCE => {
+                let Some(lhs) = expr.get_first_child(ast) else {
+                    return false;
+                };
+                match lhs.get_token(ast) {
+                    Token::NAME => true,
+                    Token::GETPROP | Token::GETELEM => {
+                        let mut cur = lhs.get_first_child(ast);
+                        while let Some(c) = cur {
+                            match c.get_token(ast) {
+                                Token::THIS => return true,
+                                Token::NAME => {
+                                    return c.string_payload(ast).is_some_and(|s| {
+                                        match s.as_units().len() {
+                                            3 => *s != "NaN",
+                                            8 => *s != "Infinity",
+                                            9 => *s != "undefined",
+                                            _ => true,
+                                        }
+                                    });
+                                }
+                                Token::CALL => {
+                                    return depth > 0
+                                        && Self::expr_trivially_has_side_effects_depth(
+                                            ast,
+                                            c,
+                                            depth - 1,
+                                        );
+                                }
+                                Token::GETPROP | Token::GETELEM => {
+                                    cur = c.get_first_child(ast);
+                                }
+                                _ => return false,
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            }
+            Token::CALL | Token::OPTCHAIN_CALL | Token::TAGGED_TEMPLATELIT => {
+                // Single `get_side_effect_flags` read mirrors `AstAnalyzer::function_call_has_side_effects`.
+                let se_flags = expr.get_side_effect_flags(ast);
+                if se_flags == SideEffectFlags::NO_SIDE_EFFECTS {
+                    return false;
+                }
+                if (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS)
+                    == SideEffectFlags::NO_SIDE_EFFECTS
+                    && NodeUtil::all_args_unescaped_local(ast, expr)
+                {
+                    return false;
+                }
+                let Some(callee) = expr.get_first_child(ast) else {
+                    return false;
+                };
+                match callee.get_token(ast) {
+                    Token::NAME => callee.string_payload(ast).is_some_and(|s| {
+                        let u = s.as_units();
+                        !matches!(u.len(), 5..=7)
+                            || !matches!(u[0] as u8, b'O' | b'A' | b'S' | b'N' | b'B' | b'R' | b'E')
+                            || (*s != "Object"
+                                && *s != "Array"
+                                && *s != "String"
+                                && *s != "Number"
+                                && *s != "BigInt"
+                                && *s != "Boolean"
+                                && *s != "RegExp"
+                                && *s != "Error"
+                                && *s != "Symbol")
+                    }),
+                    Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                        let Some(method) = callee.string_payload(ast) else {
+                            return false;
+                        };
+                        let u = method.as_units();
+                        if matches!(u.len(), 4..=8)
+                            && matches!(u[0] as u8, b'e' | b'm' | b'r' | b's' | b't' | b'v')
+                            && (*method == "valueOf"
+                                || *method == "toString"
+                                || *method == "test"
+                                || *method == "exec"
+                                || *method == "match"
+                                || *method == "replace"
+                                || *method == "search"
+                                || *method == "split")
+                        {
+                            return false;
+                        }
+                        let Some(recv) = callee.get_first_child(ast) else {
+                            return false;
+                        };
+                        let recv_tok = recv.get_token(ast);
+                        if (se_flags & !SideEffectFlags::MUTATES_THIS)
+                            == SideEffectFlags::NO_SIDE_EFFECTS
+                        {
+                            let definitely_non_local = matches!(
+                                recv_tok,
+                                Token::THIS
+                                    | Token::GETPROP
+                                    | Token::GETELEM
+                                    | Token::OPTCHAIN_GETPROP
+                                    | Token::OPTCHAIN_GETELEM
+                            ) || (recv_tok == Token::NAME
+                                && recv.string_payload(ast).is_some_and(|s| {
+                                    match s.as_units().len() {
+                                        3 => *s != "NaN",
+                                        8 => *s != "Infinity",
+                                        9 => *s != "undefined",
+                                        _ => true,
+                                    }
+                                }));
+                            if !definitely_non_local
+                                && NodeUtil::evaluates_to_local_value(ast, recv)
+                            {
+                                return false;
+                            }
+                        }
+                        !(recv_tok == Token::NAME
+                            && recv
+                                .string_payload(ast)
+                                .is_some_and(|s| s.as_units().len() == 4 && *s == "Math"))
+                    }
+                    _ => true,
+                }
+            }
+            Token::NEW => {
+                let se_flags = expr.get_side_effect_flags(ast);
+                if (se_flags & !SideEffectFlags::MUTATES_ARGUMENTS)
+                    == SideEffectFlags::NO_SIDE_EFFECTS
+                {
+                    return false;
+                }
+                let Some(callee) = expr.get_first_child(ast) else {
+                    return false;
+                };
+                if !callee.is_name(ast) {
+                    return true;
+                }
+                callee.string_payload(ast).is_some_and(|s| {
+                    *s != "Array"
+                        && *s != "Date"
+                        && *s != "Error"
+                        && *s != "Object"
+                        && *s != "RegExp"
+                        && *s != "XMLHttpRequest"
+                })
+            }
+            Token::COMMA | Token::AND | Token::OR | Token::COALESCE if depth > 0 => {
+                // Check rightmost child first so left-leaning StatementFusion comma chains hit in O(1).
+                if let Some(last) = expr.get_last_child(ast)
+                    && Self::expr_trivially_has_side_effects_depth(ast, last, depth - 1)
+                {
+                    return true;
+                }
+                expr.get_first_child(ast)
+                    .is_some_and(|f| Self::expr_trivially_has_side_effects_depth(ast, f, depth - 1))
+            }
+            Token::HOOK if depth > 0 => {
+                let Some(cond) = expr.get_first_child(ast) else {
+                    return false;
+                };
+                if let Some(then_node) = cond.get_next(ast) {
+                    if Self::expr_trivially_has_side_effects_depth(ast, then_node, depth - 1) {
+                        return true;
+                    }
+                    if let Some(else_node) = then_node.get_next(ast)
+                        && Self::expr_trivially_has_side_effects_depth(ast, else_node, depth - 1)
+                    {
+                        return true;
+                    }
+                }
+                Self::expr_trivially_has_side_effects_depth(ast, cond, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn lookup_comma_cache(&self, compiler: &mut AbstractCompiler, comma: NodeId) -> Option<bool> {
+        let table = self.comma_cache.as_deref()?;
+        let idx = comma.arena_index();
+        let entry = table[idx & (COMMA_CACHE_SIZE - 1)];
+        if entry.node_plus_one != (idx as u32).wrapping_add(1) {
+            return None;
+        }
+        if entry.change_stamp == compiler.get_change_tracker().get_change_stamp() {
+            return Some(entry.has_side_effects);
+        }
+        if entry.has_clock
+            && compiler.statement_side_effects.active
+            && !compiler.statement_side_effects.suspended
+            && compiler.get_change_tracker().get_change_stamp()
+                == compiler.statement_side_effects.clean_change_stamp
+        {
+            let (_, cur_flag_round, cur_resets) = SyntacticScopeCache::change_clock(compiler);
+            if cur_resets == entry.clock_resets {
+                let unchanged = if entry.clock_flag_round == cur_flag_round {
+                    compiler.syntactic_scope_cache.recorded_subtree_stamp(comma)
+                        <= entry.clock_round
+                } else {
+                    let (r, fr) =
+                        SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, comma);
+                    r <= entry.clock_round && fr <= entry.clock_flag_round
+                };
+                if unchanged {
+                    return Some(entry.has_side_effects);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn store_comma_cache(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        comma: NodeId,
+        has_side_effects: bool,
+    ) {
+        let table = self
+            .comma_cache
+            .get_or_insert_with(|| Box::new([CommaCacheEntry::default(); COMMA_CACHE_SIZE]));
+        let idx = comma.arena_index();
+        let has_clock =
+            compiler.statement_side_effects.active && !compiler.statement_side_effects.suspended;
+        let (clock_round, clock_flag_round, clock_resets) = if has_clock {
+            SyntacticScopeCache::change_clock(compiler)
+        } else {
+            (0, 0, 0)
+        };
+        table[idx & (COMMA_CACHE_SIZE - 1)] = CommaCacheEntry {
+            node_plus_one: (idx as u32).wrapping_add(1),
+            change_stamp: compiler.get_change_tracker().get_change_stamp(),
+            clock_round,
+            clock_flag_round,
+            clock_resets,
+            has_side_effects,
+            has_clock,
+        };
+    }
+
+    /// Rust-only (performance divergence): zero-allocation check guaranteeing that
+    /// `try_simplify_unused_result_internal` returns `true` (already at fixed point, zero AST
+    /// mutations) assuming `has_fixed_point_parent(compiler, tree)` is already `true`.
+    /// Returns `Some(true)` if `may_have_side_effects(tree)` is also guaranteed `true`,
+    /// `Some(false)` if fixed point is guaranteed but side effects must be checked by the caller,
+    /// or `None` to fall back to the full `VecDeque` implementation.
+    fn is_already_fixed_point_unused_inner(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        tree: NodeId,
+    ) -> Option<bool> {
+        match tree.get_token(compiler) {
+            Token::COMMA => {
+                if let Some(se) = self.lookup_comma_cache(compiler, tree) {
+                    return Some(se);
+                }
+                let left = tree.get_first_child(compiler)?;
+                let right = left.get_next(compiler)?;
+                let l_se = self.is_already_fixed_point_unused_inner(compiler, left)?;
+                let r_se = self.is_already_fixed_point_unused_inner(compiler, right)?;
+                let has_se = l_se || r_se;
+                self.store_comma_cache(compiler, tree, has_se);
+                Some(has_se)
+            }
+            Token::OPTCHAIN_GETELEM | Token::OPTCHAIN_GETPROP | Token::OPTCHAIN_CALL => {
+                if self.may_have_side_effects(compiler, tree) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Token::HOOK => {
+                let second = tree.get_second_child(compiler)?;
+                let last = tree.get_last_child(compiler)?;
+                let t_se = self.is_already_fixed_point_unused_inner(compiler, second)?;
+                let e_se = self.is_already_fixed_point_unused_inner(compiler, last)?;
+                Some(t_se || e_se)
+            }
+            Token::AND | Token::OR | Token::COALESCE => {
+                let last = tree.get_last_child(compiler)?;
+                let r_se = self.is_already_fixed_point_unused_inner(compiler, last)?;
+                Some(r_se)
+            }
+            Token::FUNCTION | Token::MEMBER_FIELD_DEF | Token::COMPUTED_FIELD_DEF => None,
+            token => {
+                if !self.node_type_may_have_side_effects(compiler, tree) {
+                    return None;
+                }
+                // `node_type_may_have_side_effects` implies `may_have_side_effects` for every
+                // expression token except assignments to local/literal roots (e.g. `({}).a = 1`)
+                // and `DESTRUCTURING_LHS`.
+                let has_se = if NodeUtil::is_assignment_op(compiler, tree) {
+                    Self::expr_trivially_has_side_effects(compiler, tree)
+                } else {
+                    token != Token::DESTRUCTURING_LHS
+                };
+                Some(has_se)
+            }
+        }
+    }
+
     /// Replaces `expression` with an expression that contains only side-effects of the
     /// original.
     ///
@@ -355,10 +860,39 @@ impl PeepholeRemoveDeadCode {
     /// Returns the replacement expression, or `None` if there were no side-effects to preserve.
     // port: PeepholeRemoveDeadCode#trySimplifyUnusedResult
     fn try_simplify_unused_result(
-        &self,
+        &mut self,
         compiler: &mut AbstractCompiler,
         expression: NodeId,
     ) -> Option<NodeId> {
+        let mode = *COMMA_CACHE_MODE;
+        if mode != CommaCacheMode::Off
+            && Self::has_fixed_point_parent(compiler, expression)
+            && let Some(has_se) = self.is_already_fixed_point_unused_inner(compiler, expression)
+        {
+            if mode == CommaCacheMode::Verify {
+                if has_se {
+                    assert!(
+                        self.may_have_side_effects(compiler, expression),
+                        "CLOSURE_RS_RDC_COMMA_CACHE=verify: expected side effects on {}",
+                        expression.to_string_tree(compiler)
+                    );
+                }
+                let stamp = compiler.get_change_tracker().get_change_stamp();
+                let mut verify_roots = VecDeque::new();
+                let at_fp = self.try_simplify_unused_result_internal(
+                    compiler,
+                    expression,
+                    &mut verify_roots,
+                );
+                assert!(
+                    at_fp && compiler.get_change_tracker().get_change_stamp() == stamp,
+                    "CLOSURE_RS_RDC_COMMA_CACHE=verify: expected fixed point on {}",
+                    expression.to_string_tree(compiler)
+                );
+            }
+            return Some(expression);
+        }
+
         let mut side_effect_roots: VecDeque<NodeId> = VecDeque::new();
         let at_fixed_point =
             self.try_simplify_unused_result_internal(compiler, expression, &mut side_effect_roots);
@@ -412,7 +946,7 @@ impl PeepholeRemoveDeadCode {
     /// already at a fixed point for code removal.
     // port: PeepholeRemoveDeadCode#trySimplifyUnusedResultInternal
     fn try_simplify_unused_result_internal(
-        &self,
+        &mut self,
         compiler: &mut AbstractCompiler,
         tree: NodeId,
         side_effect_roots: &mut VecDeque<NodeId>,
@@ -647,6 +1181,17 @@ impl AbstractPeepholeOptimization for PeepholeRemoveDeadCode {
         &mut self.fields
     }
 
+    fn begin_traversal(&mut self, compiler: &mut AbstractCompiler) {
+        self.comma_cache = None;
+        self.fields_mut().begin_traversal(compiler);
+    }
+
+    fn end_traversal(&mut self) {
+        self.comma_cache = None;
+        let class_name = self.get_class_name();
+        self.fields_mut().end_traversal(class_name);
+    }
+
     fn get_class_name(&self) -> &'static str {
         "com.google.javascript.jscomp.PeepholeRemoveDeadCode"
     }
@@ -670,12 +1215,8 @@ impl AbstractPeepholeOptimization for PeepholeRemoveDeadCode {
             Token::HOOK => Some(self.try_fold_hook(compiler, subtree)),
             Token::SWITCH => Some(self.try_optimize_switch(compiler, subtree)),
             Token::IF => self.try_fold_if(compiler, subtree),
-            Token::WHILE => {
-                // This pass gets run both before and after denormalize. Hence, the AST could
-                // potentially contain WHILE (denormalized).
-                // TODO: Ideally, we should optimize this case instead of returning
-                Some(subtree)
-            },
+            // Note: Java also matches `Token::WHILE` and returns `subtree` unchanged (denormalized
+            // AST); omitted from `candidate_tokens` to avoid no-op dispatch.
             Token::FOR => {
                 let condition = NodeUtil::get_condition_expression(compiler, subtree);
                 if let Some(condition) = condition {
@@ -1184,11 +1725,49 @@ impl PeepholeRemoveDeadCode {
     }
 
     // port: PeepholeRemoveDeadCode#tryFoldComma
-    fn try_fold_comma(&self, compiler: &mut AbstractCompiler, n: NodeId) -> NodeId {
+    fn try_fold_comma(&mut self, compiler: &mut AbstractCompiler, n: NodeId) -> NodeId {
         // If the left side does nothing replace the comma with the result.
         let parent = n.get_parent(compiler).unwrap();
         let left = n.get_first_child(compiler).unwrap();
         let right = left.get_next(compiler).unwrap();
+
+        let mode = *COMMA_CACHE_MODE;
+        if mode != CommaCacheMode::Off
+            && let Some(has_se) = self.is_already_fixed_point_unused_inner(compiler, left)
+        {
+            if mode == CommaCacheMode::Verify {
+                let stamp = compiler.get_change_tracker().get_change_stamp();
+                let mut verify_roots = VecDeque::new();
+                let at_fp =
+                    self.try_simplify_unused_result_internal(compiler, left, &mut verify_roots);
+                assert!(
+                    at_fp && compiler.get_change_tracker().get_change_stamp() == stamp,
+                    "CLOSURE_RS_RDC_COMMA_CACHE=verify: comma LHS not at fixed point: {}",
+                    left.to_string_tree(compiler)
+                );
+                if has_se {
+                    assert!(
+                        self.may_have_side_effects(compiler, left),
+                        "CLOSURE_RS_RDC_COMMA_CACHE=verify: comma LHS expected side effects: {}",
+                        left.to_string_tree(compiler)
+                    );
+                }
+            }
+            if has_se {
+                return n;
+            }
+            if self.may_have_side_effects(compiler, left) {
+                if left.is_comma(compiler) {
+                    self.store_comma_cache(compiler, left, true);
+                }
+                return n;
+            }
+            // Fold it!
+            right.detach(compiler);
+            n.replace_with(compiler, right);
+            self.report_change_to_enclosing_scope(compiler, parent);
+            return right;
+        }
 
         let left = self.try_simplify_unused_result(compiler, left);
         if left.is_none_or(|left| !self.may_have_side_effects(compiler, left)) {
@@ -1210,40 +1789,168 @@ impl PeepholeRemoveDeadCode {
     ) -> Option<NodeId> {
         // Remove any useless children
         let mut c = n.get_first_child(compiler);
+        let verify_se = compiler.statement_side_effects.verify;
         while let Some(cur) = c {
             let next = cur.get_next(compiler); // save c.next, since 'c' may be removed
-            if !Self::is_unremovable_node(compiler, cur)
-                && !self.statement_may_have_side_effects(compiler, cur)
-            {
+            let cur_token = cur.get_token(compiler);
+            // Rust-only (performance divergence): inline common trivially side-effectful statement
+            // forms before calling the recursive `statement_trivially_has_side_effects` helper.
+            let trivial_se = match cur_token {
+                Token::EMPTY => false,
+                Token::VAR
+                | Token::LET
+                | Token::CONST
+                | Token::RETURN
+                | Token::THROW
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::FOR
+                | Token::WHILE
+                | Token::DO
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::WITH
+                | Token::DEBUGGER
+                | Token::EXPORT
+                | Token::LABEL => true,
+                Token::SWITCH => cur
+                    .get_second_child(compiler)
+                    .is_some_and(|sb| sb.is_switch_body(compiler)),
+                Token::EXPR_RESULT => match cur.get_first_child(compiler) {
+                    Some(e) => match e.get_token(compiler) {
+                        Token::ASSIGN => match e.get_first_child(compiler) {
+                            Some(lhs) => match lhs.get_token(compiler) {
+                                Token::NAME => true,
+                                Token::GETPROP => match lhs.get_first_child(compiler) {
+                                    Some(r) => match r.get_token(compiler) {
+                                        Token::THIS => true,
+                                        Token::NAME => {
+                                            r.string_payload(compiler).is_some_and(|s| {
+                                                match s.as_units().len() {
+                                                    3 => *s != "NaN",
+                                                    8 => *s != "Infinity",
+                                                    9 => *s != "undefined",
+                                                    _ => true,
+                                                }
+                                            })
+                                        }
+                                        _ => Self::expr_trivially_has_side_effects(compiler, e),
+                                    },
+                                    None => false,
+                                },
+                                _ => Self::expr_trivially_has_side_effects(compiler, e),
+                            },
+                            None => false,
+                        },
+                        Token::INC
+                        | Token::DEC
+                        | Token::DELPROP
+                        | Token::AWAIT
+                        | Token::YIELD
+                        | Token::THROW
+                        | Token::DYNAMIC_IMPORT => true,
+                        _ => Self::expr_trivially_has_side_effects(compiler, e),
+                    },
+                    None => false,
+                },
+                _ => Self::statement_trivially_has_side_effects(compiler, cur, cur_token),
+            };
+            let has_side_effects = if cur_token == Token::EMPTY {
+                false
+            } else if trivial_se {
+                if verify_se {
+                    assert!(
+                        self.may_have_side_effects(compiler, cur),
+                        "statement_trivially_has_side_effects disagreed with may_have_side_effects on {}",
+                        cur.to_string_tree(compiler)
+                    );
+                }
+                true
+            } else if Self::is_unremovable_node(compiler, cur, cur_token) {
+                true
+            } else {
+                self.statement_may_have_side_effects(compiler, cur)
+            };
+            if !has_side_effects {
                 // TODO(johnlenz): determine what this is actually removing. Candidates
                 //    include: EMPTY nodes, control structures without children
                 //    (removing infinite loops), empty try blocks.  What else?
                 cur.detach(compiler);
                 self.report_change_to_enclosing_scope(compiler, n);
                 self.mark_functions_deleted(compiler, cur);
-            } else if Self::is_exit(compiler, cur) {
+            } else if next.is_some()
+                && matches!(
+                    cur_token,
+                    Token::BREAK
+                        | Token::CONTINUE
+                        | Token::RETURN
+                        | Token::THROW
+                        | Token::SWITCH
+                        | Token::TRY
+                )
+                && Self::is_exit(compiler, cur)
+            {
                 self.remove_following_nodes(compiler, cur);
                 break;
-            } else {
+            } else if let Some(nx) = next
+                && match nx.get_token(compiler) {
+                    Token::IF => true,
+                    Token::EXPR_RESULT => nx.get_first_child(compiler).is_some_and(|e| {
+                        matches!(
+                            e.get_token(compiler),
+                            Token::HOOK | Token::AND | Token::OR | Token::COALESCE
+                        )
+                    }),
+                    _ => false,
+                }
+                && match cur_token {
+                    Token::EXPR_RESULT => cur.get_first_child(compiler).is_some_and(|e| {
+                        e.is_assign(compiler)
+                            && e.get_first_child(compiler)
+                                .is_some_and(|lhs| lhs.is_name(compiler))
+                    }),
+                    Token::VAR | Token::LET | Token::CONST => {
+                        cur.has_one_child(compiler)
+                            && cur
+                                .get_first_child(compiler)
+                                .is_some_and(|f| f.is_name(compiler) && f.has_children(compiler))
+                    }
+                    _ => false,
+                }
+            {
                 self.try_optimize_conditional_after_assign(compiler, cur);
             }
             c = next;
         }
 
-        if n.is_synthetic_block(compiler)
-            || n.is_script(compiler)
-            || n.get_parent(compiler).is_none()
-        {
+        // Rust-only (performance divergence): check `n.is_script` and `parent` token before
+        // querying `Prop::SYNTHETIC` or calling `NodeUtil::try_merge_block` (whose unnormalized
+        // path scans every child via `can_merge_block` even when `parent` is `FUNCTION`/`IF`/etc.).
+        if n.is_script(compiler) {
+            return Some(n);
+        }
+        let Some(parent) = n.get_parent(compiler) else {
+            return Some(n);
+        };
+        let parent_tok = parent.get_token(compiler);
+        let parent_is_stmt_block = matches!(
+            parent_tok,
+            Token::BLOCK | Token::SCRIPT | Token::MODULE_BODY
+        );
+        if !parent_is_stmt_block && parent_tok != Token::CLASS_MEMBERS {
+            return Some(n);
+        }
+        if n.is_synthetic_block(compiler) {
             return Some(n);
         }
 
         // Try to merge the block with its parent, or remove it if it is an empty class static block.
-        let parent = n.get_parent(compiler).unwrap();
         let is_ast_normalized = self.is_ast_normalized(compiler);
-        if NodeUtil::try_merge_block(compiler, n, is_ast_normalized) {
+        if parent_is_stmt_block && NodeUtil::try_merge_block(compiler, n, is_ast_normalized) {
             self.report_change_to_enclosing_scope(compiler, parent);
             return None;
-        } else if parent.is_class_members(compiler) && !n.has_children(compiler) {
+        } else if parent_tok == Token::CLASS_MEMBERS && !n.has_children(compiler) {
             n.detach(compiler);
             self.report_change_to_enclosing_scope(compiler, parent);
             return None;
@@ -1337,30 +2044,47 @@ impl PeepholeRemoveDeadCode {
             return self.may_have_side_effects(compiler, statement);
         }
         let resets = cache.resets;
+        let clean_change_stamp = cache.clean_change_stamp;
         let entry = cache.entries.get(statement);
         let kept = if entry != 0 {
             cache.clocks[(entry >> 1) as usize - 1]
         } else {
             (0, 0)
         };
-        if entry != 0
-            && SyntacticScopeCache::unchanged_since(compiler, statement, (kept.0, kept.1, resets))
-        {
-            let answer = entry & 1 != 0;
-            if compiler.statement_side_effects.verify {
-                let computed = self.may_have_side_effects(compiler, statement);
-                assert_eq!(
-                    computed,
-                    answer,
-                    "CLOSURE_RS_PEEPHOLE_FIXPOINT=verify: kept side-effect answer {answer} \
-                     (clock {} / {}), computed {computed}, statement {}",
-                    kept.0,
-                    kept.1,
-                    statement.to_string_tree(compiler)
-                );
+        // Rust-only (performance divergence): only reuse kept answers while zero AST edits are
+        // pending (`change_stamp == clean_change_stamp`), avoiding mid-traversal `record_changes()`
+        // drains that cost ~50x more than computing `may_have_side_effects` directly on the few
+        // non-trivial statements that reach here.
+        if entry != 0 && compiler.get_change_tracker().get_change_stamp() == clean_change_stamp {
+            let (_, cur_flag_round, cur_resets) = SyntacticScopeCache::change_clock(compiler);
+            let unchanged = cur_resets == resets
+                && if kept.1 == cur_flag_round {
+                    compiler
+                        .syntactic_scope_cache
+                        .recorded_subtree_stamp(statement)
+                        <= kept.0
+                } else {
+                    let (r, fr) =
+                        SyntacticScopeCache::cached_subtree_stamp_with_flags(compiler, statement);
+                    r <= kept.0 && fr <= kept.1
+                };
+            if unchanged {
+                let answer = entry & 1 != 0;
+                if compiler.statement_side_effects.verify {
+                    let computed = self.may_have_side_effects(compiler, statement);
+                    assert_eq!(
+                        computed,
+                        answer,
+                        "CLOSURE_RS_PEEPHOLE_FIXPOINT=verify: kept side-effect answer {answer} \
+                         (clock {} / {}), computed {computed}, statement {}",
+                        kept.0,
+                        kept.1,
+                        statement.to_string_tree(compiler)
+                    );
+                }
+                compiler.statement_side_effects.kept += 1;
+                return answer;
             }
-            compiler.statement_side_effects.kept += 1;
-            return answer;
         }
         compiler.statement_side_effects.computed += 1;
         // The clock is read before the answer is computed: an edit pending now (none can be in
@@ -1386,8 +2110,9 @@ impl PeepholeRemoveDeadCode {
     /// Some nodes that are unremovable don't have side effects so they aren't caught by
     /// mayHaveSideEffects
     // port: PeepholeRemoveDeadCode#isUnremovableNode
-    fn is_unremovable_node(ast: &Ast, n: NodeId) -> bool {
-        (n.is_block(ast) && n.is_synthetic_block(ast)) || n.is_script(ast)
+    #[inline]
+    fn is_unremovable_node(ast: &Ast, n: NodeId, token: Token) -> bool {
+        (token == Token::BLOCK && n.is_synthetic_block(ast)) || token == Token::SCRIPT
     }
 
     // TODO(johnlenz): Consider moving this to a separate peephole pass.
@@ -1420,12 +2145,14 @@ impl PeepholeRemoveDeadCode {
         // This is here simply to remove the cruft left behind goog.userAgent and
         // similar cases.
 
-        if !Self::is_simple_assignment(compiler, n) {
-            return;
-        }
+        // Rust-only (performance divergence): reject non-conditional `next` before inspecting
+        // `n` (`is_simple_assignment`), since most statements are not followed by an IF/HOOK/&&/||.
         let Some(conditional_root) = self.get_conditional_root(compiler, next) else {
             return;
         };
+        if !Self::is_simple_assignment(compiler, n) {
+            return;
+        }
         let lhs_assign = self.get_simple_assignment_name(compiler, n);
 
         let condition = self.get_conditional_statement_condition(compiler, next.unwrap());
@@ -1563,9 +2290,30 @@ impl PeepholeRemoveDeadCode {
         let mut then_body = cond.get_next(compiler).unwrap();
         let mut else_body = then_body.get_next(compiler);
 
+        // Rust-only (performance divergence): cheap check for a non-empty branch whose first
+        // statement trivially has side effects, and avoid checking `then_body` twice when
+        // `else_body` is absent.
+        let branch_has_side_effects = |compiler: &mut AbstractCompiler, branch: NodeId| {
+            let bt = branch.get_token(compiler);
+            if Self::statement_trivially_has_side_effects(compiler, branch, bt) {
+                return true;
+            }
+            if bt == Token::BLOCK
+                && let Some(first) = branch.get_first_child(compiler)
+                && Self::statement_trivially_has_side_effects(
+                    compiler,
+                    first,
+                    first.get_token(compiler),
+                )
+            {
+                return true;
+            }
+            self.may_have_side_effects(compiler, branch)
+        };
+
         // if (x) { .. } else { } --> if (x) { ... }
         if let Some(else_node) = else_body
-            && !self.may_have_side_effects(compiler, else_node)
+            && !branch_has_side_effects(compiler, else_node)
         {
             else_node.detach(compiler);
             self.report_change_to_enclosing_scope(compiler, n);
@@ -1573,22 +2321,22 @@ impl PeepholeRemoveDeadCode {
         }
 
         // if (x) { } else { ... } --> if (!x) { ... }
-        if !self.may_have_side_effects(compiler, then_body)
-            && let Some(else_node) = else_body
-        {
-            else_node.detach(compiler);
-            then_body.replace_with(compiler, else_node);
-            let not_cond = compiler.new_node(Token::NOT);
-            cond.replace_with(compiler, not_cond);
-            self.report_change_to_enclosing_scope(compiler, n);
-            not_cond.add_child_to_front(compiler, cond);
-            cond = not_cond;
-            then_body = cond.get_next(compiler).unwrap();
-            else_body = None;
-        }
-
-        // `if (x()) { }` or `if (x?.()) { }`
-        if !self.may_have_side_effects(compiler, then_body) && else_body.is_none() {
+        if let Some(else_node) = else_body {
+            if !branch_has_side_effects(compiler, then_body) {
+                else_node.detach(compiler);
+                then_body.replace_with(compiler, else_node);
+                let not_cond = compiler.new_node(Token::NOT);
+                cond.replace_with(compiler, not_cond);
+                self.report_change_to_enclosing_scope(compiler, n);
+                not_cond.add_child_to_front(compiler, cond);
+                cond = not_cond;
+                then_body = cond.get_next(compiler).unwrap();
+                else_body = None;
+                // `then_body` is now `else_node`, which already had side effects above, so the
+                // empty-`then_body` branch below cannot trigger.
+            }
+        } else if !branch_has_side_effects(compiler, then_body) {
+            // `if (x()) { }` or `if (x?.()) { }`
             if self.may_have_side_effects(compiler, cond) {
                 // `x()` or `x?.()` has side effects, just leave the condition on its own.
                 cond.detach(compiler);
@@ -1716,7 +2464,11 @@ impl PeepholeRemoveDeadCode {
 
     /// Removes FORs that always evaluate to false.
     // port: PeepholeRemoveDeadCode#tryFoldFor
-    pub fn try_fold_for(&self, compiler: &mut AbstractCompiler, mut n: NodeId) -> Option<NodeId> {
+    pub fn try_fold_for(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        mut n: NodeId,
+    ) -> Option<NodeId> {
         check_argument!(n.is_vanilla_for(compiler));
 
         let init = n.get_first_child(compiler).unwrap();
