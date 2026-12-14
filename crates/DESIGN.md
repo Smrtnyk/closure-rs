@@ -2411,3 +2411,41 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   removable/pinning tables (`CLOSURE_RS_RUC_DENSE_PROPS=off`), SIMPLE-mode polyfill witness
   summaries (`CLOSURE_RS_RUC_POLYFILL_SUMMARY=off`), epoch-based summary stamp sync, and fixed
   `&JsString` `LeafSimScratch::prop_cache`.
+- `cli/{abstract_command_line_runner,java_io}.rs`,
+  `jscomp/{compiler,code_printer,source_map,pure_function_identifier,optimize_calls,inline_functions,function_injector,inline_simple_methods,global_namespace,normalize,function_vars,coalesce_variable_names,flow_sensitive_inline_variables,dead_assignments_elimination,node_util,coding_conventions}.rs`,
+  `rhino/{js_string,node,node/snapshot,qualified_name}.rs`,
+  `sourcemap/{source_map_generator_v3,util}.rs`:
+  parallelized chunk codegen narrowing, sourcemap/name-map emission, and PFI def-population with
+  dense reverse-call graphs; `interned_pool_id` bitsets (`OptimizeCalls`/`InlineSimpleMethods`/
+  `InlineFunctions`/`GlobalNamespace`), shared `Normalize` global-const caching and zero-alloc
+  `FunctionVars` capture walks, incremental `NodeId::get_qualified_name` hashing, and
+  `root_chars`-scaled extern-walk worker caps to cut peak RSS.
+- `jstype/{arrow_type,function_type,js_type_registry,js_type_registry/snapshot,object_type,property,property_map,subtype_checker}.rs`,
+  `jscomp/{type_inference,type_inference_pass,linked_flow_scope,typed_scope,typed_scope_creator,typed_scope_creator/typed_externs,type_check,infer_js_doc_info,check_access_controls}.rs`,
+  `jscomp/serialization/{color_pool,convert_types_to_colors,js_type_reconserializer,serialize_types_to_pointers}.rs`:
+  structured acyclic function inference (`CLOSURE_RS_ACYCLIC_INFERENCE=off|verify`), compact
+  small-map COW `LinkedFlowScope` and qualified-property Bloom guards, `LookupMap` single-probe var
+  tracking and compact `ReservedNames` in `TypedScopeCreator`, zero-alloc `TypeCheck` call/property/
+  arity fast paths and `SubtypeChecker` primitive/variance shortcuts, and lazy `runtime_libs`
+  colors + filtered own-property sorting + parallel LPT `SerializeTypesToPointers` scanning.
+- `jscomp/{inline_object_literals,inline_variables,infer_consts,reference_collector,syntactic_scope_cache,syntactic_scope_creator,scope}.rs`,
+  `jscomp/reference_collector/{clean_subtree,function_body,leaf_screen}.rs`:
+  per-scope active-candidate screening (`CLOSURE_RS_IOL_SCOPED_SKIP=off|verify`) and parallel
+  global-hoisted reachability in `InlineObjectLiterals`, flag-sensitive selective eviction +
+  lvalue-bit clean-skip bypass + direct-mapped `KeptVarMeta` + replay delegation skips in
+  `InlineVariables`/`ReferenceCollector`, nested-block parallel VRC/`InferConsts` + extern-redeclared
+  global summaries, fused `SyntacticScopeCache::record_changes` + compact ~1.25× column growth + 4B
+  `NodeFlagStamp`, and fast-scan `SyntacticScopeCreator` + 2-bit Bloom / enlarged
+  `ScopeLookupCache`.
+- `jscomp/{peephole_optimizations_pass,peephole_minimize_conditions,peephole_remove_dead_code,peephole_collect_property_assignments}.rs`:
+  zero-drain `FixpointRun::holds` with O(1) current-round bypass, `MARK_DEEP` nested-function
+  sealing, inline clean-child/leaf skipping in `PeepWalker`, dynamic chunked parallel prescreening
+  with `MinimizedCondition`/exact-exit/conditional-after-assign predicates, zero-drain
+  `StatementSideEffects`/`comma_cache` + fast `try_optimize_block` in `PeepholeRemoveDeadCode`, and
+  O(1) `PRECEDENCE_TABLE` + unoptimized fast paths in `PeepholeMinimizeConditions`.
+- `jscomp/{remove_unused_code,remove_unused_code/parallel_leaf,gather_getter_and_setter_properties}.rs`:
+  bounded flat-CSR property-gated `StagedSummary` replays (`CLOSURE_RS_RUC_STAGED=off|verify`) with
+  unified O(1) `prop_waiters` and O(K) zero-hash `DeferredFn` checking, ADVANCED polyfill witnesses
+  + non-exported class `LeafRecorder` support, persistent per-worker `LeafSimScratch`
+  (`run_scoped_with_state`) with merged Bloom-guarded `LocalScope` + empty block-scope elision, and
+  length-screened/monomorphized `GatherGetterAndSetterProperties::walk_nonleaf_inner`.
