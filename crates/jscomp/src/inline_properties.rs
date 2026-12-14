@@ -33,9 +33,36 @@ use crate::{
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
-    check_not_null, check_state, ir::IR, js_string::JsString, node::Ast, node::NodeId,
+    check_not_null, check_state, ir::IR, js_string::JsString, node::Ast, node::NodeId, token::Token,
 };
 use std::sync::Arc;
+
+const IP_BLOOM64K_WORDS: usize = 1024;
+
+#[inline]
+fn ip_bloom64k_hashes(s: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    let h2 = h1.rotate_right(17).wrapping_mul(0x85eb_ca6b);
+    (
+        ((h1 >> 22) & 1023) as usize,
+        1u64 << ((h1 >> 16) & 63),
+        ((h2 >> 22) & 1023) as usize,
+        1u64 << ((h2 >> 16) & 63),
+    )
+}
+
+#[inline]
+fn ip_bloom64k_insert(bloom: &mut [u64; IP_BLOOM64K_WORDS], s: &JsString) {
+    let (w1, b1, w2, b2) = ip_bloom64k_hashes(s);
+    bloom[w1] |= b1;
+    bloom[w2] |= b2;
+}
+
+#[inline]
+fn ip_bloom64k_contains(bloom: &[u64; IP_BLOOM64K_WORDS], s: &JsString) -> bool {
+    let (w1, b1, w2, b2) = ip_bloom64k_hashes(s);
+    (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
+}
 
 /// InlineProperties attempts to find references to properties that are known to be constants and
 /// inline the known value.
@@ -51,6 +78,8 @@ pub struct InlineProperties {
     /// Rust-only (performance divergence): shared interned extern property set probed directly
     /// instead of cloning ~10K `String -> JsString` entries into `props` on every run.
     extern_props: Arc<IndexSet<JsString>>,
+    /// Rust-only (performance divergence): cached 64K-bit 2-hash Bloom filter for `extern_props`.
+    extern_props_bloom: Option<Arc<[u64; IP_BLOOM64K_WORDS]>>,
     // Java: Map<String, PropertyInfo> with the shared INVALIDATED instance; `None` here is
     // INVALIDATED (the only PropertyInfo whose color and value are null).
     props: LookupMap<JsString, Option<PropertyInfo>>,
@@ -71,6 +100,7 @@ impl InlineProperties {
         let mut this = Self {
             registry: compiler.get_color_registry().clone(),
             extern_props,
+            extern_props_bloom: None,
             props: LookupMap::default(),
             candidate_count: 0,
         };
@@ -163,6 +193,8 @@ static GATHER_CACHE_MODE: std::sync::LazyLock<GatherCacheMode> = std::sync::Lazy
 #[derive(Default)]
 pub(crate) struct InlinePropertiesCache {
     units: LookupMap<NodeId, Arc<GatherLog>>,
+    extern_props: Option<Arc<IndexSet<JsString>>>,
+    extern_props_bloom: Option<Arc<[u64; IP_BLOOM64K_WORDS]>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -364,6 +396,27 @@ impl CompilerPass for InlineProperties {
         let mode = *DIRECT_REPLACE_MODE;
         let cache_mode = *GATHER_CACHE_MODE;
         let fast_mode = quick_pass_fast_mode();
+        let bloom = {
+            let same_externs = compiler
+                .inline_properties_cache
+                .extern_props
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, &self.extern_props));
+            if same_externs && let Some(b) = &compiler.inline_properties_cache.extern_props_bloom {
+                Arc::clone(b)
+            } else {
+                let mut words = [0u64; IP_BLOOM64K_WORDS];
+                for p in self.extern_props.iter() {
+                    ip_bloom64k_insert(&mut words, p);
+                }
+                let arc = Arc::new(words);
+                compiler.inline_properties_cache.extern_props =
+                    Some(Arc::clone(&self.extern_props));
+                compiler.inline_properties_cache.extern_props_bloom = Some(Arc::clone(&arc));
+                arc
+            }
+        };
+        self.extern_props_bloom = Some(Arc::clone(&bloom));
         // The log keeps no JSType reads: with a registry, `inConstructor` reads them.
         let cache = (mode != DirectReplaceMode::Off
             && cache_mode != GatherCacheMode::Off
@@ -391,12 +444,19 @@ impl CompilerPass for InlineProperties {
             verify: cache_mode == GatherCacheMode::Verify || fast_mode == QuickPassFastMode::Verify,
         };
         NodeTraversal::traverse(compiler, root, &mut gather);
-        if gather.cache.take().is_some() {
+        let get_props = gather.get_props.take();
+        let fresh_units = gather
+            .cache
+            .take()
+            .map(|_| std::mem::take(&mut gather.fresh));
+        drop(gather);
+        if let Some(units) = fresh_units {
             compiler.inline_properties_cache = InlinePropertiesCache {
-                units: std::mem::take(&mut gather.fresh),
+                units,
+                extern_props: Some(Arc::clone(&self.extern_props)),
+                extern_props_bloom: Some(bloom),
             };
         }
-        let get_props = gather.get_props.take();
         if fast_mode == QuickPassFastMode::Verify {
             let extern_set = compiler.get_extern_properties().unwrap();
             assert_eq!(
@@ -740,68 +800,107 @@ impl GatherCandidates<'_> {
         // `invalidatingPropRef` (`update` makes Java's map update of both).
         let definition: Definition;
         let prop_name: JsString;
-        if n.is_get_prop(t) {
-            if let Some(get_props) = &mut self.get_props {
-                get_props.push(n);
+        match n.get_token(t) {
+            Token::GETPROP => {
+                if let Some(get_props) = &mut self.get_props {
+                    get_props.push(n);
+                }
+                let parent = parent.unwrap();
+                match parent.get_token(t) {
+                    Token::ASSIGN => {
+                        prop_name = n.get_string(t);
+                        definition = self.maybe_record_candidate_getprop_definition(t, n, parent);
+                    }
+                    Token::DELPROP => {
+                        // Deletes invalidate
+                        prop_name = n.get_string(t);
+                        definition = None;
+                    }
+                    Token::INC
+                    | Token::DEC
+                    | Token::FOR_IN
+                    | Token::FOR_OF
+                    | Token::FOR_AWAIT_OF
+                    | Token::ARRAY_PATTERN
+                    | Token::OBJECT_PATTERN
+                    | Token::ITER_REST
+                    | Token::OBJECT_REST
+                    | Token::DEFAULT_VALUE
+                    | Token::STRING_KEY
+                    | Token::COMPUTED_PROP
+                    | Token::ASSIGN_BITOR
+                    | Token::ASSIGN_BITXOR
+                    | Token::ASSIGN_BITAND
+                    | Token::ASSIGN_LSH
+                    | Token::ASSIGN_RSH
+                    | Token::ASSIGN_URSH
+                    | Token::ASSIGN_ADD
+                    | Token::ASSIGN_SUB
+                    | Token::ASSIGN_MUL
+                    | Token::ASSIGN_DIV
+                    | Token::ASSIGN_MOD
+                    | Token::ASSIGN_EXPONENT
+                    | Token::ASSIGN_OR
+                    | Token::ASSIGN_AND
+                    | Token::ASSIGN_COALESCE
+                        if NodeUtil::is_l_value(t, n) =>
+                    {
+                        // Other LValue references invalidate
+                        // e.g. in an enhanced for loop or a destructuring statement
+                        prop_name = n.get_string(t);
+                        definition = None;
+                    }
+                    _ => {
+                        // A property read doesn't invalidate
+                        return;
+                    }
+                }
             }
-            let parent = parent.unwrap();
-            if parent.is_assign(t) {
+            Token::STRING_KEY => {
+                if n.get_parent(t).unwrap().is_object_pattern(t) {
+                    return;
+                }
                 prop_name = n.get_string(t);
-                definition = self.maybe_record_candidate_getprop_definition(t, n, parent);
-            } else if NodeUtil::is_l_value(t, n) {
-                // Other LValue references invalidate
-                // e.g. in an enhanced for loop or a destructuring statement
+                // Note that string keys in destructuring patterns are fine, since they just access
+                // the prop.
+                definition = None;
+            }
+            Token::GETTER_DEF | Token::SETTER_DEF | Token::MEMBER_FUNCTION_DEF => {
                 prop_name = n.get_string(t);
                 definition = None;
-            } else if parent.is_del_prop(t) {
-                // Deletes invalidate
+            }
+            Token::MEMBER_FIELD_DEF => {
                 prop_name = n.get_string(t);
-                definition = None;
-            } else {
-                // A property read doesn't invalidate
-                return;
+                if n.has_children(t) {
+                    // class field with initialization
+                    definition = self.maybe_record_candidate_class_field_definition(t, n);
+                } else {
+                    // class field with no initialization
+                    definition = None;
+                }
             }
-        } else if (n.is_string_key(t) && !n.get_parent(t).unwrap().is_object_pattern(t))
-            || n.is_getter_def(t)
-            || n.is_setter_def(t)
-            || n.is_member_function_def(t)
-        {
-            prop_name = n.get_string(t);
-            // For now, any object literal key invalidates
-            // TODO(johnlenz): support prototype properties like:
-            //   foo.prototype = { a: 1, b: 2 };
-            // TODO(johnlenz): Object.create(), Object.createProperty
-            // and getter/setter defs and member functions also invalidate
-            // since we do not inline functions in this pass
-            // Note that string keys in destructuring patterns are fine, since they just access the
-            // prop
-            definition = None;
-        } else if n.is_member_field_def(t) {
-            prop_name = n.get_string(t);
-            if n.has_children(t) {
-                // class field with initialization
-                definition = self.maybe_record_candidate_class_field_definition(t, n);
-            } else {
-                // class field with no initialization
-                definition = None;
-            }
-        } else if n.is_call(t)
-            && {
+            Token::CALL => {
+                if !n.has_more_than_one_child(t) {
+                    return;
+                }
+                let second = n.get_second_child(t).unwrap();
+                if !second.is_string_lit(t) {
+                    return;
+                }
                 let compiler = t.get_compiler();
-                compiler
+                if !compiler
                     .get_coding_convention()
                     .is_property_rename_function(compiler, n.get_first_child(compiler).unwrap())
+                {
+                    return;
+                }
+                // JSCompiler_renameProperty('foo', obj) and goog.reflect.objectProperty name `foo`
+                // for reflective access, so `foo` may be written without a GETPROP, e.g. by
+                // `obj[JSCompiler_renameProperty('foo', obj)] = value`.
+                prop_name = second.get_string(t);
+                definition = None;
             }
-            && n.has_more_than_one_child(t)
-            && n.get_second_child(t).unwrap().is_string_lit(t)
-        {
-            // JSCompiler_renameProperty('foo', obj) and goog.reflect.objectProperty name `foo` for
-            // reflective access, so `foo` may be written without a GETPROP, e.g. by
-            // `obj[JSCompiler_renameProperty('foo', obj)] = value`.
-            prop_name = n.get_second_child(t).unwrap().get_string(t);
-            definition = None;
-        } else {
-            return;
+            _ => return,
         }
 
         // checkNotNull(propName): a JsString is never null.
@@ -810,11 +909,20 @@ impl GatherCandidates<'_> {
 }
 
 impl InlineProperties {
+    #[inline]
+    fn is_extern_prop(&self, prop_name: &JsString) -> bool {
+        let may_hit = match &self.extern_props_bloom {
+            Some(b) => ip_bloom64k_contains(b, prop_name),
+            None => true,
+        };
+        may_hit && self.extern_props.contains(prop_name)
+    }
+
     /// Rust-only: Java's update of the candidate map for one visited node: a definition is stored
     /// when its name is not in the map yet (`maybeStoreCandidateValue` returning true); otherwise
     /// the name is invalidated (`invalidateProperty`).
     fn apply_update_owned(&mut self, prop_name: JsString, definition: Definition) {
-        if self.extern_props.contains(&prop_name) {
+        if self.is_extern_prop(&prop_name) {
             return;
         }
         if let Some(slot) = self.props.get_mut(&prop_name) {
@@ -835,7 +943,7 @@ impl InlineProperties {
 
     /// Zero-clone replay variant used when replaying cached `GatherLog` updates.
     fn apply_update_ref(&mut self, prop_name: &JsString, definition: Option<&(Color, NodeId)>) {
-        if self.extern_props.contains(prop_name) {
+        if self.is_extern_prop(prop_name) {
             return;
         }
         if let Some(slot) = self.props.get_mut(prop_name) {

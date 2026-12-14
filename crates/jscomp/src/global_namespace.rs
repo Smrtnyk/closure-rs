@@ -284,18 +284,37 @@ struct ShadowScanSpec<'a> {
 
 impl ShadowScanSpec<'_> {
     #[inline]
+    fn contains_name(&self, s: &JsString) -> bool {
+        self.names.contains(s)
+    }
+
+    #[inline]
+    fn matches_name<'a>(&self, ast: &'a Ast, n: NodeId, shadowed: &[&'a JsString]) -> bool {
+        let s = n.get_string_ref(ast);
+        if self.check_goog && s == "goog" {
+            return true;
+        }
+        if !self.names.contains(s) {
+            return false;
+        }
+        shadowed.is_empty() || !shadowed.contains(&s)
+    }
+
+    #[inline]
     fn matches_node<'a>(&self, ast: &'a Ast, n: NodeId, shadowed: &[&'a JsString]) -> bool {
-        match n.get_token(ast) {
-            Token::NAME => {
-                let s = n.get_string_ref(ast);
-                if self.check_goog && s == "goog" {
-                    return true;
-                }
-                if !self.names.contains(s) {
-                    return false;
-                }
-                shadowed.is_empty() || !shadowed.contains(&s)
-            }
+        self.matches_node_with_token(ast, n, n.get_token(ast), shadowed)
+    }
+
+    #[inline]
+    fn matches_node_with_token<'a>(
+        &self,
+        ast: &'a Ast,
+        n: NodeId,
+        tok: Token,
+        shadowed: &[&'a JsString],
+    ) -> bool {
+        match tok {
+            Token::NAME => self.matches_name(ast, n, shadowed),
             Token::GETPROP | Token::OPTCHAIN_GETPROP => {
                 if !self.unfiltered_extras
                     && (self.ignore_shadowed_has_own_prop || shadowed.is_empty())
@@ -303,6 +322,10 @@ impl ShadowScanSpec<'_> {
                     return false;
                 }
                 let s = n.get_string_ref(ast);
+                let first = s.as_units().first().copied();
+                if first != Some(b'h' as u16) && first != Some(b'p' as u16) {
+                    return false;
+                }
                 if s != "hasOwnProperty" && s != "propertyIsEnumerable" {
                     return false;
                 }
@@ -325,7 +348,9 @@ impl ShadowScanSpec<'_> {
             }
             Token::MODULE_BODY if self.check_modules => true,
             Token::BLOCK
-                if self.check_modules && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
+                if self.check_modules
+                    && self.check_goog
+                    && NodeUtil::is_bundled_goog_module_scope_root(ast, n) =>
             {
                 true
             }
@@ -413,7 +438,7 @@ fn push_function_param_shadows<'a>(
             if !s.is_empty()
                 && s != "exports"
                 && s != "goog"
-                && spec.names.contains(s)
+                && spec.contains_name(s)
                 && !shadowed.contains(&s)
             {
                 shadowed.push(s);
@@ -433,6 +458,7 @@ fn scan_param_list_non_plain<'a>(
     shadowed: &mut Vec<&'a JsString>,
     out: &mut Vec<NodeId>,
     spec: &ShadowScanSpec<'_>,
+    depth: u32,
 ) {
     let mut param = param_list.get_first_child(ast);
     while let Some(p) = param {
@@ -441,10 +467,10 @@ fn scan_param_list_non_plain<'a>(
             Token::DEFAULT_VALUE => {
                 if let Some(target) = p.get_first_child(ast) {
                     if !target.is_name(ast) {
-                        scan_subtree_shadowed(ast, target, shadowed, out, spec);
+                        scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, depth);
                     }
                     if let Some(default_expr) = target.get_next(ast) {
-                        scan_subtree_shadowed(ast, default_expr, shadowed, out, spec);
+                        scan_subtree_shadowed_rec(ast, default_expr, shadowed, out, spec, depth);
                     }
                 }
             }
@@ -452,11 +478,11 @@ fn scan_param_list_non_plain<'a>(
                 if let Some(target) = p.get_first_child(ast)
                     && !target.is_name(ast)
                 {
-                    scan_subtree_shadowed(ast, target, shadowed, out, spec);
+                    scan_subtree_shadowed_rec(ast, target, shadowed, out, spec, depth);
                 }
             }
             _ => {
-                scan_subtree_shadowed(ast, p, shadowed, out, spec);
+                scan_subtree_shadowed_rec(ast, p, shadowed, out, spec, depth);
             }
         }
         param = p.get_next(ast);
@@ -468,7 +494,109 @@ enum ScanFrame {
     PopShadow(usize),
 }
 
+const GN_REC_MAX_DEPTH: u32 = 512;
+
+/// Rust-only (performance divergence): direct recursive shadow-aware scanner (eliminates heap
+/// `ScanFrame` push/pop traffic on the hot path), falling back to an explicit stack only if AST
+/// nesting exceeds `GN_REC_MAX_DEPTH`.
 fn scan_subtree_shadowed<'a>(
+    ast: &'a Ast,
+    start: NodeId,
+    shadowed: &mut Vec<&'a JsString>,
+    out: &mut Vec<NodeId>,
+    spec: &ShadowScanSpec<'_>,
+) {
+    scan_subtree_shadowed_rec(ast, start, shadowed, out, spec, 0);
+}
+
+fn scan_subtree_shadowed_rec<'a>(
+    ast: &'a Ast,
+    n: NodeId,
+    shadowed: &mut Vec<&'a JsString>,
+    out: &mut Vec<NodeId>,
+    spec: &ShadowScanSpec<'_>,
+    depth: u32,
+) {
+    if depth >= GN_REC_MAX_DEPTH {
+        scan_subtree_shadowed_iter(ast, n, shadowed, out, spec);
+        return;
+    }
+    let tok = n.get_token(ast);
+    match tok {
+        Token::NUMBER
+        | Token::STRINGLIT
+        | Token::THIS
+        | Token::TRUE
+        | Token::FALSE
+        | Token::NULL
+        | Token::EMPTY
+        | Token::REGEXP
+        | Token::TEMPLATELIT_STRING
+        | Token::BIGINT
+        | Token::BREAK
+        | Token::CONTINUE
+        | Token::DEBUGGER => return,
+        Token::NAME => {
+            if !spec.all_names_shadowed(shadowed) && spec.matches_name(ast, n, shadowed) {
+                out.push(n);
+            }
+            if let Some(c) = n.get_first_child(ast) {
+                let mut child = Some(c);
+                while let Some(ch) = child {
+                    scan_subtree_shadowed_rec(ast, ch, shadowed, out, spec, depth + 1);
+                    child = ch.get_next(ast);
+                }
+            }
+            return;
+        }
+        Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+            if spec.matches_node_with_token(ast, n, tok, shadowed) {
+                out.push(n);
+            }
+            if let Some(c) = n.get_first_child(ast) {
+                scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, depth + 1);
+            }
+            return;
+        }
+        Token::FUNCTION => {
+            if let Some(name_node) = n.get_first_child(ast) {
+                if spec.matches_node(ast, name_node, shadowed) {
+                    out.push(name_node);
+                }
+                if let Some(param_list) = name_node.get_next(ast)
+                    && let Some(body) = param_list.get_next(ast)
+                {
+                    scan_param_list_non_plain(ast, param_list, shadowed, out, spec, depth + 1);
+                    let prev_len = shadowed.len();
+                    let pushed = push_function_param_shadows(ast, param_list, body, spec, shadowed);
+                    if !spec.can_skip_body_when_shadowed(shadowed) {
+                        scan_subtree_shadowed_rec(ast, body, shadowed, out, spec, depth + 1);
+                    }
+                    if pushed > 0 {
+                        shadowed.truncate(prev_len);
+                    }
+                    return;
+                }
+            }
+        }
+        _ => {
+            if !spec.all_names_shadowed(shadowed)
+                && spec.matches_node_with_token(ast, n, tok, shadowed)
+            {
+                out.push(n);
+            }
+        }
+    }
+
+    let mut child = n.get_first_child(ast);
+    while let Some(c) = child {
+        scan_subtree_shadowed_rec(ast, c, shadowed, out, spec, depth + 1);
+        child = c.get_next(ast);
+    }
+}
+
+#[cold]
+fn scan_subtree_shadowed_iter<'a>(
     ast: &'a Ast,
     start: NodeId,
     shadowed: &mut Vec<&'a JsString>,
@@ -494,7 +622,7 @@ fn scan_subtree_shadowed<'a>(
             if let Some(param_list) = name_node.get_next(ast)
                 && let Some(body) = param_list.get_next(ast)
             {
-                scan_param_list_non_plain(ast, param_list, shadowed, out, spec);
+                scan_param_list_non_plain(ast, param_list, shadowed, out, spec, GN_REC_MAX_DEPTH);
                 let prev_len = shadowed.len();
                 let pushed = push_function_param_shadows(ast, param_list, body, spec, shadowed);
                 if spec.can_skip_body_when_shadowed(shadowed) {
@@ -510,14 +638,12 @@ fn scan_subtree_shadowed<'a>(
         }
 
         if spec.all_names_shadowed(shadowed) {
-            // All watched roots are shadowed and neither `goog` nor module boundaries are active;
-            // only `hasOwnProperty`/`propertyIsEnumerable` calls on watched roots can still match.
             if matches!(tok, Token::GETPROP | Token::OPTCHAIN_GETPROP)
-                && spec.matches_node(ast, n, shadowed)
+                && spec.matches_node_with_token(ast, n, tok, shadowed)
             {
                 out.push(n);
             }
-        } else if spec.matches_node(ast, n, shadowed) {
+        } else if spec.matches_node_with_token(ast, n, tok, shadowed) {
             out.push(n);
         }
 
@@ -598,7 +724,7 @@ fn push_scan_siblings_shadowed<'a>(
                 if spec.matches_node(ast, name_node, cur_shadow) {
                     direct_hits.push(name_node);
                 }
-                scan_param_list_non_plain(ast, param_list, cur_shadow, direct_hits, spec);
+                scan_param_list_non_plain(ast, param_list, cur_shadow, direct_hits, spec, 0);
                 let prev_len = cur_shadow.len();
                 push_function_param_shadows(ast, param_list, body, spec, cur_shadow);
                 if !spec.can_skip_body_when_shadowed(cur_shadow) {
@@ -868,7 +994,10 @@ impl WatchedRootsFilter {
                 ignore_shadowed_has_own_prop,
                 saw_provide: None,
             };
-            if root_chars >= GN_PARALLEL_MIN_CHARS {
+            if root_chars >= GN_PARALLEL_MIN_CHARS
+                && parallel_parse::parallel_thread_count_for_chars(1024, 4, root_chars, 500_000, 8)
+                    >= 2
+            {
                 let mut cur_shadow: Vec<&JsString> = Vec::new();
                 let mut shadow_pool: Vec<&JsString> = Vec::new();
                 let mut work_units: Vec<ScanUnit> = Vec::new();
@@ -1404,7 +1533,11 @@ impl GlobalNamespace {
             }
             child = s.get_next(compiler);
         }
-        if traversed_chars < GN_PARALLEL_MIN_CHARS || traversed_scripts.is_empty() {
+        if traversed_chars < GN_PARALLEL_MIN_CHARS
+            || traversed_scripts.is_empty()
+            || parallel_parse::parallel_thread_count_for_chars(1024, 4, traversed_chars, 500_000, 8)
+                < 2
+        {
             return (None, None);
         }
 

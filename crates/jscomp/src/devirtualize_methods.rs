@@ -18,10 +18,17 @@
 
 use crate::{
     abstract_compiler::AbstractCompiler,
+    coding_convention::CodingConvention,
     js_chunk::JSChunk,
+    js_chunk_graph::JSChunkGraph,
     node_util::NodeUtil,
     optimize_calls::{CallGraphCompilerPass, ReferenceMap},
+    parallel_parse::{
+        ParallelAnalysisMode, parallel_thread_count, parallel_thread_count_for_chars,
+        root_source_chars, run_scoped_indexed,
+    },
 };
+use closure_rhino::fast_hash::{LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_state,
     ir::IR,
@@ -29,6 +36,94 @@ use closure_rhino::{
     node::{Ast, NodeId, Prop},
     token::Token,
 };
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DevirtParallelMode {
+    Off,
+    On,
+    Verify,
+}
+
+/// `CLOSURE_RS_DEVIRTUALIZE_PARALLEL=off` runs serial Java-order eligibility screening;
+/// `=verify` runs parallel read-only screening and cross-checks every property against serial
+/// screening before mutating the AST.
+static DEVIRT_PARALLEL_MODE: LazyLock<DevirtParallelMode> =
+    LazyLock::new(
+        || match std::env::var("CLOSURE_RS_DEVIRTUALIZE_PARALLEL").as_deref() {
+            Ok("off") => DevirtParallelMode::Off,
+            Ok("verify") => DevirtParallelMode::Verify,
+            _ => DevirtParallelMode::On,
+        },
+    );
+
+/// Rust-only (performance divergence): read-only environment shared across worker threads while
+/// screening `DevirtualizeMethods` candidate properties.
+struct DevirtScreenEnv<'a> {
+    ast: &'a Ast,
+    coding_convention: &'a dyn CodingConvention,
+    ctor_or_interface_globals: &'a LookupSet<JsString>,
+    chunk_graph: Option<&'a JSChunkGraph>,
+    script_chunks: &'a LookupMap<NodeId, Option<JSChunk>>,
+    all_scripts_same_some_chunk: bool,
+    all_scripts_have_chunk: bool,
+    universal_dep_chunk: Option<&'a JSChunk>,
+    use_typed_eq: bool,
+}
+
+struct DevirtCandidate {
+    prop_idx: usize,
+    canonical_definition_site: NodeId,
+    call_sites: Vec<NodeId>,
+}
+
+/// Rust-only (performance divergence): single-pass replacement for the 3 separate AST walks in
+/// `is_eligible_definition_function` (`super`, `#private` names, and own `arguments`).
+fn function_has_disqualifying_body(ast: &Ast, definition_function: NodeId) -> bool {
+    fn walk(ast: &Ast, node: NodeId, check_arguments: bool) -> bool {
+        let tok = node.get_token(ast);
+        match tok {
+            Token::SUPER => return true,
+            Token::NAME => {
+                if check_arguments && node.get_string_ref(ast) == "arguments" {
+                    return true;
+                }
+                if !node.has_children(ast) {
+                    return false;
+                }
+            }
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::THIS
+            | Token::EMPTY
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return false,
+            _ => {
+                if node.is_private_identifier(ast) {
+                    return true;
+                }
+            }
+        }
+        let next_check_args =
+            check_arguments && !(tok == Token::FUNCTION && !node.is_arrow_function(ast));
+        let mut child = node.get_first_child(ast);
+        while let Some(c) = child {
+            if walk(ast, c, next_check_args) {
+                return true;
+            }
+            child = c.get_next(ast);
+        }
+        false
+    }
+    let params = NodeUtil::get_function_parameters(ast, definition_function);
+    let body = NodeUtil::get_function_body(ast, definition_function);
+    walk(ast, params, true) || walk(ast, body, true)
+}
 
 /// Rewrites prototype and static methods as global, free functions that take the receiver as
 /// their first argument.
@@ -462,19 +557,17 @@ impl DevirtualizeMethods {
     /// Given a set of method definitions, verify they are the same.
     // port: DevirtualizeMethods#allDefinitionsEquivalent
     fn all_definitions_equivalent(compiler: &AbstractCompiler, definitions: &[NodeId]) -> bool {
-        if definitions.is_empty() {
+        let Some((&definition, rest)) = definitions.split_first() else {
             return true;
-        }
-
-        let definition = definitions[0];
+        };
         check_argument!(
             definition.is_function(compiler),
             "%s",
             definition.to_string(compiler)
         );
 
-        definitions
-            .iter()
+        // Rust-only (performance divergence): skip comparing `definitions[0]` against itself.
+        rest.iter()
             .all(|&d| compiler.are_nodes_equal_for_inlining(d, definition))
     }
 
@@ -697,6 +790,225 @@ impl DevirtualizeMethods {
 
         true
     }
+    /// Rust-only (performance divergence): read-only `&Ast` eligibility check for one property
+    /// entry, matching `process_reference_list` while avoiding `IndexMap` allocations, redundant
+    /// self-equality checks, triple body walks, and repeated `chunk_for_node` walks.
+    fn screen_reference_list_readonly(
+        env: &DevirtScreenEnv<'_>,
+        name: &JsString,
+        sites: &[NodeId],
+        def_sites: &mut Vec<NodeId>,
+        functions: &mut Vec<NodeId>,
+        call_sites: &mut Vec<NodeId>,
+    ) -> Option<(NodeId, Vec<NodeId>)> {
+        let ast = env.ast;
+        if sites.len() < 2 {
+            return None;
+        }
+        // Quick check before allocating/scanning definition functions: exported names are never
+        // eligible definition sites (every site in `prop_references` that produces a definition
+        // function has a supported token).
+        if env.coding_convention.is_exported(name, /* local= */ false) {
+            return None;
+        }
+
+        def_sites.clear();
+        functions.clear();
+        call_sites.clear();
+        for &site in sites {
+            let before = functions.len();
+            ReferenceMap::push_definition_function_nodes_for_ast(ast, site, functions);
+            if functions.len() > before {
+                def_sites.push(site);
+            } else {
+                call_sites.push(site);
+            }
+        }
+        if def_sites.is_empty() || call_sites.is_empty() {
+            return None;
+        }
+
+        let canonical_definition_site = def_sites[0];
+
+        // 1. Eligible definition sites
+        for &s in def_sites.iter() {
+            if !Self::is_eligible_definition_site_readonly(env, s) {
+                return None;
+            }
+        }
+
+        // 2. Eligible definition functions
+        for &f in functions.iter() {
+            if !Self::is_eligible_definition_function_fast(ast, f) {
+                return None;
+            }
+        }
+
+        // 3. Eligible call sites (precompute `definition_chunk` once outside the loop)
+        let mut def_chunk_cached: Option<Option<JSChunk>> = None;
+        for &c in call_sites.iter() {
+            let invocation = c.get_parent(ast).unwrap();
+            if !NodeUtil::is_invocation_target(ast, c) || !invocation.is_call(ast) {
+                return None;
+            }
+            if env.all_scripts_same_some_chunk {
+                continue;
+            }
+            let def_chunk = def_chunk_cached.get_or_insert_with(|| {
+                let script =
+                    NodeUtil::get_enclosing_script(ast, canonical_definition_site).unwrap();
+                env.script_chunks.get(&script).cloned().flatten()
+            });
+            // If every script has a chunk and the definition lives in a chunk that every other
+            // script's chunk depends on, every call site satisfies chunk ordering.
+            if env.all_scripts_have_chunk
+                && env.universal_dep_chunk.is_some()
+                && def_chunk.as_ref() == env.universal_dep_chunk
+            {
+                continue;
+            }
+            let call_script = NodeUtil::get_enclosing_script(ast, c).unwrap();
+            let call_chunk = env.script_chunks.get(&call_script).and_then(|c| c.as_ref());
+            if def_chunk.as_ref() != call_chunk
+                && (call_chunk.is_none()
+                    || !env
+                        .chunk_graph
+                        .unwrap()
+                        .depends_on(call_chunk.unwrap(), def_chunk.as_ref().unwrap()))
+            {
+                return None;
+            }
+        }
+
+        // 4. All definitions equivalent (skip comparing `functions[0]` against itself)
+        if functions.len() > 1 {
+            let first = functions[0];
+            for &d in &functions[1..] {
+                let eq = if env.use_typed_eq {
+                    d.is_equivalent_to_typed(ast, first)
+                } else {
+                    d.is_equivalent_to(ast, first)
+                };
+                if !eq {
+                    return None;
+                }
+            }
+        }
+
+        Some((canonical_definition_site, call_sites.clone()))
+    }
+
+    fn is_eligible_definition_site_readonly(
+        env: &DevirtScreenEnv<'_>,
+        definition_site: NodeId,
+    ) -> bool {
+        let ast = env.ast;
+        match definition_site.get_token(ast) {
+            Token::GETPROP
+            | Token::MEMBER_FUNCTION_DEF
+            | Token::STRING_KEY
+            | Token::MEMBER_FIELD_DEF => {}
+            _ => panic!("{}", definition_site.to_string(ast)),
+        }
+        if definition_site.is_private_identifier(ast) {
+            return false;
+        }
+        let Some(parent) = definition_site.get_parent(ast) else {
+            return false;
+        };
+        let Some(grandparent) = parent.get_parent(ast) else {
+            return false;
+        };
+        match definition_site.get_token(ast) {
+            Token::MEMBER_FUNCTION_DEF => {
+                if NodeUtil::is_es6_constructor_member_function_def(ast, definition_site) {
+                    return false;
+                }
+                if parent.is_object_lit(ast) {
+                    return Self::is_prototype_object_lit_ast(ast, parent);
+                }
+                true
+            }
+            Token::GETPROP => {
+                if !definition_site.is_first_child_of(ast, Some(parent))
+                    || !NodeUtil::is_expr_assign(ast, grandparent)
+                    || !parent.get_last_child(ast).unwrap().is_function(ast)
+                {
+                    return false;
+                }
+                if NodeUtil::is_prototype_property(ast, definition_site) {
+                    return true;
+                }
+                let receiver = definition_site.get_first_child(ast).unwrap();
+                receiver
+                    .get_qualified_name(ast)
+                    .is_some_and(|q| env.ctor_or_interface_globals.contains(&q))
+            }
+            Token::STRING_KEY => {
+                check_argument!(parent.is_object_lit(ast), "%s", parent.to_string(ast));
+                Self::is_prototype_object_lit_ast(ast, parent)
+                    && definition_site
+                        .get_first_child(ast)
+                        .unwrap()
+                        .is_function(ast)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_prototype_object_lit_ast(ast: &Ast, object_lit: NodeId) -> bool {
+        check_argument!(
+            object_lit.is_object_lit(ast),
+            "%s",
+            object_lit.to_string(ast)
+        );
+        let parent = object_lit.get_parent(ast).unwrap();
+        object_lit.is_second_child_of(ast, Some(parent))
+            && NodeUtil::is_prototype_assignment(ast, parent.get_first_child(ast).unwrap())
+    }
+
+    fn is_eligible_definition_function_fast(ast: &Ast, definition_function: NodeId) -> bool {
+        check_argument!(
+            definition_function.is_function(ast),
+            "%s",
+            definition_function.to_string(ast)
+        );
+        if definition_function.is_arrow_function(ast) {
+            return false;
+        }
+        let mut ancestor = definition_function.get_parent(ast);
+        while let Some(a) = ancestor {
+            if Self::is_scoping_or_branching_construct(ast, a) {
+                return false;
+            }
+            if a.is_class(ast) && Self::local_name_is_declared_by_class(ast, a) {
+                return false;
+            }
+            ancestor = a.get_parent(ast);
+        }
+        !function_has_disqualifying_body(ast, definition_function)
+    }
+
+    fn apply_devirtualization(
+        compiler: &mut AbstractCompiler,
+        name: &JsString,
+        canonical_definition_site: NodeId,
+        call_sites: &[NodeId],
+    ) {
+        let devirtualized_name = Self::rewritten_method_name_of(name);
+        let best_js_doc = NodeUtil::get_best_jsdoc_info(compiler, canonical_definition_site);
+        let is_constant_name = best_js_doc.is_some_and(|info| info.is_constant());
+
+        for &call_site in call_sites {
+            Self::rewrite_call(compiler, call_site, &devirtualized_name, is_constant_name);
+        }
+        Self::rewrite_definition(
+            compiler,
+            canonical_definition_site,
+            &devirtualized_name,
+            is_constant_name,
+        );
+    }
 }
 
 impl CallGraphCompilerPass for DevirtualizeMethods {
@@ -704,8 +1016,8 @@ impl CallGraphCompilerPass for DevirtualizeMethods {
     fn process(
         &mut self,
         compiler: &mut AbstractCompiler,
-        _externs: NodeId,
-        _root: NodeId,
+        externs: NodeId,
+        root: NodeId,
         ref_map: &mut ReferenceMap,
     ) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
@@ -714,8 +1026,257 @@ impl CallGraphCompilerPass for DevirtualizeMethods {
         self.ref_map = true;
         let ref_map: &ReferenceMap = ref_map;
 
-        for (key, value) in ref_map.get_prop_references() {
-            self.process_reference_list(compiler, ref_map, key, value);
+        let mode = *DEVIRT_PARALLEL_MODE;
+        if mode == DevirtParallelMode::Off {
+            for (key, value) in ref_map.get_prop_references() {
+                self.process_reference_list(compiler, ref_map, key, value);
+            }
+            return;
+        }
+
+        let prop_map = ref_map.get_prop_references();
+        let total = prop_map.len();
+        if total == 0 {
+            return;
+        }
+
+        // Precompute global class/ctor/interface names once so workers need only `&Ast`.
+        let mut ctor_or_interface_globals: LookupSet<JsString> = LookupSet::default();
+        if let Some(global_scope) = ref_map.get_global_scope() {
+            for var in global_scope.get_var_iterable(compiler) {
+                if var.is_class(compiler)
+                    || var
+                        .get_jsdoc_info(compiler)
+                        .is_some_and(|j| j.is_constructor_or_interface())
+                {
+                    ctor_or_interface_globals.insert(var.get_name(compiler));
+                }
+            }
+        }
+
+        // Precompute `script -> Option<JSChunk>` once instead of walking/looking up per call site.
+        let mut script_chunks: LookupMap<NodeId, Option<JSChunk>> = LookupMap::default();
+        let mut distinct_chunks: Vec<JSChunk> = Vec::new();
+        let mut first_chunk: Option<Option<JSChunk>> = None;
+        let mut all_same = true;
+        let mut all_some = true;
+        let mut record_script = |script: NodeId| {
+            let ch = script
+                .get_input_id(compiler)
+                .and_then(|id| compiler.get_input(&id))
+                .and_then(|input| input.get_chunk());
+            if let Some(ref c) = ch {
+                if !distinct_chunks.contains(c) {
+                    distinct_chunks.push(c.clone());
+                }
+            } else {
+                all_some = false;
+            }
+            match &first_chunk {
+                None => first_chunk = Some(ch.clone()),
+                Some(fc) if fc != &ch => all_same = false,
+                _ => {}
+            }
+            script_chunks.insert(script, ch);
+        };
+        for tree in [externs, root] {
+            if tree.is_root(compiler) {
+                let mut child = tree.get_first_child(compiler);
+                while let Some(c) = child {
+                    if c.is_script(compiler) {
+                        record_script(c);
+                    }
+                    child = c.get_next(compiler);
+                }
+            } else if tree.is_script(compiler) {
+                record_script(tree);
+            }
+        }
+        let all_scripts_same_some_chunk = all_same && all_some && first_chunk.is_some();
+        let chunk_graph = compiler.get_chunk_graph();
+        let universal_dep_chunk: Option<JSChunk> = if !all_scripts_same_some_chunk
+            && all_some
+            && let Some(cg) = chunk_graph
+        {
+            distinct_chunks
+                .iter()
+                .find(|cand| {
+                    distinct_chunks
+                        .iter()
+                        .all(|other| other == *cand || cg.depends_on(other, cand))
+                })
+                .cloned()
+        } else {
+            None
+        };
+        let use_typed_eq = compiler.get_options().should_ambiguate_properties()
+            || compiler.get_options().should_disambiguate_properties();
+
+        let root_chars = root_source_chars(&compiler.ast, root);
+        let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS == ParallelAnalysisMode::Off
+            || total < 2
+        {
+            1
+        } else if mode == DevirtParallelMode::Verify {
+            parallel_thread_count(total, 1, 8).max(2)
+        } else {
+            parallel_thread_count_for_chars(total, 1024, root_chars, 500_000, 8)
+        };
+
+        let candidates: Vec<DevirtCandidate> = {
+            let env = DevirtScreenEnv {
+                ast: &compiler.ast,
+                coding_convention: compiler.get_coding_convention(),
+                ctor_or_interface_globals: &ctor_or_interface_globals,
+                chunk_graph,
+                script_chunks: &script_chunks,
+                all_scripts_same_some_chunk,
+                all_scripts_have_chunk: all_some,
+                universal_dep_chunk: universal_dep_chunk.as_ref(),
+                use_typed_eq,
+            };
+            if threads < 2 {
+                let mut def_sites = Vec::with_capacity(4);
+                let mut functions = Vec::with_capacity(4);
+                let mut call_sites = Vec::with_capacity(8);
+                let mut out = Vec::new();
+                for (prop_idx, (name, sites)) in prop_map.iter().enumerate() {
+                    if let Some((canonical_definition_site, calls)) =
+                        Self::screen_reference_list_readonly(
+                            &env,
+                            name,
+                            sites,
+                            &mut def_sites,
+                            &mut functions,
+                            &mut call_sites,
+                        )
+                    {
+                        out.push(DevirtCandidate {
+                            prop_idx,
+                            canonical_definition_site,
+                            call_sites: calls,
+                        });
+                    }
+                }
+                out
+            } else {
+                let chunk_size = (total / (threads * 8)).clamp(32, 256);
+                let mut ranges: Vec<(usize, usize)> =
+                    Vec::with_capacity(total.div_ceil(chunk_size));
+                let mut s = 0;
+                while s < total {
+                    let e = (s + chunk_size).min(total);
+                    ranges.push((s, e));
+                    s = e;
+                }
+                let mut chunk_hits: Vec<Vec<DevirtCandidate>> =
+                    (0..ranges.len()).map(|_| Vec::new()).collect();
+                let env_ref = &env;
+                let batches =
+                    run_scoped_indexed("closure-devirt", threads, &ranges, |_, &(start, end)| {
+                        let mut def_sites = Vec::with_capacity(4);
+                        let mut functions = Vec::with_capacity(4);
+                        let mut call_sites = Vec::with_capacity(8);
+                        let mut hits = Vec::new();
+                        for prop_idx in start..end {
+                            let (name, sites) = prop_map.get_index(prop_idx).unwrap();
+                            if let Some((canonical_definition_site, calls)) =
+                                Self::screen_reference_list_readonly(
+                                    env_ref,
+                                    name,
+                                    sites,
+                                    &mut def_sites,
+                                    &mut functions,
+                                    &mut call_sites,
+                                )
+                            {
+                                hits.push(DevirtCandidate {
+                                    prop_idx,
+                                    canonical_definition_site,
+                                    call_sites: calls,
+                                });
+                            }
+                        }
+                        (!hits.is_empty()).then_some(hits)
+                    });
+                for batch in batches {
+                    for (r_idx, hits) in batch {
+                        chunk_hits[r_idx] = hits;
+                    }
+                }
+                let mut out = Vec::new();
+                for hits in chunk_hits {
+                    out.extend(hits);
+                }
+                out
+            }
+        };
+
+        if mode == DevirtParallelMode::Verify {
+            // Verify every single property decision against the exact serial check before mutating.
+            let mut expected: Vec<(usize, NodeId, Vec<NodeId>)> = Vec::new();
+            for (prop_idx, (name, sites)) in prop_map.iter().enumerate() {
+                let functions_by_site = ReferenceMap::get_function_nodes(compiler, sites);
+                if functions_by_site.is_empty() {
+                    continue;
+                }
+                let canonical = *functions_by_site.keys().next().unwrap();
+                let calls: Vec<NodeId> = sites
+                    .iter()
+                    .copied()
+                    .filter(|s| !functions_by_site.contains_key(s))
+                    .collect();
+                if calls.is_empty() {
+                    continue;
+                }
+                let fns: Vec<NodeId> = functions_by_site.values().flatten().copied().collect();
+                if !functions_by_site
+                    .keys()
+                    .all(|&s| self.is_eligible_definition_site(compiler, ref_map, name, s))
+                {
+                    continue;
+                }
+                if !fns
+                    .iter()
+                    .all(|&f| Self::is_eligible_definition_function(compiler, f))
+                {
+                    continue;
+                }
+                if !calls
+                    .iter()
+                    .all(|&c| Self::is_eligible_call_site(compiler, c, canonical))
+                {
+                    continue;
+                }
+                if !Self::all_definitions_equivalent(compiler, &fns) {
+                    continue;
+                }
+                expected.push((prop_idx, canonical, calls));
+            }
+            let got: Vec<(usize, NodeId, Vec<NodeId>)> = candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.prop_idx,
+                        c.canonical_definition_site,
+                        c.call_sites.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got, expected,
+                "CLOSURE_RS_DEVIRTUALIZE_PARALLEL=verify: candidate mismatch"
+            );
+        }
+
+        for cand in candidates {
+            let (name, _) = prop_map.get_index(cand.prop_idx).unwrap();
+            Self::apply_devirtualization(
+                compiler,
+                name,
+                cand.canonical_definition_site,
+                &cand.call_sites,
+            );
         }
     }
 }

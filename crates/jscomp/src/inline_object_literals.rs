@@ -211,6 +211,9 @@ struct CandidateNames {
     /// `assigned_objects` / generated spelling. An order-free traversal does not jump to hoisted
     /// global functions, so it need not resolve their names.
     dry_run_names: LookupSet<JsString>,
+    /// Rust-only (performance divergence): whether any surviving candidate `OBJECTLIT` already
+    /// targets a `VAR_PREFIX`-generated name.
+    saw_generated: bool,
     /// Rust-only (performance divergence): all `FUNCTION` nodes that contain (directly or in a
     /// nested function) at least one candidate `OBJECTLIT` assignment. A `FUNCTION` absent from
     /// this set cannot declare any inlinable object variable.
@@ -356,9 +359,8 @@ impl CandidateNames {
         }
     }
 
-    /// Rust-only: ensures `to_resolve` also includes all remaining non-global hoisted functions
-    /// outside candidate statements (used only when a full run cannot use
-    /// `order_free_global_functions()`).
+    /// Rust-only: ensures `to_resolve` also includes remaining non-global hoisted functions outside
+    /// candidate statements (used only when a full run cannot use `order_free_global_functions()`).
     fn load_all_local_hoisted_names(&mut self, ast: &Ast) {
         if self.all_local_hoisted_loaded {
             return;
@@ -390,110 +392,134 @@ impl CandidateNames {
         let excluded = ExternsReferenceSummary::can_skip(compiler, externs).then_some(externs);
         struct RawObjLit {
             lhs: NodeId,
+            is_generated: bool,
             statement: Option<NodeId>,
             has_local_scope: bool,
             encl_start: u32,
             encl_len: u32,
         }
+        let nested_mode = *NESTED_CLEAN_MODE;
+        let use_nested = use_nested_clean && nested_mode != NestedCleanMode::Off;
+        let verify_nested = nested_mode == NestedCleanMode::Verify;
+        let allow_clean_fns_filter = !verify_nested
+            && *CLASS_MEMBERS_MODE != ClassMembersMode::Verify
+            && *STATEMENTS_MODE != StatementsMode::Verify
+            && *DEFER_HOISTED != DeferMode::Verify;
+        if use_nested {
+            // Sync change stamps BEFORE scanning postings so cached-clean functions short-circuit
+            // ancestor walks in O(1) directly inside `with_token_candidates`.
+            SyntacticScopeCache::subtree_stamp(compiler, root);
+        }
+        let can_early_skip_clean = use_nested && !verify_nested;
         // Single `with_token_candidates` call so `Ast`'s 2-slot LRU cache is never thrashed
         // against other passes (`RenameLabels`, `GatherGetterAndSetter`, etc.).
-        let (raw_objlits, encl_pool, raw_local_hoisted) = compiler.with_token_candidates(
-            &[Token::OBJECTLIT, Token::FUNCTION],
-            |ast, candidates| {
-                let mut raw_objlits: Vec<RawObjLit> = Vec::new();
-                let mut encl_pool: Vec<NodeId> = Vec::new();
-                let mut raw_local_hoisted: Vec<(NodeId, NodeId)> = Vec::new();
-                let mut enclosing_fns = Vec::new();
-                for &node in candidates {
-                    // Postings can include detached nodes and nodes whose token changed.
-                    match node.get_token(ast) {
-                        Token::OBJECTLIT => {
-                            let Some(parent) = node.get_parent(ast) else {
-                                continue;
-                            };
-                            let lhs = if parent.is_assign(ast) {
-                                parent.get_first_child(ast)
-                            } else {
-                                Some(parent)
-                            };
-                            let Some(lhs) = lhs.filter(|n| n.is_name(ast) || n.is_import_star(ast))
-                            else {
-                                continue;
-                            };
-                            enclosing_fns.clear();
-                            let mut statement = None;
-                            let mut has_local_scope = false;
-                            if !Self::collect_enclosing_fns_in_scanned_tree(
-                                ast,
-                                node,
-                                scope_root,
-                                excluded,
-                                &mut enclosing_fns,
-                                &mut statement,
-                                &mut has_local_scope,
-                            ) {
-                                continue;
+        let (raw_objlits, encl_pool, raw_local_hoisted) = {
+            let scope_cache = &compiler.syntactic_scope_cache;
+            let clean_cache = &compiler.inline_object_literals_clean_cache;
+            compiler.ast.with_token_candidates(
+                &[Token::OBJECTLIT, Token::FUNCTION],
+                |ast, candidates| {
+                    let mut raw_objlits: Vec<RawObjLit> = Vec::new();
+                    let mut encl_pool: Vec<NodeId> = Vec::new();
+                    let mut raw_local_hoisted: Vec<(NodeId, NodeId)> = Vec::new();
+                    let mut enclosing_fns = Vec::new();
+                    for &node in candidates {
+                        // Postings can include detached nodes and nodes whose token changed.
+                        match node.get_token(ast) {
+                            Token::OBJECTLIT => {
+                                let Some(parent) = node.get_parent(ast) else {
+                                    continue;
+                                };
+                                let lhs = if parent.is_assign(ast) {
+                                    parent.get_first_child(ast)
+                                } else {
+                                    Some(parent)
+                                };
+                                let Some(lhs) =
+                                    lhs.filter(|n| n.is_name(ast) || n.is_import_star(ast))
+                                else {
+                                    continue;
+                                };
+                                let is_generated = lhs.string_payload(ast).is_some_and(|s| {
+                                    s.as_units().first() == Some(&(b'J' as u16))
+                                        && Self::generated(s)
+                                });
+                                let early_skip = can_early_skip_clean && !is_generated;
+                                enclosing_fns.clear();
+                                let mut statement = None;
+                                let mut has_local_scope = false;
+                                if !Self::collect_enclosing_fns_in_scanned_tree(
+                                    ast,
+                                    node,
+                                    scope_root,
+                                    excluded,
+                                    early_skip,
+                                    allow_clean_fns_filter,
+                                    scope_cache,
+                                    clean_cache,
+                                    &mut enclosing_fns,
+                                    &mut statement,
+                                    &mut has_local_scope,
+                                ) {
+                                    continue;
+                                }
+                                if early_skip && !has_local_scope {
+                                    continue;
+                                }
+                                let encl_start = encl_pool.len() as u32;
+                                encl_pool.extend_from_slice(&enclosing_fns);
+                                raw_objlits.push(RawObjLit {
+                                    lhs,
+                                    is_generated,
+                                    statement,
+                                    has_local_scope,
+                                    encl_start,
+                                    encl_len: enclosing_fns.len() as u32,
+                                });
                             }
-                            let encl_start = encl_pool.len() as u32;
-                            encl_pool.extend_from_slice(&enclosing_fns);
-                            raw_objlits.push(RawObjLit {
-                                lhs,
-                                statement,
-                                has_local_scope,
-                                encl_start,
-                                encl_len: enclosing_fns.len() as u32,
-                            });
-                        }
-                        Token::FUNCTION => {
-                            let Some(parent) = node.get_parent(ast) else {
-                                continue;
-                            };
-                            // Global hoisted functions (`parent == SCRIPT`) are collected in
-                            // `collect_global_hoisted_names`; reject the ~97% non-hoisted
-                            // function expressions in 2 pointer hops without ancestor walks.
-                            let container = match parent.get_token(ast) {
-                                Token::BLOCK => {
-                                    if !parent.get_parent(ast).is_some_and(|gp| gp.is_function(ast))
-                                    {
-                                        continue;
+                            Token::FUNCTION => {
+                                let Some(parent) = node.get_parent(ast) else {
+                                    continue;
+                                };
+                                // Global hoisted functions (`parent == SCRIPT`) are collected in
+                                // `collect_global_hoisted_names`; reject the ~97% non-hoisted
+                                // function expressions in 2 pointer hops without ancestor walks.
+                                let container = match parent.get_token(ast) {
+                                    Token::BLOCK => {
+                                        if !parent
+                                            .get_parent(ast)
+                                            .is_some_and(|gp| gp.is_function(ast))
+                                        {
+                                            continue;
+                                        }
+                                        parent
                                     }
-                                    parent
+                                    Token::MODULE_BODY => parent,
+                                    Token::EXPORT => {
+                                        let Some(gp) = parent.get_parent(ast) else {
+                                            continue;
+                                        };
+                                        gp
+                                    }
+                                    _ => continue,
+                                };
+                                if NodeUtil::is_hoisted_function_declaration(ast, node) {
+                                    raw_local_hoisted.push((node, container));
                                 }
-                                Token::MODULE_BODY => parent,
-                                Token::EXPORT => {
-                                    let Some(gp) = parent.get_parent(ast) else {
-                                        continue;
-                                    };
-                                    gp
-                                }
-                                _ => continue,
-                            };
-                            if NodeUtil::is_hoisted_function_declaration(ast, node) {
-                                raw_local_hoisted.push((node, container));
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                (raw_objlits, encl_pool, raw_local_hoisted)
-            },
-        );
+                    (raw_objlits, encl_pool, raw_local_hoisted)
+                },
+            )
+        };
         let mut names = Self::default();
         if raw_objlits.is_empty() {
             return Some(names);
         }
 
-        let nested_mode = *NESTED_CLEAN_MODE;
-        if use_nested_clean && nested_mode != NestedCleanMode::Off {
-            // Sync change stamps once so `cached_subtree_stamp` checks below are O(1).
-            SyntacticScopeCache::subtree_stamp(compiler, root);
-
-            let verify_nested = nested_mode == NestedCleanMode::Verify;
-            let allow_clean_fns_filter = !verify_nested
-                && *CLASS_MEMBERS_MODE != ClassMembersMode::Verify
-                && *STATEMENTS_MODE != StatementsMode::Verify
-                && *DEFER_HOISTED != DeferMode::Verify;
-
+        if use_nested {
             // Check cached clean status of enclosing functions (`clean_local_fns`, and
             // `clean_fns` when skip-verify modes are inactive).
             let mut clean_status: LookupMap<NodeId, bool> = LookupMap::default();
@@ -572,18 +598,9 @@ impl CandidateNames {
                 is_clean
             };
 
-            let raw_is_generated: Vec<bool> = raw_objlits
-                .iter()
-                .map(|raw| {
-                    raw.lhs
-                        .string_payload(&compiler.ast)
-                        .is_some_and(Self::generated)
-                })
-                .collect();
-
             // Seed `clean_status` from cached `clean_local_fns`.
-            for (raw, &is_gen) in raw_objlits.iter().zip(&raw_is_generated) {
-                if raw.encl_len == 0 || is_gen {
+            for raw in &raw_objlits {
+                if raw.encl_len == 0 || raw.is_generated {
                     continue;
                 }
                 let encl =
@@ -602,13 +619,13 @@ impl CandidateNames {
             let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
             let mut gen_blocked: LookupSet<NodeId> = LookupSet::default();
             let mut active_raw: Vec<usize> = Vec::new();
-            for (idx, (raw, &is_gen)) in raw_objlits.iter().zip(&raw_is_generated).enumerate() {
+            for (idx, raw) in raw_objlits.iter().enumerate() {
                 if raw.encl_len == 0 {
                     continue;
                 }
                 let encl =
                     &encl_pool[raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
-                if is_gen {
+                if raw.is_generated {
                     if raw.encl_len > 1 {
                         for &f in &encl[1..] {
                             if !gen_blocked.insert(f) {
@@ -747,7 +764,8 @@ impl CandidateNames {
                 });
             }
 
-            for (raw, is_generated) in raw_objlits.into_iter().zip(raw_is_generated) {
+            for raw in raw_objlits {
+                let is_generated = raw.is_generated;
                 // Rust-only (performance divergence): an `OBJECTLIT` directly in global scope
                 // (not inside any function, module, block, loop, switch, catch, or class scope)
                 // can only target a global variable, which `InlineObjectLiterals` never splits.
@@ -778,11 +796,15 @@ impl CandidateNames {
                 {
                     continue;
                 }
+                if is_generated {
+                    names.saw_generated = true;
+                }
                 if let Some(statement) = raw.statement {
                     names.candidate_statements.insert(statement);
                 } else {
                     names.has_non_script_objlit = true;
                 }
+                let lhs_name = raw.lhs.get_string(&compiler.ast);
                 if encl.is_empty() {
                     names.has_script_level_object_lit = true;
                 } else {
@@ -798,7 +820,6 @@ impl CandidateNames {
                         }
                     }
                 }
-                let lhs_name = raw.lhs.get_string(&compiler.ast);
                 if names.assigned_objects.insert(lhs_name.clone()) {
                     names.to_resolve.insert(lhs_name.clone());
                     names.dry_run_names.insert(lhs_name);
@@ -806,6 +827,9 @@ impl CandidateNames {
             }
         } else {
             for raw in raw_objlits {
+                if raw.is_generated {
+                    names.saw_generated = true;
+                }
                 let encl =
                     &encl_pool[raw.encl_start as usize..(raw.encl_start + raw.encl_len) as usize];
                 if let Some(statement) = raw.statement {
@@ -813,6 +837,7 @@ impl CandidateNames {
                 } else {
                     names.has_non_script_objlit = true;
                 }
+                let lhs_name = raw.lhs.get_string(&compiler.ast);
                 if encl.is_empty() {
                     names.has_script_level_object_lit = true;
                 } else {
@@ -828,7 +853,6 @@ impl CandidateNames {
                         }
                     }
                 }
-                let lhs_name = raw.lhs.get_string(&compiler.ast);
                 if names.assigned_objects.insert(lhs_name.clone()) {
                     names.to_resolve.insert(lhs_name.clone());
                     names.dry_run_names.insert(lhs_name);
@@ -861,11 +885,18 @@ impl CandidateNames {
     /// scanned tree below `scope_root` (excluding `excluded`).
     /// Also sets `statement` to the top-level statement (the child of a SCRIPT) `node` is in and
     /// `has_local_scope` if any non-global scope-creating node encloses `node`.
+    /// When `early_skip_clean` is true, immediately returns `false` on encountering any enclosing
+    /// function with a current `Clean` stamp in `clean_cache`.
+    #[allow(clippy::too_many_arguments)]
     fn collect_enclosing_fns_in_scanned_tree(
         ast: &Ast,
         mut node: NodeId,
         scope_root: NodeId,
         excluded: Option<NodeId>,
+        early_skip_clean: bool,
+        allow_clean_fns_filter: bool,
+        scope_cache: &SyntacticScopeCache,
+        clean_cache: &InlineObjectLiteralsCleanCache,
         out: &mut Vec<NodeId>,
         statement: &mut Option<NodeId>,
         has_local_scope: &mut bool,
@@ -878,6 +909,20 @@ impl CandidateNames {
             }
             match node.get_token(ast) {
                 Token::FUNCTION => {
+                    if early_skip_clean {
+                        if let Some(LocalFnCacheEntry::Clean(stamp)) =
+                            clean_cache.clean_local_fns.get(&node)
+                            && scope_cache.recorded_deep_stamp(node).structural_eq(*stamp)
+                        {
+                            return false;
+                        }
+                        if allow_clean_fns_filter
+                            && let Some(stamp) = clean_cache.clean_fns.get(&node)
+                            && scope_cache.recorded_deep_stamp(node).structural_eq(*stamp)
+                        {
+                            return false;
+                        }
+                    }
                     *has_local_scope = true;
                     out.push(node);
                 }
@@ -1513,12 +1558,23 @@ impl InlineObjectLiterals {
         order_free: bool,
         early_stop_on_split: bool,
     ) -> InliningBehavior {
+        let any_skip_verify = *CLASS_MEMBERS_MODE == ClassMembersMode::Verify
+            || *STATEMENTS_MODE == StatementsMode::Verify
+            || *DEFER_HOISTED == DeferMode::Verify
+            || *NESTED_CLEAN_MODE == NestedCleanMode::Verify;
+        let top_level_subtree_skip = use_cache
+            && order_free
+            && !any_skip_verify
+            && candidates.as_ref().is_some_and(|c| {
+                !c.saw_generated && !c.has_script_level_object_lit && !c.has_non_script_objlit
+            });
         InliningBehavior {
             candidates,
             use_cache,
             dry_run,
             order_free,
             early_stop_on_split,
+            top_level_subtree_skip,
             found_split: false,
             referenced_scopes: LookupSet::default(),
             safe_name_id_supplier: self.safe_name_id_supplier.clone(),
@@ -1565,6 +1621,10 @@ struct InliningBehavior {
     /// remaining statement splits, skip all remaining statements/functions once `found_split` is
     /// set (without caching any incomplete functions as clean).
     early_stop_on_split: bool,
+    /// Rust-only (performance divergence): when true and `fn_stack.is_empty()` (top-level /
+    /// class-member scope with no enclosing non-global scope and `order_free` enabled), any
+    /// non-candidate `FUNCTION` subtree can be skipped in O(1) without scanning its `first_names`.
+    top_level_subtree_skip: bool,
     /// Whether an object was split (or, in a dry run, found splittable).
     found_split: bool,
     referenced_scopes: LookupSet<NodeId>,
@@ -1610,8 +1670,17 @@ impl Behavior for InliningBehavior {
         true
     }
 
-    fn can_skip_entire_function_subtree(&self, _fn_node: NodeId) -> bool {
-        self.early_stop_on_split && self.found_split
+    fn can_skip_entire_function_subtree(&self, fn_node: NodeId) -> bool {
+        if self.early_stop_on_split && self.found_split {
+            return true;
+        }
+        if self.top_level_subtree_skip && self.fn_stack.is_empty() && !self.found_split {
+            return self
+                .candidates
+                .as_ref()
+                .is_some_and(|names| !names.candidate_fns.contains(&fn_node));
+        }
+        false
     }
 
     fn can_skip_function_with_no_needed_names(&self, _ast: &Ast, fn_node: NodeId) -> bool {
@@ -1800,7 +1869,9 @@ impl Behavior for InliningBehavior {
             } else {
                 &names.to_resolve
             };
-            resolved.contains(name) || CandidateNames::generated(name)
+            resolved.contains(name)
+                || (name.as_units().first() == Some(&(b'J' as u16))
+                    && CandidateNames::generated(name))
         })
     }
 
@@ -1814,7 +1885,8 @@ impl Behavior for InliningBehavior {
         let scope_root = var.get_scope_root(compiler);
         if let Some(names) = &self.candidates {
             let name = var.get_name(compiler);
-            let is_generated = CandidateNames::generated(&name);
+            let is_generated =
+                name.as_units().first() == Some(&(b'J' as u16)) && CandidateNames::generated(&name);
             if !is_generated {
                 if !names.assigned_objects.contains(&name) {
                     return false;

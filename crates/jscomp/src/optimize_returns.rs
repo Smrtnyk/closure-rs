@@ -224,6 +224,85 @@ impl OptimizeReturns {
         }
     }
 
+    /// Rust-only (performance divergence): tokens that can directly or transitively contain a
+    /// `Token::RETURN` belonging to the enclosing function without entering a nested function.
+    #[inline]
+    fn is_return_container(token: Token) -> bool {
+        matches!(
+            token,
+            Token::BLOCK
+                | Token::SCRIPT
+                | Token::MODULE_BODY
+                | Token::ROOT
+                | Token::SWITCH
+                | Token::SWITCH_BODY
+                | Token::CASE
+                | Token::DEFAULT_CASE
+                | Token::IF
+                | Token::WHILE
+                | Token::DO
+                | Token::FOR
+                | Token::FOR_IN
+                | Token::FOR_OF
+                | Token::FOR_AWAIT_OF
+                | Token::TRY
+                | Token::CATCH
+                | Token::WITH
+                | Token::LABEL
+        )
+    }
+
+    /// Rust-only (performance divergence): read-only check whether `node` (typically a function
+    /// body) contains at least one `Token::RETURN` with a return expression in the same function,
+    /// walking only statement containers instead of descending into expressions.
+    fn body_has_value_return(ast: &Ast, node: NodeId) -> bool {
+        let token = node.get_token(ast);
+        if token == Token::RETURN {
+            return node.has_one_child(ast);
+        }
+        if !Self::is_return_container(token) {
+            return false;
+        }
+        let mut c = node.get_first_child(ast);
+        while let Some(current) = c {
+            if Self::body_has_value_return(ast, current) {
+                return true;
+            }
+            c = current.get_next(ast);
+        }
+        false
+    }
+
+    /// Rust-only (performance divergence): statement-container-only rewriter matching
+    /// `visit_post_order(..., MatchShallowStatement)` without descending into expressions.
+    fn rewrite_returns_in_stmt(compiler: &mut AbstractCompiler, body: NodeId, node: NodeId) {
+        let token = node.get_token(compiler);
+        if token == Token::RETURN {
+            if node.has_one_child(compiler) {
+                let result = node.get_first_child(compiler).unwrap();
+                let keep_value = !Self::is_removable_value(compiler, result);
+                result.detach(compiler);
+                if keep_value {
+                    let expr = IR::expr_result(compiler, result);
+                    expr.srcref(compiler, result).insert_before(compiler, node);
+                } else {
+                    NodeUtil::mark_functions_deleted(compiler, result);
+                }
+                compiler.report_change_to_enclosing_scope(body);
+            }
+            return;
+        }
+        if !Self::is_return_container(token) {
+            return;
+        }
+        let mut c = node.get_first_child(compiler);
+        while let Some(current) = c {
+            let next = current.get_next(compiler);
+            Self::rewrite_returns_in_stmt(compiler, body, current);
+            c = next;
+        }
+    }
+
     /// For the supplied function node, rewrite all the return expressions so that: return foo();
     /// becomes: foo(); return; Useless return will be removed later by the peephole optimization
     /// passes.
@@ -231,25 +310,7 @@ impl OptimizeReturns {
     fn rewrite_returns(compiler: &mut AbstractCompiler, fn_node: NodeId) {
         check_state!(fn_node.is_function(compiler));
         let body = fn_node.get_last_child(compiler).unwrap();
-        visit_post_order(
-            compiler,
-            body,
-            &mut |compiler: &mut AbstractCompiler, n: NodeId| {
-                if n.is_return(compiler) && n.has_one_child(compiler) {
-                    let result = n.get_first_child(compiler).unwrap();
-                    let keep_value = !Self::is_removable_value(compiler, result);
-                    result.detach(compiler);
-                    if keep_value {
-                        let expr = IR::expr_result(compiler, result);
-                        expr.srcref(compiler, result).insert_before(compiler, n);
-                    } else {
-                        NodeUtil::mark_functions_deleted(compiler, result);
-                    }
-                    compiler.report_change_to_enclosing_scope(body);
-                }
-            },
-            &|ast: &Ast, n: NodeId| MatchShallowStatement.apply(ast, n),
-        );
+        Self::rewrite_returns_in_stmt(compiler, body, body);
     }
 
     // Just remove objects that don't reference properties (object literals) or names (functions)
@@ -282,25 +343,20 @@ impl OptimizeReturns {
     }
 }
 
-/// NodeUtil#visitPostOrder(Node,Visitor,Predicate) with a visitor that receives the compiler:
-/// the anonymous NodeUtil.Visitor of rewriteReturns uses the outer pass's `compiler`, which
-/// NodeUtil::visit_post_order_with_predicate (a `&mut Ast` visitor) cannot pass. Same traversal:
-/// children first (the next sibling is read before a child is visited), then the node.
-fn visit_post_order(
-    compiler: &mut AbstractCompiler,
-    node: NodeId,
-    visitor: &mut dyn FnMut(&mut AbstractCompiler, NodeId),
-    traverse_children_pred: &dyn Fn(&Ast, NodeId) -> bool,
-) {
-    if traverse_children_pred(compiler, node) {
-        let mut c = node.get_first_child(compiler);
+/// Rust-only: verification helper mirroring Java's `NodeUtil#visitPostOrder` with
+/// `MatchShallowStatement` to confirm `body_has_value_return` never misses a value return under
+/// `CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify`.
+fn subtree_has_value_return_via_shallow_pred(ast: &Ast, node: NodeId) -> bool {
+    if MatchShallowStatement.apply(ast, node) {
+        let mut c = node.get_first_child(ast);
         while let Some(current) = c {
-            let next = current.get_next(compiler);
-            visit_post_order(compiler, current, visitor, traverse_children_pred);
-            c = next;
+            if subtree_has_value_return_via_shallow_pred(ast, current) {
+                return true;
+            }
+            c = current.get_next(ast);
         }
     }
-    visitor(compiler, node);
+    node.is_return(ast) && node.has_one_child(ast)
 }
 
 impl CompilerPass for OptimizeReturns {
@@ -366,44 +422,48 @@ impl CallGraphCompilerPass for OptimizeReturns {
                 s = e;
             }
 
-            let mut chunk_hits: Vec<Vec<usize>> = (0..ranges.len()).map(|_| Vec::new()).collect();
-            {
-                let ast: &Ast = &compiler.ast;
-                let coding_convention = compiler.get_coding_convention();
-                let batches = run_scoped_indexed(
-                    "closure-optreturns",
-                    threads,
-                    &ranges,
-                    |_, &(is_prop, start, end)| {
-                        let map = if is_prop { prop_map } else { name_map };
-                        let mut hits = Vec::new();
-                        for idx in start..end {
-                            let (key, refs) = map.get_index(idx).unwrap();
-                            if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
-                                hits.push(idx);
+            // Rust-only (performance divergence): in non-verify mode, also collect function nodes
+            // and filter out void functions that already contain no `return <expr>;` inside the
+            // parallel worker so the serial rewrite phase skips 99%+ of untouched functions.
+            if mode == ParallelScreenMode::Verify {
+                let mut chunk_hits: Vec<Vec<usize>> =
+                    (0..ranges.len()).map(|_| Vec::new()).collect();
+                {
+                    let ast: &Ast = &compiler.ast;
+                    let coding_convention = compiler.get_coding_convention();
+                    let batches = run_scoped_indexed(
+                        "closure-optreturns",
+                        threads,
+                        &ranges,
+                        |_, &(is_prop, start, end)| {
+                            let map = if is_prop { prop_map } else { name_map };
+                            let mut hits = Vec::new();
+                            for idx in start..end {
+                                let (key, refs) = map.get_index(idx).unwrap();
+                                if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                                    hits.push(idx);
+                                }
                             }
+                            (!hits.is_empty()).then_some(hits)
+                        },
+                    );
+                    for batch in batches {
+                        for (r_idx, hits) in batch {
+                            chunk_hits[r_idx] = hits;
                         }
-                        (!hits.is_empty()).then_some(hits)
-                    },
-                );
-                for batch in batches {
-                    for (r_idx, hits) in batch {
-                        chunk_hits[r_idx] = hits;
                     }
                 }
-            }
 
-            let mut par_name_indices: Vec<usize> = Vec::new();
-            let mut par_prop_indices: Vec<usize> = Vec::new();
-            for ((is_prop, _, _), hits) in ranges.iter().zip(chunk_hits) {
-                if *is_prop {
-                    par_prop_indices.extend(hits);
-                } else {
-                    par_name_indices.extend(hits);
+                let mut par_name_indices: Vec<usize> = Vec::new();
+                let mut par_prop_indices: Vec<usize> = Vec::new();
+                for ((is_prop, _, _), hits) in ranges.iter().zip(chunk_hits) {
+                    if *is_prop {
+                        par_prop_indices.extend(hits);
+                    } else {
+                        par_name_indices.extend(hits);
+                    }
                 }
-            }
 
-            if mode == ParallelScreenMode::Verify {
                 let ser_names: Vec<usize> = name_map
                     .iter()
                     .enumerate()
@@ -422,47 +482,109 @@ impl CallGraphCompilerPass for OptimizeReturns {
                     par_prop_indices, ser_props,
                     "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: OptimizeReturns props mismatch"
                 );
-            }
 
-            for idx in par_name_indices {
-                to_optimize.push(name_map.get_index(idx).unwrap().1);
-            }
-            for idx in par_prop_indices {
-                to_optimize.push(prop_map.get_index(idx).unwrap().1);
-            }
-        } else if !is_logging {
-            let ast: &Ast = &compiler.ast;
-            let coding_convention = compiler.get_coding_convention();
-            for (key, refs) in name_map {
-                if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
-                    to_optimize.push(refs);
+                for idx in par_name_indices {
+                    to_optimize.push(name_map.get_index(idx).unwrap().1);
                 }
-            }
-            for (key, refs) in prop_map {
-                if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
-                    to_optimize.push(refs);
+                for idx in par_prop_indices {
+                    to_optimize.push(prop_map.get_index(idx).unwrap().1);
+                }
+                let mut fns_buf: Vec<NodeId> = Vec::with_capacity(8);
+                for refs in to_optimize {
+                    ReferenceMap::collect_function_nodes_ast(compiler, refs, &mut fns_buf);
+                    for &fn_node in &fns_buf {
+                        let body = fn_node.get_last_child(compiler).unwrap();
+                        let fast_has = Self::body_has_value_return(compiler, body);
+                        let slow_has = subtree_has_value_return_via_shallow_pred(compiler, body);
+                        assert_eq!(
+                            fast_has,
+                            slow_has,
+                            "CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=verify: body_has_value_return mismatch on {}",
+                            fn_node.to_string(compiler)
+                        );
+                        if fast_has {
+                            Self::rewrite_returns(compiler, fn_node);
+                        }
+                    }
+                }
+            } else {
+                let mut chunk_fns: Vec<Vec<NodeId>> =
+                    (0..ranges.len()).map(|_| Vec::new()).collect();
+                {
+                    let ast: &Ast = &compiler.ast;
+                    let coding_convention = compiler.get_coding_convention();
+                    let batches = run_scoped_indexed(
+                        "closure-optreturns",
+                        threads,
+                        &ranges,
+                        |_, &(is_prop, start, end)| {
+                            let map = if is_prop { prop_map } else { name_map };
+                            let mut local_fns = Vec::with_capacity(8);
+                            let mut hits = Vec::new();
+                            for idx in start..end {
+                                let (key, refs) = map.get_index(idx).unwrap();
+                                if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                                    ReferenceMap::collect_function_nodes_ast(
+                                        ast,
+                                        refs,
+                                        &mut local_fns,
+                                    );
+                                    for &fn_node in &local_fns {
+                                        let body = fn_node.get_last_child(ast).unwrap();
+                                        if Self::body_has_value_return(ast, body) {
+                                            hits.push(fn_node);
+                                        }
+                                    }
+                                }
+                            }
+                            (!hits.is_empty()).then_some(hits)
+                        },
+                    );
+                    for batch in batches {
+                        for (r_idx, hits) in batch {
+                            chunk_fns[r_idx] = hits;
+                        }
+                    }
+                }
+                for fn_node in chunk_fns.into_iter().flatten() {
+                    Self::rewrite_returns(compiler, fn_node);
                 }
             }
         } else {
-            for (key, refs) in name_map {
-                if self.is_candidate(compiler, key, refs) {
-                    self.log(|| format!("name {key}\tremoving return value"));
-                    to_optimize.push(refs);
+            if !is_logging {
+                let ast: &Ast = &compiler.ast;
+                let coding_convention = compiler.get_coding_convention();
+                for (key, refs) in name_map {
+                    if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                        to_optimize.push(refs);
+                    }
+                }
+                for (key, refs) in prop_map {
+                    if Self::is_candidate_readonly(ast, coding_convention, key, refs) {
+                        to_optimize.push(refs);
+                    }
+                }
+            } else {
+                for (key, refs) in name_map {
+                    if self.is_candidate(compiler, key, refs) {
+                        self.log(|| format!("name {key}\tremoving return value"));
+                        to_optimize.push(refs);
+                    }
+                }
+
+                for (key, refs) in prop_map {
+                    if self.is_candidate(compiler, key, refs) {
+                        self.log(|| format!("property {key}\tremoving return value"));
+                        to_optimize.push(refs);
+                    }
                 }
             }
 
-            for (key, refs) in prop_map {
-                if self.is_candidate(compiler, key, refs) {
-                    self.log(|| format!("property {key}\tremoving return value"));
-                    to_optimize.push(refs);
-                }
-            }
-        }
-
-        // Now modify the AST
-        for refs in to_optimize {
-            for fns in ReferenceMap::get_function_nodes(compiler, refs).values() {
-                for &fn_node in fns {
+            // Now modify the AST
+            let mut fns_buf: Vec<NodeId> = Vec::with_capacity(8);
+            for refs in to_optimize {
+                ReferenceMap::collect_function_nodes_ast(compiler, refs, &mut fns_buf);
+                for &fn_node in &fns_buf {
                     Self::rewrite_returns(compiler, fn_node);
                 }
             }

@@ -442,7 +442,7 @@ impl ReferenceMap {
     }
 
     #[allow(clippy::collapsible_match)] // Retain Java control flow.
-    fn push_definition_function_nodes_for_ast(
+    pub(crate) fn push_definition_function_nodes_for_ast(
         ast: &Ast,
         definition_site: NodeId,
         fns: &mut Vec<NodeId>,
@@ -562,9 +562,38 @@ impl ReferenceMap {
     /// [`Self::is_normal_or_opt_chain_call_or_new_target`].
     #[inline]
     pub(crate) fn is_normal_or_opt_chain_call_or_new_target_ast(ast: &Ast, n: NodeId) -> bool {
-        Self::is_call_target_ast(ast, n)
-            || Self::is_new_target_ast(ast, n)
-            || Self::is_opt_chain_call_target_ast(ast, n)
+        Self::call_target_info_ast(ast, n).is_some()
+    }
+
+    /// Rust-only (performance divergence): single-dispatch equivalent of
+    /// `is_normal_or_opt_chain_call_or_new_target_ast` returning `(call_or_new_node, is_dot_call)`
+    /// where `is_dot_call` is true iff `n` is the receiver of a `.call(...)` / `?.call(...)`
+    /// invocation.
+    #[inline]
+    pub(crate) fn call_target_info_ast(ast: &Ast, n: NodeId) -> Option<(NodeId, bool)> {
+        let parent = n.get_parent(ast).unwrap();
+        match parent.get_token(ast) {
+            Token::CALL | Token::NEW | Token::OPTCHAIN_CALL => {
+                (parent.get_first_child(ast) == Some(n)).then_some((parent, false))
+            }
+            Token::GETPROP => {
+                let gp = parent.get_parent(ast);
+                let gp_node = gp.unwrap();
+                (gp_node.is_call(ast)
+                    && parent.is_first_child_of(ast, gp)
+                    && parent.get_string_ref(ast) == "call")
+                    .then_some((gp_node, true))
+            }
+            Token::OPTCHAIN_GETPROP => {
+                let gp = parent.get_parent(ast);
+                let gp_node = gp.unwrap();
+                (gp_node.is_opt_chain_call(ast)
+                    && parent.is_first_child_of(ast, gp)
+                    && parent.get_string_ref(ast) == "call")
+                    .then_some((gp_node, true))
+            }
+            _ => None,
+        }
     }
 
     /// Whether the provided node acts as the target function in a call expression including
@@ -886,6 +915,126 @@ impl<'a, 'u> SymRecorder<'a, 'u> {
     }
 }
 
+/// Rust-only (performance divergence): 2-hash 32K-bit L1-resident Bloom filter (4 KB) used to
+/// reject non-global local variable `NAME`s in ~2 cycles with <5% false positives even with
+/// thousands of global names.
+const BLOOM32K_WORDS: usize = 512;
+
+#[inline]
+fn bloom32k_hashes(s: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    let h2 = h1.rotate_right(17).wrapping_mul(0x85eb_ca6b);
+    (
+        ((h1 >> 23) & 511) as usize,
+        1u64 << ((h1 >> 17) & 63),
+        ((h2 >> 23) & 511) as usize,
+        1u64 << ((h2 >> 17) & 63),
+    )
+}
+
+#[inline]
+fn bloom32k_insert(bloom: &mut [u64; BLOOM32K_WORDS], s: &JsString) {
+    let (w1, b1, w2, b2) = bloom32k_hashes(s);
+    bloom[w1] |= b1;
+    bloom[w2] |= b2;
+}
+
+#[inline]
+fn bloom32k_contains(bloom: &[u64; BLOOM32K_WORDS], s: &JsString) -> bool {
+    let (w1, b1, w2, b2) = bloom32k_hashes(s);
+    (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
+}
+
+/// Rust-only (performance divergence): 2-hash 64K-bit L1-resident Bloom filter (8 KB) used to
+/// skip probing the ~15K-entry `extern_props` table for non-extern property accesses.
+const BLOOM64K_WORDS: usize = 1024;
+
+#[inline]
+fn bloom64k_hashes(s: &JsString) -> (usize, u64, usize, u64) {
+    let h1 = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+    let h2 = h1.rotate_right(17).wrapping_mul(0x85eb_ca6b);
+    (
+        ((h1 >> 22) & 1023) as usize,
+        1u64 << ((h1 >> 16) & 63),
+        ((h2 >> 22) & 1023) as usize,
+        1u64 << ((h2 >> 16) & 63),
+    )
+}
+
+#[inline]
+fn bloom64k_insert(bloom: &mut [u64; BLOOM64K_WORDS], s: &JsString) {
+    let (w1, b1, w2, b2) = bloom64k_hashes(s);
+    bloom[w1] |= b1;
+    bloom[w2] |= b2;
+}
+
+#[inline]
+fn bloom64k_contains(bloom: &[u64; BLOOM64K_WORDS], s: &JsString) -> bool {
+    let (w1, b1, w2, b2) = bloom64k_hashes(s);
+    (bloom[w1] & b1) != 0 && (bloom[w2] & b2) != 0
+}
+
+/// Rust-only (performance divergence): per-worker scratch recorder for pre-interned `u32` symbol
+/// IDs (global names in `UnitReferenceCache`), grouping references per unit with integer keys and
+/// zero string cloning or post-walk remapping.
+struct IdSymRecorder {
+    unit_pos: LookupMap<u32, u32>,
+    unit_keys: Vec<(u32, SmallRefList)>,
+}
+
+impl IdSymRecorder {
+    fn new() -> Self {
+        Self {
+            unit_pos: LookupMap::with_capacity(64),
+            unit_keys: Vec::with_capacity(64),
+        }
+    }
+
+    fn start_unit(&mut self, key_cap: usize) {
+        self.unit_keys.clear();
+        self.unit_pos.clear();
+        if self.unit_keys.capacity() < key_cap {
+            self.unit_keys.reserve(key_cap - self.unit_keys.len());
+        }
+        if self.unit_pos.capacity() < key_cap {
+            self.unit_pos.reserve(key_cap);
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, sym_id: u32, node: NodeId) {
+        if let Some(&pos) = self.unit_pos.get(&sym_id) {
+            self.unit_keys[pos as usize].1.push(node);
+        } else {
+            let pos = self.unit_keys.len() as u32;
+            self.unit_pos.insert(sym_id, pos);
+            self.unit_keys.push((sym_id, SmallRefList::One(node)));
+        }
+    }
+
+    fn finish_unit(&mut self) -> GroupedSymRefs {
+        if self.unit_keys.is_empty() {
+            return GroupedSymRefs::default();
+        }
+        let total_nodes: usize = self.unit_keys.iter().map(|(_, v)| v.len()).sum();
+        let mut keys = Vec::with_capacity(self.unit_keys.len());
+        let mut nodes = Vec::with_capacity(total_nodes);
+        for (sym_id, v) in self.unit_keys.drain(..) {
+            let start = nodes.len() as u32;
+            match v {
+                SmallRefList::One(n) => nodes.push(n),
+                SmallRefList::Many(v) => nodes.extend_from_slice(&v),
+            }
+            let end = nodes.len() as u32;
+            keys.push((sym_id, start, end));
+        }
+        GroupedSymRefs {
+            keys: keys.into_boxed_slice(),
+            nodes: nodes.into_boxed_slice(),
+        }
+    }
+}
+
 /// Rust-only (performance divergence): direct read-only `&Ast` walker for
 /// `ReferenceMapBuildingCallback`. Only builds `global_scope` (reusing `SyntacticScopeCache`,
 /// avoiding creating local scopes across the whole AST) and fans out independent script chunks
@@ -894,8 +1043,10 @@ struct ReferenceMapBuilder<'a, 'b, 'u> {
     ast: &'a Ast,
     coding_convention: &'a dyn CodingConvention,
     extern_props: &'a IndexSet<JsString>,
-    global_names: &'a LookupSet<JsString>,
-    global_name_bloom: [u64; 64],
+    extern_props_bloom: Option<&'a [u64; BLOOM64K_WORDS]>,
+    global_names: Option<&'a LookupSet<JsString>>,
+    name_universe: Option<&'a SymbolUniverse>,
+    global_name_bloom: &'a [u64; BLOOM32K_WORDS],
     consider_externs: bool,
     current_script: Option<NodeId>,
     current_node: Option<NodeId>,
@@ -903,7 +1054,7 @@ struct ReferenceMapBuilder<'a, 'b, 'u> {
     props: IndexMap<JsString, Vec<NodeId>>,
     /// Rust-only (performance divergence): when set, the references of the walked unit are
     /// recorded here using persistent `u32` symbol IDs (`UnitReferenceCache`).
-    rec_names: Option<&'b mut SymRecorder<'a, 'u>>,
+    rec_names: Option<&'b mut IdSymRecorder>,
     rec_props: Option<&'b mut SymRecorder<'a, 'u>>,
 }
 
@@ -1240,12 +1391,13 @@ struct CollectedMeta {
 pub(crate) struct UnitReferenceCache {
     /// The extern-property set the props were filtered with (None: none was set).
     extern_props: Option<Arc<IndexSet<JsString>>>,
-    /// Monotonically growing superset of non-extern global names ever seen across runs so local
-    /// variable names are rejected in 2 cycles by `tracked_global_bloom` and never interned.
-    tracked_global_names: LookupSet<JsString>,
-    tracked_global_bloom: [u64; 64],
+    /// L1-resident 2-hash 64K-bit Bloom filter for `extern_props`.
+    extern_props_bloom: Box<[u64; BLOOM64K_WORDS]>,
+    /// L1-resident 2-hash 32K-bit Bloom filter for `name_universe` (monotonically growing superset
+    /// of non-extern global names ever seen across runs).
+    tracked_global_bloom: Box<[u64; BLOOM32K_WORDS]>,
     tracked_global_gen: u32,
-    /// Persistent name string -> `u32` ID interner (only tracked global names).
+    /// Persistent name string -> `u32` ID interner (contains exactly the tracked global names).
     name_universe: SymbolUniverse,
     /// Persistent prop string -> `u32` ID interner.
     prop_universe: SymbolUniverse,
@@ -1258,8 +1410,8 @@ impl Default for UnitReferenceCache {
     fn default() -> Self {
         Self {
             extern_props: None,
-            tracked_global_names: LookupSet::default(),
-            tracked_global_bloom: [0u64; 64],
+            extern_props_bloom: Box::new([0u64; BLOOM64K_WORDS]),
+            tracked_global_bloom: Box::new([0u64; BLOOM32K_WORDS]),
             tracked_global_gen: 0,
             name_universe: SymbolUniverse::default(),
             prop_universe: SymbolUniverse::default(),
@@ -1834,21 +1986,33 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                                 let mut st = Some(first);
                                 while let Some(s) = st {
                                     let len = s.get_length(ast).max(0) as usize;
-                                    let before_len = units.len();
-                                    if try_push_split_top_level_iife(
-                                        ast,
-                                        coding_convention,
-                                        c,
-                                        s,
-                                        &mut units,
-                                        0,
-                                    ) {
-                                        if !chunk.is_empty() {
-                                            let split_tail = units.split_off(before_len);
-                                            flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
-                                            units.extend(split_tail);
+                                    let split_pushed = if len >= SUB_IIFE_SPLIT_CHARS {
+                                        let before_len = units.len();
+                                        if try_push_split_top_level_iife(
+                                            ast,
+                                            coding_convention,
+                                            c,
+                                            s,
+                                            &mut units,
+                                            0,
+                                        ) {
+                                            if !chunk.is_empty() {
+                                                let split_tail = units.split_off(before_len);
+                                                flush_chunk(
+                                                    &mut units,
+                                                    &mut chunk,
+                                                    &mut chunk_chars,
+                                                );
+                                                units.extend(split_tail);
+                                            }
+                                            true
+                                        } else {
+                                            false
                                         }
                                     } else {
+                                        false
+                                    };
+                                    if !split_pushed {
                                         if !chunk.is_empty()
                                             && (chunk.len() >= SUB_IIFE_CHUNK_STMTS
                                                 || chunk_chars + len >= SUB_IIFE_CHUNK_CHARS)
@@ -1902,17 +2066,24 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         }
 
         let mut global_names = LookupSet::<JsString>::default();
-        let mut global_name_bloom = [0u64; 64];
+        let mut global_name_bloom = Box::new([0u64; BLOOM32K_WORDS]);
         for var in global_scope.get_var_iterable(compiler) {
             if consider_externs || !var.is_extern(compiler) {
                 let name = var.get_name(compiler);
-                let h = name.hash_code() as usize;
-                global_name_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
+                bloom32k_insert(&mut global_name_bloom, &name);
                 global_names.insert(name);
             }
         }
 
-        let threads = parallel_thread_count_for_chars(units.len(), 2, root_chars, 500_000, 8);
+        // Rust-only (performance divergence): when `consider_externs` is true (e.g.
+        // `PureFunctionIdentifier`), include externs character count when picking worker threads
+        // so walking the ~250K extern AST nodes also parallelizes on small/medium user bundles.
+        let walk_chars = if consider_externs {
+            root_chars.saturating_add(root_source_chars(&compiler.ast, externs))
+        } else {
+            root_chars
+        };
+        let threads = parallel_thread_count_for_chars(units.len(), 2, walk_chars, 500_000, 8);
 
         if threads <= 1 {
             let err = {
@@ -1922,8 +2093,10 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     ast,
                     coding_convention,
                     extern_props: &extern_props,
-                    global_names: &global_names,
-                    global_name_bloom,
+                    extern_props_bloom: None,
+                    global_names: Some(&global_names),
+                    name_universe: None,
+                    global_name_bloom: &global_name_bloom,
                     consider_externs,
                     current_script: None,
                     current_node: None,
@@ -2013,6 +2186,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             let coding_convention = compiler.get_coding_convention();
             let extern_props_ref = &*extern_props;
             let global_names_ref = &global_names;
+            let global_bloom_ref: &[u64; BLOOM32K_WORDS] = &global_name_bloom;
             let units_ref = &units;
             let worker_batches = crate::parallel_parse::run_scoped_indexed(
                 "closure-optcalls",
@@ -2023,8 +2197,10 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                         ast,
                         coding_convention,
                         extern_props: extern_props_ref,
-                        global_names: global_names_ref,
-                        global_name_bloom,
+                        extern_props_bloom: None,
+                        global_names: Some(global_names_ref),
+                        name_universe: None,
+                        global_name_bloom: global_bloom_ref,
                         consider_externs,
                         current_script: None,
                         current_node: None,
@@ -2128,16 +2304,23 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         if !same_props {
             cache.units.clear();
             cache.prev_merged = None;
+            cache.extern_props_bloom.fill(0);
+            if let Some(ref props) = set_props {
+                for p in props.iter() {
+                    bloom64k_insert(&mut cache.extern_props_bloom, p);
+                }
+            }
         }
-        // Update monotonically growing `tracked_global_names` + L1 bloom filter so non-global
-        // local variables are rejected in 2 cycles during walks and never interned.
+        // Pre-intern all current non-extern global names into `cache.name_universe` and populate
+        // the 2-hash 32K-bit L1 bloom filter so walks resolve global names to dense `u32` IDs in
+        // a single lookup with zero worker-local string tables or post-walk remapping.
         let mut added_global_name = false;
         for var in global_scope.get_var_iterable(compiler) {
             if !var.is_extern(compiler) {
                 let name = var.get_name(compiler);
-                if cache.tracked_global_names.insert(name.clone()) {
-                    let h = name.hash_code() as usize;
-                    cache.tracked_global_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
+                if cache.name_universe.get_id(&name).is_none() {
+                    bloom32k_insert(&mut cache.tracked_global_bloom, &name);
+                    cache.name_universe.intern_owned(name);
                     added_global_name = true;
                 }
             }
@@ -2274,13 +2457,14 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             ast: &'a Ast,
             coding_convention: &'a dyn CodingConvention,
             extern_props: &'a IndexSet<JsString>,
-            tracked_globals: &'a LookupSet<JsString>,
-            tracked_bloom: [u64; 64],
+            extern_props_bloom: &'a [u64; BLOOM64K_WORDS],
+            name_universe: &'a SymbolUniverse,
+            tracked_bloom: &'a [u64; BLOOM32K_WORDS],
             tracked_global_gen: u32,
             unit: &OptCallUnit,
             script_before: Option<NodeId>,
             prev_sizes: [usize; 3],
-            rec_names: &mut SymRecorder<'a, 'u>,
+            rec_names: &mut IdSymRecorder,
             rec_props: &mut SymRecorder<'a, 'u>,
         ) -> Result<UnitReferences, WalkFailure> {
             let [names_cap, props_cap, quoted_cap] = prev_sizes;
@@ -2292,7 +2476,9 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 ast,
                 coding_convention,
                 extern_props,
-                global_names: tracked_globals,
+                extern_props_bloom: Some(extern_props_bloom),
+                global_names: None,
+                name_universe: Some(name_universe),
                 global_name_bloom: tracked_bloom,
                 consider_externs: false,
                 current_script: script_before,
@@ -2310,7 +2496,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     }
                 } else {
                     for &n in &unit.nodes {
-                        builder.walk_node_recording_quoted(n, true, &mut quoted_vec);
+                        builder.walk_node_recording_quoted(n, &mut quoted_vec);
                     }
                 }
             })) {
@@ -2334,24 +2520,26 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn walk_unit_names_only<'a, 'u>(
+        fn walk_unit_names_only<'a>(
             ast: &'a Ast,
             coding_convention: &'a dyn CodingConvention,
             extern_props: &'a IndexSet<JsString>,
-            tracked_globals: &'a LookupSet<JsString>,
-            tracked_bloom: [u64; 64],
+            name_universe: &'a SymbolUniverse,
+            tracked_bloom: &'a [u64; BLOOM32K_WORDS],
             tracked_global_gen: u32,
             unit: &OptCallUnit,
             script_before: Option<NodeId>,
             old: &Arc<UnitReferences>,
-            rec_names: &mut SymRecorder<'a, 'u>,
+            rec_names: &mut IdSymRecorder,
         ) -> Result<UnitReferences, WalkFailure> {
             rec_names.start_unit(old.names.keys.len());
             let mut builder = ReferenceMapBuilder {
                 ast,
                 coding_convention,
                 extern_props,
-                global_names: tracked_globals,
+                extern_props_bloom: None,
+                global_names: None,
+                name_universe: Some(name_universe),
                 global_name_bloom: tracked_bloom,
                 consider_externs: false,
                 current_script: script_before,
@@ -2368,7 +2556,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     }
                 } else {
                     for &n in &unit.nodes {
-                        builder.walk_node_names_only(n, true);
+                        builder.walk_node_names_only(n);
                     }
                 }
             })) {
@@ -2403,11 +2591,10 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             .sum();
         let threads = parallel_thread_count_for_chars(stale.len(), 2, stale_chars, 500_000, 8);
 
-        /// One worker thread's walked chunks plus its single deduplicated local string tables
-        /// (at most `threads` tables total, not one per stolen slice!).
+        /// One worker thread's walked chunks plus its single deduplicated local property string
+        /// table (names are pre-interned into `cache.name_universe`).
         struct WorkerFreshResult {
             chunks: Vec<(usize, Vec<UnitWalkResult>)>,
-            local_names: Vec<JsString>,
             local_props: Vec<JsString>,
         }
         let mut worker_results: Vec<WorkerFreshResult> = Vec::new();
@@ -2416,11 +2603,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             let coding_convention = compiler.get_coding_convention();
             let name_universe = &cache.name_universe;
             let prop_universe = &cache.prop_universe;
-            let tracked_globals = &cache.tracked_global_names;
-            let tracked_bloom = cache.tracked_global_bloom;
+            let tracked_bloom: &[u64; BLOOM32K_WORDS] = &cache.tracked_global_bloom;
+            let extern_props_bloom: &[u64; BLOOM64K_WORDS] = &cache.extern_props_bloom;
             let names_only_ref = &names_only_base;
             if threads <= 1 {
-                let mut rec_names = SymRecorder::new(name_universe);
+                let mut rec_names = IdSymRecorder::new();
                 let mut rec_props = SymRecorder::new(prop_universe);
                 let mut out = Vec::with_capacity(stale.len());
                 for &(i, names_only) in &stale {
@@ -2429,7 +2616,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                             ast,
                             coding_convention,
                             extern_props,
-                            tracked_globals,
+                            name_universe,
                             tracked_bloom,
                             tracked_global_gen,
                             &units[i],
@@ -2443,7 +2630,8 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                             ast,
                             coding_convention,
                             extern_props,
-                            tracked_globals,
+                            extern_props_bloom,
+                            name_universe,
                             tracked_bloom,
                             tracked_global_gen,
                             &units[i],
@@ -2462,12 +2650,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 }
                 worker_results.push(WorkerFreshResult {
                     chunks: vec![(0, out)],
-                    local_names: rec_names.local_strings,
                     local_props: rec_props.local_strings,
                 });
             } else {
                 // Partition `stale` into ~4x threads contiguous char-balanced slices and steal
-                // them across `threads` persistent workers, each owning ONE `SymRecorder` pair.
+                // them across `threads` persistent workers, each owning ONE recorder pair.
                 let weights: Vec<usize> = stale
                     .iter()
                     .map(|&(i, names_only)| {
@@ -2505,7 +2692,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 let prev_sizes_ref = &previous_sizes;
                 let extern_props_ref: &IndexSet<JsString> = extern_props;
                 let run_worker = || -> WorkerFreshResult {
-                    let mut rec_names = SymRecorder::new(name_universe);
+                    let mut rec_names = IdSymRecorder::new();
                     let mut rec_props = SymRecorder::new(prop_universe);
                     let mut chunks = Vec::new();
                     loop {
@@ -2520,7 +2707,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                                     ast,
                                     coding_convention,
                                     extern_props_ref,
-                                    tracked_globals,
+                                    name_universe,
                                     tracked_bloom,
                                     tracked_global_gen,
                                     &units[i],
@@ -2534,7 +2721,8 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                                     ast,
                                     coding_convention,
                                     extern_props_ref,
-                                    tracked_globals,
+                                    extern_props_bloom,
+                                    name_universe,
                                     tracked_bloom,
                                     tracked_global_gen,
                                     &units[i],
@@ -2555,7 +2743,6 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     }
                     WorkerFreshResult {
                         chunks,
-                        local_names: rec_names.local_strings,
                         local_props: rec_props.local_strings,
                     }
                 };
@@ -2577,15 +2764,10 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             }
         }
 
-        // Intern each worker thread's newly discovered strings once (<= 8 tables) and remap.
+        // Intern each worker thread's newly discovered prop strings once (<= 8 tables) and remap.
         let mut fresh: Vec<Option<Result<(UnitReferences, bool), WalkFailure>>> =
             (0..stale.len()).map(|_| None).collect();
         for wr in worker_results {
-            let name_remap: Vec<u32> = wr
-                .local_names
-                .into_iter()
-                .map(|s| cache.name_universe.intern_owned(s))
-                .collect();
             let prop_remap: Vec<u32> = wr
                 .local_props
                 .into_iter()
@@ -2593,13 +2775,13 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 .collect();
             for (chunk_start, out_units) in wr.chunks {
                 for (k, mut res) in out_units.into_iter().enumerate() {
-                    if let Ok((walked, names_only)) = &mut res {
-                        walked.names.remap_local(&name_remap);
-                        if !*names_only {
-                            Arc::get_mut(&mut walked.props)
-                                .expect("fresh props Arc is unique")
-                                .remap_local(&prop_remap);
-                        }
+                    if let Ok((walked, names_only)) = &mut res
+                        && !*names_only
+                        && !prop_remap.is_empty()
+                    {
+                        Arc::get_mut(&mut walked.props)
+                            .expect("fresh props Arc is unique")
+                            .remap_local(&prop_remap);
                     }
                     fresh[chunk_start + k] = Some(res);
                 }
@@ -2994,6 +3176,37 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         let ast = self.ast;
         let token = n.get_token(ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(first) = n.get_first_child(ast) {
+                    let mut child = Some(first);
+                    while let Some(c) = child {
+                        self.walk_node(c, in_global_scope);
+                        child = c.get_next(ast);
+                    }
+                }
+                self.maybe_add_name_reference(n, n);
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_node(c, in_global_scope);
+                }
+                self.maybe_add_prop_reference(n.get_string_ref(ast), n);
+                return;
+            }
             Token::SCRIPT => {
                 if !((self.consider_externs && in_global_scope) || !n.is_from_externs(ast)) {
                     return;
@@ -3065,24 +3278,53 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         self.visit(n, token);
     }
 
-    fn walk_node_recording_quoted(
-        &mut self,
-        n: NodeId,
-        in_global_scope: bool,
-        quoted: &mut Vec<(NodeId, bool)>,
-    ) {
+    /// Rust-only (performance divergence): specialized walker for `!consider_externs` cached
+    /// walks — omits dead `in_global_scope` tracking and short-circuits common leaf/NAME/GETPROP
+    /// nodes in one dispatch.
+    fn walk_node_recording_quoted(&mut self, n: NodeId, quoted: &mut Vec<(NodeId, bool)>) {
         let ast = self.ast;
         let token = n.get_token(ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(first) = n.get_first_child(ast) {
+                    let mut child = Some(first);
+                    while let Some(c) = child {
+                        self.walk_node_recording_quoted(c, quoted);
+                        child = c.get_next(ast);
+                    }
+                }
+                self.maybe_add_name_reference(n, n);
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_node_recording_quoted(c, quoted);
+                }
+                self.maybe_add_prop_reference(n.get_string_ref(ast), n);
+                return;
+            }
             Token::SCRIPT => {
-                if !((self.consider_externs && in_global_scope) || !n.is_from_externs(ast)) {
+                if n.is_from_externs(ast) {
                     return;
                 }
                 let prev_script = self.current_script;
                 self.current_script = Some(n);
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
-                    self.walk_node_recording_quoted(c, in_global_scope, quoted);
+                    self.walk_node_recording_quoted(c, quoted);
                     child = c.get_next(ast);
                 }
                 self.current_script = prev_script;
@@ -3092,20 +3334,16 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 let class_name = n.get_first_child(ast).unwrap();
                 let extends_clause = class_name.get_next(ast).unwrap();
                 let body = extends_clause.get_next(ast).unwrap();
-                self.walk_node_recording_quoted(extends_clause, in_global_scope, quoted);
-                self.walk_node_recording_quoted(class_name, false, quoted);
-                self.walk_node_recording_quoted(body, false, quoted);
+                self.walk_node_recording_quoted(extends_clause, quoted);
+                self.walk_node_recording_quoted(class_name, quoted);
+                self.walk_node_recording_quoted(body, quoted);
                 return;
             }
             Token::CLASS_MEMBERS => {
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        self.walk_node_recording_quoted(
-                            c.get_first_child(ast).unwrap(),
-                            false,
-                            quoted,
-                        );
+                        self.walk_node_recording_quoted(c.get_first_child(ast).unwrap(), quoted);
                     }
                     child = c.get_next(ast);
                 }
@@ -3113,43 +3351,26 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 while let Some(c) = child {
                     match c.get_token(ast) {
                         Token::COMPUTED_PROP => {
-                            self.walk_node_recording_quoted(
-                                c.get_last_child(ast).unwrap(),
-                                false,
-                                quoted,
-                            );
+                            self.walk_node_recording_quoted(c.get_last_child(ast).unwrap(), quoted);
                         }
                         Token::COMPUTED_FIELD_DEF => {
                             if c.has_two_children(ast) {
                                 self.walk_node_recording_quoted(
                                     c.get_last_child(ast).unwrap(),
-                                    false,
                                     quoted,
                                 );
                             }
                         }
-                        _ => self.walk_node_recording_quoted(c, false, quoted),
+                        _ => self.walk_node_recording_quoted(c, quoted),
                     }
                     child = c.get_next(ast);
                 }
                 return;
             }
             _ => {
-                let child_global = in_global_scope
-                    && !matches!(
-                        token,
-                        Token::FUNCTION
-                            | Token::MODULE_BODY
-                            | Token::BLOCK
-                            | Token::FOR
-                            | Token::FOR_IN
-                            | Token::FOR_OF
-                            | Token::FOR_AWAIT_OF
-                            | Token::SWITCH_BODY
-                    );
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
-                    self.walk_node_recording_quoted(c, child_global, quoted);
+                    self.walk_node_recording_quoted(c, quoted);
                     child = c.get_next(ast);
                 }
             }
@@ -3157,19 +3378,49 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         self.visit_recording_quoted(n, token, quoted);
     }
 
-    fn walk_node_names_only(&mut self, n: NodeId, in_global_scope: bool) {
+    fn walk_node_names_only(&mut self, n: NodeId) {
         let ast = self.ast;
         let token = n.get_token(ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(first) = n.get_first_child(ast) {
+                    let mut child = Some(first);
+                    while let Some(c) = child {
+                        self.walk_node_names_only(c);
+                        child = c.get_next(ast);
+                    }
+                }
+                self.maybe_add_name_reference(n, n);
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_node_names_only(c);
+                }
+                return;
+            }
             Token::SCRIPT => {
-                if !((self.consider_externs && in_global_scope) || !n.is_from_externs(ast)) {
+                if n.is_from_externs(ast) {
                     return;
                 }
                 let prev_script = self.current_script;
                 self.current_script = Some(n);
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
-                    self.walk_node_names_only(c, in_global_scope);
+                    self.walk_node_names_only(c);
                     child = c.get_next(ast);
                 }
                 self.current_script = prev_script;
@@ -3179,16 +3430,16 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 let class_name = n.get_first_child(ast).unwrap();
                 let extends_clause = class_name.get_next(ast).unwrap();
                 let body = extends_clause.get_next(ast).unwrap();
-                self.walk_node_names_only(extends_clause, in_global_scope);
-                self.walk_node_names_only(class_name, false);
-                self.walk_node_names_only(body, false);
+                self.walk_node_names_only(extends_clause);
+                self.walk_node_names_only(class_name);
+                self.walk_node_names_only(body);
                 return;
             }
             Token::CLASS_MEMBERS => {
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        self.walk_node_names_only(c.get_first_child(ast).unwrap(), false);
+                        self.walk_node_names_only(c.get_first_child(ast).unwrap());
                     }
                     child = c.get_next(ast);
                 }
@@ -3196,35 +3447,23 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                 while let Some(c) = child {
                     match c.get_token(ast) {
                         Token::COMPUTED_PROP => {
-                            self.walk_node_names_only(c.get_last_child(ast).unwrap(), false);
+                            self.walk_node_names_only(c.get_last_child(ast).unwrap());
                         }
                         Token::COMPUTED_FIELD_DEF => {
                             if c.has_two_children(ast) {
-                                self.walk_node_names_only(c.get_last_child(ast).unwrap(), false);
+                                self.walk_node_names_only(c.get_last_child(ast).unwrap());
                             }
                         }
-                        _ => self.walk_node_names_only(c, false),
+                        _ => self.walk_node_names_only(c),
                     }
                     child = c.get_next(ast);
                 }
                 return;
             }
             _ => {
-                let child_global = in_global_scope
-                    && !matches!(
-                        token,
-                        Token::FUNCTION
-                            | Token::MODULE_BODY
-                            | Token::BLOCK
-                            | Token::FOR
-                            | Token::FOR_IN
-                            | Token::FOR_OF
-                            | Token::FOR_AWAIT_OF
-                            | Token::SWITCH_BODY
-                    );
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
-                    self.walk_node_names_only(c, child_global);
+                    self.walk_node_names_only(c);
                     child = c.get_next(ast);
                 }
             }
@@ -3287,15 +3526,16 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
     #[inline]
     fn maybe_add_name_reference(&mut self, name_node: NodeId, n: NodeId) {
         let name = name_node.get_string_ref(self.ast);
-        let h = name.hash_code() as usize;
-        if (self.global_name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) == 0 {
+        if !bloom32k_contains(self.global_name_bloom, name) {
             return;
         }
-        if self.global_names.contains(name) {
-            if let Some(rec) = &mut self.rec_names {
-                rec.record(name, n);
-                return;
+        if let Some(rec) = &mut self.rec_names {
+            if let Some(sym_id) = self.name_universe.unwrap().get_id(name) {
+                rec.record(sym_id, n);
             }
+            return;
+        }
+        if self.global_names.unwrap().contains(name) {
             if let Some(refs) = self.names.get_mut(name) {
                 refs.push(n);
             } else {
@@ -3307,16 +3547,23 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
     // port: OptimizeCalls.ReferenceMapBuildingCallback#maybeAddPropReference
     #[inline]
     fn maybe_add_prop_reference(&mut self, name: &'a JsString, n: NodeId) {
-        if self.consider_externs || !self.extern_props.contains(name) {
-            if let Some(rec) = &mut self.rec_props {
-                rec.record(name, n);
+        if !self.consider_externs {
+            let may_be_extern = match self.extern_props_bloom {
+                Some(bloom) => bloom64k_contains(bloom, name),
+                None => true,
+            };
+            if may_be_extern && self.extern_props.contains(name) {
                 return;
             }
-            if let Some(refs) = self.props.get_mut(name) {
-                refs.push(n);
-            } else {
-                self.props.insert(name.clone(), vec![n]);
-            }
+        }
+        if let Some(rec) = &mut self.rec_props {
+            rec.record(name, n);
+            return;
+        }
+        if let Some(refs) = self.props.get_mut(name) {
+            refs.push(n);
+        } else {
+            self.props.insert(name.clone(), vec![n]);
         }
     }
 
