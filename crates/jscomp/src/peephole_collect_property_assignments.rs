@@ -100,29 +100,51 @@ impl AbstractPeepholeOptimization for PeepholeCollectPropertyAssignments {
         // and start processing there.
         let mut child = subtree.get_first_child(compiler);
         while let Some(cur) = child {
-            let cur_tok = cur.get_token(compiler);
-            let is_decl = matches!(cur_tok, Token::VAR | Token::LET | Token::CONST);
-            let is_expr_assign = cur_tok == Token::EXPR_RESULT
-                && cur
-                    .get_first_child(compiler)
-                    .is_some_and(|c| c.is_assign(compiler));
-            if !is_decl && !is_expr_assign {
-                child = cur.get_next(compiler);
-                continue;
-            }
-            // Rust-only (performance divergence): when `cur` has one child (the common case),
-            // reject non-object/non-array initializers before inspecting `cur.get_next()` (which
-            // chases 3 AST links). Multi-declarator `var` keeps Java's precondition order.
-            if cur.has_one_child(compiler) {
-                let value = Self::get_value(compiler, cur);
-                if !value.is_some_and(|v| Self::is_interesting_value(compiler, v)) {
-                    child = cur.get_next(compiler);
+            let Some(next) = cur.get_next(compiler) else {
+                break;
+            };
+            // Rust-only (performance divergence): inline token + `{}`/`[]` value checks on
+            // single-child declarations and assignments instead of calling `get_value` on every
+            // statement, while keeping Java's precondition order for multi-declarator declarations.
+            match cur.get_token(compiler) {
+                Token::EXPR_RESULT => {
+                    let Some(assign) = cur.get_first_child(compiler) else {
+                        child = Some(next);
+                        continue;
+                    };
+                    if !assign.is_assign(compiler) {
+                        child = Some(next);
+                        continue;
+                    }
+                    let Some(val) = assign.get_last_child(compiler) else {
+                        child = Some(next);
+                        continue;
+                    };
+                    if !matches!(val.get_token(compiler), Token::OBJECTLIT | Token::ARRAYLIT) {
+                        child = Some(next);
+                        continue;
+                    }
+                }
+                Token::VAR | Token::LET | Token::CONST => {
+                    if cur.has_one_child(compiler) {
+                        let Some(val) = cur.get_first_first_child(compiler) else {
+                            child = Some(next);
+                            continue;
+                        };
+                        if !matches!(val.get_token(compiler), Token::OBJECTLIT | Token::ARRAYLIT) {
+                            child = Some(next);
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    child = Some(next);
                     continue;
                 }
             }
-            if !Self::is_property_assignment_to_name(compiler, cur.get_next(compiler)) {
+            if !Self::is_property_assignment_to_name(compiler, Some(next)) {
                 // Quick check to see if there's anything to collapse.
-                child = cur.get_next(compiler);
+                child = Some(next);
                 continue;
             }
 
