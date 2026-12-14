@@ -60,8 +60,8 @@ fn decode_or_cached_strings(index: &'static Index, bytes: &'static [u8]) -> Arc<
     let fast_mode = fast_types_to_colors_mode();
     if fast_mode != FastTypesToColorsMode::Off && is_builtin_index(index) {
         let cached = CACHED_STRINGS.get_or_init(|| {
-            Arc::new(StringPool::from_proto(
-                &StringPoolProto::parse_from(&bytes[index.strings.clone()]).unwrap(),
+            Arc::new(StringPool::from_static_proto_bytes(
+                &bytes[index.strings.clone()],
             ))
         });
         if fast_mode == FastTypesToColorsMode::Verify {

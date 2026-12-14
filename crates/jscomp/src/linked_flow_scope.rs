@@ -335,6 +335,7 @@ impl LinkedFlowScope {
             // undeclared qualified names in the global scope) with no real benefit.
             return self;
         }
+        let mut known_overlay_scope: Option<TypedScope> = None;
         let mut v = self.syntactic_scope.get_var(compiler, symbol);
         if v.is_none() && !self.function_scope.is_bottom(compiler) {
             // NOTE(sdh): Qualified names are declared on scopes lazily via this method.
@@ -348,8 +349,15 @@ impl LinkedFlowScope {
             // undeclared.
             let root_var = self.syntactic_scope.get_var_of_root(compiler, symbol);
             let root_scope = match root_var {
-                Some(root_var) => root_var.get_scope(compiler),
-                None => self.syntactic_scope.get_global_scope(compiler),
+                Some(root_var) => {
+                    let s = root_var.get_scope(compiler);
+                    known_overlay_scope = Some(s);
+                    s
+                }
+                None => {
+                    known_overlay_scope = Some(self.function_scope);
+                    self.syntactic_scope.get_global_scope(compiler)
+                }
             };
             let input = NodeUtil::get_input_id(compiler, node)
                 .and_then(|input_id| compiler.get_input(&input_id).cloned());
@@ -365,6 +373,12 @@ impl LinkedFlowScope {
 
         let declared_type = v.and_then(|v| v.get_type(compiler));
         if let Some(v) = v {
+            if known_overlay_scope.is_none() {
+                let s = v.get_scope(compiler);
+                if !s.is_global(compiler) {
+                    known_overlay_scope = Some(s);
+                }
+            }
             if !v.is_type_inferred(compiler) {
                 // Use the inferred type over the declared type only if the
                 // inferred type is a strict subtype of the declared type.
@@ -388,7 +402,9 @@ impl LinkedFlowScope {
                 }
             }
         }
-        self.infer_slot_type_owned(compiler, symbol, Some(inferred_type))
+        let overlay_scope =
+            known_overlay_scope.unwrap_or_else(|| self.get_scope_for_name(compiler, symbol));
+        self.infer_slot_type_in_owned(overlay_scope, symbol, Some(inferred_type))
     }
 
     fn with_syntactic_scope_persistent(

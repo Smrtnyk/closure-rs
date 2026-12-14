@@ -69,11 +69,450 @@ pub(super) enum JsPropStatus {
     Invalidated,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct JsPropInfo {
+    pub(super) status: JsPropStatus,
+    pub(super) first_owner: Option<ColorId>,
+    pub(super) multiple_js_owners: bool,
+}
+
+/// Rust-only (performance divergence): compact post-order event recorded while scanning `root`
+/// so `compact` mode never walks `root` a second time.
+pub(super) enum JsRefEvent {
+    PropUse {
+        prop_id: u32,
+        site: NodeId,
+        owner: Option<Color>,
+        from_externs: bool,
+    },
+    CreateNode(Color),
+}
+
 /// Result of scanning only the user JS AST (`root`) before touching externs or `ColorGraph`.
 pub(super) struct JsCandidateScan {
-    pub(super) props: LookupMap<JsString, (u32, JsPropStatus)>,
+    pub(super) name_to_id: LookupMap<JsString, u32>,
+    pub(super) prop_names: Vec<JsString>,
+    pub(super) prop_info: Vec<JsPropInfo>,
+    pub(super) events: Vec<JsRefEvent>,
     pub(super) has_candidate: bool,
     pub(super) js_has_potential_accessor: bool,
+}
+
+/// Rust-only (performance divergence): lightweight tracker for extern-only and `AllKeepOriginal`
+/// properties in `compact` mode. Avoids allocating ~8,600 `PropertyClustering` structs,
+/// `UnionFind`s, `use_sites` maps, and per-node `associated_props` `IndexMap`s while preserving
+/// exact `RenamePropagation` FIFO edge scheduling.
+pub(super) struct ExternOnlyTracker {
+    pub(super) name_to_id: LookupMap<JsString, u32>,
+    pub(super) names: Vec<JsString>,
+    pub(super) invalidated: Vec<bool>,
+    pub(super) node_props: Vec<Vec<u32>>,
+}
+
+impl ExternOnlyTracker {
+    pub(super) fn with_capacity(props_cap: usize, nodes_cap: usize) -> Self {
+        Self {
+            name_to_id: LookupMap::with_capacity(props_cap),
+            names: Vec::with_capacity(props_cap),
+            invalidated: Vec::with_capacity(props_cap),
+            node_props: Vec::with_capacity(nodes_cap),
+        }
+    }
+
+    #[inline]
+    pub(super) fn record(
+        &mut self,
+        arena: &DisambiguateArena,
+        name: &JsString,
+        flat_owner: ColorGraphNodeId,
+    ) {
+        let ext_id = if let Some(&id) = self.name_to_id.get(name) {
+            id
+        } else {
+            let id = self.names.len() as u32;
+            let owned = name.clone();
+            self.names.push(owned.clone());
+            self.invalidated.push(false);
+            self.name_to_id.insert(owned, id);
+            id
+        };
+        if flat_owner.get_color(arena).is_invalidating() {
+            self.invalidated[ext_id as usize] = true;
+            return;
+        }
+        if self.invalidated[ext_id as usize] {
+            return;
+        }
+        let idx = flat_owner.0 as usize;
+        if self.node_props.len() <= idx {
+            self.node_props.resize_with(idx + 1, Vec::new);
+        }
+        self.node_props[idx].push(ext_id);
+    }
+
+    #[inline]
+    pub(super) fn add_to_node(&mut self, node: ColorGraphNodeId, ext_id: u32) {
+        if self.invalidated[ext_id as usize] {
+            return;
+        }
+        let idx = node.0 as usize;
+        if self.node_props.len() <= idx {
+            self.node_props.resize_with(idx + 1, Vec::new);
+        }
+        self.node_props[idx].push(ext_id);
+    }
+}
+
+/// Rust-only (performance divergence): fast `compact`-mode collector that walks only `externs`
+/// and replays `JsCandidateScan::events` for `root`, allocating `PropertyClustering` structs only
+/// for JS `Candidate` properties and routing extern-only / `AllKeepOriginal` names into
+/// [`ExternOnlyTracker`].
+pub(super) struct CompactExternCollector<'a> {
+    js_name_to_id: LookupMap<JsString, u32>,
+    js_prop_names: Vec<JsString>,
+    js_prop_to_cand: Vec<Option<PropertyClusteringId>>,
+    js_prop_status: Vec<JsPropStatus>,
+    prop_index: IndexMap<JsString, PropertyClusteringId>,
+    pending_uses: Vec<PropertyUse>,
+    extern_tracker: ExternOnlyTracker,
+    flattener: &'a mut dyn ColorGraphNodeFactoryMethods,
+    arena: &'a mut DisambiguateArena,
+    is_property_reflector: &'a dyn Fn(&AbstractCompiler, NodeId) -> bool,
+}
+
+impl<'a> CompactExternCollector<'a> {
+    pub(super) fn new(
+        js_scan: JsCandidateScan,
+        extern_cap: usize,
+        flattener: &'a mut dyn ColorGraphNodeFactoryMethods,
+        arena: &'a mut DisambiguateArena,
+        is_property_reflector: &'a dyn Fn(&AbstractCompiler, NodeId) -> bool,
+    ) -> (Self, Vec<JsRefEvent>) {
+        let num_js_props = js_scan.prop_names.len();
+        let mut js_prop_to_cand = vec![None; num_js_props];
+        let mut js_prop_status = vec![JsPropStatus::Invalidated; num_js_props];
+        let mut prop_index = IndexMap::default();
+        for (idx, (name, info)) in js_scan
+            .prop_names
+            .iter()
+            .zip(&js_scan.prop_info)
+            .enumerate()
+        {
+            js_prop_status[idx] = info.status;
+            if info.status == JsPropStatus::Candidate {
+                let prop = PropertyClustering::new(arena, name.clone());
+                prop_index.insert(name.clone(), prop);
+                js_prop_to_cand[idx] = Some(prop);
+            }
+        }
+        let collector = Self {
+            js_name_to_id: js_scan.name_to_id,
+            js_prop_names: js_scan.prop_names,
+            js_prop_to_cand,
+            js_prop_status,
+            prop_index,
+            pending_uses: Vec::new(),
+            extern_tracker: ExternOnlyTracker::with_capacity(extern_cap, 2048),
+            flattener,
+            arena,
+            is_property_reflector,
+        };
+        (collector, js_scan.events)
+    }
+
+    pub(super) fn traverse_externs(&mut self, compiler: &AbstractCompiler, externs: NodeId) {
+        self.traverse_subtree(compiler, externs, false);
+    }
+
+    pub(super) fn replay_js_events(&mut self, events: Vec<JsRefEvent>) {
+        for event in events {
+            match event {
+                JsRefEvent::CreateNode(color) => {
+                    self.flattener.create_node(self.arena, Some(&color));
+                }
+                JsRefEvent::PropUse {
+                    prop_id,
+                    site,
+                    owner,
+                    from_externs,
+                } => {
+                    let flat_owner = self.flattener.create_node(self.arena, owner.as_ref());
+                    let idx = prop_id as usize;
+                    match self.js_prop_status[idx] {
+                        JsPropStatus::Invalidated => {}
+                        JsPropStatus::Candidate => {
+                            let prop = self.js_prop_to_cand[idx].unwrap();
+                            if flat_owner.get_color(self.arena).is_invalidating() {
+                                if !prop.is_invalidated(self.arena) {
+                                    let node_idx = flat_owner.get_index(self.arena);
+                                    prop.invalidate(
+                                        self.arena,
+                                        Invalidation::invalidating_type(node_idx),
+                                    );
+                                }
+                                continue;
+                            }
+                            if prop.is_invalidated(self.arena) {
+                                continue;
+                            }
+                            flat_owner
+                                .get_associated_props_mut(self.arena)
+                                .insert(prop, PropAssociation::AST);
+                            self.pending_uses.push(PropertyUse {
+                                property: prop,
+                                owner: flat_owner,
+                                site,
+                                keep_original: from_externs
+                                    || owner
+                                        .as_ref()
+                                        .is_some_and(|c| c.get_properties_keep_original_name()),
+                            });
+                        }
+                        JsPropStatus::AllKeepOriginal => {
+                            self.extern_tracker.record(
+                                self.arena,
+                                &self.js_prop_names[idx],
+                                flat_owner,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> (IndexMap<JsString, PropertyClusteringId>, ExternOnlyTracker) {
+        for usage in self.pending_uses {
+            if !usage.property.is_extern_only(self.arena)
+                && !usage.property.is_invalidated(self.arena)
+            {
+                usage.record(self.arena);
+            }
+        }
+        (self.prop_index, self.extern_tracker)
+    }
+
+    fn traverse_subtree(&mut self, compiler: &AbstractCompiler, n: NodeId, from_externs: bool) {
+        let token = n.get_token(compiler);
+        let from_externs = if token == Token::SCRIPT {
+            n.is_from_externs(compiler)
+        } else {
+            from_externs
+        };
+        let mut child = n.get_first_child(compiler);
+        while let Some(c) = child {
+            self.traverse_subtree(compiler, c, from_externs);
+            child = c.get_next(compiler);
+        }
+        match token {
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                let owner = n.get_first_child(compiler).unwrap().get_color_ref(compiler);
+                self.register_extern_use(compiler, from_externs, n, owner);
+            }
+            Token::OBJECTLIT => {
+                let parent = n.get_parent(compiler).unwrap();
+                if parent.is_call(compiler)
+                    && NodeUtil::is_object_define_properties_definition(compiler, parent)
+                {
+                    return;
+                }
+                let owner = n.get_color_ref(compiler);
+                self.traverse_objectlit_uniform(compiler, from_externs, n, owner);
+            }
+            Token::CALL => {
+                let target = n.get_first_child(compiler).unwrap();
+                if !target.is_qualified_name(compiler) {
+                    return;
+                }
+                if (self.is_property_reflector)(compiler, target) {
+                    let Some(name) = n
+                        .get_second_child(compiler)
+                        .filter(|name| name.is_string_lit(compiler))
+                    else {
+                        return;
+                    };
+                    let obj_color = name
+                        .get_next(compiler)
+                        .and_then(|obj| obj.get_color_ref(compiler));
+                    self.register_extern_use(compiler, from_externs, name, obj_color);
+                } else if NodeUtil::is_object_define_properties_definition(compiler, n) {
+                    let type_obj = n.get_second_child(compiler).unwrap();
+                    let object_literal = type_obj.get_next(compiler).unwrap();
+                    if !object_literal.is_object_lit(compiler) {
+                        return;
+                    }
+                    let r#type = type_obj.get_color_ref(compiler);
+                    self.traverse_objectlit_uniform(compiler, from_externs, object_literal, r#type);
+                }
+            }
+            Token::CLASS => {
+                let class_type = n.get_color_ref(compiler);
+                let class_members = NodeUtil::get_class_members(compiler, n);
+                let mut child = class_members.get_first_child(compiler);
+                while let Some(c) = child {
+                    match c.get_token(compiler) {
+                        Token::BLOCK
+                        | Token::COMPUTED_PROP
+                        | Token::COMPUTED_FIELD_DEF
+                        | Token::OBJECT_REST
+                        | Token::OBJECT_SPREAD => {}
+                        Token::STRING_KEY
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_FIELD_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => {
+                            if !c.is_quoted_string_key(compiler) {
+                                if c.is_static_member(compiler) {
+                                    self.register_extern_use(compiler, from_externs, c, class_type);
+                                } else if c.is_member_field_def(compiler) {
+                                    let class_instance_type =
+                                        class_type.unwrap().get_instance_colors();
+                                    let owner = if class_instance_type.is_empty() {
+                                        standard_colors::UNKNOWN.clone()
+                                    } else {
+                                        Color::create_union(class_instance_type)
+                                    };
+                                    self.register_extern_use(
+                                        compiler,
+                                        from_externs,
+                                        c,
+                                        Some(&owner),
+                                    );
+                                } else {
+                                    check_state!(
+                                        c.is_member_function_def(compiler)
+                                            || c.is_getter_def(compiler)
+                                            || c.is_setter_def(compiler),
+                                        "%s",
+                                        c.to_string(compiler)
+                                    );
+                                    let class_prototype_type = class_type.unwrap().get_prototypes();
+                                    let owner = if class_prototype_type.is_empty() {
+                                        standard_colors::UNKNOWN.clone()
+                                    } else {
+                                        Color::create_union(class_prototype_type)
+                                    };
+                                    self.register_extern_use(
+                                        compiler,
+                                        from_externs,
+                                        c,
+                                        Some(&owner),
+                                    );
+                                }
+                            }
+                        }
+                        _ => panic!(
+                            "Unexpected child of {}: {}",
+                            class_members.get_token(compiler),
+                            c.to_string_tree(compiler)
+                        ),
+                    }
+                    child = c.get_next(compiler);
+                }
+                self.flattener.create_node(self.arena, class_type);
+            }
+            Token::OBJECT_PATTERN => {
+                let owner = n.get_color_ref(compiler);
+                self.traverse_objectlit_uniform(compiler, from_externs, n, owner);
+            }
+            Token::FUNCTION => {
+                if let Some(fn_type) = n.get_color_ref(compiler)
+                    && !fn_type.get_instance_colors().is_empty()
+                {
+                    self.flattener.create_node(self.arena, Some(fn_type));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn traverse_objectlit_uniform(
+        &mut self,
+        compiler: &AbstractCompiler,
+        from_externs: bool,
+        n: NodeId,
+        owner: Option<&Color>,
+    ) {
+        let mut child = n.get_first_child(compiler);
+        while let Some(c) = child {
+            match c.get_token(compiler) {
+                Token::BLOCK
+                | Token::COMPUTED_PROP
+                | Token::COMPUTED_FIELD_DEF
+                | Token::OBJECT_REST
+                | Token::OBJECT_SPREAD => {}
+                Token::STRING_KEY
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_FIELD_DEF
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF => {
+                    if !c.is_quoted_string_key(compiler) {
+                        self.register_extern_use(compiler, from_externs, c, owner);
+                    }
+                }
+                _ => panic!(
+                    "Unexpected child of {}: {}",
+                    n.get_token(compiler),
+                    c.to_string_tree(compiler)
+                ),
+            }
+            child = c.get_next(compiler);
+        }
+    }
+
+    #[inline]
+    fn register_extern_use(
+        &mut self,
+        ast: &Ast,
+        from_externs: bool,
+        site: NodeId,
+        owner: Option<&Color>,
+    ) {
+        if site.is_private_identifier(ast) {
+            return;
+        }
+        // Always register `owner` in the factory first so `ColorGraphNode::index` matches the
+        // full pass identically.
+        let flat_owner = self.flattener.create_node(self.arena, owner);
+        let site_string = site.get_string_ref(ast);
+        if site_string == "prototype" || site_string == "constructor" || site_string == "then" {
+            return;
+        }
+        match self
+            .js_name_to_id
+            .get(site_string)
+            .map(|&id| (id as usize, self.js_prop_status[id as usize]))
+        {
+            Some((_, JsPropStatus::Invalidated)) => {}
+            Some((idx, JsPropStatus::Candidate)) => {
+                let prop = self.js_prop_to_cand[idx].unwrap();
+                if flat_owner.get_color(self.arena).is_invalidating() {
+                    if !prop.is_invalidated(self.arena) {
+                        let node_idx = flat_owner.get_index(self.arena);
+                        prop.invalidate(self.arena, Invalidation::invalidating_type(node_idx));
+                    }
+                    return;
+                }
+                if prop.is_invalidated(self.arena) {
+                    return;
+                }
+                flat_owner
+                    .get_associated_props_mut(self.arena)
+                    .insert(prop, PropAssociation::AST);
+                self.pending_uses.push(PropertyUse {
+                    property: prop,
+                    owner: flat_owner,
+                    site,
+                    keep_original: from_externs
+                        || owner.is_some_and(|c| c.get_properties_keep_original_name()),
+                });
+            }
+            None | Some((_, JsPropStatus::AllKeepOriginal)) => {
+                self.extern_tracker
+                    .record(self.arena, site_string, flat_owner);
+            }
+        }
+    }
 }
 
 struct PropertyUse {
@@ -104,7 +543,6 @@ impl PropertyUse {
 pub struct ColorFindPropertyReferences<'a> {
     prop_index: Option<IndexMap<JsString, PropertyClusteringId>>,
     pending_uses: Option<Vec<PropertyUse>>,
-    js_pre_scan: Option<LookupMap<JsString, (u32, JsPropStatus)>>,
     color_graph_node_factory: &'a mut dyn ColorGraphNodeFactoryMethods,
     arena: &'a mut DisambiguateArena,
     is_property_reflector: IsPropertyReflector<'a>,
@@ -120,7 +558,6 @@ impl<'a> ColorFindPropertyReferences<'a> {
         Self {
             prop_index: Some(IndexMap::<_, _>::default()),
             pending_uses: None,
-            js_pre_scan: None,
             color_graph_node_factory,
             arena,
             is_property_reflector,
@@ -138,14 +575,6 @@ impl<'a> ColorFindPropertyReferences<'a> {
     /// collecting cluster members until every script has supplied its property uses.
     pub(super) fn defer_extern_only_renames(&mut self) {
         self.pending_uses = Some(Vec::new());
-    }
-
-    /// Rust-only (performance divergence): attach the pre-graph JS scan results so `compact`
-    /// mode can skip recording `PropertyUse`s for guaranteed extern-only, pre-invalidated, or
-    /// all-keep-original properties while keeping exact `ColorGraphNode` indexing and
-    /// `associated_props` for FIFO propagation parity.
-    pub(super) fn set_js_pre_scan(&mut self, scan: LookupMap<JsString, (u32, JsPropStatus)>) {
-        self.js_pre_scan = Some(scan);
     }
 
     // port: ColorFindPropertyReferences#getPropertyIndex
@@ -397,68 +826,29 @@ impl<'a> ColorFindPropertyReferences<'a> {
             return; // Private names are lexically scoped to their class; renaming them is unsafe.
         }
         let site_string = site.get_string_ref(ast);
-        let pre_status = self
-            .js_pre_scan
-            .as_ref()
-            .map(|scan| scan.get(site_string).map(|&(_, s)| s));
-
         let prop_index = self.prop_index.as_mut().unwrap();
         let prop = match prop_index.get(site_string) {
             Some(&prop) => {
-                if !from_externs
-                    && prop.is_extern_only(self.arena)
-                    && !matches!(pre_status, Some(Some(JsPropStatus::AllKeepOriginal)))
-                {
+                if !from_externs && prop.is_extern_only(self.arena) {
                     prop.set_extern_only(self.arena, false);
                 }
                 prop
             }
             None => {
                 let prop = PropertyClustering::new(self.arena, site_string.clone());
-                let mark_extern_only = match pre_status {
-                    Some(None) | Some(Some(JsPropStatus::AllKeepOriginal)) => true,
-                    Some(Some(JsPropStatus::Candidate | JsPropStatus::Invalidated)) => {
-                        from_externs && self.pending_uses.is_some()
-                    }
-                    None => from_externs && self.pending_uses.is_some(),
-                };
-                if mark_extern_only {
+                if from_externs && self.pending_uses.is_some() {
                     prop.set_extern_only(self.arena, true);
-                }
-                if matches!(pre_status, Some(Some(JsPropStatus::Invalidated))) {
-                    prop.invalidate(self.arena, Invalidation::well_known_property());
                 }
                 prop_index.insert(site_string.clone(), prop);
                 prop
             }
         };
-        // Always register `owner` in the factory first so `ColorGraphNode::index` numbering
-        // matches the full pass identically.
         let flat_owner = self.color_graph_node_factory.create_node(self.arena, owner);
-
-        if self.js_pre_scan.is_some() {
-            if flat_owner.get_color(self.arena).is_invalidating()
-                && !prop.is_invalidated(self.arena)
-            {
-                let idx = flat_owner.get_index(self.arena);
-                prop.invalidate(self.arena, Invalidation::invalidating_type(idx));
-            }
-            if prop.is_invalidated(self.arena) {
-                return;
-            }
-        }
 
         // Set the initial condition for flowing this property along the graph.
         flat_owner
             .get_associated_props_mut(self.arena)
             .insert(prop, PropAssociation::AST);
-
-        if self.js_pre_scan.is_some() && !matches!(pre_status, Some(Some(JsPropStatus::Candidate)))
-        {
-            // Extern-only and all-keep-original properties never rename any AST use site;
-            // their `associated_props` remain recorded above for exact FIFO propagation order.
-            return;
-        }
 
         let usage = PropertyUse {
             property: prop,
@@ -476,7 +866,8 @@ impl<'a> ColorFindPropertyReferences<'a> {
 
     /// Rust-only (performance divergence): scans only user JS (`root`) before touching externs
     /// or `ColorGraph`, classifying every JS property name as `Invalidated`, `AllKeepOriginal`,
-    /// or `Candidate` using the exact same AST extraction and invalidation rules as the full pass.
+    /// or `Candidate`, tracking distinct simplified JS owners per property, and recording
+    /// post-order [`JsRefEvent`]s so `root` is never traversed a second time.
     pub(super) fn scan_js_candidates(
         compiler: &AbstractCompiler,
         registry: &ColorRegistry,
@@ -486,8 +877,10 @@ impl<'a> ColorFindPropertyReferences<'a> {
         let mut scanner = JsCandidateScanner {
             registry,
             is_property_reflector,
-            props: LookupMap::default(),
-            next_prop_id: 0,
+            name_to_id: LookupMap::default(),
+            prop_names: Vec::new(),
+            prop_info: Vec::new(),
+            events: Vec::new(),
             candidate_count: 0,
             saw_potential_accessor: false,
             simplified_cache: LookupMap::default(),
@@ -496,7 +889,10 @@ impl<'a> ColorFindPropertyReferences<'a> {
         };
         scanner.traverse_subtree(compiler, root, false);
         JsCandidateScan {
-            props: scanner.props,
+            name_to_id: scanner.name_to_id,
+            prop_names: scanner.prop_names,
+            prop_info: scanner.prop_info,
+            events: scanner.events,
             has_candidate: scanner.candidate_count > 0,
             js_has_potential_accessor: scanner.saw_potential_accessor,
         }
@@ -506,8 +902,10 @@ impl<'a> ColorFindPropertyReferences<'a> {
 struct JsCandidateScanner<'a> {
     registry: &'a ColorRegistry,
     is_property_reflector: &'a dyn Fn(&AbstractCompiler, NodeId) -> bool,
-    props: LookupMap<JsString, (u32, JsPropStatus)>,
-    next_prop_id: u32,
+    name_to_id: LookupMap<JsString, u32>,
+    prop_names: Vec<JsString>,
+    prop_info: Vec<JsPropInfo>,
+    events: Vec<JsRefEvent>,
     candidate_count: usize,
     saw_potential_accessor: bool,
     simplified_cache: LookupMap<ColorId, Color>,
@@ -551,8 +949,8 @@ impl JsCandidateScanner<'_> {
                 {
                     return;
                 }
-                let owner = n.get_color(compiler);
-                self.traverse_objectlit_like(compiler, from_externs, n, &|_ast, _m| owner.clone());
+                let owner = n.get_color_ref(compiler);
+                self.traverse_objectlit_uniform(compiler, from_externs, n, owner);
             }
             Token::CALL => {
                 let target = n.get_first_child(compiler).unwrap();
@@ -576,66 +974,90 @@ impl JsCandidateScanner<'_> {
                     if !object_literal.is_object_lit(compiler) {
                         return;
                     }
-                    let r#type = type_obj.get_color(compiler);
-                    self.traverse_objectlit_like(
-                        compiler,
-                        from_externs,
-                        object_literal,
-                        &|_ast, _m| r#type.clone(),
-                    );
+                    let r#type = type_obj.get_color_ref(compiler);
+                    self.traverse_objectlit_uniform(compiler, from_externs, object_literal, r#type);
                 }
             }
             Token::CLASS => {
-                let class_type = n.get_color(compiler);
+                let class_type = n.get_color_ref(compiler);
                 let class_members = NodeUtil::get_class_members(compiler, n);
-                self.traverse_objectlit_like(compiler, from_externs, class_members, &|ast, m| {
-                    if m.is_static_member(ast) {
-                        class_type.clone()
-                    } else if m.is_member_field_def(ast) {
-                        let class_instance_type =
-                            class_type.as_ref().unwrap().get_instance_colors();
-                        Some(if class_instance_type.is_empty() {
-                            standard_colors::UNKNOWN.clone()
-                        } else {
-                            Color::create_union(class_instance_type)
-                        })
-                    } else {
-                        check_state!(
-                            m.is_member_function_def(ast)
-                                || m.is_getter_def(ast)
-                                || m.is_setter_def(ast),
-                            "%s",
-                            m.to_string(ast)
-                        );
-                        let class_prototype_type = class_type.as_ref().unwrap().get_prototypes();
-                        Some(if class_prototype_type.is_empty() {
-                            standard_colors::UNKNOWN.clone()
-                        } else {
-                            Color::create_union(class_prototype_type)
-                        })
+                let mut child = class_members.get_first_child(compiler);
+                while let Some(c) = child {
+                    match c.get_token(compiler) {
+                        Token::BLOCK
+                        | Token::COMPUTED_PROP
+                        | Token::COMPUTED_FIELD_DEF
+                        | Token::OBJECT_REST
+                        | Token::OBJECT_SPREAD => {}
+                        Token::STRING_KEY
+                        | Token::MEMBER_FUNCTION_DEF
+                        | Token::MEMBER_FIELD_DEF
+                        | Token::GETTER_DEF
+                        | Token::SETTER_DEF => {
+                            if !c.is_quoted_string_key(compiler) {
+                                if c.is_static_member(compiler) {
+                                    self.note_use(compiler, from_externs, c, class_type);
+                                } else if c.is_member_field_def(compiler) {
+                                    let class_instance_type =
+                                        class_type.unwrap().get_instance_colors();
+                                    let owner = if class_instance_type.is_empty() {
+                                        standard_colors::UNKNOWN.clone()
+                                    } else {
+                                        Color::create_union(class_instance_type)
+                                    };
+                                    self.note_use(compiler, from_externs, c, Some(&owner));
+                                } else {
+                                    check_state!(
+                                        c.is_member_function_def(compiler)
+                                            || c.is_getter_def(compiler)
+                                            || c.is_setter_def(compiler),
+                                        "%s",
+                                        c.to_string(compiler)
+                                    );
+                                    let class_prototype_type = class_type.unwrap().get_prototypes();
+                                    let owner = if class_prototype_type.is_empty() {
+                                        standard_colors::UNKNOWN.clone()
+                                    } else {
+                                        Color::create_union(class_prototype_type)
+                                    };
+                                    self.note_use(compiler, from_externs, c, Some(&owner));
+                                }
+                            }
+                        }
+                        _ => panic!(
+                            "Unexpected child of {}: {}",
+                            class_members.get_token(compiler),
+                            c.to_string_tree(compiler)
+                        ),
                     }
-                });
+                    child = c.get_next(compiler);
+                }
+                if let Some(c) = class_type {
+                    self.events.push(JsRefEvent::CreateNode(c.clone()));
+                }
             }
             Token::OBJECT_PATTERN => {
-                let owner = n.get_color(compiler);
-                self.traverse_objectlit_like(compiler, from_externs, n, &|_ast, _m| owner.clone());
+                let owner = n.get_color_ref(compiler);
+                self.traverse_objectlit_uniform(compiler, from_externs, n, owner);
+            }
+            Token::FUNCTION => {
+                if let Some(fn_type) = n.get_color_ref(compiler)
+                    && !fn_type.get_instance_colors().is_empty()
+                {
+                    self.events.push(JsRefEvent::CreateNode(fn_type.clone()));
+                }
             }
             _ => {}
         }
     }
 
-    fn traverse_objectlit_like(
+    fn traverse_objectlit_uniform(
         &mut self,
         compiler: &AbstractCompiler,
         from_externs: bool,
         n: NodeId,
-        member_owner_fn: &dyn Fn(&Ast, NodeId) -> Option<Color>,
+        owner: Option<&Color>,
     ) {
-        check_state!(
-            n.is_object_lit(compiler)
-                || n.is_object_pattern(compiler)
-                || n.is_class_members(compiler)
-        );
         let mut child = n.get_first_child(compiler);
         while let Some(c) = child {
             match c.get_token(compiler) {
@@ -650,8 +1072,7 @@ impl JsCandidateScanner<'_> {
                 | Token::GETTER_DEF
                 | Token::SETTER_DEF => {
                     if !c.is_quoted_string_key(compiler) {
-                        let owner = member_owner_fn(compiler, c);
-                        self.note_use(compiler, from_externs, c, owner.as_ref());
+                        self.note_use(compiler, from_externs, c, owner);
                     }
                 }
                 _ => panic!(
@@ -669,45 +1090,59 @@ impl JsCandidateScanner<'_> {
             return;
         }
         let name = site.get_string_ref(ast);
-        let (prop_id, status) = match self.props.get_mut(name) {
-            Some(entry) => {
-                if entry.1 == JsPropStatus::Invalidated {
+        let prop_id = match self.name_to_id.get(name) {
+            Some(&id) => {
+                if self.prop_info[id as usize].status == JsPropStatus::Invalidated {
+                    if let Some(c) = owner {
+                        self.events.push(JsRefEvent::CreateNode(c.clone()));
+                    }
                     return;
                 }
-                *entry
+                id
             }
             None => {
-                let id = self.next_prop_id;
-                self.next_prop_id += 1;
+                let id = self.prop_names.len() as u32;
                 let init = if name == "prototype" || name == "constructor" || name == "then" {
                     JsPropStatus::Invalidated
                 } else {
                     JsPropStatus::AllKeepOriginal
                 };
-                self.props.insert(name.clone(), (id, init));
+                let owned = name.clone();
+                self.prop_names.push(owned.clone());
+                self.prop_info.push(JsPropInfo {
+                    status: init,
+                    first_owner: None,
+                    multiple_js_owners: false,
+                });
+                self.name_to_id.insert(owned, id);
                 if init == JsPropStatus::Invalidated {
+                    if let Some(c) = owner {
+                        self.events.push(JsRefEvent::CreateNode(c.clone()));
+                    }
                     return;
                 }
-                (id, init)
+                id
             }
         };
 
         let Some(raw_owner) = owner else {
-            // `None` simplifies to `UNKNOWN`, which is invalidating.
-            if status == JsPropStatus::Candidate {
+            // `None` simplifies to `UNKNOWN` (index 0, already registered), which is invalidating.
+            let info = &mut self.prop_info[prop_id as usize];
+            if info.status == JsPropStatus::Candidate {
                 self.candidate_count -= 1;
             }
-            self.props.get_mut(name).unwrap().1 = JsPropStatus::Invalidated;
+            info.status = JsPropStatus::Invalidated;
             return;
         };
 
-        let invalidated = if !raw_owner.is_union()
+        let (simplified_id, invalidated) = if !raw_owner.is_union()
             && raw_owner.get_box_id().is_none()
             && *raw_owner != *standard_colors::NULL_OR_VOID
         {
-            if raw_owner.is_invalidating() {
+            let sid = raw_owner.get_id();
+            let inv = if raw_owner.is_invalidating() {
                 true
-            } else if self.may_have_cache.insert((raw_owner.get_id(), prop_id)) {
+            } else if self.may_have_cache.insert((sid, prop_id)) {
                 !may_have_property_in_registry(
                     self.registry,
                     &mut self.seen_scratch,
@@ -716,15 +1151,17 @@ impl JsCandidateScanner<'_> {
                 )
             } else {
                 false
-            }
+            };
+            (sid, inv)
         } else {
             let simplified = self
                 .simplified_cache
                 .entry(raw_owner.get_id())
                 .or_insert_with(|| simplify_color_with_registry(self.registry, Some(raw_owner)));
-            if simplified.is_invalidating() {
+            let sid = simplified.get_id();
+            let inv = if simplified.is_invalidating() {
                 true
-            } else if self.may_have_cache.insert((simplified.get_id(), prop_id)) {
+            } else if self.may_have_cache.insert((sid, prop_id)) {
                 !may_have_property_in_registry(
                     self.registry,
                     &mut self.seen_scratch,
@@ -733,24 +1170,39 @@ impl JsCandidateScanner<'_> {
                 )
             } else {
                 false
-            }
+            };
+            (sid, inv)
         };
 
+        let info = &mut self.prop_info[prop_id as usize];
         if invalidated {
-            if status == JsPropStatus::Candidate {
+            if info.status == JsPropStatus::Candidate {
                 self.candidate_count -= 1;
             }
-            self.props.get_mut(name).unwrap().1 = JsPropStatus::Invalidated;
+            info.status = JsPropStatus::Invalidated;
+            self.events.push(JsRefEvent::CreateNode(raw_owner.clone()));
             return;
         }
 
-        if status == JsPropStatus::AllKeepOriginal
+        match info.first_owner {
+            None => info.first_owner = Some(simplified_id),
+            Some(prev) if prev != simplified_id => info.multiple_js_owners = true,
+            Some(_) => {}
+        }
+
+        if info.status == JsPropStatus::AllKeepOriginal
             && !from_externs
             && !raw_owner.get_properties_keep_original_name()
         {
-            self.props.get_mut(name).unwrap().1 = JsPropStatus::Candidate;
+            info.status = JsPropStatus::Candidate;
             self.candidate_count += 1;
         }
+        self.events.push(JsRefEvent::PropUse {
+            prop_id,
+            site,
+            owner: Some(raw_owner.clone()),
+            from_externs,
+        });
     }
 }
 

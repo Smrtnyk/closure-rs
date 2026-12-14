@@ -335,10 +335,12 @@ impl Property for PropertyId {
         self.get_node(reg).map(|_| self)
     }
     // port: Property#getType
+    #[inline]
     fn get_type(self, reg: &JSTypeRegistry) -> TypeId {
         reg.property(self).type_
     }
     // port: Property#isTypeInferred
+    #[inline]
     fn is_type_inferred(self, reg: &JSTypeRegistry) -> bool {
         reg.property(self).inferred
     }

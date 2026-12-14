@@ -1836,6 +1836,7 @@ fn write_type(w: &mut Writer, env: &mut dyn SnapshotEnv, d: &JSTypeData) -> Snap
         hash_code_in_progress,
         in_templated_check_visit,
         template_check_result,
+        unknown_state: _,
         kind,
     } = d;
     let check: u64 = match template_check_result.get() {
@@ -1867,6 +1868,7 @@ fn read_type(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> JSType
     let resolve_result = r.oty();
     let template_type_map = read_template_map(r);
     let kind = read_kind(r, env, ast, packed & 31);
+    let unknown_state = JSTypeData::initial_unknown_state(&kind);
     JSTypeData {
         resolve_result,
         template_type_map,
@@ -1874,6 +1876,7 @@ fn read_type(r: &mut Reader<'_>, env: &mut dyn SnapshotEnv, ast: &Ast) -> JSType
         hash_code_in_progress,
         in_templated_check_visit,
         template_check_result,
+        unknown_state,
         kind,
     }
 }
@@ -2325,6 +2328,7 @@ impl JSTypeRegistry {
             dropped_properties_of_unions,
             each_ref_type_indexed_by_property,
             property_registration_epoch,
+            prototype_mutation_epoch: _,
             snapshot_lookups: _,
             i_object_index_template_key,
             i_object_element_template_key,
@@ -3755,8 +3759,10 @@ fn verify_type(v: &mut Verifier<'_>, env: &mut dyn VerifyEnv, d: &JSTypeData) ->
         hash_code_in_progress,
         in_templated_check_visit,
         template_check_result,
+        unknown_state,
         kind,
     } = d;
+    debug_assert_eq!(*unknown_state, JSTypeData::initial_unknown_state(kind));
     let check: u64 = match template_check_result.get() {
         None => 0,
         Some(false) => 1,
@@ -3952,6 +3958,7 @@ impl JSTypeRegistry {
             dropped_properties_of_unions,
             each_ref_type_indexed_by_property,
             property_registration_epoch,
+            prototype_mutation_epoch: _,
             snapshot_lookups: _,
             i_object_index_template_key,
             i_object_element_template_key,

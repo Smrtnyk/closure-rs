@@ -123,12 +123,13 @@ impl SerializeTypesToPointers {
         let mut reconserializer =
             JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
 
-        let mut properties = LookupSet::default();
-        let mut seen_pointers: Vec<i32> = Vec::new();
+        let mut properties = LookupSet::with_capacity(8192);
+        let mut seen_pointers: Vec<i32> = Vec::with_capacity(16_384);
         let mut search = DirectTypeSearchCallback {
             jstype_reconserializer: &mut reconserializer,
             seen_pointers: &mut seen_pointers,
             properties: Some(&mut properties),
+            last_prop: None,
         };
         search.traverse(compiler, root);
 
@@ -171,12 +172,13 @@ impl SerializeTypesToPointers {
         let mut reconserializer =
             JSTypeReconserializer::for_direct(registry, invalidating_types, serialization_options);
 
-        let mut properties = LookupSet::default();
-        let mut seen_pointers: Vec<i32> = Vec::new();
+        let mut properties = LookupSet::with_capacity(8192);
+        let mut seen_pointers: Vec<i32> = Vec::with_capacity(16_384);
         let mut search = DirectTypeSearchCallback {
             jstype_reconserializer: &mut reconserializer,
             seen_pointers: &mut seen_pointers,
             properties: Some(&mut properties),
+            last_prop: None,
         };
         search.traverse(compiler, root);
 
@@ -397,11 +399,13 @@ struct DirectTypeSearchCallback<'a> {
     jstype_reconserializer: &'a mut JSTypeReconserializer,
     seen_pointers: &'a mut Vec<i32>,
     properties: Option<&'a mut LookupSet<JsString>>,
+    last_prop: Option<JsString>,
 }
 
 impl DirectTypeSearchCallback<'_> {
     fn traverse(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
-        if n.is_script(compiler) && NodeUtil::is_from_type_summary(compiler, n) {
+        let token = n.get_token(compiler);
+        if token == Token::SCRIPT && NodeUtil::is_from_type_summary(compiler, n) {
             return;
         }
         let mut child = n.get_first_child(compiler);
@@ -410,14 +414,39 @@ impl DirectTypeSearchCallback<'_> {
             self.traverse(compiler, c);
             child = next;
         }
-        self.visit_node(compiler, n);
+        self.visit_node(compiler, n, token);
     }
 
-    fn visit_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId) {
+    #[inline]
+    fn visit_node(&mut self, compiler: &mut AbstractCompiler, n: NodeId, token: Token) {
         if let Some(properties) = self.properties.as_deref_mut() {
-            collect_property(properties, compiler, n);
+            match token {
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    let s = n.get_string_ref(compiler);
+                    if self.last_prop.as_ref() != Some(s) && !properties.contains(s) {
+                        let owned = s.clone();
+                        properties.insert(owned.clone());
+                        self.last_prop = Some(owned);
+                    }
+                }
+                Token::STRING_KEY
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_FIELD_DEF
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                    if !n.is_quoted_string_key(compiler) =>
+                {
+                    let s = n.get_string_ref(compiler);
+                    if self.last_prop.as_ref() != Some(s) && !properties.contains(s) {
+                        let owned = s.clone();
+                        properties.insert(owned.clone());
+                        self.last_prop = Some(owned);
+                    }
+                }
+                _ => {}
+            }
         }
-        if n.is_root(compiler) {
+        if token == Token::ROOT {
             return;
         }
         if let Some(r#type) = n.get_jstype(compiler) {
@@ -433,8 +462,9 @@ impl DirectTypeSearchCallback<'_> {
                 self.seen_pointers[idx] = pointer;
             }
         }
-        let shadow = n.get_closure_unaware_shadow(compiler);
-        if let Some(shadow) = shadow {
+        if token == Token::NAME
+            && let Some(shadow) = n.get_closure_unaware_shadow(compiler)
+        {
             let function = shadow
                 .get_first_first_child(compiler)
                 .unwrap()
@@ -444,6 +474,7 @@ impl DirectTypeSearchCallback<'_> {
                 jstype_reconserializer: &mut *self.jstype_reconserializer,
                 seen_pointers: &mut *self.seen_pointers,
                 properties: None,
+                last_prop: None,
             };
             shadow_search.traverse(compiler, function);
         }

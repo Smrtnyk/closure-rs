@@ -29,10 +29,13 @@ use crate::{
     compiler_pass::CompilerPass,
     destructured_target::DestructuredTarget,
     diagnostic::log_file::LogFile,
+    diagnostic_group_path_suppressing_warnings_guard::DiagnosticGroupPathSuppressingWarningsGuard,
+    diagnostic_group_warnings_guard::DiagnosticGroupWarningsGuard,
     error_handler::ErrorHandler,
     error_manager::ErrorManager,
     infer_js_doc_info::{InferJSDocInfo, SkipExternTypeCheckMode, skip_extern_typecheck_mode},
     j2cl_source_utils::J2clSourceUtils,
+    j2cl_suppress_warnings_guard::J2clSuppressWarningsGuard,
     js_error::JSError,
     js_iterables::JsIterables,
     module_import_resolver::ModuleImportResolver,
@@ -43,11 +46,13 @@ use crate::{
     scope::ScopeId,
     scope_creator::ScopeCreator,
     source_file::{bundled_script::BundledScript, declarations},
+    strict_warnings_guard::StrictWarningsGuard,
     thread_safe_delegating_error_manager::ThreadSafeDelegatingErrorManager,
     type_inference_pass::TypeInferencePass,
     type_validator::{self, TypeValidator},
     typed_scope::TypedScope,
     typed_scope_creator::TypedScopeCreator,
+    warnings_guard::WarningsGuard,
 };
 use closure_jstype::{
     JSTypeNative::{
@@ -493,6 +498,7 @@ const TC_FLAG_MAY_BE_READONLY_ARRAY: u16 = 1 << 5;
 const TC_FLAG_IS_UNKNOWN: u16 = 1 << 6;
 const TC_FLAG_IS_EMPTY: u16 = 1 << 7;
 const TC_FLAG_IS_ABSTRACT_NON_CTOR: u16 = 1 << 8;
+const TC_FLAG_IS_LOW_CONFIDENCE: u16 = 1 << 9;
 
 /// Rust-only (performance divergence): per-`check(externs_root, true)` state used to skip
 /// unchanged bundled browser extern declarations when no user extern or JS mutated/redeclared
@@ -653,11 +659,20 @@ pub struct TypeCheck {
     clean_object_key_types: Vec<bool>,
 
     /// Rust-only (performance divergence): cached native `UNKNOWN_TYPE`, `CHECKED_UNKNOWN_TYPE`,
-    /// `NUMBER_TYPE`, and `READONLY_ARRAY_TYPE` for the current `check()` pass.
+    /// `NUMBER_TYPE`, `OBJECT_TYPE`, and `READONLY_ARRAY_TYPE` for the current `check()` pass.
     cached_unknown_type: Option<TypeId>,
     cached_checked_unknown_type: Option<TypeId>,
     cached_number_type: Option<TypeId>,
+    cached_object_type: Option<TypeId>,
     cached_readonly_array_type: Option<TypeId>,
+
+    /// Rust-only (performance divergence): sound upper bounds on whether the missing-property
+    /// diagnostic families can be reported under the current `WarningsGuard` stack, allowing
+    /// `visit_get_prop` / `check_property_access*` to skip `can_property_be_defined` and
+    /// `report_missing_property` when the only possible diagnostic is guaranteed `CheckLevel::OFF`.
+    strict_missing_props_enabled: bool,
+    possible_missing_props_enabled: bool,
+    inexistent_props_enabled: bool,
 
     /// Rust-only (performance divergence): dense per-`TypeId` memo table of immutable type
     /// predicates queried on `GETPROP`, `ASSIGN`, and node-accounting checks.
@@ -708,7 +723,11 @@ impl TypeCheck {
             cached_unknown_type: None,
             cached_checked_unknown_type: None,
             cached_number_type: None,
+            cached_object_type: None,
             cached_readonly_array_type: None,
+            strict_missing_props_enabled: true,
+            possible_missing_props_enabled: true,
+            inexistent_props_enabled: true,
             type_check_flags: Vec::new(),
             unknown_prop_defined_cache: closure_rhino::fast_hash::LookupMap::default(),
             unknown_prop_cache_epoch: 0,
@@ -836,7 +855,13 @@ impl TypeCheck {
         self.cached_checked_unknown_type =
             Some(self.get_native_type(compiler, JSTypeNative::CHECKED_UNKNOWN_TYPE));
         self.cached_number_type = Some(self.get_native_type(compiler, NUMBER_TYPE));
+        self.cached_object_type = Some(self.get_native_type(compiler, OBJECT_TYPE));
         self.cached_readonly_array_type = Some(self.get_native_type(compiler, READONLY_ARRAY_TYPE));
+        let (strict_on, possible_on, inexistent_on) =
+            Self::compute_missing_prop_warning_flags(compiler);
+        self.strict_missing_props_enabled = strict_on;
+        self.possible_missing_props_enabled = possible_on;
+        self.inexistent_props_enabled = inexistent_on;
         let epoch = compiler.get_type_registry().property_registration_epoch();
         if epoch != self.unknown_prop_cache_epoch {
             self.unknown_prop_defined_cache.clear();
@@ -869,6 +894,38 @@ impl TypeCheck {
         } else {
             infer_js_doc_info.process_nullable(compiler, None, Some(node));
         }
+    }
+
+    /// Rust-only (performance divergence): returns `(strict, possible, inexistent)` upper bounds
+    /// indicating whether each missing-property diagnostic family can ever be `CheckLevel::is_on()`
+    /// under the active options warnings guard. Conservatively returns `(true, true, true)` if any
+    /// path-enabling or unknown guard is installed or `CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off`.
+    fn compute_missing_prop_warning_flags(compiler: &AbstractCompiler) -> (bool, bool, bool) {
+        if skip_extern_typecheck_mode() == SkipExternTypeCheckMode::Off {
+            return (true, true, true);
+        }
+        let guard = compiler.get_options().get_warnings_guard();
+        let all_safe = guard.get_guards().iter().all(|g| {
+            let a = g.as_any();
+            a.is::<DiagnosticGroupWarningsGuard>()
+                || a.is::<StrictWarningsGuard>()
+                || a.is::<J2clSuppressWarningsGuard>()
+                || a.is::<DiagnosticGroupPathSuppressingWarningsGuard>()
+        });
+        if !all_safe {
+            return (true, true, true);
+        }
+        let can_report = |dt: &'static DiagnosticType| -> bool {
+            let dummy = JSError::make_without_location(dt, &[]);
+            guard.level(&dummy).unwrap_or(dt.level).is_on()
+        };
+        let strict = can_report(&STRICT_INEXISTENT_PROPERTY)
+            || can_report(&STRICT_INEXISTENT_PROPERTY_WITH_SUGGESTION)
+            || can_report(&STRICT_INEXISTENT_UNION_PROPERTY);
+        let possible = can_report(&POSSIBLE_INEXISTENT_PROPERTY);
+        let inexistent =
+            can_report(&INEXISTENT_PROPERTY) || can_report(&INEXISTENT_PROPERTY_WITH_SUGGESTION);
+        (strict, possible, inexistent)
     }
 
     fn run_traversal(
@@ -1473,12 +1530,12 @@ impl TypeCheck {
         let syms = {
             let reg = compiler.type_registry_if_present().unwrap();
             let map = closure_jstype::object_type::get_property_map(obj, reg);
-            for prop_id in map.values() {
-                if let Some(node) = prop_id.get_node(reg)
-                    && !state.in_bundled_ranges(node)
-                {
-                    return false;
-                }
+            if !map.all_own_string_properties(|prop_id| {
+                prop_id
+                    .get_node(reg)
+                    .is_none_or(|node| state.in_bundled_ranges(node))
+            }) {
+                return false;
             }
             map.get_own_known_symbols()
         };
@@ -1638,11 +1695,21 @@ impl TypeCheck {
         // To be explicitly set to false if the node is not typeable.
         let mut typeable = true;
 
-        self.validator.expect_well_formed_templatized_type_cached(
-            t.get_compiler(),
-            n,
-            &mut self.well_formed_templatized_types,
-        );
+        // Rust-only (performance divergence): inline the dense `well_formed_templatized_types`
+        // hit check so already-verified or untyped nodes avoid a cross-module call on every node.
+        if let Some(ty) = n.get_jstype(t)
+            && !self
+                .well_formed_templatized_types
+                .get(ty.0 as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            self.validator.expect_well_formed_templatized_type_cached(
+                t.get_compiler(),
+                n,
+                &mut self.well_formed_templatized_types,
+            );
+        }
 
         match n.get_token(t) {
             Token::CAST => {
@@ -2262,7 +2329,12 @@ impl TypeCheck {
             self.do_percent_typed_accounting(t.get_compiler(), n);
         }
 
-        self.check_jsdoc_info_contains_object_with_bad_key(t.get_compiler(), n);
+        if t.get_compiler()
+            .ast
+            .node_has_any_prop(n, 1 << closure_rhino::node::Prop::JSDOC_INFO as u8)
+        {
+            self.check_jsdoc_info_contains_object_with_bad_key(t.get_compiler(), n);
+        }
 
         // If this is the node which started logging types, stop logging.
         if self.debug_logging_enabled {
@@ -3885,30 +3957,35 @@ impl TypeCheck {
             if ok {
                 let compiler = t.get_compiler();
                 let prop_type = self.get_js_type(compiler, n);
-                let (is_abstract_non_ctor, prop_equals_unknown) = {
-                    let unknown = self
-                        .cached_unknown_type
-                        .unwrap_or_else(|| self.get_native_type(compiler, UNKNOWN_TYPE));
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    let is_abs = prop_type
-                        .to_maybe_function_type(reg)
-                        .is_some_and(|ft| ft.is_abstract(reg) && !ft.is_constructor(reg));
-                    let eq_unk = prop_type == unknown
-                        || (prop_type.is_unknown_type(reg, ast)
-                            && prop_type.equals(reg, ast, unknown));
-                    (is_abs, eq_unk)
-                };
+                let (is_abstract_non_ctor, prop_equals_unknown) =
+                    if self.cached_unknown_type == Some(prop_type) {
+                        (false, true)
+                    } else {
+                        let prop_flags = self.get_type_check_flags(compiler, prop_type);
+                        let is_abs = (prop_flags & TC_FLAG_IS_ABSTRACT_NON_CTOR) != 0;
+                        let eq_unk = (prop_flags & TC_FLAG_IS_UNKNOWN) != 0 && {
+                            let unknown = self
+                                .cached_unknown_type
+                                .unwrap_or_else(|| self.get_native_type(compiler, UNKNOWN_TYPE));
+                            let (reg, ast) = compiler.get_type_registry_and_ast();
+                            prop_type.equals(reg, ast, unknown)
+                        };
+                        (is_abs, eq_unk)
+                    };
                 if is_abstract_non_ctor {
                     self.check_abstract_property_access(compiler, n);
                 }
                 if prop_equals_unknown {
                     if self.cached_unknown_type == Some(child_type) {
-                        self.check_property_access_on_unknown(
-                            compiler,
-                            child_type,
-                            n,
-                            Some(obj_node),
-                        );
+                        if self.strict_missing_props_enabled || self.possible_missing_props_enabled
+                        {
+                            self.check_property_access_on_unknown(
+                                compiler,
+                                child_type,
+                                n,
+                                Some(obj_node),
+                            );
+                        }
                     } else {
                         self.check_property_access(
                             compiler,
@@ -3918,7 +3995,8 @@ impl TypeCheck {
                             Some(obj_node),
                         );
                     }
-                } else if (child_flags & TC_FLAG_IS_UNION) != 0
+                } else if self.strict_missing_props_enabled
+                    && (child_flags & TC_FLAG_IS_UNION) != 0
                     && !Self::is_l_value_get_prop(compiler, n)
                 {
                     self.check_property_access_helper(
@@ -4171,7 +4249,8 @@ impl TypeCheck {
             } else {
                 self.check_property_access_helper(compiler, child_type, prop_node, obj_node, false);
             }
-        } else if child_type.is_union_type(compiler.get_type_registry())
+        } else if self.strict_missing_props_enabled
+            && child_type.is_union_type(compiler.get_type_registry())
             && NodeUtil::is_normal_or_opt_chain_get_prop(compiler, prop_node)
             && !Self::is_l_value_get_prop(compiler, prop_node)
         {
@@ -4200,6 +4279,7 @@ impl TypeCheck {
         obj_node: Option<NodeId>,
     ) {
         if !self.report_missing_properties
+            || (!self.strict_missing_props_enabled && !self.possible_missing_props_enabled)
             || Self::allow_strict_property_access_on_node(compiler, prop_node)
         {
             return;
@@ -4263,8 +4343,31 @@ impl TypeCheck {
         let obj_flags = self.get_type_check_flags(compiler, object_type);
 
         if !self.report_missing_properties
+            || (strict_check && !self.strict_missing_props_enabled)
+            || (!self.inexistent_props_enabled
+                && !self.strict_missing_props_enabled
+                && !self.possible_missing_props_enabled)
             || (obj_flags & TC_FLAG_IS_EMPTY) != 0
+            || ((obj_flags & TC_FLAG_IS_LOW_CONFIDENCE) != 0
+                && !self.strict_missing_props_enabled
+                && !self.possible_missing_props_enabled)
             || (is_getprop && Self::allow_strict_property_access_on_node(compiler, prop_node))
+        {
+            return;
+        }
+
+        let is_struct = (obj_flags & TC_FLAG_IS_STRUCT) != 0;
+        let loose_property_declaration =
+            !is_struct && is_getprop && Self::is_q_name_assignment_target(compiler, prop_node);
+        // always false for destructuring
+        let maybe_prop_existence_check = !is_struct
+            && is_getprop
+            && Self::allow_loose_property_access_on_node(compiler, prop_node);
+        // Rust-only (performance divergence): if `strict_report` is already unconditionally true
+        // and all `STRICT_INEXISTENT_*` diagnostics are guaranteed `OFF`, skip `can_property_be_defined`
+        // and `report_missing_property` completely.
+        if !self.strict_missing_props_enabled
+            && (loose_property_declaration || maybe_prop_existence_check)
         {
             return;
         }
@@ -4284,24 +4387,20 @@ impl TypeCheck {
         // only report a "strict error" which can be optional as code is migrated.
         let is_loosely_associated =
             kind == PropDefinitionKind::LOOSE || kind == PropDefinitionKind::LOOSE_UNION;
-        if is_loosely_associated && is_unknown_type {
+        if is_loosely_associated && (is_unknown_type || !self.strict_missing_props_enabled) {
             // We still don't want to report this.
             return;
         }
 
-        let is_struct = (obj_flags & TC_FLAG_IS_STRUCT) != 0;
-        let loose_property_declaration =
-            !is_struct && is_getprop && Self::is_q_name_assignment_target(compiler, prop_node);
-        // always false for destructuring
-        let maybe_prop_existence_check = !is_struct
-            && is_getprop
-            && Self::allow_loose_property_access_on_node(compiler, prop_node);
         // Traditionally, we would not report a warning for "loose" properties, but we want to be
         // able to be more strict, so introduce an optional warning.
         let strict_report = strict_check
             || is_loosely_associated
             || loose_property_declaration
             || maybe_prop_existence_check;
+        if strict_report && !self.strict_missing_props_enabled {
+            return;
+        }
 
         self.report_missing_property(
             compiler,
@@ -6355,6 +6454,9 @@ impl TypeCheck {
         let ro_array = self
             .cached_readonly_array_type
             .unwrap_or_else(|| self.get_native_type(compiler, READONLY_ARRAY_TYPE));
+        let object_native = self
+            .cached_object_type
+            .unwrap_or_else(|| self.get_native_type(compiler, OBJECT_TYPE));
         let is_cached_unk = self.is_cached_unknown(type_);
         let (reg, ast) = compiler.get_type_registry_and_ast();
         let mut flags: u16 = TC_FLAG_POPULATED;
@@ -6403,8 +6505,14 @@ impl TypeCheck {
         if may_be_ro {
             flags |= TC_FLAG_MAY_BE_READONLY_ARRAY;
         }
-        if is_cached_unk || type_.is_unknown_type(reg, ast) {
-            flags |= TC_FLAG_IS_UNKNOWN;
+        let is_unknown = is_cached_unk || type_.is_unknown_type(reg, ast);
+        if is_unknown {
+            flags |= TC_FLAG_IS_UNKNOWN | TC_FLAG_IS_LOW_CONFIDENCE;
+        } else if type_.is_all_type(reg)
+            || type_ == object_native
+            || type_.equals(reg, ast, object_native)
+        {
+            flags |= TC_FLAG_IS_LOW_CONFIDENCE;
         }
         if type_.is_empty_type(reg) {
             flags |= TC_FLAG_IS_EMPTY;

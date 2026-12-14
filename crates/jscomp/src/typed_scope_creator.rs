@@ -956,6 +956,7 @@ impl TypedScopeCreator {
         // free up memory. we no longer need this state now that all scopes have been visited
         self.clear_common_state();
         self.stage = Stage::FROZEN;
+        crate::typed_scope::TypedScopeArena::write(compiler).freeze_non_empty_parents();
 
         // we must keep the 'memoized' set of TypedScopes around, since later passes will use it.
     }

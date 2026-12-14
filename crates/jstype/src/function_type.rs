@@ -687,29 +687,17 @@ impl FunctionType for TypeId {
         reg.function_data(self).call.expect("NullPointerException")
     }
     // port: FunctionType#getPrototypeProperty
+    #[inline]
     fn get_prototype_property(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
         self.get_prototype(reg, ast)
     }
     // port: FunctionType#getPrototype
+    #[inline]
     fn get_prototype(self, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
-        if reg.function_data(self).prototype_slot.is_none() {
-            if let Some(ref_name) = self.get_reference_name(reg) {
-                let object_type = reg.get_native_type(JSTypeNative::OBJECT_TYPE);
-                let prototype = PrototypeObjectTypeBuilder::new()
-                    .set_name(ref_name.concat(&".prototype".into()))
-                    .set_implicit_prototype(Some(object_type))
-                    .set_native(self.is_native_object_type(reg))
-                    .build(reg, ast);
-                self.set_prototype(reg, ast, Some(prototype), None);
-            } else {
-                let unknown_type = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
-                set_prototype_no_check(self, reg, unknown_type, None);
-            }
+        if let Some(slot) = reg.function_data(self).prototype_slot {
+            return slot.get_type(reg);
         }
-        reg.function_data(self)
-            .prototype_slot
-            .unwrap()
-            .get_type(reg)
+        get_prototype_slow(self, reg, ast)
     }
     // port: FunctionType#setPrototypeBasedOn
     fn set_prototype_based_on(self, reg: &mut JSTypeRegistry, ast: &Ast, base_type: TypeId) {
@@ -1162,6 +1150,7 @@ fn set_prototype_no_check(
         property_node.or(source),
     ));
     reg.function_data_mut(t).prototype_slot = Some(slot);
+    reg.bump_prototype_mutation_epoch();
     prototype.set_owner_function(reg, Some(t));
     if let Some(old_prototype) = old_prototype {
         old_prototype.set_owner_function(reg, None);
@@ -1233,14 +1222,17 @@ pub fn get_property_type(
     ast: &Ast,
     name: &PropertyKey,
 ) -> TypeId {
-    if !t.has_own_property(reg, ast, name.clone()) {
-        let is_call = name.matches("call");
-        let is_bind = name.matches("bind");
+    // Rust-only (performance divergence): check `call`/`bind`/`apply` before `has_own_property`
+    // because no other property triggers lazy signature synthesis.
+    let is_call = name.matches("call");
+    let is_bind = !is_call && name.matches("bind");
+    let is_apply = !is_call && !is_bind && name.matches("apply");
+    if (is_call || is_bind || is_apply) && !t.has_own_property(reg, ast, name.clone()) {
         if is_call || is_bind {
             let type_ = get_call_or_bind_signature(t, reg, ast, is_call);
             let source = t.get_source(reg);
             t.define_declared_property(reg, ast, name.clone(), type_, source);
-        } else if name.matches("apply") {
+        } else {
             let mut builder = crate::function_param_builder::FunctionParamBuilder::new();
             let this_type = reg.create_nullable_type(ast, get_type_of_this(t, reg));
             let object = reg.get_native_type(JSTypeNative::OBJECT_TYPE);
@@ -1500,10 +1492,29 @@ pub fn get_type_of_this(t: TypeId, reg: &JSTypeRegistry) -> TypeId {
         type_of_this
     }
 }
+#[cold]
+#[inline(never)]
+fn get_prototype_slow(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) -> TypeId {
+    if let Some(ref_name) = t.get_reference_name(reg) {
+        let object_type = reg.get_native_type(JSTypeNative::OBJECT_TYPE);
+        let prototype = PrototypeObjectTypeBuilder::new()
+            .set_name(ref_name.concat(&".prototype".into()))
+            .set_implicit_prototype(Some(object_type))
+            .set_native(t.is_native_object_type(reg))
+            .build(reg, ast);
+        t.set_prototype(reg, ast, Some(prototype), None);
+    } else {
+        let unknown_type = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+        set_prototype_no_check(t, reg, unknown_type, None);
+    }
+    reg.function_data(t).prototype_slot.unwrap().get_type(reg)
+}
+
 #[allow(clippy::collapsible_if)] // Keep Java's hasInstanceType branch.
 // port: FunctionType#clearCachedValues
 pub fn clear_cached_values(t: TypeId, reg: &mut JSTypeRegistry) {
     reg.object_data_mut(t).unknown = true;
+    reg.data_mut(t).unknown_state = crate::js_type::UNKNOWN_SLOW;
     if !t.is_native_object_type(reg) {
         if t.has_instance_type(reg) {
             if let Some(instance) = t.get_instance_type(reg) {
@@ -1696,4 +1707,11 @@ fn calculate_constructor_ambiguity(
 fn is_delegate_proxy(t: TypeId, reg: &JSTypeRegistry) -> bool {
     t.get_reference_name(reg)
         .is_some_and(|name| name.ends_with("(Proxy)"))
+}
+
+/// Rust-only (performance divergence): borrows `implemented_interfaces` directly without cloning
+/// into a `Vec`.
+#[inline]
+pub fn own_implemented_interfaces_slice(t: TypeId, reg: &JSTypeRegistry) -> &[TypeId] {
+    &reg.function_data(t).implemented_interfaces
 }

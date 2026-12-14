@@ -343,11 +343,14 @@ impl InferJSDocInfo {
             type_doc = Some(doc);
         }
 
+        // Rust-only (performance divergence): when `own_slot` was already found and `lhs_type` is
+        // not `Templatized` (and `prop_name != "prototype"` for functions, whose `"prototype"`
+        // slot is separate from `PropertyMap`), `get_property_type` returns `slot.get_type(reg)`
+        // directly (since `has_own_property` is already true, `FunctionType::get_property_type`
+        // skips lazy `call`/`bind`/`apply` synthesis).
         let prop_jstype = if let Some(slot) = own_slot
-            && !lhs_type.is_templatized_type(reg)
-            && !lhs_type.is_function_type(reg)
-            && !lhs_type.is_no_object_type(reg)
-            && !lhs_type.is_no_type(reg)
+            && lhs_type.get_type_class(reg) != JSTypeClass::TEMPLATIZED
+            && (lhs_type.get_type_class(reg) != JSTypeClass::FUNCTION || prop_name != "prototype")
         {
             slot.get_type(reg)
         } else {
@@ -358,12 +361,23 @@ impl InferJSDocInfo {
         }
         let prop_type = Self::dereferenced(reg, ast, Some(prop_jstype));
         if Self::should_attach_jsdoc_to_nominal_type_or_shape(reg, ast, prop_type, aliased_type) {
+            let obj_type = prop_type.unwrap();
             let doc = type_doc.unwrap_or_else(|| doc_node.get_jsdoc_info(ast).unwrap());
-            // Rust-only: Java computes the qualified name up front; it is only used here.
-            let q_name = n.get_qualified_name(ast);
+            // Rust-only (performance divergence): `attach_jsdoc_info_to_nominal_type_or_shape`
+            // only uses `q_name` for constructors, interfaces, and enums; skip allocating
+            // `n.get_qualified_name(ast)` for ordinary function types (the common extern method
+            // case).
+            let q_name = if obj_type.is_constructor(reg)
+                || obj_type.is_interface(reg)
+                || obj_type.is_enum_type(reg)
+            {
+                n.get_qualified_name(ast)
+            } else {
+                None
+            };
             Self::attach_jsdoc_info_to_nominal_type_or_shape(
                 reg,
-                prop_type.unwrap(),
+                obj_type,
                 doc,
                 q_name.as_ref(),
                 log,
