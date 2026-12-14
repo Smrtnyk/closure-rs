@@ -1024,11 +1024,14 @@ enum GlobalHoistedReachability {
 /// global hoisted functions that can transitively reference `splitting_hoisted`, then checks in
 /// parallel whether any top-level statement precedes a function in `R` that it references.
 fn compute_non_deferrable_global_hoisted(
-    compiler: &AbstractCompiler,
+    compiler: &mut AbstractCompiler,
     externs: NodeId,
     root: NodeId,
     splitting_hoisted: &[NodeId],
 ) -> Option<GlobalHoistedReachability> {
+    // Sync structural change stamps before consulting `recorded_subtree_stamp` for cached leaf
+    // `FunctionBodySites` below (even when `CLOSURE_RS_IOL_NESTED_CLEAN=off`).
+    SyntacticScopeCache::subtree_stamp(compiler, root);
     let ast = &compiler.ast;
     let scope_root = externs.get_parent(ast)?;
     if root.get_parent(ast) != Some(scope_root) {
@@ -1103,25 +1106,30 @@ fn compute_non_deferrable_global_hoisted(
         let fn_node = global_hoisted[i].1;
         let mut targets: Vec<usize> = Vec::new();
         let mut stack: Vec<NodeId> = Vec::with_capacity(32);
-        if let Some(fn_name) = fn_node.get_first_child(ast)
-            && let Some(args) = fn_name.get_next(ast)
-        {
-            stack.push(args);
-            if let Some(body) = args.get_next(ast) {
-                if body.is_block(ast)
-                    && sites_cache.has_cached_sites(body)
-                    && let Some(cached) = sites_cache
-                        .cached_sites_with_stamp(body, scope_cache.recorded_subtree_stamp(body))
-                {
-                    for &name in &cached.first_names {
-                        if let Some(s) = name.string_payload(ast)
-                            && let Some(idxs) = name_to_global_fns.get(s)
-                        {
-                            targets.extend_from_slice(idxs);
+        if let Some(fn_name) = fn_node.get_first_child(ast) {
+            if fn_name.is_name(ast)
+                && let Some(s) = fn_name.string_payload(ast)
+                && let Some(idxs) = name_to_global_fns.get(s)
+            {
+                targets.extend_from_slice(idxs);
+            }
+            if let Some(args) = fn_name.get_next(ast) {
+                stack.push(args);
+                if let Some(body) = args.get_next(ast) {
+                    if body.is_block(ast)
+                        && let Some(first_names) = sites_cache
+                            .cached_leaf_first_names(body, scope_cache.recorded_subtree_stamp(body))
+                    {
+                        for &name in first_names {
+                            if let Some(s) = name.string_payload(ast)
+                                && let Some(idxs) = name_to_global_fns.get(s)
+                            {
+                                targets.extend_from_slice(idxs);
+                            }
                         }
+                    } else {
+                        stack.push(body);
                     }
-                } else {
-                    stack.push(body);
                 }
             }
         }
@@ -1216,9 +1224,13 @@ fn compute_non_deferrable_global_hoisted(
     let mut non_deferrable_names: IndexSet<JsString> = IndexSet::default();
     let mut max_order_by_name: LookupMap<JsString, usize> = LookupMap::default();
     let mut max_r_order = 0usize;
-    for (i, &(order_idx, _, ref name)) in global_hoisted.iter().enumerate() {
+    for (i, (_, _, name)) in global_hoisted.iter().enumerate() {
         if reachable[i] {
             non_deferrable_names.insert(name.clone());
+        }
+    }
+    for &(order_idx, _, ref name) in &global_hoisted {
+        if non_deferrable_names.contains(name) {
             let entry = max_order_by_name.entry(name.clone()).or_insert(0);
             if order_idx > *entry {
                 *entry = order_idx;
@@ -1237,21 +1249,28 @@ fn compute_non_deferrable_global_hoisted(
         let h = (name.hash_code() as u32).wrapping_mul(0x9e37_79b1);
         name_bloom[((h >> 29) & 7) as usize] |= 1u64 << ((h >> 23) & 63);
     }
+    let matches_forward_name = |order_idx: usize, s: &JsString| -> bool {
+        let h = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
+        (name_bloom[((h >> 29) & 7) as usize] & (1u64 << ((h >> 23) & 63))) != 0
+            && max_order_by_name
+                .get(s)
+                .is_some_and(|&max_ord| max_ord > order_idx)
+    };
     let subtree_has_forward_ref = |order_idx: usize, root_node: NodeId| -> bool {
         let mut stack: Vec<NodeId> = Vec::with_capacity(64);
         stack.push(root_node);
         while let Some(n) = stack.pop() {
             let tok = n.get_token(ast);
             if tok == Token::NAME {
-                if let Some(s) = n.string_payload(ast) {
-                    let h = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
-                    if (name_bloom[((h >> 29) & 7) as usize] & (1u64 << ((h >> 23) & 63))) != 0
-                        && max_order_by_name
-                            .get(s)
-                            .is_some_and(|&max_ord| max_ord > order_idx)
-                    {
-                        return true;
-                    }
+                if let Some(s) = n.string_payload(ast)
+                    && matches_forward_name(order_idx, s)
+                {
+                    return true;
+                }
+                // Do NOT `continue` unconditionally: `NAME` nodes under `VAR`/`LET`/`CONST`
+                // carry their initializer expression as a child.
+                if let Some(c) = n.get_first_child(ast) {
+                    stack.push(c);
                 }
                 continue;
             }
@@ -1265,26 +1284,15 @@ fn compute_non_deferrable_global_hoisted(
             {
                 if let Some(s) = fn_name.string_payload(ast)
                     && !s.is_empty()
+                    && matches_forward_name(order_idx, s)
                 {
-                    let h = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
-                    if (name_bloom[((h >> 29) & 7) as usize] & (1u64 << ((h >> 23) & 63))) != 0
-                        && max_order_by_name
-                            .get(s)
-                            .is_some_and(|&max_ord| max_ord > order_idx)
-                    {
-                        return true;
-                    }
+                    return true;
                 }
                 for &name in first_names {
-                    if let Some(s) = name.string_payload(ast) {
-                        let h = (s.hash_code() as u32).wrapping_mul(0x9e37_79b1);
-                        if (name_bloom[((h >> 29) & 7) as usize] & (1u64 << ((h >> 23) & 63))) != 0
-                            && max_order_by_name
-                                .get(s)
-                                .is_some_and(|&max_ord| max_ord > order_idx)
-                        {
-                            return true;
-                        }
+                    if let Some(s) = name.string_payload(ast)
+                        && matches_forward_name(order_idx, s)
+                    {
+                        return true;
                     }
                 }
                 if args.has_children(ast) {
@@ -1310,15 +1318,19 @@ fn compute_non_deferrable_global_hoisted(
         let len = stmt.get_length(ast).max(0) as usize;
         if len >= 16_000 {
             let mut expanded = false;
-            let init_expr = match stmt.get_token(ast) {
-                Token::EXPR_RESULT => stmt.get_first_child(ast),
-                Token::VAR | Token::LET | Token::CONST => stmt
-                    .get_first_child(ast)
-                    .filter(|n| n.is_name(ast) && n.get_next(ast).is_none())
-                    .and_then(|n| n.get_first_child(ast)),
-                _ => None,
+            let (decl_name, init_expr) = match stmt.get_token(ast) {
+                Token::EXPR_RESULT => (None, stmt.get_first_child(ast)),
+                Token::VAR | Token::LET | Token::CONST => {
+                    let name = stmt
+                        .get_first_child(ast)
+                        .filter(|n| n.is_name(ast) && n.get_next(ast).is_none());
+                    (name, name.and_then(|n| n.get_first_child(ast)))
+                }
+                _ => (None, None),
             };
             if let Some(mut expr) = init_expr {
+                let mut extra_lhs = [None; 3];
+                let mut extra_lhs_len = 0usize;
                 for _ in 0..3 {
                     match expr.get_token(ast) {
                         Token::NOT | Token::VOID | Token::POS | Token::NEG | Token::BITNOT => {
@@ -1328,7 +1340,8 @@ fn compute_non_deferrable_global_hoisted(
                         }
                         Token::ASSIGN => {
                             if let Some(lhs) = expr.get_first_child(ast) {
-                                work_items.push((order_idx, lhs));
+                                extra_lhs[extra_lhs_len] = Some(lhs);
+                                extra_lhs_len += 1;
                             }
                             if let Some(rhs) = expr.get_last_child(ast) {
                                 expr = rhs;
@@ -1354,6 +1367,15 @@ fn compute_non_deferrable_global_hoisted(
                         && body.is_block(ast)
                         && body.has_children(ast)
                     {
+                        if let Some(dn) = decl_name
+                            && let Some(s) = dn.string_payload(ast)
+                            && matches_forward_name(order_idx, s)
+                        {
+                            has_forward_ref[order_idx] = true;
+                        }
+                        for lhs in extra_lhs[..extra_lhs_len].iter().flatten() {
+                            work_items.push((order_idx, *lhs));
+                        }
                         work_items.push((order_idx, fn_name));
                         work_items.push((order_idx, args));
                         let mut arg = callee.get_next(ast);
@@ -1434,6 +1456,14 @@ fn compute_non_deferrable_global_hoisted(
 
     let mut prechecked_clean_stmts: LookupSet<NodeId> = LookupSet::with_capacity(all_stmts.len());
     for (order_idx, &stmt) in all_stmts.iter().enumerate() {
+        // Never mark a global hoisted function in `R` as prechecked-clean: when jumped to from an
+        // earlier statement (at `caller_ord < target_ord < order_idx`), targets declared before
+        // `stmt` are still pending and must still trigger a hoisted jump.
+        if fn_to_idx.get(&stmt).is_some_and(|&idx| {
+            reachable[idx] || non_deferrable_names.contains(&global_hoisted[idx].2)
+        }) {
+            continue;
+        }
         if order_idx >= prefix_len || !has_forward_ref[order_idx] {
             prechecked_clean_stmts.insert(stmt);
         }
@@ -2298,7 +2328,7 @@ impl Behavior for InliningBehavior {
         let verify = (!deferred.is_empty() && *DEFER_HOISTED == DeferMode::Verify)
             || (n.is_function(compiler)
                 && (*CLASS_MEMBERS_MODE == ClassMembersMode::Verify
-                    || *SCOPED_SKIP_MODE == ScopedSkipMode::Verify))
+                    || (*SCOPED_SKIP_MODE == ScopedSkipMode::Verify && !self.dry_run)))
             || (!n.is_function(compiler) && *STATEMENTS_MODE == StatementsMode::Verify);
         if verify {
             self.verified_skips += 1;
@@ -3375,5 +3405,134 @@ mod candidate_tests {
         let names = collect(&mut compiler);
         assert!(names.assigned_objects.is_empty());
         assert!(!names.to_resolve.contains(&JsString::from("hoisted")));
+    }
+
+    fn run_iol_with_ids(js: &str) -> String {
+        use crate::abstract_compiler::LifeCycleStage;
+        use crate::compiler::Compiler;
+        use crate::compiler_options::CompilerOptions;
+
+        let mut compiler = Compiler::new();
+        compiler.init_options(CompilerOptions::new());
+        let externs_script = compiler.parse_test_code("function use(x) {}");
+        let js_script = compiler.parse_test_code(js);
+        let externs = IR::root(&mut compiler, &[externs_script]);
+        let root = IR::root(&mut compiler, &[js_script]);
+        let _scope_root = IR::root(&mut compiler, &[externs, root]);
+        compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+
+        let mut pass = InlineObjectLiterals::new(compiler.get_unique_name_id_supplier());
+        CompilerPass::process(&mut pass, &mut compiler, externs, root);
+        compiler.to_source_for_node(root)
+    }
+
+    #[test]
+    fn narrowed_global_hoisted_preserves_jump_through_later_clean_hoisted_fn() {
+        // `laterRelay` is a clean global hoisted function declared AFTER both `splitA` and
+        // `splitB`. When statement 0 jumps forward to `laterRelay`, `splitA` and `splitB` are
+        // still pending and must split BEFORE the middle IIFE's `midProp`.
+        let js = "laterRelay();\n\
+                  (function() { var m = {midProp: 1}; use(m.midProp); })();\n\
+                  function splitA() { var a = {aProp: 1}; use(a.aProp); }\n\
+                  function splitB() { var b = {bProp: 2}; use(b.bProp); }\n\
+                  function laterRelay() { splitA(); splitB(); }\n";
+        let out = run_iol_with_ids(js);
+        assert!(
+            out.contains("JSCompiler_object_inline_aProp_0")
+                && out.contains("JSCompiler_object_inline_bProp_1")
+                && out.contains("JSCompiler_object_inline_midProp_2"),
+            "unexpected split ID order: {out}"
+        );
+
+        // Also assert directly that `compute_non_deferrable_global_hoisted` never puts
+        // `laterRelay` (a global hoisted function in `R`) into `prechecked_clean_stmts`.
+        use crate::compiler::Compiler;
+        use crate::compiler_options::CompilerOptions;
+        let mut compiler = Compiler::new();
+        compiler.init_options(CompilerOptions::new());
+        let externs_script = compiler.parse_test_code("function use(x) {}");
+        let js_script = compiler.parse_test_code(js);
+        let externs = IR::root(&mut compiler, &[externs_script]);
+        let root = IR::root(&mut compiler, &[js_script]);
+        let _scope_root = IR::root(&mut compiler, &[externs, root]);
+        let stmts: Vec<NodeId> = {
+            let mut v = Vec::new();
+            let mut c = js_script.get_first_child(&compiler.ast);
+            while let Some(n) = c {
+                v.push(n);
+                c = n.get_next(&compiler.ast);
+            }
+            v
+        };
+        let reach = compute_non_deferrable_global_hoisted(
+            &mut compiler,
+            externs,
+            root,
+            &[stmts[2], stmts[3]],
+        );
+        match reach {
+            Some(GlobalHoistedReachability::Narrowed {
+                non_deferrable_names,
+                prechecked_clean_stmts,
+            }) => {
+                assert!(non_deferrable_names.contains(&JsString::from("laterRelay")));
+                assert!(!prechecked_clean_stmts.contains(&stmts[0]));
+                assert!(!prechecked_clean_stmts.contains(&stmts[4]));
+            }
+            _ => panic!("expected Narrowed reachability"),
+        }
+    }
+
+    #[test]
+    fn narrowed_global_hoisted_detects_forward_ref_in_var_initializer() {
+        // Forward reference to `laterRelay` lives inside the initializer child of `NAME trigger`
+        // under a top-level `VAR` statement. `compute_non_deferrable_global_hoisted` must descend
+        // into `Token::NAME` children rather than returning `OrderFree`.
+        let js = "var trigger = laterRelay();\n\
+                  (function() { var m = {midProp: 1}; use(m.midProp); })();\n\
+                  function splitA() { var a = {aProp: 1}; use(a.aProp); }\n\
+                  function splitB() { var b = {bProp: 2}; use(b.bProp); }\n\
+                  function laterRelay() { splitA(); splitB(); }\n";
+        let out = run_iol_with_ids(js);
+        assert!(
+            out.contains("JSCompiler_object_inline_aProp_0")
+                && out.contains("JSCompiler_object_inline_bProp_1")
+                && out.contains("JSCompiler_object_inline_midProp_2"),
+            "unexpected split ID order: {out}"
+        );
+
+        use crate::compiler::Compiler;
+        use crate::compiler_options::CompilerOptions;
+        let mut compiler = Compiler::new();
+        compiler.init_options(CompilerOptions::new());
+        let externs_script = compiler.parse_test_code("function use(x) {}");
+        let js_script = compiler.parse_test_code(js);
+        let externs = IR::root(&mut compiler, &[externs_script]);
+        let root = IR::root(&mut compiler, &[js_script]);
+        let _scope_root = IR::root(&mut compiler, &[externs, root]);
+        let stmts: Vec<NodeId> = {
+            let mut v = Vec::new();
+            let mut c = js_script.get_first_child(&compiler.ast);
+            while let Some(n) = c {
+                v.push(n);
+                c = n.get_next(&compiler.ast);
+            }
+            v
+        };
+        let reach = compute_non_deferrable_global_hoisted(
+            &mut compiler,
+            externs,
+            root,
+            &[stmts[2], stmts[3]],
+        );
+        match reach {
+            Some(GlobalHoistedReachability::Narrowed {
+                prechecked_clean_stmts,
+                ..
+            }) => {
+                assert!(!prechecked_clean_stmts.contains(&stmts[0]));
+            }
+            _ => panic!("expected Narrowed reachability for var-init forward ref"),
+        }
     }
 }
