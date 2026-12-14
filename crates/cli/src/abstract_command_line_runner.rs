@@ -1707,7 +1707,13 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         file_name
             .map(|name| {
                 std::fs::File::create(name)
-                    .map(|file| Box::new(file) as Box<dyn Write>)
+                    .map(|file| {
+                        // Rust-only (performance divergence): buffer output file writes (256 KiB)
+                        // so small separators (e.g. `,` between `sourcesContent` entries) never
+                        // trigger unbuffered `write(2)` syscalls.
+                        Box::new(std::io::BufWriter::with_capacity(256 * 1024, file))
+                            as Box<dyn Write>
+                    })
                     .map_err(|error| {
                         std::io::Error::other(
                             crate::java_io::file_not_found(error, name, true, true)
@@ -2293,15 +2299,30 @@ impl
             property_map_output_path = Some(self.config.property_map_output_file.clone());
         }
         let compiler = self.compiler.as_ref().unwrap();
-        if let Some(path) = variable_map_output_path
-            && let Some(map) = compiler.get_variable_map()
-        {
-            map.save(&path).map_err(RunnerException::from)?;
-        }
-        if let Some(path) = property_map_output_path
-            && let Some(map) = compiler.get_property_map()
-        {
-            map.save(&path).map_err(RunnerException::from)?;
+        let var_job =
+            variable_map_output_path.and_then(|p| compiler.get_variable_map().map(|m| (p, m)));
+        let prop_job =
+            property_map_output_path.and_then(|p| compiler.get_property_map().map(|m| (p, m)));
+        match (var_job, prop_job) {
+            (Some((var_path, var_map)), Some((prop_path, prop_map))) => {
+                // Rust-only (performance divergence): write variable and property renaming reports
+                // concurrently; report any variable-map error first to match sequential order.
+                let (var_res, prop_res) = std::thread::scope(|scope| {
+                    let h = scope.spawn(|| prop_map.save(&prop_path));
+                    let v = var_map.save(&var_path);
+                    let p = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                    (v, p)
+                });
+                var_res.map_err(RunnerException::from)?;
+                prop_res.map_err(RunnerException::from)?;
+            }
+            (Some((var_path, var_map)), None) => {
+                var_map.save(&var_path).map_err(RunnerException::from)?;
+            }
+            (None, Some((prop_path, prop_map))) => {
+                prop_map.save(&prop_path).map_err(RunnerException::from)?;
+            }
+            (None, None) => {}
         }
         Ok(())
     }
@@ -2764,9 +2785,200 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
             closure_jscomp::compiler_license_tracker::ChunkGraphAwareLicenseTracker::new(
                 self.compiler.as_ref().unwrap(),
             );
-        let mut prepared = self
-            .prepare_chunk_outputs(chunks, &mut tracker)
-            .map(Vec::into_iter);
+        let mut prepared = self.prepare_chunk_outputs(chunks, &mut tracker);
+        // Rust-only (performance divergence): when writing >= 2 prepared chunks with per-chunk
+        // source maps to distinct files, open all files in exact sequential chunk order first (so
+        // any flag/path/create error fires identically to Java), then write `.js` and `.js.map`
+        // payloads concurrently across chunks.
+        let can_parallel_write = !self.is_output_in_json()
+            && !self.is_in_test_mode()
+            && Self::should_generate_map_per_chunk(options)
+            && options.should_gather_source_map_info()
+            && prepared.as_ref().is_some_and(|p| {
+                p.len() >= 2 && p.iter().all(|c| c.has_source_map() && !c.has_print_panic())
+            });
+        if can_parallel_write {
+            let active_chunks: Vec<&JSChunk> = chunks
+                .iter()
+                .filter(|c| c.get_name() != JSChunk::WEAK_CHUNK_NAME)
+                .collect();
+            let mut specs = Vec::with_capacity(active_chunks.len());
+            let mut seen_paths = closure_rhino::fast_hash::LookupSet::default();
+            let mut paths_distinct = true;
+            for chunk in &active_chunks {
+                let map_path = self.expand_source_map_path(options, Some(&chunk.get_name()))?;
+                let filename = self.get_chunk_output_file_name(&chunk.get_name())?;
+                let Some(map_path) = map_path else {
+                    paths_distinct = false;
+                    break;
+                };
+                if !seen_paths.insert(map_path.clone()) || !seen_paths.insert(filename.clone()) {
+                    paths_distinct = false;
+                    break;
+                }
+                let wrapper = self.chunk_wrapper(chunk, &filename);
+                specs.push((map_path, filename, wrapper));
+            }
+            if paths_distinct && specs.len() == active_chunks.len() {
+                let prepared_vec = prepared.take().unwrap();
+                let mut open_tasks = Vec::with_capacity(specs.len());
+                for ((map_path, filename, wrapper), mut prepared_chunk) in
+                    specs.into_iter().zip(prepared_vec)
+                {
+                    let map_file = std::fs::File::create(&map_path).map_err(|error| {
+                        RunnerException::from(std::io::Error::other(
+                            crate::java_io::file_not_found(error, &map_path, true, true)
+                                .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM)
+                                .at(
+                                    crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_WRITER2,
+                                ),
+                        ))
+                    })?;
+                    Self::maybe_create_dirs_for_path(&filename);
+                    let js_file = std::fs::File::create(&filename).map_err(|error| {
+                        RunnerException::from(std::io::Error::other(
+                            crate::java_io::file_not_found(error, &filename, true, true)
+                                .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM)
+                                .at(
+                                    crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_LEGACY_OUTPUT_WRITER,
+                                ),
+                        ))
+                    })?;
+                    let code = prepared_chunk.take_ready_code_bytes_or_js();
+                    open_tasks.push((js_file, map_file, wrapper, code, prepared_chunk));
+                }
+                let legacy_charset = self.legacy_output_charset.unwrap_or(Charset::UTF_8);
+                let map_charset = self.output_charset2.unwrap_or(Charset::UTF_8);
+                let include_trailing_newline = self.config.include_trailing_newline;
+                let total_budget = std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .clamp(1, 8);
+                let per_chunk_threads = (total_budget / open_tasks.len()).max(2).min(total_budget);
+                let results: Vec<
+                    Result<Result<(), RunnerException>, Box<dyn std::any::Any + Send>>,
+                > = std::thread::scope(|scope| {
+                    let handles: Vec<_> = open_tasks
+                        .into_iter()
+                        .map(|(js_file, map_file, wrapper, code, mut prepared_chunk)| {
+                            prepared_chunk.set_source_map_threads(per_chunk_threads);
+                            scope.spawn(move || {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                    let mut js_out = crate::java_io::EncodedWriter::new(
+                                        Box::new(std::io::BufWriter::with_capacity(
+                                            256 * 1024,
+                                            js_file,
+                                        )),
+                                        legacy_charset,
+                                    );
+                                    {
+                                        use crate::java_io::{
+                                            JavaAppendable as _, OutputWriter as _,
+                                        };
+                                        match code {
+                                            Ok(bytes) => {
+                                                if let Some(pos) = wrapper.find("%s") {
+                                                    if pos > 0 {
+                                                        js_out
+                                                            .append(&wrapper[..pos].into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                    js_out
+                                                        .append_latin1(&bytes)
+                                                        .map_err(RunnerException::from)?;
+                                                    let suffix_start = pos + 2;
+                                                    if suffix_start != wrapper.len() {
+                                                        js_out
+                                                            .append(&wrapper[suffix_start..].into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                    if include_trailing_newline {
+                                                        js_out
+                                                            .append(&"\n".into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                } else {
+                                                    js_out
+                                                        .append_latin1(&bytes)
+                                                        .map_err(RunnerException::from)?;
+                                                    if include_trailing_newline {
+                                                        js_out
+                                                            .append(&"\n".into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                }
+                                            }
+                                            Err(js_code) => {
+                                                if let Some(pos) = wrapper.find("%s") {
+                                                    if pos > 0 {
+                                                        js_out
+                                                            .append(&wrapper[..pos].into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                    js_out
+                                                        .append(&js_code)
+                                                        .map_err(RunnerException::from)?;
+                                                    let suffix_start = pos + 2;
+                                                    if suffix_start != wrapper.len() {
+                                                        js_out
+                                                            .append(&wrapper[suffix_start..].into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                    if include_trailing_newline {
+                                                        js_out
+                                                            .append(&"\n".into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                } else {
+                                                    js_out
+                                                        .append(&js_code)
+                                                        .map_err(RunnerException::from)?;
+                                                    if include_trailing_newline {
+                                                        js_out
+                                                            .append(&"\n".into())
+                                                            .map_err(RunnerException::from)?;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        js_out.flush().map_err(RunnerException::from)?;
+                                        js_out.close().map_err(RunnerException::from)?;
+                                    }
+                                    let mut map_out = crate::java_io::EncodedWriter::new(
+                                        Box::new(std::io::BufWriter::with_capacity(
+                                            256 * 1024,
+                                            map_file,
+                                        )),
+                                        map_charset,
+                                    );
+                                    let mut writer =
+                                        crate::java_io::StreamingFmtWriter::new(&mut map_out);
+                                    let fmt_res = prepared_chunk.write_source_map(&mut writer);
+                                    writer.finish().map_err(RunnerException::from)?;
+                                    fmt_res.map_err(RunnerException::from)?;
+                                    use crate::java_io::OutputWriter as _;
+                                    map_out.flush().map_err(RunnerException::from)?;
+                                    map_out.close().map_err(RunnerException::from)?;
+                                    Ok(())
+                                }))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                        .collect()
+                });
+                for res in results {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => return Err(err),
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        let mut prepared = prepared.map(Vec::into_iter);
         for chunk in chunks {
             if chunk.get_name() == JSChunk::WEAK_CHUNK_NAME {
                 continue;

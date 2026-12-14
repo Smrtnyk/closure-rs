@@ -142,8 +142,8 @@ impl QualifiedName {
             QnameKind::StringListQname { terms, size } => terms[size - 1].clone(),
             QnameKind::GetpropQname { prop, .. } => prop.clone(),
             QnameKind::NodeQname { node } => match node.get_token(ast) {
-                Token::THIS => RhinoStringPool::add_or_get("this"),
-                Token::SUPER => RhinoStringPool::add_or_get("super"),
+                Token::THIS => this_interned().clone(),
+                Token::SUPER => super_interned().clone(),
                 Token::NAME | Token::GETPROP | Token::MEMBER_FUNCTION_DEF => node.get_string(ast),
                 _ => panic!("Not a qualified name: {}", node.to_string(ast)),
             },
@@ -193,33 +193,27 @@ impl QualifiedName {
     // port: StringListQname#matches
     // port: GetpropQname#matches
     // port: NodeQname#matches
+    #[inline]
     pub fn matches(&self, ast: &Ast, mut n: NodeId) -> bool {
         match self.kind.as_ref() {
             QnameKind::StringListQname { terms, size } => {
-                let mut pos = size - 1;
-                while pos > 0 && n.is_get_prop(ast) {
-                    if !RhinoStringPool::unchecked_equals(n.get_string_ref(ast), &terms[pos]) {
+                let mut pos = *size - 1;
+                while pos > 0 {
+                    if !n.is_get_prop(ast)
+                        || !RhinoStringPool::unchecked_equals(n.get_string_ref(ast), &terms[pos])
+                    {
                         return false;
                     }
                     pos -= 1;
                     n = n.get_first_child(ast).unwrap();
-                }
-                if pos > 0 {
-                    return false;
                 }
                 let term = &terms[0];
                 match n.get_token(ast) {
                     Token::NAME | Token::MEMBER_FUNCTION_DEF => {
                         RhinoStringPool::unchecked_equals(term, n.get_string_ref(ast))
                     }
-                    Token::THIS => RhinoStringPool::unchecked_equals(
-                        term,
-                        &RhinoStringPool::add_or_get("this"),
-                    ),
-                    Token::SUPER => RhinoStringPool::unchecked_equals(
-                        term,
-                        &RhinoStringPool::add_or_get("super"),
-                    ),
+                    Token::THIS => RhinoStringPool::unchecked_equals(term, this_interned()),
+                    Token::SUPER => RhinoStringPool::unchecked_equals(term, super_interned()),
                     _ => false,
                 }
             }
@@ -299,4 +293,18 @@ impl QualifiedName {
             prop: RhinoStringPool::add_or_get(property_name),
         })
     }
+}
+
+/// Rust-only (performance divergence): cache canonical pool entries for `"this"` and `"super"`
+/// so `QualifiedName::matches` / `get_component` never allocate or probe `RhinoStringPool`.
+#[inline]
+fn this_interned() -> &'static JsString {
+    static THIS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    THIS.get_or_init(|| RhinoStringPool::add_or_get("this"))
+}
+
+#[inline]
+fn super_interned() -> &'static JsString {
+    static SUPER: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    SUPER.get_or_init(|| RhinoStringPool::add_or_get("super"))
 }

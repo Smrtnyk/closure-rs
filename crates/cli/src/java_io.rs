@@ -333,7 +333,7 @@ pub struct StreamingFmtWriter<'a, W: JavaAppendable + ?Sized> {
 }
 
 impl<'a, W: JavaAppendable + ?Sized> StreamingFmtWriter<'a, W> {
-    const CHUNK_BYTES: usize = 64 * 1024;
+    const CHUNK_BYTES: usize = 256 * 1024;
 
     pub fn new(out: &'a mut W) -> Self {
         Self {

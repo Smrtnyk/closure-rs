@@ -2263,9 +2263,10 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             if docs_count > 0 {
                 // Rust-only (performance divergence): pre-size `ast.jsdocs` once on the first
                 // script of the 128-file browser extern bundle instead of rehashing repeatedly as
-                // each extern script adds ~50-500 JSDoc entries.
+                // each extern script adds ~50-500 JSDoc entries. Cap at 28,000 (<= 7/8 of 32,768)
+                // so hashbrown allocates 32,768 buckets instead of rounding up to 65,536.
                 let reserve = if ast.jsdocs.is_empty() && self.script_table.len() >= 64 {
-                    docs_count.max(32_768)
+                    docs_count.max(28_000)
                 } else {
                     docs_count
                 };

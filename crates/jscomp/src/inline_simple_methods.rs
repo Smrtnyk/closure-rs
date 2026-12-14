@@ -69,6 +69,64 @@ const ISM_CHUNK_CHARS: usize = 24_000;
 /// Rust-only (performance divergence): 32K-bit (4 KB, L1-resident) 2-hash Bloom filter over
 /// `extern_properties` (~10K browser extern properties), rejecting >93% of user properties in 2
 /// cycles without probing the large `IndexSet<JsString>`.
+/// Rust-only (performance divergence): exact `interned_pool_id` bitset plus L1 Bloom fallback
+/// over `extern_properties` (~10K browser extern properties), resolving both extern hits and
+/// non-extern misses in a single bit test without probing the large `IndexSet<JsString>`.
+struct ExternPropFilter {
+    bloom: [u64; 512],
+    pool_bits: Vec<u64>,
+    has_non_interned: bool,
+}
+
+impl ExternPropFilter {
+    fn build(extern_properties: &IndexSet<JsString>) -> Self {
+        let mut bloom = [0u64; 512];
+        let mut pool_bits: Vec<u64> = Vec::new();
+        let mut has_non_interned = false;
+        for name in extern_properties {
+            let (i1, m1, i2, m2) = extern_bloom_bits(name);
+            bloom[i1] |= m1;
+            bloom[i2] |= m2;
+            if let Some(pid) = name.interned_pool_id() {
+                let word = (pid >> 6) as usize;
+                if word >= pool_bits.len() {
+                    pool_bits.resize(word + 1, 0);
+                }
+                pool_bits[word] |= 1u64 << (pid & 63);
+            } else {
+                has_non_interned = true;
+            }
+        }
+        Self {
+            bloom,
+            pool_bits,
+            has_non_interned,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, extern_properties: &IndexSet<JsString>, name: &JsString) -> bool {
+        if let Some(pid) = name.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.pool_bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return true;
+            }
+            if !self.has_non_interned {
+                return false;
+            }
+        }
+        extern_bloom_may_contain(&self.bloom, name) && extern_properties.contains(name)
+    }
+}
+
+#[inline]
+fn prototype_js() -> &'static JsString {
+    static PROTO: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+    PROTO.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("prototype"))
+}
+
 #[inline]
 fn extern_bloom_bits(name: &JsString) -> (usize, u64, usize, u64) {
     let h1 = name.hash_code() as u32;
@@ -78,16 +136,6 @@ fn extern_bloom_bits(name: &JsString) -> (usize, u64, usize, u64) {
     let idx2 = ((h2 >> 6) & 511) as usize;
     let mask2 = 1u64 << (h2 & 63);
     (idx1, mask1, idx2, mask2)
-}
-
-fn build_extern_bloom(extern_properties: &IndexSet<JsString>) -> Box<[u64; 512]> {
-    let mut bloom = Box::new([0u64; 512]);
-    for name in extern_properties {
-        let (i1, m1, i2, m2) = extern_bloom_bits(name);
-        bloom[i1] |= m1;
-        bloom[i2] |= m2;
-    }
-    bloom
 }
 
 #[inline]
@@ -350,7 +398,7 @@ impl UnitSignatures {
 pub(crate) struct InlineSimpleMethodsCache {
     /// The extern property set the units were walked with.
     extern_properties: Option<Arc<IndexSet<JsString>>>,
-    extern_bloom: Option<Arc<[u64; 512]>>,
+    extern_filter: Option<Arc<ExternPropFilter>>,
     units: LookupMap<NodeId, Arc<UnitSignatures>>,
 }
 
@@ -1091,7 +1139,8 @@ struct UnitWalker<'a> {
     ast: &'a Ast,
     coding_convention: &'a dyn CodingConvention,
     extern_properties: &'a IndexSet<JsString>,
-    extern_bloom: &'a [u64; 512],
+    extern_filter: &'a ExternPropFilter,
+    proto_js: &'static JsString,
     collect_calls: bool,
     record: UnitSignatures,
     not_inlineable_set: LookupSet<JsString>,
@@ -1105,7 +1154,7 @@ impl<'a> UnitWalker<'a> {
         ast: &'a Ast,
         coding_convention: &'a dyn CodingConvention,
         extern_properties: &'a IndexSet<JsString>,
-        extern_bloom: &'a [u64; 512],
+        extern_filter: &'a ExternPropFilter,
         nodes: &[NodeId],
         parent: Option<NodeId>,
         collect_calls: bool,
@@ -1115,7 +1164,8 @@ impl<'a> UnitWalker<'a> {
             ast,
             coding_convention,
             extern_properties,
-            extern_bloom,
+            extern_filter,
+            proto_js: prototype_js(),
             collect_calls,
             record: UnitSignatures {
                 parent,
@@ -1131,7 +1181,12 @@ impl<'a> UnitWalker<'a> {
 
     #[inline]
     fn is_extern_prop(&self, name: &JsString) -> bool {
-        extern_bloom_may_contain(self.extern_bloom, name) && self.extern_properties.contains(name)
+        self.extern_filter.contains(self.extern_properties, name)
+    }
+
+    #[inline]
+    fn is_not_inlineable(&self, name: &JsString) -> bool {
+        !self.not_inlineable_set.is_empty() && self.not_inlineable_set.contains(name)
     }
 
     fn finish(mut self) -> UnitSignatures {
@@ -1165,13 +1220,18 @@ impl<'a> UnitWalker<'a> {
 
     #[inline]
     fn mark_not_inlineable(&mut self, name: &JsString) {
-        if !self.is_extern_prop(name) && !self.not_inlineable_set.contains(name) {
+        if !self.is_extern_prop(name) && !self.is_not_inlineable(name) {
             let owned = name.clone();
             let bit = name_bloom_bit(&owned);
             self.not_inlineable_set.insert(owned.clone());
             self.record.not_inlineable.push((owned, bit));
             self.record.not_inlineable_bloom.insert(bit);
         }
+    }
+
+    #[inline]
+    fn is_prototype_name(&self, name: &JsString) -> bool {
+        name.ptr_eq(self.proto_js) || (name.as_units().len() == 9 && *name == "prototype")
     }
 
     fn walk_node(&mut self, n: NodeId, parent: Option<NodeId>) {
@@ -1185,6 +1245,8 @@ impl<'a> UnitWalker<'a> {
             | Token::NULL
             | Token::THIS
             | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
             | Token::BIGINT
             | Token::BREAK
             | Token::CONTINUE
@@ -1199,6 +1261,79 @@ impl<'a> UnitWalker<'a> {
                         c = next;
                     }
                 }
+            }
+            Token::GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    self.walk_node(c, Some(n));
+                }
+                let name = n.get_string_ref(ast);
+                let parent = parent.unwrap();
+                if self.is_prototype_name(name) {
+                    self.process_prototype_parent(parent);
+                } else if parent.is_assign(ast) && parent.get_first_child(ast) == Some(n) {
+                    let next = n.get_next(ast);
+                    self.add_possible_signature(name, next);
+                }
+            }
+            Token::GETELEM => {
+                let first = n.get_first_child(ast);
+                if let Some(c1) = first {
+                    self.walk_node(c1, Some(n));
+                    let mut c = c1.get_next(ast);
+                    while let Some(ch) = c {
+                        self.walk_node(ch, Some(n));
+                        c = ch.get_next(ast);
+                    }
+                    if let Some(key) = c1.get_next(ast)
+                        && key.is_string_lit(ast)
+                    {
+                        let name = key.get_string_ref(ast);
+                        let parent = parent.unwrap();
+                        if self.is_prototype_name(name) {
+                            self.process_prototype_parent(parent);
+                        } else if parent.is_assign(ast) && parent.get_first_child(ast) == Some(n) {
+                            let next = n.get_next(ast);
+                            self.add_possible_signature(name, next);
+                        }
+                    }
+                }
+            }
+            Token::CALL => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node(c, Some(n));
+                    child = c.get_next(ast);
+                }
+                let callee = n.get_first_child(ast).unwrap();
+                if self
+                    .coding_convention
+                    .is_property_rename_function(ast, callee)
+                {
+                    let name = n.get_second_child(ast).unwrap().get_string_ref(ast);
+                    self.mark_not_inlineable(name);
+                }
+                if self.collect_calls {
+                    match callee.get_token(ast) {
+                        Token::GETPROP => {
+                            let name = callee.get_string_ref(ast);
+                            if !self.is_extern_prop(name) && !self.is_not_inlineable(name) {
+                                self.raw_calls.push(n);
+                            }
+                        }
+                        Token::CALL => {
+                            self.raw_calls.push(n);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Token::OBJECTLIT => {
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk_node(c, Some(n));
+                    child = c.get_next(ast);
+                }
+                self.visit(n, parent, token);
             }
             Token::SCRIPT => {
                 let mut child = n.get_first_child(ast);
@@ -1236,14 +1371,6 @@ impl<'a> UnitWalker<'a> {
                         }
                         _ => self.walk_node(c, Some(n)),
                     }
-                    child = c.get_next(ast);
-                }
-                self.visit(n, parent, token);
-            }
-            Token::GETPROP | Token::GETELEM | Token::OBJECTLIT | Token::CALL => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node(c, Some(n));
                     child = c.get_next(ast);
                 }
                 self.visit(n, parent, token);
@@ -1649,12 +1776,12 @@ impl InlineSimpleMethods {
             .is_some_and(|e| Arc::ptr_eq(e, &self.extern_properties));
         if !same_externs {
             cache.units.clear();
-            cache.extern_bloom = None;
+            cache.extern_filter = None;
         }
-        let extern_bloom: Arc<[u64; 512]> = cache
-            .extern_bloom
+        let extern_filter: Arc<ExternPropFilter> = cache
+            .extern_filter
             .take()
-            .unwrap_or_else(|| Arc::from(build_extern_bloom(&self.extern_properties)));
+            .unwrap_or_else(|| Arc::new(ExternPropFilter::build(&self.extern_properties)));
         let verify = *UNIT_CACHE_MODE == UnitCacheMode::Verify;
         let mut entries: Vec<Option<Arc<UnitSignatures>>> = Vec::with_capacity(units.len());
         let mut stale: Vec<usize> = Vec::new();
@@ -1684,7 +1811,7 @@ impl InlineSimpleMethods {
         let walk_unit = |ast: &Ast,
                          coding_convention: &dyn CodingConvention,
                          extern_properties: &IndexSet<JsString>,
-                         extern_bloom: &[u64; 512],
+                         extern_filter: &ExternPropFilter,
                          i: usize|
          -> Result<UnitSignatures, WalkFailure> {
             let SignatureUnit::Subtree {
@@ -1701,7 +1828,7 @@ impl InlineSimpleMethods {
                 ast,
                 coding_convention,
                 extern_properties,
-                extern_bloom,
+                extern_filter,
                 nodes,
                 *parent,
                 !*is_extern,
@@ -1741,14 +1868,14 @@ impl InlineSimpleMethods {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
             let extern_properties = &*self.extern_properties;
-            let extern_bloom_ref: &[u64; 512] = &extern_bloom;
+            let extern_filter_ref: &ExternPropFilter = &extern_filter;
             if threads <= 1 {
                 for (slot, &i) in fresh.iter_mut().zip(&stale) {
                     let result = walk_unit(
                         ast,
                         coding_convention,
                         extern_properties,
-                        extern_bloom_ref,
+                        extern_filter_ref,
                         i,
                     );
                     let failed = result.is_err();
@@ -1780,7 +1907,7 @@ impl InlineSimpleMethods {
                                 ast,
                                 coding_convention,
                                 extern_properties,
-                                extern_bloom_ref,
+                                extern_filter_ref,
                                 i,
                             );
                             let failed = result.is_err();
@@ -1920,7 +2047,7 @@ impl InlineSimpleMethods {
         }
         compiler.inline_simple_methods_cache = InlineSimpleMethodsCache {
             extern_properties: Some(Arc::clone(&self.extern_properties)),
-            extern_bloom: Some(extern_bloom),
+            extern_filter: Some(extern_filter),
             units: next_units,
         };
 

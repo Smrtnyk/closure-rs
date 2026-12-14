@@ -274,24 +274,68 @@ impl DeadAssignmentsElimination {
             need_assign: bool,
             out: &mut Vec<(NodeId, NodeId)>,
         ) -> (bool, bool) {
-            let token = n.get_token(ast);
-            if token == Token::FUNCTION {
-                let fn_name = n.get_first_child(ast).unwrap();
-                let params = fn_name.get_next(ast).unwrap();
-                let body = params.get_next(ast).unwrap();
-                // Default parameter expressions can contain nested leaf functions; they are visited
-                // before `body` enters its function-block scope.
-                walk(ast, change_cutoff, params, false, out);
-                let is_block = body.is_block(ast);
-                let (body_has_fn, body_has_assign) = walk(ast, change_cutoff, body, is_block, out);
-                if is_block
-                    && !body_has_fn
-                    && body_has_assign
-                    && change_cutoff.is_none_or(|cutoff| n.get_change_time(ast) > cutoff)
-                {
-                    out.push((n, body));
+            match n.get_token(ast) {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => return (false, false),
+                Token::NAME => {
+                    let Some(first) = n.get_first_child(ast) else {
+                        return (false, false);
+                    };
+                    let mut has_fn = false;
+                    let mut has_assign = false;
+                    let mut c = Some(first);
+                    while let Some(cur) = c {
+                        let next = cur.get_next(ast);
+                        let (cf, ca) = walk(
+                            ast,
+                            change_cutoff,
+                            cur,
+                            need_assign && !has_fn && !has_assign,
+                            out,
+                        );
+                        has_fn |= cf;
+                        has_assign |= ca;
+                        c = next;
+                    }
+                    return (has_fn, has_assign);
                 }
-                return (true, false);
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    return match n.get_first_child(ast) {
+                        Some(c) => walk(ast, change_cutoff, c, need_assign, out),
+                        None => (false, false),
+                    };
+                }
+                Token::FUNCTION => {
+                    let fn_name = n.get_first_child(ast).unwrap();
+                    let params = fn_name.get_next(ast).unwrap();
+                    let body = params.get_next(ast).unwrap();
+                    // Default parameter expressions can contain nested leaf functions; they are visited
+                    // before `body` enters its function-block scope.
+                    walk(ast, change_cutoff, params, false, out);
+                    let is_block = body.is_block(ast);
+                    let (body_has_fn, body_has_assign) =
+                        walk(ast, change_cutoff, body, is_block, out);
+                    if is_block
+                        && !body_has_fn
+                        && body_has_assign
+                        && change_cutoff.is_none_or(|cutoff| n.get_change_time(ast) > cutoff)
+                    {
+                        out.push((n, body));
+                    }
+                    return (true, false);
+                }
+                _ => {}
             }
             let mut has_fn = false;
             let mut has_assign =
@@ -330,18 +374,62 @@ impl DeadAssignmentsElimination {
             out: &mut Vec<(NodeId, NodeId)>,
             functions: &mut Vec<NodeId>,
         ) -> (bool, bool) {
-            if n.is_function(ast) {
-                functions.push(n);
-                let fn_name = n.get_first_child(ast).unwrap();
-                let params = fn_name.get_next(ast).unwrap();
-                let body = params.get_next(ast).unwrap();
-                walk(ast, params, false, out, functions);
-                let is_block = body.is_block(ast);
-                let (body_has_fn, body_has_assign) = walk(ast, body, is_block, out, functions);
-                if is_block && !body_has_fn && body_has_assign {
-                    out.push((n, body));
+            match n.get_token(ast) {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => return (false, false),
+                Token::NAME => {
+                    let Some(first) = n.get_first_child(ast) else {
+                        return (false, false);
+                    };
+                    let mut has_fn = false;
+                    let mut has_assign = false;
+                    let mut c = Some(first);
+                    while let Some(cur) = c {
+                        let next = cur.get_next(ast);
+                        let (cf, ca) = walk(
+                            ast,
+                            cur,
+                            need_assign && !has_fn && !has_assign,
+                            out,
+                            functions,
+                        );
+                        has_fn |= cf;
+                        has_assign |= ca;
+                        c = next;
+                    }
+                    return (has_fn, has_assign);
                 }
-                return (true, false);
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    return match n.get_first_child(ast) {
+                        Some(c) => walk(ast, c, need_assign, out, functions),
+                        None => (false, false),
+                    };
+                }
+                Token::FUNCTION => {
+                    functions.push(n);
+                    let fn_name = n.get_first_child(ast).unwrap();
+                    let params = fn_name.get_next(ast).unwrap();
+                    let body = params.get_next(ast).unwrap();
+                    walk(ast, params, false, out, functions);
+                    let is_block = body.is_block(ast);
+                    let (body_has_fn, body_has_assign) = walk(ast, body, is_block, out, functions);
+                    if is_block && !body_has_fn && body_has_assign {
+                        out.push((n, body));
+                    }
+                    return (true, false);
+                }
+                _ => {}
             }
             let mut has_fn = false;
             let mut has_assign =
@@ -1202,8 +1290,46 @@ impl DeadAssignmentsElimination {
             cfg_node_targets: &mut usize,
             out: &mut Vec<DeadRemoval>,
         ) -> Result<(), ()> {
+            let token = n.get_token(ast);
+            match token {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => return Ok(()),
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if let Some(c) = n.get_first_child(ast) {
+                        return collect_in_expr(
+                            ast,
+                            c,
+                            n,
+                            expr_root,
+                            cfg_node,
+                            vars,
+                            name_bits,
+                            liveness,
+                            inside_assign_or_decl,
+                            cfg_node_targets,
+                            out,
+                        );
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
             let is_decl = NodeUtil::is_name_declaration(ast, Some(parent));
-            if NodeUtil::is_assignment_op(ast, n) || n.is_inc(ast) || n.is_dec(ast) || is_decl {
+            if NodeUtil::is_assignment_op(ast, n)
+                || matches!(token, Token::INC | Token::DEC)
+                || is_decl
+            {
                 if parent.is_const(ast) {
                     return Ok(());
                 }

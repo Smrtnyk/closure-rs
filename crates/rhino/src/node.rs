@@ -495,6 +495,25 @@ struct NodeCold {
 /// `Ast::append_preparsed` remapping for all interned original names.
 const ORIGINAL_NAME_INTERNED_BIT: u32 = 1 << 31;
 
+/// Rust-only (performance divergence): compact reference to a node's `original_name`, keeping
+/// globally interned pool IDs as raw `u32` so hot source-map mapping paths avoid resolving
+/// `INTERNED_CHUNKS` unless the symbol table misses.
+#[derive(Clone, Copy, Debug)]
+pub enum OriginalNameRef<'a> {
+    Interned(u32),
+    Other(&'a JsString),
+}
+
+impl<'a> OriginalNameRef<'a> {
+    #[inline]
+    pub fn as_js_string(self) -> &'a JsString {
+        match self {
+            Self::Interned(pool_id) => JsString::from_interned_id_ref(pool_id),
+            Self::Other(s) => s,
+        }
+    }
+}
+
 /// An index in this arena's table of original names, or (when `ORIGINAL_NAME_INTERNED_BIT` is
 /// set) a global `RhinoStringPool` interned string ID. Zero represents an absent name in NodeCold.
 #[derive(Clone, Copy, Debug)]
@@ -4810,6 +4829,41 @@ impl NodeId {
     pub fn get_original_name_ref(self, ast: &Ast) -> Option<&JsString> {
         ast[C(self)].original_name.map(|id| ast.original_name(id))
     }
+    /// Rust-only (performance divergence): borrow the original name as a compact key (24-bit pool
+    /// ID when interned, `&JsString` otherwise) without touching `INTERNED_CHUNKS`.
+    #[inline]
+    pub fn get_original_name_key(self, ast: &Ast) -> Option<OriginalNameRef<'_>> {
+        ast[C(self)].original_name.map(|id| {
+            if id.is_interned() {
+                OriginalNameRef::Interned(id.interned_pool_id())
+            } else {
+                OriginalNameRef::Other(&ast.original_names[id.index()].0)
+            }
+        })
+    }
+    /// Rust-only (performance divergence): read `(lineno, charno, original_name_key)` in a single
+    /// `Ast::cold` lookup, returning `None` when the node has no source line (`lineno_charno == -1`).
+    #[inline]
+    pub fn source_pos_and_original_name_key(
+        self,
+        ast: &Ast,
+    ) -> Option<(i32, i32, Option<OriginalNameRef<'_>>)> {
+        let cold = &ast.cold[self.arena_index()];
+        let lc = cold.lineno_charno;
+        if lc == -1 {
+            return None;
+        }
+        let lineno = (lc as u32 >> Self::CHARNO_BITS) as i32;
+        let charno = lc & Self::MAX_COLUMN_NUMBER;
+        let orig = cold.original_name.map(|id| {
+            if id.is_interned() {
+                OriginalNameRef::Interned(id.interned_pool_id())
+            } else {
+                OriginalNameRef::Other(&ast.original_names[id.index()].0)
+            }
+        });
+        Some((lineno, charno, orig))
+    }
     // port: Node#setOriginalName
     pub fn set_original_name(self, ast: &mut Ast, s: Option<JsString>) {
         Self::store_original_name(ast, self, s.map(RhinoStringPool::add_or_get));
@@ -4874,6 +4928,7 @@ impl NodeId {
             .is_some_and(|f| f.is_closure_unaware_code())
     }
     // port: Node#getLength
+    #[inline]
     pub fn get_length(self, ast: &Ast) -> i32 {
         ast[C(self)].length
     }
@@ -4882,6 +4937,7 @@ impl NodeId {
         ast[C(self)].length = length;
     }
     // port: Node#getLineno
+    #[inline]
     pub fn get_lineno(self, ast: &Ast) -> i32 {
         if ast[C(self)].lineno_charno == -1 {
             -1
@@ -4890,6 +4946,7 @@ impl NodeId {
         }
     }
     // port: Node#getCharno
+    #[inline]
     pub fn get_charno(self, ast: &Ast) -> i32 {
         if ast[C(self)].lineno_charno == -1 {
             -1
@@ -5535,20 +5592,36 @@ impl NodeId {
                 }
             }
             Token::GETPROP => {
-                // Rust-only (performance divergence): the name is assembled in a buffer kept per
-                // thread and copied into the string once (one allocation per name).
+                // Rust-only (performance divergence): assemble code units in a per-thread buffer
+                // while composing `java_hash` incrementally from each component's precomputed key
+                // via `POW31`, skipping `JsString::java_hash` over the full joined name.
                 thread_local! {
                     static BUFFER: std::cell::RefCell<Vec<u16>> =
                         const { std::cell::RefCell::new(Vec::new()) };
                 }
                 BUFFER.with_borrow_mut(|buffer| {
                     buffer.clear();
-                    self.get_qualified_name_for_get_prop(ast, buffer)
-                        .then(|| JsString::from_slice(buffer))
+                    let mut hash: Option<u32> = None;
+                    if !self.get_qualified_name_for_get_prop(ast, buffer, &mut hash) {
+                        return None;
+                    }
+                    Some(match hash {
+                        Some(h) if buffer.len() < crate::js_string::LONG => {
+                            debug_assert_eq!(h, JsString::key_of_units(buffer));
+                            JsString::from_slice_with_key(h, buffer)
+                        }
+                        _ => JsString::from_slice(buffer),
+                    })
                 })
             }
-            Token::THIS => Some("this".into()),
-            Token::SUPER => Some("super".into()),
+            Token::THIS => {
+                static THIS_JS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+                Some(THIS_JS.get_or_init(|| JsString::from("this")).clone())
+            }
+            Token::SUPER => {
+                static SUPER_JS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+                Some(SUPER_JS.get_or_init(|| JsString::from("super")).clone())
+            }
             _ => None,
         }
     }
@@ -5561,32 +5634,67 @@ impl NodeId {
         }
     }
     // port: Node#getQualifiedNameForGetProp
-    /// Appends the qualified name to `builder`; false if there is none.
-    fn get_qualified_name_for_get_prop(self, ast: &Ast, builder: &mut Vec<u16>) -> bool {
+    /// Appends the qualified name to `builder` and maintains its exact `java_hash` in `hash`;
+    /// false if there is none.
+    fn get_qualified_name_for_get_prop(
+        self,
+        ast: &Ast,
+        builder: &mut Vec<u16>,
+        hash: &mut Option<u32>,
+    ) -> bool {
+        const fn pow31_table() -> [u32; 64] {
+            let mut t = [1u32; 64];
+            let mut i = 1;
+            while i < 64 {
+                t[i] = t[i - 1].wrapping_mul(31);
+                i += 1;
+            }
+            t
+        }
+        const POW31: [u32; 64] = pow31_table();
+        const THIS_JAVA_HASH: u32 = 3_559_070;
+        const SUPER_JAVA_HASH: u32 = 109_801_339;
+
         let prop_name = self.get_string_ref(ast);
         let first = ast[L(self)].first.unwrap();
         if first.is_get_prop(ast) {
-            if !first.get_qualified_name_for_get_prop(ast, builder) {
+            if !first.get_qualified_name_for_get_prop(ast, builder, hash) {
                 return false;
             }
         } else {
             // getQualifiedName on the left side, read in place (no JsString copy).
-            let left: &[u16] = match ast[L(first)].token {
+            let (left, left_hash): (&[u16], Option<u32>) = match ast[L(first)].token {
                 Token::NAME => {
                     let name = first.get_string_ref(ast);
                     if name.is_empty() {
                         return false;
                     }
-                    name.as_units()
+                    let units = name.as_units();
+                    let h = (units.len() < crate::js_string::LONG).then(|| name.hash_bits_u32());
+                    (units, h)
                 }
-                Token::THIS => &[116, 104, 105, 115],
-                Token::SUPER => &[115, 117, 112, 101, 114],
+                Token::THIS => (&[116, 104, 105, 115], Some(THIS_JAVA_HASH)),
+                Token::SUPER => (&[115, 117, 112, 101, 114], Some(SUPER_JAVA_HASH)),
                 _ => return false,
             };
             builder.extend_from_slice(left);
+            *hash = left_hash;
         }
+        let prop_units = prop_name.as_units();
         builder.push(b'.' as u16);
-        builder.extend_from_slice(prop_name.as_units());
+        builder.extend_from_slice(prop_units);
+        if let Some(h) = *hash {
+            if prop_units.len() < POW31.len() && builder.len() < crate::js_string::LONG {
+                *hash = Some(
+                    h.wrapping_mul(31)
+                        .wrapping_add(u32::from(b'.'))
+                        .wrapping_mul(POW31[prop_units.len()])
+                        .wrapping_add(prop_name.hash_bits_u32()),
+                );
+            } else {
+                *hash = None;
+            }
+        }
         true
     }
     // port: Node#getOriginalQualifiedName

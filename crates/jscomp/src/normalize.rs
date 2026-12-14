@@ -328,6 +328,10 @@ struct PropagateConstantPropertyOverVars {
     /// variable names declared in the current scope chain, skipping `scope.get_var_of_node` for
     /// non-matching `NAME`s.
     scope_const_masks: Vec<u64>,
+    /// Rust-only (performance divergence): optional precomputed `(global_scope, global_const_mask)`
+    /// whose `var_const_cache` entries are already populated, avoiding repeated O(#global_vars)
+    /// scans across externs and fallback scripts in `run_pass2_parallel`.
+    precomputed_global: Option<(ScopeId, u64)>,
     /// Rust-only (performance divergence): optional verification log for
     /// `CLOSURE_RS_NORMALIZE_PASS2_PARALLEL=verify`.
     verify_const_marks: Option<Vec<NodeId>>,
@@ -340,6 +344,22 @@ impl PropagateConstantPropertyOverVars {
             assert_on_change: forbid_changes,
             var_const_cache: Vec::new(),
             scope_const_masks: Vec::new(),
+            precomputed_global: None,
+            verify_const_marks: None,
+        }
+    }
+
+    fn new_with_global_cache(
+        forbid_changes: bool,
+        global_scope: ScopeId,
+        var_const_cache: Vec<u8>,
+        global_const_mask: u64,
+    ) -> Self {
+        Self {
+            assert_on_change: forbid_changes,
+            var_const_cache,
+            scope_const_masks: Vec::new(),
+            precomputed_global: Some((global_scope, global_const_mask)),
             verify_const_marks: None,
         }
     }
@@ -351,6 +371,13 @@ impl ScopedCallback for PropagateConstantPropertyOverVars {
         // Cause the scope to be created, which will cause duplicate
         // to be found.
         let scope = t.get_scope();
+        if let Some((pre_scope, pre_mask)) = self.precomputed_global
+            && scope == pre_scope
+        {
+            let mask = self.scope_const_masks.last().copied().unwrap_or(0) | pre_mask;
+            self.scope_const_masks.push(mask);
+            return;
+        }
         let compiler = t.get_compiler();
         let mut mask = self.scope_const_masks.last().copied().unwrap_or(0);
         for var in scope.get_var_iterable(compiler) {
@@ -1705,32 +1732,42 @@ impl Normalize {
         );
         let global_scope = global_scope_creator.create_scope(compiler, global_root, None);
 
-        // 2. Process externs serially (fast bundled-extern prefix skip).
-        {
-            let mut propagate_externs =
-                PropagateConstantPropertyOverVars::new(self.assert_on_change);
-            NodeTraversal::builder()
-                .set_compiler(compiler)
-                .set_callback(&mut propagate_externs)
-                .set_scope_creator(&mut global_scope_creator)
-                .traverse_with_scope(externs, global_scope);
-        }
-
-        // 3. Collect global constant names + 64-bit Bloom mask.
+        // 2. Collect global constant names, 64-bit Bloom mask, and `var_const_cache` ONCE so
+        // `externs`, `Pass2LocalWalker`, and any fallback script reuse the exact same table.
         let mut global_consts: LookupSet<JsString> = LookupSet::default();
         let mut global_const_mask = 0u64;
+        let mut global_var_const_cache: Vec<u8> = Vec::new();
         for var in global_scope.get_var_iterable(compiler) {
+            let idx = var.index();
             let is_const = var.is_const(compiler)
                 || Normalize::is_function_expression_name_node(compiler, var.get_node(compiler))
                 || var
                     .get_jsdoc_info(compiler)
                     .is_some_and(|info| info.is_constant());
+            if global_var_const_cache.len() <= idx {
+                global_var_const_cache.resize(idx + 1, 0);
+            }
+            global_var_const_cache[idx] = if is_const { 2 } else { 1 };
             if is_const {
                 let name = var.get_name(compiler);
                 global_const_mask |= 1u64 << (name.hash_code() & 63);
                 global_consts.insert(name);
             }
         }
+
+        // 3. Process externs serially (fast bundled-extern prefix skip), reusing the precomputed
+        // global scope table (kept alive for any per-script fallback below).
+        let mut propagate_reusable = PropagateConstantPropertyOverVars::new_with_global_cache(
+            self.assert_on_change,
+            global_scope,
+            global_var_const_cache,
+            global_const_mask,
+        );
+        NodeTraversal::builder()
+            .set_compiler(compiler)
+            .set_callback(&mut propagate_reusable)
+            .set_scope_creator(&mut global_scope_creator)
+            .traverse_with_scope(externs, global_scope);
 
         // 4. Collect scripts under `root` and partition giant IIFEs into statement chunks.
         let mut scripts: Vec<NodeId> = Vec::new();
@@ -1828,116 +1865,106 @@ impl Normalize {
             units.len(),
             2,
             root_source_chars(&compiler.ast, root),
-            500_000,
+            250_000,
             8,
         );
-        if !verify && (threads < 2 || units.len() < 2) {
-            let mut propagate = PropagateConstantPropertyOverVars::new(self.assert_on_change);
-            NodeTraversal::builder()
-                .set_compiler(compiler)
-                .set_callback(&mut propagate)
-                .set_scope_creator(&mut global_scope_creator)
-                .traverse_with_scope(root, global_scope);
-            return;
-        }
-        let worker_batches =
-            run_scoped_indexed(
-                "normalize-pass2",
-                threads,
-                &units,
-                |idx, unit| match *unit {
-                    Pass2WorkUnit::WholeScript { script_idx, script } => {
-                        let mut walker = Pass2LocalWalker::new(
-                            ast,
-                            convention,
-                            &global_consts,
-                            global_const_mask,
-                            None,
-                        );
-                        if walker.walk_global_subtree(script).is_err() {
-                            return Some(Err((idx, script_idx)));
-                        }
-                        Some(Ok(Pass2UnitOutput {
-                            unit_idx: idx,
-                            rewrites: walker.rewrites,
-                            const_marks: walker.const_marks,
-                        }))
+        let run_unit = |idx: usize, unit: &Pass2WorkUnit| match *unit {
+            Pass2WorkUnit::WholeScript { script_idx, script } => {
+                let mut walker =
+                    Pass2LocalWalker::new(ast, convention, &global_consts, global_const_mask, None);
+                if walker.walk_global_subtree(script).is_err() {
+                    return Some(Err((idx, script_idx)));
+                }
+                Some(Ok(Pass2UnitOutput {
+                    unit_idx: idx,
+                    rewrites: walker.rewrites,
+                    const_marks: walker.const_marks,
+                }))
+            }
+            Pass2WorkUnit::ScriptStmtChunk {
+                script_idx,
+                first,
+                count,
+            } => {
+                let mut walker =
+                    Pass2LocalWalker::new(ast, convention, &global_consts, global_const_mask, None);
+                let mut cur = Some(first);
+                let mut rem = count;
+                while rem > 0
+                    && let Some(stmt) = cur
+                {
+                    if walker.walk_global_subtree(stmt).is_err() {
+                        return Some(Err((idx, script_idx)));
                     }
-                    Pass2WorkUnit::ScriptStmtChunk {
-                        script_idx,
-                        first,
-                        count,
-                    } => {
-                        let mut walker = Pass2LocalWalker::new(
-                            ast,
-                            convention,
-                            &global_consts,
-                            global_const_mask,
-                            None,
-                        );
-                        let mut cur = Some(first);
-                        let mut rem = count;
-                        while rem > 0
-                            && let Some(stmt) = cur
-                        {
-                            if walker.walk_global_subtree(stmt).is_err() {
-                                return Some(Err((idx, script_idx)));
-                            }
-                            cur = stmt.get_next(ast);
-                            rem -= 1;
-                        }
-                        Some(Ok(Pass2UnitOutput {
-                            unit_idx: idx,
-                            rewrites: walker.rewrites,
-                            const_marks: walker.const_marks,
-                        }))
+                    cur = stmt.get_next(ast);
+                    rem -= 1;
+                }
+                Some(Ok(Pass2UnitOutput {
+                    unit_idx: idx,
+                    rewrites: walker.rewrites,
+                    const_marks: walker.const_marks,
+                }))
+            }
+            Pass2WorkUnit::IifeBodyChunk {
+                script_idx,
+                header_idx,
+                first,
+                count,
+            } => {
+                let header = &headers[header_idx];
+                let mut walker = Pass2LocalWalker::new(
+                    ast,
+                    convention,
+                    &global_consts,
+                    global_const_mask,
+                    Some(header),
+                );
+                let mut cur = Some(first);
+                let mut rem = count;
+                while rem > 0
+                    && let Some(stmt) = cur
+                {
+                    if !header.detached_vars.contains(&stmt)
+                        && walker.walk_local_node(stmt, stmt.get_parent(ast)).is_err()
+                    {
+                        return Some(Err((idx, script_idx)));
                     }
-                    Pass2WorkUnit::IifeBodyChunk {
-                        script_idx,
-                        header_idx,
-                        first,
-                        count,
-                    } => {
-                        let header = &headers[header_idx];
-                        let mut walker = Pass2LocalWalker::new(
-                            ast,
-                            convention,
-                            &global_consts,
-                            global_const_mask,
-                            Some(header),
-                        );
-                        let mut cur = Some(first);
-                        let mut rem = count;
-                        while rem > 0
-                            && let Some(stmt) = cur
-                        {
-                            if !header.detached_vars.contains(&stmt)
-                                && walker.walk_local_node(stmt, stmt.get_parent(ast)).is_err()
-                            {
-                                return Some(Err((idx, script_idx)));
-                            }
-                            cur = stmt.get_next(ast);
-                            rem -= 1;
-                        }
-                        Some(Ok(Pass2UnitOutput {
-                            unit_idx: idx,
-                            rewrites: walker.rewrites,
-                            const_marks: walker.const_marks,
-                        }))
-                    }
-                },
-            );
+                    cur = stmt.get_next(ast);
+                    rem -= 1;
+                }
+                Some(Ok(Pass2UnitOutput {
+                    unit_idx: idx,
+                    rewrites: walker.rewrites,
+                    const_marks: walker.const_marks,
+                }))
+            }
+        };
 
         let mut per_unit: Vec<Option<Pass2UnitOutput>> = (0..units.len()).map(|_| None).collect();
         let mut fallback_script: Vec<bool> = vec![false; scripts.len()];
-        for batch in worker_batches {
-            for (_, res) in batch {
-                match res {
-                    Ok(out) => {
-                        let unit_idx = out.unit_idx;
-                        per_unit[unit_idx] = Some(out);
+        if threads >= 2 && units.len() >= 2 {
+            let worker_batches = run_scoped_indexed("normalize-pass2", threads, &units, run_unit);
+            for batch in worker_batches {
+                for (_, res) in batch {
+                    match res {
+                        Ok(out) => {
+                            let unit_idx = out.unit_idx;
+                            per_unit[unit_idx] = Some(out);
+                        }
+                        Err((_, script_idx)) => fallback_script[script_idx] = true,
                     }
-                    Err((_, script_idx)) => fallback_script[script_idx] = true,
+                }
+            }
+        } else {
+            for (idx, unit) in units.iter().enumerate() {
+                if let Some(res) = run_unit(idx, unit) {
+                    match res {
+                        Ok(out) => {
+                            let unit_idx = out.unit_idx;
+                            per_unit[unit_idx] = Some(out);
+                        }
+                        Err((_, script_idx)) => fallback_script[script_idx] = true,
+                    }
                 }
             }
         }
@@ -2029,10 +2056,9 @@ impl Normalize {
                 cursor += 1;
             }
             if fallback_script[script_idx] {
-                let mut propagate = PropagateConstantPropertyOverVars::new(self.assert_on_change);
                 NodeTraversal::builder()
                     .set_compiler(compiler)
-                    .set_callback(&mut propagate)
+                    .set_callback(&mut propagate_reusable)
                     .set_scope_creator(&mut global_scope_creator)
                     .traverse_with_scope(script_node, global_scope);
                 continue;
@@ -2348,6 +2374,38 @@ impl<'a> Pass2LocalWalker<'a> {
     fn walk_global_subtree(&mut self, n: NodeId) -> Result<(), ()> {
         let token = n.get_token(self.ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(self.ast) {
+                    loop {
+                        self.walk_global_subtree(c)?;
+                        let Some(next) = c.get_next(self.ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                self.visit_name(n);
+                return Ok(());
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(self.ast) {
+                    self.walk_global_subtree(c)?;
+                }
+                return Ok(());
+            }
             Token::WITH
             | Token::DESTRUCTURING_LHS
             | Token::ARRAY_PATTERN
@@ -2367,18 +2425,24 @@ impl<'a> Pass2LocalWalker<'a> {
             Token::FUNCTION => {
                 return self.walk_function(n, n.get_parent(self.ast));
             }
+            Token::BLOCK => {
+                if NodeUtil::creates_block_scope(self.ast, n) {
+                    return self.walk_block_scoped(n);
+                }
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                return self.walk_block_scoped(n);
+            }
             _ => {}
-        }
-        if NodeUtil::creates_block_scope(self.ast, n) {
-            return self.walk_block_scoped(n);
         }
         let mut child = n.get_first_child(self.ast);
         while let Some(c) = child {
             self.walk_global_subtree(c)?;
             child = c.get_next(self.ast);
-        }
-        if token == Token::NAME {
-            self.visit_name(n);
         }
         Ok(())
     }
@@ -2493,11 +2557,18 @@ impl<'a> Pass2LocalWalker<'a> {
         });
 
         let mut child = n.get_first_child(self.ast);
-        while let Some(c) = child {
-            if !self.detached_vars.contains(&c) {
+        if self.detached_vars.is_empty() {
+            while let Some(c) = child {
                 self.walk_local_node(c, Some(n))?;
+                child = c.get_next(self.ast);
             }
-            child = c.get_next(self.ast);
+        } else {
+            while let Some(c) = child {
+                if !self.detached_vars.contains(&c) {
+                    self.walk_local_node(c, Some(n))?;
+                }
+                child = c.get_next(self.ast);
+            }
         }
 
         self.scopes.pop();
@@ -2616,6 +2687,50 @@ impl<'a> Pass2LocalWalker<'a> {
     fn walk_local_node(&mut self, n: NodeId, parent: Option<NodeId>) -> Result<(), ()> {
         let token = n.get_token(self.ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(self.ast) {
+                    if self.detached_vars.is_empty() {
+                        loop {
+                            self.walk_local_node(c, Some(n))?;
+                            let Some(next) = c.get_next(self.ast) else {
+                                break;
+                            };
+                            c = next;
+                        }
+                    } else {
+                        loop {
+                            if !self.detached_vars.contains(&c) {
+                                self.walk_local_node(c, Some(n))?;
+                            }
+                            let Some(next) = c.get_next(self.ast) else {
+                                break;
+                            };
+                            c = next;
+                        }
+                    }
+                }
+                self.visit_name(n);
+                return Ok(());
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(self.ast) {
+                    self.walk_local_node(c, Some(n))?;
+                }
+                return Ok(());
+            }
             Token::WITH
             | Token::DESTRUCTURING_LHS
             | Token::ARRAY_PATTERN
@@ -2635,20 +2750,33 @@ impl<'a> Pass2LocalWalker<'a> {
             Token::FUNCTION => {
                 return self.walk_function(n, parent);
             }
+            Token::BLOCK => {
+                if NodeUtil::creates_block_scope(self.ast, n) {
+                    return self.walk_block_scoped(n);
+                }
+            }
+            Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                return self.walk_block_scoped(n);
+            }
             _ => {}
         }
-        if NodeUtil::creates_block_scope(self.ast, n) {
-            return self.walk_block_scoped(n);
-        }
         let mut child = n.get_first_child(self.ast);
-        while let Some(c) = child {
-            if !self.detached_vars.contains(&c) {
+        if self.detached_vars.is_empty() {
+            while let Some(c) = child {
                 self.walk_local_node(c, Some(n))?;
+                child = c.get_next(self.ast);
             }
-            child = c.get_next(self.ast);
-        }
-        if token == Token::NAME {
-            self.visit_name(n);
+        } else {
+            while let Some(c) = child {
+                if !self.detached_vars.contains(&c) {
+                    self.walk_local_node(c, Some(n))?;
+                }
+                child = c.get_next(self.ast);
+            }
         }
         Ok(())
     }
@@ -4557,6 +4685,25 @@ impl<'a> Pass1PreScanner<'a> {
     fn scan_node(&mut self, n: NodeId, parent: Option<NodeId>) -> Result<(), ()> {
         let token = n.get_token(self.ast);
         match token {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return Ok(()),
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(self.ast) {
+                    self.scan_node(c, Some(n))?;
+                }
+                return Ok(());
+            }
             Token::EXPORT
             | Token::MODULE_BODY
             | Token::ASSIGN_OR
@@ -4790,10 +4937,14 @@ impl<'a> Pass1PreScanner<'a> {
                 }
             }
             Token::NAME => {
-                let mut child = n.get_first_child(self.ast);
-                while let Some(c) = child {
-                    self.scan_node(c, Some(n))?;
-                    child = c.get_next(self.ast);
+                if let Some(mut c) = n.get_first_child(self.ast) {
+                    loop {
+                        self.scan_node(c, Some(n))?;
+                        let Some(next) = c.get_next(self.ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
                 }
                 self.record_name_or_import_star(n, parent, true);
                 return Ok(());

@@ -1318,43 +1318,42 @@ impl InlineFunctions {
 
     /// Returns whether the name is used in a way that might be a candidate for inlining.
     // port: InlineFunctions#isCandidateUsage
+    #[inline]
     fn is_candidate_usage(ast: &Ast, name: NodeId) -> bool {
         let parent = name.get_parent(ast).unwrap();
+        Self::is_candidate_usage_with_parent(ast, name, parent)
+    }
+
+    /// Rust-only (performance divergence): single-dispatch `is_candidate_usage` taking the
+    /// already-known `parent` node from the walker.
+    #[inline]
+    fn is_candidate_usage_with_parent(ast: &Ast, name: NodeId, parent: NodeId) -> bool {
         check_state!(name.is_name(ast));
-        if NodeUtil::is_name_declaration(ast, Some(parent)) || parent.is_function(ast) {
-            // This is a declaration.  Duplicate declarations are handle during
-            // function candidate gathering.
-            return true;
-        }
-
-        if NodeUtil::is_normal_or_opt_chain_call(ast, parent)
-            && parent.get_first_child(ast) == Some(name)
-        {
-            // This is a normal reference to the function.
-            return true;
-        }
-
-        // Check for a ".call" to the named function:
-        //   CALL
-        //     GETPROP/GETELEM
-        //       NAME
-        //       STRING == "call"
-        //     This-Value
-        //     Function-parameter-1
-        //     ...
-        if (parent.is_get_elem(ast)
-            && Some(name) == parent.get_first_child(ast)
-            && parent.get_second_child(ast).unwrap().is_string_lit(ast)
-            && parent.get_second_child(ast).unwrap().get_string_ref(ast) == "call")
-            || (parent.is_get_prop(ast) && parent.get_string_ref(ast) == "call")
-        {
-            let grandparent = name.get_ancestor(ast, 2).unwrap();
-            if grandparent.is_call(ast) && grandparent.get_first_child(ast) == Some(parent) {
-                // Yep, a ".call".
-                return true;
+        match parent.get_token(ast) {
+            Token::VAR | Token::LET | Token::CONST | Token::FUNCTION => true,
+            Token::CALL | Token::OPTCHAIN_CALL => parent.get_first_child(ast) == Some(name),
+            Token::GETPROP => {
+                if parent.get_string_ref(ast) == "call" {
+                    let grandparent = parent.get_parent(ast).unwrap();
+                    grandparent.is_call(ast) && grandparent.get_first_child(ast) == Some(parent)
+                } else {
+                    false
+                }
             }
+            Token::GETELEM => {
+                if Some(name) == parent.get_first_child(ast)
+                    && let Some(second) = name.get_next(ast)
+                    && second.is_string_lit(ast)
+                    && second.get_string_ref(ast) == "call"
+                {
+                    let grandparent = parent.get_parent(ast).unwrap();
+                    grandparent.is_call(ast) && grandparent.get_first_child(ast) == Some(parent)
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
-        false
     }
 
     /// Remove entries that aren't a valid inline candidates, from the list of encountered names.
@@ -2202,6 +2201,8 @@ impl InlineFunctions {
         let debug_logging = compiler.is_debug_logging_enabled();
         let mut cand_bloom = [0u64; 64];
         let mut cand_small_bloom = 0u64;
+        let mut cand_pool_bits: Vec<u64> = Vec::new();
+        let mut cand_has_non_interned = false;
         let mut candidate_names: LookupSet<JsString> = LookupSet::with_capacity(self.fns.len());
         for (name, fs) in &self.fns {
             if debug_logging || fs.can_inline() {
@@ -2209,13 +2210,28 @@ impl InlineFunctions {
                 let bit = 1u64 << (h & 63);
                 cand_small_bloom |= bit;
                 cand_bloom[(h >> 6) & 63] |= bit;
+                if let Some(pid) = name.interned_pool_id() {
+                    let word = (pid >> 6) as usize;
+                    if word >= cand_pool_bits.len() {
+                        cand_pool_bits.resize(word + 1, 0);
+                    }
+                    cand_pool_bits[word] |= 1u64 << (pid & 63);
+                } else {
+                    cand_has_non_interned = true;
+                }
                 candidate_names.insert(name.clone());
             }
         }
+        let cand_filter = CandNameFilter {
+            bloom: &cand_bloom,
+            pool_bits: &cand_pool_bits,
+            has_non_interned: cand_has_non_interned,
+            names: &candidate_names,
+        };
         let has_active_anon_fns = self
             .anon_fns
             .values()
-            .any(|name| candidate_names.contains(name));
+            .any(|name| cand_filter.contains(name));
         enum FilteredRefItem {
             Event(CandidateRefEvent),
             /// Rust-only (performance divergence): deduplicated non-lvalue `Name` event when
@@ -2234,7 +2250,7 @@ impl InlineFunctions {
         let filtered_batches: Vec<Vec<FilteredRefItem>> = {
             let ast = &compiler.ast;
             let anon_fns = &self.anon_fns;
-            let candidate_names = &candidate_names;
+            let cand_filter_ref = &cand_filter;
             let units_ref = units;
             let entries_ref = &entries;
             let filter_range = |start: usize, end: usize| -> Vec<FilteredRefItem> {
@@ -2265,13 +2281,7 @@ impl InlineFunctions {
                                 scope_root: unit.scope_root,
                                 script: unit.script,
                             };
-                            if ref_event_matches_candidates(
-                                ast,
-                                &ev,
-                                &cand_bloom,
-                                candidate_names,
-                                anon_fns,
-                            ) {
+                            if ref_event_matches_candidates(ast, &ev, cand_filter_ref, anon_fns) {
                                 out.push(FilteredRefItem::Event(ev));
                             }
                         }
@@ -2290,8 +2300,7 @@ impl InlineFunctions {
                                                 !ref_event_matches_candidates(
                                                     ast,
                                                     ev,
-                                                    &cand_bloom,
-                                                    candidate_names,
+                                                    cand_filter_ref,
                                                     anon_fns,
                                                 ),
                                                 "CLOSURE_RS_INLINE_FUNCTIONS_UNIT_CACHE=verify: \
@@ -2305,8 +2314,7 @@ impl InlineFunctions {
                                     if ref_event_matches_candidates(
                                         ast,
                                         ev,
-                                        &cand_bloom,
-                                        candidate_names,
+                                        cand_filter_ref,
                                         anon_fns,
                                     ) {
                                         if !debug_logging
@@ -3726,6 +3734,8 @@ fn scan_candidate_functions_unit_listing(
                 | Token::NULL
                 | Token::THIS
                 | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
                 | Token::BIGINT
                 | Token::BREAK
                 | Token::CONTINUE
@@ -3739,6 +3749,11 @@ fn scan_candidate_functions_unit_listing(
                             };
                             c = next;
                         }
+                    }
+                }
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if let Some(c) = n.get_first_child(ast) {
+                        self.walk(c, Some(n), in_global_hoist_scope, current_script);
                     }
                 }
                 Token::SCRIPT => {
@@ -3944,46 +3959,66 @@ fn bloom_may_contain(bloom: &[u64; 64], name: &JsString) -> bool {
     (bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
 }
 
+/// Rust-only (performance divergence): exact `interned_pool_id` bitset plus Bloom fallback for
+/// active inlineable candidate names in `find_candidate_references_with_unit_cache`.
+struct CandNameFilter<'a> {
+    bloom: &'a [u64; 64],
+    pool_bits: &'a [u64],
+    has_non_interned: bool,
+    names: &'a LookupSet<JsString>,
+}
+
+impl CandNameFilter<'_> {
+    #[inline]
+    fn contains(&self, name: &JsString) -> bool {
+        if let Some(pid) = name.interned_pool_id() {
+            let word = (pid >> 6) as usize;
+            if let Some(&w) = self.pool_bits.get(word)
+                && (w & (1u64 << (pid & 63))) != 0
+            {
+                return true;
+            }
+            if !self.has_non_interned {
+                return false;
+            }
+        }
+        bloom_may_contain(self.bloom, name) && self.names.contains(name)
+    }
+}
+
 #[inline]
 fn ref_event_matches_candidates(
     ast: &Ast,
     event: &CandidateRefEvent,
-    name_bloom: &[u64; 64],
-    candidate_names: &LookupSet<JsString>,
+    cand_filter: &CandNameFilter<'_>,
     anon_fns: &IndexMap<NodeId, JsString>,
 ) -> bool {
     match *event {
-        CandidateRefEvent::Name { node, .. } => {
-            let name = node.get_string_ref(ast);
-            bloom_may_contain(name_bloom, name) && candidate_names.contains(name)
-        }
+        CandidateRefEvent::Name { node, .. } => cand_filter.contains(node.get_string_ref(ast)),
         CandidateRefEvent::Call { call_node, .. } => {
             let Some(child) = call_node.get_first_child(ast) else {
                 return true;
             };
-            if child.is_name(ast) {
-                let name = child.get_string_ref(ast);
-                bloom_may_contain(name_bloom, name) && candidate_names.contains(name)
-            } else if child.is_function(ast) {
-                anon_fns
+            match child.get_token(ast) {
+                Token::NAME => cand_filter.contains(child.get_string_ref(ast)),
+                Token::FUNCTION => anon_fns
                     .get(&child)
-                    .is_some_and(|name| candidate_names.contains(name))
-            } else if NodeUtil::is_function_object_call(ast, call_node) {
-                let Some(fn_id) = child.get_first_child(ast) else {
-                    return true;
-                };
-                if fn_id.is_name(ast) {
-                    let name = fn_id.get_string_ref(ast);
-                    bloom_may_contain(name_bloom, name) && candidate_names.contains(name)
-                } else if fn_id.is_function(ast) {
-                    anon_fns
-                        .get(&fn_id)
-                        .is_some_and(|name| candidate_names.contains(name))
-                } else {
-                    false
+                    .is_some_and(|name| cand_filter.contains(name)),
+                Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::GETELEM
+                    if NodeUtil::is_function_object_call(ast, call_node) =>
+                {
+                    let Some(fn_id) = child.get_first_child(ast) else {
+                        return true;
+                    };
+                    match fn_id.get_token(ast) {
+                        Token::NAME => cand_filter.contains(fn_id.get_string_ref(ast)),
+                        Token::FUNCTION => anon_fns
+                            .get(&fn_id)
+                            .is_some_and(|name| cand_filter.contains(name)),
+                        _ => false,
+                    }
                 }
-            } else {
-                false
+                _ => false,
             }
         }
         CandidateRefEvent::TaggedTemplateFn { .. } => true,
@@ -4108,6 +4143,8 @@ fn scan_candidate_refs_unit_in(
                 | Token::NULL
                 | Token::THIS
                 | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
                 | Token::BIGINT
                 | Token::BREAK
                 | Token::CONTINUE
@@ -4129,18 +4166,24 @@ fn scan_candidate_refs_unit_in(
                         }
                     }
                     let name = n.get_string_ref(ast);
+                    let parent_node = parent.unwrap();
                     if (SUPERSET
                         || (self.may_contain_name(name) && self.candidate_names.contains(name)))
-                        && !InlineFunctions::is_candidate_usage(ast, n)
+                        && !InlineFunctions::is_candidate_usage_with_parent(ast, n, parent_node)
                     {
                         if SUPERSET {
                             self.record_unit_name(name);
                         }
                         self.events.push(CandidateRefEvent::Name {
                             node: n,
-                            parent: parent.unwrap(),
+                            parent: parent_node,
                             script: current_script,
                         });
+                    }
+                }
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if let Some(c) = n.get_first_child(ast) {
+                        self.walk::<SUPERSET>(c, Some(n), enclosing_fn, scope_root, current_script);
                     }
                 }
                 Token::OPTCHAIN_CALL | Token::CALL => {
@@ -4869,16 +4912,102 @@ fn hoist_scope_caller_fn(ast: &Ast, root: NodeId, scope_root: NodeId) -> Option<
 /// `FunctionInjector::inner_function_of`, stopping as soon as 2 inner functions/initializers are
 /// found.
 fn inner_function_of_fast(ast: &Ast, container_fn: NodeId) -> CachedInnerFunction {
+    #[inline]
+    fn record(n: NodeId, found: &mut CachedInnerFunction) -> bool {
+        match *found {
+            CachedInnerFunction::NoFunctions => {
+                *found = CachedInnerFunction::One(n);
+                false
+            }
+            CachedInnerFunction::One(_) | CachedInnerFunction::MultipleFunctions => {
+                *found = CachedInnerFunction::MultipleFunctions;
+                true
+            }
+        }
+    }
+    // Rust-only (performance divergence): detect non-static class field initializers at their
+    // `MEMBER_FIELD_DEF` / `COMPUTED_FIELD_DEF` parent so leaf and `GETPROP` nodes short-circuit
+    // without touching `get_parent`.
     fn walk(ast: &Ast, n: NodeId, container_fn: NodeId, found: &mut CachedInnerFunction) {
-        if n != container_fn && NodeUtil::is_function_or_non_static_class_field_initializer(ast, n)
-        {
-            match *found {
-                CachedInnerFunction::NoFunctions => *found = CachedInnerFunction::One(n),
-                CachedInnerFunction::One(_) | CachedInnerFunction::MultipleFunctions => {
-                    *found = CachedInnerFunction::MultipleFunctions;
+        match n.get_token(ast) {
+            Token::NUMBER
+            | Token::STRINGLIT
+            | Token::THIS
+            | Token::TRUE
+            | Token::FALSE
+            | Token::NULL
+            | Token::EMPTY
+            | Token::REGEXP
+            | Token::TEMPLATELIT_STRING
+            | Token::BIGINT
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER => return,
+            Token::NAME => {
+                if let Some(mut c) = n.get_first_child(ast) {
+                    loop {
+                        walk(ast, c, container_fn, found);
+                        if *found == CachedInnerFunction::MultipleFunctions {
+                            return;
+                        }
+                        let Some(next) = c.get_next(ast) else {
+                            break;
+                        };
+                        c = next;
+                    }
+                }
+                return;
+            }
+            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                if let Some(c) = n.get_first_child(ast) {
+                    walk(ast, c, container_fn, found);
+                }
+                return;
+            }
+            Token::FUNCTION => {
+                if n != container_fn && record(n, found) {
                     return;
                 }
             }
+            Token::MEMBER_FIELD_DEF => {
+                let non_static = !n.is_static_member(ast);
+                let mut c = n.get_first_child(ast);
+                while let Some(child) = c {
+                    if non_static
+                        && child != container_fn
+                        && !child.is_function(ast)
+                        && record(child, found)
+                    {
+                        return;
+                    }
+                    walk(ast, child, container_fn, found);
+                    if *found == CachedInnerFunction::MultipleFunctions {
+                        return;
+                    }
+                    c = child.get_next(ast);
+                }
+                return;
+            }
+            Token::COMPUTED_FIELD_DEF => {
+                if let Some(key) = n.get_first_child(ast) {
+                    walk(ast, key, container_fn, found);
+                    if *found == CachedInnerFunction::MultipleFunctions {
+                        return;
+                    }
+                    if let Some(init) = key.get_next(ast) {
+                        if !n.is_static_member(ast)
+                            && init != container_fn
+                            && !init.is_function(ast)
+                            && record(init, found)
+                        {
+                            return;
+                        }
+                        walk(ast, init, container_fn, found);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         let mut c = n.get_first_child(ast);
         while let Some(child) = c {
@@ -4895,12 +5024,7 @@ fn inner_function_of_fast(ast: &Ast, container_fn: NodeId) -> CachedInnerFunctio
 }
 
 fn references_eval_readonly(ast: &Ast, container_fn: NodeId) -> bool {
-    NodeUtil::has(
-        ast,
-        container_fn,
-        &|ast, n| n.is_name(ast) && n.get_string_ref(ast) == "eval",
-        &|ast, n| !n.is_function(ast) || n == container_fn,
-    )
+    crate::function_injector::references_eval_fast(ast, container_fn)
 }
 
 #[derive(Clone, Copy)]

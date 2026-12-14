@@ -220,6 +220,78 @@ impl Util {
         out.write_str(std::str::from_utf8(&buf[..=len]).unwrap())
     }
 
+    /// Rust-only (performance divergence): escape valid UTF-8 source text directly into an owned
+    /// `String` without copying through a 16 KiB stack buffer or re-validating UTF-8. Byte-identical
+    /// to `write_escaped_utf8_bytes(&mut out, s)`.
+    pub fn escape_utf8_bytes_to_string(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        let mut out = String::with_capacity(n + (n >> 4) + 2);
+        out.push('"');
+        let mut i = 0usize;
+        while i < n {
+            let b = bytes[i];
+            if b < 128 && Self::SAFE_JSON_ASCII[b as usize] {
+                let start = i;
+                let mut j = i;
+                while j + 16 <= n {
+                    let block: &[u8; 16] = bytes[j..j + 16].try_into().unwrap();
+                    if !block
+                        .iter()
+                        .fold(true, |all, &c| all & Self::is_safe_json_ascii_byte(c))
+                    {
+                        break;
+                    }
+                    j += 16;
+                }
+                while j < n {
+                    let c = bytes[j];
+                    if c >= 128 || !Self::SAFE_JSON_ASCII[c as usize] {
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push_str(&s[start..j]);
+                i = j;
+                continue;
+            }
+            if b >= 0x80 {
+                let ch = s[i..].chars().next().unwrap();
+                let mut u16_buf = [0u16; 2];
+                for &u in ch.encode_utf16(&mut u16_buf).iter() {
+                    let esc = Self::hex_escape(u);
+                    out.push_str(std::str::from_utf8(&esc).unwrap());
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            match b {
+                0x0a => out.push_str("\\n"),
+                0x0d => out.push_str("\\r"),
+                0x09 => out.push_str("\\t"),
+                0x5c => out.push_str("\\\\"),
+                0x22 => out.push_str("\\\""),
+                0x3e if i >= 2
+                    && bytes[i - 1] == bytes[i - 2]
+                    && matches!(bytes[i - 1], 0x2d | 0x5d) =>
+                {
+                    out.push_str("\\u003e");
+                }
+                0x3c if Self::starts_html_sequence_utf8(s, i + 1) => {
+                    out.push_str("\\u003c");
+                }
+                0x20..=0x7f => out.push(b as char),
+                _ => {
+                    let esc = Self::hex_escape(u16::from(b));
+                    out.push_str(std::str::from_utf8(&esc).unwrap());
+                }
+            }
+            i += 1;
+        }
+        out.push('"');
+        out
+    }
+
     fn starts_html_sequence_utf8(s: &str, start: usize) -> bool {
         let tail = &s.as_bytes()[start..];
         if tail.starts_with(b"!--") {
