@@ -19,6 +19,7 @@
 //! Port of `InferConsts.java`.
 
 use crate::abstract_compiler::AbstractCompiler;
+use crate::abstract_var::AbstractVar;
 use crate::compiler_pass::CompilerPass;
 use crate::node_traversal::NodeTraversal;
 use crate::node_util::NodeUtil;
@@ -91,6 +92,12 @@ pub(crate) struct InferConstsHandoff {
     leaf_decisions: Vec<(NodeId, bool, bool)>,
     /// The name nodes of the global variables among `vars`.
     globals: LookupSet<NodeId>,
+    /// Rust-only (performance divergence): `(assigned_once, first_is_init_decl, well_defined,
+    /// first_hoisted_js_name)` summaries for global variables declared in both `externs` and `js`,
+    /// computed from their `js`-only references when either no `js` declaration is a hoisted
+    /// function or the very first `js` reference is the hoisted function declaration itself (so
+    /// `InferConsts` performs no hoisted-function jump for it).
+    extern_redeclared_globals: LookupMap<JsString, (bool, bool, bool, Option<NodeId>)>,
     /// Whether an extern reference jumped into a hoisted function in `js`, which could reorder
     /// global variable references (local variables remain valid).
     global_hoisted_jump_from_externs: bool,
@@ -101,6 +108,7 @@ pub(crate) struct HandoffBuilder {
     vars: Vec<(VarId, Option<bool>, bool)>,
     leaf_decisions: Vec<(NodeId, bool, bool)>,
     globals: LookupSet<NodeId>,
+    extern_redeclared_globals: LookupMap<JsString, (bool, bool, bool, Option<NodeId>)>,
     global_hoisted_jump_from_externs: bool,
     usable: bool,
 }
@@ -113,6 +121,7 @@ impl HandoffBuilder {
                 vars: Vec::new(),
                 leaf_decisions: Vec::new(),
                 globals: LookupSet::default(),
+                extern_redeclared_globals: LookupMap::default(),
                 global_hoisted_jump_from_externs: false,
                 usable: true,
             },
@@ -169,17 +178,61 @@ impl HandoffBuilder {
         // an extern-declared var can only jump into `js` if its declaring node itself is a
         // non-extern hoisted function declaration.
         if v.input_ref(compiler).is_some_and(|input| input.is_extern()) {
-            if global
-                && v.get_parent_node(compiler).is_some_and(|p| {
+            if global {
+                if v.get_parent_node(compiler).is_some_and(|p| {
                     !p.is_from_externs(compiler)
                         && NodeUtil::is_hoisted_function_declaration(compiler, p)
-                })
-                && references
+                }) && references
                     .references
                     .iter()
                     .any(|r| r.get_node().is_from_externs(compiler))
-            {
-                self.global_hoisted_jump_from_externs = true;
+                {
+                    self.global_hoisted_jump_from_externs = true;
+                } else if !self.global_hoisted_jump_from_externs
+                    && references.references.iter().any(|r| {
+                        !r.get_node().is_from_externs(compiler) && r.is_declaration(compiler)
+                    })
+                {
+                    // Rust-only (performance divergence): a global declared in both `externs` and
+                    // `js` appears as a distinct `js`-rooted global var in `InferConsts`. Summarize
+                    // its `js`-only references now (unless a `js` declaration is a hoisted function
+                    // that `InferConsts` would jump into differently) so `InferConsts` needs no
+                    // `MissingGlobalsBehavior` pass over the AST.
+                    let js_only = ReferenceCollection {
+                        references: references
+                            .references
+                            .iter()
+                            .filter(|r| !r.get_node().is_from_externs(compiler))
+                            .cloned()
+                            .collect(),
+                    };
+                    let first_is_hoisted = js_only
+                        .references
+                        .first()
+                        .is_some_and(|r| r.is_hoisted_function(compiler));
+                    let has_later_hoisted = !first_is_hoisted
+                        && js_only
+                            .references
+                            .iter()
+                            .any(|r| r.is_hoisted_function(compiler));
+                    if !has_later_hoisted {
+                        let assigned_once = js_only.is_assigned_once_in_lifetime(compiler);
+                        let first_is_init_decl = assigned_once
+                            && js_only.first_reference_is_assigning_declaration(compiler);
+                        let well_defined = first_is_init_decl && js_only.is_well_defined(compiler);
+                        let first_hoisted =
+                            first_is_hoisted.then(|| js_only.references[0].get_node());
+                        self.extern_redeclared_globals.insert(
+                            v.get_name(compiler),
+                            (
+                                assigned_once,
+                                first_is_init_decl,
+                                well_defined,
+                                first_hoisted,
+                            ),
+                        );
+                    }
+                }
             }
             return;
         }
@@ -267,6 +320,7 @@ impl HandoffBuilder {
             vars: self.vars,
             leaf_decisions: self.leaf_decisions,
             globals: self.globals,
+            extern_redeclared_globals: self.extern_redeclared_globals,
             global_hoisted_jump_from_externs: self.global_hoisted_jump_from_externs,
         })
     }
@@ -297,30 +351,59 @@ impl InferConstsHandoff {
 
     /// Whether the InferConsts run on `js` may use this handoff, returning the set of global
     /// variable name nodes in `js` that were excluded (e.g. referenced/declared in externs) and
-    /// must still be collected separately.
+    /// must still be collected separately, plus any decisions resolved from
+    /// `extern_redeclared_globals`.
+    #[allow(clippy::type_complexity)]
     fn missing_globals_if_usable(
         &self,
         compiler: &mut AbstractCompiler,
         js: NodeId,
-    ) -> Option<(LookupSet<NodeId>, Vec<NodeId>)> {
+    ) -> Option<(LookupSet<NodeId>, Vec<NodeId>, Vec<(NodeId, bool, bool)>)> {
         if !self.is_clean_below(compiler, js) {
             return None;
         }
         let global_scope = SyntacticScopeCreator::new().create_scope(compiler, js, None);
         let mut missing = LookupSet::default();
         let mut missing_list = Vec::new();
+        let mut extra_decisions = Vec::new();
         for v in global_scope.get_var_iterable(compiler) {
             if v.is_implicit_goog_namespace(compiler) || !var_needs_const_analysis(compiler, v) {
                 continue;
             }
             let name_node = v.get_name_node(compiler)?;
-            if (self.global_hoisted_jump_from_externs || !self.globals.contains(&name_node))
-                && missing.insert(name_node)
-            {
-                missing_list.push(name_node);
+            if self.global_hoisted_jump_from_externs || !self.globals.contains(&name_node) {
+                if !self.global_hoisted_jump_from_externs
+                    && let Some(&(assigned_once, first_is_init_decl, well_defined, first_hoisted)) =
+                        self.extern_redeclared_globals
+                            .get(&v.var_data(compiler).name)
+                {
+                    let is_hoisted = v
+                        .get_parent_node(compiler)
+                        .is_some_and(|p| NodeUtil::is_hoisted_function_declaration(compiler, p));
+                    if !is_hoisted || first_hoisted == Some(name_node) {
+                        let answer = if name_node.is_inferred_constant_var(compiler) {
+                            None
+                        } else {
+                            Some(InferConsts::inferred_const_from_summary(
+                                compiler,
+                                v,
+                                assigned_once,
+                                first_is_init_decl,
+                                well_defined,
+                            )?)
+                        };
+                        if let Some(decision) = InferConsts::decide(compiler, v, answer) {
+                            extra_decisions.push(decision);
+                        }
+                        continue;
+                    }
+                }
+                if missing.insert(name_node) {
+                    missing_list.push(name_node);
+                }
             }
         }
-        Some((missing, missing_list))
+        Some((missing, missing_list, extra_decisions))
     }
 
     /// What `considerVar` sets for each variable: `(name node, declared, inferred)`.
@@ -1711,6 +1794,57 @@ impl InferConsts {
         }
     }
 
+    /// Rust-only (performance divergence): `isInferredConst` of a variable from its precomputed
+    /// `(assigned_once, first_is_init_decl, well_defined)` reference summary, or `None` where Java
+    /// would throw (`InferConstsHandoff`).
+    fn inferred_const_from_summary(
+        compiler: &AbstractCompiler,
+        v: VarId,
+        assigned_once: bool,
+        first_is_init_decl: bool,
+        well_defined: bool,
+    ) -> Option<bool> {
+        let name_node = v.get_name_node(compiler)?;
+        if !assigned_once || v.is_implicit_goog_namespace(compiler) {
+            return Some(false);
+        }
+        // AbstractVar#declarationType without its checkState.
+        let mut current = v.get_node(compiler);
+        let declaration_type = loop {
+            match current {
+                Some(n)
+                    if matches!(
+                        n.get_token(compiler),
+                        Token::VAR
+                            | Token::LET
+                            | Token::CONST
+                            | Token::FUNCTION
+                            | Token::CLASS
+                            | Token::CATCH
+                            | Token::IMPORT
+                            | Token::PARAM_LIST
+                    ) =>
+                {
+                    break n.get_token(compiler);
+                }
+                Some(n) => current = n.get_parent(compiler),
+                None => return None,
+            }
+        };
+        Some(match declaration_type {
+            Token::LET => {
+                !name_node.get_parent(compiler).unwrap().is_let(compiler)
+                    || name_node.has_children(compiler)
+            }
+            Token::CONST | Token::CATCH | Token::CLASS | Token::PARAM_LIST | Token::FUNCTION => {
+                true
+            }
+            Token::IMPORT => false,
+            Token::VAR => first_is_init_decl && well_defined,
+            _ => return None,
+        })
+    }
+
     /// Rust-only (performance divergence): `isInferredConst` of a variable with a name node and
     /// all of its `references`, or None where Java would throw (`InferConstsHandoff`).
     pub(crate) fn inferred_const_from_references(
@@ -1822,6 +1956,7 @@ impl InferConsts {
                         .is_some_and(|n| missing_globals.contains(&n))
             }),
         );
+        collector.reuse_reference_sites();
         collector.process(compiler, js);
 
         for v in collector.get_all_symbols() {
@@ -1849,6 +1984,7 @@ impl InferConsts {
                         .is_some_and(|n| missing_globals.contains(&n))
             }),
         );
+        collector.reuse_reference_sites();
         collector.process(compiler, js);
 
         let mut decisions = Vec::new();
@@ -1981,26 +2117,39 @@ impl CompilerPass for InferConsts {
     // port: InferConsts#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, js: NodeId) {
         let handoff = compiler.infer_consts_handoff.take().and_then(|handoff| {
-            let (missing_globals, missing_list) =
+            let (missing_globals, missing_list, extra_decisions) =
                 handoff.missing_globals_if_usable(compiler, js)?;
-            Some((handoff, missing_globals, missing_list))
+            Some((handoff, missing_globals, missing_list, extra_decisions))
         });
         match (handoff, *HANDOFF_MODE) {
-            (Some((handoff, missing_globals, missing_list)), HandoffMode::On) => {
+            (Some((handoff, missing_globals, missing_list, extra_decisions)), HandoffMode::On) => {
                 Self::consider_handed_off(
                     compiler,
                     &handoff,
                     !handoff.global_hoisted_jump_from_externs,
                 );
+                for (name_node, declared, inferred) in extra_decisions {
+                    if declared {
+                        name_node.set_declared_constant_var(compiler, true);
+                    }
+                    if inferred {
+                        name_node.set_inferred_constant_var(compiler, true);
+                    }
+                }
                 if !missing_list.is_empty() {
                     self.collect_and_consider_globals(compiler, js, missing_globals, &missing_list);
                 }
             }
-            (Some((handoff, missing_globals, missing_list)), HandoffMode::Verify) => {
+            (
+                Some((handoff, missing_globals, missing_list, extra_decisions)),
+                HandoffMode::Verify,
+            ) => {
                 let before = Self::constant_flags(compiler, js);
                 let mut expected = before.clone();
-                for (name_node, declared, inferred) in
-                    handoff.decisions(compiler, !handoff.global_hoisted_jump_from_externs)
+                for (name_node, declared, inferred) in handoff
+                    .decisions(compiler, !handoff.global_hoisted_jump_from_externs)
+                    .into_iter()
+                    .chain(extra_decisions)
                 {
                     let entry = expected.entry(name_node).or_insert((false, false));
                     entry.0 |= declared;

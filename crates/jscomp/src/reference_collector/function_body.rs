@@ -2207,9 +2207,28 @@ impl FunctionReferenceCache {
 
 #[derive(Clone, Copy)]
 struct LeafBlock {
+    root: NodeId,
     parent: u32,
     in_loop: bool,
+    is_loop_self: bool,
     is_case_body: bool,
+}
+
+/// Rust-only (performance divergence): matches `ReferenceCollection::is_assigned_once_in_lifetime`'s
+/// loop walk stopping when `block.get_root() == scope_root`.
+#[inline]
+fn leaf_block_in_loop_for_scope(blocks: &[LeafBlock], mut b: u32, scope_root: NodeId) -> bool {
+    while b != u32::MAX {
+        let blk = blocks[b as usize];
+        if blk.root == scope_root {
+            return false;
+        }
+        if blk.is_loop_self {
+            return true;
+        }
+        b = blk.parent;
+    }
+    false
 }
 
 #[inline]
@@ -2247,6 +2266,7 @@ fn compute_infer_const_fn(
     struct LocalState {
         decl_node: NodeId,
         decl_token: Token,
+        decl_scope_root: NodeId,
         assign_count: u8,
         assign_in_loop: bool,
         seen_first_ref: bool,
@@ -2283,7 +2303,7 @@ fn compute_infer_const_fn(
     }
 
     if let Some(sites) = body_sites {
-        if sites.declares_in_nested_scopes {
+        if sites.declares_in_nested_scopes && (sites.nested_names_escape || sites.has_delegates) {
             return None;
         }
         if sites.has_delegates {
@@ -2313,6 +2333,7 @@ fn compute_infer_const_fn(
             locals.push(LocalState {
                 decl_node: p,
                 decl_token: Token::PARAM_LIST,
+                decl_scope_root: fn_node,
                 assign_count: 1,
                 assign_in_loop: false,
                 seen_first_ref: true,
@@ -2334,6 +2355,7 @@ fn compute_infer_const_fn(
             locals.push(LocalState {
                 decl_node: fn_name,
                 decl_token: Token::FUNCTION,
+                decl_scope_root: fn_node,
                 assign_count: 1,
                 assign_in_loop: false,
                 seen_first_ref: true,
@@ -2353,67 +2375,95 @@ fn compute_infer_const_fn(
 
     if let Some(sites) = body_sites {
         let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
+        let mut scope_root_stack: Vec<NodeId> = vec![body];
         for &site in &sites.sites {
-            let SiteKind::Reference(node, slot) = site.decode() else {
-                continue;
-            };
-            if node.is_import_star(ast) {
-                return None;
-            }
-            let p = node.get_parent(ast)?;
-            let pt = p.get_token(ast);
-            match pt {
-                Token::VAR | Token::LET | Token::CONST => {
-                    let spelling = node.get_string_ref(ast);
-                    if spelling.is_empty() || spelling == "arguments" {
+            match site.decode() {
+                SiteKind::EnterScope(root) => {
+                    scope_root_stack.push(root);
+                    continue;
+                }
+                SiteKind::ExitScope => {
+                    scope_root_stack.pop();
+                    continue;
+                }
+                SiteKind::Reference(node, slot) => {
+                    if node.is_import_star(ast) {
                         return None;
                     }
-                    if slot_map[slot as usize] != SLOT_UNASSIGNED {
-                        continue;
-                    }
-                    if let Some((idx, existing)) = locals[..fn_scope_local_count]
-                        .iter()
-                        .enumerate()
-                        .find(|(_, l)| l.decl_node.get_string_ref(ast) == spelling)
-                    {
-                        if existing.decl_token == Token::PARAM_LIST {
-                            slot_map[slot as usize] = idx as u32;
-                        } else {
+                    let p = node.get_parent(ast)?;
+                    let pt = p.get_token(ast);
+                    match pt {
+                        Token::VAR | Token::LET | Token::CONST => {
+                            let spelling = node.get_string_ref(ast);
+                            if spelling.is_empty() || spelling == "arguments" {
+                                return None;
+                            }
+                            let target_scope_root = if pt == Token::VAR {
+                                body
+                            } else {
+                                *scope_root_stack.last().expect("scope root")
+                            };
+                            if slot_map[slot as usize] != SLOT_UNASSIGNED {
+                                let existing_idx = slot_map[slot as usize] as usize;
+                                if target_scope_root != body
+                                    || locals[existing_idx].decl_scope_root != target_scope_root
+                                {
+                                    // Nested lexical shadowing or mixed var/nested-let: fall back.
+                                    if locals[existing_idx].decl_scope_root != target_scope_root {
+                                        return None;
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some((idx, existing)) = locals[..fn_scope_local_count]
+                                .iter()
+                                .enumerate()
+                                .find(|(_, l)| l.decl_node.get_string_ref(ast) == spelling)
+                            {
+                                if target_scope_root == body
+                                    && existing.decl_token == Token::PARAM_LIST
+                                {
+                                    slot_map[slot as usize] = idx as u32;
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                let idx = locals.len() as u32;
+                                locals.push(LocalState {
+                                    decl_node: node,
+                                    decl_token: pt,
+                                    decl_scope_root: target_scope_root,
+                                    assign_count: 0,
+                                    assign_in_loop: false,
+                                    seen_first_ref: false,
+                                    first_is_init_decl: false,
+                                    init_block_id: 0,
+                                    well_defined: true,
+                                });
+                                slot_map[slot as usize] = idx;
+                            }
+                        }
+                        Token::ARRAY_PATTERN
+                        | Token::OBJECT_PATTERN
+                        | Token::STRING_KEY
+                        | Token::COMPUTED_PROP
+                        | Token::ITER_REST
+                        | Token::OBJECT_REST
+                        | Token::DEFAULT_VALUE
+                        | Token::DESTRUCTURING_LHS
+                        | Token::IMPORT
+                        | Token::IMPORT_SPEC
+                        | Token::CLASS
+                        | Token::FUNCTION
+                        | Token::CATCH
+                            if Reference::is_declaration_node(ast, node) =>
+                        {
                             return None;
                         }
-                    } else {
-                        let idx = locals.len() as u32;
-                        locals.push(LocalState {
-                            decl_node: node,
-                            decl_token: pt,
-                            assign_count: 0,
-                            assign_in_loop: false,
-                            seen_first_ref: false,
-                            first_is_init_decl: false,
-                            init_block_id: 0,
-                            well_defined: true,
-                        });
-                        slot_map[slot as usize] = idx;
+                        _ => {}
                     }
                 }
-                Token::ARRAY_PATTERN
-                | Token::OBJECT_PATTERN
-                | Token::STRING_KEY
-                | Token::COMPUTED_PROP
-                | Token::ITER_REST
-                | Token::OBJECT_REST
-                | Token::DEFAULT_VALUE
-                | Token::DESTRUCTURING_LHS
-                | Token::IMPORT
-                | Token::IMPORT_SPEC
-                | Token::CLASS
-                | Token::FUNCTION
-                | Token::CATCH
-                    if Reference::is_declaration_node(ast, node) =>
-                {
-                    return None;
-                }
-                _ => {}
+                _ => continue,
             }
         }
 
@@ -2460,8 +2510,10 @@ fn compute_infer_const_fn(
         let mut child_slot_map: Vec<u32> = Vec::new();
 
         let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
+            root: body,
             parent: u32::MAX,
             in_loop: false,
+            is_loop_self: false,
             is_case_body: false,
         }];
         let mut block_stack: Vec<u32> = vec![0];
@@ -2505,7 +2557,18 @@ fn compute_infer_const_fn(
                         }
                         if is_assign {
                             local.assign_count = local.assign_count.saturating_add(1);
-                            if blocks[cur_block as usize].in_loop {
+                            let in_loop = if local.decl_scope_root == body
+                                || local.decl_scope_root == fn_node
+                            {
+                                blocks[cur_block as usize].in_loop
+                            } else {
+                                leaf_block_in_loop_for_scope(
+                                    &blocks,
+                                    cur_block,
+                                    local.decl_scope_root,
+                                )
+                            };
+                            if in_loop {
                                 local.assign_in_loop = true;
                             }
                         }
@@ -2584,8 +2647,10 @@ fn compute_infer_const_fn(
                         .is_some_and(|p| p.is_case(ast) && n.is_block(ast));
                     let id = blocks.len() as u32;
                     blocks.push(LeafBlock {
+                        root: n,
                         parent: parent_id,
                         in_loop: blocks[parent_id as usize].in_loop || is_loop,
+                        is_loop_self: is_loop,
                         is_case_body,
                     });
                     block_stack.push(id);
@@ -2696,7 +2761,7 @@ fn compute_vrc_fn(
     }
 
     if let Some(sites) = body_sites {
-        if sites.declares_in_nested_scopes {
+        if sites.declares_in_nested_scopes && (sites.nested_names_escape || sites.has_delegates) {
             return None;
         }
         if sites.has_delegates {
@@ -2715,7 +2780,10 @@ fn compute_vrc_fn(
 
     let mut diags: Vec<VrcLeafDiag> = Vec::new();
     let mut infer_consts_decisions: Vec<(NodeId, bool, bool)> = Vec::new();
-    let mut body_locals: Vec<(NodeId, Token)> = Vec::new();
+    // `(decl_node, decl_token, scope_id)` where `scope_id == 0` is `body_scope` and `> 0` are
+    // nested lexical scopes (`SiteKind::EnterScope`).
+    let mut body_locals: Vec<(NodeId, Token, u32)> = Vec::new();
+    let mut scope_roots: Vec<NodeId> = vec![body];
     // `(ref_node, block_id, from_nested_fn)`
     let mut body_local_refs: Vec<Vec<(NodeId, u32, bool)>> = Vec::new();
     let mut fn_local_assign_count: Vec<u8> = vec![1; fn_locals.len()];
@@ -2725,60 +2793,261 @@ fn compute_vrc_fn(
     let mut free_refs: Vec<(NodeId, u32)> = Vec::new();
     let mut has_free_lvalues = false;
     let mut blocks: Vec<LeafBlock> = vec![LeafBlock {
+        root: body,
         parent: u32::MAX,
         in_loop: false,
+        is_loop_self: false,
         is_case_body: false,
     }];
+    let mut blocks_with_decl: Vec<u32> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_vrc_local(
+        ast: &Ast,
+        body: NodeId,
+        decl_node: NodeId,
+        decl_token: Token,
+        decl_scope_root: NodeId,
+        refs: &[(NodeId, u32, bool)],
+        blocks: &[LeafBlock],
+        blocks_with_decl: &mut Vec<u32>,
+        want_handoff: bool,
+        diags: &mut Vec<VrcLeafDiag>,
+        infer_consts_decisions: &mut Vec<(NodeId, bool, bool)>,
+    ) -> Option<()> {
+        if refs.is_empty() {
+            return Some(());
+        }
+        blocks_with_decl.clear();
+        let name_ref = decl_node.get_string_ref(ast);
+        let mut name_str: Option<String> = None;
+        let mut has_seen_declaration = false;
+        let mut has_errors = false;
+
+        let mut assign_count: u8 = 0;
+        let mut assign_in_loop = false;
+        let first_is_init_decl =
+            !refs[0].2 && Reference::is_initializing_declaration_node(ast, refs[0].0);
+        let first_block = refs[0].1;
+        let mut well_defined = true;
+
+        for (i, &(ref_node, block_id, from_nested_fn)) in refs.iter().enumerate() {
+            let is_declaration = !from_nested_fn && Reference::is_declaration_node(ast, ref_node);
+            if is_declaration {
+                has_seen_declaration = true;
+                let p_tok = ref_node.get_parent(ast).unwrap().get_token(ast);
+                if decl_token == Token::VAR && matches!(p_tok, Token::LET | Token::CONST) {
+                    return None;
+                }
+                let is_redecl = blocks_with_decl
+                    .iter()
+                    .any(|&prev| block_provably_executes_before(blocks, prev, block_id));
+                if is_redecl {
+                    if decl_token == Token::CONST {
+                        return None;
+                    }
+                    let diagnostic_type = if decl_token == Token::LET {
+                        &REDECLARED_VARIABLE_ERROR
+                    } else {
+                        &REDECLARED_VARIABLE
+                    };
+                    let name = name_str.get_or_insert_with(|| name_ref.to_string()).clone();
+                    diags.push(VrcLeafDiag::Redeclaration {
+                        ref_node,
+                        orig_decl: decl_node,
+                        diagnostic_type,
+                        name,
+                    });
+                } else {
+                    has_errors = false;
+                }
+                if !blocks_with_decl.contains(&block_id) {
+                    blocks_with_decl.push(block_id);
+                }
+                if p_tok != Token::VAR {
+                    let gp = ref_node.get_grandparent(ast).unwrap();
+                    if gp.is_added_block(ast)
+                        && BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS
+                            .contains(&gp.get_parent(ast).unwrap().get_token(ast))
+                    {
+                        let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                        diags.push(VrcLeafDiag::Error(JSError::make(
+                            ast,
+                            ref_node,
+                            &DECLARATION_NOT_DIRECTLY_IN_BLOCK,
+                            &[name.as_str()],
+                        )));
+                    }
+                }
+            } else {
+                if !has_seen_declaration {
+                    if from_nested_fn {
+                        has_errors = false;
+                    } else {
+                        let mut bypass = false;
+                        if decl_token == Token::VAR {
+                            let mut curr = ref_node.get_parent(ast).unwrap();
+                            while curr.is_or(ast)
+                                && curr.get_parent(ast).unwrap().get_first_child(ast) == Some(curr)
+                            {
+                                curr = curr.get_parent(ast).unwrap();
+                            }
+                            if curr.is_name(ast) && curr.get_string_ref(ast) == name_ref {
+                                bypass = true;
+                            }
+                        }
+                        if !bypass && name_ref != "goog" {
+                            let diag = if matches!(decl_token, Token::LET | Token::CONST) {
+                                &EARLY_REFERENCE_ERROR
+                            } else {
+                                &EARLY_REFERENCE
+                            };
+                            let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                            diags.push(VrcLeafDiag::Error(JSError::make(
+                                ast,
+                                ref_node,
+                                diag,
+                                &[name.as_str()],
+                            )));
+                            has_errors = true;
+                        } else {
+                            has_errors = false;
+                        }
+                    }
+                }
+                if !has_errors
+                    && decl_token == Token::CONST
+                    && Reference::is_lvalue_node(ast, ref_node)
+                {
+                    let name = name_str.get_or_insert_with(|| name_ref.to_string());
+                    diags.push(VrcLeafDiag::Error(JSError::make(
+                        ast,
+                        ref_node,
+                        &REASSIGNED_CONSTANT,
+                        &[name.as_str()],
+                    )));
+                }
+            }
+
+            if want_handoff {
+                let is_init_decl =
+                    !from_nested_fn && Reference::is_initializing_declaration_node(ast, ref_node);
+                if is_init_decl || Reference::is_lvalue_node(ast, ref_node) {
+                    assign_count = assign_count.saturating_add(1);
+                    let in_loop = from_nested_fn
+                        || if decl_scope_root == body {
+                            blocks[block_id as usize].in_loop
+                        } else {
+                            leaf_block_in_loop_for_scope(blocks, block_id, decl_scope_root)
+                        };
+                    if in_loop {
+                        assign_in_loop = true;
+                    }
+                }
+                if i > 0
+                    && well_defined
+                    && !block_provably_executes_before(blocks, first_block, block_id)
+                {
+                    well_defined = false;
+                }
+            }
+        }
+
+        if want_handoff {
+            let declared = !decl_node.is_declared_constant_var(ast)
+                && (decl_token == Token::CONST
+                    || NodeUtil::get_best_jsdoc_info(ast, decl_node)
+                        .is_some_and(|d| d.is_constant()));
+            let inferred = !decl_node.is_inferred_constant_var(ast)
+                && assign_count == 1
+                && !assign_in_loop
+                && match decl_token {
+                    Token::CONST => true,
+                    Token::LET => {
+                        !decl_node.get_parent(ast).unwrap().is_let(ast)
+                            || decl_node.has_children(ast)
+                    }
+                    Token::VAR => first_is_init_decl && well_defined,
+                    _ => false,
+                };
+            if declared || inferred {
+                infer_consts_decisions.push((decl_node, declared, inferred));
+            }
+        }
+        Some(())
+    }
 
     if let Some(sites) = body_sites {
         let mut slot_map: Vec<u32> = vec![SLOT_UNASSIGNED; sites.first_names.len()];
+        let mut scope_id_stack: Vec<u32> = vec![0];
         for &site in &sites.sites {
-            let SiteKind::Reference(node, slot) = site.decode() else {
-                continue;
-            };
-            if node.is_import_star(ast) {
-                return None;
-            }
-            let p = node.get_parent(ast)?;
-            let pt = p.get_token(ast);
-            match pt {
-                Token::VAR | Token::LET | Token::CONST => {
-                    let spelling = node.get_string_ref(ast);
-                    if spelling.is_empty() || spelling == "arguments" {
+            match site.decode() {
+                SiteKind::EnterScope(root) => {
+                    let sid = scope_roots.len() as u32;
+                    scope_roots.push(root);
+                    scope_id_stack.push(sid);
+                    continue;
+                }
+                SiteKind::ExitScope => {
+                    scope_id_stack.pop();
+                    continue;
+                }
+                SiteKind::Reference(node, slot) => {
+                    if node.is_import_star(ast) {
                         return None;
                     }
-                    // Parameter shadowing (`check_shadow_param`) or shadowed fn expr name: fall back.
-                    if fn_locals
-                        .iter()
-                        .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
-                    {
-                        return None;
+                    let p = node.get_parent(ast)?;
+                    let pt = p.get_token(ast);
+                    match pt {
+                        Token::VAR | Token::LET | Token::CONST => {
+                            let spelling = node.get_string_ref(ast);
+                            if spelling.is_empty() || spelling == "arguments" {
+                                return None;
+                            }
+                            // Parameter shadowing (`check_shadow_param`) or shadowed fn expr name: fall back.
+                            if fn_locals
+                                .iter()
+                                .any(|&(prev, _)| prev.get_string_ref(ast) == spelling)
+                            {
+                                return None;
+                            }
+                            let target_sid = if pt == Token::VAR {
+                                0
+                            } else {
+                                *scope_id_stack.last().expect("scope id")
+                            };
+                            if slot_map[slot as usize] != SLOT_UNASSIGNED {
+                                let existing_idx = slot_map[slot as usize] as usize;
+                                if body_locals[existing_idx].2 != target_sid {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            let idx = body_locals.len() as u32;
+                            body_locals.push((node, pt, target_sid));
+                            slot_map[slot as usize] = idx;
+                        }
+                        Token::ARRAY_PATTERN
+                        | Token::OBJECT_PATTERN
+                        | Token::STRING_KEY
+                        | Token::COMPUTED_PROP
+                        | Token::ITER_REST
+                        | Token::OBJECT_REST
+                        | Token::DEFAULT_VALUE
+                        | Token::DESTRUCTURING_LHS
+                        | Token::IMPORT
+                        | Token::IMPORT_SPEC
+                        | Token::CLASS
+                        | Token::FUNCTION
+                        | Token::CATCH
+                            if Reference::is_declaration_node(ast, node) =>
+                        {
+                            return None;
+                        }
+                        _ => {}
                     }
-                    if slot_map[slot as usize] != SLOT_UNASSIGNED {
-                        continue;
-                    }
-                    let idx = body_locals.len() as u32;
-                    body_locals.push((node, pt));
-                    slot_map[slot as usize] = idx;
                 }
-                Token::ARRAY_PATTERN
-                | Token::OBJECT_PATTERN
-                | Token::STRING_KEY
-                | Token::COMPUTED_PROP
-                | Token::ITER_REST
-                | Token::OBJECT_REST
-                | Token::DEFAULT_VALUE
-                | Token::DESTRUCTURING_LHS
-                | Token::IMPORT
-                | Token::IMPORT_SPEC
-                | Token::CLASS
-                | Token::FUNCTION
-                | Token::CATCH
-                    if Reference::is_declaration_node(ast, node) =>
-                {
-                    return None;
-                }
-                _ => {}
+                _ => continue,
             }
         }
 
@@ -2817,7 +3086,7 @@ fn compute_vrc_fn(
                     SLOT_FN_LOCAL_BIT | (idx as u32),
                 );
             }
-            for (idx, &(decl_node, _)) in body_locals.iter().enumerate() {
+            for (idx, &(decl_node, _, _)) in body_locals.iter().enumerate() {
                 map.insert(decl_node.get_string_ref(ast), idx as u32);
             }
             for (free_idx, &first_name) in free_first_names.iter().enumerate() {
@@ -2834,6 +3103,8 @@ fn compute_vrc_fn(
 
         body_local_refs.resize_with(body_locals.len(), Vec::new);
         let mut block_stack: Vec<u32> = vec![0];
+        let mut pass2_scope_stack: Vec<u32> = vec![0];
+        let mut next_pass2_sid: u32 = 1;
         for &site in &sites.sites {
             match site.decode() {
                 SiteKind::Reference(node, slot) => {
@@ -2932,8 +3203,10 @@ fn compute_vrc_fn(
                         .is_some_and(|p| p.is_case(ast) && n.is_block(ast));
                     let id = blocks.len() as u32;
                     blocks.push(LeafBlock {
+                        root: n,
                         parent: parent_id,
                         in_loop: blocks[parent_id as usize].in_loop || is_loop,
+                        is_loop_self: is_loop,
                         is_case_body,
                     });
                     block_stack.push(id);
@@ -2941,173 +3214,56 @@ fn compute_vrc_fn(
                 SiteKind::ExitBlock(_) => {
                     block_stack.pop();
                 }
-                SiteKind::EnterEmptyScope(_, _)
-                | SiteKind::ExitEmptyScope
-                | SiteKind::EnterScope(_)
-                | SiteKind::ExitScope => {}
+                SiteKind::EnterEmptyScope(_, _) | SiteKind::ExitEmptyScope => {}
+                SiteKind::EnterScope(_) => {
+                    let sid = next_pass2_sid;
+                    next_pass2_sid += 1;
+                    pass2_scope_stack.push(sid);
+                }
+                SiteKind::ExitScope => {
+                    let exiting_sid = pass2_scope_stack.pop().expect("scope");
+                    let exiting_root = scope_roots[exiting_sid as usize];
+                    for (local_idx, &(decl_node, decl_token, sid)) in body_locals.iter().enumerate()
+                    {
+                        if sid == exiting_sid {
+                            check_vrc_local(
+                                ast,
+                                body,
+                                decl_node,
+                                decl_token,
+                                exiting_root,
+                                &body_local_refs[local_idx],
+                                &blocks,
+                                &mut blocks_with_decl,
+                                want_handoff,
+                                &mut diags,
+                                &mut infer_consts_decisions,
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }
 
-    let mut blocks_with_decl: Vec<u32> = Vec::new();
-
     // 1. Check `body_scope` locals in exact declaration order (`after_exit_scope(body_scope)`).
-    for (&(decl_node, decl_token), refs) in body_locals.iter().zip(&body_local_refs) {
-        if refs.is_empty() {
+    for (local_idx, &(decl_node, decl_token, sid)) in body_locals.iter().enumerate() {
+        if sid != 0 {
             continue;
         }
-        blocks_with_decl.clear();
-        let name_ref = decl_node.get_string_ref(ast);
-        let mut name_str: Option<String> = None;
-        let mut has_seen_declaration = false;
-        let mut has_errors = false;
-
-        let mut assign_count: u8 = 0;
-        let mut assign_in_loop = false;
-        let first_is_init_decl =
-            !refs[0].2 && Reference::is_initializing_declaration_node(ast, refs[0].0);
-        let first_block = refs[0].1;
-        let mut well_defined = true;
-
-        for (i, &(ref_node, block_id, from_nested_fn)) in refs.iter().enumerate() {
-            let is_declaration = !from_nested_fn && Reference::is_declaration_node(ast, ref_node);
-            if is_declaration {
-                has_seen_declaration = true;
-                let p_tok = ref_node.get_parent(ast).unwrap().get_token(ast);
-                if decl_token == Token::VAR && matches!(p_tok, Token::LET | Token::CONST) {
-                    return None;
-                }
-                let is_redecl = blocks_with_decl
-                    .iter()
-                    .any(|&prev| block_provably_executes_before(&blocks, prev, block_id));
-                if is_redecl {
-                    if decl_token == Token::CONST {
-                        return None;
-                    }
-                    let diagnostic_type = if decl_token == Token::LET {
-                        &REDECLARED_VARIABLE_ERROR
-                    } else {
-                        &REDECLARED_VARIABLE
-                    };
-                    let name = name_str.get_or_insert_with(|| name_ref.to_string()).clone();
-                    diags.push(VrcLeafDiag::Redeclaration {
-                        ref_node,
-                        orig_decl: decl_node,
-                        diagnostic_type,
-                        name,
-                    });
-                } else {
-                    has_errors = false;
-                }
-                if !blocks_with_decl.contains(&block_id) {
-                    blocks_with_decl.push(block_id);
-                }
-                if p_tok != Token::VAR {
-                    let gp = ref_node.get_grandparent(ast).unwrap();
-                    if gp.is_added_block(ast)
-                        && BLOCKLESS_DECLARATION_FORBIDDEN_STATEMENTS
-                            .contains(&gp.get_parent(ast).unwrap().get_token(ast))
-                    {
-                        let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                        diags.push(VrcLeafDiag::Error(JSError::make(
-                            ast,
-                            ref_node,
-                            &DECLARATION_NOT_DIRECTLY_IN_BLOCK,
-                            &[name.as_str()],
-                        )));
-                    }
-                }
-            } else {
-                if !has_seen_declaration {
-                    if from_nested_fn {
-                        // A reference in a nested function has a different container scope, so
-                        // `check_early_reference` always returns false.
-                        has_errors = false;
-                    } else {
-                        let mut bypass = false;
-                        if decl_token == Token::VAR {
-                            let mut curr = ref_node.get_parent(ast).unwrap();
-                            while curr.is_or(ast)
-                                && curr.get_parent(ast).unwrap().get_first_child(ast) == Some(curr)
-                            {
-                                curr = curr.get_parent(ast).unwrap();
-                            }
-                            if curr.is_name(ast) && curr.get_string_ref(ast) == name_ref {
-                                bypass = true;
-                            }
-                        }
-                        if !bypass && name_ref != "goog" {
-                            let diag = if matches!(decl_token, Token::LET | Token::CONST) {
-                                &EARLY_REFERENCE_ERROR
-                            } else {
-                                &EARLY_REFERENCE
-                            };
-                            let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                            diags.push(VrcLeafDiag::Error(JSError::make(
-                                ast,
-                                ref_node,
-                                diag,
-                                &[name.as_str()],
-                            )));
-                            has_errors = true;
-                        } else {
-                            has_errors = false;
-                        }
-                    }
-                }
-                if !has_errors
-                    && decl_token == Token::CONST
-                    && Reference::is_lvalue_node(ast, ref_node)
-                {
-                    let name = name_str.get_or_insert_with(|| name_ref.to_string());
-                    diags.push(VrcLeafDiag::Error(JSError::make(
-                        ast,
-                        ref_node,
-                        &REASSIGNED_CONSTANT,
-                        &[name.as_str()],
-                    )));
-                }
-            }
-
-            if want_handoff {
-                let is_init_decl =
-                    !from_nested_fn && Reference::is_initializing_declaration_node(ast, ref_node);
-                if is_init_decl || Reference::is_lvalue_node(ast, ref_node) {
-                    assign_count = assign_count.saturating_add(1);
-                    if from_nested_fn || blocks[block_id as usize].in_loop {
-                        assign_in_loop = true;
-                    }
-                }
-                if i > 0
-                    && well_defined
-                    && !block_provably_executes_before(&blocks, first_block, block_id)
-                {
-                    well_defined = false;
-                }
-            }
-        }
-
-        if want_handoff {
-            let declared = !decl_node.is_declared_constant_var(ast)
-                && (decl_token == Token::CONST
-                    || NodeUtil::get_best_jsdoc_info(ast, decl_node)
-                        .is_some_and(|d| d.is_constant()));
-            let inferred = !decl_node.is_inferred_constant_var(ast)
-                && assign_count == 1
-                && !assign_in_loop
-                && match decl_token {
-                    Token::CONST => true,
-                    Token::LET => {
-                        !decl_node.get_parent(ast).unwrap().is_let(ast)
-                            || decl_node.has_children(ast)
-                    }
-                    Token::VAR => first_is_init_decl && well_defined,
-                    _ => false,
-                };
-            if declared || inferred {
-                infer_consts_decisions.push((decl_node, declared, inferred));
-            }
-        }
+        check_vrc_local(
+            ast,
+            body,
+            decl_node,
+            decl_token,
+            body,
+            &body_local_refs[local_idx],
+            &blocks,
+            &mut blocks_with_decl,
+            want_handoff,
+            &mut diags,
+            &mut infer_consts_decisions,
+        )?;
     }
 
     // 2. `fn_scope` locals (params + bleeding fn expr name) emit no VRC diagnostics (eligibility

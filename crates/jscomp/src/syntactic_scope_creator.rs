@@ -142,15 +142,24 @@ impl SyntacticScopeCreator<'_> {
             return scope;
         }
         let scanned_at = if context.is_some() {
-            SyntacticScopeCache::scan_round(compiler)
+            SyntacticScopeCache::scan_round_recorded(compiler)
         } else {
             0
         };
         // A global scope takes the declarations of unchanged scripts from the cache too.
-        let replay_scripts =
-            self.default_handler && context.as_ref().is_some_and(ScopeContext::is_global_root);
-        let (scope, redeclared, script_lists) =
-            self.scan_with_script_lists(compiler, n, parent, replay_scripts);
+        let is_global_root = context.as_ref().is_some_and(ScopeContext::is_global_root);
+        let replay_scripts = self.default_handler && is_global_root;
+        let script_hint = context.as_ref().and_then(ScopeContext::script);
+        let track_fn_decls = context.is_some() && !is_global_root;
+        let (scope, redeclared, script_lists, fn_decls, declares_functions) = self
+            .scan_with_script_lists(
+                compiler,
+                n,
+                parent,
+                replay_scripts,
+                script_hint,
+                track_fn_decls,
+            );
         if replay_scripts && SyntacticScopeCache::verifying() {
             let (fresh, fresh_redeclared) = self.scan(compiler, n, parent, false);
             assert_eq!(
@@ -170,6 +179,8 @@ impl SyntacticScopeCreator<'_> {
                 context,
                 redeclared,
                 script_lists,
+                fn_decls,
+                declares_functions,
             );
         }
         scope
@@ -186,19 +197,28 @@ impl SyntacticScopeCreator<'_> {
         parent: Option<ScopeId>,
         replay_scripts: bool,
     ) -> (ScopeId, bool) {
-        let (scope, redeclared, _) =
-            self.scan_with_script_lists(compiler, n, parent, replay_scripts);
+        let (scope, redeclared, _, _, _) =
+            self.scan_with_script_lists(compiler, n, parent, replay_scripts, None, false);
         (scope, redeclared)
     }
 
     /// `scan`, with the declarations made for each script of a global scope (`replay_scripts`).
+    #[allow(clippy::type_complexity)]
     fn scan_with_script_lists(
         &mut self,
         compiler: &mut AbstractCompiler,
         n: NodeId,
         parent: Option<ScopeId>,
         replay_scripts: bool,
-    ) -> (ScopeId, bool, Vec<Option<Arc<[ScriptDeclaration]>>>) {
+        script_hint: Option<NodeId>,
+        track_fn_decls: bool,
+    ) -> (
+        ScopeId,
+        bool,
+        Vec<Option<Arc<[ScriptDeclaration]>>>,
+        Vec<(NodeId, JsString)>,
+        bool,
+    ) {
         let scope = match parent {
             None => ScopeId::create_global_scope(compiler, n),
             Some(parent) => ScopeId::create_child_scope(compiler, parent, n),
@@ -211,8 +231,16 @@ impl SyntacticScopeCreator<'_> {
             self.treat_provides_as_redeclarations,
         );
         scanner.replay_scripts = replay_scripts;
+        scanner.script_hint = script_hint;
+        scanner.track_fn_decls = track_fn_decls;
         scanner.populate(compiler);
-        (scope, scanner.redeclared, scanner.script_lists)
+        (
+            scope,
+            scanner.redeclared,
+            scanner.script_lists,
+            scanner.fn_decls,
+            scanner.declares_functions,
+        )
     }
 }
 
@@ -221,6 +249,11 @@ struct ScopeScanner<'a> {
     redeclaration_handler: &'a mut dyn RedeclarationHandler,
     treat_provides_as_redeclarations: bool,
     input_id: Option<Arc<InputId>>,
+    /// Rust-only (performance divergence): enclosing `SCRIPT` from `ScopeContext::of` and whether
+    /// `input_id` has been resolved yet, avoiding parent walks and `Arc<InputId>` clones on scopes
+    /// that declare no variables.
+    script_hint: Option<NodeId>,
+    input_resolved: bool,
     change_root_set: Option<IndexSet<NodeId>>,
     /// Rust-only: `compiler.getInput(inputId)` for the `input_id` it was looked up with, so that
     /// each declaration needs no lookup by id (performance divergence).
@@ -240,6 +273,11 @@ struct ScopeScanner<'a> {
     /// Rust-only (performance divergence): declarations are only recorded, not made
     /// (`script_declarations_now`).
     record_only: bool,
+    /// Rust-only (performance divergence): whether to record `(name_node, name)` for `FUNCTION`-
+    /// parented vars declared in `self.scope`, replacing `ScopeId::declared_function_names`.
+    track_fn_decls: bool,
+    fn_decls: Vec<(NodeId, JsString)>,
+    declares_functions: bool,
 }
 
 impl<'a> ScopeScanner<'a> {
@@ -257,6 +295,8 @@ impl<'a> ScopeScanner<'a> {
             redeclaration_handler,
             treat_provides_as_redeclarations,
             input_id: None,
+            script_hint: None,
+            input_resolved: false,
             change_root_set,
             input_cache: None,
             replay_scripts: false,
@@ -264,6 +304,9 @@ impl<'a> ScopeScanner<'a> {
             redeclared: false,
             script_lists: Vec::new(),
             record_only: false,
+            track_fn_decls: false,
+            fn_decls: Vec::new(),
+            declares_functions: false,
         }
     }
 
@@ -279,13 +322,26 @@ impl<'a> ScopeScanner<'a> {
         let mut scanner = ScopeScanner::new(compiler, &mut handler, global, None, false);
         scanner.record_only = true;
         scanner.input_id = script.get_input_id(compiler);
+        scanner.input_resolved = true;
         scanner.recording = Some(Some(Vec::new()));
         scanner.scan_vars_of_children(compiler, script, Some(global), Some(global));
         scanner.recording.take().flatten()
     }
 
+    #[inline]
+    fn ensure_input_id(&mut self, compiler: &AbstractCompiler) {
+        if !self.input_resolved {
+            self.input_resolved = true;
+            self.input_id = match self.script_hint {
+                Some(script) => script.get_input_id(compiler),
+                None => NodeUtil::get_input_id(compiler, self.scope.get_root_node(compiler)),
+            };
+        }
+    }
+
     // port: AbstractCompiler#getInput (for the scanner's current input id)
     fn current_input(&mut self, compiler: &AbstractCompiler) -> Option<CompilerInput> {
+        self.ensure_input_id(compiler);
         let input_id = self.input_id.as_ref()?;
         if let Some((cached_id, input)) = &self.input_cache
             && Arc::ptr_eq(cached_id, input_id)
@@ -300,7 +356,6 @@ impl<'a> ScopeScanner<'a> {
     // port: SyntacticScopeCreator.ScopeScanner#populate
     fn populate(&mut self, compiler: &mut AbstractCompiler) {
         let n = self.scope.get_root_node(compiler);
-        self.input_id = NodeUtil::get_input_id(compiler, n);
         match n.get_token(compiler) {
             Token::FUNCTION => {
                 let fn_name_node = check_not_null!(n.get_first_child(compiler));
@@ -310,7 +365,7 @@ impl<'a> ScopeScanner<'a> {
                 if !fn_name_node.get_string_ref(compiler).is_empty()
                     && NodeUtil::is_function_expression(compiler, n)
                 {
-                    self.declare_var(compiler, self.scope, fn_name_node);
+                    self.declare_var_inner(compiler, self.scope, fn_name_node, true);
                 }
             }
             Token::CLASS => {
@@ -404,7 +459,7 @@ impl<'a> ScopeScanner<'a> {
                 if fn_name_node.get_string_ref(compiler).is_empty() {
                     return;
                 }
-                self.declare_var(compiler, check_not_null!(block_scope), fn_name_node);
+                self.declare_var_inner(compiler, check_not_null!(block_scope), fn_name_node, true);
                 return;
             }
             Token::CLASS => {
@@ -436,6 +491,7 @@ impl<'a> ScopeScanner<'a> {
                     return;
                 }
                 self.input_id = n.get_input_id(compiler);
+                self.input_resolved = true;
                 if self.replay_scripts
                     && self.recording.is_none()
                     && hoist_scope == Some(self.scope)
@@ -488,11 +544,44 @@ impl<'a> ScopeScanner<'a> {
                         }
                     }
                 }
+                // Rust-only (performance divergence): EXPR_RESULT is never a shallow statement tree.
+                return;
             }
-            _ => {}
+            // Rust-only (performance divergence): shallow statement trees that can create a block
+            // scope fall through to `scan_vars_of_children`.
+            Token::BLOCK
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::SWITCH_BODY => {
+                self.scan_vars_of_children(compiler, n, hoist_scope, block_scope);
+                return;
+            }
+            // Rust-only (performance divergence): shallow statement trees that never create a
+            // block scope recurse directly into children without `get_root_node` /
+            // `creates_block_scope` / `is_shallow_statement_tree`.
+            Token::DO
+            | Token::WHILE
+            | Token::WITH
+            | Token::IF
+            | Token::LABEL
+            | Token::TRY
+            | Token::SWITCH
+            | Token::CASE
+            | Token::DEFAULT_CASE
+            | Token::ROOT => {}
+            // Every other token (RETURN, BREAK, CONTINUE, THROW, EMPTY, DEBUGGER, expressions)
+            // is never a shallow statement tree.
+            _ => return,
         }
 
-        self.scan_vars_of_children(compiler, n, hoist_scope, block_scope);
+        let mut child = n.get_first_child(compiler);
+        while let Some(current) = child {
+            let next = current.get_next(compiler);
+            self.scan_vars(compiler, current, hoist_scope, block_scope);
+            child = next;
+        }
     }
 
     // port: SyntacticScopeCreator.ScopeScanner#scanVars
@@ -540,8 +629,9 @@ impl<'a> ScopeScanner<'a> {
             self.script_lists.push(Some(Arc::clone(&declarations)));
             for declaration in declarations.iter() {
                 match *declaration {
-                    ScriptDeclaration::Name { name, .. } => {
-                        self.declare_var(compiler, self.scope, name);
+                    ScriptDeclaration::Name { name, parent } => {
+                        let is_fn_name = parent.is_some_and(|p| p.is_function(compiler));
+                        self.declare_var_inner(compiler, self.scope, name, is_fn_name);
                     }
                     ScriptDeclaration::GoogNamespace(expr_call) => {
                         self.declare_implicit_goog_namespace_from_call(
@@ -583,7 +673,19 @@ impl<'a> ScopeScanner<'a> {
     }
 
     // port: SyntacticScopeCreator.ScopeScanner#declareVar
+    #[inline]
     fn declare_var(&mut self, compiler: &mut AbstractCompiler, s: ScopeId, n: NodeId) {
+        self.declare_var_inner(compiler, s, n, false);
+    }
+
+    // port: SyntacticScopeCreator.ScopeScanner#declareVar
+    fn declare_var_inner(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        s: ScopeId,
+        n: NodeId,
+        is_fn_name: bool,
+    ) {
         if self.recording.is_some() {
             let parent = n.get_parent(compiler);
             self.record(s, ScriptDeclaration::Name { name: n, parent });
@@ -597,6 +699,48 @@ impl<'a> ScopeScanner<'a> {
             n.to_string(compiler)
         );
         let name = n.get_string(compiler);
+        let name_hash = name.hash_code() as u32;
+        if crate::abstract_scope::ImplicitVar::of(&name).is_none() {
+            // Rust-only (performance divergence): fast path for non-implicit names using the
+            // 2-bit `ScopeMirror::name_bits` Bloom filter to skip `VarMap::get` on both `s` and
+            // its parent function scope, then calling `ScopeId::declare_from_scanner` directly.
+            let mut var = if s.may_declare_explicit_hash(compiler, name_hash) {
+                s.get_own_slot(compiler, &name)
+            } else {
+                None
+            };
+            if let Some(existing) = var {
+                if existing.get_node(compiler) == Some(n) {
+                    return;
+                }
+                if existing.is_implicit_goog_namespace(compiler) {
+                    s.undeclare(compiler, existing);
+                    var = None;
+                }
+            }
+            let input = self.current_input(compiler);
+            let shadow_blocked = var.is_none() && s.is_function_block_scope(compiler) && {
+                let parent = check_not_null!(s.get_parent(compiler));
+                parent.may_declare_explicit_hash(compiler, name_hash)
+                    && parent
+                        .get_own_slot(compiler, &name)
+                        .is_some_and(|param| param.is_param(compiler))
+            };
+            if var.is_some() || shadow_blocked {
+                self.redeclared = true;
+                self.redeclaration_handler
+                    .on_redeclaration(compiler, s, &name, n, input);
+            } else {
+                if is_fn_name && s == self.scope {
+                    self.declares_functions = true;
+                    if self.track_fn_decls {
+                        self.fn_decls.push((n, name.clone()));
+                    }
+                }
+                s.declare_from_scanner(compiler, name, name_hash, n, input);
+            }
+            return;
+        }
         let mut var = s.get_own_slot(compiler, &name);
         if let Some(existing) = var {
             if existing.get_node(compiler) == Some(n) {
@@ -617,6 +761,12 @@ impl<'a> ScopeScanner<'a> {
             self.redeclaration_handler
                 .on_redeclaration(compiler, s, &name, n, input);
         } else {
+            if is_fn_name && s == self.scope {
+                self.declares_functions = true;
+                if self.track_fn_decls {
+                    self.fn_decls.push((n, name.clone()));
+                }
+            }
             s.declare(compiler, name, n, input);
         }
     }
@@ -649,6 +799,7 @@ impl<'a> ScopeScanner<'a> {
         if self.treat_provides_as_redeclarations {
             if let Some(existing) = s.get_own_slot(compiler, &root) {
                 if !existing.is_implicit_goog_namespace(compiler) {
+                    self.ensure_input_id(compiler);
                     let input = self
                         .input_id
                         .as_deref()

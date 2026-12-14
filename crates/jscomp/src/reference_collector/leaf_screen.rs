@@ -49,7 +49,7 @@
 //! `try_skip_clean_subtree` checks again before it skips). Names that may be implicit variables
 //! (`exports`, `super`, `this`, and `arguments` in an arrow function) are left to the traversal.
 
-use super::clean_subtree::{CacheOf, CleanSubtreeCache, FreeSites};
+use super::clean_subtree::{CacheOf, CleanSubtreeCache, FREE_SITE_LVALUE_BIT, FreeSites};
 use super::function_body::{FunctionBodySites, FunctionReferenceCache, SiteKind};
 use crate::abstract_compiler::AbstractCompiler;
 use crate::abstract_scope::ImplicitVar;
@@ -349,6 +349,7 @@ fn free_sites(
     let mut blocks: Vec<(NodeId, u32)> = Vec::new();
     let mut names: IndexMap<u32, NodeId> = IndexMap::default();
     let mut free = Vec::new();
+    let mut lvalue_slot_mask = 0u64;
     for site in &sites.sites {
         match site.decode() {
             SiteKind::Reference(name, slot) => {
@@ -357,6 +358,9 @@ fn free_sites(
                 }
                 let entry = names.entry(slot);
                 let index = u32::try_from(entry.index()).ok()?;
+                if (index & FREE_SITE_LVALUE_BIT) != 0 {
+                    return None;
+                }
                 entry.or_insert(name);
                 let mut parent = BASE;
                 for (root, made) in stack.iter_mut() {
@@ -370,7 +374,13 @@ fn free_sites(
                         }
                     };
                 }
-                free.push((name, index, parent));
+                let packed_index = if Reference::is_lvalue_node(ast, name) {
+                    lvalue_slot_mask |= 1u64 << (index as usize).min(63);
+                    index | FREE_SITE_LVALUE_BIT
+                } else {
+                    index
+                };
+                free.push((name, packed_index, parent));
             }
             SiteKind::EnterBlock(n) => stack.push((n, None)),
             SiteKind::ExitBlock(_) => {
@@ -395,6 +405,7 @@ fn free_sites(
         blocks: blocks.into_boxed_slice(),
         sites: free.into_boxed_slice(),
         absent_names,
+        lvalue_slot_mask,
     })
 }
 
@@ -592,7 +603,7 @@ pub(super) fn keep_precomputed(
     enclosing: ScopeId,
     pre: PreScreenedLeaf,
     resolved_vars: &mut Vec<VarId>,
-) -> Option<Arc<FreeSites>> {
+) -> Option<(Arc<FreeSites>, u8)> {
     let body = fn_node.get_last_child(compiler).expect("function body");
     if SyntacticScopeCache::subtree_stamp(compiler, body) != pre.body_stamp {
         return None;
@@ -628,13 +639,17 @@ pub(super) fn keep_precomputed(
         free_sites(compiler, fn_node, &pre.sites, &pre.bindings, &resolves)?
     };
     debug_assert_eq!(resolved_vars.len(), free.first_names.len());
-    Some(CleanSubtreeCache::keep_screened_with_stamp(
-        compiler,
-        cache,
-        fn_node,
-        fn_deep_stamp,
-        free,
-        pre.screened_decls,
+    let screened_kind = if pre.screened_decls.is_empty() { 1 } else { 2 };
+    Some((
+        CleanSubtreeCache::keep_screened_with_stamp(
+            compiler,
+            cache,
+            fn_node,
+            fn_deep_stamp,
+            free,
+            pre.screened_decls,
+        ),
+        screened_kind,
     ))
 }
 
@@ -649,12 +664,12 @@ pub(super) fn screen_and_keep(
     enclosing: ScopeId,
     kind: LeafScreen,
     resolved_vars: &mut Vec<VarId>,
-) -> Option<Arc<FreeSites>> {
+) -> Option<(Arc<FreeSites>, u8)> {
     if !*SEEDS {
         return None;
     }
     if !may_screen(compiler, fn_node) {
-        CleanSubtreeCache::keep_screened_negative(compiler, cache, fn_node);
+        CleanSubtreeCache::keep_screened_negative_non_leaf(compiler, cache, fn_node);
         return None;
     }
     resolved_vars.clear();
@@ -662,7 +677,7 @@ pub(super) fn screen_and_keep(
     let (free, screened_decls) = if body.has_children(compiler) {
         // The traversal of the body asks for the same sites.
         let Some(sites) = FunctionReferenceCache::sites(compiler, body) else {
-            CleanSubtreeCache::keep_screened_negative(compiler, cache, fn_node);
+            CleanSubtreeCache::keep_screened_negative_non_leaf(compiler, cache, fn_node);
             return None;
         };
         let normalized = compiler.get_life_cycle_stage().is_normalized();
@@ -690,11 +705,9 @@ pub(super) fn screen_and_keep(
     } else {
         (FreeSites::default(), Vec::new().into_boxed_slice())
     };
-    Some(CleanSubtreeCache::keep_screened(
-        compiler,
-        cache,
-        fn_node,
-        free,
-        screened_decls,
+    let screened_kind = if screened_decls.is_empty() { 1 } else { 2 };
+    Some((
+        CleanSubtreeCache::keep_screened(compiler, cache, fn_node, free, screened_decls),
+        screened_kind,
     ))
 }

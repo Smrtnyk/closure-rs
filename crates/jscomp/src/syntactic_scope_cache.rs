@@ -196,6 +196,7 @@ fn decl_token_class(token: Token) -> u8 {
     DECL_TOKEN_CLASS.get(token as usize).copied().unwrap_or(0)
 }
 
+#[cfg(test)]
 fn stamp_declaration_change_with_token(
     ast: &Ast,
     n: NodeId,
@@ -295,6 +296,14 @@ impl ScopeContext {
     /// Whether the scope is a global scope rooted at a ROOT node.
     pub(crate) fn is_global_root(&self) -> bool {
         self.scripts.is_some()
+    }
+
+    /// Rust-only (performance divergence): enclosing `SCRIPT` already located by
+    /// `ScopeContext::of`, reused by `ScopeScanner` so `populate` avoids a second parent walk for
+    /// `NodeUtil::get_input_id`.
+    #[inline]
+    pub(crate) fn script(&self) -> Option<NodeId> {
+        self.script
     }
 
     /// The context of a scope rooted at `root`, or None when scopes of `root` are not kept (the
@@ -525,6 +534,22 @@ pub(crate) struct ChangeMark {
 /// The most changed functions `SyntacticScopeCache` lists between two `take_changed_functions`.
 const MAX_CHANGED_FUNCTIONS: usize = 1 << 18;
 
+/// Rust-only (performance divergence): grows a dense per-node column with ~1.25x geometric
+/// headroom using `reserve_exact` instead of `Vec`'s 2x doubling, bounding peak RSS slack across
+/// the cache's node-indexed columns (`stamps`, `declaration_stamps`, `flag_stamps`, `by_root`).
+#[inline]
+fn grow_column_compact<T: Clone>(col: &mut Vec<T>, needed: usize, fill: T) {
+    if needed > col.capacity() {
+        let target = if col.capacity() == 0 {
+            (needed + (needed >> 3)).max(4096)
+        } else {
+            (needed + (needed >> 2)).max(needed + 4096)
+        };
+        col.reserve_exact(target - col.len());
+    }
+    col.resize(needed, fill);
+}
+
 /// Rust-only (performance divergence): paired change-scope (`shallow`) and full-subtree (`deep`)
 /// stamps for one node stored adjacent in one 8-byte slot so `record_changes` updates both with a
 /// single cache-line access instead of scattering writes across two separate arena-sized vectors.
@@ -532,6 +557,16 @@ const MAX_CHANGED_FUNCTIONS: usize = 1 << 18;
 struct NodeStamp {
     shallow: u32,
     deep: u32,
+}
+
+/// Rust-only (performance divergence): compact 4-byte paired flag stamp (`shallow` + `deep` `u16`
+/// rounds within `flag_epoch`), cutting `flag_stamps` memory in half while preserving O(1) deep
+/// flag-change checks. Wraparound at `u16::MAX` clears `flag_stamps` and increments `flag_epoch`
+/// and `resets`.
+#[derive(Clone, Copy, Default)]
+struct NodeFlagStamp {
+    shallow: u16,
+    deep: u16,
 }
 
 /// The scopes kept for reuse.
@@ -548,12 +583,16 @@ pub(crate) struct SyntacticScopeCache {
     /// Rust-only (performance divergence): per scope root, the last round of `record_changes` that
     /// found a change a scan of it can see (`stamp_declaration_change`).
     declaration_stamps: Vec<u32>,
-    /// Rust-only (performance divergence): per node, the last round of `record_changes` that found
-    /// an in-place change to `JSDOC_INFO`, `SIDE_EFFECT_FLAGS`, `IS_CONSTANT_NAME`, or
-    /// `CONSTANT_VAR_FLAGS` in its change scope (`shallow`) and full subtree (`deep`).
-    flag_stamps: Vec<NodeStamp>,
-    /// The number of `record_changes` rounds that found flag-changed nodes.
+    /// Rust-only (performance divergence): per node, the last round of `record_changes` (within
+    /// `flag_epoch`) that found an in-place change to `JSDOC_INFO`, `SIDE_EFFECT_FLAGS`,
+    /// `IS_CONSTANT_NAME`, or `CONSTANT_VAR_FLAGS` in its change scope (`shallow`) and full
+    /// subtree (`deep`).
+    flag_stamps: Vec<NodeFlagStamp>,
+    /// The number of `record_changes` rounds that found flag-changed nodes within `flag_epoch`.
     flag_round: u32,
+    /// Epoch counter incremented whenever `flag_stamps` is cleared (non-continuous log or `u16`
+    /// wraparound), packed into the high 16 bits of `DeepFunctionStamp::flags` and flag tuples.
+    flag_epoch: u32,
     /// Rust-only (performance divergence): how often `record_changes` dropped the kept analyses
     /// for a change log that was not continuous (`change_rounds`).
     resets: u32,
@@ -625,6 +664,8 @@ impl SyntacticScopeCache {
             cache.stamps.clear();
             cache.declaration_stamps.clear();
             cache.flag_stamps.clear();
+            cache.flag_epoch = cache.flag_epoch.wrapping_add(1);
+            cache.flag_round = 0;
             cache.root_log.clear_at(cache.round, cache.flag_round);
             cache.changed_functions = None;
             changed_flags.clear();
@@ -645,11 +686,11 @@ impl SyntacticScopeCache {
             let needed = ast.node_count() as usize;
             let cache = &mut compiler.syntactic_scope_cache;
             if cache.stamps.len() < needed {
-                ast.grow_node_column(&mut cache.stamps, needed - 1, NodeStamp::default());
+                grow_column_compact(&mut cache.stamps, needed, NodeStamp::default());
             }
             let decl_enabled = *DECLARATION_STAMPS;
             if decl_enabled && cache.declaration_stamps.len() < needed {
-                ast.grow_node_column(&mut cache.declaration_stamps, needed - 1, 0);
+                grow_column_compact(&mut cache.declaration_stamps, needed, 0);
             }
             cache.round += 1;
             let round = cache.round;
@@ -662,74 +703,133 @@ impl SyntacticScopeCache {
                     continue;
                 }
                 prev = Some(n);
+                // Rust-only (performance divergence): fuse the change-scope stamp walk and the
+                // declaration-visibility stamp walk (`stamp_declaration_change_with_token`) into a
+                // single parent traversal so each changed node and ancestor reads `get_parent` and
+                // `get_token` only once.
                 let first_token = n.get_token(ast);
-                let mut node = Some(n);
-                let mut is_first = true;
-                while let Some(current) = node {
-                    let slot = &mut stamps[current.arena_index()];
-                    if slot.shallow == round {
-                        break;
-                    }
-                    slot.shallow = round;
-                    slot.deep = round;
-                    let token = if is_first {
-                        is_first = false;
-                        first_token
-                    } else {
-                        current.get_token(ast)
-                    };
-                    if token == Token::FUNCTION {
-                        if let Some(functions) = &mut cache.changed_functions {
-                            functions.push(current);
-                        }
-                        if log_active {
-                            cache.root_log.structural.push(round, current);
-                        }
-                        let mut anc = current.get_parent(ast);
-                        while let Some(a) = anc {
-                            let aslot = &mut stamps[a.arena_index()];
-                            if aslot.deep == round {
-                                break;
+                let first_cls = if decl_enabled {
+                    decl_token_class(first_token)
+                } else {
+                    0
+                };
+                let mut current = n;
+                let mut token = first_token;
+                let mut cls = first_cls;
+                let mut stamp_live = true;
+                let mut decl_live = first_cls != 0;
+                let mut decl_from_name = (first_cls & DC_NAME) != 0;
+                loop {
+                    if stamp_live {
+                        let slot = &mut stamps[current.arena_index()];
+                        if slot.shallow == round {
+                            stamp_live = false;
+                        } else {
+                            slot.shallow = round;
+                            slot.deep = round;
+                            if token == Token::FUNCTION {
+                                if let Some(functions) = &mut cache.changed_functions {
+                                    functions.push(current);
+                                }
+                                if log_active {
+                                    cache.root_log.structural.push(round, current);
+                                }
+                                let mut anc = current.get_parent(ast);
+                                while let Some(a) = anc {
+                                    let aslot = &mut stamps[a.arena_index()];
+                                    if aslot.deep == round {
+                                        break;
+                                    }
+                                    aslot.deep = round;
+                                    anc = a.get_parent(ast);
+                                }
+                                stamp_live = false;
+                            } else if token == Token::SCRIPT {
+                                if log_active {
+                                    cache.root_log.structural.push(round, current);
+                                }
+                                let mut anc = current.get_parent(ast);
+                                while let Some(a) = anc {
+                                    let aslot = &mut stamps[a.arena_index()];
+                                    if aslot.deep == round {
+                                        break;
+                                    }
+                                    aslot.deep = round;
+                                    anc = a.get_parent(ast);
+                                }
+                                stamp_live = false;
                             }
-                            aslot.deep = round;
-                            anc = a.get_parent(ast);
                         }
-                        break;
                     }
-                    if token == Token::SCRIPT {
-                        if log_active {
-                            cache.root_log.structural.push(round, current);
-                        }
-                        let mut anc = current.get_parent(ast);
-                        while let Some(a) = anc {
-                            let aslot = &mut stamps[a.arena_index()];
-                            if aslot.deep == round {
-                                break;
+                    if decl_live && !decl_from_name && (cls & DC_SCOPE_ROOT) != 0 {
+                        let dslot = &mut decl_stamps[current.arena_index()];
+                        if *dslot == round {
+                            decl_live = false;
+                        } else {
+                            *dslot = round;
+                            if token == Token::FUNCTION {
+                                if let Some(body) = current.get_last_child(ast) {
+                                    decl_stamps[body.arena_index()] = round;
+                                }
+                                decl_live = false;
                             }
-                            aslot.deep = round;
-                            anc = a.get_parent(ast);
                         }
+                    }
+                    let need_parent_for_log = stamp_live && log_active;
+                    if !stamp_live && !decl_live {
                         break;
                     }
                     let parent = current.get_parent(ast);
-                    if log_active && (token == Token::ROOT || parent.is_none()) {
+                    if need_parent_for_log && (token == Token::ROOT || parent.is_none()) {
                         cache.root_log.structural.push(round, current);
                     }
-                    node = parent;
-                }
-                if decl_enabled {
-                    let cls = decl_token_class(first_token);
-                    if cls != 0 {
-                        stamp_declaration_change_with_token(ast, n, first_token, cls, |root| {
-                            let slot = &mut decl_stamps[root.arena_index()];
-                            if *slot == round {
+                    let Some(parent) = parent else {
+                        break;
+                    };
+                    let parent_token = parent.get_token(ast);
+                    if decl_live {
+                        let pcls = decl_token_class(parent_token);
+                        let reads = if decl_from_name {
+                            decl_from_name = false;
+                            if pcls == 0 {
                                 false
-                            } else {
-                                *slot = round;
+                            } else if (pcls & DC_DECL_LIST) != 0 {
                                 true
+                            } else if parent_token == Token::CATCH {
+                                parent.get_first_child(ast) == Some(current)
+                            } else if (pcls & DC_STMT_LIST) != 0 {
+                                false
+                            } else if (pcls & DC_READS_FIRST) != 0 {
+                                parent.get_first_child(ast) == Some(current)
+                            } else if (pcls & DC_READS_LAST) != 0 {
+                                parent.get_last_child(ast) == Some(current)
+                            } else if parent_token == Token::FUNCTION {
+                                parent.get_last_child(ast) != Some(current)
+                            } else {
+                                false
                             }
-                        });
+                        } else if (pcls & (DC_STMT_LIST | DC_DECL_LIST)) != 0 {
+                            true
+                        } else if (pcls & DC_READS_FIRST) != 0 {
+                            parent.get_first_child(ast) == Some(current)
+                        } else if (pcls & DC_READS_LAST) != 0 {
+                            parent.get_last_child(ast) == Some(current)
+                        } else if parent_token == Token::FUNCTION {
+                            parent.get_last_child(ast) != Some(current)
+                        } else {
+                            false
+                        };
+                        if reads {
+                            cls = pcls;
+                        } else {
+                            decl_live = false;
+                        }
                     }
+                    if !stamp_live && !decl_live {
+                        break;
+                    }
+                    current = parent;
+                    token = parent_token;
                 }
             }
             if cache
@@ -745,11 +845,19 @@ impl SyntacticScopeCache {
             let ast = &compiler.ast;
             let needed = ast.node_count() as usize;
             let cache = &mut compiler.syntactic_scope_cache;
+            if cache.flag_round == u16::MAX as u32 {
+                cache.flag_epoch = cache.flag_epoch.wrapping_add(1);
+                cache.flag_round = 0;
+                cache.flag_stamps.clear();
+                cache.root_log.flags.clear_at(0);
+                cache.resets += 1;
+            }
             if cache.flag_stamps.len() < needed {
-                ast.grow_node_column(&mut cache.flag_stamps, needed - 1, NodeStamp::default());
+                grow_column_compact(&mut cache.flag_stamps, needed, NodeFlagStamp::default());
             }
             cache.flag_round += 1;
-            let round = cache.flag_round;
+            let round = cache.flag_round as u16;
+            let round32 = cache.flag_round;
             let log_active = cache.root_log.active;
             let flag_stamps = cache.flag_stamps.as_mut_slice();
             let mut prev = None;
@@ -769,7 +877,7 @@ impl SyntacticScopeCache {
                     let token = current.get_token(ast);
                     if token == Token::FUNCTION || token == Token::SCRIPT {
                         if log_active {
-                            cache.root_log.flags.push(round, current);
+                            cache.root_log.flags.push(round32, current);
                         }
                         let mut anc = current.get_parent(ast);
                         while let Some(a) = anc {
@@ -784,7 +892,7 @@ impl SyntacticScopeCache {
                     }
                     let parent = current.get_parent(ast);
                     if log_active && (token == Token::ROOT || parent.is_none()) {
-                        cache.root_log.flags.push(round, current);
+                        cache.root_log.flags.push(round32, current);
                     }
                     node = parent;
                 }
@@ -873,7 +981,7 @@ impl SyntacticScopeCache {
         let idx = n.arena_index();
         cache.resets == clock.2
             && cache.stamps.get(idx).map_or(0, |s| s.shallow) <= clock.0
-            && cache.flag_stamps.get(idx).map_or(0, |s| s.shallow) <= clock.1
+            && u32::from(cache.flag_stamps.get(idx).map_or(0, |s| s.shallow)) <= clock.1
     }
 
     /// Reads the recorded stamp of `root` after `subtree_stamp` has already drained pending
@@ -900,7 +1008,8 @@ impl SyntacticScopeCache {
         let idx = root.arena_index();
         (
             cache.stamps.get(idx).map_or(0, |s| s.shallow),
-            cache.flag_stamps.get(idx).map_or(0, |s| s.shallow),
+            (cache.flag_epoch << 16)
+                | u32::from(cache.flag_stamps.get(idx).map_or(0, |s| s.shallow)),
         )
     }
 
@@ -943,7 +1052,8 @@ impl SyntacticScopeCache {
         let idx = root.arena_index();
         DeepFunctionStamp {
             structural: self.stamps.get(idx).map_or(0, |s| s.deep),
-            flags: self.flag_stamps.get(idx).map_or(0, |s| s.deep),
+            flags: (self.flag_epoch << 16)
+                | u32::from(self.flag_stamps.get(idx).map_or(0, |s| s.deep)),
         }
     }
 
@@ -965,7 +1075,7 @@ impl SyntacticScopeCache {
         let idx = root.arena_index();
         (
             self.stamps.get(idx).map_or(0, |s| s.shallow),
-            self.flag_stamps.get(idx).map_or(0, |s| s.shallow),
+            (self.flag_epoch << 16) | u32::from(self.flag_stamps.get(idx).map_or(0, |s| s.shallow)),
         )
     }
 
@@ -1023,10 +1133,10 @@ impl SyntacticScopeCache {
             return None;
         }
         let cache = &compiler.syntactic_scope_cache;
-        let (stamps, round, now_round, stream) = if flags {
-            (&cache.flag_stamps, rounds.1, now.1, &cache.root_log.flags)
+        let (round, now_round, stream) = if flags {
+            (rounds.1, now.1, &cache.root_log.flags)
         } else {
-            (&cache.stamps, rounds.0, now.0, &cache.root_log.structural)
+            (rounds.0, now.0, &cache.root_log.structural)
         };
         if now_round == round {
             return Some(Vec::new());
@@ -1040,26 +1150,51 @@ impl SyntacticScopeCache {
         let ast = &compiler.ast;
         // Most of the arena is unchanged: blocks without a later stamp are passed over at once.
         const BLOCK: usize = 64;
-        for (block, chunk) in stamps.chunks(BLOCK).enumerate() {
-            if chunk
-                .iter()
-                .map(|s| s.shallow)
-                .max()
-                .is_some_and(|stamp| stamp > round)
-            {
-                nodes.extend(
-                    chunk
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, s)| s.shallow > round)
-                        .map(|(i, _)| NodeId::from_arena_index(block * BLOCK + i))
-                        .filter(|n| {
-                            n.is_script(ast)
-                                || n.is_function(ast)
-                                || n.is_root(ast)
-                                || n.get_parent(ast).is_none()
-                        }),
-                );
+        if flags {
+            for (block, chunk) in cache.flag_stamps.chunks(BLOCK).enumerate() {
+                if chunk
+                    .iter()
+                    .map(|s| u32::from(s.shallow))
+                    .max()
+                    .is_some_and(|stamp| stamp > round)
+                {
+                    nodes.extend(
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, s)| u32::from(s.shallow) > round)
+                            .map(|(i, _)| NodeId::from_arena_index(block * BLOCK + i))
+                            .filter(|n| {
+                                n.is_script(ast)
+                                    || n.is_function(ast)
+                                    || n.is_root(ast)
+                                    || n.get_parent(ast).is_none()
+                            }),
+                    );
+                }
+            }
+        } else {
+            for (block, chunk) in cache.stamps.chunks(BLOCK).enumerate() {
+                if chunk
+                    .iter()
+                    .map(|s| s.shallow)
+                    .max()
+                    .is_some_and(|stamp| stamp > round)
+                {
+                    nodes.extend(
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, s)| s.shallow > round)
+                            .map(|(i, _)| NodeId::from_arena_index(block * BLOCK + i))
+                            .filter(|n| {
+                                n.is_script(ast)
+                                    || n.is_function(ast)
+                                    || n.is_root(ast)
+                                    || n.get_parent(ast).is_none()
+                            }),
+                    );
+                }
             }
         }
         Some(nodes)
@@ -1072,9 +1207,16 @@ impl SyntacticScopeCache {
         compiler.syntactic_scope_cache.round + 1
     }
 
+    /// Rust-only (performance divergence): `scan_round` when `ScopeContext::of` has already
+    /// drained AST changes with no intervening mutations.
+    #[inline]
+    pub(crate) fn scan_round_recorded(compiler: &AbstractCompiler) -> u32 {
+        compiler.syntactic_scope_cache.round + 1
+    }
+
     /// A kept scope for `root` that may be handed out with parent `parent`, moved to that parent
     /// if needed; when `without_redeclarations`, only one whose scan called no redeclaration
-    /// handler.
+    /// handler. Caller (`ScopeContext::of`) has already called `record_changes`.
     pub(crate) fn reuse(
         compiler: &mut AbstractCompiler,
         root: NodeId,
@@ -1082,7 +1224,6 @@ impl SyntacticScopeCache {
         context: &ScopeContext,
         without_redeclarations: bool,
     ) -> Option<ScopeId> {
-        Self::record_changes(compiler);
         let cache = &compiler.syntactic_scope_cache;
         let slot = *cache.by_root.get(root.arena_index())?;
         let scope = ScopeId(NonZeroU32::new(slot)?);
@@ -1148,7 +1289,10 @@ impl SyntacticScopeCache {
     }
 
     /// Keeps `scope`, just scanned from `root` in `scan_round` `scanned_at`, for reuse;
-    /// `redeclared`: whether the scan called the redeclaration handler.
+    /// `redeclared`: whether the scan called the redeclaration handler; `fn_decls`: `(name_node,
+    /// name)` pairs for any `Token::FUNCTION`-parented vars declared directly in `scope` by the
+    /// scanner (empty for global scopes, which track `declares_functions` via `declares_fn`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn keep(
         compiler: &mut AbstractCompiler,
         root: NodeId,
@@ -1157,15 +1301,12 @@ impl SyntacticScopeCache {
         context: ScopeContext,
         redeclared: bool,
         script_lists: Vec<Option<Arc<[ScriptDeclaration]>>>,
+        fn_decls: Vec<(NodeId, JsString)>,
+        declares_fn: bool,
     ) {
         let is_global_root = context.scripts.is_some();
-        let fn_decls = if is_global_root {
-            Vec::new()
-        } else {
-            scope.declared_function_names(compiler)
-        };
         let declares_functions = if is_global_root {
-            scope.declares_functions(compiler)
+            declares_fn
         } else {
             !fn_decls.is_empty()
         };
@@ -1183,7 +1324,7 @@ impl SyntacticScopeCache {
         let cache = &mut compiler.syntactic_scope_cache;
         let index = root.arena_index();
         if cache.by_root.len() <= index {
-            compiler.ast.grow_node_column(&mut cache.by_root, index, 0);
+            grow_column_compact(&mut cache.by_root, index + 1, 0);
         }
         let previous = std::mem::replace(
             &mut cache.by_root[index],

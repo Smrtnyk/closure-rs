@@ -46,7 +46,7 @@ use crate::scope_creator::ScopeCreator;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
 use crate::var::VarId;
 use closure_rhino::check_state;
-use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -180,6 +180,10 @@ pub struct CollectorCallback<'a, B: Behavior> {
     /// names in the global scope so skipped top-level functions can check for pending hoisted
     /// jumps in O(1) per name (or zero cost when empty).
     hoisted_global_fn_names: Option<IndexSet<JsString>>,
+    /// Rust-only (performance divergence): top-level statements (and global functions) already
+    /// pre-verified to reference no non-deferrable global hoisted function, skipping per-node
+    /// AST walks in `try_skip_top_level_statement` and `try_skip_global_function_if_no_pending_hoist`.
+    prechecked_clean_stmts: Option<LookupSet<NodeId>>,
 
     /// Rust-only (performance divergence): pending hoisted functions found deferrable
     /// (`pending_hoisted_deferrable`) in this traversal.
@@ -227,6 +231,15 @@ pub struct CollectorCallback<'a, B: Behavior> {
     kept_blocks_scratch: Vec<Option<Rc<BasicBlock>>>,
     kept_bindings_scratch: Vec<KeptBinding>,
     screened_vars_scratch: Vec<VarId>,
+    /// Rust-only (performance divergence): lazy 512-slot L1-resident direct-mapped cache of
+    /// per-`VarId` metadata (acceptance, hoisted-function identity, scope depth) for
+    /// `try_skip_clean_subtree`, avoiding repeated `var_data`/`is_exported`/`get_parent_node`
+    /// lookups with zero hashing and zero string cloning.
+    kept_var_meta: Vec<KeptVarMeta>,
+    /// Rust-only (performance divergence): delegated function already checked by
+    /// `try_skip_clean_subtree` in `replay_scoped_body_sites` that returned `false`, so
+    /// `should_traverse` does not probe `CleanSubtreeCache` and `leaf_screen` a second time.
+    skip_clean_subtree_once: Option<NodeId>,
     /// Rust-only (performance divergence): worker-precomputed `leaf_screen` outcomes for this run.
     prescreened_leaves: LookupMap<NodeId, Option<leaf_screen::PreScreenedLeaf>>,
     /// Rust-only (performance divergence): worker-precomputed `InferConsts` leaf outcomes.
@@ -279,6 +292,21 @@ struct BodyBinding {
     lvalues_only: bool,
     /// When true, references to this variable must be noted in visible clean subtree frames.
     needs_note: bool,
+    /// When true, this variable resolved to a hoisted function not yet collected at first sight.
+    may_jump: bool,
+}
+
+const KEPT_VAR_META_SLOTS: usize = 512;
+
+/// Rust-only (performance divergence): compact 16-byte direct-mapped per-`VarId` metadata cache
+/// entry for `try_skip_clean_subtree`.
+#[derive(Clone, Copy, Default)]
+struct KeptVarMeta {
+    var: Option<VarId>,
+    hoisted_fn: Option<NodeId>,
+    var_depth: i32,
+    lookup_gen: u16,
+    accepted: bool,
 }
 
 /// Rust-only (performance divergence): a free spelling of a kept clean function where it is skipped:
@@ -296,6 +324,9 @@ pub struct ScopeExitReport {
     /// The depth of the least deep scope declaring a variable that the scope exit looked up by
     /// name, 0 when a name resolved to no variable.
     pub read_depth: Option<i32>,
+    /// Rust-only (performance divergence): whether the scope exit consulted side-effect flags
+    /// (`canMoveModerately`), saw `@noinline`, or could not summarize its checked declarations.
+    pub flag_sensitive: bool,
 }
 
 /// Rust-only: whether the traversal leaves out the original statements of the bundled externs
@@ -438,6 +469,7 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 infer_slot_to_local: Vec::new(),
                 infer_block_stack: Vec::new(),
                 hoisted_global_fn_names: None,
+                prechecked_clean_stmts: None,
                 deferrable_hoisted: IndexSet::default(),
                 last_skip_deferred: Vec::new(),
                 verify_regions: Vec::new(),
@@ -457,6 +489,8 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
                 kept_blocks_scratch: Vec::new(),
                 kept_bindings_scratch: Vec::new(),
                 screened_vars_scratch: Vec::new(),
+                kept_var_meta: Vec::new(),
+                skip_clean_subtree_once: None,
                 prescreened_leaves: LookupMap::default(),
                 precomputed_infer_leaves: LookupMap::default(),
                 infer_leaves_precomputed: false,
@@ -473,6 +507,7 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
     fn precompute_for_root(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
         let cb = &mut self.callback;
         let should_precompute = *REUSE_REFERENCE_SITES
+            && cb.behavior.should_precompute_sites()
             && (cb.reuse_sites
                 || cb.behavior.can_reuse_function_reference_sites()
                 || cb.behavior.use_inline_vars_clean_cache()
@@ -578,6 +613,20 @@ impl<'a, B: Behavior> ReferenceCollector<'a, B> {
     /// hoisted functions declared inside it are kept.
     pub(crate) fn order_free_global_functions(&mut self) {
         self.callback.order_free_global_functions = true;
+    }
+
+    /// Rust-only (performance divergence): restricts global hoisted-function jump checks in
+    /// `try_skip_top_level_statement`, `try_skip_global_function_if_no_pending_hoist`, and
+    /// `pending_hoisted_deferrable` to `names` (the global hoisted functions that can transitively
+    /// reach a non-skippable global hoisted function) and optionally provides the set of
+    /// top-level statements/functions already proven not to reference any name in `names`.
+    pub(crate) fn set_non_deferrable_global_hoisted(
+        &mut self,
+        names: IndexSet<JsString>,
+        prechecked_clean_stmts: Option<LookupSet<NodeId>>,
+    ) {
+        self.callback.hoisted_global_fn_names = Some(names);
+        self.callback.prechecked_clean_stmts = prechecked_clean_stmts;
     }
 
     /// Rust-only: the behavior, for a caller that wants it back after `process`.
@@ -1101,9 +1150,10 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             if var.is_none() && !body.declares_in_nested_scopes && !body.has_delegates {
                 self.note_unresolved(name);
             }
-            if self.collect_hoisted_functions_in_reference_order
-                && var.is_some_and(|v| self.pending_hoisted_function(t.get_compiler(), v).is_some())
-            {
+            let may_jump = self.collect_hoisted_functions_in_reference_order
+                && var
+                    .is_some_and(|v| self.pending_hoisted_function(t.get_compiler(), v).is_some());
+            if may_jump {
                 if !*REPLAY_JUMPS || !self.behavior.scope_exits_change_only_their_scopes() {
                     return false;
                 }
@@ -1120,6 +1170,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 index: None,
                 lvalues_only: false,
                 needs_note,
+                may_jump,
             });
         }
         if body.declares_in_nested_scopes || body.has_delegates {
@@ -1294,8 +1345,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         }) {
                             let mut sat_handled = false;
                             if can_read_skip
-                                && (!jumps
-                                    || self.pending_hoisted_function(t.get_compiler(), v).is_none())
+                                && !b.may_jump
                                 && v.get_scope(t.get_compiler()).get_depth(t.get_compiler())
                                     < body_scope_depth
                             {
@@ -1355,23 +1405,29 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         self.note_reference(t.get_compiler(), var, name, &block);
                     }
                     if jumps
+                        && b.may_jump
                         && let Some(var) = b.var
-                        && self
+                    {
+                        if self
                             .pending_hoisted_function(t.get_compiler(), var)
                             .is_some()
-                    {
-                        t.position_at_node(name);
-                        let ref_scope =
-                            Self::resolve_scoped_replay_scope(t, &mut self.scoped_replay_scopes);
-                        let bindings = std::mem::take(&mut self.body_bindings);
-                        let seen = std::mem::take(&mut self.body_names_seen);
-                        let blocks = std::mem::take(&mut self.replay_block_stack);
-                        let scopes = std::mem::take(&mut self.scoped_replay_scopes);
-                        self.maybe_jump_to_hoisted_function(var, t, ref_scope);
-                        self.body_bindings = bindings;
-                        self.body_names_seen = seen;
-                        self.replay_block_stack = blocks;
-                        self.scoped_replay_scopes = scopes;
+                        {
+                            t.position_at_node(name);
+                            let ref_scope = Self::resolve_scoped_replay_scope(
+                                t,
+                                &mut self.scoped_replay_scopes,
+                            );
+                            let bindings = std::mem::take(&mut self.body_bindings);
+                            let seen = std::mem::take(&mut self.body_names_seen);
+                            let blocks = std::mem::take(&mut self.replay_block_stack);
+                            let scopes = std::mem::take(&mut self.scoped_replay_scopes);
+                            self.maybe_jump_to_hoisted_function(var, t, ref_scope);
+                            self.body_bindings = bindings;
+                            self.body_names_seen = seen;
+                            self.replay_block_stack = blocks;
+                            self.scoped_replay_scopes = scopes;
+                        }
+                        self.body_bindings[slot].may_jump = false;
                     }
                 }
                 SiteKind::EnterBlock(n) => self.replay_block_stack.push((n, None)),
@@ -1397,6 +1453,9 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     t.push_scope_root_quietly(n);
                     self.scoped_replay_scopes
                         .push(ScopedReplayFrame::Pushed(None));
+                    if self.behavior.needs_enter_scope() {
+                        self.behavior.after_enter_scope(t);
+                    }
                 }
                 SiteKind::ExitEmptyScope => {
                     if matches!(
@@ -1428,19 +1487,94 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         self.scoped_replay_scopes.last(),
                         Some(ScopedReplayFrame::Pushed(_))
                     ));
-                    let parent = n.get_parent(t).expect("a delegated node has a parent");
-                    let depth = self.block_stack.len();
-                    if !self.replay_block_stack.is_empty() {
-                        Self::materialize_replay_block(
-                            t,
-                            &self.block_stack,
-                            &mut self.replay_block_stack,
-                        );
-                        for (_, block) in &self.replay_block_stack {
-                            self.block_stack
-                                .push_back(block.clone().expect("materialized block"));
+                    // Rust-only (performance divergence): fast-skip a delegated `FUNCTION` that
+                    // `can_skip_entire_function_subtree`, `try_skip_clean_subtree`, or
+                    // `try_skip_function_with_no_needed_names` accepts without saving/restoring
+                    // replay buffers or invoking `NodeTraversal::handle_function`.
+                    let mut materialized_for_delegate = None;
+                    if n.is_function(t) && self.narrow_scope.is_none() {
+                        let parent_node = n.get_parent(t);
+                        let is_hoisted_decl = self.collect_hoisted_functions_in_reference_order
+                            && parent_node.is_none_or(|p| {
+                                matches!(
+                                    p.get_token(t),
+                                    Token::BLOCK
+                                        | Token::SCRIPT
+                                        | Token::MODULE_BODY
+                                        | Token::EXPORT
+                                )
+                            })
+                            && NodeUtil::is_hoisted_function_declaration(t, n);
+                        if is_hoisted_decl && self.collected_hoisted_functions.contains(&n) {
+                            continue;
+                        }
+                        if self.subtree_cache.is_none()
+                            && !self.behavior.use_inline_vars_clean_cache()
+                            && !self.behavior.infer_consts_leaf_fast_path()
+                            && self.behavior.vrc_leaf_fast_path().is_none()
+                            && !self.behavior.is_verifying_skip()
+                        {
+                            if self.behavior.can_skip_entire_function_subtree(n) {
+                                if is_hoisted_decl && self.collected_hoisted_functions.insert(n) {
+                                    self.behavior.on_hoisted_function_collected(n);
+                                }
+                                self.note_unrecorded_skip();
+                                continue;
+                            }
+                            if !is_hoisted_decl
+                                && self.replay_block_stack.is_empty()
+                                && self.behavior.can_skip_function_with_no_needed_names(t, n)
+                                && self.try_skip_function_with_no_needed_names(t, n, parent_node)
+                            {
+                                self.note_unrecorded_skip();
+                                continue;
+                            }
+                        } else if !is_hoisted_decl
+                            && let Some(cache) = self.subtree_cache
+                            && *clean_subtree::MODE != clean_subtree::Mode::Verify
+                            && !self.behavior.use_inline_vars_clean_cache()
+                            && !self.behavior.infer_consts_leaf_fast_path()
+                            && self.behavior.vrc_leaf_fast_path().is_none()
+                        {
+                            let depth = self.block_stack.len();
+                            if !self.replay_block_stack.is_empty() {
+                                Self::materialize_replay_block(
+                                    t,
+                                    &self.block_stack,
+                                    &mut self.replay_block_stack,
+                                );
+                                for (_, block) in &self.replay_block_stack {
+                                    self.block_stack
+                                        .push_back(block.clone().expect("materialized block"));
+                                }
+                            }
+                            if self.try_skip_clean_subtree(t, n, parent_node, cache) {
+                                self.block_stack.truncate(depth);
+                                continue;
+                            }
+                            materialized_for_delegate = Some(depth);
+                            self.skip_clean_subtree_once = Some(n);
                         }
                     }
+                    let parent = n.get_parent(t).expect("a delegated node has a parent");
+                    let depth = match materialized_for_delegate {
+                        Some(d) => d,
+                        None => {
+                            let d = self.block_stack.len();
+                            if !self.replay_block_stack.is_empty() {
+                                Self::materialize_replay_block(
+                                    t,
+                                    &self.block_stack,
+                                    &mut self.replay_block_stack,
+                                );
+                                for (_, block) in &self.replay_block_stack {
+                                    self.block_stack
+                                        .push_back(block.clone().expect("materialized block"));
+                                }
+                            }
+                            d
+                        }
+                    };
                     let bindings = std::mem::take(&mut self.body_bindings);
                     let seen = std::mem::take(&mut self.body_names_seen);
                     let blocks = std::mem::take(&mut self.replay_block_stack);
@@ -1560,13 +1694,19 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             entry.or_default();
                         }
                     }
-                    let ref_scope = if self.replay_scope_stack.is_empty() {
-                        root_scope
-                    } else {
-                        Self::materialize_replay_scope(t, root_scope, &mut self.replay_scope_stack)
-                    };
                     let b = self.body_bindings[slot];
+                    let mut ref_scope = None;
                     if let Some(index) = b.index {
+                        let scope = if self.replay_scope_stack.is_empty() {
+                            root_scope
+                        } else {
+                            Self::materialize_replay_scope(
+                                t,
+                                root_scope,
+                                &mut self.replay_scope_stack,
+                            )
+                        };
+                        ref_scope = Some(scope);
                         let block = Self::materialize_replay_block(
                             t,
                             &self.block_stack,
@@ -1576,7 +1716,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             self.note_reference(t.get_compiler(), var, name, &block);
                         }
                         let references = Rc::make_mut(&mut self.reference_map[index]);
-                        references.add(Reference::in_scope(name, t, block, ref_scope));
+                        references.add(Reference::in_scope(name, t, block, scope));
                         if observe {
                             let reference = references.references.last().expect("just added");
                             self.behavior.after_replayed_reference(t, reference);
@@ -1589,19 +1729,33 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         );
                         self.note_reference(t.get_compiler(), var, name, &block);
                     }
-                    if self
-                        .pending_hoisted_function(t.get_compiler(), var)
-                        .is_some()
-                    {
-                        let bindings = std::mem::take(&mut self.body_bindings);
-                        let seen = std::mem::take(&mut self.body_names_seen);
-                        let scopes = std::mem::take(&mut self.replay_scope_stack);
-                        let blocks = std::mem::take(&mut self.replay_block_stack);
-                        self.maybe_jump_to_hoisted_function(var, t, ref_scope);
-                        self.body_bindings = bindings;
-                        self.body_names_seen = seen;
-                        self.replay_scope_stack = scopes;
-                        self.replay_block_stack = blocks;
+                    if b.may_jump {
+                        if self
+                            .pending_hoisted_function(t.get_compiler(), var)
+                            .is_some()
+                        {
+                            let scope = ref_scope.unwrap_or_else(|| {
+                                if self.replay_scope_stack.is_empty() {
+                                    root_scope
+                                } else {
+                                    Self::materialize_replay_scope(
+                                        t,
+                                        root_scope,
+                                        &mut self.replay_scope_stack,
+                                    )
+                                }
+                            });
+                            let bindings = std::mem::take(&mut self.body_bindings);
+                            let seen = std::mem::take(&mut self.body_names_seen);
+                            let scopes = std::mem::take(&mut self.replay_scope_stack);
+                            let blocks = std::mem::take(&mut self.replay_block_stack);
+                            self.maybe_jump_to_hoisted_function(var, t, scope);
+                            self.body_bindings = bindings;
+                            self.body_names_seen = seen;
+                            self.replay_scope_stack = scopes;
+                            self.replay_block_stack = blocks;
+                        }
+                        self.body_bindings[slot].may_jump = false;
                     }
                 }
                 SiteKind::EnterBlock(n) => self.replay_block_stack.push((n, None)),
@@ -1701,23 +1855,24 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     })
                 });
                 any_needs_note |= needs_note;
-                jump_bindings.push(BodyBinding {
-                    var,
-                    index: None,
-                    lvalues_only: false,
-                    needs_note,
-                });
-                if self.collect_hoisted_functions_in_reference_order
+                let may_jump = self.collect_hoisted_functions_in_reference_order
                     && var.is_some_and(|v| {
                         self.pending_hoisted_function(t.get_compiler(), v).is_some()
-                    })
-                {
+                    });
+                if may_jump {
                     if !*REPLAY_JUMPS || !self.behavior.scope_exits_change_only_their_scopes() {
                         self.body_bindings = jump_bindings;
                         return false;
                     }
                     pending_jump = true;
                 }
+                jump_bindings.push(BodyBinding {
+                    var,
+                    index: None,
+                    lvalues_only: false,
+                    needs_note,
+                    may_jump,
+                });
                 if let Some(v) = var
                     && (self.var_filter)(t.get_compiler(), v)
                     && self.behavior.needs_variable(t.get_compiler(), v)
@@ -2081,6 +2236,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         index: Some(idx),
                         lvalues_only: true,
                         needs_note: false,
+                        may_jump: false,
                     };
                 } else {
                     let entry = self.reference_map.entry(v);
@@ -2089,6 +2245,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         index: Some(entry.index()),
                         lvalues_only: false,
                         needs_note: false,
+                        may_jump: false,
                     };
                     entry.or_default();
                 }
@@ -2590,6 +2747,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             index: Some(idx),
                             lvalues_only: false,
                             needs_note: false,
+                            may_jump: false,
                         };
                         self.body_names_seen[slot as usize] = true;
                     } else {
@@ -2599,6 +2757,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                             index: Some(entry.index()),
                             lvalues_only: false,
                             needs_note: false,
+                            may_jump: false,
                         };
                         entry.or_default();
                     }
@@ -2661,6 +2820,13 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         if !self.collect_hoisted_functions_in_reference_order || self.order_free_global_functions {
             return true;
         }
+        if self
+            .prechecked_clean_stmts
+            .as_ref()
+            .is_some_and(|stmts| stmts.contains(&n))
+        {
+            return true;
+        }
         let global = t.get_scope();
         if !global.is_global(t.get_compiler()) {
             return false;
@@ -2719,6 +2885,13 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     ) -> bool {
         self.last_skip_deferred.clear();
         if !self.collect_hoisted_functions_in_reference_order || self.order_free_global_functions {
+            return true;
+        }
+        if self
+            .prechecked_clean_stmts
+            .as_ref()
+            .is_some_and(|stmts| stmts.contains(&fn_node))
+        {
             return true;
         }
         let enclosing_scope = t.get_scope();
@@ -2911,12 +3084,31 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         if !is_fn_decl && !fn_name.get_string_ref(t).is_empty() && self.needs_name(t, fn_name) {
             return false;
         }
-        let Some(body_sites) = FunctionReferenceCache::sites(t.get_compiler(), body) else {
-            return false;
+        // Rust-only (performance divergence): borrow cached `first_names` directly without
+        // cloning `Arc<FunctionBodySites>` when already cached and current.
+        let stamp = SyntacticScopeCache::subtree_stamp(t.get_compiler(), body);
+        let cached_checked = {
+            let compiler = t.get_compiler();
+            compiler
+                .function_reference_sites
+                .cached_leaf_first_names(body, stamp)
+                .map(|first_names| {
+                    let ast = &compiler.ast;
+                    first_names.iter().all(|&name| !self.needs_name(ast, name))
+                })
         };
-        for &name in &body_sites.first_names {
-            if self.needs_name(t, name) {
-                return false;
+        match cached_checked {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                let Some(body_sites) = FunctionReferenceCache::sites(t.get_compiler(), body) else {
+                    return false;
+                };
+                for &name in &body_sites.first_names {
+                    if self.needs_name(t, name) {
+                        return false;
+                    }
+                }
             }
         }
         if is_fn_decl && self.needs_name(t, fn_name) {
@@ -3036,6 +3228,8 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             absent: Vec::new(),
             jumped: false,
             dirty,
+            flag_sensitive: false,
+            checked_decls: Vec::new(),
             verify,
         }));
         if *clean_subtree::DIRTY_FRAME_SKIP_MODE == clean_subtree::Mode::Verify {
@@ -3057,8 +3251,20 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         }
         if report.changed {
             self.mark_dirty_deeper_than(i32::MIN, "changed tree");
-        } else if let Some(depth) = report.read_depth {
-            self.mark_dirty_deeper_than(depth, "outer lookup");
+        } else {
+            if let Some(depth) = report.read_depth {
+                self.mark_dirty_deeper_than(depth, "outer lookup");
+            }
+            if self.has_visible_clean_frame() {
+                if report.flag_sensitive {
+                    clean_subtree::note_flag_sensitive(&mut self.frames);
+                } else {
+                    let decls = self.behavior.scope_exit_checked_decls();
+                    if !decls.is_empty() {
+                        clean_subtree::note_checked_decls(&mut self.frames, decls);
+                    }
+                }
+            }
         }
         let root = t.get_scope_root().expect("a scope root");
         if root.is_function(t)
@@ -3081,6 +3287,45 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         }
     }
 
+    /// Rust-only (performance divergence): looks up or populates direct-mapped metadata for `var`
+    /// (acceptance, hoisted-function identity, and scope depth) with zero hashing or allocation.
+    #[inline]
+    fn lookup_kept_var_meta(
+        &mut self,
+        compiler: &AbstractCompiler,
+        var: VarId,
+        acceptance_invariant: bool,
+    ) -> KeptVarMeta {
+        let lookup_gen = compiler.scope_lookups.generation();
+        if self.kept_var_meta.is_empty() {
+            self.kept_var_meta
+                .resize(KEPT_VAR_META_SLOTS, KeptVarMeta::default());
+        }
+        let slot = var.index() & (KEPT_VAR_META_SLOTS - 1);
+        let entry = self.kept_var_meta[slot];
+        if entry.var == Some(var) && entry.lookup_gen == lookup_gen {
+            return entry;
+        }
+        let hoisted_fn = var.get_parent_node(compiler).filter(|&f| {
+            f.is_function(compiler) && NodeUtil::is_hoisted_function_declaration(compiler, f)
+        });
+        let accepted = if acceptance_invariant {
+            (self.var_filter)(compiler, var) && self.behavior.needs_variable(compiler, var)
+        } else {
+            false
+        };
+        let var_depth = var.get_scope(compiler).get_depth(compiler);
+        let computed = KeptVarMeta {
+            var: Some(var),
+            hoisted_fn,
+            var_depth,
+            lookup_gen,
+            accepted,
+        };
+        self.kept_var_meta[slot] = computed;
+        computed
+    }
+
     /// Rust-only (performance divergence): per free spelling of a kept function, its variable in
     /// `enclosing_scope`, whether the filter accepts it, its entry in the reference map once made
     /// (none yet) and whether it may be a hoisted function the traversal jumps to; `None` when a
@@ -3095,6 +3340,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     ) -> bool {
         bindings.clear();
         bindings.reserve(free.first_names.len());
+        let acceptance_invariant = self.behavior.var_acceptance_is_invariant();
         for &name in &free.first_names {
             t.position_at_node(name);
             if !self.needs_name(t, name) {
@@ -3103,17 +3349,18 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             let Some(var) = enclosing_scope.get_var_of_node(t.get_compiler(), name) else {
                 return false;
             };
+            let meta = self.lookup_kept_var_meta(t.get_compiler(), var, acceptance_invariant);
             let may_jump = self.collect_hoisted_functions_in_reference_order
-                && var.get_parent_node(t.get_compiler()).is_some_and(|f| {
-                    f.is_function(t)
-                        && !self.collected_hoisted_functions.contains(&f)
-                        && NodeUtil::is_hoisted_function_declaration(t, f)
-                });
-            let needs_note = max_note_depth.is_some_and(|max_d| {
-                let c = t.get_compiler();
-                var.get_scope(c).get_depth(c) < max_d
-            });
-            bindings.push((var, KeptEmit::Skip, None, may_jump, needs_note));
+                && meta
+                    .hoisted_fn
+                    .is_some_and(|f| !self.collected_hoisted_functions.contains(&f));
+            let emit = if acceptance_invariant && meta.accepted {
+                KeptEmit::AllExactBlock
+            } else {
+                KeptEmit::Skip
+            };
+            let needs_note = max_note_depth.is_some_and(|max_d| meta.var_depth < max_d);
+            bindings.push((var, emit, None, may_jump, needs_note));
         }
         for &name in &free.absent_names {
             if enclosing_scope
@@ -3123,14 +3370,16 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 return false;
             }
         }
-        for binding in bindings.iter_mut() {
-            binding.1 = if (self.var_filter)(t.get_compiler(), binding.0)
-                && self.behavior.needs_variable(t.get_compiler(), binding.0)
-            {
-                KeptEmit::AllExactBlock
-            } else {
-                KeptEmit::Skip
-            };
+        if !acceptance_invariant {
+            for binding in bindings.iter_mut() {
+                binding.1 = if (self.var_filter)(t.get_compiler(), binding.0)
+                    && self.behavior.needs_variable(t.get_compiler(), binding.0)
+                {
+                    KeptEmit::AllExactBlock
+                } else {
+                    KeptEmit::Skip
+                };
+            }
         }
         true
     }
@@ -3148,28 +3397,29 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     ) -> bool {
         bindings.clear();
         bindings.reserve(resolved_vars.len());
+        let acceptance_invariant = self.behavior.var_acceptance_is_invariant();
         for (&name, &var) in free.first_names.iter().zip(resolved_vars) {
             t.position_at_node(name);
             if !self.needs_name(t, name) {
                 return false;
             }
+            let meta = self.lookup_kept_var_meta(t.get_compiler(), var, acceptance_invariant);
             let may_jump = self.collect_hoisted_functions_in_reference_order
-                && var.get_parent_node(t.get_compiler()).is_some_and(|f| {
-                    f.is_function(t)
-                        && !self.collected_hoisted_functions.contains(&f)
-                        && NodeUtil::is_hoisted_function_declaration(t, f)
-                });
-            let emit = if (self.var_filter)(t.get_compiler(), var)
-                && self.behavior.needs_variable(t.get_compiler(), var)
-            {
+                && meta
+                    .hoisted_fn
+                    .is_some_and(|f| !self.collected_hoisted_functions.contains(&f));
+            let accepted = if acceptance_invariant {
+                meta.accepted
+            } else {
+                (self.var_filter)(t.get_compiler(), var)
+                    && self.behavior.needs_variable(t.get_compiler(), var)
+            };
+            let emit = if accepted {
                 KeptEmit::AllExactBlock
             } else {
                 KeptEmit::Skip
             };
-            let needs_note = max_note_depth.is_some_and(|max_d| {
-                let c = t.get_compiler();
-                var.get_scope(c).get_depth(c) < max_d
-            });
+            let needs_note = max_note_depth.is_some_and(|max_d| meta.var_depth < max_d);
             bindings.push((var, emit, None, may_jump, needs_note));
         }
         true
@@ -3187,7 +3437,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
     ) -> bool {
         let (kept, screened_negative) =
             match CleanSubtreeCache::lookup(t.get_compiler(), cache, fn_node) {
-                clean_subtree::CacheLookup::Clean(free) => (Some(free), false),
+                clean_subtree::CacheLookup::Clean(free, kind) => (Some((free, kind)), false),
                 clean_subtree::CacheLookup::ScreenedNegative => (None, true),
                 clean_subtree::CacheLookup::Miss => (None, false),
             };
@@ -3209,7 +3459,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
         let enclosing_scope = t.get_scope();
         let max_note_depth = clean_subtree::max_visible_note_frame_depth(&self.frames);
         let mut bindings = std::mem::take(&mut self.kept_bindings_scratch);
-        let mut resolved_ok = kept.as_ref().is_some_and(|free| {
+        let mut resolved_ok = kept.as_ref().is_some_and(|(free, _)| {
             self.resolve_kept(t, enclosing_scope, free, max_note_depth, &mut bindings)
         });
         // Rust-only (performance divergence): a leaf function found clean without a traversal
@@ -3251,7 +3501,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     &mut resolved_vars,
                 ),
             };
-            if let Some(free) = screened {
+            if let Some((free, entry_kind)) = screened {
                 resolved_ok = self.fill_kept_bindings_from_vars(
                     t,
                     &free,
@@ -3259,12 +3509,12 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                     max_note_depth,
                     &mut bindings,
                 );
-                kept = Some(free);
+                kept = Some((free, entry_kind));
             }
             resolved_vars.clear();
             self.screened_vars_scratch = resolved_vars;
         }
-        let Some(free) = kept.filter(|_| resolved_ok) else {
+        let Some((free, entry_kind)) = kept.filter(|_| resolved_ok) else {
             bindings.clear();
             self.kept_bindings_scratch = bindings;
             return false;
@@ -3274,6 +3524,36 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             self.kept_bindings_scratch = bindings;
             self.verify_next = Some((fn_node, free));
             return false;
+        }
+        // Rust-only (performance divergence): propagate the skipped clean child's flag sensitivity
+        // or checked declarations into any visible clean outer frames so outer non-leaf functions
+        // also survive flag-only passes cleanly.
+        if max_note_depth.is_some() {
+            if entry_kind == 0 {
+                clean_subtree::note_flag_sensitive(&mut self.frames);
+            } else if entry_kind == 2 {
+                let mut stack_decls = [(fn_node, false); 16];
+                let mut stack_len = 0usize;
+                let mut heap_decls: Option<Vec<(NodeId, bool)>> = None;
+                let has_decls = if let Some(decls) = cache(t.get_compiler()).checked_decls(fn_node)
+                {
+                    if decls.len() <= stack_decls.len() {
+                        stack_len = decls.len();
+                        stack_decls[..stack_len].copy_from_slice(decls);
+                    } else {
+                        heap_decls = Some(decls.to_vec());
+                    }
+                    true
+                } else {
+                    false
+                };
+                if has_decls {
+                    let decls_slice = heap_decls.as_deref().unwrap_or(&stack_decls[..stack_len]);
+                    clean_subtree::note_checked_decls(&mut self.frames, decls_slice);
+                } else {
+                    clean_subtree::note_flag_sensitive(&mut self.frames);
+                }
+            }
         }
 
         // What `should_traverse` and `visit` tell the behavior about the function itself.
@@ -3324,7 +3604,7 @@ impl<B: Behavior> CollectorCallback<'_, B> {
             let verify_inline = !observe && self.behavior.verify_inline_vars_read_skip();
             if fast_inline || verify_inline {
                 let base = self.block_stack.back().expect("getLast");
-                for binding in bindings.iter_mut() {
+                for (slot_idx, binding) in bindings.iter_mut().enumerate() {
                     if binding.1 == KeptEmit::Skip {
                         continue;
                     }
@@ -3332,7 +3612,14 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                         binding.2 = Some(idx);
                         if Self::is_read_saturated_for_inline_vars(t, refs, base) {
                             if fast_inline {
-                                binding.1 = KeptEmit::LvaluesOnlyFlatBlock;
+                                // Rust-only (performance divergence): if this free slot has zero
+                                // lvalue sites in the function, drop it to `Skip` immediately so
+                                // read-only clean functions bypass `free.sites` completely.
+                                binding.1 = if free.slot_has_lvalue(slot_idx) {
+                                    KeptEmit::LvaluesOnlyFlatBlock
+                                } else {
+                                    KeptEmit::Skip
+                                };
                             } else {
                                 self.behavior.note_verify_read_saturated(binding.0);
                             }
@@ -3348,124 +3635,153 @@ impl<B: Behavior> CollectorCallback<'_, B> {
                 }
             }
 
-            let need_exact_blocks = bindings
-                .iter()
-                .any(|&(_, emit, _, _, needs_note)| needs_note || emit == KeptEmit::AllExactBlock);
-            let need_block_upfront =
-                need_exact_blocks || bindings.iter().any(|&(_, _, _, may_jump, _)| may_jump);
-            if boundary && !pushed_block && need_block_upfront {
-                self.push_new_block(t, fn_node);
-                pushed_block = true;
-            }
-            let mut scope: Option<ScopeId> = None;
-            let mut flat_fn_block: Option<Rc<BasicBlock>> = None;
-            let mut blocks = if need_exact_blocks {
-                let mut b = std::mem::take(&mut self.kept_blocks_scratch);
-                b.clear();
-                b.resize(free.blocks.len(), None);
-                b
-            } else {
-                Vec::new()
-            };
-            let exact_base =
-                need_exact_blocks.then(|| self.block_stack.back().expect("getLast").clone());
-            for &(name, slot, block_index) in &free.sites {
-                let (var, emit, index, may_jump, needs_note) = bindings[slot as usize];
-                if needs_note {
-                    t.position_at_node(name);
-                    let block = Self::materialize_kept_block(
-                        t,
-                        &free.blocks,
-                        &mut blocks,
-                        exact_base.as_ref().unwrap(),
-                        block_index,
-                    );
-                    self.note_reference(t.get_compiler(), var, name, &block);
-                    let emit_this = match emit {
-                        KeptEmit::LvaluesOnlyFlatBlock => Reference::is_lvalue_node(t, name),
-                        KeptEmit::AllFlatBlock | KeptEmit::AllExactBlock => true,
-                        KeptEmit::Skip => false,
-                    };
-                    if emit_this {
-                        let fn_scope = *scope.get_or_insert_with(|| {
-                            ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node)
-                        });
-                        let index = match index {
-                            Some(index) => index,
-                            None => {
-                                let entry = self.reference_map.entry(var);
-                                let index = entry.index();
-                                entry.or_default();
-                                bindings[slot as usize].2 = Some(index);
-                                index
-                            }
-                        };
-                        let references = Rc::make_mut(&mut self.reference_map[index]);
-                        references.add(Reference::in_scope(name, t, block, fn_scope));
-                        if observe {
-                            let reference = references.references.last().expect("just added");
-                            self.behavior.after_replayed_reference(t, reference);
-                        }
-                    }
-                } else if emit != KeptEmit::Skip {
-                    let emit_this = match emit {
-                        KeptEmit::LvaluesOnlyFlatBlock => Reference::is_lvalue_node(t, name),
-                        KeptEmit::AllFlatBlock | KeptEmit::AllExactBlock => true,
-                        KeptEmit::Skip => false,
-                    };
-                    if emit_this {
-                        if boundary && !pushed_block {
-                            self.push_new_block(t, fn_node);
-                            pushed_block = true;
-                        }
+            let still_need_sites = !fast_inline
+                || bindings.iter().any(|&(_, emit, _, may_jump, needs_note)| {
+                    emit != KeptEmit::Skip || may_jump || needs_note
+                });
+            if still_need_sites {
+                let need_exact_blocks = bindings.iter().any(|&(_, emit, _, _, needs_note)| {
+                    needs_note || emit == KeptEmit::AllExactBlock
+                });
+                let need_block_upfront =
+                    need_exact_blocks || bindings.iter().any(|&(_, _, _, may_jump, _)| may_jump);
+                if boundary && !pushed_block && need_block_upfront {
+                    self.push_new_block(t, fn_node);
+                    pushed_block = true;
+                }
+                let mut scope: Option<ScopeId> = None;
+                let mut flat_fn_block: Option<Rc<BasicBlock>> = None;
+                let mut blocks = if need_exact_blocks {
+                    let mut b = std::mem::take(&mut self.kept_blocks_scratch);
+                    b.clear();
+                    b.resize(free.blocks.len(), None);
+                    b
+                } else {
+                    Vec::new()
+                };
+                let exact_base =
+                    need_exact_blocks.then(|| self.block_stack.back().expect("getLast").clone());
+                for &(name, packed_slot, block_index) in &free.sites {
+                    let slot = (packed_slot & !clean_subtree::FREE_SITE_LVALUE_BIT) as usize;
+                    let is_lvalue = (packed_slot & clean_subtree::FREE_SITE_LVALUE_BIT) != 0;
+                    let (var, emit, index, may_jump, needs_note) = bindings[slot];
+                    if needs_note {
                         t.position_at_node(name);
-                        let block = if emit == KeptEmit::AllExactBlock {
-                            Self::materialize_kept_block(
-                                t,
-                                &free.blocks,
-                                &mut blocks,
-                                exact_base.as_ref().unwrap(),
-                                block_index,
-                            )
-                        } else {
-                            flat_fn_block
-                                .get_or_insert_with(|| {
-                                    BasicBlock::new(t, self.block_stack.back().cloned(), fn_node)
-                                })
-                                .clone()
+                        let block = Self::materialize_kept_block(
+                            t,
+                            &free.blocks,
+                            &mut blocks,
+                            exact_base.as_ref().unwrap(),
+                            block_index,
+                        );
+                        self.note_reference(t.get_compiler(), var, name, &block);
+                        let emit_this = match emit {
+                            KeptEmit::LvaluesOnlyFlatBlock => is_lvalue,
+                            KeptEmit::AllFlatBlock | KeptEmit::AllExactBlock => true,
+                            KeptEmit::Skip => false,
                         };
+                        if emit_this {
+                            let fn_scope = *scope.get_or_insert_with(|| {
+                                ScopeId::create_child_scope(
+                                    t.get_compiler(),
+                                    enclosing_scope,
+                                    fn_node,
+                                )
+                            });
+                            let index = match index {
+                                Some(index) => index,
+                                None => {
+                                    let entry = self.reference_map.entry(var);
+                                    let index = entry.index();
+                                    entry.or_default();
+                                    bindings[slot].2 = Some(index);
+                                    index
+                                }
+                            };
+                            let references = Rc::make_mut(&mut self.reference_map[index]);
+                            references.add(Reference::in_scope(name, t, block, fn_scope));
+                            if observe {
+                                let reference = references.references.last().expect("just added");
+                                self.behavior.after_replayed_reference(t, reference);
+                            }
+                        }
+                    } else if emit != KeptEmit::Skip {
+                        let emit_this = match emit {
+                            KeptEmit::LvaluesOnlyFlatBlock => is_lvalue,
+                            KeptEmit::AllFlatBlock | KeptEmit::AllExactBlock => true,
+                            KeptEmit::Skip => false,
+                        };
+                        if emit_this {
+                            if boundary && !pushed_block {
+                                self.push_new_block(t, fn_node);
+                                pushed_block = true;
+                            }
+                            t.position_at_node(name);
+                            let block = if emit == KeptEmit::AllExactBlock {
+                                Self::materialize_kept_block(
+                                    t,
+                                    &free.blocks,
+                                    &mut blocks,
+                                    exact_base.as_ref().unwrap(),
+                                    block_index,
+                                )
+                            } else {
+                                flat_fn_block
+                                    .get_or_insert_with(|| {
+                                        BasicBlock::new(
+                                            t,
+                                            self.block_stack.back().cloned(),
+                                            fn_node,
+                                        )
+                                    })
+                                    .clone()
+                            };
+                            let fn_scope = *scope.get_or_insert_with(|| {
+                                ScopeId::create_child_scope(
+                                    t.get_compiler(),
+                                    enclosing_scope,
+                                    fn_node,
+                                )
+                            });
+                            let index = match index {
+                                Some(index) => index,
+                                None => {
+                                    let entry = self.reference_map.entry(var);
+                                    let index = entry.index();
+                                    entry.or_default();
+                                    bindings[slot].2 = Some(index);
+                                    index
+                                }
+                            };
+                            let references = Rc::make_mut(&mut self.reference_map[index]);
+                            references.add(Reference::in_scope(name, t, block, fn_scope));
+                            if observe {
+                                let reference = references.references.last().expect("just added");
+                                self.behavior.after_replayed_reference(t, reference);
+                            }
+                        }
+                    }
+                    if may_jump {
                         let fn_scope = *scope.get_or_insert_with(|| {
                             ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node)
                         });
-                        let index = match index {
-                            Some(index) => index,
-                            None => {
-                                let entry = self.reference_map.entry(var);
-                                let index = entry.index();
-                                entry.or_default();
-                                bindings[slot as usize].2 = Some(index);
-                                index
-                            }
-                        };
-                        let references = Rc::make_mut(&mut self.reference_map[index]);
-                        references.add(Reference::in_scope(name, t, block, fn_scope));
-                        if observe {
-                            let reference = references.references.last().expect("just added");
-                            self.behavior.after_replayed_reference(t, reference);
-                        }
+                        t.position_at_node(name);
+                        // Preserve any active `replay_scoped_body_sites` state across re-entrant jumps.
+                        let saved_bindings = std::mem::take(&mut self.body_bindings);
+                        let saved_seen = std::mem::take(&mut self.body_names_seen);
+                        let saved_blocks = std::mem::take(&mut self.replay_block_stack);
+                        let saved_scopes = std::mem::take(&mut self.scoped_replay_scopes);
+                        self.maybe_jump_to_hoisted_function(var, t, fn_scope);
+                        self.body_bindings = saved_bindings;
+                        self.body_names_seen = saved_seen;
+                        self.replay_block_stack = saved_blocks;
+                        self.scoped_replay_scopes = saved_scopes;
                     }
                 }
-                if may_jump {
-                    let fn_scope = *scope.get_or_insert_with(|| {
-                        ScopeId::create_child_scope(t.get_compiler(), enclosing_scope, fn_node)
-                    });
-                    t.position_at_node(name);
-                    self.maybe_jump_to_hoisted_function(var, t, fn_scope);
+                if need_exact_blocks {
+                    blocks.clear();
+                    self.kept_blocks_scratch = blocks;
                 }
-            }
-            if need_exact_blocks {
-                blocks.clear();
-                self.kept_blocks_scratch = blocks;
             }
         }
         bindings.clear();
@@ -3857,6 +4173,7 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
                 }
                 return false;
             }
+            self.behavior.on_hoisted_function_collected(n);
         }
 
         // Rust-only (performance divergence): the shortcuts below are taken only with a known
@@ -3916,6 +4233,7 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
             }
             if !verifying
                 && let Some(cache) = self.subtree_cache
+                && self.skip_clean_subtree_once.take() != Some(n)
                 && self.try_skip_clean_subtree(node_traversal, n, parent, cache)
             {
                 return false;
@@ -3941,8 +4259,12 @@ impl<B: Behavior> Callback for CollectorCallback<'_, B> {
                 return false;
             }
             if !verifying && self.behavior.can_skip_entire_function_subtree(n) {
-                self.note_unrecorded_skip();
-                return false;
+                self.last_skip_deferred.clear();
+                if !self.verify_region(node_traversal, n) {
+                    self.note_unrecorded_skip();
+                    return false;
+                }
+                verifying = true;
             }
             if !verifying
                 && self
@@ -4084,6 +4406,9 @@ impl<B: Behavior> ScopedCallback for CollectorCallback<'_, B> {
             }
             self.push_new_block(t, root);
         }
+        if self.behavior.needs_enter_scope() {
+            self.behavior.after_enter_scope(t);
+        }
     }
 
     /// Updates block stack and invokes any additional behavior.
@@ -4161,6 +4486,20 @@ pub trait Behavior {
         false
     }
 
+    /// Rust-only (performance divergence): whether `ReferenceCollector::process` should run
+    /// whole-AST `PrecomputePlan::SitesOnly` before traversing. Behaviors that skip nearly all
+    /// functions (e.g. `InlineObjectLiterals`) disable this to avoid precomputing bodies they
+    /// will never enter.
+    fn should_precompute_sites(&self) -> bool {
+        true
+    }
+
+    /// Rust-only (performance divergence): whether a skip-verification mode is active that needs
+    /// `verify_skip` to run even on delegated fast-skip paths.
+    fn is_verifying_skip(&self) -> bool {
+        false
+    }
+
     /// Rust-only (performance divergence): opt in when `after_exit_scope` changes the tree only
     /// inside the subtree of the scope's root, so that a replayed function body may jump to a
     /// pending hoisted function (`replay_body_sites_with_jumps`): the scope exits in that
@@ -4223,6 +4562,20 @@ pub trait Behavior {
     /// with `clean_subtree_cache`.
     fn take_scope_exit_report(&mut self) -> ScopeExitReport {
         ScopeExitReport::default()
+    }
+
+    /// Rust-only (performance divergence): local `(decl_node, is_constant)` pairs observed during
+    /// the last `after_exit_scope`, read only when a visible clean outer frame is open and
+    /// `ScopeExitReport::flag_sensitive` is false.
+    fn scope_exit_checked_decls(&self) -> &[(NodeId, bool)] {
+        &[]
+    }
+
+    /// Rust-only (performance divergence): whether `needs_variable(compiler, v)` is pure and
+    /// invariant for a given `VarId` across an entire `ReferenceCollector` pass, allowing
+    /// `try_skip_clean_subtree` to cache acceptance per `VarId`.
+    fn var_acceptance_is_invariant(&self) -> bool {
+        false
     }
 
     /// Rust-only (performance divergence): opt in for `InferConsts` to evaluate simple-param leaf
@@ -4358,6 +4711,20 @@ pub trait Behavior {
     /// Rust-only: the visit of a node `verify_skip` had traversed.
     fn end_verify_region(&mut self, _t: &mut NodeTraversal<'_>, _n: NodeId) {}
 
+    /// Rust-only (performance divergence): whether `after_enter_scope` should be called when
+    /// entering scopes (including `SiteKind::EnterScope` in `replay_scoped_body_sites`).
+    fn needs_enter_scope(&self) -> bool {
+        false
+    }
+
+    /// Rust-only (performance divergence): called when entering a scope (only if
+    /// `needs_enter_scope()` is true), enabling scoped active-candidate tracking.
+    fn after_enter_scope(&mut self, _t: &mut NodeTraversal<'_>) {}
+
+    /// Rust-only (performance divergence): called when a hoisted function declaration is first
+    /// marked collected (`collected_hoisted_functions.insert(fn_node)`).
+    fn on_hoisted_function_collected(&mut self, _fn_node: NodeId) {}
+
     /// Called before traversing a node.
     // port: ReferenceCollector.Behavior#beforeTraverseNode
     fn before_traverse_node(
@@ -4462,6 +4829,12 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     fn can_reuse_function_reference_sites(&self) -> bool {
         (**self).can_reuse_function_reference_sites()
     }
+    fn should_precompute_sites(&self) -> bool {
+        (**self).should_precompute_sites()
+    }
+    fn is_verifying_skip(&self) -> bool {
+        (**self).is_verifying_skip()
+    }
     fn infer_consts_leaf_fast_path(&self) -> bool {
         (**self).infer_consts_leaf_fast_path()
     }
@@ -4515,6 +4888,12 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     fn take_scope_exit_report(&mut self) -> ScopeExitReport {
         (**self).take_scope_exit_report()
     }
+    fn scope_exit_checked_decls(&self) -> &[(NodeId, bool)] {
+        (**self).scope_exit_checked_decls()
+    }
+    fn var_acceptance_is_invariant(&self) -> bool {
+        (**self).var_acceptance_is_invariant()
+    }
     fn scope_exits_change_only_their_scopes(&self) -> bool {
         (**self).scope_exits_change_only_their_scopes()
     }
@@ -4523,6 +4902,15 @@ impl<T: Behavior + ?Sized> Behavior for &mut T {
     }
     fn after_replayed_reference(&mut self, t: &mut NodeTraversal<'_>, reference: &Reference) {
         (**self).after_replayed_reference(t, reference);
+    }
+    fn needs_enter_scope(&self) -> bool {
+        (**self).needs_enter_scope()
+    }
+    fn after_enter_scope(&mut self, t: &mut NodeTraversal<'_>) {
+        (**self).after_enter_scope(t);
+    }
+    fn on_hoisted_function_collected(&mut self, fn_node: NodeId) {
+        (**self).on_hoisted_function_collected(fn_node);
     }
     fn before_traverse_node(
         &mut self,
