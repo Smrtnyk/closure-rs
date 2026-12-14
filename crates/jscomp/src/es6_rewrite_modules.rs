@@ -1725,9 +1725,14 @@ impl Callback for RenameGlobalVars<'_> {
 
     // port: Es6RewriteModules.RenameGlobalVars#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
-        let info = n.get_jsdoc_info(t);
-        if let Some(info) = info {
-            for type_node in info.get_type_nodes() {
+        // Rust-only (performance divergence): borrow `JSDocInfo` and skip cloning `Arc<JSDocInfo>`
+        // when the node has no type nodes (common for `@fileoverview`, `@const`, `@private`, etc.).
+        let type_nodes: Option<Vec<NodeId>> = n.get_jsdoc_info_ref(t).and_then(|info| {
+            let nodes = info.get_type_nodes();
+            if nodes.is_empty() { None } else { Some(nodes) }
+        });
+        if let Some(type_nodes) = type_nodes {
+            for type_node in type_nodes {
                 self.fix_type_node(t, type_node);
             }
         }

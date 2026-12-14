@@ -55,10 +55,13 @@ impl CodePrinter {
 // version.
 pub struct MappedCodePrinter<'a> {
     state: CodeConsumerState,
-    mappings: Option<Vec<usize>>,
-    all_mappings: Option<Vec<Mapping>>,
+    /// Rust-only (performance divergence): stores `(all_mappings_idx, node)` directly without
+    /// `Option` wrapping so `end_source_mapping` checks `mapped_node == node` without touching
+    /// `all_mappings`. Empty `Vec`s allocate nothing when `!create_src_map`.
+    mappings: Vec<(usize, NodeId)>,
+    all_mappings: Vec<Mapping>,
     // The ordered list of finalized mappings since the last line break. See #reportLineCut.
-    complete_mappings: Option<Vec<usize>>,
+    complete_mappings: Vec<usize>,
     // The index into allMappings to find the mappings added since the last line
     // break. See #reportLineCut.
     first_candidate_mapping_for_cut: usize,
@@ -84,9 +87,9 @@ impl<'a> MappedCodePrinter<'a> {
     ) -> Self {
         Self {
             state: CodeConsumerState::default(),
-            mappings: create_src_map.then(Vec::new),
-            all_mappings: create_src_map.then(Vec::new),
-            complete_mappings: create_src_map.then(Vec::new),
+            mappings: Vec::new(),
+            all_mappings: Vec::new(),
+            complete_mappings: Vec::new(),
             first_candidate_mapping_for_cut: 0,
             create_src_map,
             source_map_detail_level,
@@ -104,25 +107,28 @@ impl<'a> MappedCodePrinter<'a> {
     }
     /// Rust-only (performance divergence): room for the code and the mappings of a tree of
     /// `nodes` nodes, made before anything is printed: the benchmark scripts print 2.3 to 4.2
-    /// characters and at most one mapping per node. A tree that prints more grows the buffers as
-    /// before; only capacity changes.
+    /// characters and slightly above one mapping per node under `DetailLevel::ALL` (e.g.
+    /// `GETPROP` emits two mappings). A tree that prints more grows the buffers as before; only
+    /// capacity changes.
     fn reserve_for_nodes(&mut self, nodes: usize) {
         if self.code.is_empty() && self.code.capacity() < nodes * 5 {
             self.code = Vec::with_capacity(nodes * 5);
         }
-        if let Some(all_mappings) = &mut self.all_mappings
-            && all_mappings.is_empty()
-        {
-            all_mappings.reserve(nodes);
+        if self.create_src_map && self.all_mappings.is_empty() {
+            let cap = if matches!(self.source_map_detail_level, DetailLevel::ALL) {
+                nodes + (nodes >> 2)
+            } else {
+                nodes
+            };
+            self.all_mappings.reserve(cap);
         }
     }
     /// Returns a list of sourcemap mappings that were generated while printing this code. Only
     /// useful if createSrcMap was true for this MappedCodePrinter.
     // port: CodePrinter.MappedCodePrinter#getSourceMappings
     pub fn get_source_mappings(&self, code: &JsString) -> Option<Vec<Mapping>> {
-        self.all_mappings
-            .clone()
-            .map(|mappings| Self::adjust_mappings(code, mappings))
+        self.create_src_map
+            .then(|| Self::adjust_mappings(code, self.all_mappings.clone()))
     }
     fn adjust_mappings(code: &JsString, mappings: Vec<Mapping>) -> Vec<Mapping> {
         let line_lengths = Self::compute_line_lengths(code);
@@ -147,9 +153,9 @@ impl<'a> MappedCodePrinter<'a> {
     // Public getters can still be read again.
     fn finish(self) -> SourceAndMappings {
         let source = JsString::from_units(self.code);
-        let mappings = self.all_mappings.map(|m| {
+        let mappings = self.create_src_map.then(|| {
             debug_assert_eq!(self.line_lengths, Self::compute_line_lengths(&source));
-            Self::adjust_mappings_with_line_lengths(&self.line_lengths, m)
+            Self::adjust_mappings_with_line_lengths(&self.line_lengths, self.all_mappings)
         });
         SourceAndMappings { source, mappings }
     }
@@ -159,21 +165,22 @@ impl<'a> MappedCodePrinter<'a> {
     // port: CodePrinter.MappedCodePrinter#reportLineCut
     pub fn report_line_cut(&mut self, line_index: i32, char_index: i32) {
         if self.create_src_map {
-            let all_mappings = self.all_mappings.as_mut().unwrap();
             // To avoid iterating over every mapping, every time we cut a line (which can get
             // excessively expensive for large files), we keep track of mappings that must be
             // before the next cut. For the start of mappings, we can use the order in allMappings.
             // However, mapping ends do not have their own entry in the list so we must track those
             // separately.
-            let mapping_count = all_mappings.len();
-            for mapping in &mut all_mappings[self.first_candidate_mapping_for_cut..mapping_count] {
+            let mapping_count = self.all_mappings.len();
+            for mapping in
+                &mut self.all_mappings[self.first_candidate_mapping_for_cut..mapping_count]
+            {
                 mapping.start =
                     Self::convert_position_after_line_cut(mapping.start, line_index, char_index);
             }
             self.first_candidate_mapping_for_cut = mapping_count;
-            for &mapping in self.complete_mappings.as_ref().unwrap() {
-                all_mappings[mapping].end = Some(Self::convert_position_after_line_cut(
-                    all_mappings[mapping]
+            for &mapping in &self.complete_mappings {
+                self.all_mappings[mapping].end = Some(Self::convert_position_after_line_cut(
+                    self.all_mappings[mapping]
                         .end
                         .expect("NullPointerException: source mapping end"),
                     line_index,
@@ -182,7 +189,7 @@ impl<'a> MappedCodePrinter<'a> {
             }
             // To avoid iterating over every mapping, every time we cut a line, keep track of
             // mappings that must end before the next cut.
-            self.complete_mappings.as_mut().unwrap().clear();
+            self.complete_mappings.clear();
         }
     }
     /// Converts the given position by normalizing it against the insertion at the given line and
@@ -302,6 +309,10 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     fn add_constant_ascii(&mut self, newcode: &str) {
         self.add_ascii(newcode);
     }
+    #[inline]
+    fn add_identifier_no_newline(&mut self, identifier: &JsString) {
+        self.add_no_newline(identifier);
+    }
     // port: CodePrinter.MappedCodePrinter#trackLicenses
     #[inline]
     fn track_licenses(&mut self, ast: &Ast, node: NodeId) {
@@ -315,24 +326,20 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     #[inline]
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {
         if self.create_src_map
-            // getSourceFileName() != null, without copying the name.
-            && node.get_static_source_file_ref(ast).is_some()
-            && node.get_lineno(ast) > 0
             && self.source_map_detail_level.apply(ast, node)
+            && node.has_source_file(ast)
+            && node.get_lineno(ast) > 0
         {
-            let line = self.get_current_line_index();
-            let index = self.get_current_char_index();
+            let line = self.line_index;
+            let index = self.line_length;
             check_state!(line >= 0);
-            let mapping = Mapping {
+            let idx = self.all_mappings.len();
+            self.mappings.push((idx, node));
+            self.all_mappings.push(Mapping {
                 node,
                 start: FilePosition::new(line, index),
                 end: None,
-            };
-            self.mappings
-                .as_mut()
-                .unwrap()
-                .push(self.all_mappings.as_ref().unwrap().len());
-            self.all_mappings.as_mut().unwrap().push(mapping);
+            });
         }
     }
     /// Finishes the source mapping for the given
@@ -341,15 +348,15 @@ impl CodeConsumer for MappedCodePrinter<'_> {
     #[inline]
     fn end_source_mapping(&mut self, _ast: &Ast, node: NodeId) {
         if self.create_src_map
-            && let Some(&top) = self.mappings.as_ref().unwrap().last()
-            && self.all_mappings.as_ref().unwrap()[top].node == node
+            && let Some(&(idx, mapped_node)) = self.mappings.last()
+            && mapped_node == node
         {
-            let mapping = self.mappings.as_mut().unwrap().pop().unwrap();
-            let line = self.get_current_line_index();
-            let index = self.get_current_char_index();
+            self.mappings.pop();
+            let line = self.line_index;
+            let index = self.line_length;
             check_state!(line >= 0);
-            self.all_mappings.as_mut().unwrap()[mapping].end = Some(FilePosition::new(line, index));
-            self.complete_mappings.as_mut().unwrap().push(mapping);
+            self.all_mappings[idx].end = Some(FilePosition::new(line, index));
+            self.complete_mappings.push(idx);
         }
     }
     // port: CodePrinter.MappedCodePrinter#getLastChar
@@ -486,6 +493,10 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
         self.add_ascii(newcode);
+    }
+    #[inline]
+    fn add_identifier_no_newline(&mut self, identifier: &JsString) {
+        self.add_no_newline(identifier);
     }
     /// Attempt to read the number format out of the original source location, falling back to the
     /// default behavior if we cannot locate it.
@@ -764,6 +775,10 @@ impl CodeConsumer for CompactCodePrinter<'_> {
     #[inline]
     fn add_constant_ascii(&mut self, newcode: &str) {
         self.add_ascii(newcode);
+    }
+    #[inline]
+    fn add_identifier_no_newline(&mut self, identifier: &JsString) {
+        self.add_no_newline(identifier);
     }
     #[inline]
     fn start_source_mapping(&mut self, ast: &Ast, node: NodeId) {

@@ -50,6 +50,7 @@ impl LineNumberScanner {
     /// to be called with increasing values of {@code offset}, more or less. {@link #rewindTo} must be
     /// called before backing up to a previous line.
     // port: LineNumberScanner#getSourcePosition
+    #[inline]
     pub fn get_source_position(&mut self, offset: i32) -> SourcePosition {
         assert!(
             offset >= self.last_line_start,
@@ -57,8 +58,8 @@ impl LineNumberScanner {
             offset,
             self.last_line_start
         );
-        while offset >= self.next_line_start {
-            self.advance_line();
+        if offset >= self.next_line_start {
+            self.advance_to_offset(offset);
         }
         SourcePosition::new(
             Some(self.source_file_id),
@@ -68,11 +69,36 @@ impl LineNumberScanner {
         )
     }
 
+    #[cold]
+    fn advance_to_offset(&mut self, offset: i32) {
+        while offset >= self.next_line_start {
+            self.advance_line();
+        }
+    }
+
     // port: LineNumberScanner#getSourceRange
     #[inline]
     pub fn get_source_range(&mut self, start_offset: i32, end_offset: i32) -> SourceRange {
-        // Rust-only (performance divergence): almost every token sits on one line, so resolve
-        // both endpoints from the cached line state when `end_offset < next_line_start`.
+        // Rust-only (performance divergence): almost every token sits on the current cached line,
+        // so construct both endpoints inline without calling `get_source_position`.
+        if start_offset >= self.last_line_start
+            && end_offset >= self.last_line_start
+            && start_offset < self.next_line_start
+            && end_offset < self.next_line_start
+        {
+            let src = Some(self.source_file_id);
+            let line = self.last_line;
+            let line_start = self.last_line_start;
+            return SourceRange::new(
+                SourcePosition::new(src, start_offset, line, start_offset - line_start),
+                SourcePosition::new(src, end_offset, line, end_offset - line_start),
+            );
+        }
+        self.get_source_range_slow(start_offset, end_offset)
+    }
+
+    #[cold]
+    fn get_source_range_slow(&mut self, start_offset: i32, end_offset: i32) -> SourceRange {
         let start = self.get_source_position(start_offset);
         let end = if end_offset < self.next_line_start && end_offset >= self.last_line_start {
             SourcePosition::new(
@@ -106,6 +132,7 @@ impl LineNumberScanner {
     }
 
     // port: LineNumberScanner#advanceLine
+    #[cold]
     fn advance_line(&mut self) {
         self.last_line += 1;
         self.last_line_start = self.next_line_start;

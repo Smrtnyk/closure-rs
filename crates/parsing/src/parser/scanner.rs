@@ -396,6 +396,8 @@ impl Scanner {
     // 7.2 White Space
     // Returns true if the whitespace that was skipped included any line terminators.
     // port: Scanner#skipWhitespace
+    #[allow(dead_code)] // Inlined into `scan_token` fast path.
+    #[inline]
     fn skip_whitespace(&mut self) -> bool {
         // Rust-only (performance divergence): scan the UTF-16 slice directly instead of
         // calling `is_at_end` + `peek_whitespace` + `next_char` per whitespace code unit.
@@ -447,6 +449,7 @@ impl Scanner {
     }
     // 7.4 Comments
     // port: Scanner#skipComments
+    #[allow(dead_code)] // Inlined into `scan_token` fast path.
     #[inline]
     fn skip_comments(&mut self) {
         // Rust-only (performance divergence): fast-skip whitespace and only dispatch to comment
@@ -601,12 +604,54 @@ impl Scanner {
 
     // port: Scanner#scanToken
     fn scan_token(&mut self) -> Token {
-        self.skip_comments();
+        // Rust-only (performance divergence): inline the common ASCII-whitespace / no-comment
+        // fast path on a single `&[u16]` borrow before dispatching on the first code unit.
+        let ch = loop {
+            let units = self.source.contents.as_units();
+            let len = units.len();
+            let mut i = self.index as usize;
+            let mut found_line_terminator = false;
+            while i < len {
+                let c = units[i];
+                if c == u16::from(b' ') || c == u16::from(b'\t') {
+                    i += 1;
+                } else if c == u16::from(b'\n') || c == u16::from(b'\r') {
+                    found_line_terminator = true;
+                    i += 1;
+                } else if c > 0x0020 && c < 0x0080 {
+                    break;
+                } else if c == u16::from(b'\x0b')
+                    || c == u16::from(b'\x0c')
+                    || c == '\u{00a0}' as u16
+                    || c == '\u{feff}' as u16
+                    || c == '\u{3000}' as u16
+                {
+                    i += 1;
+                } else if c == '\u{2028}' as u16 || c == '\u{2029}' as u16 {
+                    found_line_terminator = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            self.index = i as i32;
+            if i >= len {
+                return self.create_token(TokenType::END_OF_FILE, i as i32);
+            }
+            let c = units[i];
+            if c != u16::from(b'/')
+                && c != u16::from(b'<')
+                && c != u16::from(b'-')
+                && c != u16::from(b'#')
+            {
+                break c;
+            }
+            if !self.skip_comment_at_char(c, found_line_terminator) {
+                break c;
+            }
+        };
         let begin_token = self.index;
-        if self.is_at_end() {
-            return self.create_token(TokenType::END_OF_FILE, begin_token);
-        }
-        let ch = self.next_char();
+        self.index = begin_token + 1;
         // Rust-only (performance divergence): dispatch ASCII characters via a dense byte match
         // (jump table) and fast-path plain ASCII identifiers/keywords directly.
         if ch >= 128 {
@@ -998,6 +1043,7 @@ impl Scanner {
         }
     }
     // port: Scanner#createToken
+    #[inline]
     fn create_token(&mut self, type_: TokenType, begin_token: i32) -> Token {
         Token::new(type_, self.get_token_range(begin_token))
     }
@@ -1565,8 +1611,22 @@ impl Scanner {
         self.skip_decimal_digits_leading(/* hasLeadingDigit= */ true)
     }
     // port: Scanner#skipDecimalDigits
+    #[inline]
     fn skip_decimal_digits_leading(&mut self, has_leading_digit: bool) -> bool {
-        let mut has_digit = has_leading_digit;
+        // Rust-only (performance divergence): scan plain ASCII digits directly from `&[u16]`,
+        // falling back to the full separator-handling loop only on `'_'`.
+        let units = self.source.contents.as_units();
+        let len = units.len();
+        let mut i = self.index as usize;
+        let start_i = i;
+        while i < len && Self::is_decimal_digit(units[i]) {
+            i += 1;
+        }
+        self.index = i as i32;
+        if i >= len || units[i] != u16::from(b'_') {
+            return false;
+        }
+        let mut has_digit = has_leading_digit || i > start_i;
         let mut has_sep = false;
         let mut ch = self.peek_char();
         while Self::is_decimal_digit(ch) || ch == u16::from(b'_') {
@@ -1586,6 +1646,7 @@ impl Scanner {
         has_sep
     }
     // port: Scanner#isDecimalDigit
+    #[inline]
     fn is_decimal_digit(ch: u16) -> bool {
         (u16::from(b'0')..=u16::from(b'9')).contains(&ch)
     }
@@ -1677,6 +1738,7 @@ impl Scanner {
         }
     }
     // port: Scanner#nextChar
+    #[inline]
     fn next_char(&mut self) -> u16 {
         if self.is_at_end() {
             return 0;
@@ -1686,14 +1748,17 @@ impl Scanner {
         ch
     }
     // port: Scanner#peek
+    #[inline]
     fn peek(&self, ch: u16) -> bool {
         self.peek_char() == ch
     }
     // port: Scanner#peekChar
+    #[inline]
     fn peek_char(&self) -> u16 {
         self.peek_char_at(0)
     }
     // port: Scanner#peekChar
+    #[inline]
     fn peek_char_at(&self, offset: i32) -> u16 {
         if !self.is_valid_index(self.index + offset) {
             0
@@ -1702,16 +1767,22 @@ impl Scanner {
         }
     }
     // port: Scanner#reportError
+    #[cold]
+    #[inline(never)]
     fn report_error(&mut self, format: &str, arguments: &[JsString]) {
         let position = self.get_position();
         self.report_error_at(position, format, arguments);
     }
     // port: Scanner#reportError
+    #[cold]
+    #[inline(never)]
     fn report_error_at(&self, position: SourcePosition, format: &str, arguments: &[JsString]) {
         self.error_reporter
             .report_error(position, format, arguments);
     }
     // port: Scanner#reportWarning
+    #[cold]
+    #[inline(never)]
     fn report_warning(&mut self, format: &str, arguments: &[JsString]) {
         let position = self.get_position();
         self.error_reporter

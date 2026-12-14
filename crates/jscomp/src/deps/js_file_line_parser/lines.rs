@@ -27,6 +27,161 @@ pub(crate) struct Comments {
 }
 
 impl Comments {
+    /// Rust-only (performance divergence): comment stripping directly on `&[u16]` slices, reusing
+    /// caller scratch buffers instead of allocating `JsString` (and computing `java_hash`) per line.
+    /// Produces slices identical to `Comments::strip`.
+    #[allow(dead_code)] // Not used by crates/jscomp/build.rs which includes this file via #[path].
+    pub(crate) fn strip_units<'a>(
+        &mut self,
+        line: &'a [u16],
+        scratch: &'a mut Vec<u16>,
+        doc_scratch: &mut Vec<u16>,
+        mut visit_doc: impl FnMut(&[u16]) -> bool,
+    ) -> Option<&'a [u16]> {
+        if !self.in_multiline_comment && !line.contains(&(b'/' as u16)) {
+            return Some(line);
+        }
+        let mut using_scratch = false;
+        let mut start_off = 0usize;
+        let mut end_off = line.len();
+        let mut doc_from_line: Option<(usize, usize)> = None;
+        let mut doc_in_scratch = false;
+
+        if self.in_multiline_comment {
+            if let Some(end) = find_pair(line, b'*' as u16, b'/' as u16) {
+                if self.in_js_doc_comment {
+                    doc_from_line = Some((0, end + 2));
+                    self.in_js_doc_comment = false;
+                }
+                start_off = end + 2;
+                self.in_multiline_comment = false;
+            } else {
+                if self.in_js_doc_comment {
+                    doc_from_line = Some((0, line.len()));
+                }
+                end_off = start_off;
+            }
+        }
+        if !self.in_multiline_comment {
+            loop {
+                let cur = if using_scratch {
+                    scratch.as_slice()
+                } else {
+                    &line[start_off..end_off]
+                };
+                let Some((start, is_multi)) = find_comment_start(cur) else {
+                    break;
+                };
+                if !is_multi {
+                    if using_scratch {
+                        scratch.truncate(start);
+                    } else {
+                        end_off = start_off + start;
+                    }
+                    break;
+                }
+                if Self::is_comment_quoted_units(cur, start, b'\'' as u16)
+                    || Self::is_comment_quoted_units(cur, start, b'"' as u16)
+                {
+                    break;
+                }
+                if cur.get(start + 2) == Some(&(b'*' as u16)) {
+                    self.in_js_doc_comment = true;
+                }
+                if let Some(rel_end) = find_pair(&cur[start + 2..], b'*' as u16, b'/' as u16) {
+                    let end = start + 2 + rel_end;
+                    if self.in_js_doc_comment {
+                        if !visit_doc(&cur[start..end + 2]) {
+                            break;
+                        }
+                        self.in_js_doc_comment = false;
+                    }
+                    if using_scratch {
+                        scratch.drain(start..end + 2);
+                    } else {
+                        let base = &line[start_off..end_off];
+                        scratch.clear();
+                        scratch.extend_from_slice(&base[..start]);
+                        scratch.extend_from_slice(&base[end + 2..]);
+                        using_scratch = true;
+                    }
+                } else {
+                    if self.in_js_doc_comment {
+                        if using_scratch {
+                            doc_scratch.clear();
+                            doc_scratch.extend_from_slice(&scratch[start..]);
+                            doc_in_scratch = true;
+                            doc_from_line = None;
+                        } else {
+                            doc_from_line = Some((start_off + start, end_off));
+                            doc_in_scratch = false;
+                        }
+                    }
+                    if using_scratch {
+                        scratch.truncate(start);
+                    } else {
+                        end_off = start_off + start;
+                    }
+                    self.in_multiline_comment = true;
+                    break;
+                }
+            }
+        }
+        let doc_slice: &[u16] = if doc_in_scratch {
+            doc_scratch.as_slice()
+        } else if let Some((a, b)) = doc_from_line {
+            &line[a..b]
+        } else {
+            &[]
+        };
+        if !doc_slice.is_empty() && !visit_doc(doc_slice) {
+            return None;
+        }
+        Some(if using_scratch {
+            scratch.as_slice()
+        } else {
+            &line[start_off..end_off]
+        })
+    }
+
+    #[allow(dead_code)] // Not used by crates/jscomp/build.rs.
+    fn is_comment_quoted_units(
+        units: &[u16],
+        start_of_multiline_comment: usize,
+        quote_char: u16,
+    ) -> bool {
+        let mut search_from = 0;
+        while let Some(rel) = units[search_from..start_of_multiline_comment]
+            .iter()
+            .position(|&c| c == quote_char)
+        {
+            let start = search_from + rel;
+            let mut close_from = start + 1;
+            let end = loop {
+                let Some(rel_end) = units[close_from..].iter().position(|&c| c == quote_char)
+                else {
+                    return false;
+                };
+                let candidate = close_from + rel_end;
+                let escapes = units[..candidate]
+                    .iter()
+                    .rev()
+                    .take_while(|&&c| c == b'\\' as u16)
+                    .count();
+                if escapes % 2 == 1 {
+                    close_from = candidate + 1;
+                } else {
+                    break candidate;
+                }
+            };
+            if end > start_of_multiline_comment {
+                return true;
+            }
+            search_from = end + 1;
+        }
+        false
+    }
+
     // port: JsFileLineParser#doParse
     pub(crate) fn strip(
         &mut self,
@@ -140,6 +295,43 @@ impl Comments {
 }
 fn find(s: &JsString, needle: &str, from: usize) -> Option<usize> {
     usize::try_from(s.index_of_from(needle, from as i32)).ok()
+}
+
+#[allow(dead_code)] // Not used by crates/jscomp/build.rs.
+#[inline]
+fn find_pair(hay: &[u16], a: u16, b: u16) -> Option<usize> {
+    let mut i = 0;
+    let limit = hay.len().checked_sub(1)?;
+    while i < limit {
+        let rel = hay[i..limit].iter().position(|&u| u == a)?;
+        let at = i + rel;
+        if hay[at + 1] == b {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Find the earliest `//` (`is_multi = false`) or `/*` (`is_multi = true`) in `hay` in one pass.
+#[allow(dead_code)] // Not used by crates/jscomp/build.rs.
+#[inline]
+fn find_comment_start(hay: &[u16]) -> Option<(usize, bool)> {
+    let mut i = 0;
+    let limit = hay.len().checked_sub(1)?;
+    while i < limit {
+        let rel = hay[i..limit].iter().position(|&u| u == b'/' as u16)?;
+        let at = i + rel;
+        let next = hay[at + 1];
+        if next == b'/' as u16 {
+            return Some((at, false));
+        }
+        if next == b'*' as u16 {
+            return Some((at, true));
+        }
+        i = at + 1;
+    }
+    None
 }
 pub(crate) struct StringLines {
     input: JsString,

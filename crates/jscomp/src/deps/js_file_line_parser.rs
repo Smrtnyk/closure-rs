@@ -32,7 +32,8 @@
 //   com/google/common/base/CharMatcher.java.
 
 mod lines;
-use lines::{Comments, StringLines};
+pub(crate) use lines::Comments;
+use lines::StringLines;
 
 use crate::{
     check_level::CheckLevel, diagnostic_type::DiagnosticType, error_manager::ErrorManager,
@@ -121,6 +122,38 @@ impl JsFileLineParser {
     // port: JsFileLineParser#didParseSucceed
     pub fn did_parse_succeed(&self) -> bool {
         self.parse_succeeded
+    }
+    /// Rust-only: reset per-file line-parser state for fast UTF-16 slice scanning in
+    /// `JsFileRegexParser`.
+    pub(crate) fn reset_for_parse(&mut self, file_path: &str) {
+        self.file_path = file_path.into();
+        self.parse_succeeded = true;
+        self.line_num = 0;
+    }
+    /// Rust-only: report a `ParseException` identically to `JsFileLineParser::do_parse_lines`.
+    pub(crate) fn report_parse_exception(
+        &mut self,
+        file_path: &str,
+        e: ParseException,
+        raw_line: &[u16],
+    ) {
+        let fatal = e.is_fatal();
+        let line_str = closure_rhino::java_lang::charset::utf8_encoded_text(raw_line);
+        self.error_manager.lock().unwrap().report(
+            if fatal {
+                CheckLevel::ERROR
+            } else {
+                CheckLevel::WARNING
+            },
+            JSError::make_with_source_location(
+                file_path,
+                self.line_num,
+                0,
+                if fatal { &PARSE_ERROR } else { &PARSE_WARNING },
+                &[&e.message, &line_str],
+            ),
+        );
+        self.parse_succeeded = self.parse_succeeded && !fatal;
     }
     // port: JsFileLineParser#doParse(String,Reader)
     pub fn do_parse(

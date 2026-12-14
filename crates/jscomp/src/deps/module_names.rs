@@ -30,48 +30,88 @@ impl ModuleNames {
     }
     // port: ModuleNames#escapePath
     pub fn escape_path(input: &str) -> String {
-        Self::canonicalize_path(
-            &input
-                .replace(':', "-")
-                .replace('\\', "/")
-                .replace(' ', "%20")
-                .replace('[', "%5B")
-                .replace(']', "%5D")
-                .replace('<', "%3C")
-                .replace('>', "%3E"),
-        )
+        // Rust-only (performance divergence): single-pass escape before canonicalization instead
+        // of seven chained `String::replace` allocations.
+        let mut escaped = String::with_capacity(input.len());
+        for b in input.bytes() {
+            match b {
+                b':' => escaped.push('-'),
+                b'\\' => escaped.push('/'),
+                b' ' => escaped.push_str("%20"),
+                b'[' => escaped.push_str("%5B"),
+                b']' => escaped.push_str("%5D"),
+                b'<' => escaped.push_str("%3C"),
+                b'>' => escaped.push_str("%3E"),
+                _ if b < 0x80 => escaped.push(b as char),
+                _ => {
+                    // Non-ASCII: fall back to exact char-preserving single-pass loop.
+                    escaped.clear();
+                    for ch in input.chars() {
+                        match ch {
+                            ':' => escaped.push('-'),
+                            '\\' => escaped.push('/'),
+                            ' ' => escaped.push_str("%20"),
+                            '[' => escaped.push_str("%5B"),
+                            ']' => escaped.push_str("%5D"),
+                            '<' => escaped.push_str("%3C"),
+                            '>' => escaped.push_str("%3E"),
+                            _ => escaped.push(ch),
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        Self::canonicalize_path(&escaped)
     }
     // port: ModuleNames#toJSIdentifier
-    #[allow(clippy::collapsible_str_replace)] // Java's chain of String#replace calls, kept as written.
     pub fn to_js_identifier(path: &str) -> String {
-        let stripped = Self::strip_js_extension(path);
-        // replaceFirst("^\\./", ""): the anchored pattern can only match a leading "./".
-        stripped
-            .strip_prefix("./")
-            .unwrap_or(&stripped)
-            .replace(Self::MODULE_SLASH, "$")
-            .replace('\\', "$")
-            .replace('@', "$")
-            .replace('+', "$")
-            .replace('!', "$")
-            .replace('-', "_")
-            .replace(':', "_")
-            .replace('.', "_")
-            .replace("%20", "_")
+        let mut out = String::with_capacity(path.len());
+        Self::push_js_identifier(path, &mut out);
+        out
+    }
+    /// Rust-only (performance divergence): single-pass implementation of `toJSIdentifier` writing
+    /// directly into `out`, replacing nine chained `String::replace` allocations.
+    fn push_js_identifier(path: &str, out: &mut String) {
+        let stripped = Self::strip_js_extension_ref(path);
+        let s = stripped.strip_prefix("./").unwrap_or(stripped);
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                match b {
+                    b'/' | b'\\' | b'@' | b'+' | b'!' => out.push('$'),
+                    b'-' | b':' | b'.' => out.push('_'),
+                    b'%' if i + 2 < bytes.len() && bytes[i + 1] == b'2' && bytes[i + 2] == b'0' => {
+                        out.push('_');
+                        i += 3;
+                        continue;
+                    }
+                    _ => out.push(b as char),
+                }
+                i += 1;
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
     }
     // port: ModuleNames#toModuleName
     pub fn to_module_name(path: &str) -> String {
-        format!(
-            "module${}",
-            Self::to_js_identifier(path.strip_prefix('/').unwrap_or(path))
-        )
+        let trimmed = path.strip_prefix('/').unwrap_or(path);
+        let mut out = String::with_capacity(7 + trimmed.len());
+        out.push_str("module$");
+        Self::push_js_identifier(trimmed, &mut out);
+        out
     }
     // port: ModuleNames#stripJsExtension
-    fn strip_js_extension(file_name: &str) -> String {
+    fn strip_js_extension_ref(file_name: &str) -> &str {
         if let Some(name) = file_name.strip_suffix(".js") {
-            name.strip_suffix(".js.i").unwrap_or(name).into()
+            name.strip_suffix(".js.i").unwrap_or(name)
         } else {
-            file_name.into()
+            file_name
         }
     }
     // port: ModuleNames#canonicalizePath
