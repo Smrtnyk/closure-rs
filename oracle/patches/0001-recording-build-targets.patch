@@ -1,9 +1,9 @@
 diff --git a/BUILD.bazel b/BUILD.bazel
-index aa1219b..8b2cd5a 100644
+index 852c26c..6d0a7f9 100644
 --- a/BUILD.bazel
 +++ b/BUILD.bazel
-@@ -344,3 +344,49 @@ java_library(
-         "test/com/google/javascript/jscomp/instrumentation/reporter/testdata/**/*",
+@@ -330,3 +330,48 @@ java_library(
+         "test/com/google/javascript/jscomp/testdata/**/*",
      ]),
  )
 +
@@ -32,7 +32,6 @@ index aa1219b..8b2cd5a 100644
 +        "//src/com/google/debugging/sourcemap/proto:mapping_java_proto",
 +        "//src/com/google/javascript/jscomp/compiler_state:compiler_state_java_proto",
 +        "//src/com/google/javascript/jscomp/conformance:conformance_java_proto",
-+        "//src/com/google/javascript/jscomp/instrumentation/reporter/proto:profile_java_proto",
 +        "//src/com/google/javascript/rhino/typed_ast:typed_ast_java_proto",
 +        "@google_bazel_common//third_party/java/auto:value",
 +        "@google_bazel_common//third_party/java/junit",
