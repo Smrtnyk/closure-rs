@@ -144,6 +144,50 @@ Iterator.prototype.every = function(predicate) {};
 Iterator.prototype.find = function(predicate) {};
 
 /**
+ * @param {number} chunkSize
+ * @return {!Iterator<!Array<T>>}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator/chunks
+ */
+Iterator.prototype.chunks = function(chunkSize) {};
+
+/**
+ * @param {string=} separator
+ * @return {string}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator/join
+ */
+Iterator.prototype.join = function(separator) {};
+
+/**
+ * @param {T} searchElement
+ * @param {number=} skippedElements
+ * @return {boolean}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator/includes
+ */
+Iterator.prototype.includes = function(searchElement, skippedElements) {};
+
+/**
+ * @param {!Iterable<!Iterable<*>|!IteratorLike<*>>} iterables
+ * @param {{
+ *   mode: (string|undefined),
+ *   padding: (!Iterable<*>|undefined),
+ * }=} options Valid values for mode: 'shortest', 'longest', 'strict'.
+ * @return {!Iterator<!Array<*>>}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator/zip
+ */
+Iterator.zip = function(iterables, options) {};
+
+/**
+ * @param {!Object} iterables
+ * @param {{
+ *   mode: (string|undefined),
+ *   padding: (!Object|undefined),
+ * }=} options Valid values for mode: 'shortest', 'longest', 'strict'.
+ * @return {!Iterator<!Object<string|symbol, *>>}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator/zipKeyed
+ */
+Iterator.zipKeyed = function(iterables, options) {};
+
+/**
  * @override
  * @return {!Iterator<T>}
  */
@@ -1184,6 +1228,20 @@ Promise.AllSettledResultElement.prototype.reason;
  */
 Promise.allSettled = function(iterable) {};
 
+/**
+ * @param {!Object} promises
+ * @return {!Promise<!Object<string|symbol, *>>}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allKeyed
+ */
+Promise.allKeyed = function(promises) {};
+
+/**
+ * @param {!Object} promises
+ * @return {!Promise<!Object<string|symbol, !Promise.AllSettledResultElement<*>>>}
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/allSettledKeyed
+ */
+Promise.allSettledKeyed = function(promises) {};
+
 
 /**
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise
@@ -1311,6 +1369,16 @@ Array.of = function(var_args) {};
  * @template T,S,R
  */
 Array.from = function(arrayLike, opt_mapFn, opt_this) {};
+
+/**
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/fromAsync
+ * @param {string|!IArrayLike<T>|!Iterable<T>|!AsyncIterable<T>} asyncItems
+ * @param {function(this:S, ?, number): ?=} mapfn
+ * @param {S=} thisArg
+ * @return {!Promise<!Array<?>>}
+ * @template T,S
+ */
+Array.fromAsync = function(asyncItems, mapfn, thisArg) {};
 
 /**
  * @type {!Object<string, boolean>}
@@ -2397,3 +2465,12 @@ AsyncDisposableStack.prototype.defer = function(onDispose) {};
  * @return {!AsyncDisposableStack}
  */
 AsyncDisposableStack.prototype.move = function() {};
+
+/**
+ * @interface
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/AbstractModuleSource
+ */
+function AbstractModuleSource() {}
+
+/** @const {string} */
+AbstractModuleSource.prototype[Symbol.toStringTag];
