@@ -2485,7 +2485,6 @@
       "enum": "com.google.javascript.jscomp.CompilerOptions$InstrumentOption",
       "name": "NONE"
     },
-    "productionInstrumentationArrayName": "",
     "conformanceConfigs": {
       "list": [],
       "impl": "com.google.common.collect.RegularImmutableList"
@@ -2736,7 +2735,6 @@
     "assumeForOfIteratorCloseIsNotNeeded": "boolean",
     "errorHandler": "com.google.javascript.jscomp.ErrorHandler",
     "instrumentForCoverageOption": "com.google.javascript.jscomp.CompilerOptions$InstrumentOption",
-    "productionInstrumentationArrayName": "java.lang.String",
     "conformanceConfigs": "com.google.common.collect.ImmutableList<com.google.javascript.jscomp.ConformanceConfig>",
     "conformanceReportingMode": "com.google.javascript.jscomp.CompilerOptions$ConformanceReportingMode",
     "conformanceRemoveRegexFromPath": "com.google.common.base.Optional<java.util.regex.Pattern>",

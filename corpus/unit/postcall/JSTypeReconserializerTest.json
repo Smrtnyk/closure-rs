@@ -249,6 +249,24 @@
         "testFieldsAfter.typePool"
       ],
       "note": "Asserted after the hooked testNoWarning call(s) of compileToTypePool (test lines 321-357): no union proto in the TypePool contains a union member, and the pool contains the collapsed boolean|string|number|symbol union. typePool, labelToPointer and stringPoolBuilder are the test fields getProcessor's pass writes; the descriptor compares all three in every record (testFieldsAfter + testFieldsAfterAlso). findInStringPool reads (and could extend) stringPoolBuilder; pointerForLabel reads labelToPointer. Verified on the v7 records (FORMAT.md \"Neutral encodings\", harness round 2): typePool is recorded in the neutral protobuf encoding (every set TypeProto/ObjectTypeProto/UnionTypeProto/SubtypingEdge/DebugInfo field by descriptor name, nested in full), labelToPointer as a LinkedHashMap and stringPoolBuilder's pool as a LinkedHashMap; replay compares all three JSON-equal (post state checked, no rule-1a demotion). Tamper test (classify round 2): editing marked_constructor, a labelToPointer pointer, a string-pool entry or a DebugInfo source_ref in a copy of the records fails the record with 'testFieldsAfter differs'."
+    },
+    {
+      "method": "testLazyPrototypeMaterializedAfterHasherInitAndForwardExtends",
+      "status": "captured",
+      "via": [
+        "testFieldsAfter.typePool",
+        "testFieldsAfter.labelToPointer"
+      ],
+      "note": "v20261214 sync (test lines 766-783): asserts ctor.getMarkedConstructor() == true, ctor.getPrototypeCount() == 1, and !isAxiomatic(ctor.getPrototype(0)) on the ObjectTypeProto looked up from typePool via pointerForLabel(\"CTOR\"); replay compares typePool, labelToPointer and stringPoolBuilder in full via testFieldsAfter."
+    },
+    {
+      "method": "testMultiHopUnknownExtendsPrototypeChainSerializesToUnknown",
+      "status": "captured",
+      "via": [
+        "testFieldsAfter.typePool",
+        "testFieldsAfter.labelToPointer"
+      ],
+      "note": "v20261214 sync (test lines 786-801): asserts isAxiomatic(pointerForLabel(\"SUB_PROTO\")) == true and OFFSET_TO_AXIOMATIC_COLOR.get(subProtoPointer) == StandardColors.UNKNOWN; replay compares typePool, labelToPointer and stringPoolBuilder in full via testFieldsAfter."
     }
   ],
   "note": "Classify round 2 batch 2: testMultipleAnonymousTypesDoesntCrash and serializesSourceOfSyntheticCodeDoesntCrash were listed in round 1 only because their records had post state unclassified (rule 1a demoted the old depth-limited protobuf dump). On v7 their records are checked and the scan does not flag them (no assertion after the call), so they have no entry (an entry would be an extra-entry schema error)."

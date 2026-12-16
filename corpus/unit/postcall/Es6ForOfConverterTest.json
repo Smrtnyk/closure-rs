@@ -8,6 +8,20 @@
    "category": "node-identity",
    "reason": "after test() (Es6ForOfConverterTest.java:287-301) walks getLastCompiler().getJsRoot() to the `let CID = KEY$1$CID.value` declaration and checks name.getBooleanProp(Node.IS_CONSTANT_NAME): a Java Node property flag, which Node.isEquivalentTo does not compare. The method's records carry no postCall.pass.* key; their postCall holds only compiler.externProperties (extern property names), compiler.accessorSummary (getter/setter property kinds) and compiler.typeMismatchesError (type information was replaced by colors), none of which holds the asserted state; testFieldsAfter is empty and no postcondition runs.",
    "fragment": "corpus/unit/rust_unit_tests/Es6ForOfConverterTest.md"
+  },
+  {
+   "method": "testForOfInlineJsdocPreservedOnLoweredAssign",
+   "status": "rust_unit_test",
+   "category": "jsdocinfo",
+   "reason": "after untypedTest.test() (Es6ForOfConverterTest.java:690-728) walks getLastCompiler().getJsRoot() to the lowered `y = KEY$1$y.value` ASSIGN node and checks assign.getJSDocInfo() != null && jsdoc.hasType(): Java JSDocInfo state on an output AST node, which the untyped harness AST comparison does not compare. The record carries no postCall.pass.* key; its postCall holds only compiler.accessorSummary, compiler.allowableFeatures and compiler.injectedLibraries, none of which holds node JSDocInfo; testFieldsAfter is empty and no postcondition runs.",
+   "fragment": "corpus/unit/rust_unit_tests/Es6ForOfConverterTest.md"
+  },
+  {
+   "method": "testForOfInlineJsdocPreservedOnLoweredDeclaration",
+   "status": "rust_unit_test",
+   "category": "jsdocinfo",
+   "reason": "after untypedTest.test() (Es6ForOfConverterTest.java:651-687) walks getLastCompiler().getJsRoot() to the lowered `const x = KEY$1$x.value` CONST node and checks declaration.getJSDocInfo() != null && jsdoc.hasType() and name.getBooleanProp(Node.IS_CONSTANT_NAME): Java JSDocInfo and Node property state, which the untyped harness AST comparison does not compare. The record carries no postCall.pass.* key; its postCall holds only compiler.accessorSummary, compiler.allowableFeatures and compiler.injectedLibraries, none of which holds node JSDocInfo or node flags; testFieldsAfter is empty and no postcondition runs.",
+   "fragment": "corpus/unit/rust_unit_tests/Es6ForOfConverterTest.md"
   }
  ]
 }

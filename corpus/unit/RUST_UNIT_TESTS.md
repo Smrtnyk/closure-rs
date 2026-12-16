@@ -113,7 +113,6 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.colors.ColorTest: A simplified version of a Closure or TS type for use by optimizations [src com/google/javascript/jscomp/colors/Color.java]
 - com.google.javascript.jscomp.deps.ClosureBundlerTest: A utility class to assist in creating JS bundle files. [src com/google/javascript/jscomp/deps/ClosureBundler.java]
 - com.google.javascript.jscomp.deps.DependencyInfoTest: A data structure for JS dependency information for a single .js file. [src com/google/javascript/jscomp/deps/DependencyInfo.java]
-- com.google.javascript.jscomp.deps.DependencyResolverTest: Interface for DependencyResolver to keep in line with com.google.javascript.jscomp.deps.DefaultDependencyResolver, which doesn't provide an interface. [src com/google/javascript/jscomp/deps/DependencyResolver.java]
 - com.google.javascript.jscomp.deps.DepsFileRegexParserTest: A parser that can extract dependency information from existing deps.js files. [src com/google/javascript/jscomp/deps/DepsFileRegexParser.java]
 - com.google.javascript.jscomp.deps.DepsGeneratorTest: Generates deps.js files by scanning JavaScript files for calls to goog.provide(), goog.require() and goog.addDependency(). [src com/google/javascript/jscomp/deps/DepsGenerator.java]
 - com.google.javascript.jscomp.deps.JsFileFullParserTest: A parser that extracts dependency information from a .js file, including goog.require, goog.provide, goog.module, and import/export statements. [src com/google/javascript/jscomp/deps/JsFileFullParser.java]
@@ -123,7 +122,6 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.deps.PathUtilTest: Utility methods for manipulation of UNIX-like paths. [src com/google/javascript/jscomp/deps/PathUtil.java]
 - com.google.javascript.jscomp.deps.SortedDependenciesTest: A sorted list of inputs following the ES6 module ordering spec. [src com/google/javascript/jscomp/deps/SortedDependencies.java]
 - com.google.javascript.jscomp.deps.SourceCodeEscapersTest: A factory for Escaper instances used to escape strings for safe use in various common programming languages. [src com/google/javascript/jscomp/deps/SourceCodeEscapers.java]
-- com.google.javascript.jscomp.deps.VirtualFileTest: Class used to represent a "virtual" file. [src com/google/javascript/jscomp/deps/VirtualFile.java]
 - com.google.javascript.jscomp.diagnostic.LogsGsonTest: A Gson instance tailored to generating logs output. [src com/google/javascript/jscomp/diagnostic/LogsGson.java]
 - com.google.javascript.jscomp.disambiguate.ClusterPropagatorTest: A callback to propagate clusterings across a type graph. [src com/google/javascript/jscomp/disambiguate/ClusterPropagator.java]
 - com.google.javascript.jscomp.disambiguate.ColorGraphNodeFactoryTest: A factory and cache for ColorGraphNode instances. [src com/google/javascript/jscomp/disambiguate/ColorGraphNodeFactory.java]
@@ -135,6 +133,7 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.graph.GraphTest: The base generic class for graph-like data structure and algorithms in the compiler. [src com/google/javascript/jscomp/graph/Graph.java]
 - com.google.javascript.jscomp.graph.LowestCommonAncestorFinderTest: Implements a lowest common ancestor search algorithm. [src com/google/javascript/jscomp/graph/LowestCommonAncestorFinder.java]
 - com.google.javascript.jscomp.graph.StandardUnionFindTest: A Union-Find implementation. [src com/google/javascript/jscomp/graph/StandardUnionFind.java]
+- com.google.javascript.jscomp.ijs.IjsManifestTest: Manifest of allowed root-relative source paths produced by JsTrimmer, used to filter `--ijs` inputs before closure-compiler parses them. [src com/google/javascript/jscomp/ijs/IjsManifest.java]
 - com.google.javascript.jscomp.integration.TypedAstIntegrationTest: inherits IntegrationTestCase but never calls its hooked compile; compiles TypedAST shards with its own compileTypedAstShards helper (stage-split serialization and deserialization) and asserts on the resulting Compiler. [test source]
 - com.google.javascript.jscomp.js.RuntimeJsLibManagerTest: Injects runtime libraries from the jscomp/js directory into an AST Supports injecting libraries either based on the library path name, or by the specific `$jscomp.*` field/class name. [src com/google/javascript/jscomp/js/RuntimeJsLibManager.java]
 - com.google.javascript.jscomp.parsing.AttachJsdocsTest: Ported from rhino/testsrc/org/mozilla/javascript/tests/AttachJsDocsTest.java [test-class Javadoc]
@@ -345,7 +344,9 @@ Methods of `com.google.javascript.jscomp.Es6ConvertSuperTest` that, after `test(
 - Es6ConvertSuperTest#testCallingSuperInstanceElement: `super['g'](4)` becomes `A.prototype['g'].call(this, 4)`: positions of the replaced nodes, CALL/callee/GETELEM color UNKNOWN, `A.prototype` the union of A's prototypes, `this` the union of B's instance colors (test lines 172-270)
 - Es6ConvertSuperTest#testAccessingSuperInstanceProperty: `super.g` becomes `A.prototype.g`: positions, the color of method A.g on the GETPROP, `A.prototype` the union of A's prototypes (test lines 272-339)
 - Es6ConvertSuperTest#testAccessingSuperInstanceElement: `super['g']` becomes `A.prototype['g']`: positions, GETELEM color UNKNOWN, `A.prototype` the union of A's prototypes (test lines 341-407)
+- Es6ConvertSuperTest#testAssigningToSuperInstanceProperty: `super.g = 5` in an instance method becomes `Reflect.set(A.prototype, JSCompiler_renameProperty('g', A.prototype), 5, this)`: colors (BOOLEAN on Reflect.set CALL, STRING on JSCompiler_renameProperty CALL, `A.prototype` union on both `A.prototype` nodes, `B` instance union on `this`), original name `'super'` on the first `A.prototype`, and `isIndexable(false)` on `this` (test lines 410-496)
 - Es6ConvertSuperTest#testCallingSuperStaticProperty: `super.g(3)` in a static method becomes `A.g.call(this, 3)`: positions; CALL STRING, callee the color of A.g.call, `A.g` the color of method A.g, `A` the class color of A, `this` the class color of B (test lines 452-543)
+- Es6ConvertSuperTest#testAssigningToSuperStaticProperty: `super.g = 5` in a static method becomes `Reflect.set(A, JSCompiler_renameProperty('g', A), 5, this)`: colors (BOOLEAN on Reflect.set CALL, `A` class color on target `A`, `B` class color on `this`), original name `'super'` on `A`, and `isIndexable(false)` on `this` (test lines 531-590)
 - Es6ConvertSuperTest#testCallingSuperStaticElement: `super['g'](4)` in a static method becomes `A['g'].call(this, 4)`: positions, CALL/callee/GETELEM UNKNOWN, `A` the class color of A, `this` the class color of B (test lines 545-637)
 - Es6ConvertSuperTest#testAccessingSuperStaticProperty: `super.g` in a static method becomes `A.g`: positions, the color of method A.g, `A` the class color of A (test lines 639-704)
 - Es6ConvertSuperTest#testAccessingSuperStaticElement: `super['g']` in a static method becomes `A['g']`: positions, GETELEM UNKNOWN, `A` the class color of A (test lines 706-770)
@@ -361,6 +362,8 @@ Methods of `com.google.javascript.jscomp.Es6ConvertSuperTest` that, after `test(
 Methods of `com.google.javascript.jscomp.Es6ForOfConverterTest` whose assertions after the hooked call inspect Java-internal state (category `node-identity`: a Node property flag). Their records stay in the corpus (input, expected output and diagnostics replay) and are excluded from gate (a) counting; the post-call checks below are ported as Rust unit tests next to Es6ForOfConverter. The records carry no `postCall.pass.*` key; their `postCall.compiler` keys (`externProperties`, `accessorSummary`, `typeMismatchesError`) do not hold the asserted flag.
 
 - Es6ForOfConverterTest#testConstnessPreservedInNewDeclarations: `for (let CID of [1, 2, 3]) { alert(CID); }` transpiles to the record's expected output, and in the output the NAME node `CID` of the new `let CID = KEY$1$CID.value` declaration (script > TRY > BLOCK > FOR > BLOCK > LET) still has the boolean Node property `IS_CONSTANT_NAME` (Es6ForOfConverterTest.java:287-301)
+- Es6ForOfConverterTest#testForOfInlineJsdocPreservedOnLoweredAssign: `for (/** @type {string} */ y of ['a'])` lowers to `y = KEY$1$y.value;` and preserves the `JSDocInfo` (`hasType() == true`) on the ASSIGN node in `getLastCompiler().getJsRoot()` (Es6ForOfConverterTest.java:690-728)
+- Es6ForOfConverterTest#testForOfInlineJsdocPreservedOnLoweredDeclaration: `for (/** @type {string} */ const x of ['a'])` lowers to `const x = KEY$1$x.value;` and preserves both the `JSDocInfo` (`hasType() == true`) on the CONST node and `IS_CONSTANT_NAME` on `x` in `getLastCompiler().getJsRoot()` (Es6ForOfConverterTest.java:651-687)
 
 ## Es6RewriteClassTest (post-call assertions, gate 0.2 (a))
 
@@ -409,6 +412,13 @@ Methods of `com.google.javascript.jscomp.InlineAndCollapsePropertiesTest` whose 
 
 - InlineAndCollapsePropertiesTest#testCollapseKeepsSourceInfoForAliases: after collapsing a.use / a.b into a$use / a$b, the four output statements and their NAME/FUNCTION/OBJECTLIT children carry the source file name and the original line/column of the statements they came from (lines 2-5, columns as in the original input)
 
+## InlineFunctionsTest (post-call assertions, gate 0.2 (a))
+
+Methods of `com.google.javascript.jscomp.InlineFunctionsTest` whose assertions after the hooked `test(...)` call inspect Java `Node` source positions (`Node.getLineno()`) on the output AST `getLastCompiler().getJsRoot()`. The record still replays (input, expected output, diagnostics, and `testFieldsAfter.uniqueIdSupplier`), but `Node.isEquivalentTo` ignores source positions and no post-call snapshot records per-node line numbers, so these records are excluded from gate (a) counting and the source-info checks are ported as Rust unit tests next to InlineFunctions.
+
+- InlineFunctionsTest#testDecomposedLogicalAndIifePreservesSourceInfo: after inlining an `&&`-RHS IIFE, walks `getLastCompiler().getJsRoot()` and asserts `res$jscomp$inline_1` NAME nodes preserve lines `[3, 4, 5]` and `nochg` preserves line `3` instead of the call-site line `2` (test lines 5992-6042)
+- InlineFunctionsTest#testDecomposedTernaryIifePreservesSourceInfo: after inlining a ternary-branch IIFE, walks `getLastCompiler().getJsRoot()` and asserts `x$jscomp$inline_0` preserves lines `[3, 5]`, `chg` preserves line `3`, `y$jscomp$inline_1` preserves lines `[4, 5]`, and `nochg` preserves line `4` (test lines 5927-5989)
+
 ## InlineSimpleMethodsTest (post-call assertions, gate 0.2 (a))
 
 Methods of `com.google.javascript.jscomp.InlineSimpleMethodsTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and diagnostics replay) and the post-call checks below are ported as Rust unit tests next to the pass.
@@ -431,6 +441,12 @@ Post-call assertions of IntegrationTest (kind `integration`, gate 0.2 (a)). Inte
 Methods of `com.google.javascript.jscomp.J2clPassTest` whose assertions after the hooked call inspect Java-internal state; their records stay in the corpus (input, expected output and diagnostics replay) and the post-call checks below are ported as Rust unit tests next to the pass.
 
 - J2clPassTest#testQualifiedInlines_markImplementor: after inlining FooInterface.$markImplementor(Foo) into a block, the NAME Foo inside the inlined GETPROP has the same color as the NAME Foo of the `var Foo` declaration
+
+## JSTypeColorIdHasherTest (post-call assertions, gate 0.2 (a))
+
+Methods of `com.google.javascript.jscomp.serialization.JSTypeColorIdHasherTest` that, in addition to comparing `labelToColorId`, inspect Java `JSType` objects from `getLastCompiler().getTopScope()` after `testSame(...)`. While replay compares `testFieldsAfter.labelToColorId`, `JSType.isFunctionType()` and `ObjectType.getOwnPropertyNames()` are Java `JSType` state not recorded in any snapshot, so the record is excluded from gate (a) counting and the check is ported as a Rust unit test.
+
+- JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess: after two `testSame` calls (with and without `void B.prototype;`), asserts that `compiler.getTopScope().getSlot("B").getType()` is a function type whose `getOwnPropertyNames()` contains `"prototype"` in the first call and does not contain `"prototype"` in the second, while both calls produce the same hashed `ColorId` for `TARGET` (test lines 475-521)
 
 ## MakeDeclaredNamesUniqueTest (post-call assertions, gate 0.2 (a))
 
@@ -560,6 +576,7 @@ Methods of `com.google.javascript.jscomp.RemoveUnusedCodeTest` that the static p
 Methods of `com.google.javascript.jscomp.RenameVarsTest` whose assertions after the hooked `test(...)` call inspect Java `Node` objects of the output AST that no neutral snapshot records. The record still replays (input, expected output, diagnostics, and `postCall.pass.variableMap`), but the asserted source positions are not compared, so its record is excluded from gate (a) counting and the check is ported as a Rust unit test next to RenameVars. Every other flagged RenameVarsTest method asserts on `renameVars.getVariableMap()`, which replay compares as `postCall.pass.variableMap` (see `corpus/unit/postcall/RenameVarsTest.json`).
 
 - RenameVarsTest#testRenameSimple: asserts source positions (source file name, lineno, charno, length) of the output AST nodes of getLastCompiler().getRoot() after test(); Node source positions are in no test field or postcondition, the records' postCall key variableMap holds only the rename map (original name to new name), and Node.isEquivalentTo ignores positions
+- RenameVarsTest#testRootWrappedMultiScriptExternsProtected: asserts that getLastCompiler().getRoot().getFirstChild() is a ROOT node with at least 2 script children after test(); the AST root-wrapping structure of externs is in no test field or postcondition, the record's postCall key variableMap holds only the rename map, and output AST comparison checks only the JS output (test lines 1197-1225)
 
 ## RewriteAsyncFunctionsTest (post-call assertions, gate 0.2 (a))
 
@@ -1090,6 +1107,7 @@ TypedScopeCreator: build the global scope for the source, then check the node ty
 - TypedScopeCreatorTest#testTypedef_notAllowedOnPrototypeProp: after the hooked call it asserts types looked up in the JSTypeRegistry (registry.getType/getGlobalType/getNativeType); records 180
 - TypedScopeCreatorTest#testTypedef_notAllowedOnThisProp: after the hooked call it asserts types looked up in the JSTypeRegistry (registry.getType/getGlobalType/getNativeType); records 108
 - TypedScopeCreatorTest#testTypesInExterns: asserts that the global TypedVar Object has a declaration Node and a CompilerInput (v.getNode(), v.getInput() isNotNull), besides its type string; Node and CompilerInput objects of a var are not in the typedScope dump; records 52
+- TypedScopeCreatorTest#testFindOverriddenPropertyDoesNotSubstituteNonTemplatizedOwnerMap: after the hooked call it asserts the JSType of labeled AST nodes (getLabeledStatement("NON_TEMPLATIZED_PARAM").statementNode.getOnlyChild() has type "LISTENER", and getLabeledStatement("TEMPLATIZED_PARAM").statementNode.getOnlyChild() has type "function(): undefined") via Node.getJSType(); records 13
 
 ## VarCheckTest (post-call assertions, gate 0.2 (a))
 

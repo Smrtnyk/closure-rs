@@ -1,0 +1,6 @@
+## InlineFunctionsTest (post-call assertions, gate 0.2 (a))
+
+Methods of `com.google.javascript.jscomp.InlineFunctionsTest` whose assertions after the hooked `test(...)` call inspect Java `Node` source positions (`Node.getLineno()`) on the output AST `getLastCompiler().getJsRoot()`. The record still replays (input, expected output, diagnostics, and `testFieldsAfter.uniqueIdSupplier`), but `Node.isEquivalentTo` ignores source positions and no post-call snapshot records per-node line numbers, so these records are excluded from gate (a) counting and the source-info checks are ported as Rust unit tests next to InlineFunctions.
+
+- InlineFunctionsTest#testDecomposedLogicalAndIifePreservesSourceInfo: after inlining an `&&`-RHS IIFE, walks `getLastCompiler().getJsRoot()` and asserts `res$jscomp$inline_1` NAME nodes preserve lines `[3, 4, 5]` and `nochg` preserves line `3` instead of the call-site line `2` (test lines 5992-6042)
+- InlineFunctionsTest#testDecomposedTernaryIifePreservesSourceInfo: after inlining a ternary-branch IIFE, walks `getLastCompiler().getJsRoot()` and asserts `x$jscomp$inline_0` preserves lines `[3, 5]`, `chg` preserves line `3`, `y$jscomp$inline_1` preserves lines `[4, 5]`, and `nochg` preserves line `4` (test lines 5927-5989)
