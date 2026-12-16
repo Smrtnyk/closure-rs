@@ -58,8 +58,8 @@ A case's `test_profiles` lists the profiles whose Java output passes the library
 
 ### `whole-program-base64-js-1.5.1` / `advanced_strict`
 
-- Java exit code 121; test exit None; tests (total, pass, fail, skip): None.
-- Java exit 121, outputs=[]
+- Java exit code 123; test exit None; tests (total, pass, fail, skip): None.
+- Java exit 123, outputs=[]
 
 ### `whole-program-big.js-7.0.1` / `ws`
 
@@ -149,8 +149,8 @@ A case's `test_profiles` lists the profiles whose Java output passes the library
 
 ### `whole-program-jsesc-3.1.0` / `advanced_strict`
 
-- Java exit code 39; test exit None; tests (total, pass, fail, skip): None.
-- Java exit 39, outputs=[]
+- Java exit code 40; test exit None; tests (total, pass, fail, skip): None.
+- Java exit 40, outputs=[]
 
 ### `whole-program-leven-4.1.0` / `ws`
 

@@ -865,12 +865,6 @@ pub fn options_fields(
                 options.get_instrument_for_coverage_option().setup_json(),
             ),
             (
-                "productionInstrumentationArrayName".into(),
-                options
-                    .get_production_instrumentation_array_name()
-                    .setup_json(),
-            ),
-            (
                 "conformanceReportingMode".into(),
                 options.get_conformance_reporting_mode().setup_json(),
             ),

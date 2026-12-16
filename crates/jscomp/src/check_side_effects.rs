@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/CheckSideEffects.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -776,13 +776,19 @@ impl Callback for StripProtection {
 struct GetNoSideEffectExterns<'a>(&'a mut CheckSideEffects);
 
 impl Callback for GetNoSideEffectExterns<'_> {
-    // port: NodeTraversal.AbstractPostOrderCallback#shouldTraverse
+    // port: CheckSideEffects.GetNoSideEffectExterns#shouldTraverse
     fn should_traverse(
         &mut self,
-        _t: &mut NodeTraversal<'_>,
-        _n: NodeId,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
+        if n.is_script(t)
+            && let Some(seen_tags) = n.get_script_jsdoc_tags(t)
+            && !seen_tags.has_no_side_effects()
+        {
+            return false;
+        }
         true
     }
 

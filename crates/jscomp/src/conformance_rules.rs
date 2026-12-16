@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/CheckConformance.java,
 //   src/com/google/javascript/jscomp/ConformanceRules.java.
 
@@ -338,27 +338,6 @@ impl AbstractRule {
         }
     }
 
-    /// Returns the first AllowList entry that matches the given path, and None otherwise.
-    // port: ConformanceRules.AbstractRule#findAllowListForPath
-    fn find_allow_list_for_path(
-        &self,
-        compiler: &AbstractCompiler,
-        path: &str,
-    ) -> Option<Arc<AllowList>> {
-        let mut path = path.to_string();
-        if let Some(path_regex) = compiler
-            .get_options()
-            .get_conformance_remove_regex_from_path()
-        {
-            path = path_regex.matcher(&path).replace_first("");
-        }
-
-        self.allowlists
-            .iter()
-            .find(|allowlist| allowlist.matches(&path))
-            .cloned()
-    }
-
     /// Report a conformance warning for the given node.
     // port: ConformanceRules.AbstractRule#report
     pub fn report(
@@ -388,14 +367,22 @@ impl AbstractRule {
 
         let path = NodeUtil::get_source_name(t, n);
         let compiler = t.get_compiler();
-        let allowlist = path
+        let normalized_path = path
             .as_deref()
-            .and_then(|path| self.find_allow_list_for_path(compiler, path));
+            .map(|path| Self::normalize_path(compiler, path));
+        let allowlist = normalized_path
+            .as_deref()
+            .and_then(|normalized_path| self.find_allow_list_for_path(normalized_path));
         let is_allowlisted = !(allowlist.is_none()
-            && self
-                .only_apply_to
-                .as_ref()
-                .is_none_or(|only_apply_to| only_apply_to.matches(path.as_deref().unwrap())));
+            && (self.only_apply_to.is_none()
+                || self.applies_to_path(
+                    path.as_deref().unwrap_or_else(|| {
+                        panic!("NullPointerException: {}", n.to_string(compiler))
+                    }),
+                    normalized_path.as_deref().unwrap_or_else(|| {
+                        panic!("NullPointerException: {}", n.to_string(compiler))
+                    }),
+                )));
         let should_report = compiler
             .get_error_manager()
             // returns true even if the violation is allowlisted
@@ -415,6 +402,40 @@ impl AbstractRule {
         if should_report && !is_allowlisted {
             compiler.report(err);
         }
+    }
+
+    /// Returns `path` with the configured conformance path prefix (from
+    /// `CompilerOptions#getConformanceRemoveRegexFromPath()`) removed.
+    // port: ConformanceRules.AbstractRule#normalizePath
+    fn normalize_path(compiler: &AbstractCompiler, path: &str) -> String {
+        if let Some(path_regex) = compiler
+            .get_options()
+            .get_conformance_remove_regex_from_path()
+        {
+            return path_regex.matcher(path).replace_first("");
+        }
+        path.to_string()
+    }
+
+    /// Returns the first AllowList entry that matches the given normalized path, and None otherwise.
+    // port: ConformanceRules.AbstractRule#findAllowListForPath
+    fn find_allow_list_for_path(&self, normalized_path: &str) -> Option<Arc<AllowList>> {
+        self.allowlists
+            .iter()
+            .find(|allowlist| allowlist.matches(normalized_path))
+            .cloned()
+    }
+
+    /// Returns whether this rule applies to the given path according to `only_apply_to` and
+    /// `only_apply_to_regexp`.
+    ///
+    /// Matches both the normalized path and the raw path so repository-relative scopes apply to
+    /// generated files while scopes expecting raw path prefixes keep working.
+    // port: ConformanceRules.AbstractRule#appliesToPath
+    fn applies_to_path(&self, path: &str, normalized_path: &str) -> bool {
+        let only_apply_to = self.only_apply_to.as_ref().expect("NullPointerException");
+        only_apply_to.matches(normalized_path)
+            || (normalized_path != path && only_apply_to.matches(path))
     }
 }
 

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/serialization/TypedAstSerializer.java.
 
 //! Port of serialization/TypedAstSerializer.java.
@@ -217,7 +217,8 @@ impl<'c> TypedAstSerializer<'c> {
         }
         builder = builder.set_kind(Self::kind_translator(self.compiler, n));
         builder = self.value_translator(builder, n);
-        builder = builder.set_boolean_properties(n.serialize_properties(self.compiler));
+        let boolean_properties = n.serialize_properties(self.compiler);
+        builder = builder.set_boolean_properties(boolean_properties);
         let source_file = self.get_source_file_pointer(n);
         builder = builder.set_source_file(source_file);
 
@@ -227,8 +228,14 @@ impl<'c> TypedAstSerializer<'c> {
             builder = builder.add_child(child_proto);
             child = c.get_next(self.compiler);
         }
-        let shadowed_code = n.get_closure_unaware_shadow(self.compiler);
-        if let Some(shadowed_code) = shadowed_code {
+        if NodeId::has_bit_set(
+            boolean_properties,
+            closure_rhino::jscomp_serialization::node_property::NodeProperty::CLOSURE_UNAWARE_SHADOW
+                .get_number(),
+        ) {
+            let shadowed_code = n
+                .get_closure_unaware_shadow(self.compiler)
+                .unwrap_or_else(|| panic!("NullPointerException: {}", n.to_string(self.compiler)));
             // For Closure shadow hosts, the ASTNode will get a boolean property bit set
             // (CLOSURE_UNAWARE_SHADOW) that indicates this child ASTNode is not a normal child, but
             // is the contents of the shadow.

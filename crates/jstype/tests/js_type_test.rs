@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/jstype/JSTypeTest.java.
 
 use closure_jstype::{
@@ -16678,4 +16678,108 @@ fn test_named_typedef_alias_to_no_resolved_type_unwraps_for_subtyping_and_union_
 
     TypeSubject::assert_type(resolved_alias_first).is_same_instance_as(alias_req);
     assert!(resolved_distinct.is_union_type(&reg));
+}
+
+// port: JSTypeTest#testRecordExtendingFunctionLazyApplyIncludesUndefinedInParams
+#[test]
+fn test_record_extending_function_lazy_apply_includes_undefined_in_params() {
+    let f = Fixture::set_up();
+    let error_reporter = SharedTestErrorReporter(f.base.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(&mut ast, Box::new(error_reporter), Vec::new());
+    let fn_inst = reg.get_native_object_type(JSTypeNative::FUNCTION_TYPE);
+    let rec_inst;
+    let elem_ctor;
+    let block_ctor;
+
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let fn_proto = fn_inst.get_implicit_prototype(&mut reg, &ast).unwrap();
+        let unknown_type = reg.get_native_type(JSTypeNative::UNKNOWN_TYPE);
+        let fn_proto_method = FunctionTypeBuilder::new()
+            .with_type_of_this(fn_inst)
+            .with_return_type(unknown_type)
+            .build(&mut reg, &ast);
+        assert!(fn_proto.define_declared_property(&mut reg, &ast, "apply", fn_proto_method, None));
+        assert!(fn_proto.define_declared_property(&mut reg, &ast, "bind", fn_proto_method, None));
+        assert!(fn_proto.define_declared_property(&mut reg, &ast, "call", fn_proto_method, None));
+
+        let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+        let rec_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("NodeContainerConstructor")
+            .build(&mut reg, &ast);
+        rec_ctor.set_implicit_match(&mut reg, true);
+        rec_ctor.set_extended_interfaces(&mut reg, &ast, vec![fn_inst]);
+        let rec_proto = rec_ctor.get_prototype(&mut reg, &ast);
+        rec_proto.define_declared_property(&mut reg, &ast, "tagName", str_type, None);
+        rec_inst = rec_ctor.get_instance_type(&reg).unwrap();
+
+        elem_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("MyElement")
+            .build(&mut reg, &ast);
+        elem_ctor.define_declared_property(&mut reg, &ast, "tagName", str_type, None);
+        block_ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("MyBlock")
+            .build(&mut reg, &ast);
+        block_ctor.define_declared_property(&mut reg, &ast, "tagName", str_type, None);
+        closer.close(&mut reg, &ast);
+    }
+
+    assert!(
+        fn_inst
+            .get_property_type(&mut reg, &ast, "apply")
+            .is_function_type(&reg)
+    );
+    assert!(
+        fn_inst
+            .get_property_type(&mut reg, &ast, "bind")
+            .is_function_type(&reg)
+    );
+    let fn_prototype = reg.get_native_type(JSTypeNative::FUNCTION_PROTOTYPE);
+    TypeSubject::assert_type(fn_prototype).is_not_subtype_of(&mut reg, &ast, rec_inst);
+
+    TypeSubject::assert_type(elem_ctor).is_subtype_of(&mut reg, &ast, rec_inst);
+    assert!(elem_ctor.has_own_property(&mut reg, &ast, "apply"));
+    assert!(elem_ctor.has_own_property(&mut reg, &ast, "bind"));
+    assert!(elem_ctor.has_own_property(&mut reg, &ast, "call"));
+
+    let elem_apply = elem_ctor
+        .get_property_type(&mut reg, &ast, "apply")
+        .to_maybe_function_type(&reg)
+        .unwrap();
+    let apply_params = elem_apply.get_parameters(&reg);
+    assert_eq!(apply_params.len(), 2);
+    assert!(apply_params[0].is_optional());
+    let elem_inst = elem_ctor.get_instance_type(&reg).unwrap();
+    let expected_p0 = reg.create_optional_nullable_type(&ast, elem_inst);
+    TypeSubject::assert_type(apply_params[0].get_jstype()).is_equal_to(&mut reg, &ast, expected_p0);
+    assert!(apply_params[1].is_optional());
+    let obj_type = reg.get_native_type(JSTypeNative::OBJECT_TYPE);
+    let expected_p1 = reg.create_optional_nullable_type(&ast, obj_type);
+    TypeSubject::assert_type(apply_params[1].get_jstype()).is_equal_to(&mut reg, &ast, expected_p1);
+
+    let fn_apply = fn_inst.get_property_type(&mut reg, &ast, "apply");
+    let fn_bind = fn_inst.get_property_type(&mut reg, &ast, "bind");
+    let fn_call = fn_inst.get_property_type(&mut reg, &ast, "call");
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let mut rec_b = RecordTypeBuilder::new();
+    rec_b.add_property("apply", fn_apply, None);
+    rec_b.add_property("bind", fn_bind, None);
+    rec_b.add_property("call", fn_call, None);
+    rec_b.add_property("tagName", str_type, None);
+    let other_match = rec_b.build(&mut reg, &ast);
+
+    assert!(!block_ctor.has_own_property(&mut reg, &ast, "apply"));
+    let mut ub = UnionTypeBuilder::new();
+    ub.add_alternate(&mut reg, &ast, block_ctor);
+    ub.add_alternate(&mut reg, &ast, other_match);
+    let union = ub.build(&mut reg, &ast);
+    assert!(union.is_union_type(&reg));
+    TypeSubject::assert_type(union).is_subtype_of(&mut reg, &ast, rec_inst);
+    assert!(block_ctor.has_own_property(&mut reg, &ast, "apply"));
+    assert!(block_ctor.has_own_property(&mut reg, &ast, "bind"));
+    assert!(block_ctor.has_own_property(&mut reg, &ast, "call"));
 }

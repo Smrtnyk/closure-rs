@@ -11,6 +11,7 @@
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@2": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@3": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testSourceInfoForReferenceToImportedSymbol@0": "post-call not captured",
+   "AggressiveInlineAliasesTest#testRewriteSimpleDestructuringAliasesUpdatesCompilerUniqueIdSupplier@0": "post-call not captured",
    "AstValidatorTest#testArrayLit_validLaterEmptyAndSpread@0": "post-call not captured",
    "AstValidatorTest#testAwaitExpression@0": "post-call not captured",
    "AstValidatorTest#testAwaitExpression@1": "post-call not captured",
@@ -258,6 +259,8 @@
    "Es6ConvertSuperTest#testAccessingSuperInstanceProperty@0": "post-call not captured",
    "Es6ConvertSuperTest#testAccessingSuperStaticElement@0": "post-call not captured",
    "Es6ConvertSuperTest#testAccessingSuperStaticProperty@0": "post-call not captured",
+   "Es6ConvertSuperTest#testAssigningToSuperInstanceProperty@0": "post-call not captured",
+   "Es6ConvertSuperTest#testAssigningToSuperStaticProperty@0": "post-call not captured",
    "Es6ConvertSuperTest#testCallingSuperInstanceElement@0": "post-call not captured",
    "Es6ConvertSuperTest#testCallingSuperInstanceProperty@0": "post-call not captured",
    "Es6ConvertSuperTest#testCallingSuperStaticElement@0": "post-call not captured",
@@ -268,6 +271,8 @@
    "Es6ConvertSuperTest#testSynthesizingConstructorOfBaseInterface@0": "post-call not captured",
    "Es6ConvertSuperTest#testSynthesizingConstructorOfDerivedClassInSource@0": "post-call not captured",
    "Es6ForOfConverterTest#testConstnessPreservedInNewDeclarations@0": "post-call not captured",
+   "Es6ForOfConverterTest#testForOfInlineJsdocPreservedOnLoweredAssign@0": "post-call not captured",
+   "Es6ForOfConverterTest#testForOfInlineJsdocPreservedOnLoweredDeclaration@0": "post-call not captured",
    "Es6RewriteClassTest#testClassStatementWithConstructor@0": "post-call not captured",
    "Es6RewriteClassTest#testClassStatementWithConstructor_hasCorrectSourceInfo@0": "post-call not captured",
    "Es6RewriteClassTest#testClassStatementWithMethod@0": "post-call not captured",
@@ -407,6 +412,8 @@
    "InlineAndCollapsePropertiesTest#testCollapseKeepsSourceInfoForAliases@0": "post-call not captured",
    "InlineAndCollapsePropertiesTest#testStaticFieldOnClassInAliasedNamespace@0": "post-call not captured",
    "InlineFunctionsTest#test6671158@0": "post-call not captured",
+   "InlineFunctionsTest#testDecomposedLogicalAndIifePreservesSourceInfo@0": "post-call not captured",
+   "InlineFunctionsTest#testDecomposedTernaryIifePreservesSourceInfo@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct@0": "post-call not captured",
    "InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug@0": "post-call not captured",
@@ -422,6 +429,10 @@
    "IntegrationTest#testTypeCheckAndInference@0": "post-call not captured",
    "IsolatePolyfillsTest#testOptChainNonCallContinuation@0": "post-call not captured",
    "J2clPassTest#testQualifiedInlines_markImplementor@0": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[0]@0": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[0]@1": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[1]@0": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[1]@1": "post-call not captured",
    "MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsIsConstantNameOnVarAndLet@0": "post-call not captured",
    "MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst@0": "post-call not captured",
    "MakeDeclaredNamesUniqueTest#testConstRemovingRenameRefBeforeDeclaration@0": "post-call not captured",
@@ -493,9 +504,6 @@
    "ProcessClosurePrimitivesTest#testForwardDeclarations@1": "post-call not captured",
    "ProcessClosurePrimitivesTest#testForwardDeclarations@2": "post-call not captured",
    "ProcessClosureProvidesAndRequiresTest#testSourcePositionPreservation@0": "post-call not captured",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testExternIsNotDeclaredException@0": "post-call not captured",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testInstrumentationMappingIsCreated@0": "post-call not captured",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testNoNameFunctionsAreNamedProperly@0": "post-call not captured",
    "ReferenceCollectorTest#nullishCoalesce@0": "post-call not captured",
    "ReferenceCollectorTest#optChain@0": "post-call not captured",
    "ReferenceCollectorTest#testBasicBlocks@0": "post-call not captured",
@@ -545,7 +553,9 @@
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@5": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@6": "post-call not captured",
    "RenameVarsTest#testRenameSimple@0": "post-call not captured",
+   "RenameVarsTest#testRootWrappedMultiScriptExternsProtected@0": "post-call not captured",
    "ReplaceCssNamesTest#testIgnoreReferencesInCssTsFiles@0": "post-call not captured",
+   "ReplaceMessagesTest#testGenderedMessageUpdatesCompilerUniqueIdSupplier@0": "post-call not captured",
    "ReplaceMessagesTest#testProtectedMessagesAndFallbackAreRemovable@0": "post-call not captured",
    "RewriteAsyncFunctionsTest#testDefaultParameterUsingThis@0": "post-call not captured",
    "RewriteAsyncFunctionsTest#testInnerArrowFunctionUsingArguments@0": "post-call not captured",
@@ -864,6 +874,7 @@
    "TypedScopeCreatorTest#testEsModule_importStar_typedefReexported@0": "post-call not captured",
    "TypedScopeCreatorTest#testEsModule_importStar_typedefReexportedThenImportStarred@0": "post-call not captured",
    "TypedScopeCreatorTest#testEsModule_moduleObjectTypeMatchesImportExportAndModuleBody@0": "post-call not captured",
+   "TypedScopeCreatorTest#testFindOverriddenPropertyDoesNotSubstituteNonTemplatizedOwnerMap@0": "post-call not captured",
    "TypedScopeCreatorTest#testForwardReferenceInUnion_extendedInterface_regressionTest@0": "post-call not captured",
    "TypedScopeCreatorTest#testFunctionPrototypeAssignmentPreserved_b253690550@0": "post-call not captured",
    "TypedScopeCreatorTest#testFunctionPrototypeAssignmentType@0": "post-call not captured",
@@ -1074,6 +1085,7 @@
    "AdvancedOptimizationsIntegrationTest#testBug123583793": "no postcall entry",
    "AdvancedOptimizationsIntegrationTest#testExportedEs5MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill": "explicit unclassified entry",
    "AdvancedOptimizationsIntegrationTest#testExportedEs6MethodNamedLikeIteratorHelperDoesNotInjectIteratorPolyfill": "explicit unclassified entry",
+   "AggressiveInlineAliasesTest#testRewriteSimpleDestructuringAliasesUpdatesCompilerUniqueIdSupplier": "explicit unclassified entry",
    "CheckConformanceTest#testAllCustomRulesRegistered": "no postcall entry",
    "ClosureUnawareCodeIntegrationTest#testTranspileClosureUnaware_transpilesClassInheritance": "classification claim does not hold",
    "ES2022IntegrationTest#privateClassMembers_nativeOutputWithAdvancedOptimizations_knownBug": "explicit unclassified entry",
@@ -1149,11 +1161,9 @@
    "PeepholeFoldConstantsTest#testInvertibleOperators": "explicit unclassified entry",
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper": "no postcall entry",
    "PolymerPassFindExternsTest#testFindsPolymerElementRoot_inTypeSummary_ignoresModule": "classification claim does not hold",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testExternIsNotDeclaredException": "classification claim does not hold",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testInstrumentationMappingIsCreated": "classification claim does not hold",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testNoNameFunctionsAreNamedProperly": "classification claim does not hold",
    "RemoveUnusedCodeClassPropertiesTest#testClosureInFieldInitializerDoubleTraversalCrash": "no postcall entry",
    "ReplaceCssNamesTest#testIgnoreReferencesInCssTsFiles": "classification claim does not hold",
+   "ReplaceMessagesTest#testGenderedMessageUpdatesCompilerUniqueIdSupplier": "explicit unclassified entry",
    "ReplaceMessagesTest#testProtectedMessagesAndFallbackAreRemovable": "explicit unclassified entry",
    "RewriteAsyncFunctionsTest#testObjectLiteralAsyncMethodSuperCall": "no postcall entry",
    "RewriteClassMembersTest#testPrivateFieldAsSuperclass_knownBug": "explicit unclassified entry",
@@ -1225,13 +1235,13 @@
     "rate": 0.0
    },
    "TypeCheck (unit: TypedScopeCreator, TypeInferencePass, TypeCheck)": {
-    "changeExpecting": 1665,
+    "changeExpecting": 1676,
     "failed": 79,
     "faults": [
      "below90"
     ],
     "kind": "pass",
-    "rate": 0.047447
+    "rate": 0.047136
    },
    "{ClosureRewriteModule, Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize, ScopedAliases, TypeCheck}": {
     "changeExpecting": 24,
@@ -1270,7 +1280,7 @@
     "rate": 0.0
    },
    "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, MakeDeclaredNamesUnique, Normalize}": {
-    "changeExpecting": 161,
+    "changeExpecting": 162,
     "failed": 0,
     "faults": [
      "below90"
@@ -1288,22 +1298,13 @@
     "rate": 0.0
    },
    "{Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
-    "changeExpecting": 294,
+    "changeExpecting": 292,
     "failed": 0,
     "faults": [
      "below90"
     ],
     "kind": "group",
     "rate": 0.0
-   },
-   "{Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize}": {
-    "changeExpecting": 4,
-    "failed": 3,
-    "faults": [
-     "below90"
-    ],
-    "kind": "group",
-    "rate": 0.75
    },
    "{Es6RewriteDestructuring, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
     "changeExpecting": 10,
@@ -1347,6 +1348,7 @@
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@2": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testRequireAndEncourageInlining_complexCase@3": "post-call not captured",
    "AdvancedOptimizationsIntegrationTest#testSourceInfoForReferenceToImportedSymbol@0": "post-call not captured",
+   "AggressiveInlineAliasesTest#testRewriteSimpleDestructuringAliasesUpdatesCompilerUniqueIdSupplier@0": "post-call not captured",
    "AstValidatorTest#testArrayLit_validLaterEmptyAndSpread@0": "post-call not captured",
    "AstValidatorTest#testAwaitExpression@0": "post-call not captured",
    "AstValidatorTest#testAwaitExpression@1": "post-call not captured",
@@ -1594,6 +1596,8 @@
    "Es6ConvertSuperTest#testAccessingSuperInstanceProperty@0": "post-call not captured",
    "Es6ConvertSuperTest#testAccessingSuperStaticElement@0": "post-call not captured",
    "Es6ConvertSuperTest#testAccessingSuperStaticProperty@0": "post-call not captured",
+   "Es6ConvertSuperTest#testAssigningToSuperInstanceProperty@0": "post-call not captured",
+   "Es6ConvertSuperTest#testAssigningToSuperStaticProperty@0": "post-call not captured",
    "Es6ConvertSuperTest#testCallingSuperInstanceElement@0": "post-call not captured",
    "Es6ConvertSuperTest#testCallingSuperInstanceProperty@0": "post-call not captured",
    "Es6ConvertSuperTest#testCallingSuperStaticElement@0": "post-call not captured",
@@ -1604,6 +1608,8 @@
    "Es6ConvertSuperTest#testSynthesizingConstructorOfBaseInterface@0": "post-call not captured",
    "Es6ConvertSuperTest#testSynthesizingConstructorOfDerivedClassInSource@0": "post-call not captured",
    "Es6ForOfConverterTest#testConstnessPreservedInNewDeclarations@0": "post-call not captured",
+   "Es6ForOfConverterTest#testForOfInlineJsdocPreservedOnLoweredAssign@0": "post-call not captured",
+   "Es6ForOfConverterTest#testForOfInlineJsdocPreservedOnLoweredDeclaration@0": "post-call not captured",
    "Es6NormalizeShorthandPropertiesTest#testNormalizationInSource@0": "recorder-level, placeholder",
    "Es6RewriteClassTest#testClassStatementWithConstructor@0": "post-call not captured",
    "Es6RewriteClassTest#testClassStatementWithConstructor_hasCorrectSourceInfo@0": "post-call not captured",
@@ -1744,6 +1750,8 @@
    "InlineAndCollapsePropertiesTest#testCollapseKeepsSourceInfoForAliases@0": "post-call not captured",
    "InlineAndCollapsePropertiesTest#testStaticFieldOnClassInAliasedNamespace@0": "post-call not captured",
    "InlineFunctionsTest#test6671158@0": "post-call not captured",
+   "InlineFunctionsTest#testDecomposedLogicalAndIifePreservesSourceInfo@0": "post-call not captured",
+   "InlineFunctionsTest#testDecomposedTernaryIifePreservesSourceInfo@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_block@0": "post-call not captured",
    "InlineFunctionsTest#testInline_optChainContinuesAfterCall_direct@0": "post-call not captured",
    "InlineSimpleMethodsTest#testNoInlineOfPrivateMethodCall_knownBug@0": "post-call not captured",
@@ -1760,6 +1768,10 @@
    "IntegrationTest#testTypeCheckAndInference@0": "post-call not captured",
    "IsolatePolyfillsTest#testOptChainNonCallContinuation@0": "post-call not captured",
    "J2clPassTest#testQualifiedInlines_markImplementor@0": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[0]@0": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[0]@1": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[1]@0": "post-call not captured",
+   "JSTypeColorIdHasherTest#haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess[1]@1": "post-call not captured",
    "MakeDeclaredNamesUniqueTest#testConstRemovingRenameClearsIsConstantNameOnVarAndLet@0": "post-call not captured",
    "MakeDeclaredNamesUniqueTest#testConstRemovingRenamePreservesNamedClassExpressionAndOuterConst@0": "post-call not captured",
    "MakeDeclaredNamesUniqueTest#testConstRemovingRenameRefBeforeDeclaration@0": "post-call not captured",
@@ -1832,9 +1844,6 @@
    "ProcessClosurePrimitivesTest#testForwardDeclarations@1": "post-call not captured",
    "ProcessClosurePrimitivesTest#testForwardDeclarations@2": "post-call not captured",
    "ProcessClosureProvidesAndRequiresTest#testSourcePositionPreservation@0": "post-call not captured",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testExternIsNotDeclaredException@0": "post-call not captured",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testInstrumentationMappingIsCreated@0": "post-call not captured",
-   "ProductionCoverageInstrumentationPassIntegrationTest#testNoNameFunctionsAreNamedProperly@0": "post-call not captured",
    "ReferenceCollectorTest#nullishCoalesce@0": "post-call not captured",
    "ReferenceCollectorTest#optChain@0": "post-call not captured",
    "ReferenceCollectorTest#testBasicBlocks@0": "post-call not captured",
@@ -1884,7 +1893,9 @@
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@5": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_staticProperty_untyped@6": "post-call not captured",
    "RenameVarsTest#testRenameSimple@0": "post-call not captured",
+   "RenameVarsTest#testRootWrappedMultiScriptExternsProtected@0": "post-call not captured",
    "ReplaceCssNamesTest#testIgnoreReferencesInCssTsFiles@0": "post-call not captured",
+   "ReplaceMessagesTest#testGenderedMessageUpdatesCompilerUniqueIdSupplier@0": "post-call not captured",
    "ReplaceMessagesTest#testProtectedMessagesAndFallbackAreRemovable@0": "post-call not captured",
    "RewriteAsyncFunctionsTest#testDefaultParameterUsingThis@0": "post-call not captured",
    "RewriteAsyncFunctionsTest#testInnerArrowFunctionUsingArguments@0": "post-call not captured",
@@ -2203,6 +2214,7 @@
    "TypedScopeCreatorTest#testEsModule_importStar_typedefReexported@0": "post-call not captured",
    "TypedScopeCreatorTest#testEsModule_importStar_typedefReexportedThenImportStarred@0": "post-call not captured",
    "TypedScopeCreatorTest#testEsModule_moduleObjectTypeMatchesImportExportAndModuleBody@0": "post-call not captured",
+   "TypedScopeCreatorTest#testFindOverriddenPropertyDoesNotSubstituteNonTemplatizedOwnerMap@0": "post-call not captured",
    "TypedScopeCreatorTest#testForwardReferenceInUnion_extendedInterface_regressionTest@0": "post-call not captured",
    "TypedScopeCreatorTest#testFunctionPrototypeAssignmentPreserved_b253690550@0": "post-call not captured",
    "TypedScopeCreatorTest#testFunctionPrototypeAssignmentType@0": "post-call not captured",
@@ -2408,20 +2420,20 @@
  },
  "methodKey": "Binary#method: the record class's binary simple name (Outer$Inner) and the test method without parameters",
  "recordKey": "Class#method@call: Class = record file stem under corpus/unit/records/, method and call = the record's fields; ~n is appended when n >= 1 earlier records of the file have the same method and call (the key scripts/unit_ratchet_rebase.py maps records by)",
- "reference": "v20261208",
+ "reference": "v20261214",
  "schema": "closure-rs/gate02-ratchet/1",
  "strictPassing": [
   "b",
   "c"
  ],
  "summary": {
-  "dFailingUnits": 13,
-  "excluded": 1064,
-  "excludedFraction": 0.040452,
+  "dFailingUnits": 12,
+  "excluded": 1075,
+  "excludedFraction": 0.0407,
   "postStateUnclassified": 1,
-  "records": 26303,
-  "unclassifiedMethods": 139,
-  "unrepresentable": 1067,
-  "unrepresentableFraction": 0.040566
+  "records": 26413,
+  "unclassifiedMethods": 138,
+  "unrepresentable": 1078,
+  "unrepresentableFraction": 0.040813
  }
 }

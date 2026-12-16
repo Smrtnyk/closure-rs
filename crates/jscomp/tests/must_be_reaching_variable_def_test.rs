@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/MustBeReachingVariableDefTest.java.
 
 #![allow(dead_code)]
@@ -226,6 +226,19 @@ fn test_destructuring_default_value() {
 
     assert_match(r###"var x, obj = {}; D: [[obj[x = 1]] = [x = 2]] = []; U: x;"###);
     assert_match(r###"var x; D: [x = x = 3] = []; U: x"###);
+}
+
+// port: MustBeReachingVariableDefTest#testLogicalAssignment
+#[test]
+fn test_logical_assignment() {
+    // The rhs of a logical assignment is only conditionally evaluated.
+    assert_not_match("var x = 0, y; D: y ||= (x = 1); U: x");
+    assert_not_match("var x = 0, y; D: y &&= (x = 1); U: x");
+    assert_not_match("var x = 0, y; D: y ??= (x = 1); U: x");
+    assert_not_match("var x = 0, y = {}; D: y.p ||= (x = 1); U: x");
+
+    // The lhs is always evaluated.
+    assert_match("var x = 0, y = {}; D: y[x = 1] ||= 2; U: x");
 }
 
 // port: MustBeReachingVariableDefTest#assertMatch

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/MaybeReachingVariableUse.java.
 
 use crate::graph::{
@@ -29,6 +29,7 @@ use crate::{
         DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals, MAX_STEPS_PER_NODE,
         UniqueQueue,
     },
+    evaluation_order::EvaluationOrder,
     must_be_reaching_variable_def::PreparedMustDef,
     node_util::NodeUtil,
     var::VarId,
@@ -481,7 +482,8 @@ impl MaybeReachingVariableUse {
         conditional: bool,
         prepared: &PreparedMustDef<'_>,
     ) {
-        match n.get_token(ast) {
+        let tok = n.get_token(ast);
+        match tok {
             Token::BLOCK | Token::ROOT | Token::FUNCTION => {}
             Token::NAME => {
                 if NodeUtil::is_lhs_by_destructuring(ast, n) {
@@ -512,71 +514,6 @@ impl MaybeReachingVariableUse {
                 }
                 Self::compute_may_use_dense(ast, rhs, cfg_idx, output, conditional, prepared);
             }
-            Token::AND
-            | Token::OR
-            | Token::COALESCE
-            | Token::OPTCHAIN_GETPROP
-            | Token::OPTCHAIN_GETELEM => {
-                Self::compute_may_use_dense(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_idx,
-                    output,
-                    true,
-                    prepared,
-                );
-                Self::compute_may_use_dense(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_idx,
-                    output,
-                    conditional,
-                    prepared,
-                );
-            }
-            Token::OPTCHAIN_CALL => {
-                let first = n.get_first_child(ast);
-                let mut c = n.get_last_child(ast);
-                while c != first {
-                    let child = c.unwrap();
-                    Self::compute_may_use_dense(ast, child, cfg_idx, output, true, prepared);
-                    c = child.get_previous(ast);
-                }
-                Self::compute_may_use_dense(
-                    ast,
-                    first.unwrap(),
-                    cfg_idx,
-                    output,
-                    conditional,
-                    prepared,
-                );
-            }
-            Token::HOOK => {
-                Self::compute_may_use_dense(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_idx,
-                    output,
-                    true,
-                    prepared,
-                );
-                Self::compute_may_use_dense(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    cfg_idx,
-                    output,
-                    true,
-                    prepared,
-                );
-                Self::compute_may_use_dense(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_idx,
-                    output,
-                    conditional,
-                    prepared,
-                );
-            }
             Token::VAR | Token::LET | Token::CONST => {
                 check_state!(
                     n.has_children(ast),
@@ -587,15 +524,7 @@ impl MaybeReachingVariableUse {
                 if var_name.is_destructuring_lhs(ast) {
                     Self::compute_may_use_dense(
                         ast,
-                        var_name.get_first_child(ast).unwrap(),
-                        cfg_idx,
-                        output,
-                        conditional,
-                        prepared,
-                    );
-                    Self::compute_may_use_dense(
-                        ast,
-                        var_name.get_second_child(ast).unwrap(),
+                        var_name,
                         cfg_idx,
                         output,
                         conditional,
@@ -609,25 +538,6 @@ impl MaybeReachingVariableUse {
                     {
                         output[slot] = USE_EMPTY;
                     }
-                }
-            }
-            Token::DEFAULT_VALUE => {
-                let first = n.get_first_child(ast).unwrap();
-                let second = n.get_second_child(ast).unwrap();
-                if first.is_destructuring_pattern(ast) {
-                    Self::compute_may_use_dense(ast, first, cfg_idx, output, conditional, prepared);
-                    Self::compute_may_use_dense(ast, second, cfg_idx, output, true, prepared);
-                } else if first.is_name(ast) {
-                    if !conditional
-                        && let Some(slot) =
-                            prepared.lookup_non_escaped_slot(first.get_string_ref(ast))
-                    {
-                        output[slot] = USE_EMPTY;
-                    }
-                    Self::compute_may_use_dense(ast, second, cfg_idx, output, true, prepared);
-                } else {
-                    Self::compute_may_use_dense(ast, second, cfg_idx, output, true, prepared);
-                    Self::compute_may_use_dense(ast, first, cfg_idx, output, conditional, prepared);
                 }
             }
             _ => {
@@ -652,39 +562,50 @@ impl MaybeReachingVariableUse {
                         conditional,
                         prepared,
                     );
-                } else if n.is_assign(ast)
-                    && n.get_first_child(ast)
-                        .unwrap()
-                        .is_destructuring_pattern(ast)
-                {
-                    Self::compute_may_use_dense(
-                        ast,
-                        n.get_first_child(ast).unwrap(),
-                        cfg_idx,
-                        output,
-                        conditional,
-                        prepared,
-                    );
-                    Self::compute_may_use_dense(
-                        ast,
-                        n.get_second_child(ast).unwrap(),
-                        cfg_idx,
-                        output,
-                        conditional,
-                        prepared,
-                    );
                 } else {
-                    let mut c = n.get_last_child(ast);
-                    while let Some(child) = c {
+                    let parent_cond_tail = EvaluationOrder::has_conditional_tail_token(tok);
+                    if EvaluationOrder::evaluates_last_child_first(ast, n) {
+                        let first = n.get_first_child(ast).unwrap();
+                        let last = n.get_last_child(ast).unwrap();
                         Self::compute_may_use_dense(
                             ast,
-                            child,
+                            first,
                             cfg_idx,
                             output,
                             conditional,
                             prepared,
                         );
-                        c = child.get_previous(ast);
+                        Self::compute_may_use_dense(
+                            ast,
+                            last,
+                            cfg_idx,
+                            output,
+                            conditional || (parent_cond_tail && last != first),
+                            prepared,
+                        );
+                    } else if parent_cond_tail {
+                        let first = n.get_first_child(ast);
+                        let mut c = n.get_last_child(ast);
+                        while let Some(child) = c {
+                            let child_cond = conditional || Some(child) != first;
+                            Self::compute_may_use_dense(
+                                ast, child, cfg_idx, output, child_cond, prepared,
+                            );
+                            c = child.get_previous(ast);
+                        }
+                    } else {
+                        let mut c = n.get_last_child(ast);
+                        while let Some(child) = c {
+                            Self::compute_may_use_dense(
+                                ast,
+                                child,
+                                cfg_idx,
+                                output,
+                                conditional,
+                                prepared,
+                            );
+                            c = child.get_previous(ast);
+                        }
                     }
                 }
             }
@@ -799,84 +720,6 @@ impl MaybeReachingVariableUse {
                     escaped_var_ids,
                 );
             }
-            Token::AND
-            | Token::OR
-            | Token::COALESCE
-            | Token::OPTCHAIN_GETPROP
-            | Token::OPTCHAIN_GETELEM => {
-                Self::compute_may_use_ast(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                );
-                Self::compute_may_use_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                );
-            }
-            Token::OPTCHAIN_CALL => {
-                let mut c = n.get_last_child(ast);
-                while c != n.get_first_child(ast) {
-                    let child = c.unwrap();
-                    Self::compute_may_use_ast(
-                        ast,
-                        child,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                    c = child.get_previous(ast);
-                }
-                Self::compute_may_use_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                );
-            }
-            Token::HOOK => {
-                Self::compute_may_use_ast(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                );
-                Self::compute_may_use_ast(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                );
-                Self::compute_may_use_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                );
-            }
             Token::VAR | Token::LET | Token::CONST => {
                 check_state!(
                     n.has_children(ast),
@@ -887,16 +730,7 @@ impl MaybeReachingVariableUse {
                 if var_name.is_destructuring_lhs(ast) {
                     Self::compute_may_use_ast(
                         ast,
-                        var_name.get_first_child(ast).unwrap(),
-                        cfg_node,
-                        output,
-                        conditional,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                    Self::compute_may_use_ast(
-                        ast,
-                        var_name.get_second_child(ast).unwrap(),
+                        var_name,
                         cfg_node,
                         output,
                         conditional,
@@ -919,65 +753,6 @@ impl MaybeReachingVariableUse {
                     {
                         output.remove_all(var);
                     }
-                }
-            }
-            Token::DEFAULT_VALUE => {
-                let first = n.get_first_child(ast).unwrap();
-                let second = n.get_second_child(ast).unwrap();
-                if first.is_destructuring_pattern(ast) {
-                    Self::compute_may_use_ast(
-                        ast,
-                        first,
-                        cfg_node,
-                        output,
-                        conditional,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                    Self::compute_may_use_ast(
-                        ast,
-                        second,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                } else if first.is_name(ast) {
-                    if !conditional
-                        && let Some(&var) = all_vars_in_fn.get(first.get_string_ref(ast))
-                        && !escaped_var_ids.contains(&var)
-                    {
-                        output.remove_all(var);
-                    }
-                    Self::compute_may_use_ast(
-                        ast,
-                        second,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                } else {
-                    Self::compute_may_use_ast(
-                        ast,
-                        second,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                    Self::compute_may_use_ast(
-                        ast,
-                        first,
-                        cfg_node,
-                        output,
-                        conditional,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
                 }
             }
             _ => {
@@ -1007,12 +782,8 @@ impl MaybeReachingVariableUse {
                         all_vars_in_fn,
                         escaped_var_ids,
                     );
-                } else if n.is_assign(ast)
-                    && n.get_first_child(ast)
-                        .unwrap()
-                        .is_destructuring_pattern(ast)
-                {
-                    Self::compute_may_use_ast(
+                } else if EvaluationOrder::evaluates_last_child_first(ast, n) {
+                    Self::compute_may_use_of_child_ast(
                         ast,
                         n.get_first_child(ast).unwrap(),
                         cfg_node,
@@ -1021,9 +792,9 @@ impl MaybeReachingVariableUse {
                         all_vars_in_fn,
                         escaped_var_ids,
                     );
-                    Self::compute_may_use_ast(
+                    Self::compute_may_use_of_child_ast(
                         ast,
-                        n.get_second_child(ast).unwrap(),
+                        n.get_last_child(ast).unwrap(),
                         cfg_node,
                         output,
                         conditional,
@@ -1033,7 +804,7 @@ impl MaybeReachingVariableUse {
                 } else {
                     let mut c = n.get_last_child(ast);
                     while let Some(child) = c {
-                        Self::compute_may_use_ast(
+                        Self::compute_may_use_of_child_ast(
                             ast,
                             child,
                             cfg_node,
@@ -1047,6 +818,26 @@ impl MaybeReachingVariableUse {
                 }
             }
         }
+    }
+    // port: MaybeReachingVariableUse#computeMayUseOfChild
+    fn compute_may_use_of_child_ast(
+        ast: &Ast,
+        child: NodeId,
+        cfg_node: NodeId,
+        output: &mut ReachingUses,
+        conditional: bool,
+        all_vars_in_fn: &IndexMap<JsString, VarId>,
+        escaped_var_ids: &IndexSet<VarId>,
+    ) {
+        Self::compute_may_use_ast(
+            ast,
+            child,
+            cfg_node,
+            output,
+            conditional || EvaluationOrder::is_conditional_child(ast, child),
+            all_vars_in_fn,
+            escaped_var_ids,
+        );
     }
     // port: MaybeReachingVariableUse#computeMayUse
     fn compute_may_use(
@@ -1091,64 +882,6 @@ impl MaybeReachingVariableUse {
                 }
                 self.compute_may_use(compiler, rhs, cfg_node, output, conditional);
             }
-            Token::AND
-            | Token::OR
-            | Token::COALESCE
-            | Token::OPTCHAIN_GETPROP
-            | Token::OPTCHAIN_GETELEM => {
-                self.compute_may_use(
-                    compiler,
-                    n.get_last_child(compiler).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                );
-                self.compute_may_use(
-                    compiler,
-                    n.get_first_child(compiler).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                );
-            }
-            Token::OPTCHAIN_CALL => {
-                let mut c = n.get_last_child(compiler);
-                while c != n.get_first_child(compiler) {
-                    let child = c.unwrap();
-                    self.compute_may_use(compiler, child, cfg_node, output, true);
-                    c = child.get_previous(compiler);
-                }
-                self.compute_may_use(
-                    compiler,
-                    n.get_first_child(compiler).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                );
-            }
-            Token::HOOK => {
-                self.compute_may_use(
-                    compiler,
-                    n.get_last_child(compiler).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                );
-                self.compute_may_use(
-                    compiler,
-                    n.get_second_child(compiler).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                );
-                self.compute_may_use(
-                    compiler,
-                    n.get_first_child(compiler).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                );
-            }
             Token::VAR | Token::LET | Token::CONST => {
                 check_state!(
                     n.has_children(compiler),
@@ -1157,20 +890,7 @@ impl MaybeReachingVariableUse {
                 );
                 let var_name = n.get_first_child(compiler).unwrap();
                 if var_name.is_destructuring_lhs(compiler) {
-                    self.compute_may_use(
-                        compiler,
-                        var_name.get_first_child(compiler).unwrap(),
-                        cfg_node,
-                        output,
-                        conditional,
-                    );
-                    self.compute_may_use(
-                        compiler,
-                        var_name.get_second_child(compiler).unwrap(),
-                        cfg_node,
-                        output,
-                        conditional,
-                    );
+                    self.compute_may_use(compiler, var_name, cfg_node, output, conditional);
                 } else if let Some(child) = var_name.get_first_child(compiler) {
                     self.compute_may_use(compiler, child, cfg_node, output, conditional);
                     if !conditional {
@@ -1180,26 +900,6 @@ impl MaybeReachingVariableUse {
                             output,
                         );
                     }
-                }
-            }
-            Token::DEFAULT_VALUE => {
-                let first = n.get_first_child(compiler).unwrap();
-                let second = n.get_second_child(compiler).unwrap();
-                if first.is_destructuring_pattern(compiler) {
-                    self.compute_may_use(compiler, first, cfg_node, output, conditional);
-                    self.compute_may_use(compiler, second, cfg_node, output, true);
-                } else if first.is_name(compiler) {
-                    if !conditional {
-                        self.remove_from_use_if_local(
-                            compiler,
-                            first.get_string_ref(compiler),
-                            output,
-                        );
-                    }
-                    self.compute_may_use(compiler, second, cfg_node, output, true);
-                } else {
-                    self.compute_may_use(compiler, second, cfg_node, output, true);
-                    self.compute_may_use(compiler, first, cfg_node, output, conditional);
                 }
             }
             _ => {
@@ -1230,21 +930,17 @@ impl MaybeReachingVariableUse {
                         output,
                         conditional,
                     );
-                } else if n.is_assign(compiler)
-                    && n.get_first_child(compiler)
-                        .unwrap()
-                        .is_destructuring_pattern(compiler)
-                {
-                    self.compute_may_use(
+                } else if EvaluationOrder::evaluates_last_child_first(compiler, n) {
+                    self.compute_may_use_of_child(
                         compiler,
                         n.get_first_child(compiler).unwrap(),
                         cfg_node,
                         output,
                         conditional,
                     );
-                    self.compute_may_use(
+                    self.compute_may_use_of_child(
                         compiler,
-                        n.get_second_child(compiler).unwrap(),
+                        n.get_last_child(compiler).unwrap(),
                         cfg_node,
                         output,
                         conditional,
@@ -1252,12 +948,35 @@ impl MaybeReachingVariableUse {
                 } else {
                     let mut c = n.get_last_child(compiler);
                     while let Some(child) = c {
-                        self.compute_may_use(compiler, child, cfg_node, output, conditional);
+                        self.compute_may_use_of_child(
+                            compiler,
+                            child,
+                            cfg_node,
+                            output,
+                            conditional,
+                        );
                         c = child.get_previous(compiler);
                     }
                 }
             }
         }
+    }
+    // port: MaybeReachingVariableUse#computeMayUseOfChild
+    fn compute_may_use_of_child(
+        &self,
+        compiler: &AbstractCompiler,
+        child: NodeId,
+        cfg_node: NodeId,
+        output: &mut ReachingUses,
+        conditional: bool,
+    ) {
+        self.compute_may_use(
+            compiler,
+            child,
+            cfg_node,
+            output,
+            conditional || EvaluationOrder::is_conditional_child(compiler, child),
+        );
     }
     // port: MaybeReachingVariableUse#addToUseIfLocal
     fn add_to_use_if_local(

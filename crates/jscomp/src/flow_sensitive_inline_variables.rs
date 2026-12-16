@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/AbstractScope.java,
 //   src/com/google/javascript/jscomp/FlowSensitiveInlineVariables.java.
 
@@ -44,6 +44,7 @@ use crate::compiler_pass::CompilerPass;
 use crate::control_flow_analysis::ControlFlowAnalysis;
 use crate::control_flow_graph::ControlFlowGraph;
 use crate::data_flow_analysis::{DataFlowAnalysis, compute_escaped};
+use crate::evaluation_order::EvaluationOrder;
 use crate::function_vars::{
     CollectedVars, FunctionVars, IIFE_SPLIT_MAX_DEPTH, IIFE_SPLIT_MIN_CHARS, callee_iife_function,
     lpt_char_runs, lpt_indices, should_split_cached_iife, splittable_iife_body, unwrap_iife_call,
@@ -3065,12 +3066,12 @@ fn check_post_expressions(
 ) -> bool {
     let mut p = n;
     while p != expression_root {
-        let mut cur = p.get_next(compiler);
+        let mut cur = EvaluationOrder::get_next_evaluated_sibling(compiler, p);
         while let Some(c) = cur {
             if predicate.apply(compiler, ast_analyzer, Some(c)) {
                 return true;
             }
-            cur = c.get_next(compiler);
+            cur = EvaluationOrder::get_next_evaluated_sibling(compiler, c);
         }
         p = p.get_parent(compiler).unwrap();
     }
@@ -3086,12 +3087,12 @@ fn check_post_expressions_readonly(
 ) -> Option<bool> {
     let mut p = n;
     while p != expression_root {
-        let mut cur = p.get_next(ast);
+        let mut cur = EvaluationOrder::get_next_evaluated_sibling(ast, p);
         while let Some(c) = cur {
             if side_effect_predicate_readonly(ast, ast_analyzer, Some(deps_to_check), Some(c))? {
                 return Some(true);
             }
-            cur = c.get_next(ast);
+            cur = EvaluationOrder::get_next_evaluated_sibling(ast, c);
         }
         p = p.get_parent(ast).unwrap();
     }
@@ -3100,9 +3101,6 @@ fn check_post_expressions_readonly(
 
 /// Given an expression by its root and sub-expression n, return true if the predicate is true
 /// for some expression evaluated before n.
-///
-/// In most cases evaluation order follows left-to-right AST order. Destructuring pattern
-/// evaluation is an exception.
 ///
 /// Example:
 ///
@@ -3117,28 +3115,14 @@ fn check_pre_expressions(
 ) -> bool {
     let mut p = n;
     while p != expression_root {
-        let oldest_sibling = p
-            .get_parent(compiler)
-            .unwrap()
-            .get_first_child(compiler)
-            .unwrap();
-        // Evaluate a destructuring assignment right-to-left.
-        if oldest_sibling.is_destructuring_pattern(compiler) {
-            if p.is_destructuring_pattern(compiler)
-                && let Some(next) = p.get_next(compiler)
-                && predicate.apply(compiler, ast_analyzer, Some(next))
-            {
-                return true;
-            }
-            p = p.get_parent(compiler).unwrap();
-            continue;
-        }
-        let mut cur = oldest_sibling;
+        let mut cur =
+            EvaluationOrder::get_first_evaluated_child(compiler, p.get_parent(compiler).unwrap())
+                .unwrap();
         while cur != p {
             if predicate.apply(compiler, ast_analyzer, Some(cur)) {
                 return true;
             }
-            cur = cur.get_next(compiler).unwrap();
+            cur = EvaluationOrder::get_next_evaluated_sibling(compiler, cur).unwrap();
         }
         p = p.get_parent(compiler).unwrap();
     }
@@ -3154,28 +3138,13 @@ fn check_pre_expressions_readonly(
 ) -> Option<bool> {
     let mut p = n;
     while p != expression_root {
-        let oldest_sibling = p.get_parent(ast).unwrap().get_first_child(ast).unwrap();
-        if oldest_sibling.is_destructuring_pattern(ast) {
-            if p.is_destructuring_pattern(ast)
-                && let Some(next) = p.get_next(ast)
-                && side_effect_predicate_readonly(
-                    ast,
-                    ast_analyzer,
-                    Some(deps_to_check),
-                    Some(next),
-                )?
-            {
-                return Some(true);
-            }
-            p = p.get_parent(ast).unwrap();
-            continue;
-        }
-        let mut cur = oldest_sibling;
+        let mut cur =
+            EvaluationOrder::get_first_evaluated_child(ast, p.get_parent(ast).unwrap()).unwrap();
         while cur != p {
             if side_effect_predicate_readonly(ast, ast_analyzer, Some(deps_to_check), Some(cur))? {
                 return Some(true);
             }
-            cur = cur.get_next(ast).unwrap();
+            cur = EvaluationOrder::get_next_evaluated_sibling(ast, cur).unwrap();
         }
         p = p.get_parent(ast).unwrap();
     }

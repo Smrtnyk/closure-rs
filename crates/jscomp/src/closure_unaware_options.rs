@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/ClosureUnawareOptions.java.
 
 //! Port of `ClosureUnawareOptions.java`.
@@ -100,6 +100,21 @@ impl<'a> ClosureUnawareOptions<'a> {
         let shadow_options = &mut self.shadow_options;
         CompilationLevel::SIMPLE_OPTIMIZATIONS.set_options_for_compilation_level(shadow_options);
         shadow_options.set_remove_unused_variables(Reach::ALL);
+        if original.get_variable_renaming()
+            == crate::variable_renaming_policy::VariableRenamingPolicy::OFF
+        {
+            // Closure-unaware code never gets global renaming, so we keep the SIMPLE_OPTIMIZATIONS
+            // policy of renaming only locals, even if the main compilation uses ALL. But if the
+            // main compilation disables variable renaming (e.g. unobfuscated builds), back off
+            // fully.
+            shadow_options.set_variable_renaming(
+                crate::variable_renaming_policy::VariableRenamingPolicy::OFF,
+            );
+            // Coalescing merges local variables and their names, so it is also a form of renaming.
+            // The main compilation turns it off by default when variable renaming is off; match
+            // that.
+            shadow_options.set_coalesce_variable_names(false);
+        }
 
         shadow_options.set_compute_function_side_effects(false); // unsafe for properties.
         shadow_options.set_coding_convention(CodingConventions::get_default());

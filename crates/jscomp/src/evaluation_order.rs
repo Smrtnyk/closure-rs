@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/EvaluationOrder.java.
 
 //! Port of `EvaluationOrder.java`.
@@ -49,25 +49,34 @@ impl EvaluationOrder {
     ///
     /// This only looks at `n`'s immediate parent. An unconditional child of a conditional child
     /// is also conditionally executed.
+    /// Rust-only (performance divergence): whether `parent_tok` is a token whose non-first children
+    /// are conditionally evaluated (`is_conditional_child` without re-reading parent/token).
+    #[inline]
+    pub(crate) const fn has_conditional_tail_token(parent_tok: Token) -> bool {
+        matches!(
+            parent_tok,
+            Token::AND
+                | Token::OR
+                | Token::COALESCE
+                | Token::ASSIGN_AND
+                | Token::ASSIGN_OR
+                | Token::ASSIGN_COALESCE
+                | Token::HOOK
+                | Token::OPTCHAIN_GETPROP
+                | Token::OPTCHAIN_GETELEM
+                | Token::OPTCHAIN_CALL
+                | Token::DEFAULT_VALUE
+        )
+    }
+
     // port: EvaluationOrder#isConditionalChild
+    #[inline]
     pub fn is_conditional_child(ast: &Ast, n: NodeId) -> bool {
         let Some(parent) = n.get_parent(ast) else {
             return false;
         };
-        match parent.get_token(ast) {
-            Token::AND
-            | Token::OR
-            | Token::COALESCE
-            | Token::ASSIGN_AND
-            | Token::ASSIGN_OR
-            | Token::ASSIGN_COALESCE
-            | Token::HOOK
-            | Token::OPTCHAIN_GETPROP
-            | Token::OPTCHAIN_GETELEM
-            | Token::OPTCHAIN_CALL
-            | Token::DEFAULT_VALUE => Some(n) != parent.get_first_child(ast),
-            _ => false,
-        }
+        Self::has_conditional_tail_token(parent.get_token(ast))
+            && Some(n) != parent.get_first_child(ast)
     }
 
     /// Returns whether `parent` evaluates its last child before its other children, rather than
@@ -88,6 +97,7 @@ impl EvaluationOrder {
     /// A `DEFAULT_VALUE` with a name target is treated as evaluating the default first because
     /// the name is only written, after the default value is evaluated.
     // port: EvaluationOrder#evaluatesLastChildFirst
+    #[inline]
     pub fn evaluates_last_child_first(ast: &Ast, parent: NodeId) -> bool {
         match parent.get_token(ast) {
             Token::DESTRUCTURING_LHS => parent.has_two_children(ast),
@@ -111,6 +121,7 @@ impl EvaluationOrder {
     ///
     /// Use with `get_next_evaluated_sibling` to visit the children of a node in evaluation order.
     // port: EvaluationOrder#getFirstEvaluatedChild
+    #[inline]
     pub fn get_first_evaluated_child(ast: &Ast, parent: NodeId) -> Option<NodeId> {
         if Self::evaluates_last_child_first(ast, parent) {
             parent.get_last_child(ast)
@@ -125,6 +136,7 @@ impl EvaluationOrder {
     /// Like `is_evaluated_before_sibling`, this only describes evaluation order. It does not
     /// account for conditionally evaluated children, such as the two arms of a `HOOK`.
     // port: EvaluationOrder#getNextEvaluatedSibling
+    #[inline]
     pub fn get_next_evaluated_sibling(ast: &Ast, n: NodeId) -> Option<NodeId> {
         let parent = n.get_parent(ast).expect("NullPointerException");
         if Self::evaluates_last_child_first(ast, parent) {

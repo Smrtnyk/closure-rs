@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/AbstractCommandLineRunner.java,
 //   src/com/google/javascript/jscomp/CommandLineRunner.java.
 
@@ -98,8 +98,6 @@ pub struct Flags {
     pub segment_of_compilation_to_run: SegmentOfCompilationToRun,
 
     pub variable_map_output_file: String,
-
-    pub instrumentation_mapping_output_file: String,
 
     pub create_name_map_files: bool,
 
@@ -249,8 +247,6 @@ pub struct Flags {
 
     pub instrument_for_coverage_option: String,
 
-    pub production_instrumentation_array_name: String,
-
     pub chunk_output_type: ChunkOutputType,
 
     pub allow_dynamic_import: bool,
@@ -297,7 +293,6 @@ impl Default for Flags {
             filename_to_restore_from: None,
             segment_of_compilation_to_run: SegmentOfCompilationToRun::ENTIRE_COMPILATION,
             variable_map_output_file: "".into(),
-            instrumentation_mapping_output_file: "".into(),
             create_name_map_files: false,
             source_map_include_sources_content: false,
             source_map_merge_identical_segments: true,
@@ -372,7 +367,6 @@ impl Default for Flags {
             renaming: true,
             help_markdown: false,
             instrument_for_coverage_option: "NONE".into(),
-            production_instrumentation_array_name: "".into(),
             chunk_output_type: ChunkOutputType::GLOBAL_NAMESPACE,
             allow_dynamic_import: true,
             dynamic_import_alias: None,
@@ -643,20 +637,6 @@ pub static OPTIONS: &[NamedOptionDef] = &[
         name: "--variable_renaming_report",
         aliases: &[],
         usage: "File where the serialized version of the variable renaming map produced should be saved",
-        meta_var: "",
-        hidden: false,
-        required: false,
-        help: false,
-        depends: &[],
-        forbids: &[],
-        handler: HandlerKind::String,
-        multi_valued: false,
-    },
-    NamedOptionDef {
-        index: 18,
-        name: "--instrument_mapping_report",
-        aliases: &[],
-        usage: "File where the encoded parameters created by Production Instrumentation are mapped to their pre-encoded values. The %outname% placeholder will expand to the name of the output file that the source map corresponds to. Must be used in tandem with --instrument_for_coverage_option=PRODUCTION",
         meta_var: "",
         hidden: false,
         required: false,
@@ -1714,21 +1694,7 @@ pub static OPTIONS: &[NamedOptionDef] = &[
         index: 93,
         name: "--instrument_for_coverage_option",
         aliases: &[],
-        usage: "Enable code instrumentation to perform code coverage analysis. Options are:\n 1. NONE (default)\n 2. LINE - Instrument code by line.\n 3. BRANCH - Instrument code by branch.\n 4. PRODUCTION - Function Instrumentation on compiled JS code.\n",
-        meta_var: "",
-        hidden: false,
-        required: false,
-        help: false,
-        depends: &[],
-        forbids: &[],
-        handler: HandlerKind::String,
-        multi_valued: false,
-    },
-    NamedOptionDef {
-        index: 94,
-        name: "--production_instrumentation_array_name",
-        aliases: &[],
-        usage: "Name of the global array used by production instrumentation. The array name should be declared as an extern so it is not renamed by the compiler. A function that parses the global array should also be included. This flag is to be used in tandem with --instrument_code=PRODUCTION",
+        usage: "Enable code instrumentation to perform code coverage analysis. Options are:\n 1. NONE (default)\n 2. LINE - Instrument code by line.\n",
         meta_var: "",
         hidden: false,
         required: false,
@@ -2045,9 +2011,6 @@ impl Flags {
             17 => {
                 self.variable_map_output_file = value.into_string();
             }
-            18 => {
-                self.instrumentation_mapping_output_file = value.into_string();
-            }
             19 => {
                 self.create_name_map_files = value.into_bool();
             }
@@ -2309,9 +2272,6 @@ impl Flags {
             93 => {
                 self.instrument_for_coverage_option = value.into_string();
             }
-            94 => {
-                self.production_instrumentation_array_name = value.into_string();
-            }
             95 => {
                 self.chunk_output_type = ChunkOutputType::value_of(&value.into_string()).unwrap();
             }
@@ -2366,7 +2326,6 @@ impl Flags {
                 .map(ToString::to_string),
             16 => Some(self.segment_of_compilation_to_run.to_string()),
             17 => Some(self.variable_map_output_file.to_string()),
-            18 => Some(self.instrumentation_mapping_output_file.to_string()),
             19 => Some(self.create_name_map_files.to_string()),
             20 => Some(self.source_map_include_sources_content.to_string()),
             21 => Some(self.source_map_merge_identical_segments.to_string()),
@@ -2447,7 +2406,6 @@ impl Flags {
             91 => Some(self.renaming.to_string()),
             92 => Some(self.help_markdown.to_string()),
             93 => Some(self.instrument_for_coverage_option.to_string()),
-            94 => Some(self.production_instrumentation_array_name.to_string()),
             95 => Some(self.chunk_output_type.to_string()),
             96 => Some(self.allow_dynamic_import.to_string()),
             97 => self.dynamic_import_alias.as_ref().map(ToString::to_string),
@@ -3436,9 +3394,6 @@ impl CommandLineRunner {
         config.set_expected_diagnostics(self.flags.expected_diagnostics.clone());
         config.set_property_map_input_file(self.flags.property_map_input_file.clone());
         config.set_variable_map_input_file(self.flags.variable_map_input_file.clone());
-        config.set_instrumentation_mapping_file(
-            self.flags.instrumentation_mapping_output_file.clone(),
-        );
         config.set_coding_convention(convention);
         config.set_summary_detail_level(self.flags.summary_detail_level);
         config.set_output_wrapper(self.flags.output_wrapper.clone());
@@ -4051,25 +4006,7 @@ impl CommandLineRunner {
             options.set_variable_renaming(VariableRenamingPolicy::OFF);
             options.set_property_renaming(PropertyRenamingPolicy::OFF);
         }
-        if flags.instrument_code_parsed == InstrumentOption::PRODUCTION
-            && flags.instrumentation_mapping_output_file.is_empty()
-        {
-            return Err(FlagUsageException("Expected --instrument_mapping_report to be set when --instrument_for_coverage_option is set to Production".into()).into());
-        }
-        if !flags.instrumentation_mapping_output_file.is_empty()
-            && flags.instrument_code_parsed != InstrumentOption::PRODUCTION
-        {
-            return Err(FlagUsageException("Expected --instrument_for_coverage_option to be passed with PRODUCTION when --instrument_mapping_report is set".into()).into());
-        }
-        if flags.production_instrumentation_array_name.is_empty()
-            && flags.instrument_code_parsed == InstrumentOption::PRODUCTION
-        {
-            return Err(FlagUsageException("Expected --production_instrumentation_array_name to be set when --instrument_for_coverage_option is set to Production".into()).into());
-        }
         options.set_instrument_for_coverage_option(flags.instrument_code_parsed);
-        options.set_production_instrumentation_array_name(
-            flags.production_instrumentation_array_name.clone(),
-        );
         options.set_allow_dynamic_import(flags.allow_dynamic_import);
         if let Some(alias) = &flags.dynamic_import_alias {
             options.set_dynamic_import_alias(alias.clone());
@@ -4671,9 +4608,6 @@ impl CommandLineRunner {
                 .map_err(RunnerException::from)?;
             self.output_manifest()?;
             self.output_bundle()?;
-            self.base
-                .output_instrumentation_mapping()
-                .map_err(RunnerException::from)?;
             if self.base.is_output_in_json() {
                 self.base
                     .output_json_stream()

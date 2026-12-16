@@ -20,106 +20,106 @@
 
 /// `CommandLineRunner.main` calling `<init>`.
 pub const COMMAND_LINE_RUNNER_MAIN_NEW: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2281)";
+    "com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2238)";
 
 /// `CommandLineRunner.main` calling `run`.
 pub const COMMAND_LINE_RUNNER_MAIN_RUN: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2283)";
+    "com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2240)";
 
 /// `CommandLineRunner.<init>` calling `initConfigFromFlags`.
 pub const COMMAND_LINE_RUNNER_INIT_INIT_CONFIG: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.<init>(CommandLineRunner.java:1493)";
+    "com.google.javascript.jscomp.CommandLineRunner.<init>(CommandLineRunner.java:1472)";
 
 /// `CommandLineRunner.initConfigFromFlags` calling `FlagUsageException.<init>`.
-pub const COMMAND_LINE_RUNNER_INIT_CONFIG_FLAG_USAGE: &str = "com.google.javascript.jscomp.CommandLineRunner.initConfigFromFlags(CommandLineRunner.java:1671)";
+pub const COMMAND_LINE_RUNNER_INIT_CONFIG_FLAG_USAGE: &str = "com.google.javascript.jscomp.CommandLineRunner.initConfigFromFlags(CommandLineRunner.java:1650)";
 
 /// `CommandLineRunner.createOptions` calling `java.io.FileInputStream.<init>`.
 pub const COMMAND_LINE_RUNNER_CREATE_OPTIONS_XTB_STREAM: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1953)";
+    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1931)";
 
 /// `CommandLineRunner.createOptions` calling `XtbMessageBundle.<init>`.
 pub const COMMAND_LINE_RUNNER_CREATE_OPTIONS_XTB_BUNDLE: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1953)";
+    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1931)";
 
 /// `CommandLineRunner.createOptions` calling `java.lang.RuntimeException.<init>`.
 pub const COMMAND_LINE_RUNNER_CREATE_OPTIONS_XTB_ERROR: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1957)";
+    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1935)";
 
 /// `CommandLineRunner.createOptions` calling `loadConformanceConfigs`.
 pub const COMMAND_LINE_RUNNER_CREATE_OPTIONS_CONFORMANCE: &str =
-    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1972)";
+    "com.google.javascript.jscomp.CommandLineRunner.createOptions(CommandLineRunner.java:1950)";
 
 /// `CommandLineRunner.loadConformanceConfigs` calling `loadConformanceConfig`.
-pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIGS_LOAD: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfigs(CommandLineRunner.java:2126)";
+pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIGS_LOAD: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfigs(CommandLineRunner.java:2083)";
 
 /// `CommandLineRunner.loadConformanceConfigs` calling `java.lang.RuntimeException.<init>`.
-pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIGS_ERROR: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfigs(CommandLineRunner.java:2128)";
+pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIGS_ERROR: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfigs(CommandLineRunner.java:2085)";
 
 /// `CommandLineRunner.loadConformanceConfig` calling `com.google.common.io.CharSource.read`.
-pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIG_READ: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfig(CommandLineRunner.java:2136)";
+pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIG_READ: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfig(CommandLineRunner.java:2093)";
 
 /// `CommandLineRunner.loadConformanceConfig` calling `com.google.protobuf.TextFormat.merge`.
-pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIG_MERGE: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfig(CommandLineRunner.java:2147)";
+pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIG_MERGE: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfig(CommandLineRunner.java:2104)";
 
 /// `CommandLineRunner.loadConformanceConfig` calling `java.lang.RuntimeException.<init>`.
-pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIG_ERROR: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfig(CommandLineRunner.java:2149)";
+pub const COMMAND_LINE_RUNNER_LOAD_CONFORMANCE_CONFIG_ERROR: &str = "com.google.javascript.jscomp.CommandLineRunner.loadConformanceConfig(CommandLineRunner.java:2106)";
 
 /// `AbstractCommandLineRunner.run` calling `doRun`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_RUN_DO_RUN: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.run(AbstractCommandLineRunner.java:536)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_RUN_DO_RUN: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.run(AbstractCommandLineRunner.java:538)";
 
 /// `AbstractCommandLineRunner.doRun` calling `java.util.logging.Level.parse`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_LOGGING_LEVEL: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1157)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_LOGGING_LEVEL: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1199)";
 
 /// `AbstractCommandLineRunner.doRun` calling `createOptions`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_OPTIONS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1164)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_OPTIONS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1206)";
 
 /// `AbstractCommandLineRunner.doRun` calling `setRunOptions`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_SET_RUN_OPTIONS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1165)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_SET_RUN_OPTIONS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1207)";
 
 /// `AbstractCommandLineRunner.doRun` calling `parseJsonFilesFromInputStream`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_PARSE_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1195)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_PARSE_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1237)";
 
 /// `AbstractCommandLineRunner.doRun` calling `AbstractCommandLineRunner$JsonFileSpec.getSourceMap` (call 1 of 3).
-pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_JSON_SOURCE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1202)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_JSON_SOURCE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1244)";
 
 /// `AbstractCommandLineRunner.doRun` calling `processResults`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_PROCESS_RESULTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1325)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_PROCESS_RESULTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1367)";
 
 /// `AbstractCommandLineRunner.setRunOptions` calling `VariableMap.load` (call 1 of 2).
-pub const ABSTRACT_COMMAND_LINE_RUNNER_SET_RUN_OPTIONS_VARIABLE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.setRunOptions(AbstractCommandLineRunner.java:423)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_SET_RUN_OPTIONS_VARIABLE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.setRunOptions(AbstractCommandLineRunner.java:425)";
 
 /// `AbstractCommandLineRunner.setRunOptions` calling `VariableMap.load` (call 2 of 2).
-pub const ABSTRACT_COMMAND_LINE_RUNNER_SET_RUN_OPTIONS_PROPERTY_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.setRunOptions(AbstractCommandLineRunner.java:427)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_SET_RUN_OPTIONS_PROPERTY_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.setRunOptions(AbstractCommandLineRunner.java:429)";
 
 /// `AbstractCommandLineRunner.parseJsonFilesFromInputStream` calling `com.google.gson.stream.JsonReader.beginArray`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_BEGIN_ARRAY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:556)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_BEGIN_ARRAY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:558)";
 
 /// `AbstractCommandLineRunner.parseJsonFilesFromInputStream` calling `com.google.gson.stream.JsonReader.hasNext`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_HAS_NEXT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:557)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_HAS_NEXT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:559)";
 
 /// `AbstractCommandLineRunner.parseJsonFilesFromInputStream` calling `com.google.gson.Gson.fromJson`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_FROM_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:558)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_FROM_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:560)";
 
 /// `AbstractCommandLineRunner.parseJsonFilesFromInputStream` calling `com.google.gson.stream.JsonReader.endArray`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_END_ARRAY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:561)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PARSE_JSON_END_ARRAY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.parseJsonFilesFromInputStream(AbstractCommandLineRunner.java:563)";
 
 /// `AbstractCommandLineRunner.processResults` calling `outputSingleBinary`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_OUTPUT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1537)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_OUTPUT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1579)";
 
 /// `AbstractCommandLineRunner.outputSingleBinary` calling `createDefaultOutput`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_SINGLE_BINARY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputSingleBinary(AbstractCommandLineRunner.java:1605)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_SINGLE_BINARY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputSingleBinary(AbstractCommandLineRunner.java:1644)";
 
 /// `AbstractCommandLineRunner.createDefaultOutput` calling `fileNameToLegacyOutputWriter`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_DEFAULT_OUTPUT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createDefaultOutput(AbstractCommandLineRunner.java:1128)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_DEFAULT_OUTPUT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createDefaultOutput(AbstractCommandLineRunner.java:1170)";
 
 /// `AbstractCommandLineRunner.fileNameToLegacyOutputWriter` calling `filenameToOutputStream`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_LEGACY_OUTPUT_WRITER: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.fileNameToLegacyOutputWriter(AbstractCommandLineRunner.java:1876)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_LEGACY_OUTPUT_WRITER: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.fileNameToLegacyOutputWriter(AbstractCommandLineRunner.java:1915)";
 
 /// `AbstractCommandLineRunner.fileNameToOutputWriter2` calling `filenameToOutputStream`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_WRITER2: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.fileNameToOutputWriter2(AbstractCommandLineRunner.java:1891)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_WRITER2: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.fileNameToOutputWriter2(AbstractCommandLineRunner.java:1930)";
 
 /// `AbstractCommandLineRunner.filenameToOutputStream` calling `java.io.FileOutputStream.<init>`.
-pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.filenameToOutputStream(AbstractCommandLineRunner.java:1899)";
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.filenameToOutputStream(AbstractCommandLineRunner.java:1938)";
 
 /// `VariableMap.load` calling `com.google.common.io.Files.toByteArray`.
 pub const VARIABLE_MAP_LOAD_READ: &str =

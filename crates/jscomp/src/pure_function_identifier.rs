@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/PureFunctionIdentifier.java.
 
 //! Port of `PureFunctionIdentifier.java`: computes function purity and annotates invocation nodes
@@ -1034,7 +1034,9 @@ impl PureFunctionIdentifier {
         let mut in_queue = vec![false; n];
         for i in 0..n {
             if !self.reverse_call_edges[i].is_empty()
-                && (self.summaries[i].bitmask != 0 || self.summaries[i].mutated_param_mask != 0)
+                && (self.summaries[i].bitmask != 0
+                    || self.summaries[i].mutated_param_mask != 0
+                    || self.summaries[i].returns_non_local)
             {
                 in_queue[i] = true;
                 queue.push_back(SummaryId(i));
@@ -1096,8 +1098,12 @@ impl PureFunctionIdentifier {
             if callee_summary.function_throws() {
                 flags.set_throws();
             }
-            if is_call_or_ttl && callee_summary.mutates_this() {
-                flags.set_mutates_this();
+            if is_call_or_ttl {
+                if callee_summary.mutates_this() {
+                    flags.set_mutates_this();
+                }
+            } else if call_node.is_new(compiler) && callee_summary.returns_non_local() {
+                flags.set_mutates_global_state();
             }
         } else {
             let callee_summaries = self.get_summaries_for_callee(compiler, call_node);
@@ -1123,13 +1129,20 @@ impl PureFunctionIdentifier {
                         flags.set_throws();
                     }
 
-                    if is_call_or_ttl && callee_summary.mutates_this() {
-                        // A summary for "f" maps to both "f()" and "f.call()" nodes.
-                        if via_call_or_apply {
-                            flags.set_mutates_arguments(); // `this` is actually an argument.
-                        } else {
-                            flags.set_mutates_this();
+                    if is_call_or_ttl {
+                        if callee_summary.mutates_this() {
+                            // A summary for "f" maps to both "f()" and "f.call()" nodes.
+                            if via_call_or_apply {
+                                flags.set_mutates_arguments(); // `this` is actually an argument.
+                            } else {
+                                flags.set_mutates_this();
+                            }
                         }
+                    } else if call_node.is_new(compiler) && callee_summary.returns_non_local() {
+                        // A constructor (or its superclass) that returns a non-local value may
+                        // cause subclass field initializers or `this` mutations to modify an
+                        // existing object.
+                        flags.set_mutates_global_state();
                     }
                 }
             }
@@ -1216,8 +1229,12 @@ impl PureFunctionIdentifier {
             if callee_summary.function_throws() {
                 flags.set_throws();
             }
-            if is_call_or_ttl && callee_summary.mutates_this() {
-                flags.set_mutates_this();
+            if is_call_or_ttl {
+                if callee_summary.mutates_this() {
+                    flags.set_mutates_this();
+                }
+            } else if call_tok == Token::NEW && callee_summary.returns_non_local() {
+                flags.set_mutates_global_state();
             }
         } else {
             let mut leaves = Vec::new();
@@ -1254,12 +1271,16 @@ impl PureFunctionIdentifier {
                 if callee_summary.function_throws() {
                     flags.set_throws();
                 }
-                if is_call_or_ttl && callee_summary.mutates_this() {
-                    if via_call_or_apply {
-                        flags.set_mutates_arguments();
-                    } else {
-                        flags.set_mutates_this();
+                if is_call_or_ttl {
+                    if callee_summary.mutates_this() {
+                        if via_call_or_apply {
+                            flags.set_mutates_arguments();
+                        } else {
+                            flags.set_mutates_this();
+                        }
                     }
+                } else if call_tok == Token::NEW && callee_summary.returns_non_local() {
+                    flags.set_mutates_global_state();
                 }
             };
             if !valid {
@@ -1645,14 +1666,20 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
                 "CLOSURE_RS_PFI_PARALLEL=verify: all_function_calls mismatch"
             );
             for i in 0..initial_summary_count {
+                let par_rnl = !self.summaries[i].mutates_global_state()
+                    && self.summaries[i].returns_non_local;
+                let ser_rnl = !serial.summaries[i].mutates_global_state()
+                    && serial.summaries[i].returns_non_local;
                 assert_eq!(
                     (
                         self.summaries[i].bitmask,
-                        self.summaries[i].mutated_param_mask
+                        self.summaries[i].mutated_param_mask,
+                        par_rnl,
                     ),
                     (
                         serial.summaries[i].bitmask,
-                        serial.summaries[i].mutated_param_mask
+                        serial.summaries[i].mutated_param_mask,
+                        ser_rnl,
                     ),
                     "CLOSURE_RS_PFI_PARALLEL=verify: summary #{} ({}) mismatch",
                     i,
@@ -2070,6 +2097,17 @@ impl<'a> FunctionBodyAnalyzer<'a> {
 
             Token::THROW => {
                 self.record_throws_based_on_context(traversal.get_compiler(), encloser_summary);
+            }
+
+            Token::RETURN => {
+                if node.has_children(traversal) {
+                    let return_value = node.get_only_child(traversal);
+                    if !return_value.is_this(traversal)
+                        && !NodeUtil::evaluates_to_local_value(traversal, return_value)
+                    {
+                        self.summary(encloser_summary).set_returns_non_local();
+                    }
+                }
             }
 
             Token::YIELD => {
@@ -2812,11 +2850,15 @@ impl SideEffectPropagation {
         // read through its handle at each use, as Java reads the shared object.
         let initial_caller_flags = summaries[caller.0].bitmask;
         let initial_caller_param_mask = summaries[caller.0].mutated_param_mask;
+        let initial_caller_returns_non_local = summaries[caller.0].returns_non_local;
 
         if self.caller_is_alias {
             let callee_bitmask = summaries[callee.0].bitmask;
             summaries[caller.0].set_mask(callee_bitmask);
             summaries[caller.0].mutated_param_mask |= summaries[callee.0].mutated_param_mask;
+            if summaries[callee.0].returns_non_local() {
+                summaries[caller.0].set_returns_non_local();
+            }
         } else if summaries[callee.0].mutates_global_state() {
             // If the callee modifies global state then so does that caller.
             summaries[caller.0]
@@ -2838,6 +2880,19 @@ impl SideEffectPropagation {
                 summaries[caller.0]
                     .set_mutates_global_state_and_all_other_flags(compiler, self.invocation);
             }
+            if summaries[callee.0].returns_non_local() {
+                let invocation = self.invocation.unwrap();
+                if invocation
+                    .get_first_child(compiler)
+                    .unwrap()
+                    .is_super(compiler)
+                {
+                    summaries[caller.0].set_returns_non_local();
+                } else if invocation.is_new(compiler) {
+                    summaries[caller.0]
+                        .set_mutates_global_state_and_all_other_flags(compiler, self.invocation);
+                }
+            }
             if summaries[callee.0].mutates_this() {
                 if self.invocation.unwrap().is_new(compiler) {
                     // NEWing a constructor provide a unescaped "this" making side-effects
@@ -2856,6 +2911,7 @@ impl SideEffectPropagation {
 
         summaries[caller.0].bitmask != initial_caller_flags
             || summaries[caller.0].mutated_param_mask != initial_caller_param_mask
+            || summaries[caller.0].returns_non_local != initial_caller_returns_non_local
     }
 }
 
@@ -2881,6 +2937,11 @@ struct AmbiguatedFunctionSummary {
     bitmask: i32,
     // The indices of the parameters (0..63) mutated by this function, if MUTATES_ARGUMENTS is set.
     mutated_param_mask: i64,
+    // Whether this function (or a superclass constructor it invokes via `super()`) may return a
+    // non-local value other than `this`. Ignored for regular calls, but marks `new` invocations as
+    // impure because subclass field initializers or `this` mutations would modify the returned
+    // object.
+    returns_non_local: bool,
     collect_impure_debugging_reason: bool,
     // FUNCTION nodes with a name corresponding to this summary that are impure.
     // Only ever initialized if `collect_impure_debugging_reason` is true, and if
@@ -2918,6 +2979,7 @@ impl AmbiguatedFunctionSummary {
             id,
             bitmask: 0,
             mutated_param_mask: 0,
+            returns_non_local: false,
             collect_impure_debugging_reason: false,
             impure_function_reasons_for_debugging: None,
         }
@@ -3014,6 +3076,16 @@ impl AmbiguatedFunctionSummary {
         self.maybe_collect_impure_debugging_reason(ast, debugging_reason);
         self.mutated_param_mask = !0;
         self.set_mask(Self::MUTATES_ARGUMENTS)
+    }
+
+    // port: PureFunctionIdentifier.AmbiguatedFunctionSummary#returnsNonLocal
+    fn returns_non_local(&self) -> bool {
+        self.returns_non_local
+    }
+
+    // port: PureFunctionIdentifier.AmbiguatedFunctionSummary#setReturnsNonLocal
+    fn set_returns_non_local(&mut self) {
+        self.returns_non_local = true;
     }
 
     /// Marks the function as mutating the parameter at `param_index`.
@@ -3478,6 +3550,7 @@ struct FinishedFunctionResult {
     fallback: bool,
     direct_bitmask: i32,
     direct_mutated_param_mask: i64,
+    direct_returns_non_local: bool,
     edges: Vec<FinishedCallEdge>,
 }
 
@@ -3575,6 +3648,7 @@ struct PfiUnitOutput {
     /// Populated only for `IifeBodyChunk` when `!header.skip_body_analysis`.
     iife_direct_bitmask: i32,
     iife_direct_mutated_param_mask: i64,
+    iife_direct_returns_non_local: bool,
     iife_header_skiplisted: Vec<usize>,
     iife_header_tainted: Vec<usize>,
     iife_deferred_calls: Vec<IifeDeferredCall>,
@@ -3589,6 +3663,7 @@ struct PfiFnFrame {
     name_mask: u64,
     direct_bitmask: i32,
     direct_mutated_param_mask: i64,
+    direct_returns_non_local: bool,
     hit_global_mutation: bool,
 }
 
@@ -3883,6 +3958,7 @@ impl<'a> PfiWorker<'a> {
             fallback: false,
             direct_bitmask: 0,
             direct_mutated_param_mask: 0,
+            direct_returns_non_local: false,
             edges: Vec::new(),
         });
 
@@ -3908,6 +3984,7 @@ impl<'a> PfiWorker<'a> {
                 name_mask: 0,
                 direct_bitmask: 0,
                 direct_mutated_param_mask: 0,
+                direct_returns_non_local: false,
                 hit_global_mutation: false,
             });
             let _ = self.walk_skip_node(params);
@@ -3924,6 +4001,7 @@ impl<'a> PfiWorker<'a> {
             name_mask: 0,
             direct_bitmask: 0,
             direct_mutated_param_mask: 0,
+            direct_returns_non_local: false,
             hit_global_mutation: false,
         });
 
@@ -4005,6 +4083,7 @@ impl<'a> PfiWorker<'a> {
                 let slot = &mut self.results[fn_res_idx];
                 slot.direct_bitmask = direct_bitmask;
                 slot.direct_mutated_param_mask = direct_mutated_param_mask;
+                slot.direct_returns_non_local = frame.direct_returns_non_local;
                 slot.edges = edges;
             }
             Err(()) => {
@@ -4018,6 +4097,7 @@ impl<'a> PfiWorker<'a> {
                     fallback: true,
                     direct_bitmask: 0,
                     direct_mutated_param_mask: 0,
+                    direct_returns_non_local: false,
                     edges: Vec::new(),
                 });
                 self.all_function_calls.truncate(calls_start);
@@ -4537,8 +4617,24 @@ impl<'a> PfiWorker<'a> {
                 }
                 return Err(());
             }
+            Token::RETURN => {
+                if let Some(return_value) = n.get_first_child(ast) {
+                    if self.fn_stack.last().unwrap().hit_global_mutation {
+                        self.walk_skip_node(return_value)?;
+                    } else {
+                        self.walk_fn_node(return_value)?;
+                        if !self.fn_stack.last().unwrap().hit_global_mutation
+                            && !self.fn_stack.last().unwrap().direct_returns_non_local
+                            && !return_value.is_this(ast)
+                            && !NodeUtil::evaluates_to_local_value(ast, return_value)
+                        {
+                            self.fn_stack.last_mut().unwrap().direct_returns_non_local = true;
+                        }
+                    }
+                }
+                return Ok(());
+            }
             Token::EXPR_RESULT
-            | Token::RETURN
             | Token::IF
             | Token::WHILE
             | Token::DO
@@ -4780,6 +4876,17 @@ impl<'a> PfiWorker<'a> {
 
             Token::THROW | Token::AWAIT => {
                 self.record_throws_in_fn();
+            }
+
+            Token::RETURN => {
+                if node.has_children(ast) {
+                    let return_value = node.get_only_child(ast);
+                    if !return_value.is_this(ast)
+                        && !NodeUtil::evaluates_to_local_value(ast, return_value)
+                    {
+                        self.fn_stack.last_mut().unwrap().direct_returns_non_local = true;
+                    }
+                }
             }
 
             Token::YIELD => {
@@ -5081,6 +5188,7 @@ impl<'a> PfiWorker<'a> {
             name_mask: header.name_mask,
             direct_bitmask: 0,
             direct_mutated_param_mask: 0,
+            direct_returns_non_local: false,
             hit_global_mutation: header.skip_body_analysis,
         });
 
@@ -5106,6 +5214,7 @@ impl<'a> PfiWorker<'a> {
                 all_function_calls: std::mem::take(&mut self.all_function_calls),
                 iife_direct_bitmask: 0,
                 iife_direct_mutated_param_mask: 0,
+                iife_direct_returns_non_local: false,
                 iife_header_skiplisted: Vec::new(),
                 iife_header_tainted: Vec::new(),
                 iife_deferred_calls: Vec::new(),
@@ -5197,6 +5306,7 @@ impl<'a> PfiWorker<'a> {
             all_function_calls: std::mem::take(&mut self.all_function_calls),
             iife_direct_bitmask: direct_bitmask,
             iife_direct_mutated_param_mask: direct_mutated_param_mask,
+            iife_direct_returns_non_local: frame.direct_returns_non_local,
             iife_header_skiplisted,
             iife_header_tainted,
             iife_deferred_calls,
@@ -5317,6 +5427,7 @@ fn try_build_iife_pfi_header_for_fn(
             name_mask: 0,
             direct_bitmask: 0,
             direct_mutated_param_mask: 0,
+            direct_returns_non_local: false,
             hit_global_mutation: false,
         });
         let s0 = worker.push_empty_scope(false);
@@ -5471,6 +5582,7 @@ fn try_split_iife_statement(
 struct IifeAccum {
     bitmask: i32,
     param_mask: i64,
+    returns_non_local: bool,
     skiplisted: Vec<bool>,
     tainted: Vec<bool>,
     deferred: Vec<IifeDeferredCall>,
@@ -5728,6 +5840,7 @@ impl PureFunctionIdentifier {
                         all_function_calls: std::mem::take(&mut worker.all_function_calls),
                         iife_direct_bitmask: 0,
                         iife_direct_mutated_param_mask: 0,
+                        iife_direct_returns_non_local: false,
                         iife_header_skiplisted: Vec::new(),
                         iife_header_tainted: Vec::new(),
                         iife_deferred_calls: Vec::new(),
@@ -5750,6 +5863,7 @@ impl PureFunctionIdentifier {
                         all_function_calls: std::mem::take(&mut worker.all_function_calls),
                         iife_direct_bitmask: 0,
                         iife_direct_mutated_param_mask: 0,
+                        iife_direct_returns_non_local: false,
                         iife_header_skiplisted: Vec::new(),
                         iife_header_tainted: Vec::new(),
                         iife_deferred_calls: Vec::new(),
@@ -5766,6 +5880,7 @@ impl PureFunctionIdentifier {
                         all_function_calls: std::mem::take(&mut worker.all_function_calls),
                         iife_direct_bitmask: 0,
                         iife_direct_mutated_param_mask: 0,
+                        iife_direct_returns_non_local: false,
                         iife_header_skiplisted: Vec::new(),
                         iife_header_tainted: Vec::new(),
                         iife_deferred_calls: Vec::new(),
@@ -5782,6 +5897,7 @@ impl PureFunctionIdentifier {
                         all_function_calls: std::mem::take(&mut worker.all_function_calls),
                         iife_direct_bitmask: 0,
                         iife_direct_mutated_param_mask: 0,
+                        iife_direct_returns_non_local: false,
                         iife_header_skiplisted: Vec::new(),
                         iife_header_tainted: Vec::new(),
                         iife_deferred_calls: Vec::new(),
@@ -5962,6 +6078,7 @@ impl PureFunctionIdentifier {
                         IifeAccum {
                             bitmask: 0,
                             param_mask: 0,
+                            returns_non_local: false,
                             skiplisted: vec![false; header.vars.len()],
                             tainted: vec![false; header.vars.len()],
                             deferred: Vec::new(),
@@ -5972,6 +6089,7 @@ impl PureFunctionIdentifier {
                         if !header.skip_body_analysis {
                             accum.bitmask |= out.iife_direct_bitmask;
                             accum.param_mask |= out.iife_direct_mutated_param_mask;
+                            accum.returns_non_local |= out.iife_direct_returns_non_local;
                             for v in out.iife_header_skiplisted {
                                 accum.skiplisted[v] = true;
                             }
@@ -6024,7 +6142,12 @@ impl PureFunctionIdentifier {
                                 }
                             }
 
-                            self.apply_direct_flags(header.fn_node, iife_bitmask, iife_param_mask);
+                            self.apply_direct_flags(
+                                header.fn_node,
+                                iife_bitmask,
+                                iife_param_mask,
+                                accum.returns_non_local,
+                            );
 
                             if !hit_global && !accum.deferred.is_empty() {
                                 let mut edges = Vec::new();
@@ -6155,8 +6278,14 @@ impl PureFunctionIdentifier {
         }
     }
 
-    fn apply_direct_flags(&mut self, fn_node: NodeId, bitmask: i32, mutated_param_mask: i64) {
-        if bitmask == 0 && mutated_param_mask == 0 {
+    fn apply_direct_flags(
+        &mut self,
+        fn_node: NodeId,
+        bitmask: i32,
+        mutated_param_mask: i64,
+        returns_non_local: bool,
+    ) {
+        if bitmask == 0 && mutated_param_mask == 0 && !returns_non_local {
             return;
         }
         let Some(list) = self
@@ -6172,6 +6301,7 @@ impl PureFunctionIdentifier {
             }
             summary.bitmask |= bitmask;
             summary.mutated_param_mask |= mutated_param_mask;
+            summary.returns_non_local |= returns_non_local;
         }
     }
 
@@ -6203,6 +6333,7 @@ impl PureFunctionIdentifier {
                 res.function,
                 res.direct_bitmask,
                 res.direct_mutated_param_mask,
+                res.direct_returns_non_local,
             );
             if !res.edges.is_empty() {
                 pending_fn_edges.push((res.function, res.edges));

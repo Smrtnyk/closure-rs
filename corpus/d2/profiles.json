@@ -2,9 +2,9 @@
   "schema": 1,
   "doc": "corpus/d2/PROFILES.md",
   "reference": {
-    "commit": "ab8910a1643ac88c196a9f63e5a3ee0974eff610",
-    "jar": "build/reference-v20261208/closure-compiler.jar",
-    "jar_sha256": "2e586bbf4ff3e6b5e4ea8967ef56ba7ffb92f7252332448969aa9e038bad8a35"
+    "commit": "256ac6ac716a7c66d12fef3824e082a70c586504",
+    "jar": "build/reference-v20261214/closure-compiler.jar",
+    "jar_sha256": "fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32"
   },
   "out_dir_template": "build/golden-tmp/{case_id}/{profile}",
   "argv_order": ["profile.flags", "case.extra_flags", "--externs", "--js (inputs, then shims)", "--chunk (chunk profiles)", "output flag"],

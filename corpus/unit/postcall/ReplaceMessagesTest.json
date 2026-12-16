@@ -4,6 +4,12 @@
   "note": "classify batch 16 (FORMAT.md \"corpus/unit/postcall/<Class>.json\"); re-checked by classify batch 13.",
   "methods": [
     {
+      "method": "testGenderedMessageUpdatesCompilerUniqueIdSupplier",
+      "status": "unclassified",
+      "note": "Asserts compiler.getUniqueIdSupplier().getUniqueId(input) equals \"m1146332801$1\" after test() (ReplaceMessagesTest.java:2816-2844); neutral string value, not Java-internal state.",
+      "pending": "FORMAT.md \"Post-call snapshot\" compiler.uniqueIdSupplier: asserts compiler.getUniqueIdSupplier().getUniqueId(input) == \"m1146332801$1\", a neutral string counter on Compiler.uniqueIdSupplier not yet produced in postCall.compiler. Captured once the recorder writes the post-call uniqueIdSupplier state."
+    },
+    {
       "method": "testProtectedMessagesAndFallbackAreRemovable",
       "status": "unclassified",
       "note": "the assertNode(...).isName(...) checks in the same block are implied by the replayed output comparison; the test reads MSG_A's call twice (line 263), so MSG_B's call is not actually checked; classify batch 13 re-checked the source and the record's postCall keys",

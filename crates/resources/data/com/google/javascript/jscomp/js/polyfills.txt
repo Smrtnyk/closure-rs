@@ -1,5 +1,6 @@
 AggregateError es_2021 es3 es6/promise/aggregateerror
 Array.from es6 es3 es6/array/from
+Array.fromAsync es_next es3 es6/array/fromasync
 Array.of es6 es3 es6/array/of
 Array.prototype.at es_next es5 es6/array/at
 Array.prototype.copyWithin es6 es3 es6/array/copywithin
@@ -141,6 +142,7 @@ Promise es6 es3 es6/promise/promise
 Promise.allSettled es_2020 es3 es6/promise/allSettled
 Promise.any es_2021 es3 es6/promise/any
 Promise.prototype.finally es9 es3 es6/promise/finally
+Promise.try es_next es3 es6/promise/try
 Promise.withResolvers es_next es3 es6/promise/withResolvers
 Proxy es6 es6
 Reflect es6 es3 es6/reflect/reflect

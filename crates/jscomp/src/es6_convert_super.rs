@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/Es6ConvertSuper.java,
 //   src/com/google/javascript/jscomp/NodeTraversal.java.
 
@@ -268,8 +268,16 @@ impl Es6ConvertSuper {
         check_state!(node.is_super(t), "%s", node.to_string(t));
         let grandparent = parent.get_parent(t).unwrap();
 
-        if NodeUtil::is_l_value(t, parent) {
-            // We don't support assigning to a super property
+        let clazz = NodeUtil::get_enclosing_class(t, node).unwrap();
+        let super_name = clazz.get_second_child(t).unwrap();
+
+        // Only plain assignments whose result is unused (e.g. `super.x = v;`) are supported;
+        // compound assignments, increment/decrement and destructuring are not.
+        let is_assignment = grandparent.is_assign(t)
+            && grandparent.get_first_child(t) == Some(parent)
+            && !NodeUtil::is_expression_result_used(t, grandparent)
+            && super_name.is_qualified_name(t);
+        if NodeUtil::is_l_value(t, parent) && !is_assignment {
             let error = JSError::make(
                 t,
                 parent,
@@ -280,8 +288,6 @@ impl Es6ConvertSuper {
             return;
         }
 
-        let clazz = NodeUtil::get_enclosing_class(t, node).unwrap();
-        let super_name = clazz.get_second_child(t).unwrap();
         if !super_name.is_qualified_name(t) {
             // This will be reported as an error in Es6ToEs3Converter.
             return;
@@ -299,26 +305,32 @@ impl Es6ConvertSuper {
                 .srcref_tree(compiler, node)
         };
 
-        if parent.is_get_prop(compiler)
-            && compiler
-                .get_accessor_summary()
-                .expect("Compiler#getAccessorSummary")
-                .get_kind(&parent.get_string(compiler))
-                .has_getter()
+        let change_scope = if is_assignment {
+            grandparent.get_parent(compiler).unwrap()
+        } else {
+            grandparent
+        };
+        if is_assignment
+            || (parent.is_get_prop(compiler)
+                && compiler
+                    .get_accessor_summary()
+                    .expect("Compiler#getAccessorSummary")
+                    .get_kind(&parent.get_string(compiler))
+                    .has_getter())
         {
             // Rewrites
             //   super.x
             // as
-            //   Reflect.get(super, JSCompiler_renameProperty('x', ParentClass), this)
+            //   Reflect.get(super, JSCompiler_renameProperty('x', super), this)
+            // and
+            //   super.x = value
+            // as
+            //   Reflect.set(super, JSCompiler_renameProperty('x', super), value, this)
+            // Unlike a strict mode `super.x = value`, Reflect.set returns false rather than
+            // throwing when the assignment fails, which matches the rewrite of super assignments
+            // in private methods.
             let super_placeholder = IR::name(compiler, "sp"); // No need for type info as this will be replaced.
-
-            let reflect = af.create_constant_name(
-                compiler,
-                "Reflect",
-                AstFactory::type_(standard_colors::UNKNOWN.clone()),
-            );
-            let reflect_get = af.create_get_prop_with_unknown_type(compiler, reflect, "get");
-            let property_arg = if parent.is_get_prop(compiler) {
+            let property_key = if parent.is_get_prop(compiler) {
                 let rename_fn = af.create_name(
                     compiler,
                     NodeUtil::JSC_PROPERTY_NAME_FN,
@@ -326,32 +338,53 @@ impl Es6ConvertSuper {
                 );
                 let prop_name = parent.get_string(compiler);
                 let prop_string = af.create_string(compiler, prop_name);
-                let super_name_clone = super_name.clone_tree(compiler).srcref_tree(compiler, node);
+                let new_prop_clone = new_prop.clone_tree(compiler);
                 af.create_call(
                     compiler,
                     rename_fn,
                     AstFactory::type_(standard_colors::STRING.clone()),
-                    &[prop_string, super_name_clone],
+                    &[prop_string, new_prop_clone],
                 )
             } else {
-                // For getElem, we just use the accessor value in the Reflect.get call.
                 let accessor = node.get_next(compiler).unwrap();
                 accessor.detach(compiler);
                 accessor
             };
-            let this_node = af.create_this(compiler, AstFactory::type_node(clazz));
-            let reflect_get_call = af
-                .create_call(
+            let this_node = if enclosing_member_def.is_static_member(compiler) {
+                af.create_this(compiler, AstFactory::type_node(clazz))
+            } else {
+                af.create_this_for_es6_class(compiler, clazz)
+            };
+            this_node.make_non_indexable(compiler); // no direct correlation with original source
+            let reflect = af.create_constant_name(
+                compiler,
+                "Reflect",
+                AstFactory::type_(standard_colors::UNKNOWN.clone()),
+            );
+
+            let replaced = if is_assignment { grandparent } else { parent };
+            let reflect_call = if is_assignment {
+                let reflect_set = af.create_get_prop_with_unknown_type(compiler, reflect, "set");
+                let rhs = grandparent.get_second_child(compiler).unwrap();
+                rhs.detach(compiler);
+                af.create_call(
+                    compiler,
+                    reflect_set,
+                    AstFactory::type_(standard_colors::BOOLEAN.clone()),
+                    &[super_placeholder, property_key, rhs, this_node],
+                )
+            } else {
+                let reflect_get = af.create_get_prop_with_unknown_type(compiler, reflect, "get");
+                af.create_call(
                     compiler,
                     reflect_get,
                     AstFactory::type_node(parent),
-                    &[super_placeholder, property_arg, this_node],
+                    &[super_placeholder, property_key, this_node],
                 )
-                .srcref_tree_if_missing(compiler, parent);
-
-            // Replace the getProp/getElem with the Reflect.get call.
-            parent.replace_with(compiler, reflect_get_call);
-            // Swap in the `n` (super) where it goes in the Reflect.get call.
+            };
+            reflect_call.srcref_tree_if_missing(compiler, replaced);
+            replaced.replace_with(compiler, reflect_call);
+            // Swap in the `super` node, which is replaced below.
             node.detach(compiler);
             super_placeholder.replace_with(compiler, node);
 
@@ -363,7 +396,7 @@ impl Es6ConvertSuper {
         node.replace_with(compiler, new_prop);
         new_prop.set_original_name(compiler, Some("super".into()));
 
-        compiler.report_change_to_enclosing_scope(grandparent);
+        compiler.report_change_to_enclosing_scope(change_scope);
     }
 
     // port: Es6ConvertSuper#ensureNoCollapseOnStaticMemberDef

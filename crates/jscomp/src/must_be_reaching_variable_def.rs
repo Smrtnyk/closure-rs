@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/MustBeReachingVariableDef.java.
 
 use crate::graph::adjacency_graph::AdjacencyGraph;
@@ -24,6 +24,7 @@ use crate::{
         DataFlowAnalysis, DataFlowAnalysisState, FlowJoiner, LatticeEquals, MAX_STEPS_PER_NODE,
         UniqueQueue,
     },
+    evaluation_order::EvaluationOrder,
     graph::{
         di_graph::{DiGraph, DiGraphNode},
         graph::Graph,
@@ -721,7 +722,8 @@ impl<'a> PreparedMustDef<'a> {
         defs: &mut Vec<DenseDef>,
         def_cache: &mut LookupMap<(NodeId, Option<NodeId>), u32>,
     ) {
-        match n.get_token(ast) {
+        let tok = n.get_token(ast);
+        match tok {
             Token::BLOCK | Token::ROOT | Token::FUNCTION => {}
             Token::WHILE | Token::DO | Token::IF | Token::FOR => self.compute_must_def_dense(
                 ast,
@@ -755,177 +757,41 @@ impl<'a> PreparedMustDef<'a> {
                     self.compute_must_def_dense(ast, lhs, cfg_node, output, true, defs, def_cache);
                 }
             }
-            Token::OPTCHAIN_GETPROP => self.compute_must_def_dense(
-                ast,
-                n.get_first_child(ast).unwrap(),
-                cfg_node,
-                output,
-                conditional,
-                defs,
-                def_cache,
-            ),
-            Token::AND | Token::OR | Token::COALESCE | Token::OPTCHAIN_GETELEM => {
-                self.compute_must_def_dense(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    defs,
-                    def_cache,
-                );
-                self.compute_must_def_dense(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    defs,
-                    def_cache,
-                );
-            }
-            Token::OPTCHAIN_CALL => {
-                self.compute_must_def_dense(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    defs,
-                    def_cache,
-                );
-                let mut c = n.get_second_child(ast);
-                while let Some(child) = c {
-                    self.compute_must_def_dense(
-                        ast, child, cfg_node, output, true, defs, def_cache,
-                    );
-                    c = child.get_next(ast);
-                }
-            }
-            Token::HOOK => {
-                self.compute_must_def_dense(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    defs,
-                    def_cache,
-                );
-                self.compute_must_def_dense(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    defs,
-                    def_cache,
-                );
-                self.compute_must_def_dense(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    defs,
-                    def_cache,
-                );
-            }
             Token::LET | Token::CONST | Token::VAR => {
                 let mut c = n.get_first_child(ast);
                 while let Some(child) = c {
-                    if child.has_children(ast) {
-                        if child.is_name(ast) {
-                            let init = child.get_first_child(ast).unwrap();
-                            self.compute_must_def_dense(
-                                ast,
-                                init,
-                                cfg_node,
-                                output,
-                                conditional,
-                                defs,
-                                def_cache,
-                            );
-                            self.add_to_def_if_local_dense(
-                                ast,
-                                child.get_string_ref(ast),
-                                if conditional { None } else { Some(cfg_node) },
-                                Some(init),
-                                output,
-                                defs,
-                                def_cache,
-                            );
-                        } else {
-                            check_state!(
-                                child.is_destructuring_lhs(ast),
-                                "%s",
-                                child.to_string(ast)
-                            );
-                            self.compute_must_def_dense(
-                                ast,
-                                child.get_second_child(ast).unwrap(),
-                                cfg_node,
-                                output,
-                                conditional,
-                                defs,
-                                def_cache,
-                            );
-                            self.compute_must_def_dense(
-                                ast,
-                                child.get_first_child(ast).unwrap(),
-                                cfg_node,
-                                output,
-                                conditional,
-                                defs,
-                                def_cache,
-                            );
-                        }
+                    if child.is_name(ast) && child.has_children(ast) {
+                        let init = child.get_first_child(ast).unwrap();
+                        self.compute_must_def_dense(
+                            ast,
+                            init,
+                            cfg_node,
+                            output,
+                            conditional,
+                            defs,
+                            def_cache,
+                        );
+                        self.add_to_def_if_local_dense(
+                            ast,
+                            child.get_string_ref(ast),
+                            if conditional { None } else { Some(cfg_node) },
+                            Some(init),
+                            output,
+                            defs,
+                            def_cache,
+                        );
+                    } else if child.is_destructuring_lhs(ast) {
+                        self.compute_must_def_dense(
+                            ast,
+                            child,
+                            cfg_node,
+                            output,
+                            conditional,
+                            defs,
+                            def_cache,
+                        );
                     }
                     c = child.get_next(ast);
-                }
-            }
-            Token::DEFAULT_VALUE => {
-                let first = n.get_first_child(ast).unwrap();
-                let second = n.get_second_child(ast).unwrap();
-                if first.is_destructuring_pattern(ast) {
-                    self.compute_must_def_dense(
-                        ast, second, cfg_node, output, true, defs, def_cache,
-                    );
-                    self.compute_must_def_dense(
-                        ast,
-                        first,
-                        cfg_node,
-                        output,
-                        conditional,
-                        defs,
-                        def_cache,
-                    );
-                } else if first.is_name(ast) {
-                    self.compute_must_def_dense(
-                        ast, second, cfg_node, output, true, defs, def_cache,
-                    );
-                    self.add_to_def_if_local_dense(
-                        ast,
-                        first.get_string_ref(ast),
-                        if conditional { None } else { Some(cfg_node) },
-                        None,
-                        output,
-                        defs,
-                        def_cache,
-                    );
-                } else {
-                    self.compute_must_def_dense(
-                        ast,
-                        first,
-                        cfg_node,
-                        output,
-                        conditional,
-                        defs,
-                        def_cache,
-                    );
-                    self.compute_must_def_dense(
-                        ast, second, cfg_node, output, true, defs, def_cache,
-                    );
                 }
             }
             Token::NAME => {
@@ -947,12 +813,18 @@ impl<'a> PreparedMustDef<'a> {
                 if NodeUtil::is_assignment_op(ast, n) {
                     let lhs = n.get_first_child(ast).unwrap();
                     if lhs.is_name(ast) {
+                        check_state!(
+                            !NodeUtil::is_logical_assignment_op(ast, n),
+                            "%s",
+                            n.to_string(ast)
+                        );
+                        let rhs = lhs.get_next(ast).unwrap();
                         self.compute_must_def_dense(
                             ast,
-                            lhs.get_next(ast).unwrap(),
+                            rhs,
                             cfg_node,
                             output,
-                            conditional,
+                            conditional || EvaluationOrder::is_conditional_child(ast, rhs),
                             defs,
                             def_cache,
                         );
@@ -966,33 +838,11 @@ impl<'a> PreparedMustDef<'a> {
                             def_cache,
                         );
                         return;
-                    } else if NodeUtil::is_normal_get(ast, lhs) {
-                        if !self.param_slots.is_empty() {
-                            let obj = n.get_first_first_child(ast).unwrap();
-                            if obj.is_name(ast) && obj.get_string_ref(ast) == "arguments" {
-                                self.escape_parameters_dense(output, defs);
-                            }
+                    } else if NodeUtil::is_normal_get(ast, lhs) && !self.param_slots.is_empty() {
+                        let obj = n.get_first_first_child(ast).unwrap();
+                        if obj.is_name(ast) && obj.get_string_ref(ast) == "arguments" {
+                            self.escape_parameters_dense(output, defs);
                         }
-                    } else if lhs.is_destructuring_pattern(ast) {
-                        self.compute_must_def_dense(
-                            ast,
-                            n.get_second_child(ast).unwrap(),
-                            cfg_node,
-                            output,
-                            conditional,
-                            defs,
-                            def_cache,
-                        );
-                        self.compute_must_def_dense(
-                            ast,
-                            lhs,
-                            cfg_node,
-                            output,
-                            conditional,
-                            defs,
-                            def_cache,
-                        );
-                        return;
                     }
                 }
                 if n.is_dec(ast) || n.is_inc(ast) {
@@ -1010,18 +860,46 @@ impl<'a> PreparedMustDef<'a> {
                         return;
                     }
                 }
-                let mut c = n.get_first_child(ast);
-                while let Some(child) = c {
-                    self.compute_must_def_dense(
-                        ast,
-                        child,
-                        cfg_node,
-                        output,
-                        conditional,
-                        defs,
-                        def_cache,
-                    );
-                    c = child.get_next(ast);
+                let parent_cond_tail = EvaluationOrder::has_conditional_tail_token(tok);
+                if EvaluationOrder::evaluates_last_child_first(ast, n) {
+                    let first = n.get_first_child(ast);
+                    let mut c = n.get_last_child(ast);
+                    while let Some(child) = c {
+                        let child_cond = conditional || (parent_cond_tail && Some(child) != first);
+                        self.compute_must_def_dense(
+                            ast, child, cfg_node, output, child_cond, defs, def_cache,
+                        );
+                        c = if Some(child) == first {
+                            None
+                        } else {
+                            child.get_previous(ast)
+                        };
+                    }
+                } else if parent_cond_tail {
+                    let mut c = n.get_first_child(ast);
+                    let mut is_first = true;
+                    while let Some(child) = c {
+                        let child_cond = conditional || !is_first;
+                        self.compute_must_def_dense(
+                            ast, child, cfg_node, output, child_cond, defs, def_cache,
+                        );
+                        is_first = false;
+                        c = child.get_next(ast);
+                    }
+                } else {
+                    let mut c = n.get_first_child(ast);
+                    while let Some(child) = c {
+                        self.compute_must_def_dense(
+                            ast,
+                            child,
+                            cfg_node,
+                            output,
+                            conditional,
+                            defs,
+                            def_cache,
+                        );
+                        c = child.get_next(ast);
+                    }
                 }
             }
         }
@@ -1331,216 +1209,42 @@ impl MustBeReachingVariableDef {
                     );
                 }
             }
-            Token::OPTCHAIN_GETPROP => Self::compute_must_def_ast(
-                ast,
-                n.get_first_child(ast).unwrap(),
-                cfg_node,
-                output,
-                conditional,
-                all_vars_in_fn,
-                escaped_var_ids,
-                param_var_ids,
-            ),
-            Token::AND | Token::OR | Token::COALESCE | Token::OPTCHAIN_GETELEM => {
-                Self::compute_must_def_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                    param_var_ids,
-                );
-                Self::compute_must_def_ast(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                    param_var_ids,
-                );
-            }
-            Token::OPTCHAIN_CALL => {
-                Self::compute_must_def_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                    param_var_ids,
-                );
-                let mut c = n.get_second_child(ast);
-                while let Some(child) = c {
-                    Self::compute_must_def_ast(
-                        ast,
-                        child,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                        param_var_ids,
-                    );
-                    c = child.get_next(ast);
-                }
-            }
-            Token::HOOK => {
-                Self::compute_must_def_ast(
-                    ast,
-                    n.get_first_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    conditional,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                    param_var_ids,
-                );
-                Self::compute_must_def_ast(
-                    ast,
-                    n.get_second_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                    param_var_ids,
-                );
-                Self::compute_must_def_ast(
-                    ast,
-                    n.get_last_child(ast).unwrap(),
-                    cfg_node,
-                    output,
-                    true,
-                    all_vars_in_fn,
-                    escaped_var_ids,
-                    param_var_ids,
-                );
-            }
             Token::LET | Token::CONST | Token::VAR => {
                 let mut c = n.get_first_child(ast);
                 while let Some(child) = c {
-                    if child.has_children(ast) {
-                        if child.is_name(ast) {
-                            Self::compute_must_def_ast(
-                                ast,
-                                child.get_first_child(ast).unwrap(),
-                                cfg_node,
-                                output,
-                                conditional,
-                                all_vars_in_fn,
-                                escaped_var_ids,
-                                param_var_ids,
-                            );
-                            Self::add_to_def_if_local_ast(
-                                ast,
-                                child.get_string_ref(ast),
-                                if conditional { None } else { Some(cfg_node) },
-                                child.get_first_child(ast),
-                                output,
-                                all_vars_in_fn,
-                                escaped_var_ids,
-                            );
-                        } else {
-                            check_state!(
-                                child.is_destructuring_lhs(ast),
-                                "%s",
-                                child.to_string(ast)
-                            );
-                            Self::compute_must_def_ast(
-                                ast,
-                                child.get_second_child(ast).unwrap(),
-                                cfg_node,
-                                output,
-                                conditional,
-                                all_vars_in_fn,
-                                escaped_var_ids,
-                                param_var_ids,
-                            );
-                            Self::compute_must_def_ast(
-                                ast,
-                                child.get_first_child(ast).unwrap(),
-                                cfg_node,
-                                output,
-                                conditional,
-                                all_vars_in_fn,
-                                escaped_var_ids,
-                                param_var_ids,
-                            );
-                        }
+                    if child.is_name(ast) && child.has_children(ast) {
+                        Self::compute_must_def_ast(
+                            ast,
+                            child.get_first_child(ast).unwrap(),
+                            cfg_node,
+                            output,
+                            conditional,
+                            all_vars_in_fn,
+                            escaped_var_ids,
+                            param_var_ids,
+                        );
+                        Self::add_to_def_if_local_ast(
+                            ast,
+                            child.get_string_ref(ast),
+                            if conditional { None } else { Some(cfg_node) },
+                            child.get_first_child(ast),
+                            output,
+                            all_vars_in_fn,
+                            escaped_var_ids,
+                        );
+                    } else if child.is_destructuring_lhs(ast) {
+                        Self::compute_must_def_ast(
+                            ast,
+                            child,
+                            cfg_node,
+                            output,
+                            conditional,
+                            all_vars_in_fn,
+                            escaped_var_ids,
+                            param_var_ids,
+                        );
                     }
                     c = child.get_next(ast);
-                }
-            }
-            Token::DEFAULT_VALUE => {
-                let first = n.get_first_child(ast).unwrap();
-                let second = n.get_second_child(ast).unwrap();
-                if first.is_destructuring_pattern(ast) {
-                    Self::compute_must_def_ast(
-                        ast,
-                        second,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                        param_var_ids,
-                    );
-                    Self::compute_must_def_ast(
-                        ast,
-                        first,
-                        cfg_node,
-                        output,
-                        conditional,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                        param_var_ids,
-                    );
-                } else if first.is_name(ast) {
-                    Self::compute_must_def_ast(
-                        ast,
-                        second,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                        param_var_ids,
-                    );
-                    Self::add_to_def_if_local_ast(
-                        ast,
-                        first.get_string_ref(ast),
-                        if conditional { None } else { Some(cfg_node) },
-                        None,
-                        output,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                    );
-                } else {
-                    Self::compute_must_def_ast(
-                        ast,
-                        first,
-                        cfg_node,
-                        output,
-                        conditional,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                        param_var_ids,
-                    );
-                    Self::compute_must_def_ast(
-                        ast,
-                        second,
-                        cfg_node,
-                        output,
-                        true,
-                        all_vars_in_fn,
-                        escaped_var_ids,
-                        param_var_ids,
-                    );
                 }
             }
             Token::NAME => {
@@ -1562,7 +1266,12 @@ impl MustBeReachingVariableDef {
                 if NodeUtil::is_assignment_op(ast, n) {
                     let lhs = n.get_first_child(ast).unwrap();
                     if lhs.is_name(ast) {
-                        Self::compute_must_def_ast(
+                        check_state!(
+                            !NodeUtil::is_logical_assignment_op(ast, n),
+                            "%s",
+                            n.to_string(ast)
+                        );
+                        Self::compute_must_def_of_child_ast(
                             ast,
                             lhs.get_next(ast).unwrap(),
                             cfg_node,
@@ -1587,28 +1296,6 @@ impl MustBeReachingVariableDef {
                         if obj.is_name(ast) && obj.get_string_ref(ast) == "arguments" {
                             Self::escape_parameters_ast(output, param_var_ids);
                         }
-                    } else if lhs.is_destructuring_pattern(ast) {
-                        Self::compute_must_def_ast(
-                            ast,
-                            n.get_second_child(ast).unwrap(),
-                            cfg_node,
-                            output,
-                            conditional,
-                            all_vars_in_fn,
-                            escaped_var_ids,
-                            param_var_ids,
-                        );
-                        Self::compute_must_def_ast(
-                            ast,
-                            lhs,
-                            cfg_node,
-                            output,
-                            conditional,
-                            all_vars_in_fn,
-                            escaped_var_ids,
-                            param_var_ids,
-                        );
-                        return;
                     }
                 }
                 if n.is_dec(ast) || n.is_inc(ast) {
@@ -1626,9 +1313,9 @@ impl MustBeReachingVariableDef {
                         return;
                     }
                 }
-                let mut c = n.get_first_child(ast);
+                let mut c = EvaluationOrder::get_first_evaluated_child(ast, n);
                 while let Some(child) = c {
-                    Self::compute_must_def_ast(
+                    Self::compute_must_def_of_child_ast(
                         ast,
                         child,
                         cfg_node,
@@ -1638,10 +1325,33 @@ impl MustBeReachingVariableDef {
                         escaped_var_ids,
                         param_var_ids,
                     );
-                    c = child.get_next(ast);
+                    c = EvaluationOrder::get_next_evaluated_sibling(ast, child);
                 }
             }
         }
+    }
+    // port: MustBeReachingVariableDef#computeMustDefOfChild
+    #[allow(clippy::too_many_arguments)]
+    fn compute_must_def_of_child_ast(
+        ast: &Ast,
+        child: NodeId,
+        cfg_node: NodeId,
+        output: &mut MustDef,
+        conditional: bool,
+        all_vars_in_fn: &IndexMap<JsString, VarId>,
+        escaped_var_ids: &IndexSet<VarId>,
+        param_var_ids: &IndexSet<VarId>,
+    ) {
+        Self::compute_must_def_ast(
+            ast,
+            child,
+            cfg_node,
+            output,
+            conditional || EvaluationOrder::is_conditional_child(ast, child),
+            all_vars_in_fn,
+            escaped_var_ids,
+            param_var_ids,
+        );
     }
     // port: MustBeReachingVariableDef#addToDefIfLocal
     fn add_to_def_if_local_ast(

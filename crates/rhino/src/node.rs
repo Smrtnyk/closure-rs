@@ -37,7 +37,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/rhino/Node.java.
 
 // Keep the Java control flow visible for side-by-side port review.
@@ -62,7 +62,7 @@ use crate::js_type_expression::JSTypeExpression;
 use crate::jscomp_base::JSCompDoubles;
 use crate::jscomp_colors::Color;
 use crate::jscomp_serialization::node_property::NodeProperty;
-use crate::jsdoc_info::{JSDocInfo, Visibility};
+use crate::jsdoc_info::{JSDocInfo, SeenTags, Visibility};
 use crate::jstype::TypeId;
 use crate::non_jsdoc_comment::NonJSDocComment;
 use crate::prop_translator::PropTranslator;
@@ -141,9 +141,10 @@ pub enum Prop {
     CLOSURE_UNAWARE_SHADOW,
     PRIVATE_IDENTIFIER,
     IS_IN_CLOSURE_UNAWARE_SUBTREE,
+    SCRIPT_JSDOC_TAGS,
 }
 impl Prop {
-    pub const VALUES: [Self; 57] = [
+    pub const VALUES: [Self; 58] = [
         Self::IS_PARENTHESIZED,
         Self::NON_JSDOC_COMMENT,
         Self::TRAILING_NON_JSDOC_COMMENT,
@@ -201,6 +202,7 @@ impl Prop {
         Self::CLOSURE_UNAWARE_SHADOW,
         Self::PRIVATE_IDENTIFIER,
         Self::IS_IN_CLOSURE_UNAWARE_SUBTREE,
+        Self::SCRIPT_JSDOC_TAGS,
     ];
 }
 pub trait OpaqueProp: Any + Send + Sync + fmt::Display + fmt::Debug {
@@ -219,6 +221,7 @@ pub enum ObjectProp {
     InputId(Arc<InputId>),
     Node(NodeId),
     JSType(TypeId),
+    SeenTags(SeenTags),
     Opaque(Arc<dyn OpaqueProp>),
 }
 /// Prints a JSType the way Java's `JSType#toString` does. Rhino has no access to the
@@ -245,6 +248,7 @@ impl ObjectProp {
                 n.to_string_with_options_and_types_utf16(ast, true, true, true, type_printer)
             }
             Self::JSType(t) => type_printer(*t),
+            Self::SeenTags(tags) => tags.to_string().into(),
             Self::Opaque(o) => o.to_string().into(),
         }
     }
@@ -558,13 +562,13 @@ impl Hash for OriginalName {
 /// Rust-only: indexes `Ast` for a node's `NodeCold` (`ast[C(n)].length`).
 #[derive(Clone, Copy)]
 struct C(NodeId);
-// `Ast::prop_masks` has one bit per property type (bits 0..56), plus packed metadata in high bits:
-// - bits 57..58: inline `Prop::CONSTANT_VAR_FLAGS` value (`DECLARED=1`, `INFERRED=2`)
+// `Ast::prop_masks` has one bit per property type (bits 0..57), plus packed metadata in high bits:
+// - bits 58..59: inline `Prop::CONSTANT_VAR_FLAGS` value (`DECLARED=1`, `INFERRED=2`)
 // - bit 63: `PROP_MASK_SPILLED_INLINE` (set only when an inline-eligible prop had to be stored in
 //   `prop_list_head`, e.g., an unusual non-1 int or object value or raw `set_prop_list_head`).
-const _: () = assert!(Prop::VALUES.len() <= 57);
-const PROP_BITS_MASK: u64 = (1u64 << 57) - 1;
-const PROP_MASK_CONST_SHIFT: u32 = 57;
+const _: () = assert!(Prop::VALUES.len() <= 58);
+const PROP_BITS_MASK: u64 = (1u64 << 58) - 1;
+const PROP_MASK_CONST_SHIFT: u32 = 58;
 const PROP_MASK_CONST_BITS: u64 = 0b11u64 << PROP_MASK_CONST_SHIFT;
 const PROP_MASK_SPILLED_INLINE: u64 = 1u64 << 63;
 
@@ -1240,7 +1244,8 @@ const UNTRACKED_DATA_PROPS_MASK: u64 = (1u64 << (Prop::CHANGE_TIME as u8))
     | (1u64 << (Prop::INPUT_ID as u8))
     | (1u64 << (Prop::NON_JSDOC_COMMENT as u8))
     | (1u64 << (Prop::TRAILING_NON_JSDOC_COMMENT as u8))
-    | (1u64 << (Prop::FEATURE_SET as u8));
+    | (1u64 << (Prop::FEATURE_SET as u8))
+    | (1u64 << (Prop::SCRIPT_JSDOC_TAGS as u8));
 
 impl Ast {
     pub fn new() -> Self {
@@ -2396,6 +2401,7 @@ impl Ast {
                     }
                     PropValue::Object(ObjectProp::Node(node)) => (5u8, node).hash(state),
                     PropValue::Object(ObjectProp::JSType(t)) => (6u8, t).hash(state),
+                    PropValue::Object(ObjectProp::SeenTags(tags)) => (8u8, tags.bits()).hash(state),
                     PropValue::Object(ObjectProp::Opaque(o)) => {
                         (7u8, Arc::as_ptr(o) as *const () as usize, o.to_string()).hash(state)
                     }
@@ -3495,7 +3501,8 @@ impl NodeId {
             | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
             | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
             | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
-            | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8);
+            | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
+            | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
         let present = ast.prop_masks[self.arena_index()] & PROP_BITS_MASK;
         if present == 0 {
             return;
@@ -3561,6 +3568,16 @@ impl NodeId {
                         PropValue::Object(ObjectProp::Node(_))
                     ) {
                         consumer("CLOSURE_UNAWARE_SHADOW property must point to a Node".into());
+                    }
+                }
+                Prop::SCRIPT_JSDOC_TAGS => {
+                    if !self.is_script(ast) {
+                        consumer("SCRIPT_JSDOC_TAGS on non-SCRIPT node".into());
+                    } else if !matches!(
+                        self.lookup_property(ast, prop).unwrap().value,
+                        PropValue::Object(ObjectProp::SeenTags(_))
+                    ) {
+                        consumer("SCRIPT_JSDOC_TAGS property must be a JSDocInfo.SeenTags".into());
                     }
                 }
                 _ => {}
@@ -4106,6 +4123,41 @@ impl NodeId {
     pub fn set_feature_set(self, ast: &mut Ast, feature_set: Option<ObjectProp>) {
         self.put_prop(ast, Prop::FEATURE_SET, feature_set);
     }
+    // port: Node#getScriptJsDocTags
+    pub fn get_script_jsdoc_tags(self, ast: &Ast) -> Option<SeenTags> {
+        check_state!(
+            self.is_script(ast),
+            "SCRIPT_JSDOC_TAGS can only be read on SCRIPT nodes: %s",
+            self.to_string(ast)
+        );
+        self.get_prop(ast, Prop::SCRIPT_JSDOC_TAGS)
+            .map(|v| match v {
+                ObjectProp::SeenTags(tags) => tags,
+                _ => panic!("ClassCastException"),
+            })
+    }
+    // port: Node#setScriptJsDocTags
+    pub fn set_script_jsdoc_tags(self, ast: &mut Ast, tags: SeenTags) {
+        check_state!(
+            self.is_script(ast),
+            "SCRIPT_JSDOC_TAGS can only be set on SCRIPT nodes: %s",
+            self.to_string(ast)
+        );
+        self.put_prop(
+            ast,
+            Prop::SCRIPT_JSDOC_TAGS,
+            Some(ObjectProp::SeenTags(tags)),
+        );
+    }
+    // port: Node#clearScriptJsDocTags
+    pub fn clear_script_jsdoc_tags(self, ast: &mut Ast) {
+        check_state!(
+            self.is_script(ast),
+            "SCRIPT_JSDOC_TAGS can only be cleared on SCRIPT nodes: %s",
+            self.to_string(ast)
+        );
+        self.remove_prop(ast, Prop::SCRIPT_JSDOC_TAGS);
+    }
     // port: Node#removeDirectEvalProp
     pub fn remove_direct_eval_prop(self, ast: &mut Ast) {
         self.remove_prop(ast, Prop::DIRECT_EVAL);
@@ -4442,6 +4494,9 @@ impl NodeId {
                 let prop = Prop::VALUES[key as usize];
                 if prop == Prop::CLOSURE_UNAWARE_SHADOW {
                     sb.write_str(" [is_shadow_host]").unwrap();
+                    continue;
+                }
+                if prop == Prop::SCRIPT_JSDOC_TAGS {
                     continue;
                 }
                 let x = self.lookup_property(ast, prop).unwrap();
@@ -6441,10 +6496,13 @@ impl NodeId {
     }
     // port: Node#isPrivateIdentifier
     pub fn is_private_identifier(self, ast: &Ast) -> bool {
+        // Rust-only (performance divergence): check the O(1) prop_masks bit before reading the
+        // string table (Java checks isPrivateName first because Java's getBooleanProp walks a list).
         matches!(
             ast[L(self)].kind_tag(),
             NodeKindTag::String | NodeKindTag::OwnedString
         ) && self.get_boolean_prop(ast, Prop::PRIVATE_IDENTIFIER)
+            && Self::is_private_name(self.get_string_ref(ast))
     }
     // port: Node#setPrivateIdentifier
     pub fn set_private_identifier(self, ast: &mut Ast) {

@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/CompilerOptionsTest.java.
 
 use closure_jscomp::abstract_compiler::AbstractCompiler;
@@ -423,8 +423,8 @@ fn test_to_string_deterministic_format() {
         " preserveDetailedSourceInfo=false, preserveGoogProvidesAndRequires=false,",
         " preserveNonJSDocComments=false, preserveTypeAnnotations=false, prettyPrint=false,",
         " printConfig=false, printInputDelimiter=false, printSourceAfterEachPass=false,",
-        " processCommonJSModules=false, productionInstrumentationArrayName=,",
-        " propertiesThatMustDisambiguate=[], propertyRenaming=OFF,",
+        " processCommonJSModules=false, propertiesThatMustDisambiguate=[],",
+        " propertyRenaming=OFF,",
         " propertyRenamingOnlyCompilationMode=false, protectHiddenSideEffects=false,",
         " qnameUsesToPrintAfterEachPassRegexList=[], quoteKeywordProperties=false,",
         " removeAbstractMethods=false, removeClosureAsserts=false, removeJ2clAsserts=true,",
@@ -446,4 +446,94 @@ fn test_to_string_deterministic_format() {
         " warningsGuard=, wrapGoogModulesForWhitespaceOnly=true}",
     );
     assert_eq!(s1, expected);
+}
+
+// port: CompilerOptionsTest#testPropertyReservedNamingCharsDefault
+#[test]
+fn test_property_reserved_naming_chars_default() {
+    let options = CompilerOptions::new();
+    assert!(
+        options
+            .get_property_reserved_naming_first_chars()
+            .is_empty()
+    );
+    assert!(
+        options
+            .get_property_reserved_naming_non_first_chars()
+            .is_empty()
+    );
+}
+
+// port: CompilerOptionsTest#testPropertyReservedNamingCharsWithAngularPass
+#[test]
+fn test_property_reserved_naming_chars_with_angular_pass() {
+    let mut options = CompilerOptions::new();
+    options.set_angular_pass(true);
+    let expected_first: IndexSet<u16> = [u16::from(b'$')].into_iter().collect();
+    assert_eq!(
+        options.get_property_reserved_naming_first_chars(),
+        expected_first
+    );
+    assert!(
+        options
+            .get_property_reserved_naming_non_first_chars()
+            .is_empty()
+    );
+}
+
+// port: CompilerOptionsTest#testPropertyReservedNamingCharsWithPolymerVersion2
+#[test]
+fn test_property_reserved_naming_chars_with_polymer_version2() {
+    let mut options = CompilerOptions::new();
+    options.set_polymer_version(Some(2));
+    assert_eq!(
+        options.get_property_reserved_naming_first_chars(),
+        CompilerOptions::get_polymer_property_reserved_first_chars()
+    );
+    let expected_non_first: IndexSet<u16> =
+        [u16::from(b'_'), u16::from(b'$')].into_iter().collect();
+    assert_eq!(
+        options.get_property_reserved_naming_non_first_chars(),
+        expected_non_first
+    );
+}
+
+// port: CompilerOptionsTest#testDefaultNameGeneratorWithPolymerReservedNamingChars
+#[test]
+fn test_default_name_generator_with_polymer_reserved_naming_chars() {
+    use closure_jscomp::default_name_generator::DefaultNameGenerator;
+    use closure_jscomp::name_generator::{NameGenerator, ReservedNames};
+    use closure_rhino::js_string::JsString;
+
+    let mut options = CompilerOptions::new();
+    options.set_polymer_version(Some(2));
+
+    let mut name_gen = DefaultNameGenerator::new();
+    name_gen.reset_with_first_and_non_first_characters(
+        ReservedNames::default(),
+        JsString::from(""),
+        &options.get_property_reserved_naming_first_chars(),
+        &options.get_property_reserved_naming_non_first_chars(),
+    );
+    let mut generated = Vec::with_capacity(1700);
+    for _ in 0..1700 {
+        generated.push(name_gen.generate_next_name().to_string_lossy());
+    }
+    for name in &generated {
+        let first_char = name.chars().next().unwrap();
+        assert!(
+            first_char.is_ascii_lowercase(),
+            "unexpected first char in Polymer property name: {name}"
+        );
+        assert!(
+            !name.contains('_'),
+            "Polymer reserved non-first char leaked into property name: {name}"
+        );
+        assert!(
+            !name.contains('$'),
+            "Polymer reserved non-first char leaked into property name: {name}"
+        );
+    }
+    let zz_pos = generated.iter().position(|s| s == "zZ").unwrap();
+    assert_eq!(generated[zz_pos + 1], "a0");
 }

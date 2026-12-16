@@ -3338,6 +3338,13 @@
         "testFieldsAfter.globalScope"
       ],
       "note": "asserts only own vars of the dumped scopes: their presence or absence, JSType.toString() (toStringIsEqualTo, toString().isEqualTo, or isNumber/isString/isUnknown/isNoType/isBoolean/primitive native-type equality, which fix the type string) and isTypeInferred; checked against every record's typedScope dumps by build/unit/fix-0/verify.py"
+    },
+    {
+      "method": "testFindOverriddenPropertyDoesNotSubstituteNonTemplatizedOwnerMap",
+      "status": "rust_unit_test",
+      "category": "jstype",
+      "reason": "after the hooked call it asserts the JSType attached to labeled AST nodes (getLabeledStatement(\"NON_TEMPLATIZED_PARAM\").statementNode.getOnlyChild() and getLabeledStatement(\"TEMPLATIZED_PARAM\").statementNode.getOnlyChild()) via Node.getJSType(); replay compares only testFieldsAfter scope dumps (globalScope, lastLocalScope, lastFunctionScope) and does not record AST node JSTypes, and the record carries no postCall.pass.* key (only compiler.accessorSummary, compiler.allowableFeatures, compiler.moduleMapBoundNames, compiler.moduleMetadataByPath)",
+      "fragment": "corpus/unit/rust_unit_tests/TypedScopeCreatorTest.md"
     }
   ]
 }

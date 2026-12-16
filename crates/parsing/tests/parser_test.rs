@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/NodeUtil.java,
 //   test/com/google/javascript/jscomp/parsing/ParserTest.java.
 
@@ -14378,4 +14378,61 @@ fn test_default_parameter_inline_js_doc() {
     let mut a_name = default_value.unwrap().get_first_child(&h.ast);
     assert_eq!(a_name.unwrap().get_token(&h.ast), Token::NAME);
     h.assert_node_has_jsdoc_info_with_js_type(a_name.unwrap(), h.types.number_type);
+}
+
+// port: ParserTest#testScriptJsDocTagsSummary
+#[test]
+fn test_script_jsdoc_tags_summary() {
+    use closure_rhino::jsdoc_info::SeenTags;
+    let mut h = Harness::new();
+
+    let plain = h.parse("var x = 1;");
+    assert_eq!(plain.get_script_jsdoc_tags(&h.ast), Some(SeenTags::EMPTY));
+
+    let inline_type = h.parse("function f(/** string */ x) {}");
+    assert_eq!(
+        inline_type.get_script_jsdoc_tags(&h.ast),
+        Some(SeenTags::EMPTY)
+    );
+
+    let no_side_effects = h
+        .parse("/** @nosideeffects */ function pureExtern() {}")
+        .get_script_jsdoc_tags(&h.ast)
+        .unwrap();
+    assert!(no_side_effects.has_no_side_effects());
+    assert!(!no_side_effects.has_ng_inject());
+    assert!(!no_side_effects.has_export());
+
+    let ng_inject = h
+        .parse("/** @ngInject */ function Ctrl(a) {}")
+        .get_script_jsdoc_tags(&h.ast)
+        .unwrap();
+    assert!(ng_inject.has_ng_inject());
+    assert!(!ng_inject.has_export());
+
+    let export = h
+        .parse("/** @export */ function Foo() {}")
+        .get_script_jsdoc_tags(&h.ast)
+        .unwrap();
+    assert!(export.has_export());
+    assert!(!export.has_interface());
+
+    let iface = h
+        .parse("/** @interface */ function I() {}")
+        .get_script_jsdoc_tags(&h.ast)
+        .unwrap();
+    assert!(iface.has_interface());
+
+    let rec = h
+        .parse("/** @record */ function R() {}")
+        .get_script_jsdoc_tags(&h.ast)
+        .unwrap();
+    assert!(rec.has_interface());
+
+    let file_overview = h
+        .parse("/** @fileoverview @nosideeffects */ var x = 1;")
+        .get_script_jsdoc_tags(&h.ast)
+        .unwrap();
+    assert!(file_overview.has_no_side_effects());
+    assert!(!file_overview.has_export());
 }

@@ -2449,3 +2449,12 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   + non-exported class `LeafRecorder` support, persistent per-worker `LeafSimScratch`
   (`run_scoped_with_state`) with merged Bloom-guarded `LocalScope` + empty block-scope elision, and
   length-screened/monomorphized `GatherGetterAndSetterProperties::walk_nonleaf_inner`.
+- `rhino/{js_doc_info,node,node/snapshot}.rs`,
+  `jscomp/{evaluation_order,must_be_reaching_variable_def,maybe_reaching_variable_use,flow_sensitive_inline_variables,variable_reference_check,pure_function_identifier,optimize_parameters,ijs/ijs_manifest}.rs`:
+  `Prop::SCRIPT_JSDOC_TAGS` sits in `UNTRACKED_DATA_PROPS_MASK` and serializes `JSDocInfo::SeenTags`
+  directly in `node/snapshot.rs` so bundled extern snapshots stay active; `Node::is_private_identifier`
+  guards `is_private_name` with the token-kind bit-check; `EvaluationOrder` uses an `#[inline]`
+  parent-token fast path across dense/AST DFA and parallel FSIV; `VariableReferenceCheck` skips
+  `PrivateMemberReferenceCheck` outside `Token::CLASS_MEMBERS`; `PureFunctionIdentifier` propagates
+  `returns_non_local` through parallel workers and verify mode; `IjsManifest` avoids per-line
+  allocations via `Cow<str>`.

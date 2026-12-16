@@ -33,7 +33,7 @@
 //   UnitRecorder.java (oracle/patches/0002-recording-hooks.patch),
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayOptions.java,
 //   oracle/replay/src/com/google/javascript/jscomp/ReplayValues.java.
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/CompilerOptions.java,
 //   src/com/google/javascript/jscomp/deps/ModuleLoader.java,
 //   src/com/google/javascript/jscomp/parsing/Config.java.
@@ -751,11 +751,6 @@ pub fn set_field(
             *options.replay_fields_mut().instrument_for_coverage_option =
                 OptionValue::decode_value(&decoded)?
         }
-        "productionInstrumentationArrayName" => {
-            *options
-                .replay_fields_mut()
-                .production_instrumentation_array_name = OptionValue::decode_value(&decoded)?
-        }
         "conformanceConfigs" => {
             *options.replay_fields_mut().conformance_configs = OptionValue::decode_value(&decoded)?
         }
@@ -1354,10 +1349,6 @@ pub fn get_field(options: &CompilerOptions, name: &str) -> Result<JsonValue, Thr
         "instrumentForCoverageOption" => options
             .replay_fields()
             .instrument_for_coverage_option
-            .encode_value()?,
-        "productionInstrumentationArrayName" => options
-            .replay_fields()
-            .production_instrumentation_array_name
             .encode_value()?,
         "conformanceConfigs" => options.replay_fields().conformance_configs.encode_value()?,
         "conformanceReportingMode" => options

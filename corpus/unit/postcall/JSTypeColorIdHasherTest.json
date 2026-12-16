@@ -83,6 +83,14 @@
       "note": "asserts the labelToColorId maps of two testSame calls are equal and non-empty; the descriptor compares labelToColorId after every call (testFieldsAfterAlso): the second call's expected value is its entry value, i.e. the first call's map, so the equality is checked by replay. isNotSameInstanceAs is Java identity of two maps getProcessor creates freshly. On the second call the field's dump is unchanged, so it is compared through testFieldsAfterAlso rather than the record's testFieldsAfter; every record's post state is checked (mechanical)."
     },
     {
+      "method": "haveSameIds_anonymousCtorWithAndWithoutPrototypeAccess",
+      "status": "rust_unit_test",
+      "category": "jstype",
+      "reason": "in addition to comparing labelToColorId across both testSame calls (which replay checks via testFieldsAfter.labelToColorId / testFieldsAfterAlso), asserts JSType properties (isFunctionType() and toMaybeObjectType().getOwnPropertyNames() containing / not containing \"prototype\") on compiler.getTopScope().getSlot(\"B\").getType(); JSType own-property-name state is not in testFieldsAfter (colorIdToJSTypes, hasher, labelToColorId), and the records' postCall carries no postCall.pass.* key (only compiler.accessorSummary, compiler.allowableFeatures, compiler.moduleMapBoundNames, compiler.moduleMetadataByPath)",
+      "fragment": "corpus/unit/rust_unit_tests/JSTypeColorIdHasherTest.md",
+      "note": "v20261214 sync (test lines 475-521, 4 records across 2 test parameters)."
+    },
+    {
       "method": "haveSameIds_anonymousTypes_withSamePropertyNames_andDiffererntPropertyTypes",
       "status": "captured",
       "via": [

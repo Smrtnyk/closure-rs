@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "class": "com.google.javascript.jscomp.AggressiveInlineAliasesTest",
+  "note": "v20261214 sync (FORMAT.md \"corpus/unit/postcall/<Class>.json\").",
+  "methods": [
+    {
+      "method": "testRewriteSimpleDestructuringAliasesUpdatesCompilerUniqueIdSupplier",
+      "status": "unclassified",
+      "note": "Asserts compiler.getUniqueIdSupplier().getUniqueId(input) equals \"m1146332801$2\" after test() (AggressiveInlineAliasesTest.java:3740-3763); neutral string value, not Java-internal state.",
+      "pending": "FORMAT.md \"Post-call snapshot\" compiler.uniqueIdSupplier: asserts compiler.getUniqueIdSupplier().getUniqueId(input) == \"m1146332801$2\", a neutral string counter on Compiler.uniqueIdSupplier not yet produced in postCall.compiler. Captured once the recorder writes the post-call uniqueIdSupplier state."
+    }
+  ]
+}

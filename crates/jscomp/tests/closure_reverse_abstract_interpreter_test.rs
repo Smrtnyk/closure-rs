@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/ClosureReverseAbstractInterpreterTest.java,
 //   test/com/google/javascript/jscomp/CompilerTypeTestCase.java.
 
@@ -257,5 +257,47 @@ fn test_goog_is_object4() {
         Some(unknown),
         no_object,
         Some(checked_unknown),
+    );
+}
+
+// port: ClosureReverseAbstractInterpreterTest#testGoogIsObjectNoResolvedUnion
+#[test]
+fn test_goog_is_object_no_resolved_union() {
+    use closure_jstype::{
+        js_type::JSType, named_type::NamedType, testing::map_based_scope::MapBasedScope,
+    };
+    let mut t = ClosureReverseAbstractInterpreterTest::set_up();
+    t.compiler
+        .forward_declare_type("MissingExternalType".to_string());
+    let named_type = {
+        let (reg, ast) = t.compiler.get_type_registry_and_ast();
+        let mut closer = reg.get_resolver().open_for_definition();
+        let named = reg.create_named_type(
+            ast,
+            Some(Arc::new(MapBasedScope::empty_scope())),
+            "MissingExternalType",
+            "test",
+            1,
+            0,
+        );
+        closer.close(reg, ast);
+        named
+    };
+    let unresolved = {
+        let reg = t.compiler.get_type_registry();
+        let u = NamedType::get_referenced_type(named_type, reg);
+        assert!(u.is_no_resolved_type(reg));
+        u
+    };
+
+    let null_type = t.get_native_null_type();
+    let input_type = t.create_union_type(&[unresolved, null_type]);
+    // NoResolvedType extends ObjectType (not NoObjectType) and visits caseObjectType,
+    // so goog.isObject narrows (NoResolvedType|null) to NoResolvedType on true and null on false.
+    t.test_closure_function(
+        "goog.isObject",
+        Some(input_type),
+        unresolved,
+        Some(null_type),
     );
 }

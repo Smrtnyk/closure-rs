@@ -346,7 +346,10 @@ pub fn load_node(
         ) {
             let value = load_node(ast, prop, source, number_expectations);
             node.put_prop(ast, key, Some(ObjectProp::Node(value)));
-        } else if !matches!(key, Prop::INPUT_ID | Prop::FEATURE_SET) {
+        } else if !matches!(
+            key,
+            Prop::INPUT_ID | Prop::FEATURE_SET | Prop::SCRIPT_JSDOC_TAGS
+        ) {
             panic!("Unrepresented printer property {name}: {prop}");
         }
     }

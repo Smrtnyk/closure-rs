@@ -84,16 +84,8 @@ fn activating_flags_are_refused() {
             instrumentation("LINE"),
         ),
         (
-            vec!["--instrument_for_coverage_option=branch"],
-            instrumentation("branch"),
-        ),
-        (
-            vec![
-                "--instrument_for_coverage_option=PRODUCTION",
-                "--instrument_mapping_report=mapping.txt",
-                "--production_instrumentation_array_name=arr",
-            ],
-            instrumentation("PRODUCTION"),
+            vec!["--instrument_for_coverage_option=line"],
+            instrumentation("line"),
         ),
         // Refused in every compilation level, even where the Java compiler would not use it.
         (
@@ -183,9 +175,6 @@ fn inactive_values_compile_as_in_java() {
     let a_js: &[&[&str]] = &[
         &["--instrument_for_coverage_option=NONE"],
         &["--instrument_for_coverage_option=none"],
-        &["--instrument_mapping_report="],
-        &["--production_instrumentation_array_name="],
-        &["--production_instrumentation_array_name=arr"],
         &["--j2cl_pass=OFF"],
         &["--j2cl_pass=AUTO"],
         &["--j2cl_pass="],
@@ -214,14 +203,18 @@ fn inactive_values_compile_as_in_java() {
         );
     }
     // The Java compiler's own flag errors come before the refusal.
+    let sample_usage = "Sample usage: --compilation_level (-O) VAL --externs VAL --js VAL \
+                        --js_output_file VAL --warning_level (-W) [QUIET | DEFAULT | VERBOSE]\n\
+                        Run with --help for all options and details\n";
     assert_eq!(
-        run(&dir, &["--js=a.js", "--instrument_mapping_report=m"]),
+        run(
+            &dir,
+            &["--js=a.js", "--instrument_for_coverage_option=BRANCH"]
+        ),
         (
             255,
             String::new(),
-            "Expected --instrument_for_coverage_option to be passed with PRODUCTION when \
-             --instrument_mapping_report is set\n"
-                .to_string()
+            format!("Bad value for --instrument_for_coverage_option: BRANCH\n{sample_usage}")
         )
     );
     assert_eq!(
@@ -232,9 +225,7 @@ fn inactive_values_compile_as_in_java() {
         (
             255,
             String::new(),
-            "Expected --instrument_mapping_report to be set when \
-             --instrument_for_coverage_option is set to Production\n"
-                .to_string()
+            format!("Bad value for --instrument_for_coverage_option: PRODUCTION\n{sample_usage}")
         )
     );
 }

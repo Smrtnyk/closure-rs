@@ -36,7 +36,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/rhino/jstype/UnionType.java.
 
 use crate::{
@@ -655,7 +655,16 @@ fn rebuild_alternates_if_needed(t: TypeId, reg: &mut JSTypeRegistry, ast: &Ast) 
         data_mut(t, reg).resolved_alternates_at_last_build = resolved;
         let mut b = UnionTypeBuilder::for_rebuild(t);
         let alternates = alternates_snapshot(t, reg);
-        b.add_alternates(reg, ast, &alternates);
+        for &alternate in alternates.iter() {
+            // NamedType resolves in place by updating its referencedType; preserve the wrapper so
+            // unresolved NamedTypes keep their original name and do not collapse unions to UNKNOWN.
+            let next = if alternate.is_named_type(reg) {
+                alternate
+            } else {
+                alternate.get_resolved_or_self(reg)
+            };
+            b.add_alternate(reg, ast, next);
+        }
         if !t.is_resolved(reg) && !data(t, reg).alternates_resolved_before_build {
             b.build(reg, ast);
             let count = count_resolved_alternates(t, reg);
@@ -700,13 +709,31 @@ impl UnionType for TypeId {
     }
     // port: UnionType#getRestrictedUnion
     fn get_restricted_union(self, reg: &mut JSTypeRegistry, ast: &Ast, type_: TypeId) -> TypeId {
-        let mut restricted = UnionTypeBuilder::new();
-        for t in alternates_snapshot(self, reg).iter().copied() {
+        let alternates = alternates_snapshot(self, reg);
+        let size = alternates.len();
+        let mut restricted: Option<UnionTypeBuilder> = None;
+        for i in 0..size {
+            let t = alternates[i];
+            // Keep all unknown/unresolved types.
             if t.is_unknown_type(reg, ast) || !t.is_subtype_of(reg, ast, type_) {
-                restricted.add_alternate(reg, ast, t);
+                if let Some(ref mut r) = restricted {
+                    r.add_alternate(reg, ast, t);
+                }
+            } else if restricted.is_none() {
+                let mut r = UnionTypeBuilder::new();
+                for &prev in &alternates[..i] {
+                    r.add_alternate(reg, ast, prev);
+                }
+                restricted = Some(r);
             }
         }
-        restricted.build(reg, ast)
+        if let Some(mut r) = restricted {
+            r.build(reg, ast)
+        } else if size == 1 {
+            alternates[0]
+        } else {
+            self
+        }
     }
 }
 // port: UnionType#getTypeClass
@@ -910,12 +937,36 @@ pub(crate) fn resolve_internal(
     if data(t, reg).alternates_resolved_before_build {
         return t;
     }
-    let alternates = alternates_snapshot(t, reg);
-    for &alt in alternates.iter() {
-        alt.resolve_with_reporter(reg, ast, reporter);
+    let current_alternates = alternates_snapshot(t, reg);
+    let size = current_alternates.len();
+    let mut resolved_alternates: Option<Vec<TypeId>> = None;
+    for i in 0..size {
+        let original = current_alternates[i];
+        let resolved = original.resolve_with_reporter(reg, ast, reporter);
+        // NamedType resolves in place by updating its referencedType; preserve the wrapper so
+        // unresolved NamedTypes keep their original name and do not collapse unions to UNKNOWN.
+        let replacement = if original.is_named_type(reg) {
+            original
+        } else {
+            resolved
+        };
+        if resolved_alternates.is_none() && replacement != original {
+            let mut v = Vec::with_capacity(size);
+            v.extend_from_slice(&current_alternates[..i]);
+            resolved_alternates = Some(v);
+        }
+        if let Some(ref mut v) = resolved_alternates {
+            v.push(replacement);
+        }
     }
     let mut builder = UnionTypeBuilder::for_rebuild(t);
-    builder.add_alternates(reg, ast, &alternates);
+    builder.add_alternates(
+        reg,
+        ast,
+        resolved_alternates
+            .as_deref()
+            .unwrap_or(&current_alternates),
+    );
     builder.build(reg, ast)
 }
 // port: UnionType#collapseUnion
@@ -1140,21 +1191,9 @@ pub(crate) fn get_types_under_equality(
     ast: &Ast,
     that: TypeId,
 ) -> TypePair {
-    let mut this_restricted = UnionTypeBuilder::new();
-    let mut that_restricted = UnionTypeBuilder::new();
-    for element in alternates_snapshot(t, reg).iter().copied() {
-        let p = element.get_types_under_equality(reg, ast, that);
-        if let Some(a) = p.type_a {
-            this_restricted.add_alternate(reg, ast, a);
-        }
-        if let Some(b) = p.type_b {
-            that_restricted.add_alternate(reg, ast, b);
-        }
-    }
-    TypePair::new(
-        Some(this_restricted.build(reg, ast)),
-        Some(that_restricted.build(reg, ast)),
-    )
+    get_types_under_comparison(t, reg, ast, that, |el, reg, ast, that| {
+        el.get_types_under_equality(reg, ast, that)
+    })
 }
 // port: UnionType#getTypesUnderInequality
 pub(crate) fn get_types_under_inequality(
@@ -1163,21 +1202,9 @@ pub(crate) fn get_types_under_inequality(
     ast: &Ast,
     that: TypeId,
 ) -> TypePair {
-    let mut this_restricted = UnionTypeBuilder::new();
-    let mut that_restricted = UnionTypeBuilder::new();
-    for element in alternates_snapshot(t, reg).iter().copied() {
-        let p = element.get_types_under_inequality(reg, ast, that);
-        if let Some(a) = p.type_a {
-            this_restricted.add_alternate(reg, ast, a);
-        }
-        if let Some(b) = p.type_b {
-            that_restricted.add_alternate(reg, ast, b);
-        }
-    }
-    TypePair::new(
-        Some(this_restricted.build(reg, ast)),
-        Some(that_restricted.build(reg, ast)),
-    )
+    get_types_under_comparison(t, reg, ast, that, |el, reg, ast, that| {
+        el.get_types_under_inequality(reg, ast, that)
+    })
 }
 // port: UnionType#getTypesUnderShallowInequality
 pub(crate) fn get_types_under_shallow_inequality(
@@ -1186,19 +1213,68 @@ pub(crate) fn get_types_under_shallow_inequality(
     ast: &Ast,
     that: TypeId,
 ) -> TypePair {
-    let mut this_restricted = UnionTypeBuilder::new();
-    let mut that_restricted = UnionTypeBuilder::new();
-    for element in alternates_snapshot(t, reg).iter().copied() {
-        let p = element.get_types_under_shallow_inequality(reg, ast, that);
-        if let Some(a) = p.type_a {
-            this_restricted.add_alternate(reg, ast, a);
+    get_types_under_comparison(t, reg, ast, that, |el, reg, ast, that| {
+        el.get_types_under_shallow_inequality(reg, ast, that)
+    })
+}
+// port: UnionType#getTypesUnderComparison
+fn get_types_under_comparison(
+    t: TypeId,
+    reg: &mut JSTypeRegistry,
+    ast: &Ast,
+    that: TypeId,
+    mut comparison: impl FnMut(TypeId, &mut JSTypeRegistry, &Ast, TypeId) -> TypePair,
+) -> TypePair {
+    let alternates = alternates_snapshot(t, reg);
+    let size = alternates.len();
+    let mut this_restricted: Option<UnionTypeBuilder> = None;
+    let mut that_restricted: Option<UnionTypeBuilder> = None;
+    let mut that_matched = false;
+    for i in 0..size {
+        let element = alternates[i];
+        let p = comparison(element, reg, ast, that);
+        if let Some(builder) = &mut this_restricted {
+            if let Some(a) = p.type_a {
+                builder.add_alternate(reg, ast, a);
+            }
+        } else if p.type_a != Some(element) {
+            let mut b = UnionTypeBuilder::new();
+            for &prev in &alternates[..i] {
+                b.add_alternate(reg, ast, prev);
+            }
+            if let Some(a) = p.type_a {
+                b.add_alternate(reg, ast, a);
+            }
+            this_restricted = Some(b);
         }
-        if let Some(b) = p.type_b {
-            that_restricted.add_alternate(reg, ast, b);
+        // Every non-null p.typeB is NO_TYPE, `that`, or a subset of `that`'s alternates, so once any
+        // alternate yields `that` itself, `that` subsumes all other alternates and no builder is
+        // needed. When `that` is a 1-alternate union, element.getTypesUnder* unwraps it via
+        // thisResult, so identical(p.typeB, that) is only true for already-canonical `that`.
+        if !that_matched && let Some(b_type) = p.type_b {
+            if b_type == that {
+                that_matched = true;
+                that_restricted = None;
+            } else {
+                that_restricted
+                    .get_or_insert_with(UnionTypeBuilder::new)
+                    .add_alternate(reg, ast, b_type);
+            }
         }
     }
-    TypePair::new(
-        Some(this_restricted.build(reg, ast)),
-        Some(that_restricted.build(reg, ast)),
-    )
+    let this_result = if let Some(mut b) = this_restricted {
+        b.build(reg, ast)
+    } else if size == 1 {
+        alternates[0]
+    } else {
+        t
+    };
+    let that_result = if that_matched {
+        that
+    } else if let Some(mut b) = that_restricted {
+        b.build(reg, ast)
+    } else {
+        reg.get_native_type(JSTypeNative::NO_TYPE)
+    };
+    TypePair::new(Some(this_result), Some(that_result))
 }

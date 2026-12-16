@@ -35,6 +35,22 @@
    "note": "Source lines 341-407 (1 record)."
   },
   {
+   "method": "testAssigningToSuperInstanceProperty",
+   "status": "rust_unit_test",
+   "reason": "after test() (enableTypeCheck + replaceTypesWithColors, multistage) asserts with assertNode(...).hasColorThat() the Color objects of the rewritten Reflect.set(...) nodes of getLastCompiler().getJsRoot() (StandardColors.BOOLEAN, StandardColors.STRING, A.prototype union, B instance union), plus the original name 'super' of `A.prototype` and isIndexable(false) of `this`; the AST comparison ignores colors, original names and the indexable flag; the record carries no postCall.pass.* key and only compiler.externProperties, compiler.accessorSummary, compiler.allowableFeatures and compiler.typeMismatchesError, none of which holds node colors or flags; no test fields, no postconditions",
+   "fragment": "corpus/unit/rust_unit_tests/Es6ConvertSuperTest.md",
+   "category": "color",
+   "note": "v20261214 sync; source lines 410-496 (1 record)."
+  },
+  {
+   "method": "testAssigningToSuperStaticProperty",
+   "status": "rust_unit_test",
+   "reason": "after test() (enableTypeCheck + replaceTypesWithColors, multistage) asserts with assertNode(...).hasColorThat() the Color objects of the rewritten Reflect.set(...) nodes of getLastCompiler().getJsRoot() (StandardColors.BOOLEAN, class A color, class B color), plus the original name 'super' of `A` and isIndexable(false) of `this`; the AST comparison ignores colors, original names and the indexable flag; the record carries no postCall.pass.* key and only compiler.externProperties, compiler.accessorSummary, compiler.allowableFeatures and compiler.typeMismatchesError, none of which holds node colors or flags; no test fields, no postconditions",
+   "fragment": "corpus/unit/rust_unit_tests/Es6ConvertSuperTest.md",
+   "category": "color",
+   "note": "v20261214 sync; source lines 531-590 (1 record)."
+  },
+  {
    "method": "testCallingSuperStaticProperty",
    "status": "rust_unit_test",
    "reason": "after test() (enableTypeCheck + replaceTypesWithColors, multistage) asserts with assertNode(...).hasColorThat() the Color objects of the rewritten nodes of getLastCompiler().getJsRoot() (colors read from the class definitions through CodeSubTree, and StandardColors), plus source positions (lineno/charno), the original name 'super' of `A`, tokens and qualified names; the AST comparison ignores colors, positions, original names and the indexable flag; the record carries compiler.externProperties, compiler.accessorSummary and compiler.typeMismatchesError (java.lang.IllegalStateException: the TypeValidator was cleared when JSTypes were replaced by colors), none of which holds node colors, positions or node flags; no test fields, no postconditions",

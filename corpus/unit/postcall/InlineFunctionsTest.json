@@ -3,6 +3,20 @@
  "class": "com.google.javascript.jscomp.InlineFunctionsTest",
  "methods": [
   {
+   "method": "testDecomposedLogicalAndIifePreservesSourceInfo",
+   "status": "rust_unit_test",
+   "category": "node-identity",
+   "reason": "after test() (InlineFunctionsTest.java:5992-6042) walks getLastCompiler().getJsRoot() and asserts Node.getLineno() on NAME nodes (`res$jscomp$inline_1` lines [3, 4, 5], `nochg` line [3]); Node source positions are ignored by Node.isEquivalentTo, testFieldsAfter holds only uniqueIdSupplier, and the record carries no postCall.pass.* key (only compiler.accessorSummary, compiler.allowableFeatures, compiler.externProperties)",
+   "fragment": "corpus/unit/rust_unit_tests/InlineFunctionsTest.md"
+  },
+  {
+   "method": "testDecomposedTernaryIifePreservesSourceInfo",
+   "status": "rust_unit_test",
+   "category": "node-identity",
+   "reason": "after test() (InlineFunctionsTest.java:5927-5989) walks getLastCompiler().getJsRoot() and asserts Node.getLineno() on NAME nodes (`x$jscomp$inline_0` [3, 5], `chg` [3], `y$jscomp$inline_1` [4, 5], `nochg` [4]); Node source positions are ignored by Node.isEquivalentTo, testFieldsAfter holds only uniqueIdSupplier, and the record carries no postCall.pass.* key (only compiler.accessorSummary, compiler.allowableFeatures, compiler.externProperties)",
+   "fragment": "corpus/unit/rust_unit_tests/InlineFunctionsTest.md"
+  },
+  {
    "method": "testInlineFunctionWithConstDestructuringInLoop",
    "status": "captured",
    "via": [

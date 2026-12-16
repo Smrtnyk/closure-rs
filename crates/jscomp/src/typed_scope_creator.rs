@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/TypedScopeCreator.java.
 
@@ -1646,12 +1646,12 @@ impl<'a> AbstractScopeBuilder<'a> {
         node: Option<NodeId>,
     ) -> Vec<TypeId> {
         if node.is_some()
-            && !node.unwrap().is_static_member(compiler)
             && node
                 .unwrap()
                 .get_parent(compiler)
                 .expect("NullPointerException")
                 .is_class_members(compiler)
+            && !node.unwrap().is_static_member(compiler)
         {
             let class_type = node
                 .unwrap()

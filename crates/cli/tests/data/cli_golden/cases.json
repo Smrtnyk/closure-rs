@@ -587,33 +587,6 @@
   },
   {
     "argv": [
-      "--instrument_mapping_report",
-      "value",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
-      "--instrument_mapping_report=value",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
-      "--instrument_mapping_report"
-    ],
-    "exit_code": 255,
-    "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "ae558a017471ffcb6fb0.stderr"
-  },
-  {
-    "argv": [
       "--create_renaming_reports",
       "false",
       "--help"
@@ -2892,33 +2865,6 @@
   },
   {
     "argv": [
-      "--production_instrumentation_array_name",
-      "value",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
-      "--production_instrumentation_array_name=value",
-      "--help"
-    ],
-    "exit_code": 0,
-    "stdout": "8b14b049ddb9c5959879.stdout",
-    "stderr": "e3b0c44298fc1c149afb.stderr"
-  },
-  {
-    "argv": [
-      "--production_instrumentation_array_name"
-    ],
-    "exit_code": 255,
-    "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "7d222f3a3f2ea18a120d.stderr"
-  },
-  {
-    "argv": [
       "--chunk_output_type",
       "GLOBAL_NAMESPACE",
       "--help"
@@ -3844,7 +3790,7 @@
     ],
     "exit_code": 1,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "29e3df741d93b7e409f6.stderr"
+    "stderr": "211c49c26571091f1aec.stderr"
   },
   {
     "argv": [
@@ -3988,7 +3934,7 @@
     ],
     "exit_code": 255,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "b53249af6729c556e24e.stderr"
+    "stderr": "cad8868f8e060bd8bb56.stderr"
   },
   {
     "argv": [
@@ -3997,7 +3943,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "882d59e453dd3e2cc4b0.stderr"
+    "stderr": "6f4017e44b6e600132bb.stderr"
   },
   {
     "argv": [
@@ -4006,7 +3952,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "5cae0a5565a7824359d5.stderr"
+    "stderr": "9703b48816a69cdc5bd2.stderr"
   },
   {
     "argv": [
@@ -4015,7 +3961,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "65296fa14ea05c4cfae0.stderr"
+    "stderr": "14f32dcc80406d13bbd4.stderr"
   },
   {
     "argv": [
@@ -4024,7 +3970,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "060dcebc0f133974be69.stderr"
+    "stderr": "dfd9261deaefaec66a6e.stderr"
   },
   {
     "argv": [
@@ -4033,7 +3979,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "fc3f1a3fe5af08aeeee6.stderr"
+    "stderr": "9a46975620281e7d9a45.stderr"
   },
   {
     "argv": [
@@ -4042,7 +3988,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "cdb22621af06730b5888.stderr"
+    "stderr": "ecfaaf2d2a4f3e1121e1.stderr"
   },
   {
     "argv": [
@@ -4051,7 +3997,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "ad4d106f01b7346f47a8.stderr"
+    "stderr": "3555a2f091f2cb5151ca.stderr"
   },
   {
     "argv": [
@@ -4192,7 +4138,7 @@
     ],
     "exit_code": 254,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "882d59e453dd3e2cc4b0.stderr"
+    "stderr": "6f4017e44b6e600132bb.stderr"
   },
   {
     "argv": [
@@ -4201,7 +4147,7 @@
     ],
     "exit_code": 255,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "a014cf544c692cebe5e6.stderr"
+    "stderr": "f6b7e3f372111480613e.stderr"
   },
   {
     "argv": [
@@ -4212,7 +4158,7 @@
     ],
     "exit_code": 255,
     "stdout": "e3b0c44298fc1c149afb.stdout",
-    "stderr": "c2c1edebd4c4ffd640ff.stderr"
+    "stderr": "f6b7e3f372111480613e.stderr"
   },
   {
     "argv": [

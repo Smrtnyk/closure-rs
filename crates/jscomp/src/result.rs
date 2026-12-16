@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/Result.java.
 
 use crate::{js_error::JSError, source_map::SourceMap, variable_map::VariableMap};
@@ -27,7 +27,6 @@ pub struct Result {
     pub property_map: Option<Arc<VariableMap>>,
     pub named_anon_function_map: Option<Arc<VariableMap>>,
     pub string_map: Option<Arc<VariableMap>>,
-    pub instrumentation_mappings: Option<Arc<VariableMap>>,
     pub source_map: Option<Arc<Mutex<SourceMap>>>,
     pub css_names: Option<IndexSet<String>>,
     pub extern_export: Option<String>,
@@ -36,7 +35,7 @@ pub struct Result {
 }
 impl Result {
     // port: Result#Result
-    #[allow(clippy::too_many_arguments)] // Java's value constructor has twelve arguments.
+    #[allow(clippy::too_many_arguments)] // Java's value constructor has eleven arguments.
     pub fn new(
         errors: Vec<JSError>,
         warnings: Vec<JSError>,
@@ -44,7 +43,6 @@ impl Result {
         property_map: Option<Arc<VariableMap>>,
         named_anon_function_map: Option<Arc<VariableMap>>,
         string_map: Option<Arc<VariableMap>>,
-        instrumentation_mappings: Option<Arc<VariableMap>>,
         source_map: Option<Arc<Mutex<SourceMap>>>,
         extern_export: Option<String>,
         css_names: Option<IndexSet<String>>,
@@ -59,7 +57,6 @@ impl Result {
             property_map,
             named_anon_function_map,
             string_map,
-            instrumentation_mappings,
             source_map,
             extern_export,
             css_names,
@@ -85,7 +82,6 @@ impl Result {
             property_map,
             named_anon_function_map,
             None,
-            None,
             source_map,
             extern_export,
             None,
@@ -104,9 +100,8 @@ impl Result {
             result.warnings,
             Some(empty_variable_map.clone()),
             Some(empty_variable_map.clone()),
-            Some(empty_variable_map.clone()),
-            None,
             Some(empty_variable_map),
+            None,
             None,
             Some(String::new()),
             None,

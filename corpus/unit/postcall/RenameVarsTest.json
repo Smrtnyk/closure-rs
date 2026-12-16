@@ -363,6 +363,14 @@
    "note": "no assertion after the hooked call; its records' testFieldsAfter.renameVars (and for testBias nameGenerator) changed because getProcessor/ClosurePassAndRenameVars assigns the pass, whose result state is the variable map that replay compares as postCall.pass.variableMap (the next call reads it as previouslyUsedMap, recorded in that record's testFields)"
   },
   {
+   "method": "testRootWrappedMultiScriptExternsProtected",
+   "status": "rust_unit_test",
+   "reason": "asserts that getLastCompiler().getRoot().getFirstChild() is a ROOT node with getChildCount() >= 2 after test() (RenameVarsTest.java:1197-1225); the externs root AST node structure is in no test field or postcondition, the record's postCall key variableMap (postCall.pass.variableMap) holds only the rename map (original name to new name), compiler keys (accessorSummary, allowableFeatures) hold no AST root structure, and output AST comparison checks only the JS output",
+   "fragment": "corpus/unit/rust_unit_tests/RenameVarsTest.md",
+   "note": "v20261214 sync; its record's testFieldsAfter.renameVars changed and postCall.pass.variableMap is compared, but that does not cover the asserted externsRoot Node structure",
+   "category": "node-identity"
+  },
+  {
    "method": "testStableRenameGlobals",
    "status": "captured",
    "via": [

@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/jstype/EnumElementTypeTest.java.
 
 use closure_jstype::{
@@ -475,4 +475,229 @@ fn test_enum_element_implicit_prototype_and_subtyping() {
         &f.base.ast,
         eo,
     );
+}
+
+// port: EnumElementTypeTest#testStructuralRecordEnumElementIsStructuralTypeAndSubtyping
+#[test]
+fn test_structural_record_enum_element_is_structural_type_and_subtyping() {
+    use closure_jstype::{
+        named_type::{NamedTypeBuilder, ResolutionKind},
+        record_type_builder::RecordTypeBuilder,
+    };
+
+    let f = Fixture::set_up();
+    let error_reporter = SharedTestErrorReporter(f.base.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(&mut ast, Box::new(error_reporter), Vec::new());
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+    let obj_type = reg.get_native_object_type(JSTypeNative::OBJECT_TYPE);
+    let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let config_ctor;
+    let config_inst;
+    let option_elem;
+    let option_or_void;
+    let outer_option_elem;
+    let fwd_option_elem;
+    let to_string_config_inst;
+    let to_string_option_elem;
+    let named_num_enum_elem;
+    let rec_enum_elem;
+    let class_inst;
+    let class_enum_elem;
+    let nullable_enum_elem;
+    let num_enum_elem;
+    let box_num;
+    let box_num_enum_elem;
+    let matching_rec;
+    let missing_prop_rec;
+    let bad_prop_rec;
+    let box_num_rec;
+    let box_str_rec;
+
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+
+        let fwd_config = NamedTypeBuilder::new(&reg, "Config")
+            .set_scope(Some(empty_scope.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .build(&mut reg, &ast);
+        fwd_option_elem = EnumTypeBuilder::new()
+            .set_name("FwdOption")
+            .set_element_type(fwd_config)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        config_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("Config")
+            .build(&mut reg, &ast);
+        config_ctor.set_implicit_match(&mut reg, true);
+        let config_proto = config_ctor.get_prototype(&mut reg, &ast);
+        config_proto.define_declared_property(&mut reg, &ast, "display", str_type, None);
+        config_proto.define_declared_property(&mut reg, &ast, "pageSize", num_type, None);
+        config_inst = config_ctor.get_instance_type(&reg).unwrap();
+        reg.declare_type(&ast, None, "Config", config_inst);
+
+        option_elem = EnumTypeBuilder::new()
+            .set_name("Option")
+            .set_element_type(config_inst)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+        option_or_void = reg.create_union_type(&ast, &[option_elem, void_type]);
+
+        outer_option_elem = EnumTypeBuilder::new()
+            .set_name("OuterOption")
+            .set_element_type(option_elem)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        let to_string_fn = FunctionTypeBuilder::new()
+            .with_return_type(str_type)
+            .build(&mut reg, &ast);
+        let to_string_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("ToStringConfig")
+            .build(&mut reg, &ast);
+        to_string_ctor.set_implicit_match(&mut reg, true);
+        let to_string_proto = to_string_ctor.get_prototype(&mut reg, &ast);
+        to_string_proto.define_declared_property(&mut reg, &ast, "toString", to_string_fn, None);
+        to_string_config_inst = to_string_ctor.get_instance_type(&reg).unwrap();
+        to_string_option_elem = EnumTypeBuilder::new()
+            .set_name("ToStringOption")
+            .set_element_type(to_string_config_inst)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        reg.declare_type(&ast, None, "MyNum", num_type);
+        let named_num = NamedTypeBuilder::new(&reg, "MyNum")
+            .set_scope(Some(empty_scope))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .build(&mut reg, &ast);
+        named_num_enum_elem = EnumTypeBuilder::new()
+            .set_name("NamedNumEnum")
+            .set_element_type(named_num)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        let mut rec_b = RecordTypeBuilder::new();
+        rec_b.add_property("display", str_type, None);
+        rec_b.add_property("pageSize", num_type, None);
+        matching_rec = rec_b.build(&mut reg, &ast);
+        rec_enum_elem = EnumTypeBuilder::new()
+            .set_name("RecEnum")
+            .set_element_type(matching_rec)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        class_inst = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("NominalClass")
+            .build(&mut reg, &ast)
+            .get_instance_type(&reg)
+            .unwrap();
+        class_enum_elem = EnumTypeBuilder::new()
+            .set_name("ClassEnum")
+            .set_element_type(class_inst)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        let nullable_config = reg.create_union_type(&ast, &[config_inst, null_type]);
+        nullable_enum_elem = EnumTypeBuilder::new()
+            .set_name("NullableEnum")
+            .set_element_type(nullable_config)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        num_enum_elem = EnumTypeBuilder::new()
+            .set_name("NumEnum")
+            .set_element_type(num_type)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        let tpl_t = reg.create_template_type(&ast, "T");
+        let box_ctor = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("Box")
+            .with_template_keys(&mut reg, &ast, vec![tpl_t])
+            .build(&mut reg, &ast);
+        box_ctor.set_implicit_match(&mut reg, true);
+        let box_proto = box_ctor.get_prototype(&mut reg, &ast);
+        box_proto.define_declared_property(&mut reg, &ast, "value", tpl_t, None);
+        let box_inst = box_ctor.get_instance_type(&reg).unwrap();
+        box_num = reg.create_templatized_type(&ast, box_inst, &[num_type]);
+        box_num_enum_elem = EnumTypeBuilder::new()
+            .set_name("BoxNumEnum")
+            .set_element_type(box_num)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+
+        let mut missing_b = RecordTypeBuilder::new();
+        missing_b.add_property("display", str_type, None);
+        missing_prop_rec = missing_b.build(&mut reg, &ast);
+
+        let mut bad_b = RecordTypeBuilder::new();
+        bad_b.add_property("display", str_type, None);
+        bad_b.add_property("pageSize", str_type, None);
+        bad_prop_rec = bad_b.build(&mut reg, &ast);
+
+        let mut box_num_b = RecordTypeBuilder::new();
+        box_num_b.add_property("value", num_type, None);
+        box_num_rec = box_num_b.build(&mut reg, &ast);
+
+        let mut box_str_b = RecordTypeBuilder::new();
+        box_str_b.add_property("value", str_type, None);
+        box_str_rec = box_str_b.build(&mut reg, &ast);
+
+        closer.close(&mut reg, &ast);
+    }
+
+    assert_eq!(option_elem.get_constructor(&reg), Some(config_ctor));
+    assert!(option_elem.is_structural_type(&reg));
+    assert!(outer_option_elem.is_structural_type(&reg));
+    assert!(fwd_option_elem.is_structural_type(&reg));
+    assert!(box_num_enum_elem.is_structural_type(&reg));
+    assert!(to_string_option_elem.is_object(&mut reg, &ast));
+    assert!(to_string_option_elem.is_structural_type(&reg));
+    assert!(!named_num_enum_elem.is_object(&mut reg, &ast));
+    assert!(!named_num_enum_elem.is_structural_type(&reg));
+
+    assert!(!rec_enum_elem.is_structural_type(&reg));
+    assert_eq!(rec_enum_elem.get_constructor(&reg), None);
+    assert!(!class_enum_elem.is_structural_type(&reg));
+    assert!(!nullable_enum_elem.is_structural_type(&reg));
+    assert!(!num_enum_elem.is_structural_type(&reg));
+
+    TypeSubject::assert_type(config_inst).is_subtype_of(&mut reg, &ast, option_elem);
+    TypeSubject::assert_type(config_inst).is_subtype_of(&mut reg, &ast, option_or_void);
+    TypeSubject::assert_type(option_elem).is_subtype_of(&mut reg, &ast, config_inst);
+    TypeSubject::assert_type(config_inst).is_subtype_of(&mut reg, &ast, outer_option_elem);
+    TypeSubject::assert_type(config_inst).is_subtype_of(&mut reg, &ast, fwd_option_elem);
+    TypeSubject::assert_type(to_string_config_inst).is_subtype_of(
+        &mut reg,
+        &ast,
+        to_string_option_elem,
+    );
+    TypeSubject::assert_type(option_elem).is_subtype_of(&mut reg, &ast, obj_type);
+    TypeSubject::assert_type(class_enum_elem).is_subtype_of(&mut reg, &ast, obj_type);
+    TypeSubject::assert_type(obj_type).is_not_subtype_of(&mut reg, &ast, option_elem);
+
+    TypeSubject::assert_type(missing_prop_rec).is_not_subtype_of(&mut reg, &ast, config_inst);
+    TypeSubject::assert_type(matching_rec).is_subtype_of(&mut reg, &ast, option_elem);
+    TypeSubject::assert_type(missing_prop_rec).is_not_subtype_of(&mut reg, &ast, option_elem);
+    TypeSubject::assert_type(bad_prop_rec).is_not_subtype_of(&mut reg, &ast, option_elem);
+    TypeSubject::assert_type(str_type).is_not_subtype_of(&mut reg, &ast, option_elem);
+
+    TypeSubject::assert_type(box_num_rec).is_subtype_of(&mut reg, &ast, box_num);
+    TypeSubject::assert_type(box_str_rec).is_not_subtype_of(&mut reg, &ast, box_num);
+    TypeSubject::assert_type(box_num_rec).is_subtype_of(&mut reg, &ast, box_num_enum_elem);
+    TypeSubject::assert_type(box_str_rec).is_subtype_of(&mut reg, &ast, box_num_enum_elem);
+
+    TypeSubject::assert_type(matching_rec).is_not_subtype_of(&mut reg, &ast, rec_enum_elem);
+    TypeSubject::assert_type(class_inst).is_not_subtype_of(&mut reg, &ast, class_enum_elem);
+    TypeSubject::assert_type(config_inst).is_not_subtype_of(&mut reg, &ast, nullable_enum_elem);
+    TypeSubject::assert_type(num_type).is_not_subtype_of(&mut reg, &ast, num_enum_elem);
 }

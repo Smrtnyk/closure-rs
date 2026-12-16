@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/AbstractCommandLineRunner.java.
 
 // Generated from AbstractCommandLineRunner.CommandLineConfig declarations.
@@ -32,6 +32,7 @@ pub struct CommandLineConfig {
     pub continue_saved_compilation_file_name: Option<String>,
     pub restored_compilation_stage: i32,
     pub save_after_compilation_stage: i32,
+    pub ijs_manifest: Option<String>,
     pub typed_ast_list_input_filename: Option<String>,
     pub save_compilation_state_to_filename: Option<String>,
     pub chunk: Vec<String>,
@@ -44,7 +45,6 @@ pub struct CommandLineConfig {
     pub create_name_map_files: bool,
     pub property_map_output_file: String,
     pub string_map_output_path: String,
-    pub instrumentation_mapping_file: String,
     pub coding_convention: Arc<dyn CodingConvention>,
     pub summary_detail_level: i32,
     pub output_wrapper: String,
@@ -95,6 +95,7 @@ impl Default for CommandLineConfig {
             continue_saved_compilation_file_name: None,
             restored_compilation_stage: -1,
             save_after_compilation_stage: -1,
+            ijs_manifest: None,
             typed_ast_list_input_filename: None,
             save_compilation_state_to_filename: None,
             chunk: Vec::new(),
@@ -107,7 +108,6 @@ impl Default for CommandLineConfig {
             create_name_map_files: false,
             property_map_output_file: "".into(),
             string_map_output_path: "".into(),
-            instrumentation_mapping_file: "".into(),
             coding_convention: CodingConventions::get_default(),
             summary_detail_level: 1,
             output_wrapper: "".into(),
@@ -189,6 +189,11 @@ impl CommandLineConfig {
         self.js_output_file = value;
         self
     }
+    // port: AbstractCommandLineRunner.CommandLineConfig#setIjsManifest
+    pub fn set_ijs_manifest(&mut self, value: Option<String>) -> &mut Self {
+        self.ijs_manifest = value;
+        self
+    }
     // port: AbstractCommandLineRunner.CommandLineConfig#setTypedAstListInputFilename
     pub fn set_typed_ast_list_input_filename(&mut self, value: Option<String>) -> &mut Self {
         self.typed_ast_list_input_filename = value;
@@ -242,11 +247,6 @@ impl CommandLineConfig {
     // port: AbstractCommandLineRunner.CommandLineConfig#setStringMapOutputFile
     pub fn set_string_map_output_file(&mut self, value: String) -> &mut Self {
         self.string_map_output_path = value;
-        self
-    }
-    // port: AbstractCommandLineRunner.CommandLineConfig#setInstrumentationMappingFile
-    pub fn set_instrumentation_mapping_file(&mut self, value: String) -> &mut Self {
-        self.instrumentation_mapping_file = value;
         self
     }
     // port: AbstractCommandLineRunner.CommandLineConfig#setCodingConvention

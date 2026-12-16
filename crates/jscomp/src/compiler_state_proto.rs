@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/compiler_state/compiler_state.proto.
 
 // Generated from src/com/google/javascript/jscomp/compiler_state/compiler_state.proto (protoc's Java API shape; no
@@ -611,8 +611,6 @@ pub struct JSCompilerStateProto {
     pub accessor_summary: Option<AccessorSummaryProto>,
     pub has_string_map: bool,
     pub string_map: Vec<VariableMapEntryProto>,
-    pub has_instrumentation_mapping: bool,
-    pub instrumentation_mapping: Vec<VariableMapEntryProto>,
     pub conformance_violations: Vec<ConformanceViolationsProto>,
     pub unattributed_conformance_violations: Vec<ViolationProto>,
 }
@@ -1035,45 +1033,6 @@ impl JSCompilerStateProto {
         self.string_map.clear();
         self
     }
-    // port: JSCompilerStateProto#getHasInstrumentationMapping
-    pub fn get_has_instrumentation_mapping(&self) -> bool {
-        self.has_instrumentation_mapping
-    }
-    // port: JSCompilerStateProto.Builder#setHasInstrumentationMapping
-    pub fn set_has_instrumentation_mapping(mut self, value: bool) -> Self {
-        self.has_instrumentation_mapping = value;
-        self
-    }
-    // port: JSCompilerStateProto#getInstrumentationMappingList
-    pub fn get_instrumentation_mapping_list(&self) -> &[VariableMapEntryProto] {
-        &self.instrumentation_mapping
-    }
-    // port: JSCompilerStateProto#getInstrumentationMappingCount
-    pub fn get_instrumentation_mapping_count(&self) -> i32 {
-        self.instrumentation_mapping.len() as i32
-    }
-    // port: JSCompilerStateProto#getInstrumentationMapping(int)
-    pub fn get_instrumentation_mapping(&self, index: i32) -> &VariableMapEntryProto {
-        &self.instrumentation_mapping[index as usize]
-    }
-    // port: JSCompilerStateProto.Builder#addInstrumentationMapping
-    pub fn add_instrumentation_mapping(mut self, value: VariableMapEntryProto) -> Self {
-        self.instrumentation_mapping.push(value);
-        self
-    }
-    // port: JSCompilerStateProto.Builder#addAllInstrumentationMapping
-    pub fn add_all_instrumentation_mapping(
-        mut self,
-        values: impl IntoIterator<Item = VariableMapEntryProto>,
-    ) -> Self {
-        self.instrumentation_mapping.extend(values);
-        self
-    }
-    // port: JSCompilerStateProto.Builder#clearInstrumentationMapping
-    pub fn clear_instrumentation_mapping(mut self) -> Self {
-        self.instrumentation_mapping.clear();
-        self
-    }
     // port: JSCompilerStateProto#getConformanceViolationsList
     pub fn get_conformance_violations_list(&self) -> &[ConformanceViolationsProto] {
         &self.conformance_violations
@@ -1216,14 +1175,6 @@ impl Message for JSCompilerStateProto {
                     input.read_message(&mut v)?;
                     self.string_map.push(v);
                 }
-                176 => {
-                    self.has_instrumentation_mapping = input.read_bool()?;
-                }
-                186 => {
-                    let mut v = VariableMapEntryProto::default();
-                    input.read_message(&mut v)?;
-                    self.instrumentation_mapping.push(v);
-                }
                 194 => {
                     let mut v = ConformanceViolationsProto::default();
                     input.read_message(&mut v)?;
@@ -1346,15 +1297,6 @@ impl Message for JSCompilerStateProto {
             output.write_tag(21, 2);
             output.write_message_no_tag(v);
         }
-        if self.has_instrumentation_mapping {
-            let v = &self.has_instrumentation_mapping;
-            output.write_tag(22, 0);
-            output.write_bool_no_tag(*v);
-        }
-        for v in &self.instrumentation_mapping {
-            output.write_tag(23, 2);
-            output.write_message_no_tag(v);
-        }
         for v in &self.conformance_violations {
             output.write_tag(24, 2);
             output.write_message_no_tag(v);
@@ -1458,14 +1400,6 @@ impl Message for JSCompilerStateProto {
         }
         for v in &self.string_map {
             size += CodedOutputStream::compute_tag_size(21)
-                + CodedOutputStream::compute_message_size_no_tag(v);
-        }
-        if self.has_instrumentation_mapping {
-            let v = &self.has_instrumentation_mapping;
-            size += CodedOutputStream::compute_tag_size(22) + 1;
-        }
-        for v in &self.instrumentation_mapping {
-            size += CodedOutputStream::compute_tag_size(23)
                 + CodedOutputStream::compute_message_size_no_tag(v);
         }
         for v in &self.conformance_violations {
@@ -2603,22 +2537,6 @@ pub static MESSAGE_DESCRIPTORS: &[Descriptor] = &[
             FieldDescriptor {
                 name: "string_map",
                 number: 21,
-                field_type: FieldType::MESSAGE,
-                repeated: true,
-                containing_oneof: None,
-                type_name: "jscomp.VariableMapEntryProto",
-            },
-            FieldDescriptor {
-                name: "has_instrumentation_mapping",
-                number: 22,
-                field_type: FieldType::BOOL,
-                repeated: false,
-                containing_oneof: None,
-                type_name: "",
-            },
-            FieldDescriptor {
-                name: "instrumentation_mapping",
-                number: 23,
                 field_type: FieldType::MESSAGE,
                 repeated: true,
                 containing_oneof: None,
