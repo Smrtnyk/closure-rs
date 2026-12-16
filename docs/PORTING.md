@@ -19,10 +19,10 @@ It is a faithful port, not a redesign: the Java code is ported as it is, the out
 identical, and the port does not "improve" the optimizer or its output. A difference from the Java
 compiler at the pinned commit is a porting defect.
 
-**Reference:** `github.com/google/closure-compiler` release `v20261208`, commit
-`ab8910a1643ac88c196a9f63e5a3ee0974eff610` (2026-12-08), the release published on npm as
-`google-closure-compiler@20261208.0.0` (registry tag `v20261208` in `scripts/references.tsv`).
-`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261208` (gitignored);
+**Reference:** `github.com/google/closure-compiler` release `v20261214`, commit
+`256ac6ac716a7c66d12fef3824e082a70c586504` (2026-12-14), the release published on npm as
+`google-closure-compiler@20261214.0.0` (registry tag `v20261214` in `scripts/references.tsv`).
+`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261214` (gitignored);
 `oracle/REFERENCE.md` describes how the reference jar is built. The pin moves only when the port
 is synced with upstream (§9), and only to an upstream release that is published on npm.
 
@@ -61,8 +61,8 @@ nothing on stdout, no output files, exit code 255.
 
 - `--instrument_for_coverage_option` other than NONE and `--typed_ast_output_file` with any value
   (Java serializes for the empty name too) are refused after the options are created, so the Java
-  compiler's own flag errors (`--instrument_mapping_report` without PRODUCTION, PRODUCTION without
-  `--instrument_mapping_report`, an unknown `--j2cl_pass` value) come first and stay identical.
+  compiler's own flag errors (an unknown `--instrument_for_coverage_option` or `--j2cl_pass`
+  value) come first and stay identical.
 - `--polymer_version` with any value is refused before the options are created (so before the
   Java compiler's own errors there): Java rejects a version other than 1 and 2 while creating
   them with an uncaught exception (`CompilerOptions#setPolymerVersion`), which the port would
@@ -79,9 +79,8 @@ nothing on stdout, no output files, exit code 255.
   are reported as in Java. The message names the first such input and suggests
   `--j2cl_pass=OFF`.
 
-`--instrument_mapping_report`, `--production_instrumentation_array_name` and
-`--remove_j2cl_asserts` are not refused on their own: only PRODUCTION instrumentation and the J2CL
-passes read them, and those are refused.
+`--remove_j2cl_asserts` is not refused on its own: only the J2CL passes read it, and those are
+refused.
 
 ## 3. Fidelity criteria
 
@@ -351,11 +350,11 @@ checkout it is run from (a branch for the sync, also a git worktree):
 
 ```sh
 python3 scripts/upstream_sync.py --list                    # the steps
-python3 scripts/upstream_sync.py v20261208 --dry-run       # what each step would do
-mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261208 \
+python3 scripts/upstream_sync.py v20261214 --dry-run       # what each step would do
+mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261214 \
   > build/logs/upstream-sync.log 2>&1 &                     # the whole sync, detached
-python3 scripts/upstream_sync.py v20261208 --from unit-record   # resume at a step
-python3 scripts/upstream_sync.py v20261208 --only flags,license-headers
+python3 scripts/upstream_sync.py v20261214 --from unit-record   # resume at a step
+python3 scripts/upstream_sync.py v20261214 --only flags,license-headers
 ```
 
 Every step first checks whether its result is already there and then only says so, so the command
