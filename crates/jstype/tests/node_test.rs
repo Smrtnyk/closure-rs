@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/NodeTest.java.
 
 //! The `NodeTest.java` cases that need a `JSTypeRegistry` (closure-rhino cannot depend on

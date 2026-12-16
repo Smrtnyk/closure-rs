@@ -75,7 +75,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/rhino/Node.java, src/com/google/javascript/rhino/jstype/JSType.java.
 
 //! Rust-only: `Node#toString` / `Node#toStringTree` / `Node#appendJsonTree` of nodes that carry
