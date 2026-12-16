@@ -36,7 +36,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/rhino/jstype/JSTypeIterations.java.
 
 use crate::{JSTypeRegistry, TypeId};
@@ -116,13 +116,27 @@ impl JSTypeIterations {
         mut mapper: impl FnMut(&mut JSTypeRegistry, TypeId) -> TypeId,
         union: TypeId,
     ) -> TypeId {
-        let mut mapped = Vec::new();
-        for t in crate::union_type::get_alternates_inline(union, reg, ast)
-            .iter()
-            .copied()
-        {
-            mapped.push(mapper(reg, t));
+        let alternates = crate::union_type::get_alternates_inline(union, reg, ast);
+        let size = alternates.len();
+        let mut mapped_alternates: Option<Vec<TypeId>> = None;
+        for i in 0..size {
+            let original = alternates[i];
+            let mapped = mapper(reg, original);
+            if mapped_alternates.is_none() && mapped != original {
+                let mut v = Vec::with_capacity(size);
+                v.extend_from_slice(&alternates[..i]);
+                mapped_alternates = Some(v);
+            }
+            if let Some(ref mut v) = mapped_alternates {
+                v.push(mapped);
+            }
         }
-        reg.create_union_type(ast, &mapped)
+        if let Some(v) = mapped_alternates {
+            reg.create_union_type(ast, &v)
+        } else if size == 1 {
+            alternates[0]
+        } else {
+            union
+        }
     }
 }

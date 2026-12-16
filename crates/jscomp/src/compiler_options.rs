@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/CompilerOptions.java.
 
 use crate::{
@@ -280,7 +280,6 @@ pub struct CompilerOptions {
     assume_for_of_iterator_close_is_not_needed: bool,
     error_handler: Option<Arc<std::sync::Mutex<dyn ErrorHandler + Send>>>,
     instrument_for_coverage_option: InstrumentOption,
-    production_instrumentation_array_name: String,
     conformance_configs: Vec<ConformanceConfig>,
     conformance_reporting_mode: ConformanceReportingMode,
     conformance_remove_regex_from_path: Option<Pattern>,
@@ -539,16 +538,9 @@ impl fmt::Display for Es6SubclassTranspilation {
 pub enum InstrumentOption {
     NONE,
     LINE_ONLY,
-    BRANCH_ONLY,
-    PRODUCTION,
 }
 impl InstrumentOption {
-    pub const VALUES: &'static [Self] = &[
-        Self::NONE,
-        Self::LINE_ONLY,
-        Self::BRANCH_ONLY,
-        Self::PRODUCTION,
-    ];
+    pub const VALUES: &'static [Self] = &[Self::NONE, Self::LINE_ONLY];
     // port: CompilerOptions.InstrumentOption#valueOf
     pub fn value_of(name: &str) -> Option<Self> {
         Self::VALUES.iter().copied().find(|v| v.to_string() == name)
@@ -1086,7 +1078,6 @@ impl CompilerOptions {
         let properties_that_must_disambiguate = IndexSet::<_>::default();
         let input_source_maps = IndexMap::<_, _>::default();
         let instrument_for_coverage_option = InstrumentOption::NONE;
-        let production_instrumentation_array_name = String::new();
         let preserve_type_annotations = false;
         let gents_mode = false;
         let print_input_delimiter = false;
@@ -1283,7 +1274,6 @@ impl CompilerOptions {
             assume_for_of_iterator_close_is_not_needed,
             error_handler,
             instrument_for_coverage_option,
-            production_instrumentation_array_name,
             conformance_configs,
             conformance_reporting_mode,
             conformance_remove_regex_from_path,
@@ -3279,17 +3269,6 @@ impl CompilerOptions {
     pub fn get_instrument_for_coverage_option(&self) -> InstrumentOption {
         self.instrument_for_coverage_option
     }
-    // port: CompilerOptions#setProductionInstrumentationArrayName
-    pub fn set_production_instrumentation_array_name(
-        &mut self,
-        production_instrumentation_array_name: String,
-    ) {
-        self.production_instrumentation_array_name = production_instrumentation_array_name;
-    }
-    // port: CompilerOptions#getProductionInstrumentationArrayName
-    pub fn get_production_instrumentation_array_name(&self) -> &str {
-        &self.production_instrumentation_array_name
-    }
     // port: CompilerOptions#getConformanceConfigs
     pub fn get_conformance_configs(&self) -> &Vec<ConformanceConfig> {
         &self.conformance_configs
@@ -3496,8 +3475,6 @@ impl InstrumentOption {
         match value? {
             "NONE" => Some(Self::NONE),
             "LINE" => Some(Self::LINE_ONLY),
-            "BRANCH" => Some(Self::BRANCH_ONLY),
-            "PRODUCTION" => Some(Self::PRODUCTION),
             _ => None,
         }
     }
@@ -4036,8 +4013,6 @@ impl fmt::Display for CompilerOptions {
         entries.push(format!("printSourceAfterEachPass={displayed}"));
         let displayed = self.process_common_js_modules.to_string();
         entries.push(format!("processCommonJSModules={displayed}"));
-        let displayed = self.production_instrumentation_array_name.to_string();
-        entries.push(format!("productionInstrumentationArrayName={displayed}"));
         let displayed = format!(
             "[{}]",
             self.properties_that_must_disambiguate
@@ -4543,7 +4518,6 @@ replay_compiler_options_fields!(
     assume_for_of_iterator_close_is_not_needed: bool,
     error_handler: Option<Arc<std::sync::Mutex<dyn ErrorHandler + Send>>>,
     instrument_for_coverage_option: InstrumentOption,
-    production_instrumentation_array_name: String,
     conformance_configs: Vec<ConformanceConfig>,
     conformance_reporting_mode: ConformanceReportingMode,
     conformance_remove_regex_from_path: Option<Pattern>,

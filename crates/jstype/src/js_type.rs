@@ -73,7 +73,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/rhino/jstype/JSType.java,
 //   test/com/google/javascript/rhino/jstype/UnitTestingJSType.java.
 
@@ -945,6 +945,7 @@ pub trait JSType {
     ) -> TypeId;
     fn eagerly_resolve_to_self(self, reg: &mut JSTypeRegistry, ast: &Ast);
     fn is_resolved(self, reg: &JSTypeRegistry) -> bool;
+    fn get_resolved_or_self(self, reg: &JSTypeRegistry) -> TypeId;
     fn is_successfully_resolved(self, reg: &JSTypeRegistry) -> bool;
     fn is_unsuccessfully_resolved(self, reg: &JSTypeRegistry) -> bool;
     fn set_validator(self, reg: &mut JSTypeRegistry, ast: &Ast, validator: TypeValidator) -> bool;
@@ -2863,6 +2864,10 @@ impl JSType for TypeId {
     // port: JSType#isResolved
     fn is_resolved(self, reg: &JSTypeRegistry) -> bool {
         reg.data(self).resolve_result.is_some()
+    }
+    // port: JSType#getResolvedOrSelf
+    fn get_resolved_or_self(self, reg: &JSTypeRegistry) -> TypeId {
+        reg.data(self).resolve_result.unwrap_or(self)
     }
     // port: JSType#isSuccessfullyResolved
     fn is_successfully_resolved(self, reg: &JSTypeRegistry) -> bool {

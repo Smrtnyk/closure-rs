@@ -41,11 +41,9 @@ pub fn refuse_polymer(flags: &Flags) -> Result<(), FlagUsageException> {
 /// The other flags given with a value that turns on an out-of-scope feature, one message line
 /// each.
 /// Checked once the options are created, before the inputs are read, so the Java compiler's own
-/// flag errors (for example `--instrument_for_coverage_option=PRODUCTION` without
-/// `--instrument_mapping_report`) come first and stay as they are. The other out-of-scope flags
-/// only configure these features: `--instrument_mapping_report` and
-/// `--production_instrumentation_array_name` are read only by PRODUCTION instrumentation, and
-/// `--remove_j2cl_asserts` only by the J2CL passes ([`refuse_j2cl_passes`]).
+/// flag errors (for example an unknown `--j2cl_pass` value) come first and stay as they are. The
+/// other out-of-scope flag `--remove_j2cl_asserts` only configures the J2CL passes
+/// ([`refuse_j2cl_passes`]).
 pub fn refuse_flags(flags: &Flags) -> Result<(), FlagUsageException> {
     let mut messages = Vec::new();
     if flags.instrument_code_parsed != closure_jscomp::compiler_options::InstrumentOption::NONE {

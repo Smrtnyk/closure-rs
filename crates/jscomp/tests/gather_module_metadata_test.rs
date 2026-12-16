@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/GatherModuleMetadataTest.java.
 
 //! Port of GatherModuleMetadataTest. CompilerTestCase's test/testSame/testError are reproduced
@@ -1364,6 +1364,12 @@ fn test_classify_ts_export_types_enabled() {
   exports = {a: 1};
   return exports;
 });
+goog.loadModule(function(exports) {
+  goog.module('loaded.legacy');
+  goog.module.declareLegacyNamespace();
+  exports = class {};
+  return exports;
+});
 ",
     ]);
 
@@ -1391,7 +1397,15 @@ fn test_classify_ts_export_types_enabled() {
         &t.by_namespace("nodts.provide"),
         &[("nodts.provide", TsExportType::NO_DTS)],
     );
-    ts_export_types_exactly(&t.by_namespace("loaded.module"), &[]);
+    // goog.modules inside goog.loadModule calls aren't classified, and are always @nodts.
+    ts_export_types_exactly(
+        &t.by_namespace("loaded.module"),
+        &[("loaded.module", TsExportType::NO_DTS)],
+    );
+    ts_export_types_exactly(
+        &t.by_namespace("loaded.legacy"),
+        &[("loaded.legacy", TsExportType::NO_DTS)],
+    );
 
     assert_eq!(t.ts_export_type("named.module"), TsExportType::NAMED);
     assert_eq!(t.ts_export_type("def.module"), TsExportType::DEFAULT);
@@ -1399,7 +1413,8 @@ fn test_classify_ts_export_types_enabled() {
     assert_eq!(t.ts_export_type("named.provide"), TsExportType::NAMED);
     assert_eq!(t.ts_export_type("def.provide"), TsExportType::DEFAULT);
     assert_eq!(t.ts_export_type("nodts.provide"), TsExportType::NO_DTS);
-    assert_eq!(t.ts_export_type("loaded.module"), TsExportType::DEFAULT);
+    assert_eq!(t.ts_export_type("loaded.module"), TsExportType::NO_DTS);
+    assert_eq!(t.ts_export_type("loaded.legacy"), TsExportType::NO_DTS);
     assert_eq!(t.ts_export_type("unknown"), TsExportType::DEFAULT);
 }
 

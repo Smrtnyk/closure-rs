@@ -147,6 +147,15 @@ impl Dump<'_> {
             }
             ObjectProp::InputId(id) => json!({"$class":"InputId","name":id.get_id_name()}),
             ObjectProp::Node(n) => self.node(*n),
+            ObjectProp::SeenTags(tags) => json!({
+                "$class": "com.google.javascript.rhino.JSDocInfo$SeenTags",
+                "bits": tags.bits() as i64,
+                "hasExport": tags.has_export(),
+                "hasInterface": tags.has_interface(),
+                "hasNgInject": tags.has_ng_inject(),
+                "hasNoSideEffects": tags.has_no_side_effects(),
+                "isEmpty": tags.is_empty(),
+            }),
             ObjectProp::Opaque(o) => {
                 if let Some(fs) = o.as_ref().as_any().downcast_ref::<FeatureSet>() {
                     feature_set(*fs)

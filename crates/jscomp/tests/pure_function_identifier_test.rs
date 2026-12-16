@@ -29,7 +29,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   test/com/google/javascript/jscomp/PureFunctionIdentifierTest.java.
 // Ported from closure-rs' own Java oracle tooling:
@@ -598,5 +598,35 @@ Foo.prototype.run = function() { this.f(); };
 new Foo().run();
 "#,
         &["Foo"],
+    );
+}
+
+#[test]
+fn test_constructor_returning_non_local_not_pure() {
+    let (mut harness, mut t) = PureFunctionIdentifierTest::set_up();
+    harness.disable_type_check().unwrap();
+    t.assert_pure_calls_marked(
+        &mut harness,
+        r#"function Base(o) { return o; }
+class Sub extends Base {
+  constructor(o) {
+    super(o);
+    this.x = 1;
+  }
+}
+var obj = {};
+new Sub(obj);
+"#,
+        &[],
+    );
+    t.assert_pure_calls_marked(
+        &mut harness,
+        r#"function SelfCtor(msg) {
+  if (!(this instanceof SelfCtor)) return new SelfCtor(msg);
+  this.message = msg || "";
+}
+new SelfCtor("a");
+"#,
+        &[],
     );
 }

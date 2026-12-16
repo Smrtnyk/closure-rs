@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/js/RuntimeJsLibManagerTest.java.
 
 //! Port of `js/RuntimeJsLibManagerTest.java`.
@@ -566,4 +566,22 @@ fn inject_mode_unions_feature_set_when_target_script_already_has_features() {
     assert!(features.has(Feature::CLASSES));
     assert!(features.has(Feature::CONST_DECLARATIONS));
     assert!(features.has(Feature::TEMPLATE_LITERALS));
+}
+
+// port: RuntimeJsLibManagerTest#injectMode_clearsScriptJsDocTagsOnTargetScript
+#[test]
+fn inject_mode_clears_script_jsdoc_tags_on_target_script() {
+    use closure_rhino::jsdoc_info::SeenTags;
+    let mut compiler = Compiler::new();
+    let script = IR::script(&mut compiler);
+    script.set_script_jsdoc_tags(&mut compiler, SeenTags::EMPTY);
+    let mut manager = create(
+        RuntimeLibraryMode::INJECT,
+        &[("lib", "/** @record */ function R() {}")],
+        Some(script),
+    );
+
+    manager.ensure_library_injected(&mut compiler, "lib", /* force= */ false);
+
+    assert_eq!(script.get_script_jsdoc_tags(&compiler), None);
 }

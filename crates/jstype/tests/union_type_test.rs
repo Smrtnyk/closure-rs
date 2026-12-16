@@ -35,12 +35,11 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/jstype/UnionTypeTest.java.
 
 use closure_jstype::{
     TypeId,
-    boolean_literal_set::BooleanLiteralSet,
     function_type::FunctionTypeBuilder,
     named_type::NamedTypeBuilder,
     prelude::*,
@@ -1011,9 +1010,12 @@ fn test_to_string_name_conflict() {
     assert_eq!(_expr2, "(Base|Base)");
 }
 
-// port: UnionTypeTest#testUnionResolvePreservesOriginalAlternateIdentities
+// port: UnionTypeTest#testUnionResolveUsesResolvedAlternates
 #[test]
-fn test_union_resolve_preserves_original_alternate_identities() {
+fn test_union_resolve_uses_resolved_alternates() {
+    use closure_rhino::testing::test_error_reporter::TestErrorReporter;
+    use std::sync::Mutex;
+
     let f = Fixture::set_up();
     let mut error_reporter = SharedTestErrorReporter(f.base.error_reporter.clone());
     let mut ast = Ast::new();
@@ -1097,44 +1099,224 @@ fn test_union_resolve_preserves_original_alternate_identities() {
         closer.close(&mut reg, &ast);
     }
 
-    // Correspondence.from(JSCompObjects::identical): a TypeId names one instance.
     let resolved_map = orig_map.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
     TypeSubject::assert_type(resolved_map).is_not_same_instance_as(orig_map);
-    assert!(u_typedef.get_alternates(&mut reg, &ast).contains(&orig_map));
+    let u_typedef_alts = u_typedef.get_alternates(&mut reg, &ast);
+    assert_eq!(u_typedef_alts.len(), 2);
+    assert!(u_typedef_alts.contains(&resolved_map));
+    assert!(u_typedef_alts.contains(&void_type));
 
     let resolved_obj = orig_obj.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
     TypeSubject::assert_type(resolved_obj).is_not_same_instance_as(orig_obj);
-    assert!(u_param.get_alternates(&mut reg, &ast).contains(&orig_obj));
-    let u_param_obj = u_param
-        .get_alternates(&mut reg, &ast)
+    let u_param_alts = u_param.get_alternates(&mut reg, &ast);
+    assert!(u_param_alts.contains(&resolved_obj));
+    let u_param_obj = u_param_alts
         .iter()
         .copied()
-        .find(|&t| t == orig_obj)
+        .find(|&t| t == resolved_obj)
         .unwrap();
-    let u_param_obj_arg0 = u_param_obj
+    let u_param_template_arg = u_param_obj
         .to_maybe_templatized_type(&reg)
         .unwrap()
         .get_template_types(&reg)
         .unwrap()[0];
-    assert!(u_param_obj_arg0.is_named_type(&reg));
+    assert!(u_param_template_arg.is_no_resolved_type(&reg));
+    assert!(!u_param_template_arg.is_named_type(&reg));
 
-    assert!(u_fwd.get_alternates(&mut reg, &ast).contains(&fwd_named));
-    let u_fwd_named = u_fwd
-        .get_alternates(&mut reg, &ast)
-        .iter()
-        .copied()
-        .find(|&t| t == fwd_named)
-        .unwrap();
+    // NamedType alternates resolve in place and keep their NamedType wrapper inside unions.
+    let u_fwd_alts = u_fwd.get_alternates(&mut reg, &ast);
+    assert_eq!(u_fwd_alts.len(), 2);
+    assert!(u_fwd_alts.contains(&void_type));
+    assert!(u_fwd_alts.contains(&fwd_named));
+    assert!(fwd_named.is_named_type(&reg));
+    assert!(fwd_named.is_no_resolved_type(&reg));
     assert_eq!(
-        u_fwd_named.get_possible_to_boolean_outcomes(&reg),
-        BooleanLiteralSet::TRUE
+        fwd_named.get_reference_name(&reg),
+        Some(JsString::from("ns.MissingCtor"))
     );
-    let resolved_fwd = fwd_named.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
-    assert!(resolved_fwd.is_no_resolved_type(&reg));
+
+    // An unrecognized NamedType inside a union must also stay wrapped instead of collapsing the
+    // union to UNKNOWN_TYPE.
+    let unknown_reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut unknown_reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(unknown_reporter)),
+        Vec::new(),
+    );
+    let unknown_void = unknown_reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let unknown_named;
+    let unknown_union;
+    {
+        let mut closer = unknown_reg.get_resolver().open_for_definition();
+        unknown_named = unknown_reg
+            .create_named_type(
+                &ast,
+                Some(Arc::new(MapBasedScope::empty_scope())),
+                "ns.Undeclared",
+                "d.js",
+                1,
+                0,
+            )
+            .to_maybe_named_type(&unknown_reg)
+            .unwrap();
+        unknown_union = unknown_reg.create_union_type(&ast, &[unknown_void, unknown_named]);
+        closer.close(&mut unknown_reg, &ast);
+    }
+    assert!(unknown_union.is_union_type(&unknown_reg));
+    let unknown_alts = unknown_union
+        .to_maybe_union_type(&unknown_reg)
+        .unwrap()
+        .get_alternates(&mut unknown_reg, &ast);
+    assert_eq!(unknown_alts.len(), 2);
+    assert!(unknown_alts.contains(&unknown_void));
+    assert!(unknown_alts.contains(&unknown_named));
+    assert!(unknown_named.is_named_type(&unknown_reg));
+    assert!(unknown_named.is_unknown_type(&mut unknown_reg, &ast));
     assert_eq!(
-        resolved_fwd.get_possible_to_boolean_outcomes(&reg),
-        BooleanLiteralSet::BOTH
+        unknown_named.get_reference_name(&unknown_reg),
+        Some(JsString::from("ns.Undeclared"))
     );
+}
+
+// port: UnionTypeTest#testUnionGetAlternatesDuringResolutionUsesResolvedAlternates
+#[test]
+fn test_union_get_alternates_during_resolution_uses_resolved_alternates() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let f = Fixture::set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.base.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(error_reporter.clone()),
+        vec![
+            JsString::from("ns.ResolvedFwd"),
+            JsString::from("ns.Trigger"),
+            JsString::from("ns.Other"),
+        ],
+    );
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let arr_type = reg.get_native_object_type(JSTypeNative::ARRAY_TYPE);
+
+    let orig_arr;
+    let resolved_fwd_named;
+    let other_unresolved;
+    let partial_union;
+    let ready_union;
+    let callback_ran = Arc::new(AtomicBool::new(false));
+    let mid_partial_alternates: Arc<Mutex<Option<Vec<TypeId>>>> = Arc::new(Mutex::new(None));
+    let mid_ready_alternates: Arc<Mutex<Option<Vec<TypeId>>>> = Arc::new(Mutex::new(None));
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let str_alias = reg.create_named_type(
+            &ast,
+            Some(Arc::new(MapBasedScope::empty_scope())),
+            "StrAlias",
+            "a.js",
+            1,
+            0,
+        );
+        orig_arr = reg.create_templatized_type(&ast, arr_type, &[str_alias]);
+        reg.declare_type(&ast, None, "StrAlias", str_type);
+        resolved_fwd_named = reg
+            .create_named_type(
+                &ast,
+                Some(Arc::new(MapBasedScope::empty_scope())),
+                "ns.ResolvedFwd",
+                "a.js",
+                1,
+                0,
+            )
+            .to_maybe_named_type(&reg)
+            .unwrap();
+        let trigger_named = reg
+            .create_named_type(
+                &ast,
+                Some(Arc::new(MapBasedScope::empty_scope())),
+                "ns.Trigger",
+                "a.js",
+                2,
+                0,
+            )
+            .to_maybe_named_type(&reg)
+            .unwrap();
+        other_unresolved = reg
+            .create_named_type(
+                &ast,
+                Some(Arc::new(MapBasedScope::empty_scope())),
+                "ns.Other",
+                "a.js",
+                3,
+                0,
+            )
+            .to_maybe_named_type(&reg)
+            .unwrap();
+        partial_union = reg
+            .create_union_type(
+                &ast,
+                &[void_type, orig_arr, resolved_fwd_named, other_unresolved],
+            )
+            .to_maybe_union_type(&reg)
+            .unwrap();
+        ready_union = reg
+            .create_union_type(&ast, &[void_type, orig_arr, resolved_fwd_named])
+            .to_maybe_union_type(&reg)
+            .unwrap();
+        assert_eq!(partial_union.get_alternates(&mut reg, &ast).len(), 4);
+        assert_eq!(ready_union.get_alternates(&mut reg, &ast).len(), 3);
+
+        let cb_ran = callback_ran.clone();
+        let mid_partial = mid_partial_alternates.clone();
+        let mid_ready = mid_ready_alternates.clone();
+        assert!(trigger_named.set_validator(
+            &mut reg,
+            &ast,
+            Arc::new(move |_t, reg: &mut JSTypeRegistry, ast: &Ast| {
+                cb_ran.store(true, Ordering::SeqCst);
+                assert!(orig_arr.is_resolved(reg));
+                assert!(resolved_fwd_named.is_resolved(reg));
+                assert_ne!(
+                    resolved_fwd_named.get_resolved_or_self(reg),
+                    resolved_fwd_named
+                );
+                assert!(!other_unresolved.is_resolved(reg));
+                assert!(!partial_union.is_resolved(reg));
+                assert!(!ready_union.is_resolved(reg));
+                *mid_partial.lock().unwrap() =
+                    Some(partial_union.get_alternates(reg, ast).to_vec());
+                *mid_ready.lock().unwrap() = Some(ready_union.get_alternates(reg, ast).to_vec());
+                true
+            }),
+        ));
+        closer.close(&mut reg, &ast);
+    }
+
+    assert!(callback_ran.load(Ordering::SeqCst));
+    let resolved_arr = orig_arr.resolve_with_reporter(&mut reg, &ast, &mut error_reporter);
+    TypeSubject::assert_type(resolved_arr).is_not_same_instance_as(orig_arr);
+
+    let mid_p = mid_partial_alternates.lock().unwrap().clone().unwrap();
+    assert_eq!(mid_p.len(), 4);
+    assert!(mid_p.contains(&void_type));
+    assert!(mid_p.contains(&resolved_arr));
+    assert!(mid_p.contains(&resolved_fwd_named));
+    assert!(mid_p.contains(&other_unresolved));
+
+    let mid_r = mid_ready_alternates.lock().unwrap().clone().unwrap();
+    assert_eq!(mid_r.len(), 3);
+    assert!(mid_r.contains(&void_type));
+    assert!(mid_r.contains(&resolved_arr));
+    assert!(mid_r.contains(&resolved_fwd_named));
+
+    let final_r = ready_union.get_alternates(&mut reg, &ast);
+    assert_eq!(final_r.len(), 3);
+    assert!(final_r.contains(&void_type));
+    assert!(final_r.contains(&resolved_arr));
+    assert!(final_r.contains(&resolved_fwd_named));
 }
 
 // port: UnionTypeTest#testUnionInterningPreservesAlternateOrderAcrossTwoHopMethodCalls
@@ -1413,4 +1595,219 @@ fn test_least_supertype_equal_unions_with_unresolved_named_type_preserves_this()
     assert_eq!(alts.len(), 2);
     assert!(alts[0].equals(&mut f.base.reg, &f.base.ast, f.base.string_type));
     assert!(alts[1].equals(&mut f.base.reg, &f.base.ast, f.base.number_type));
+}
+
+// port: UnionTypeTest#testMapTypesPreservesIdentityWhenUnchanged
+#[test]
+fn test_map_types_preserves_identity_when_unchanged() {
+    use closure_rhino::outcome::Outcome;
+
+    let mut f = Fixture::set_up();
+    let num_or_str = f
+        .base
+        .create_union_type(&[f.base.number_type, f.base.string_type]);
+    TypeSubject::assert_type(num_or_str.restrict_by_not_null(&mut f.base.reg, &f.base.ast))
+        .is_same_instance_as(num_or_str);
+    TypeSubject::assert_type(num_or_str.restrict_by_not_undefined(&mut f.base.reg, &f.base.ast))
+        .is_same_instance_as(num_or_str);
+    TypeSubject::assert_type(
+        num_or_str.restrict_by_not_null_or_undefined(&mut f.base.reg, &f.base.ast),
+    )
+    .is_same_instance_as(num_or_str);
+    TypeSubject::assert_type(num_or_str.get_restricted_type_given_outcome(
+        &mut f.base.reg,
+        &f.base.ast,
+        Outcome::TRUE,
+    ))
+    .is_same_instance_as(num_or_str);
+
+    // Non-interned union: verify createUnionType allocates distinct instances, so identity
+    // checks directly exercise JSTypeIterations.mapTypes rather than BuiltinTypeInterner.
+    let obj_union = f
+        .base
+        .create_union_type(&[f.base.array_type, f.base.date_type]);
+    let obj_union_2 = f
+        .base
+        .create_union_type(&[f.base.array_type, f.base.date_type]);
+    TypeSubject::assert_type(obj_union_2).is_not_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_union.restrict_by_not_null(&mut f.base.reg, &f.base.ast))
+        .is_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_union.restrict_by_not_undefined(&mut f.base.reg, &f.base.ast))
+        .is_same_instance_as(obj_union);
+    TypeSubject::assert_type(
+        obj_union.restrict_by_not_null_or_undefined(&mut f.base.reg, &f.base.ast),
+    )
+    .is_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_union.get_restricted_type_given_outcome(
+        &mut f.base.reg,
+        &f.base.ast,
+        Outcome::TRUE,
+    ))
+    .is_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_union.autobox(&mut f.base.reg, &f.base.ast))
+        .is_same_instance_as(obj_union);
+
+    let nullable_num_or_str =
+        f.base
+            .create_union_type(&[f.base.number_type, f.base.string_type, f.base.null_type]);
+    let restricted = nullable_num_or_str.restrict_by_not_null(&mut f.base.reg, &f.base.ast);
+    TypeSubject::assert_type(restricted).is_equal_to(&mut f.base.reg, &f.base.ast, num_or_str);
+}
+
+// port: UnionTypeTest#testGetRestrictedUnionPreservesIdentityWhenUnchanged
+#[test]
+fn test_get_restricted_union_preserves_identity_when_unchanged() {
+    let mut f = Fixture::set_up();
+    let num_or_str = f
+        .base
+        .create_union_type(&[f.base.number_type, f.base.string_type]);
+    TypeSubject::assert_type(num_or_str.get_restricted_union(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.boolean_type,
+    ))
+    .is_same_instance_as(num_or_str);
+    let restricted_num =
+        num_or_str.get_restricted_union(&mut f.base.reg, &f.base.ast, f.base.number_type);
+    TypeSubject::assert_type(restricted_num).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.string_type,
+    );
+    let restricted_all = num_or_str.get_restricted_union(&mut f.base.reg, &f.base.ast, num_or_str);
+    TypeSubject::assert_type(restricted_all).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.no_type,
+    );
+
+    let obj_union = f
+        .base
+        .create_union_type(&[f.base.array_type, f.base.date_type]);
+    TypeSubject::assert_type(obj_union.get_restricted_union(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.boolean_type,
+    ))
+    .is_same_instance_as(obj_union);
+}
+
+// port: UnionTypeTest#testGetTypesUnderComparisonsPreservesIdentityWhenUnchanged
+#[test]
+fn test_get_types_under_comparisons_preserves_identity_when_unchanged() {
+    let mut f = Fixture::set_up();
+    let num_or_str = f
+        .base
+        .create_union_type(&[f.base.number_type, f.base.string_type]);
+    let bool_or_sym = f
+        .base
+        .create_union_type(&[f.base.boolean_type, f.base.symbol_type]);
+    let obj_union = f
+        .base
+        .create_union_type(&[f.base.array_type, f.base.date_type]);
+
+    let eq_unknown =
+        num_or_str.get_types_under_equality(&mut f.base.reg, &f.base.ast, f.base.unknown_type);
+    TypeSubject::assert_type(eq_unknown.type_a.unwrap()).is_same_instance_as(num_or_str);
+    TypeSubject::assert_type(eq_unknown.type_b.unwrap()).is_same_instance_as(f.base.unknown_type);
+
+    let obj_eq_unknown =
+        obj_union.get_types_under_equality(&mut f.base.reg, &f.base.ast, f.base.unknown_type);
+    TypeSubject::assert_type(obj_eq_unknown.type_a.unwrap()).is_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_eq_unknown.type_b.unwrap())
+        .is_same_instance_as(f.base.unknown_type);
+
+    let neq_obj =
+        num_or_str.get_types_under_inequality(&mut f.base.reg, &f.base.ast, f.base.object_type);
+    TypeSubject::assert_type(neq_obj.type_a.unwrap()).is_same_instance_as(num_or_str);
+    TypeSubject::assert_type(neq_obj.type_b.unwrap()).is_same_instance_as(f.base.object_type);
+
+    let obj_neq_num =
+        obj_union.get_types_under_inequality(&mut f.base.reg, &f.base.ast, f.base.number_type);
+    TypeSubject::assert_type(obj_neq_num.type_a.unwrap()).is_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_neq_num.type_b.unwrap()).is_same_instance_as(f.base.number_type);
+
+    let shallow_neq_union =
+        num_or_str.get_types_under_shallow_inequality(&mut f.base.reg, &f.base.ast, bool_or_sym);
+    TypeSubject::assert_type(shallow_neq_union.type_a.unwrap()).is_same_instance_as(num_or_str);
+    TypeSubject::assert_type(shallow_neq_union.type_b.unwrap()).is_same_instance_as(bool_or_sym);
+
+    let obj_shallow_neq_union =
+        obj_union.get_types_under_shallow_inequality(&mut f.base.reg, &f.base.ast, bool_or_sym);
+    TypeSubject::assert_type(obj_shallow_neq_union.type_a.unwrap()).is_same_instance_as(obj_union);
+    TypeSubject::assert_type(obj_shallow_neq_union.type_b.unwrap())
+        .is_same_instance_as(bool_or_sym);
+
+    let eq_disjoint =
+        num_or_str.get_types_under_equality(&mut f.base.reg, &f.base.ast, f.base.symbol_type);
+    TypeSubject::assert_type(eq_disjoint.type_a.unwrap()).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.no_type,
+    );
+    TypeSubject::assert_type(eq_disjoint.type_b.unwrap()).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.no_type,
+    );
+
+    let nullable_num_or_str =
+        f.base
+            .create_union_type(&[f.base.number_type, f.base.string_type, f.base.null_type]);
+    let shallow_neq_null = nullable_num_or_str.get_types_under_shallow_inequality(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.null_type,
+    );
+    TypeSubject::assert_type(shallow_neq_null.type_a.unwrap()).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        num_or_str,
+    );
+    TypeSubject::assert_type(shallow_neq_null.type_b.unwrap())
+        .is_same_instance_as(f.base.null_type);
+
+    let num_or_null = f
+        .base
+        .create_union_type(&[f.base.number_type, f.base.null_type]);
+    let null_or_void = f
+        .base
+        .create_union_type(&[f.base.null_type, f.base.void_type]);
+    let shallow_neq_subsumed =
+        num_or_null.get_types_under_shallow_inequality(&mut f.base.reg, &f.base.ast, null_or_void);
+    TypeSubject::assert_type(shallow_neq_subsumed.type_a.unwrap()).is_same_instance_as(num_or_null);
+    TypeSubject::assert_type(shallow_neq_subsumed.type_b.unwrap())
+        .is_same_instance_as(null_or_void);
+
+    let neq_subsumed =
+        num_or_null.get_types_under_inequality(&mut f.base.reg, &f.base.ast, null_or_void);
+    TypeSubject::assert_type(neq_subsumed.type_a.unwrap()).is_equal_to(
+        &mut f.base.reg,
+        &f.base.ast,
+        f.base.number_type,
+    );
+    TypeSubject::assert_type(neq_subsumed.type_b.unwrap()).is_same_instance_as(null_or_void);
+
+    let arr_or_null = f
+        .base
+        .create_union_type(&[f.base.array_type, f.base.null_type]);
+    let date_or_null = f
+        .base
+        .create_union_type(&[f.base.date_type, f.base.null_type]);
+    let obj_nullable_shallow_neq =
+        arr_or_null.get_types_under_shallow_inequality(&mut f.base.reg, &f.base.ast, date_or_null);
+    TypeSubject::assert_type(obj_nullable_shallow_neq.type_a.unwrap())
+        .is_same_instance_as(arr_or_null);
+    TypeSubject::assert_type(obj_nullable_shallow_neq.type_b.unwrap())
+        .is_same_instance_as(date_or_null);
+
+    let null_or_arr = f
+        .base
+        .create_union_type(&[f.base.null_type, f.base.array_type]);
+    let reversed_obj_nullable_shallow_neq =
+        null_or_arr.get_types_under_shallow_inequality(&mut f.base.reg, &f.base.ast, date_or_null);
+    TypeSubject::assert_type(reversed_obj_nullable_shallow_neq.type_a.unwrap())
+        .is_same_instance_as(null_or_arr);
+    TypeSubject::assert_type(reversed_obj_nullable_shallow_neq.type_b.unwrap())
+        .is_same_instance_as(date_or_null);
 }

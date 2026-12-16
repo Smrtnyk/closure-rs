@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/NestedCompilerRunnerTest.java.
 
 //! Port of `NestedCompilerRunnerTest.java` (all 10 tests).
@@ -395,4 +395,129 @@ fn does_not_run_typechecking() {
 
     f.verify_compilation_succeeded();
     f.assert_script_equals(script, "const x = 0;");
+}
+
+// port: NestedCompilerRunnerTest#preservesColorsAttachedDuringShadowCompilation
+#[test]
+fn preserves_colors_attached_during_shadow_compilation() {
+    use closure_jscomp::abstract_compiler::AbstractCompiler;
+    use closure_jscomp::compiler_pass::CompilerPass;
+    use closure_rhino::jscomp_colors::standard_colors as sc;
+
+    struct AttachColorPass;
+    impl CompilerPass for AttachColorPass {
+        fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
+            let shadow_script = root.get_last_child(compiler).unwrap();
+            let fn_name = IR::name(compiler, "");
+            let params = IR::param_list(compiler, &[]);
+            let body = IR::block(compiler);
+            let fn_node = IR::function(compiler, fn_name, params, body);
+            fn_node.set_color(compiler, Some(sc::UNKNOWN.clone()));
+            let call = IR::call(compiler, fn_node, &[]);
+            let expr_result = IR::expr_result(compiler, call);
+            shadow_script.add_child_to_back(compiler, expr_result);
+            compiler.report_change_to_enclosing_scope(expr_result);
+        }
+    }
+
+    struct AttachColorPassConfig {
+        delegate: PassConfigDelegate,
+    }
+    impl PassConfig for AttachColorPassConfig {
+        fn get_options(&self) -> &CompilerOptions {
+            self.delegate.get_options()
+        }
+        fn as_pass_config(&self) -> &dyn PassConfig {
+            self
+        }
+        fn get_delegate(&self) -> Option<&dyn PassConfig> {
+            Some(&self.delegate)
+        }
+        fn get_whitespace_only_passes(&self) -> PassListBuilder {
+            self.delegate.get_whitespace_only_passes()
+        }
+        fn get_checks(&self) -> PassListBuilder {
+            self.delegate.get_checks()
+        }
+        fn get_optimizations(&self) -> PassListBuilder {
+            let mut passes = PassListBuilder::new(self.get_options().clone());
+            passes.maybe_add(
+                PassFactory::builder()
+                    .set_name("attachColorToIife".to_owned())
+                    .set_internal_factory(Arc::new(|_| Box::new(AttachColorPass)))
+                    .build(),
+            );
+            passes
+        }
+        fn get_finalizations(&self) -> PassListBuilder {
+            self.delegate.get_finalizations()
+        }
+        fn get_transpile_only_passes(&self) -> PassListBuilder {
+            self.delegate.get_transpile_only_passes()
+        }
+    }
+
+    let mut f = setup();
+    let pass_config = Box::new(AttachColorPassConfig {
+        delegate: PassConfigDelegate::new(f.default_pass_config()),
+    });
+    f.init();
+    let script = f.create_script("");
+
+    let mut runner = f.runner(Mode::TRANSPILE_AND_OPTIMIZE, pass_config);
+    runner
+        .add_script(&mut f.original, script, "test")
+        .compile(&mut f.original);
+
+    f.verify_compilation_succeeded();
+    let expr_result = script.get_first_child(&f.original).unwrap();
+    assert!(expr_result.is_expr_result(&f.original));
+    let call = expr_result.get_first_child(&f.original).unwrap();
+    assert!(call.is_call(&f.original));
+    let fn_node = call.get_first_child(&f.original).unwrap();
+    assert!(fn_node.is_function(&f.original));
+    assert_eq!(fn_node.get_color(&f.original), Some(sc::UNKNOWN.clone()));
+}
+
+// port: NestedCompilerRunnerTest#preservesColorsAttachedDuringEs6ClassTranspilation
+#[test]
+fn preserves_colors_attached_during_es6_class_transpilation() {
+    use closure_jscomp::node_traversal::{Callback, NodeTraversal};
+    use closure_rhino::jscomp_colors::standard_colors as sc;
+
+    let mut f = setup();
+    f.options.set_language_out(LanguageMode::ECMASCRIPT5);
+    f.options.set_prevent_library_injection(true);
+    f.init();
+
+    let script = f.create_script("console.log(cond && class { m() {} });");
+
+    let mut runner = f.runner(Mode::TRANSPILE_ONLY, f.default_pass_config());
+    runner
+        .add_script(&mut f.original, script, "test_class_iife")
+        .compile(&mut f.original);
+
+    f.verify_compilation_succeeded();
+    struct FindIife {
+        iife_fn: Option<NodeId>,
+    }
+    impl Callback for FindIife {
+        fn should_traverse(
+            &mut self,
+            _t: &mut NodeTraversal<'_>,
+            _n: NodeId,
+            _parent: Option<NodeId>,
+        ) -> bool {
+            true
+        }
+        fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+            if self.iife_fn.is_none() && n.is_function(t) && parent.is_some_and(|p| p.is_call(t)) {
+                self.iife_fn = Some(n);
+            }
+        }
+    }
+    let mut finder = FindIife { iife_fn: None };
+    NodeTraversal::traverse(&mut f.original, script, &mut finder);
+    let iife_fn = finder.iife_fn.expect("expected IIFE function");
+    assert_eq!(iife_fn.get_color(&f.original), Some(sc::UNKNOWN.clone()));
 }

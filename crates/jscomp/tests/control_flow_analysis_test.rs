@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/ControlFlowAnalysisTest.java.
 
 #![allow(dead_code)]
@@ -2603,6 +2603,48 @@ fn test_is_entering_new_cfg_node_enhanced_for_loops() {
         assert!(
             ControlFlowGraph::<NodeId>::is_entering_new_cfg_node(&compiler, body),
             "{name}"
+        );
+    }
+}
+
+// port: ControlFlowAnalysisTest#testCfgPreservesForwardAndBackwardPriorityComparators
+#[test]
+fn test_cfg_preserves_forward_and_backward_priority_comparators() {
+    let mut compiler = Compiler::new();
+    let root = compiler.parse_synthetic_code(
+        "cfgtest",
+        "function f(x) { var a = 1; while (x) { a = a + 1; if (a > 2) break; } return a; }",
+    );
+    let fn_node = root.get_first_child(&compiler).unwrap();
+    let cfg = ControlFlowAnalysis::builder()
+        .set_cfg_root(fn_node)
+        .compute_cfg(&mut compiler);
+
+    let fwd = cfg
+        .get_optional_node_comparator(true)
+        .expect("forward comparator");
+    let bwd = cfg
+        .get_optional_node_comparator(false)
+        .expect("backward comparator");
+
+    let nodes = cfg.get_nodes();
+    assert!(nodes.len() >= 4);
+
+    let mut fwd_sorted = nodes.clone();
+    fwd_sorted.sort_by(|&a, &b| fwd(a, b));
+    for pair in fwd_sorted.windows(2) {
+        assert!(
+            pair[0].get_priority(&cfg) < pair[1].get_priority(&cfg),
+            "forward comparator must order by ascending priority"
+        );
+    }
+
+    let mut bwd_sorted = nodes;
+    bwd_sorted.sort_by(|&a, &b| bwd(a, b));
+    for pair in bwd_sorted.windows(2) {
+        assert!(
+            pair[0].get_priority(&cfg) > pair[1].get_priority(&cfg),
+            "backward comparator must order by descending priority"
         );
     }
 }

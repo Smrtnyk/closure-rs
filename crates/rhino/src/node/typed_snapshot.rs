@@ -334,6 +334,10 @@ impl Ast {
                         digest.feed(6);
                         digest.feed(u64::from(t.0));
                     }
+                    ObjectProp::SeenTags(tags) => {
+                        digest.feed(8);
+                        digest.feed(tags.bits());
+                    }
                     ObjectProp::Opaque(_) => digest.feed(7),
                 },
             }

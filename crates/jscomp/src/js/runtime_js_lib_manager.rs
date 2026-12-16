@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/js/RuntimeJsLibManager.java.
 
 //! Port of `js/RuntimeJsLibManager.java`: injects runtime libraries from the jscomp/js directory
@@ -370,6 +370,9 @@ impl RuntimeJsLibManager {
         } else {
             parent.add_children_after(compiler, first_child, self.last_injected_library);
         }
+        // Injected runtime libraries may contain JSDoc tags (e.g. @nosideeffects, @record) not
+        // present when `parent` was originally parsed.
+        parent.clear_script_jsdoc_tags(compiler);
         self.last_injected_library = Some(end_of_lib);
 
         let (change_tracker, arena) = (self.change_tracker)(compiler);

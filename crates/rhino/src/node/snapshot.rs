@@ -27,7 +27,9 @@ use crate::{
     fast_hash::IndexMap,
     js_string::JsString,
     js_type_expression::JSTypeExpression,
-    jsdoc_info::{IdGenerator, JSDocInfo, PerFileClosureUnawareMode, PropertyValue, Visibility},
+    jsdoc_info::{
+        IdGenerator, JSDocInfo, PerFileClosureUnawareMode, PropertyValue, SeenTags, Visibility,
+    },
     rhino_string_pool::RhinoStringPool,
     static_source_file::StaticSourceFile,
 };
@@ -380,6 +382,7 @@ enum Value {
     Features(usize),
     Doc(usize),
     Node(NodeId),
+    SeenTags(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -778,6 +781,9 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
                 Value::Features(i) => PropValue::Object(features[i].clone()),
                 Value::Doc(i) => PropValue::Object(ObjectProp::JSDocInfo(docs[i].clone())),
                 Value::Node(n) => PropValue::Object(ObjectProp::Node(map.map(n))),
+                Value::SeenTags(bits) => {
+                    PropValue::Object(ObjectProp::SeenTags(SeenTags::new(bits)))
+                }
             };
             let next = prop.next.map(|i| properties[i].clone());
             properties.push(Arc::new(PropListItem {
@@ -907,6 +913,7 @@ impl<F: super::OpaqueProp + Clone> Encoder<'_, F> {
             }
             PropValue::Object(ObjectProp::JSDocInfo(doc)) => Value::Doc(self.doc(doc)?),
             PropValue::Object(ObjectProp::Node(n)) => Value::Node(*n),
+            PropValue::Object(ObjectProp::SeenTags(tags)) => Value::SeenTags(tags.bits()),
             _ => return None,
         };
         Some(
@@ -1305,6 +1312,7 @@ enum SpilledValKey {
     Features(u32),
     Doc(u32),
     Node(u32),
+    SeenTags(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1492,6 +1500,7 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
                             SpilledValKey::Doc(d)
                         }
                         Value::Node(n) => SpilledValKey::Node(n.0.get()),
+                        Value::SeenTags(bits) => SpilledValKey::SeenTags(*bits),
                     };
                     list_mask |= bit;
                     let (spilled_id, _) =
@@ -1743,6 +1752,10 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
                 SpilledValKey::Node(n) => {
                     buf.push(4);
                     write_varint_u32(&mut buf, n);
+                }
+                SpilledValKey::SeenTags(bits) => {
+                    buf.push(5);
+                    buf.extend_from_slice(&bits.to_le_bytes());
                 }
             }
         }
@@ -2131,6 +2144,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     let n = NodeId(NonZeroU32::new(r.varint_u32()).expect("prop node"));
                     PropValue::Object(ObjectProp::Node(map.map(n)))
                 }
+                5 => PropValue::Object(ObjectProp::SeenTags(SeenTags::new(r.u64()))),
                 tag => panic!("invalid spilled prop value tag {tag}"),
             };
             spilled_props.push(Arc::new(PropListItem {

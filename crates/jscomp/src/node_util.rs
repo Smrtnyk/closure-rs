@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/NodeUtil.java.
 
 #![allow(clippy::match_like_matches_macro)] // Retain Java switch bodies.
@@ -569,10 +569,10 @@ impl NodeUtil {
     pub fn has_instance_elements(ast: &Ast, class_node: NodeId) -> bool {
         let mut member = Self::get_class_members(ast, class_node).get_first_child(ast);
         while let Some(m) = member {
-            if !m.is_static_member(ast)
-                && (m.is_member_field_def(ast)
-                    || m.is_computed_field_def(ast)
-                    || m.is_private_identifier(ast))
+            if (m.is_member_field_def(ast)
+                || m.is_computed_field_def(ast)
+                || m.is_private_identifier(ast))
+                && !m.is_static_member(ast)
             {
                 return true;
             }
@@ -5148,12 +5148,16 @@ impl NodeUtil {
         if !member_function_def.is_member_function_def(ast) {
             return false;
         }
-        member_function_def
-            .get_parent(ast)
-            .unwrap()
-            .is_class_members(ast)
+        static CONSTRUCTOR_JS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
+        let ctor_js = CONSTRUCTOR_JS.get_or_init(|| {
+            closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("constructor")
+        });
+        JsString::ptr_eq(member_function_def.get_string_ref(ast), ctor_js)
+            && member_function_def
+                .get_parent(ast)
+                .unwrap()
+                .is_class_members(ast)
             && !member_function_def.is_static_member(ast)
-            && member_function_def.get_string_ref(ast) == "constructor"
     }
     // port: NodeUtil#isEs6Constructor
     pub fn is_es6_constructor(ast: &Ast, fn_node: NodeId) -> bool {

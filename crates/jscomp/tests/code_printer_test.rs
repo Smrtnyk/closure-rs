@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/CodePrinterTest.java.
 
 #![allow(unused_mut)]
@@ -4894,5 +4894,150 @@ fn test_nullish_coalesce_assign_extends() {
     assert_eq!(
         t.print_node(node),
         JsString::from("class C extends(a??=b){}")
+    );
+}
+
+// port: CodePrinterTest#testNonGenericSubclassDoesNotEmitInheritedTemplateKey
+#[test]
+fn test_non_generic_subclass_does_not_emit_inherited_template_key() {
+    let mut t = CodePrinterTestBase::new();
+    t.assert_type_annotations(
+        JsString::from(concat!(
+            "/**\n",
+            " * @constructor\n",
+            " * @template BaseType\n",
+            " */\n",
+            "function BaseWithTemplate() {}\n",
+            "/**\n",
+            " * @constructor\n",
+            " * @extends {BaseWithTemplate<string>}\n",
+            " */\n",
+            "function NonGenericSubclass() {}\n",
+        )),
+        JsString::from(concat!(
+            "/**\n",
+            " * @constructor\n",
+            " * @template BaseType\n",
+            " */\n",
+            "function BaseWithTemplate() {\n",
+            "}\n",
+            "/**\n",
+            " * @extends {BaseWithTemplate}\n",
+            " * @constructor\n",
+            " */\n",
+            "function NonGenericSubclass() {\n",
+            "}\n",
+        )),
+    );
+}
+
+// port: CodePrinterTest#testGenericSubclassEmitsOnlyOwnTemplateKey
+#[test]
+fn test_generic_subclass_emits_only_own_template_key() {
+    let mut t = CodePrinterTestBase::new();
+    t.assert_type_annotations(
+        JsString::from(concat!(
+            "/**\n",
+            " * @constructor\n",
+            " * @template BaseType\n",
+            " */\n",
+            "function BaseWithTemplate() {}\n",
+            "/**\n",
+            " * @interface\n",
+            " * @template InterfaceType\n",
+            " */\n",
+            "function InterfaceWithTemplate() {}\n",
+            "/**\n",
+            " * @constructor\n",
+            " * @extends {BaseWithTemplate<string>}\n",
+            " * @implements {InterfaceWithTemplate<string>}\n",
+            " * @template OwnType\n",
+            " */\n",
+            "function GenericSubclass() {}\n",
+        )),
+        JsString::from(concat!(
+            "/**\n",
+            " * @constructor\n",
+            " * @template BaseType\n",
+            " */\n",
+            "function BaseWithTemplate() {\n",
+            "}\n",
+            "/**\n",
+            " * @interface\n",
+            " * @template InterfaceType\n",
+            " */\n",
+            "function InterfaceWithTemplate() {\n",
+            "}\n",
+            "/**\n",
+            " * @extends {BaseWithTemplate}\n",
+            " * @implements {InterfaceWithTemplate<string>}\n",
+            " * @constructor\n",
+            " * @template OwnType\n",
+            " */\n",
+            "function GenericSubclass() {\n",
+            "}\n",
+        )),
+    );
+}
+
+// port: CodePrinterTest#testClassAndMethodsEmitOnlyOwnTemplateKeys
+#[test]
+fn test_class_and_methods_emit_only_own_template_keys() {
+    let mut t = CodePrinterTestBase::new();
+    t.assert_type_annotations(
+        JsString::from(concat!(
+            "/**\n",
+            " * @constructor\n",
+            " * @template BaseType\n",
+            " */\n",
+            "function BaseWithTemplate() {}\n",
+            "/**\n",
+            " * @interface\n",
+            " * @template InterfaceType\n",
+            " */\n",
+            "function InterfaceWithTemplate() {}\n",
+            "/**\n",
+            " * @extends {BaseWithTemplate<string>}\n",
+            " * @implements {InterfaceWithTemplate<string>}\n",
+            " * @template ClassType\n",
+            " */\n",
+            "class GenericClass extends BaseWithTemplate {\n",
+            "  nonGenericMethod() {}\n",
+            "  /** @template MethodType */\n",
+            "  genericMethod() {}\n",
+            "}\n",
+        )),
+        JsString::from(concat!(
+            "/**\n",
+            " * @constructor\n",
+            " * @template BaseType\n",
+            " */\n",
+            "function BaseWithTemplate() {\n",
+            "}\n",
+            "/**\n",
+            " * @interface\n",
+            " * @template InterfaceType\n",
+            " */\n",
+            "function InterfaceWithTemplate() {\n",
+            "}\n",
+            "/**\n",
+            " * @extends {BaseWithTemplate}\n",
+            " * @implements {InterfaceWithTemplate<string>}\n",
+            " * @template ClassType\n",
+            " */\n",
+            "class GenericClass extends BaseWithTemplate {\n",
+            "  /**\n",
+            "   * @return {undefined}\n",
+            "   */\n",
+            "  nonGenericMethod() {\n",
+            "  }\n",
+            "  /**\n",
+            "   * @template MethodType\n",
+            "   * @return {undefined}\n",
+            "   */\n",
+            "  genericMethod() {\n",
+            "  }\n",
+            "}\n",
+        )),
     );
 }

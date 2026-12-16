@@ -559,7 +559,7 @@ option_enum!(
 option_enum!(
     InstrumentOption,
     "com.google.javascript.jscomp.CompilerOptions$InstrumentOption",
-    [NONE, LINE_ONLY, BRANCH_ONLY, PRODUCTION]
+    [NONE, LINE_ONLY]
 );
 option_enum!(
     ChunkOutputType,

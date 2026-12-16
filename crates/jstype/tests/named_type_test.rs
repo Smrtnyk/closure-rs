@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/jstype/NamedTypeTest.java.
 
 use closure_jstype::{
@@ -858,4 +858,198 @@ fn test_forward_referenced_templatized_named_type_resolves_composite_template_va
         assert_eq!(o_args.len(), 1);
         assert!(o_args[0].equals(&mut f.reg, &f.ast, my_event_inst));
     }
+}
+
+// port: NamedTypeTest#testDistinctScopeSameReferenceNameNoFalseCycle
+#[test]
+fn test_distinct_scope_same_reference_name_no_false_cycle() {
+    use closure_jstype::{
+        enum_type::{EnumType, EnumTypeBuilder},
+        simple_slot::SimpleSlot,
+        static_typed_slot::StaticTypedSlot,
+    };
+    use closure_rhino::fast_hash::IndexMap;
+    use closure_rhino::node::NodeId;
+
+    struct ModuleScope {
+        root: NodeId,
+        parent: Option<Arc<dyn StaticTypedScope>>,
+        own_slots: IndexMap<JsString, SimpleSlot>,
+    }
+    impl StaticTypedScope for ModuleScope {
+        fn get_root_node(&self) -> Option<NodeId> {
+            Some(self.root)
+        }
+        fn get_parent_scope(&self) -> Option<&dyn StaticTypedScope> {
+            self.parent.as_deref()
+        }
+        fn get_slot(&self, reg: &JSTypeRegistry, name: &JsString) -> Option<&dyn StaticTypedSlot> {
+            if let Some(slot) = self.own_slots.get(name) {
+                return Some(slot);
+            }
+            self.parent.as_deref().and_then(|p| p.get_slot(reg, name))
+        }
+        fn get_own_slot(
+            &self,
+            _reg: &JSTypeRegistry,
+            name: &JsString,
+        ) -> Option<&dyn StaticTypedSlot> {
+            self.own_slots.get(name).map(|s| s as &dyn StaticTypedSlot)
+        }
+        fn get_type_of_this(&self, _reg: &JSTypeRegistry, _ast: &Ast) -> Option<TypeId> {
+            None
+        }
+        fn get_topmost_scope_of_eventual_declaration(
+            &self,
+            reg: &mut JSTypeRegistry,
+            ast: &Ast,
+            name: &JsString,
+        ) -> Option<&dyn StaticTypedScope> {
+            if self.own_slots.contains_key(name) {
+                return Some(self);
+            }
+            self.parent
+                .as_deref()
+                .and_then(|p| p.get_topmost_scope_of_eventual_declaration(reg, ast, name))
+        }
+    }
+
+    fn create_module_scope(
+        root: NodeId,
+        parent: Option<Arc<dyn StaticTypedScope>>,
+        own_names: &[&str],
+    ) -> Arc<dyn StaticTypedScope> {
+        let mut own_slots = IndexMap::default();
+        for &name in own_names {
+            own_slots.insert(JsString::from(name), SimpleSlot::new(name, None, false));
+        }
+        Arc::new(ModuleScope {
+            root,
+            parent,
+            own_slots,
+        })
+    }
+
+    let (f, _, _) = set_up();
+    let mut error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(&mut ast, Box::new(error_reporter.clone()), Vec::new());
+
+    let global_root = IR::empty(&mut ast);
+    let ctx_root = IR::empty(&mut ast);
+    let dir_root = IR::empty(&mut ast);
+    let global_mod = create_module_scope(global_root, None, &[]);
+    let local_names = ["tsickle_markdown_1", "tsickle_enum_1"];
+    let ctx_mod = create_module_scope(ctx_root, Some(global_mod.clone()), &local_names);
+    let dir_mod = create_module_scope(dir_root, Some(global_mod), &local_names);
+
+    let alias_name = "tsickle_markdown_1.MarkdownRendererOptions";
+    let common_opts;
+    let dir_param;
+    let ctx_typedef;
+    let dir_enum_ref;
+    let ctx_enum_elem;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        common_opts = FunctionTypeBuilder::new()
+            .for_interface()
+            .with_name("MarkdownRendererOptions")
+            .build(&mut reg, &ast)
+            .get_instance_type(&reg)
+            .unwrap();
+
+        let dir_param_raw = NamedTypeBuilder::new(&reg, alias_name)
+            .set_scope(Some(dir_mod.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("directives.js", 1, 0)
+            .build(&mut reg, &ast);
+        dir_param = dir_param_raw.get_bang_type(&mut reg, &ast);
+
+        let ctx_typedef_raw = NamedTypeBuilder::new(&reg, alias_name)
+            .set_scope(Some(ctx_mod.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("context.js", 1, 0)
+            .build(&mut reg, &ast);
+        ctx_typedef = ctx_typedef_raw.get_bang_type(&mut reg, &ast);
+
+        assert!(reg.declare_type(&ast, Some(ctx_mod.as_ref()), alias_name, common_opts));
+        assert!(reg.declare_type(&ast, Some(dir_mod.as_ref()), alias_name, ctx_typedef));
+
+        let enum_alias = "tsickle_enum_1.Mode";
+        let num_type = reg.get_native_type(JSTypeNative::NUMBER_TYPE);
+        dir_enum_ref = NamedTypeBuilder::new(&reg, enum_alias)
+            .set_scope(Some(dir_mod.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("directives.js", 2, 0)
+            .build(&mut reg, &ast);
+        let ctx_enum_prim = NamedTypeBuilder::new(&reg, enum_alias)
+            .set_scope(Some(ctx_mod.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("context.js", 2, 0)
+            .build(&mut reg, &ast);
+        ctx_enum_elem = EnumTypeBuilder::new()
+            .set_name("CtxMode")
+            .set_element_type(ctx_enum_prim)
+            .build(&mut reg, &ast)
+            .get_elements_type(&reg);
+        assert!(reg.declare_type(&ast, Some(ctx_mod.as_ref()), enum_alias, num_type));
+        assert!(reg.declare_type(&ast, Some(dir_mod.as_ref()), enum_alias, ctx_enum_elem));
+        closer.close(&mut reg, &ast);
+    }
+
+    f.error_reporter
+        .lock()
+        .unwrap()
+        .verify_has_encountered_all_warnings_and_errors();
+    TypeSubject::assert_type(ctx_typedef.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(common_opts);
+    TypeSubject::assert_type(dir_param.resolve_with_reporter(&mut reg, &ast, &mut error_reporter))
+        .is_same_instance_as(common_opts);
+    assert!(!dir_param.is_unknown_type(&mut reg, &ast));
+    TypeSubject::assert_type(dir_enum_ref.resolve_with_reporter(
+        &mut reg,
+        &ast,
+        &mut error_reporter,
+    ))
+    .is_same_instance_as(ctx_enum_elem);
+    assert!(!dir_enum_ref.is_unknown_type(&mut reg, &ast));
+
+    let self_nt;
+    let self_enum_nt;
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        self_nt = NamedTypeBuilder::new(&reg, "SelfAlias")
+            .set_scope(Some(empty_scope.clone()))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("cycle.js", 1, 0)
+            .build(&mut reg, &ast);
+        reg.declare_type(&ast, None, "SelfAlias", self_nt);
+
+        self_enum_nt = NamedTypeBuilder::new(&reg, "SelfEnum")
+            .set_scope(Some(empty_scope))
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_error_reporting_location("cycle.js", 2, 0)
+            .build(&mut reg, &ast);
+        let self_enum = EnumTypeBuilder::new()
+            .set_name("SelfEnum")
+            .set_element_type(self_enum_nt)
+            .build(&mut reg, &ast);
+        let self_enum_elem = self_enum.get_elements_type(&reg);
+        reg.declare_type(&ast, None, "SelfEnum", self_enum_elem);
+        closer.close(&mut reg, &ast);
+    }
+
+    let mut rep = f.error_reporter.lock().unwrap();
+    rep.expect_all_warnings(&[
+        "Cycle detected in inheritance chain of type SelfAlias",
+        "Cycle detected in inheritance chain of type SelfEnum",
+    ]);
+    rep.verify_has_encountered_all_warnings_and_errors();
+    assert!(self_nt.is_unknown_type(&mut reg, &ast));
+    assert!(self_enum_nt.is_unknown_type(&mut reg, &ast));
 }

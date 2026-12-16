@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   src/com/google/javascript/jscomp/VariableReferenceCheck.java.
 
@@ -28,7 +28,7 @@ use crate::diagnostic_group::DiagnosticGroup;
 use crate::diagnostic_type::DiagnosticType;
 use crate::infer_consts::HandoffBuilder;
 use crate::js_error::JSError;
-use crate::node_traversal::{AbstractShallowCallback, NodeTraversal};
+use crate::node_traversal::{AbstractShallowCallback, Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::ParallelAnalysisMode;
 use crate::reference::Reference;
@@ -66,6 +66,12 @@ pub static REDECLARED_VARIABLE: DiagnosticType =
 pub static EARLY_REFERENCE_ERROR: DiagnosticType = DiagnosticType::error(
     "JSC_REFERENCE_BEFORE_DECLARE_ERROR",
     "Illegal variable reference before declaration: {0}",
+);
+
+// port: VariableReferenceCheck#ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT
+pub static ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT: DiagnosticType = DiagnosticType::error(
+    "JSC_ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT",
+    "Invalid assignment to private method ''{0}''. Private methods cannot be reassigned.",
 );
 
 // port: VariableReferenceCheck#REASSIGNED_CONSTANT
@@ -487,6 +493,12 @@ impl CompilerPass for VariableReferenceCheck {
             .into_behavior()
             .handoff
             .and_then(|handoff| handoff.finish(compiler, root));
+        // Rust-only (performance divergence): `PrivateMemberReferenceCheck` only reports inside a
+        // `CLASS_MEMBERS` node, so when the arena has never allocated `Token::CLASS_MEMBERS` the
+        // traversal is a guaranteed no-op.
+        if compiler.has_seen_token(Token::CLASS_MEMBERS) {
+            NodeTraversal::traverse(compiler, root, &mut PrivateMemberReferenceCheck::default());
+        }
     }
 }
 
@@ -1058,6 +1070,73 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
         if scope.has_own_implicit_slot(compiler, Some(ImplicitVar::EXPORTS)) {
             let exports_var = scope.make_implicit_var(compiler, ImplicitVar::EXPORTS);
             Self::check_goog_module_exports(compiler, scope, exports_var, reference_map);
+        }
+    }
+}
+
+/// Checks classes for illegal assignments to private methods. Skips scripts without
+/// `Feature::PRIVATE_ELEMENTS`.
+// port: VariableReferenceCheck.PrivateMemberReferenceCheck
+#[derive(Default)]
+struct PrivateMemberReferenceCheck {
+    // Stack of enclosing class private member scopes, innermost last. Maps each private member
+    // name (including `#`) to whether it is a private method (non-assignable).
+    private_member_is_method_stack: Vec<Option<LookupMap<JsString, bool>>>,
+}
+
+impl Callback for PrivateMemberReferenceCheck {
+    // port: VariableReferenceCheck.PrivateMemberReferenceCheck#shouldTraverse
+    fn should_traverse(
+        &mut self,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
+        _parent: Option<NodeId>,
+    ) -> bool {
+        if n.is_script(t) {
+            let features = NodeUtil::get_feature_set_of_script(t, n);
+            return features.is_none_or(|f| {
+                f.contains_feature(closure_parsing::parser::feature_set::Feature::PRIVATE_ELEMENTS)
+            });
+        }
+        if n.is_class_members(t) {
+            let mut class_private_members: Option<LookupMap<JsString, bool>> = None;
+            let mut member = n.get_first_child(t);
+            while let Some(m) = member {
+                if m.is_private_identifier(t) {
+                    class_private_members
+                        .get_or_insert_with(LookupMap::default)
+                        .insert(m.get_string(t), m.is_member_function_def(t));
+                }
+                member = m.get_next(t);
+            }
+            self.private_member_is_method_stack
+                .push(class_private_members);
+        }
+        true
+    }
+
+    // port: VariableReferenceCheck.PrivateMemberReferenceCheck#visit
+    fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
+        if n.is_class_members(t) {
+            self.private_member_is_method_stack.pop();
+        } else if n.is_get_prop(t)
+            && n.is_private_identifier(t)
+            && NodeUtil::is_l_value(t, n)
+            && !parent.expect("NullPointerException").is_vanilla_for(t)
+        {
+            for class_private_members in self.private_member_is_method_stack.iter().rev() {
+                if let Some(map) = class_private_members
+                    && let Some(&is_method) = map.get(n.get_string_ref(t))
+                {
+                    if is_method {
+                        let name = n.get_string(t).to_string();
+                        let error =
+                            JSError::make(t, n, &ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT, &[&name]);
+                        t.get_compiler().report(error);
+                    }
+                    break;
+                }
+            }
         }
     }
 }

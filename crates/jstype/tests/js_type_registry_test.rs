@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/jstype/JSTypeRegistryTest.java.
 
 use closure_jstype::{
@@ -3604,4 +3604,169 @@ fn test_least_supertype_equal_unions_preserves_left_union() {
         .lock()
         .unwrap()
         .verify_has_encountered_all_warnings_and_errors();
+}
+
+// port: JSTypeRegistryTest#testTypeofQualifiedNamePropertyOnUnionOwnerUsesRegistry
+#[test]
+fn test_typeof_qualified_name_property_on_union_owner_uses_registry() {
+    use closure_jstype::function_type::Parameter;
+    use closure_rhino::ir::IR;
+
+    let reporter = Arc::new(Mutex::new(TestErrorReporter::new()));
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(
+        &mut ast,
+        Box::new(SharedTestErrorReporter(reporter.clone())),
+        Vec::new(),
+    );
+    let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+    let void_type = reg.get_native_type(JSTypeNative::VOID_TYPE);
+    let null_type = reg.get_native_type(JSTypeNative::NULL_TYPE);
+
+    let method_fn;
+    let union_undef;
+    let union_null;
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let ctor = FunctionTypeBuilder::new()
+            .for_constructor()
+            .with_name("CryptoLike")
+            .build(&mut reg, &ast);
+        let proto = ctor.get_prototype(&mut reg, &ast);
+        let inst = ctor.get_instance_type(&reg).unwrap();
+        method_fn = FunctionTypeBuilder::new()
+            .with_parameters(vec![Parameter::create(str_type, false, false)])
+            .with_return_type(str_type)
+            .build(&mut reg, &ast);
+        assert!(proto.define_declared_property(&mut reg, &ast, "getRandomValues", method_fn, None));
+        union_undef = reg.create_union_type(&ast, &[inst, void_type]);
+        union_null = reg.create_union_type(&ast, &[inst, null_type]);
+        closer.close(&mut reg, &ast);
+    }
+
+    struct ScopedSlot {
+        slot: SimpleSlot,
+        owner: Arc<UnionOwnerScope>,
+    }
+    impl StaticTypedSlot for ScopedSlot {
+        fn get_name(&self, reg: &JSTypeRegistry) -> JsString {
+            self.slot.get_name(reg)
+        }
+        fn get_type(&self, reg: &JSTypeRegistry) -> Option<TypeId> {
+            self.slot.get_type(reg)
+        }
+        fn is_type_inferred(&self, reg: &JSTypeRegistry) -> bool {
+            self.slot.is_type_inferred(reg)
+        }
+        fn get_declaration(&self, _reg: &JSTypeRegistry) -> Option<&dyn StaticTypedRef> {
+            None
+        }
+        fn get_jsdoc_info(&self, _reg: &JSTypeRegistry) -> Option<Arc<JSDocInfo>> {
+            None
+        }
+        fn get_scope(&self, _reg: &JSTypeRegistry) -> Option<&dyn StaticTypedScope> {
+            Some(self.owner.as_ref())
+        }
+    }
+    struct UnionOwnerScope {
+        slots: OnceLock<IndexMap<JsString, ScopedSlot>>,
+    }
+    impl StaticTypedScope for UnionOwnerScope {
+        fn get_root_node(&self) -> Option<NodeId> {
+            None
+        }
+        fn get_parent_scope(&self) -> Option<&dyn StaticTypedScope> {
+            None
+        }
+        fn get_slot(&self, _reg: &JSTypeRegistry, name: &JsString) -> Option<&dyn StaticTypedSlot> {
+            self.slots
+                .get()
+                .and_then(|m| m.get(name))
+                .map(|s| s as &dyn StaticTypedSlot)
+        }
+        fn get_own_slot(
+            &self,
+            reg: &JSTypeRegistry,
+            name: &JsString,
+        ) -> Option<&dyn StaticTypedSlot> {
+            self.get_slot(reg, name)
+        }
+        fn get_type_of_this(&self, _reg: &JSTypeRegistry, _ast: &Ast) -> Option<TypeId> {
+            None
+        }
+        fn get_topmost_scope_of_eventual_declaration(
+            &self,
+            _reg: &mut JSTypeRegistry,
+            _ast: &Ast,
+            name: &JsString,
+        ) -> Option<&dyn StaticTypedScope> {
+            if self.slots.get().is_some_and(|m| m.contains_key(name)) {
+                Some(self)
+            } else {
+                None
+            }
+        }
+    }
+
+    let scope = Arc::new(UnionOwnerScope {
+        slots: OnceLock::new(),
+    });
+    let mut map = IndexMap::default();
+    map.insert(
+        JsString::from("cryptoUndef"),
+        ScopedSlot {
+            slot: SimpleSlot::new("cryptoUndef", union_undef, false),
+            owner: scope.clone(),
+        },
+    );
+    map.insert(
+        JsString::from("cryptoNull"),
+        ScopedSlot {
+            slot: SimpleSlot::new("cryptoNull", union_null, false),
+            owner: scope.clone(),
+        },
+    );
+    let _ = scope.slots.set(map);
+    let scope_dyn: Arc<dyn StaticTypedScope> = scope.clone();
+
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let s_undef = IR::string(&mut ast, "cryptoUndef.getRandomValues");
+        let n_undef = ast.new_node_with_child(Token::TYPEOF, s_undef);
+        let t_undef = reg.create_type_from_comment_node_with_location(
+            &ast,
+            n_undef,
+            "t.js",
+            Some(scope_dyn.clone()),
+        );
+        assert!(!t_undef.is_named_type(&reg));
+        TypeSubject::assert_type(t_undef).is_same_instance_as(method_fn);
+
+        let s_null = IR::string(&mut ast, "cryptoNull.getRandomValues");
+        let n_null = ast.new_node_with_child(Token::TYPEOF, s_null);
+        let t_null = reg.create_type_from_comment_node_with_location(
+            &ast,
+            n_null,
+            "t.js",
+            Some(scope_dyn.clone()),
+        );
+        assert!(!t_null.is_named_type(&reg));
+        TypeSubject::assert_type(t_null).is_same_instance_as(method_fn);
+
+        let s_missing = IR::string(&mut ast, "cryptoUndef.missingProp");
+        let n_missing = ast.new_node_with_child(Token::TYPEOF, s_missing);
+        let t_missing = reg.create_type_from_comment_node_with_location(
+            &ast,
+            n_missing,
+            "t.js",
+            Some(scope_dyn),
+        );
+        assert!(t_missing.is_named_type(&reg));
+        closer.close(&mut reg, &ast);
+    }
+    let mut rep = reporter.lock().unwrap();
+    rep.expect_all_warnings(&[
+        "Missing type for `typeof` value. The value must be declared and const.",
+    ]);
+    rep.verify_has_encountered_all_warnings_and_errors();
 }

@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/jstype/FunctionTypeTest.java.
 
 use closure_jstype::{
@@ -1554,4 +1554,141 @@ fn test_resolve_resolves_function_implicit_prototype() {
     assert!(alts.iter().any(|&t| t.equals(&mut reg, &ast, fwd_placer)));
     TypeSubject::assert_type(fwd_placer.resolve_with_reporter(&mut reg, &ast, &mut error_reporter))
         .is_same_instance_as(placer_inst);
+}
+
+// port: FunctionTypeTest#testResolveInterfaceListsUnwrapNamedTypesAndWarnActualNonObjectTypes
+#[test]
+fn test_resolve_interface_lists_unwrap_named_types_and_warn_actual_non_object_types() {
+    let f = BaseJSTypeTestCase::new();
+    let error_reporter = SharedTestErrorReporter(f.error_reporter.clone());
+    let mut ast = Ast::new();
+    let mut reg = JSTypeRegistry::new(&mut ast, Box::new(error_reporter), Vec::new());
+    let empty_scope: Arc<dyn StaticTypedScope> = Arc::new(MapBasedScope::empty_scope());
+
+    let impl_ctor;
+    let sub_iface;
+    let only_bad_ctor;
+    let good_iface_inst;
+    let str_nt;
+    let only_bad_impls: Vec<TypeId>;
+
+    {
+        let mut closer = reg.get_resolver().open_for_definition();
+        let good_nt = NamedTypeBuilder::new(&reg, "GoodIface")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("impl.js", 1, 0)
+            .build(&mut reg, &ast);
+        str_nt = NamedTypeBuilder::new(&reg, "StrAlias")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("impl.js", 2, 0)
+            .build(&mut reg, &ast);
+        let sym_nt = NamedTypeBuilder::new(&reg, "SymAlias")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("impl.js", 3, 0)
+            .build(&mut reg, &ast);
+        let union_nt = NamedTypeBuilder::new(&reg, "NumOrStr")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope.clone()))
+            .set_error_reporting_location("sub.js", 4, 0)
+            .build(&mut reg, &ast);
+        let unresolved_nt = NamedTypeBuilder::new(&reg, "MissingIface")
+            .set_resolution_kind(ResolutionKind::TYPE_NAME)
+            .set_scope(Some(empty_scope))
+            .set_error_reporting_location("impl.js", 5, 0)
+            .build(&mut reg, &ast);
+
+        let impl_fn_node = {
+            let n = IR::name(&mut ast, "ImplCtor");
+            let p = IR::param_list(&mut ast, &[]);
+            let b = IR::block(&mut ast);
+            IR::function(&mut ast, n, p, b)
+        };
+        impl_ctor = FunctionTypeBuilder::new()
+            .with_name("ImplCtor")
+            .with_source_node(Some(impl_fn_node))
+            .for_constructor()
+            .build(&mut reg, &ast);
+        impl_ctor.set_implemented_interfaces(
+            &mut reg,
+            &ast,
+            vec![good_nt, str_nt, sym_nt, unresolved_nt],
+        );
+
+        let sub_fn_node = {
+            let n = IR::name(&mut ast, "SubIface");
+            let p = IR::param_list(&mut ast, &[]);
+            let b = IR::block(&mut ast);
+            IR::function(&mut ast, n, p, b)
+        };
+        sub_iface = FunctionTypeBuilder::new()
+            .with_name("SubIface")
+            .with_source_node(Some(sub_fn_node))
+            .for_interface()
+            .build(&mut reg, &ast);
+        sub_iface.set_extended_interfaces(&mut reg, &ast, vec![good_nt, union_nt]);
+
+        let only_bad_fn_node = {
+            let n = IR::name(&mut ast, "OnlyBadCtor");
+            let p = IR::param_list(&mut ast, &[]);
+            let b = IR::block(&mut ast);
+            IR::function(&mut ast, n, p, b)
+        };
+        only_bad_ctor = FunctionTypeBuilder::new()
+            .with_name("OnlyBadCtor")
+            .with_source_node(Some(only_bad_fn_node))
+            .for_constructor()
+            .build(&mut reg, &ast);
+        only_bad_ctor.set_implemented_interfaces(&mut reg, &ast, vec![str_nt]);
+        only_bad_impls = only_bad_ctor.get_own_implemented_interfaces(&reg);
+
+        good_iface_inst = FunctionTypeBuilder::new()
+            .with_name("GoodIface")
+            .for_interface()
+            .build(&mut reg, &ast)
+            .get_instance_type(&reg)
+            .unwrap();
+        let str_type = reg.get_native_type(JSTypeNative::STRING_TYPE);
+        let sym_type = reg.get_native_type(JSTypeNative::SYMBOL_TYPE);
+        let num_str_type = reg.get_native_type(JSTypeNative::NUMBER_STRING);
+        reg.declare_type(&ast, None, "GoodIface", good_iface_inst);
+        reg.declare_type(&ast, None, "StrAlias", str_type);
+        reg.declare_type(&ast, None, "SymAlias", sym_type);
+        reg.declare_type(&ast, None, "NumOrStr", num_str_type);
+        closer.close(&mut reg, &ast);
+    }
+
+    let impls = impl_ctor.get_own_implemented_interfaces(&reg);
+    assert_eq!(impls.len(), 2);
+    TypeSubject::assert_type(impls[0]).is_same_instance_as(good_iface_inst);
+    let unk = reg.get_native_object_type(JSTypeNative::UNKNOWN_TYPE);
+    TypeSubject::assert_type(impls[1]).is_same_instance_as(unk);
+
+    let extended = sub_iface.get_extended_interfaces(&reg);
+    assert_eq!(extended.len(), 1);
+    TypeSubject::assert_type(extended[0]).is_same_instance_as(good_iface_inst);
+
+    let preserved_only_bad_impls = only_bad_ctor.get_own_implemented_interfaces(&reg);
+    assert_eq!(preserved_only_bad_impls, only_bad_impls);
+    assert_eq!(preserved_only_bad_impls.len(), 1);
+    TypeSubject::assert_type(preserved_only_bad_impls[0]).is_same_instance_as(str_nt);
+
+    let impl_str = impl_ctor.to_string(&mut reg, &ast);
+    let sub_str = sub_iface.to_string(&mut reg, &ast);
+    let only_bad_str = only_bad_ctor.to_string(&mut reg, &ast);
+    let w1 = format!("not an object type: string (at {impl_str})");
+    let w2 = format!("not an object type: symbol (at {impl_str})");
+    let w3 = format!("not an object type: (number|string) (at {sub_str})");
+    let w4 = format!("not an object type: string (at {only_bad_str})");
+    let mut reporter = f.error_reporter.lock().unwrap();
+    reporter.expect_all_warnings(&[
+        "Bad type annotation. Unknown type MissingIface",
+        w1.as_str(),
+        w2.as_str(),
+        w3.as_str(),
+        w4.as_str(),
+    ]);
+    reporter.verify_has_encountered_all_warnings_and_errors();
 }

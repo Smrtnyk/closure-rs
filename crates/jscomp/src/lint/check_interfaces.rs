@@ -1,5 +1,4 @@
 /*
- * Copyright 2004 The Closure Compiler Authors.
  * Copyright 2014 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,8 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
-//   src/com/google/javascript/jscomp/NodeTraversal.java,
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/lint/CheckInterfaces.java.
 
 //! Checks for errors related to interfaces.
@@ -185,13 +183,19 @@ impl CompilerPass for CheckInterfaces {
 }
 
 impl Callback for CheckInterfaces {
-    // port: NodeTraversal.AbstractPostOrderCallback#shouldTraverse
+    // port: CheckInterfaces#shouldTraverse
     fn should_traverse(
         &mut self,
-        _t: &mut NodeTraversal<'_>,
-        _n: NodeId,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
+        if n.is_script(t)
+            && let Some(seen_tags) = n.get_script_jsdoc_tags(t)
+            && !seen_tags.has_interface()
+        {
+            return false;
+        }
         true
     }
 

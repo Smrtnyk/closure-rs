@@ -167,7 +167,6 @@
     "assumeStaticInheritanceIsNotUsed",
     "assumeForOfIteratorCloseIsNotNeeded",
     "instrumentForCoverageOption",
-    "productionInstrumentationArrayName",
     "conformanceReportingMode",
     "wrapGoogModulesForWhitespaceOnly",
     "printConfig",

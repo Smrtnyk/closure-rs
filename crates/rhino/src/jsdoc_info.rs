@@ -74,7 +74,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/rhino/JSDocInfo.java,
 //   src/com/google/javascript/rhino/SourcePosition.java,
 //   src/com/google/javascript/rhino/jstype/Property.java.
@@ -3181,6 +3181,104 @@ impl Builder {
         (self.bits & (Bit::CONSTRUCTOR.mask() | Bit::INTERFACE.mask())) != 0
     }
 }
+
+/// Stage-1-only bitmask summary of boolean JSDoc tags seen anywhere in a `SCRIPT` node.
+///
+/// Populated by `IRFactory` during parsing and not serialized to TypedAST. When absent (`None`)
+/// on a `SCRIPT` node, passes must conservatively traverse the script.
+// port: JSDocInfo.SeenTags
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SeenTags {
+    bits: u64,
+}
+
+impl SeenTags {
+    const INTERNAL_BITS_MASK: u64 = Bit::INLINE_TYPE.mask() | Bit::INCLUDE_DOCUMENTATION.mask();
+
+    // port: JSDocInfo.SeenTags#EMPTY
+    pub const EMPTY: Self = Self { bits: 0 };
+
+    // port: JSDocInfo.SeenTags#SeenTags
+    pub const fn new(bits: u64) -> Self {
+        Self {
+            bits: bits & !Self::INTERNAL_BITS_MASK,
+        }
+    }
+
+    // port: JSDocInfo.SeenTags#bits
+    pub const fn bits(self) -> u64 {
+        self.bits
+    }
+
+    // port: JSDocInfo.SeenTags#builder
+    pub const fn builder() -> SeenTagsBuilder {
+        SeenTagsBuilder { bits: 0 }
+    }
+
+    // port: JSDocInfo.SeenTags#checkBit
+    const fn check_bit(self, bit: Bit) -> bool {
+        (self.bits & bit.mask()) != 0
+    }
+
+    // port: JSDocInfo.SeenTags#isEmpty
+    pub const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    // port: JSDocInfo.SeenTags#hasNoSideEffects
+    pub const fn has_no_side_effects(self) -> bool {
+        self.check_bit(Bit::NOSIDEEFFECTS)
+    }
+
+    // port: JSDocInfo.SeenTags#hasNgInject
+    pub const fn has_ng_inject(self) -> bool {
+        self.check_bit(Bit::NG_INJECT)
+    }
+
+    // port: JSDocInfo.SeenTags#hasExport
+    pub const fn has_export(self) -> bool {
+        self.check_bit(Bit::EXPORT)
+    }
+
+    // port: JSDocInfo.SeenTags#hasInterface
+    pub const fn has_interface(self) -> bool {
+        (self.bits & (Bit::INTERFACE.mask() | Bit::RECORD.mask())) != 0
+    }
+}
+
+impl std::fmt::Display for SeenTags {
+    // port: JSDocInfo.SeenTags#toString
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SeenTags[bits={}]", self.bits as i64)
+    }
+}
+
+/// Mutable accumulator for constructing a `SeenTags` summary while parsing a script.
+// port: JSDocInfo.SeenTags.Builder
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeenTagsBuilder {
+    bits: u64,
+}
+
+impl SeenTagsBuilder {
+    // port: JSDocInfo.SeenTags.Builder#record
+    pub fn record(&mut self, info: Option<&JSDocInfo>) -> &mut Self {
+        if let Some(info) = info {
+            self.bits |= info.property_bits & !SeenTags::INTERNAL_BITS_MASK;
+        }
+        self
+    }
+
+    // port: JSDocInfo.SeenTags.Builder#build
+    pub const fn build(&self) -> SeenTags {
+        if self.bits == 0 {
+            SeenTags::EMPTY
+        } else {
+            SeenTags::new(self.bits)
+        }
+    }
+}
+
 // port: JSDocInfo#internSet
 pub fn intern_set(strings: &IndexSet<JsString>) -> IndexSet<JsString> {
     strings

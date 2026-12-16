@@ -1,5 +1,4 @@
 /*
- * Copyright 2004 The Closure Compiler Authors.
  * Copyright 2008 The Closure Compiler Authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,9 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/FindExportableNodes.java,
-//   src/com/google/javascript/jscomp/NodeTraversal.java,
 //   test/com/google/javascript/jscomp/GenerateExportsTest.java.
 
 //! Port of `FindExportableNodes.java`.
@@ -102,13 +100,19 @@ impl FindExportableNodes {
 }
 
 impl Callback for FindExportableNodes {
-    // port: NodeTraversal.AbstractPostOrderCallback#shouldTraverse
+    // port: FindExportableNodes#shouldTraverse
     fn should_traverse(
         &mut self,
-        _t: &mut NodeTraversal<'_>,
-        _n: NodeId,
+        t: &mut NodeTraversal<'_>,
+        n: NodeId,
         _parent: Option<NodeId>,
     ) -> bool {
+        if n.is_script(t)
+            && let Some(seen_tags) = n.get_script_jsdoc_tags(t)
+            && !seen_tags.has_export()
+        {
+            return false;
+        }
         true
     }
 

@@ -359,6 +359,7 @@ pub mod ijs {
     pub mod convert_to_typed_interface;
     pub mod file_info;
     pub mod ijs_errors;
+    pub mod ijs_manifest;
     pub mod jsdoc_util;
     pub mod potential_declaration;
     pub mod process_const_jsdoc_callback;

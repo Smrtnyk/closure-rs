@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/parsing/IRFactory.java.
 
 //! IRFactory transforms the external AST to the internal AST.
@@ -136,6 +136,7 @@ pub struct IRFactory<'a> {
     js_doc_source_kind: JsDocSourceKind,
     current_file_is_externs: bool,
     features: FeatureSet,
+    seen_jsdoc_tags: closure_rhino::jsdoc_info::SeenTagsBuilder,
     result_node: Option<NodeId>,
     closure_unaware_code_ranges: Vec<(LineAndColumn, LineAndColumn)>,
 }
@@ -234,6 +235,7 @@ impl<'a> IRFactory<'a> {
             js_doc_source_kind,
             current_file_is_externs: false,
             features: FeatureSet::BARE_MINIMUM,
+            seen_jsdoc_tags: closure_rhino::jsdoc_info::SeenTags::builder(),
             result_node: None,
             closure_unaware_code_ranges: Vec::new(),
         }
@@ -308,6 +310,12 @@ impl<'a> IRFactory<'a> {
             }
         }
         ir_factory.set_file_overview_jsdoc(ast, n);
+        if n.is_script(ast) {
+            ir_factory
+                .seen_jsdoc_tags
+                .record(n.get_jsdoc_info_ref(ast).map(Arc::as_ref));
+            n.set_script_jsdoc_tags(ast, ir_factory.seen_jsdoc_tags.build());
+        }
         ir_factory.validate_all(ast, n);
         ir_factory.result_node = Some(n);
         Ok(ir_factory)
@@ -850,7 +858,9 @@ impl<'a> IRFactory<'a> {
         if self.handle_possible_file_overview_jsdoc(&parsed) {
             return None;
         }
-        parsed.info
+        let info = parsed.info;
+        self.seen_jsdoc_tags.record(info.as_deref());
+        info
     }
     // port: IRFactory#parseJSDocInfoOnTree
     fn parse_jsdoc_info_on_tree(&mut self, ast: &mut Ast, tree: Tree) -> Option<Arc<JSDocInfo>> {

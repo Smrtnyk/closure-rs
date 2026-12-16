@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/TypeCheck.java,
 //   src/com/google/javascript/jscomp/TypedScopeCreator.java.
 
@@ -1914,44 +1914,49 @@ impl TypeCheck {
                             || self.cached_boolean_type == Some(left_type)));
                 if !eq_indeterminate {
                     let (reg, ast) = compiler.get_type_registry_and_ast();
-                    let left_type_restricted =
-                        left_type.restrict_by_not_null_or_undefined(reg, ast);
-                    let right_type_restricted =
-                        right_type.restrict_by_not_null_or_undefined(reg, ast);
+                    // Do not warn if either operand is already an empty type (e.g., None in
+                    // unreachable code); restricting null/undefined below also produces NO_TYPE,
+                    // which would otherwise be indistinguishable from null == null.
+                    if !left_type.is_empty_type(reg) && !right_type.is_empty_type(reg) {
+                        let left_type_restricted =
+                            left_type.restrict_by_not_null_or_undefined(reg, ast);
+                        let right_type_restricted =
+                            right_type.restrict_by_not_null_or_undefined(reg, ast);
 
-                    let mut result = Tri::UNKNOWN;
-                    if n.is_eq(ast) || n.is_ne(ast) {
-                        result = left_type_restricted
-                            .test_for_equality(reg, ast, right_type_restricted)
-                            .expect("NullPointerException");
-                        if n.is_ne(ast) {
-                            result = result.not();
+                        let mut result = Tri::UNKNOWN;
+                        if n.is_eq(ast) || n.is_ne(ast) {
+                            result = left_type_restricted
+                                .test_for_equality(reg, ast, right_type_restricted)
+                                .expect("NullPointerException");
+                            if n.is_ne(ast) {
+                                result = result.not();
+                            }
+                        } else {
+                            // SHEQ or SHNE
+                            if !left_type_restricted.can_test_for_shallow_equality_with(
+                                reg,
+                                ast,
+                                right_type_restricted,
+                            ) {
+                                result = if n.is_sheq(ast) {
+                                    Tri::FALSE
+                                } else {
+                                    Tri::TRUE
+                                };
+                            }
                         }
-                    } else {
-                        // SHEQ or SHNE
-                        if !left_type_restricted.can_test_for_shallow_equality_with(
-                            reg,
-                            ast,
-                            right_type_restricted,
-                        ) {
-                            result = if n.is_sheq(ast) {
-                                Tri::FALSE
-                            } else {
-                                Tri::TRUE
-                            };
-                        }
-                    }
 
-                    if result != Tri::UNKNOWN {
-                        let left_string = Self::type_to_string(compiler, left_type);
-                        let right_string = Self::type_to_string(compiler, right_type);
-                        let result_string = result.to_string();
-                        Self::report(
-                            compiler,
-                            n,
-                            &DETERMINISTIC_TEST,
-                            &[&left_string, &right_string, &result_string],
-                        );
+                        if result != Tri::UNKNOWN {
+                            let left_string = Self::type_to_string(compiler, left_type);
+                            let right_string = Self::type_to_string(compiler, right_type);
+                            let result_string = result.to_string();
+                            Self::report(
+                                compiler,
+                                n,
+                                &DETERMINISTIC_TEST,
+                                &[&left_string, &right_string, &result_string],
+                            );
+                        }
                     }
                 }
                 if existing_ty.is_none() {

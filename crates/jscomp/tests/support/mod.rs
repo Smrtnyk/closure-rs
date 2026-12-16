@@ -1377,10 +1377,6 @@ pub fn options_fields(options: &CompilerOptions) -> Value {
             options.get_instrument_for_coverage_option().record(),
         ),
         (
-            "productionInstrumentationArrayName",
-            options.get_production_instrumentation_array_name().record(),
-        ),
-        (
             "conformanceConfigs",
             options.get_conformance_configs().record(),
         ),

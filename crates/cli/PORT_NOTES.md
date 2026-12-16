@@ -3,9 +3,8 @@
 `closure-cli` ports `AbstractCommandLineRunner`, `CommandLineRunner` and the parts of args4j,
 Gson and the JDK the pinned CLI reaches. The `closure-rs` binary (`src/main.rs`) is the runner
 with the process streams; tests inject their own streams. These notes record where the Rust shape
-differs from Java and why. Of `CommandLineRunnerTest`, only the three tests that need
-CoverageInstrumentationPass (`testInstrumentCodeByLine`, `testInstrumentCodeByBranch`,
-`testInstrumentCodeProductionCreatesInstrumentationMapping`) are not ported: instrumentation is out
+differs from Java and why. Of `CommandLineRunnerTest`, only the test that needs
+CoverageInstrumentationPass (`testInstrumentCodeByLine`) is not ported: instrumentation is out
 of scope (docs/PORTING.md §2).
 
 ## Flags and args4j

@@ -13,13 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/ReachingUseDefTester.java.
 
 use closure_jscomp::{
     Compiler,
-    abstract_compiler::LifeCycleStage,
     compiler_options::{CompilerOptions, LanguageMode},
+    compiler_pass::CompilerPass,
     control_flow_analysis::ControlFlowAnalysis,
     control_flow_graph::ControlFlowGraph,
     data_flow_analysis::{DataFlowAnalysis, compute_escaped},
@@ -28,7 +28,9 @@ use closure_jscomp::{
     must_be_reaching_variable_def::MustBeReachingVariableDef,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
+    normalize::Normalize,
     scope::ScopeId,
+    source_file::SourceFile,
     syntactic_scope_creator::SyntacticScopeCreator,
 };
 use closure_rhino::fast_hash::IndexSet;
@@ -66,7 +68,6 @@ impl ReachingUseDefTester {
     // port: ReachingUseDefTester#createCompiler
     fn create_compiler() -> Compiler {
         let mut compiler = Compiler::new();
-        compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
         let mut options = CompilerOptions::new();
         options.set_coding_convention(Arc::new(GoogleCodingConvention::new()));
         options.set_language(LanguageMode::UNSUPPORTED);
@@ -78,6 +79,13 @@ impl ReachingUseDefTester {
         let script = self.parse_script(src, is_async);
         self.root = script.get_first_child(&self.compiler);
         let root = self.root.unwrap();
+        let externs_root = self.compiler.get_externs_root().unwrap();
+        let js_root = self.compiler.get_js_root().unwrap();
+        Normalize::create_normalize_for_optimizations(&mut self.compiler).process(
+            &mut self.compiler,
+            externs_root,
+            js_root,
+        );
         let scope = self.compute_function_block_scope(script, root);
         let cfg = self.compute_cfg(root);
         let mut escaped = IndexSet::<_>::default();
@@ -104,6 +112,13 @@ impl ReachingUseDefTester {
         let script = self.parse_script(src, false);
         self.root = script.get_first_child(&self.compiler);
         let root = self.root.unwrap();
+        let externs_root = self.compiler.get_externs_root().unwrap();
+        let js_root = self.compiler.get_js_root().unwrap();
+        Normalize::create_normalize_for_optimizations(&mut self.compiler).process(
+            &mut self.compiler,
+            externs_root,
+            js_root,
+        );
         let scope = self.compute_function_block_scope(script, root);
         let cfg = self.compute_cfg(root);
         let mut escaped = IndexSet::<_>::default();
@@ -131,9 +146,19 @@ impl ReachingUseDefTester {
             "{}function _FUNCTION(param1, param2){{{src}}}",
             if is_async { "async " } else { "" }
         );
-        let script = self.compiler.parse_test_code(src.as_str());
+        let options = self.compiler.get_options().clone();
+        self.compiler.init(
+            &[],
+            &[Arc::new(SourceFile::from_code("[testcode]", src))],
+            options,
+        );
+        self.compiler.parse();
         assert!(self.compiler.get_errors().is_empty());
-        script
+        self.compiler
+            .get_js_root()
+            .unwrap()
+            .get_first_child(&self.compiler)
+            .unwrap()
     }
     // port: ReachingUseDefTester#computeFunctionBlockScope
     fn compute_function_block_scope(&mut self, script: NodeId, function: NodeId) -> ScopeId {
@@ -220,15 +245,23 @@ impl Callback for LabelFinder {
     // port: ReachingUseDefTester.LabelFinder#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, _parent: Option<NodeId>) {
         if n.is_label(t) {
+            let mut target = n.get_last_child(t);
+            // Normalize wraps non-loop labeled statements in a BLOCK (and may prepend temp
+            // declarations, e.g. for `var [x] = ...` or `y.p ||= ...`).
+            if let Some(node) = target
+                && node.is_block(t)
+            {
+                target = node.get_last_child(t);
+            }
             let label = n.get_first_child(t).unwrap().get_string(t);
             if label == "D" {
                 assert!(
                     self.extracted_def.is_none(),
                     "Multiple D: labels in test src"
                 );
-                self.extracted_def = n.get_last_child(t);
+                self.extracted_def = target;
             } else if label.starts_with("U") {
-                self.extracted_uses.push(n.get_last_child(t).unwrap());
+                self.extracted_uses.push(target.unwrap());
             }
         }
     }

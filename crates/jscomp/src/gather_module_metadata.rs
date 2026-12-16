@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/GatherModuleMetadata.java.
 
 //! Gathers metadata around modules that is useful for checking imports / requires and creates a
@@ -404,6 +404,17 @@ impl ModuleMetadataBuilder {
                     self.root_node,
                     self.goog_namespaces.element_set(),
                 ));
+        } else if self.root_node.is_call(compiler) {
+            // A goog.loadModule call. The classifier only handles script roots, and TypeScript
+            // can't import these namespaces anyway, so treat them as @nodts.
+            let mut no_dts_map = IndexMap::default();
+            for ns in self.goog_namespaces.element_set() {
+                no_dts_map.insert(
+                    ns.clone(),
+                    crate::modules::module_metadata_map::TsExportType::NO_DTS,
+                );
+            }
+            self.metadata_builder.ts_export_types(no_dts_map);
         }
 
         self.metadata_builder.build()

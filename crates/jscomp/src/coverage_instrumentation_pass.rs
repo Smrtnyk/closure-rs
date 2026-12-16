@@ -22,7 +22,7 @@ use crate::{
 use closure_rhino::node::NodeId;
 pub struct CoverageInstrumentationPass;
 impl CoverageInstrumentationPass {
-    pub fn new(_option: InstrumentOption, _array_name: &str) -> Self {
+    pub fn new(_option: InstrumentOption) -> Self {
         Self
     }
 }

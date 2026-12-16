@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/OptimizeParameters.java.
 
 use crate::{
@@ -976,6 +976,8 @@ impl OptimizeParameters {
                 !NodeUtil::is_named_function_expression(ast, n)
                     && !NodeUtil::does_function_reference_own_arguments_object(ast, n)
                     && !Self::may_reference_param_before_body_readonly(ast, n)
+                    && !(n.is_generator_function(ast)
+                        && Self::has_default_or_destructuring_param(ast, n))
                     && !Self::is_used_via_dot_constructor(ast, n)
             }
             Token::CAST | Token::COMMA => {
@@ -1170,6 +1172,10 @@ impl OptimizeParameters {
                     // In `function f(a, b = a) { ... }` it's very difficult to determine if `a`
                     // is movable.
                     && !Self::may_reference_param_before_body(compiler, n)
+                    // Calling a generator evaluates default and destructuring parameters
+                    // synchronously at call time, while its body doesn't run until `.next()`.
+                    && !(n.is_generator_function(compiler)
+                        && Self::has_default_or_destructuring_param(compiler, n))
                     // `/** @usedViaDotConstructor */ function f(a) {...}` means back off.
                     && !Self::is_used_via_dot_constructor(compiler, n)
             }
@@ -1214,6 +1220,30 @@ impl OptimizeParameters {
     // port: OptimizeParameters#mayReferenceParamBeforeBody
     fn may_reference_param_before_body(compiler: &mut AbstractCompiler, function: NodeId) -> bool {
         Self::may_reference_param_before_body_readonly(compiler, function)
+    }
+
+    /// Returns whether the function declares any default or destructuring formal parameter
+    /// (including a destructuring rest parameter), whose evaluation may have side effects or
+    /// throw.
+    // port: OptimizeParameters#hasDefaultOrDestructuringParam
+    fn has_default_or_destructuring_param(ast: &Ast, function: NodeId) -> bool {
+        let param_list = NodeUtil::get_function_parameters(ast, function);
+        let mut param = param_list.get_first_child(ast);
+        while let Some(p) = param {
+            if p.is_default_value(ast) {
+                return true;
+            }
+            let target = if p.is_rest(ast) {
+                p.get_first_child(ast).unwrap()
+            } else {
+                p
+            };
+            if target.is_destructuring_pattern(ast) {
+                return true;
+            }
+            param = p.get_next(ast);
+        }
+        false
     }
 
     /// Rust-only (performance divergence): read-only `&Ast` implementation of
@@ -1496,9 +1526,6 @@ impl OptimizeParameters {
         n: NodeId,
         global_var_names: &LookupSet<JsString>,
     ) -> bool {
-        if n.is_private_identifier(ast) {
-            return false;
-        }
         match n.get_token(ast) {
             Token::AWAIT
             | Token::YIELD
@@ -1509,9 +1536,20 @@ impl OptimizeParameters {
             | Token::NEW_TARGET
             | Token::IMPORT_META
             | Token::FUNCTION => return false,
+            Token::GETPROP
+            | Token::OPTCHAIN_GETPROP
+            | Token::MEMBER_FUNCTION_DEF
+            | Token::MEMBER_FIELD_DEF
+            | Token::GETTER_DEF
+            | Token::SETTER_DEF => {
+                if n.is_private_identifier(ast) {
+                    return false;
+                }
+            }
             Token::NAME => {
                 let s = n.get_string_ref(ast);
-                if s == "arguments" || !global_var_names.contains(s) {
+                if s == "arguments" || n.is_private_identifier(ast) || !global_var_names.contains(s)
+                {
                     return false;
                 }
             }
@@ -2066,10 +2104,18 @@ impl OptimizeParameters {
         let mut seen_unmovable_side_effects = false;
         let mut seen_unmoveable_side_effected = false;
         let mut all_rest_value_removable = true;
+        // Calling a generator evaluates its arguments immediately but doesn't run its body until
+        // the first `.next()`, so only side-effect-free arguments that cannot be side-effected can
+        // move into the body without changing when they are evaluated.
+        let is_generator = r#fn.is_generator_function(ast);
         let size = parameters.len() as i32;
         let mut i = size - 1;
         while i >= 0 {
             let current = &mut parameters[i as usize];
+
+            if is_generator && (current.has_side_effects() || current.can_be_side_effected()) {
+                current.should_remove = false;
+            }
 
             // back-off for default values whose default value maybe needed.
             // TODO(johnlenz): handle used default
@@ -2229,13 +2275,9 @@ impl OptimizeParameters {
     /// Returns whether the expression can be safely moved to another function in another scope.
     // port: OptimizeParameters#isMovableValue
     fn is_movable_value(compiler: &mut AbstractCompiler, n: NodeId, global_scope: ScopeId) -> bool {
-        // A private name is valid only inside the body of the class that declares it.
-        if n.is_private_identifier(compiler) {
-            return false;
-        }
         // Things that can change value or are inaccessible can't be moved, these
-        // are "this", "arguments", local names, and functions that capture local
-        // values.
+        // are "this", "arguments", local names, private names, and functions that
+        // capture local values.
         match n.get_token(compiler) {
             Token::AWAIT
             | Token::YIELD
@@ -2253,8 +2295,20 @@ impl OptimizeParameters {
                 // moved.
                 return false;
             }
+            Token::GETPROP
+            | Token::OPTCHAIN_GETPROP
+            | Token::MEMBER_FUNCTION_DEF
+            | Token::MEMBER_FIELD_DEF
+            | Token::GETTER_DEF
+            | Token::SETTER_DEF => {
+                // A private name is valid only inside the body of the class that declares it.
+                if n.is_private_identifier(compiler) {
+                    return false;
+                }
+            }
             Token::NAME => {
-                if n.get_string_ref(compiler) == "arguments" {
+                // A private name (in `#x in obj`) is valid only inside the declaring class body.
+                if n.get_string_ref(compiler) == "arguments" || n.is_private_identifier(compiler) {
                     return false;
                 } else {
                     // If it isn't in global scope, then it is in local scope.  This logic depends

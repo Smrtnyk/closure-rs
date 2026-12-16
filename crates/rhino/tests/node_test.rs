@@ -35,7 +35,7 @@
  * file under either the MPL or the GPL.
  *
  * ***** END LICENSE BLOCK ***** */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/rhino/NodeTest.java.
 
 use closure_rhino::{
@@ -44,7 +44,7 @@ use closure_rhino::{
     js_type_expression::JSTypeExpression,
     jscomp_colors::standard_colors as sc,
     jscomp_serialization::node_property::NodeProperty,
-    jsdoc_info::{JSDocInfo, Visibility},
+    jsdoc_info::{JSDocInfo, SeenTags, Visibility},
     jstype::TypeId,
     node::{
         Ast, JsDocComparison, NodeId, ObjectProp, RecursionMode, SideEffectComparison,
@@ -1813,5 +1813,97 @@ fn test_get_jstype_and_get_color_reject_wrong_phase_annotations() {
     assert!(
         get_jstype_msg.contains("Cannot call getJSType() on a node with optimization Color"),
         "unexpected panic: {get_jstype_msg}"
+    );
+}
+
+// port: NodeTest#testIsPrivateIdentifier
+#[test]
+fn test_is_private_identifier() {
+    let mut ast = Ast::new();
+    let non_string = ast.new_node(Token::BLOCK);
+    assert!(!non_string.is_private_identifier(&ast));
+
+    let public_name = ast.new_string_with_token(Token::NAME, "field");
+    assert!(!public_name.is_private_identifier(&ast));
+
+    // Quoted public property whose name starts with '#' is not a private identifier.
+    let quoted_hash_prop = ast.new_string_with_token(Token::MEMBER_FUNCTION_DEF, "#field");
+    quoted_hash_prop.set_quoted_string_key(&mut ast);
+    assert!(!quoted_hash_prop.is_private_identifier(&ast));
+
+    let private_field = ast.new_string_with_token(Token::MEMBER_FIELD_DEF, "#field");
+    private_field.set_private_identifier(&mut ast);
+    assert!(private_field.is_private_identifier(&ast));
+}
+
+// port: NodeTest#testScriptJsDocTagsProp
+#[test]
+fn test_script_jsdoc_tags_prop() {
+    let mut ast = Ast::new();
+    let script = IR::script(&mut ast);
+    assert_eq!(script.get_script_jsdoc_tags(&ast), None);
+
+    let mut internal_only_doc = JSDocInfo::builder();
+    internal_only_doc.parse_documentation();
+    let str_node = IR::string(&mut ast, "string");
+    internal_only_doc.record_type(Some(Arc::new(JSTypeExpression::new(str_node, "test.js"))));
+    let empty_tags = SeenTags::builder()
+        .record(None)
+        .record(internal_only_doc.build().as_deref())
+        .build();
+    assert_eq!(empty_tags, SeenTags::EMPTY);
+    assert!(empty_tags.is_empty());
+    assert!(!empty_tags.has_no_side_effects());
+    assert!(!empty_tags.has_ng_inject());
+    assert!(!empty_tags.has_export());
+    assert!(!empty_tags.has_interface());
+
+    let mut interface_only_doc = JSDocInfo::builder();
+    interface_only_doc.record_interface();
+    let interface_only_tags = SeenTags::builder()
+        .record(interface_only_doc.build().as_deref())
+        .build();
+    assert!(!interface_only_tags.is_empty());
+    assert!(interface_only_tags.has_interface());
+    assert!(!interface_only_tags.has_no_side_effects());
+    assert!(!interface_only_tags.has_ng_inject());
+    assert!(!interface_only_tags.has_export());
+
+    let mut tags_doc = JSDocInfo::builder();
+    tags_doc.record_no_side_effects();
+    tags_doc.record_ng_inject(true);
+    tags_doc.record_export();
+    tags_doc.record_implicit_match();
+    let seen_tags = SeenTags::builder()
+        .record(tags_doc.build().as_deref())
+        .build();
+    assert!(!seen_tags.is_empty());
+    assert!(seen_tags.has_no_side_effects());
+    assert!(seen_tags.has_ng_inject());
+    assert!(seen_tags.has_export());
+    assert!(seen_tags.has_interface());
+
+    script.set_script_jsdoc_tags(&mut ast, seen_tags);
+    assert_eq!(script.get_script_jsdoc_tags(&ast), Some(seen_tags));
+    assert!(get_messages_from_validate_properties(&ast, script).is_empty());
+    assert_eq!(script.serialize_properties(&ast), 0);
+    assert!(!script.to_string(&ast).contains("script_jsdoc_tags"));
+
+    script.clear_script_jsdoc_tags(&mut ast);
+    assert_eq!(script.get_script_jsdoc_tags(&ast), None);
+
+    let non_script = IR::name(&mut ast, "x");
+    assert!(catch_unwind(AssertUnwindSafe(|| non_script.get_script_jsdoc_tags(&ast))).is_err());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            non_script.set_script_jsdoc_tags(&mut ast, SeenTags::EMPTY);
+        }))
+        .is_err()
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            non_script.clear_script_jsdoc_tags(&mut ast);
+        }))
+        .is_err()
     );
 }

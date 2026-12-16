@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/MaybeReachingVariableUseTest.java.
 
 #![allow(dead_code)]
@@ -225,6 +225,40 @@ fn test_destructuring() {
     assert_match(r###"D: var [x] = []; U: x;"###);
     assert_match(r###"var x; x = 3; D: [x] = 5; U: x;"###);
     assert_not_match(r###"D: var x; x = 3; [x] = 5; U: x;"###);
+}
+
+// port: MaybeReachingVariableUseTest#testDestructuringEvaluationOrder
+#[test]
+fn test_destructuring_evaluation_order() {
+    // The rhs is evaluated before the pattern writes x.
+    assert_match("D: var x = 1; U: [x] = [x];");
+    assert_match("D: var x = 1; U: var [y] = [x];");
+    assert_not_match("D: var x = 1; [x] = []; U: x;");
+
+    // A default value is only conditionally evaluated, but its target is always written.
+    assert_match("D: var x = 1; var y; [y = (x = 2)] = []; U: x;");
+    assert_not_match("D: var x = 1; [x = 2] = []; U: x;");
+    assert_not_match("D: var x = 1; var y; [[x] = y] = []; U: x;");
+
+    // A default value is evaluated before a name or pattern target is written.
+    assert_match("D: var x = 1; U: [x = x] = [];");
+    assert_match("D: var x = 1; U: [[x] = x] = [];");
+
+    // The target of a default value is evaluated before the default value.
+    assert_match("D: var x = 1; var o = {}; U: [o[x] = (x = 2)] = [];");
+    assert_not_match("D: var x = 1; var o = {}; U: [o[x = 2] = x] = [];");
+}
+
+// port: MaybeReachingVariableUseTest#testLogicalAssignmentToProperty
+#[test]
+fn test_logical_assignment_to_property() {
+    // The rhs of a logical assignment is only conditionally evaluated, so it doesn't hide the def.
+    assert_match("D: var x = 1; var o = {}; o.p ||= (x = 2); U: x;");
+    assert_match("D: var x = 1; var o = {}; o.p &&= (x = 2); U: x;");
+    assert_match("D: var x = 1; var o = {}; o.p ??= (x = 2); U: x;");
+
+    // The lhs is always evaluated.
+    assert_not_match("D: var x = 1; var o = {}; o[x = 2] ||= 3; U: x;");
 }
 
 // port: MaybeReachingVariableUseTest#assertMatch

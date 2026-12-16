@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/Compiler.java.
 
 #![allow(
@@ -118,7 +118,6 @@ pub struct Compiler {
     variable_map: Option<Arc<crate::variable_map::VariableMap>>,
     property_map: Option<Arc<crate::variable_map::VariableMap>>,
     string_map: Option<Arc<crate::variable_map::VariableMap>>,
-    instrumentation_mapping: Option<Arc<crate::variable_map::VariableMap>>,
     extern_exports: Option<String>,
     css_names: Option<closure_rhino::fast_hash::IndexSet<String>>,
     id_generator_map: Option<String>,
@@ -314,7 +313,6 @@ impl Compiler {
             variable_map: None,
             property_map: None,
             string_map: None,
-            instrumentation_mapping: None,
             extern_exports: None,
             css_names: None,
             id_generator_map: None,
@@ -883,6 +881,8 @@ impl Compiler {
         }
         let input = CompilerInput::new_with_extern(self.synthetic_externs_file.clone(), true);
         let root = input.get_ast_root(self);
+        // Passes may append synthesized externs with JSDoc tags after this script is created.
+        root.clear_script_jsdoc_tags(self);
         self.put_compiler_input(input.clone());
         self.synthetic_externs_input = Some(input.clone());
         self.externs_root.unwrap().add_child_to_front(self, root);
@@ -2185,6 +2185,7 @@ impl Compiler {
         time: crate::custom_pass_execution_time::CustomPassExecutionTime,
     ) {
         let passes = self.get_options().get_custom_passes_at(time);
+        let has_passes = !passes.is_empty();
         let tracer = self.new_tracer("runCustomPasses");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for pass in passes {
@@ -2194,10 +2195,30 @@ impl Compiler {
                     self.run_validity_check();
                 }
             }
+            if time == crate::custom_pass_execution_time::CustomPassExecutionTime::BEFORE_CHECKS
+                && has_passes
+            {
+                // Custom passes running before Stage-1 checks may synthesize or mutate JSDoc in any script.
+                if let Some(externs_root) = self.externs_root {
+                    Self::clear_script_jsdoc_tags(self, externs_root);
+                }
+                if let Some(js_root) = self.js_root {
+                    Self::clear_script_jsdoc_tags(self, js_root);
+                }
+            }
         }));
         self.stop_tracer(tracer, "runCustomPasses");
         if let Err(error) = result {
             std::panic::resume_unwind(error);
+        }
+    }
+    // port: Compiler#clearScriptJsDocTags
+    fn clear_script_jsdoc_tags(ast: &mut Ast, root: NodeId) {
+        let mut child = root.get_first_child(ast);
+        while let Some(c) = child {
+            let next = c.get_next(ast);
+            c.clear_script_jsdoc_tags(ast);
+            child = next;
         }
     }
     // port: Compiler#performTranspilationAndOptimizations
@@ -2356,7 +2377,6 @@ impl Compiler {
             self.property_map.clone(),
             None,
             self.string_map.clone(),
-            self.instrumentation_mapping.clone(),
             self.source_map.clone(),
             self.extern_exports.clone(),
             self.css_names.clone(),
@@ -2544,11 +2564,8 @@ impl Compiler {
         option: crate::compiler_options::InstrumentOption,
     ) {
         let tracer = self.new_tracer("instrumentationPass");
-        let mut pass = crate::coverage_instrumentation_pass::CoverageInstrumentationPass::new(
-            option,
-            self.get_options()
-                .get_production_instrumentation_array_name(),
-        );
+        let mut pass =
+            crate::coverage_instrumentation_pass::CoverageInstrumentationPass::new(option);
         self.process(&mut pass);
         self.stop_tracer(tracer, "instrumentationPass");
     }
@@ -5972,14 +5989,6 @@ impl Compiler {
     pub fn get_string_map(&self) -> Option<&Arc<crate::variable_map::VariableMap>> {
         self.string_map.as_ref()
     }
-    // port: Compiler#setInstrumentationMapping
-    pub fn set_instrumentation_mapping(&mut self, map: Arc<crate::variable_map::VariableMap>) {
-        self.instrumentation_mapping = Some(map);
-    }
-    // port: Compiler#getInstrumentationMapping
-    pub fn get_instrumentation_mapping(&self) -> Option<&Arc<crate::variable_map::VariableMap>> {
-        self.instrumentation_mapping.as_ref()
-    }
     // port: Compiler#setCssNames
     pub fn set_css_names(&mut self, names: Option<closure_rhino::fast_hash::IndexSet<String>>) {
         self.css_names = names;
@@ -6770,6 +6779,8 @@ impl Compiler {
         }
         let input = CompilerInput::new_with_extern(self.synthetic_type_summary_file.clone(), true);
         let root = input.get_ast_root(self);
+        // Passes may append synthesized type summaries with JSDoc tags after this script is created.
+        root.clear_script_jsdoc_tags(self);
         self.put_compiler_input(input.clone());
         self.synthetic_type_summary_input = Some(input.clone());
         self.externs_root.unwrap().add_child_to_front(self, root);
@@ -6802,6 +6813,8 @@ impl Compiler {
             "Conflicting synthetic id name"
         );
         let root = input.get_ast_root(self);
+        // Passes may inject synthetic code (e.g. runtime libraries) with JSDoc tags into this script.
+        root.clear_script_jsdoc_tags(self);
         self.js_root.unwrap().add_child_to_front(self, root);
         let first_chunk = self.get_chunks().unwrap().first().unwrap().clone();
         if first_chunk.get_name() == crate::js_chunk::STRONG_CHUNK_NAME {
@@ -6875,6 +6888,8 @@ impl Compiler {
                 child.detach(self);
                 next.add_child_to_front(self, child);
             }
+            // Merging synthetic code into `next` may introduce JSDoc tags not present when it was parsed.
+            next.clear_script_jsdoc_tags(self);
             self.report_change_to_change_scope(next);
         }
         ast_root.detach(self);
@@ -7715,13 +7730,6 @@ impl Compiler {
                 .add_all_string_map(Self::to_variable_map_entries(self.string_map.as_deref()));
         }
 
-        builder = builder.set_has_instrumentation_mapping(self.instrumentation_mapping.is_some());
-        if self.instrumentation_mapping.is_some() {
-            builder = builder.add_all_instrumentation_mapping(Self::to_variable_map_entries(
-                self.instrumentation_mapping.as_deref(),
-            ));
-        }
-
         builder
     }
 
@@ -7809,14 +7817,6 @@ impl Compiler {
                 Self::from_variable_map_entries(compiler_state.get_string_map_list()).map(Arc::new);
         } else {
             self.string_map = None;
-        }
-
-        if compiler_state.get_has_instrumentation_mapping() {
-            self.instrumentation_mapping =
-                Self::from_variable_map_entries(compiler_state.get_instrumentation_mapping_list())
-                    .map(Arc::new);
-        } else {
-            self.instrumentation_mapping = None;
         }
 
         // We don't save changeStamp, because its value turned out to be non-deterministic

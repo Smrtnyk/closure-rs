@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   test/com/google/javascript/jscomp/CommandLineRunnerTest.java.
 
 mod common;
@@ -621,48 +621,6 @@ fn test_es5_strict() {
     h.test_diagnostic(&["function f(x) { delete x; }"], "JSC_DELETE_VARIABLE");
 }
 
-// port: CommandLineRunnerTest#testInstrumentCodeMappingFileNotSet
-#[test]
-fn test_instrument_code_mapping_file_not_set() {
-    let mut h = Harness::new();
-    let error = h
-        .compile("", &["--instrument_for_coverage_option=PRODUCTION".into()])
-        .unwrap_err();
-    assert_eq!(
-        error.0,
-        "Expected --instrument_mapping_report to be set when --instrument_for_coverage_option is set to Production"
-    );
-}
-// port: CommandLineRunnerTest#testInstrumentCodeProductionArgNotSet
-#[test]
-fn test_instrument_code_production_arg_not_set() {
-    let mut h = Harness::new();
-    let error = h
-        .compile("", &["--instrument_mapping_report=someFile.txt".into()])
-        .unwrap_err();
-    assert_eq!(
-        error.0,
-        "Expected --instrument_for_coverage_option to be passed with PRODUCTION when --instrument_mapping_report is set"
-    );
-}
-// port: CommandLineRunnerTest#testInstrumentCodeProductionArrayArgNotSet
-#[test]
-fn test_instrument_code_production_array_arg_not_set() {
-    let mut h = Harness::new();
-    let error = h
-        .compile(
-            "",
-            &[
-                "--instrument_for_coverage_option=PRODUCTION".into(),
-                "--instrument_mapping_report=someFile.txt".into(),
-            ],
-        )
-        .unwrap_err();
-    assert_eq!(
-        error.0,
-        "Expected --production_instrumentation_array_name to be set when --instrument_for_coverage_option is set to Production"
-    );
-}
 // port: CommandLineRunnerTest#testOnlyClosureDependenciesEmptyEntryPoints
 #[test]
 fn test_only_closure_dependencies_empty_entry_points() {
@@ -3773,4 +3731,232 @@ fn test_depreciation_with_verbose() {
         &["/** @deprecated */ function f() {}; f()"],
         "JSC_DEPRECATED_VAR",
     );
+}
+
+// port: CommandLineRunnerTest#testExternsDelegatesThroughCreateExternInputsInDoRun
+#[test]
+fn test_externs_delegates_through_create_extern_inputs_in_do_run() {
+    let dir = std::env::temp_dir().join(format!(
+        "closure_rs_clr_test_externs_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ext_js = dir.join("late_extern.js");
+    std::fs::write(&ext_js, "/** @externs */\nvar LATE_ADDED_EXTERN = 0;\n").unwrap();
+    let js_file = dir.join("app.js");
+    std::fs::write(&js_file, "console.log(LATE_ADDED_EXTERN);\n").unwrap();
+
+    // 1. Live mutation to `config.externs` after construction must be seen by `do_run()`.
+    let args = vec![
+        format!("--js={}", js_file.display()),
+        "--jscomp_error=checkVars".to_string(),
+        "--compilation_level=SIMPLE".to_string(),
+    ];
+    let out = Capture::default();
+    let err = Capture::default();
+    let mut runner = CommandLineRunner::new(
+        &args,
+        Box::new(std::io::empty()),
+        Box::new(out.clone()),
+        Box::new(err.clone()),
+    )
+    .unwrap();
+    runner
+        .base
+        .get_command_line_config()
+        .set_externs(vec![ext_js.to_string_lossy().into_owned()]);
+    let code = runner.do_run().unwrap();
+    assert_eq!(code, 0, "stderr: {}", err.text());
+    assert!(out.text().contains("LATE_ADDED_EXTERN"));
+
+    // 2. `--externs=-` reads from stdin via `create_extern_inputs()`.
+    let stdin_args = vec![
+        "--externs=-".to_string(),
+        format!("--js={}", js_file.display()),
+        "--jscomp_error=checkVars".to_string(),
+        "--compilation_level=SIMPLE".to_string(),
+    ];
+    let out_stdin = Capture::default();
+    let err_stdin = Capture::default();
+    let mut stdin_runner = CommandLineRunner::new(
+        &stdin_args,
+        Box::new(std::io::Cursor::new(
+            b"/** @externs */\nvar LATE_ADDED_EXTERN = 0;\n".to_vec(),
+        )),
+        Box::new(out_stdin.clone()),
+        Box::new(err_stdin.clone()),
+    )
+    .unwrap();
+    let stdin_code = stdin_runner.do_run().unwrap();
+    assert_eq!(stdin_code, 0, "stderr: {}", err_stdin.text());
+    assert!(out_stdin.text().contains("LATE_ADDED_EXTERN"));
+
+    // 3. Duplicate `--externs=-` fails validation via `create_extern_inputs()`.
+    let dup_args = vec![
+        "--externs=-".to_string(),
+        "--externs=-".to_string(),
+        format!("--js={}", js_file.display()),
+    ];
+    let mut dup_runner = CommandLineRunner::new(
+        &dup_args,
+        Box::new(std::io::empty()),
+        Box::new(Capture::default()),
+        Box::new(Capture::default()),
+    )
+    .unwrap();
+    let ex = dup_runner.do_run().unwrap_err();
+    assert!(
+        ex.0.contains("Bad --externs flag. Can't specify stdin twice."),
+        "got: {}",
+        ex.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// port: CommandLineRunnerTest#testPolymerVersionCliFlagAndHelpSpec
+#[test]
+fn test_polymer_version_cli_flag_and_help_spec() {
+    let default_runner = CommandLineRunner::new(
+        &[],
+        Box::new(std::io::empty()),
+        Box::new(Capture::default()),
+        Box::new(Capture::default()),
+    )
+    .unwrap();
+    assert!(
+        !default_runner
+            .create_options()
+            .unwrap()
+            .is_polymer_pass_enabled()
+    );
+
+    for ver in ["1", "2"] {
+        let runner = CommandLineRunner::new(
+            &[format!("--polymer_version={ver}")],
+            Box::new(std::io::empty()),
+            Box::new(Capture::default()),
+            Box::new(Capture::default()),
+        )
+        .unwrap();
+        assert!(
+            runner.create_options().unwrap().is_polymer_pass_enabled(),
+            "version {ver} must enable polymerPass"
+        );
+    }
+
+    let spaced_runner = CommandLineRunner::new(
+        &["--polymer_version".to_string(), "2".to_string()],
+        Box::new(std::io::empty()),
+        Box::new(Capture::default()),
+        Box::new(Capture::default()),
+    )
+    .unwrap();
+    assert!(
+        spaced_runner
+            .create_options()
+            .unwrap()
+            .is_polymer_pass_enabled()
+    );
+
+    for bad_ver in ["-1", "3"] {
+        let invalid_runner = CommandLineRunner::new(
+            &[format!("--polymer_version={bad_ver}")],
+            Box::new(std::io::empty()),
+            Box::new(Capture::default()),
+            Box::new(Capture::default()),
+        )
+        .unwrap();
+        assert!(invalid_runner.should_run_compiler());
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = invalid_runner.create_options();
+        }))
+        .unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains(&format!("Invalid Polymer version: ({bad_ver})")),
+            "got: {msg}"
+        );
+    }
+
+    let bad_err = Capture::default();
+    let bad_runner = CommandLineRunner::new(
+        &["--polymer_version=not_an_int".to_string()],
+        Box::new(std::io::empty()),
+        Box::new(Capture::default()),
+        Box::new(bad_err.clone()),
+    )
+    .unwrap();
+    assert!(!bad_runner.should_run_compiler());
+    assert!(
+        bad_err
+            .text()
+            .contains("\"not_an_int\" is not a valid value for \"--polymer_version\"")
+    );
+
+    let help_out = Capture::default();
+    let help_err = Capture::default();
+    let help_runner = CommandLineRunner::new(
+        &["--help".to_string()],
+        Box::new(std::io::empty()),
+        Box::new(help_out.clone()),
+        Box::new(help_err.clone()),
+    )
+    .unwrap();
+    assert!(!help_runner.should_run_compiler());
+    assert!(help_out.text().contains("--polymer_version"));
+    assert!(help_err.text().is_empty());
+}
+
+// port: CommandLineRunnerTest#testExpectedDiagnosticsPrintsUnexpectedAndMissingToStderr
+#[test]
+fn test_expected_diagnostics_prints_unexpected_and_missing_to_stderr() {
+    let dir = std::env::temp_dir().join(format!(
+        "closure_rs_clr_test_expected_diag_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let js_file = dir.join("typed.js");
+    std::fs::write(&js_file, "/** @type {string} */ var x = 1;\n").unwrap();
+
+    let miss_out = Capture::default();
+    let miss_err = Capture::default();
+    let mut miss_runner = CommandLineRunner::new(
+        &[
+            format!("--js={}", js_file.display()),
+            "--jscomp_error=checkTypes".to_string(),
+            "--expected_diagnostics=JSC_NEVER_MATCHES".to_string(),
+        ],
+        Box::new(std::io::empty()),
+        Box::new(miss_out),
+        Box::new(miss_err.clone()),
+    )
+    .unwrap();
+    assert_eq!(miss_runner.do_run().unwrap(), 2);
+    let miss_stderr = miss_err.text();
+    assert!(miss_stderr.contains("JSC_TYPE_MISMATCH"));
+    assert!(miss_stderr.contains("JSC_EXPECTED_DIAGNOSTIC_NOT_FOUND"));
+
+    let ok_out = Capture::default();
+    let ok_err = Capture::default();
+    let mut ok_runner = CommandLineRunner::new(
+        &[
+            format!("--js={}", js_file.display()),
+            "--jscomp_error=checkTypes".to_string(),
+            "--expected_diagnostics=.*JSC_TYPE_MISMATCH.*".to_string(),
+        ],
+        Box::new(std::io::empty()),
+        Box::new(ok_out),
+        Box::new(ok_err.clone()),
+    )
+    .unwrap();
+    let ok_code = ok_runner.do_run().unwrap();
+    assert_eq!(ok_code, 0, "stderr: {}", ok_err.text());
+    assert!(ok_err.text().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

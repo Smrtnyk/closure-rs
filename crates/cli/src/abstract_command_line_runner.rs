@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit ab8910a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/AbstractCommandLineRunner.java,
 //   src/com/google/javascript/jscomp/Compiler.java,
 //   src/com/google/javascript/jscomp/FlagUsageException.java.
@@ -1358,6 +1358,16 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             files
         };
         let mut files = files.to_vec();
+        if let Some(manifest_path) = self.config.ijs_manifest.as_deref()
+            && !manifest_path.is_empty()
+        {
+            Self::filter_ijs_files_by_manifest(
+                &mut files,
+                module_roots,
+                manifest_path,
+                !specs.is_empty(),
+            )?;
+        }
         for error in Self::deduplicate_ijs_files(&mut files, module_roots, !specs.is_empty())? {
             self.compiler.as_mut().expect("null compiler").report(error);
         }
@@ -1491,6 +1501,7 @@ impl CommandLineConfig {
             "saveAfterCompilationStage".into(),
             serde_json::json!(self.save_after_compilation_stage),
         );
+        fields.insert("ijsManifest".into(), serde_json::json!(self.ijs_manifest));
         fields.insert(
             "typedAstListInputFilename".into(),
             serde_json::json!(self.typed_ast_list_input_filename),
@@ -1540,10 +1551,6 @@ impl CommandLineConfig {
         fields.insert(
             "stringMapOutputPath".into(),
             serde_json::json!(self.string_map_output_path),
-        );
-        fields.insert(
-            "instrumentationMappingFile".into(),
-            serde_json::json!(self.instrumentation_mapping_file),
         );
         fields.insert(
             "codingConvention".into(),
@@ -1911,6 +1918,39 @@ impl CliCompiler for closure_jscomp::compiler::Compiler {
     }
 }
 impl<A, B> AbstractCommandLineRunner<A, B> {
+    // port: AbstractCommandLineRunner#filterIjsFilesByManifest
+    fn filter_ijs_files_by_manifest(
+        files: &mut Vec<FlagEntry<JsSourceType>>,
+        module_roots: &[String],
+        manifest_path: &str,
+        has_chunk_specs: bool,
+    ) -> Result<(), RunnerException> {
+        let manifest = closure_jscomp::ijs::ijs_manifest::IjsManifest::from_file(manifest_path)?;
+        let mut write_idx = 0;
+        for i in 0..files.len() {
+            let keep = if files[i].flag == JsSourceType::IJS {
+                if has_chunk_specs {
+                    return Err(FlagUsageException(
+                        "--ijs is incompatible with --chunk or --module.".into(),
+                    )
+                    .into());
+                }
+                let relative_name =
+                    Self::get_module_root_relative_name(&files[i].value, module_roots);
+                manifest.allows_ijs_path(&relative_name)
+            } else {
+                true
+            };
+            if keep {
+                if write_idx != i {
+                    files.swap(write_idx, i);
+                }
+                write_idx += 1;
+            }
+        }
+        files.truncate(write_idx);
+        Ok(())
+    }
     // port: AbstractCommandLineRunner#deduplicateIjsFiles
     pub fn deduplicate_ijs_files(
         files: &mut Vec<FlagEntry<JsSourceType>>,
@@ -2348,21 +2388,6 @@ impl
                     Err(e) => return Err(e),
                 }
             }
-        }
-        Ok(())
-    }
-    // port: AbstractCommandLineRunner#outputInstrumentationMapping
-    pub fn output_instrumentation_mapping(&mut self) -> std::io::Result<()> {
-        if !self.config.instrumentation_mapping_file.is_empty() {
-            let path = self
-                .expand_command_line_path(&self.config.instrumentation_mapping_file.clone(), None)
-                .map_err(std::io::Error::other)?;
-            self.compiler
-                .as_ref()
-                .unwrap()
-                .get_instrumentation_mapping()
-                .unwrap()
-                .save(&path)?;
         }
         Ok(())
     }
