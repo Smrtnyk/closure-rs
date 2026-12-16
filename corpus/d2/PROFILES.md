@@ -2,7 +2,7 @@
 
 `corpus/d2/profiles.json` maps each profile name used in a case's `profiles` list to an
 exact flag list for the pinned `CommandLineRunner` (reference `v20261214`, commit `256ac6a`,
-uberjar sha256 `2fff31a0…`; the default row of `scripts/references.tsv`). The argv for a (case, profile) pair is built **only** by
+uberjar sha256 `fd54261e…`; the default row of `scripts/references.tsv`). The argv for a (case, profile) pair is built **only** by
 `gates/lib/case_args.py` (`compiler_args()`, `case_profiles()`). The golden runner, the
 oracle comparison and every later D2 gate call it. Nothing else may rebuild argv.
 
@@ -136,7 +136,7 @@ Closure Library `--dependency_mode`, `--entry_point`, `--module_resolution` and
 ## Golden results
 
 `gates/lib/run_reference.py` writes one file per pair:
-`corpus-cache/d2/_golden/ref-2fff31a0/<case-id>/<profile>.json` (`ref-<first 8 hex digits of
+`corpus-cache/d2/_golden/ref-fd54261e/<case-id>/<profile>.json` (`ref-<first 8 hex digits of
 the jar's sha256>`; the results of an older reference, such as `ref-2e586bbf`, stay next to it).
 
 **Fields:**
@@ -162,7 +162,7 @@ Text that is not valid UTF-8 is stored as `{"base64": …}`.
 - `-XX:TieredStopAtLevel=1`
 - `-XX:-UsePerfData`
 - `-Xlog:disable -Xlog:all=off`, which keeps JVM logging out of stdout
-- `-Xshare:auto -XX:SharedArchiveFile=build/golden-tmp/cds-2fff31a0.jsa` (named after the jar's
+- `-Xshare:auto -XX:SharedArchiveFile=build/golden-tmp/cds-fd54261e.jsa` (named after the jar's
   sha256). This is a dynamic AppCDS archive created once by a throwaway compile.
 - `-XX:ErrorFile=… -XX:ReplayDataFile=…`, which put the JVM's own crash files (its fatal error log
   and its compiler replay file) under `build/golden-tmp/_crashes/` instead of the checkout's root.

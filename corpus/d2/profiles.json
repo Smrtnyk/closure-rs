@@ -4,7 +4,7 @@
   "reference": {
     "commit": "256ac6ac716a7c66d12fef3824e082a70c586504",
     "jar": "build/reference-v20261214/closure-compiler.jar",
-    "jar_sha256": "2fff31a0bf303fb12bc9e32ce456e5ba7f400c04059fab55402a4189d16d6a87"
+    "jar_sha256": "fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32"
   },
   "out_dir_template": "build/golden-tmp/{case_id}/{profile}",
   "argv_order": ["profile.flags", "case.extra_flags", "--externs", "--js (inputs, then shims)", "--chunk (chunk profiles)", "output flag"],

@@ -4,7 +4,7 @@ D7 requires that **on every benchmark in this directory** the Rust CLI's wall-cl
 at most Java's and its peak RSS is at most Java's. Java is measured as users run it: a cold
 `java -jar closure-compiler.jar ...` per compile (the reference uberjar of the D2 golden
 pipeline: `$REF_JAR`, for the default reference `build/reference-v20261214/closure-compiler.jar`,
-sha256 `2fff31a0...`, see docs/PORTING.md §9; run with the project's JDK 21 at `tools/jdk-21`,
+sha256 `fd54261e...`, see docs/PORTING.md §9; run with the project's JDK 21 at `tools/jdk-21`,
 with no extra JVM flags). Each compile is a separate process for both compilers, so JVM start-up
 and warm-up count, as they do for users. `scripts/run_bench.py` says which reference's jar it
 runs, and warns while a sync is in progress (the registry lists a newer reference than its

@@ -6,7 +6,7 @@
 | Bazel | 8.0.0 (from the reference's `.bazelversion`), via bazelisk v1.29.0 (`tools/bin/bazelisk`) |
 | JDK | Temurin jdk-21.0.12.1+1 (`tools/jdk-21`); Bazel builds with its hermetic remote JDK |
 | Tools | `scripts/setup_tools.sh` installs bazelisk, the JDK and `tools/env.sh` under `tools/`, pinned by version and sha256 ("Toolchain" below) |
-| Uberjar | `build/reference-v20261214/closure-compiler.jar`, sha256 `2fff31a0bf303fb12bc9e32ce456e5ba7f400c04059fab55402a4189d16d6a87` |
+| Uberjar | `build/reference-v20261214/closure-compiler.jar`, sha256 `fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32` |
 | Oracle | `build/oracle-v20261214/oracle.jar` |
 | Bazel output_base | `~/.cache/bazel/_bazel_<user>/<hash>` (Bazel's default for the reference workspace; one per checkout) |
 
@@ -14,7 +14,7 @@ Every reference stays installed alongside the newer ones (docs/PORTING.md §9):
 
 | Registry tag | Upstream | Checkout (under the main checkout) | Uberjar sha256 | Oracle |
 |---|---|---|---|---|
-| `v20261214` (default) | release `v20261214`, `256ac6ac716a7c66d12fef3824e082a70c586504`, npm `20261214.0.0` | `reference/closure-compiler-v20261214` | `build/reference-v20261214/closure-compiler.jar`, `2fff31a0bf303fb12bc9e32ce456e5ba7f400c04059fab55402a4189d16d6a87` | `build/oracle-v20261214/oracle.jar` |
+| `v20261214` (default) | release `v20261214`, `256ac6ac716a7c66d12fef3824e082a70c586504`, npm `20261214.0.0` | `reference/closure-compiler-v20261214` | `build/reference-v20261214/closure-compiler.jar`, `fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32` | `build/oracle-v20261214/oracle.jar` |
 | `v20261208` | release `v20261208`, `ab8910a1643ac88c196a9f63e5a3ee0974eff610`, npm `20261208.0.0` | `reference/closure-compiler-v20261208` | `build/reference-v20261208/closure-compiler.jar`, `2e586bbf4ff3e6b5e4ea8967ef56ba7ffb92f7252332448969aa9e038bad8a35` | `build/oracle-v20261208/oracle.jar` |
 | `v20261201` | release `v20261201`, `89e9466d93386dd30793ecafb547fef221d09b0e`, npm `20261201.0.0` | `reference/closure-compiler-v20261201` | `build/reference-v20261201/closure-compiler.jar`, `241c57c4f51e525073e75e0d88b4c4181410d8a9ecf84206eb67953aa6e1091f` | `build/oracle-v20261201/oracle.jar` |
 | `v20261130` | release `v20261130`, `6915e903bdde4aa2144d1f549abcc633e22bdf85`, npm `20261130.0.0` | `reference/closure-compiler-v20261130` | `build/reference-v20261130/closure-compiler.jar`, `63bfd32dee7b1717ce7489a559bdd6c1b644c8920e2e9426b91fa16ab9d19600` | `build/oracle-v20261130/oracle.jar` |
