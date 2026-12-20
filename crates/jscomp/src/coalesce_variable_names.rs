@@ -1676,6 +1676,9 @@ impl CoalesceVariableNames {
     }
 
     fn collect_functions(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+        if !n.subtree_tokens(ast).may_have_function_or_class() {
+            return;
+        }
         match n.get_token(ast) {
             Token::NUMBER
             | Token::STRINGLIT

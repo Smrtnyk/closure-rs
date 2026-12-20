@@ -803,8 +803,17 @@ impl Callback for GetNoSideEffectExterns<'_> {
         else {
             return true;
         };
-        if facts.check_function_annotations {
-            return true;
+        // Rust-only (performance divergence): replay just the top-level statements
+        // containing @nosideeffects or JSCOMPILER_PRESERVE. The ordinary visitor still
+        // resolves the best JSDoc and name, in order, and visits the entire live suffix.
+        let mut statement = script.get_first_child(t);
+        let mut index = 0;
+        for &target in facts.side_effect_statements {
+            while index < target {
+                statement = statement.unwrap().get_next(t);
+                index += 1;
+            }
+            t.traverse_replayed_child(statement.unwrap(), script, self);
         }
         t.traverse_script_suffix(script, parent, first, self);
         false
@@ -820,8 +829,62 @@ impl Callback for GetNoSideEffectExterns<'_> {
             }
         }
 
-        if n.is_name(t) && n.get_string(t) == CheckSideEffects::PROTECTOR_FN {
+        if n.is_name(t) && n.get_string_ref(t) == CheckSideEffects::PROTECTOR_FN {
             self.0.preserve_function_injected = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        compiler::Compiler,
+        compiler_options::{CompilerOptions, LanguageMode},
+        source_file::{SourceFile, bundled_script::BundledScript},
+    };
+    use closure_resources::compiler_options::Environment;
+    use closure_rhino::static_source_file::StaticSourceFile;
+    use std::sync::Arc;
+
+    #[test]
+    fn bundled_annotations_and_live_suffix_match_a_fresh_parse() {
+        fn collect(file: SourceFile, bundled: bool) -> Vec<Option<JsString>> {
+            let name = file.get_name().to_owned();
+            let mut compiler = Compiler::new();
+            let mut options = CompilerOptions::new();
+            options.set_language_in(LanguageMode::ECMASCRIPT_NEXT);
+            compiler.init(&[Arc::new(file)], &[], options);
+            compiler.parse_inputs();
+            let script = compiler.get_script_node(&name).unwrap();
+            let extra = compiler.parse_synthetic_code(
+                "appended",
+                "var JSCOMPILER_PRESERVE; /** @nosideeffects */ function appended() {}",
+            );
+            while let Some(stmt) = extra.get_first_child(&compiler) {
+                stmt.detach(&mut compiler);
+                script.add_child_to_back(&mut compiler, stmt);
+            }
+            let record = compiler
+                .parsed_script_record::<BundledScript>(script, SnapshotUse::SyntaxNamesAndJsDoc);
+            assert_eq!(record.is_some(), bundled);
+            let mut check = CheckSideEffects::new(true, false);
+            let externs = compiler.get_externs_root().unwrap();
+            check.collect_no_side_effect_externs(&mut compiler, externs);
+            assert!(check.preserve_function_injected);
+            assert!(check.no_side_effect_externs.len() > 1);
+            assert!(
+                check
+                    .no_side_effect_externs
+                    .contains(&Some("appended".into()))
+            );
+            check.no_side_effect_externs.into_iter().collect()
+        }
+        let file = SourceFile::bundled_externs(Environment::BROWSER)
+            .into_iter()
+            .find(|f| f.get_name().ends_with("/es3.js"))
+            .unwrap();
+        let fresh = SourceFile::from_code(file.get_name(), file.get_code().unwrap());
+        assert_eq!(collect(file, true), collect(fresh, false));
     }
 }

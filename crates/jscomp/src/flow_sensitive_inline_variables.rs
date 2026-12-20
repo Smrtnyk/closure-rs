@@ -509,7 +509,7 @@ impl InlineAnalysis {
             }
 
             fn name_bit(ast: &Ast, n: NodeId) -> Option<u64> {
-                Some(1 << (n.string_payload(ast)?.hash_code() as u32 & 63))
+                Some(1 << (n.string_payload(ast)?.hash_bits_u32() & 63))
             }
         }
 
@@ -637,7 +637,9 @@ impl FlowSensitiveInlineVariables {
         out: &mut Vec<CollectedCandidate>,
         functions: &mut Option<&mut Vec<NodeId>>,
     ) -> bool {
-        if n.is_script(ast) && is_extern_script(n) {
+        if !n.subtree_tokens(ast).may_have_function_or_class()
+            || n.is_script(ast) && is_extern_script(n)
+        {
             return false;
         }
         match n.get_token(ast) {
@@ -736,7 +738,7 @@ impl FlowSensitiveInlineVariables {
                                         if let Some(s) = n.string_payload(ast)
                                             && let Some(parent) = n.get_parent(ast)
                                         {
-                                            let bit = 1u64 << (s.hash_code() as u32 & 63);
+                                            let bit = 1u64 << (s.hash_bits_u32() & 63);
                                             if n.has_children(ast) && !last_child_forbidden {
                                                 self.definitions |= bit;
                                             }
@@ -798,7 +800,7 @@ impl FlowSensitiveInlineVariables {
                                         && target.is_name(ast)
                                     {
                                         if let Some(s) = target.string_payload(ast) {
-                                            self.definitions |= 1u64 << (s.hash_code() as u32 & 63);
+                                            self.definitions |= 1u64 << (s.hash_bits_u32() & 63);
                                         } else {
                                             self.force_full = true;
                                         }
@@ -1017,6 +1019,15 @@ impl FlowSensitiveInlineVariables {
                                 }
                             }
                         }
+                    }
+                    // The parameters were scanned above. With no nested scope or potential
+                    // definition in the body, BodyScan would find no candidates.
+                    let tokens = body.subtree_tokens(ast);
+                    if !tokens.may_have_function_or_class()
+                        && !tokens.may_have_assignment()
+                        && !tokens.may_have_declaration()
+                    {
+                        return true;
                     }
                     let slot = out.len();
                     out.push((n, body, InlineAnalysis::NoCandidate, false));

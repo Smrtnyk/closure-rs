@@ -62,8 +62,12 @@ pub type InputSourceMaps = closure_rhino::java_lang::concurrent_hash_map::Concur
 
 pub type AstSupplier = Arc<dyn Fn(&mut Compiler) -> NodeId + Send + Sync>;
 
+/// Rust-only (performance divergence): gathering produces the interned JS names
+/// consumed by optimizer passes. Deserialization and public setters supply UTF-8.
+/// One view is always present, and we only materialize the other on demand.
 #[derive(Default)]
-struct ExternPropertiesJs {
+struct ExternProperties {
+    utf8: std::sync::OnceLock<IndexSet<String>>,
     by_name: std::sync::OnceLock<Arc<IndexSet<JsString>>>,
     ordered: std::sync::OnceLock<Vec<JsString>>,
 }
@@ -131,9 +135,7 @@ pub struct Compiler {
     define_names: closure_rhino::fast_hash::IndexSet<String>,
     has_reg_exp_global_references: bool,
     run_j2cl_passes: bool,
-    extern_properties: Option<closure_rhino::fast_hash::IndexSet<String>>,
-    /// The JavaScript names for the current extern property set, shared by optimizer passes.
-    extern_properties_js: ExternPropertiesJs,
+    extern_properties: Option<ExternProperties>,
     /// Rust-only (crates/DESIGN.md, "Performance divergences"): whether the reference collection of
     /// the externs can be skipped, while the externs are unchanged.
     pub(crate) externs_reference_summary:
@@ -325,7 +327,6 @@ impl Compiler {
             has_reg_exp_global_references: true,
             run_j2cl_passes: false,
             extern_properties: None,
-            extern_properties_js: ExternPropertiesJs::default(),
             externs_reference_summary: None,
             function_reference_sites: Default::default(),
             remove_unused_code_cache: Default::default(),
@@ -6058,24 +6059,43 @@ impl Compiler {
         self.run_j2cl_passes
     }
     // port: Compiler#setExternProperties
-    pub fn set_extern_properties(
-        &mut self,
-        properties: closure_rhino::fast_hash::IndexSet<String>,
-    ) {
-        self.extern_properties = Some(properties);
-        self.extern_properties_js = ExternPropertiesJs::default();
+    pub fn set_extern_properties(&mut self, properties: IndexSet<String>) {
+        self.extern_properties = Some(ExternProperties {
+            utf8: properties.into(),
+            ..Default::default()
+        });
     }
+
+    pub(crate) fn set_extern_property_set_js(&mut self, names: IndexSet<JsString>) {
+        self.extern_properties = Some(ExternProperties {
+            by_name: Arc::new(names).into(),
+            ..Default::default()
+        });
+    }
+
     // port: Compiler#getExternProperties
-    pub fn get_extern_properties(&self) -> Option<&closure_rhino::fast_hash::IndexSet<String>> {
-        self.extern_properties.as_ref()
+    pub fn get_extern_properties(&self) -> Option<&IndexSet<String>> {
+        let properties = self.extern_properties.as_ref()?;
+        Some(properties.utf8.get_or_init(|| {
+            properties
+                .by_name
+                .get()
+                .unwrap()
+                .iter()
+                .map(JsString::to_string_lossy)
+                .collect()
+        }))
     }
     /// Rust-only: extern property membership as interned JS strings, shared across passes
-    /// until `set_extern_properties` replaces the collection.
+    /// until the compiler replaces the collection.
     pub(crate) fn get_extern_property_set_js(&self) -> Option<&Arc<IndexSet<JsString>>> {
         let properties = self.extern_properties.as_ref()?;
-        Some(self.extern_properties_js.by_name.get_or_init(|| {
+        Some(properties.by_name.get_or_init(|| {
             Arc::new(
                 properties
+                    .utf8
+                    .get()
+                    .unwrap()
                     .iter()
                     .map(|s| {
                         closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(s.as_str())
@@ -6087,12 +6107,14 @@ impl Compiler {
 
     /// Rust-only: the interned JS strings in the original extern property order.
     pub fn get_extern_properties_js(&self) -> Option<&[JsString]> {
-        let properties = self.get_extern_property_set_js()?;
-        Some(
-            self.extern_properties_js
-                .ordered
-                .get_or_init(|| properties.iter().cloned().collect()),
-        )
+        let properties = self.extern_properties.as_ref()?;
+        Some(properties.ordered.get_or_init(|| {
+            self.get_extern_property_set_js()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect()
+        }))
     }
     // port: Compiler#getAccessorSummary
     pub fn get_accessor_summary(&self) -> Option<&Arc<crate::accessor_summary::AccessorSummary>> {
@@ -6547,16 +6569,28 @@ impl Compiler {
                 && !options.get_skip_non_transpilation_passes()
                 && !options.get_merged_precompiled_libraries()
                 && !options.is_property_renaming_only_compilation_mode()
-                && output.contains(FeatureSet::ES2015)
-                && self.get_js_root().is_some_and(|root| {
-                    root.children(self).all(|script| {
-                        crate::node_util::NodeUtil::get_feature_set_of_script(self, script)
-                            .is_some_and(|features| features_without_rewrites.contains(features))
-                    })
-                })
+                && let Some(root) = self.get_js_root()
             {
+                let mut unused = output.contains(FeatureSet::ES2015);
+                for script in root.children(self) {
+                    let Some(features) =
+                        crate::node_util::NodeUtil::get_feature_set_of_script(self, script)
+                    else {
+                        self.get_transpilation_namespace();
+                        return;
+                    };
+                    unused &= features_without_rewrites.contains(features);
+                }
                 // The namespace allocates a detached ROOT. Keep its NodeId in the original order.
-                self.transpilation_namespace = Some(self.new_transpilation_namespace());
+                let mut namespace = self.new_transpilation_namespace();
+                if !unused {
+                    // Rust-only (performance divergence): the remaining built-in rewrites
+                    // use this snapshot only for Math.pow, Object.* helpers, Function (spread
+                    // with new) and $jscomp fields. Capture them before rewriting any script.
+                    namespace.watch_transpilation_roots(self);
+                    namespace.get_name_forest(self);
+                }
+                self.transpilation_namespace = Some(namespace);
                 return;
             }
         }
@@ -7442,8 +7476,7 @@ impl Compiler {
                 .map(|(key, (_, supplier))| (key, supplier))
                 .collect(),
         );
-        self.extern_properties_js = ExternPropertiesJs::default();
-        self.extern_properties = Some(
+        self.set_extern_properties(
             ast_data
                 .get_extern_properties()
                 .iter()
@@ -8014,8 +8047,7 @@ impl Compiler {
         ));
 
         // Restore TypedAST and related fields
-        self.extern_properties_js = ExternPropertiesJs::default();
-        self.extern_properties = Some(
+        self.set_extern_properties(
             deserialized_ast
                 .get_extern_properties()
                 .iter()
@@ -8243,6 +8275,50 @@ mod transpilation_namespace_tests {
                 .unwrap()
                 .is_generated()
         );
+        assert!(
+            TranspilationNamespace::get(&mut compiler)
+                .get_slot_declaration_node(&mut compiler, &"n".into())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn terminal_transpilation_keeps_the_same_runtime_declarations() {
+        let mut compiler = parse(
+            LanguageMode::ECMASCRIPT_2015,
+            "var Object; Object.assign = function() {}; var Function; var unrelated;",
+            &[
+                "var Math = {pow: function() {}}; var $jscomp = {}; $jscomp.assign = function() {};",
+                "Math.later = function() {}; 2 ** 3;",
+            ],
+        );
+        compiler.discard_unused_transpilation_namespace_at_exit();
+        RewriteAsyncIteration::create(&mut compiler);
+        let mut full = compiler.new_transpilation_namespace();
+        let namespace = TranspilationNamespace::get(&mut compiler);
+        for name in [
+            "Math",
+            "Math.pow",
+            "Function",
+            "Object",
+            "Object.assign",
+            "$jscomp",
+            "$jscomp.assign",
+        ] {
+            let key = JsString::from(name);
+            let slot = full.get_slot(&mut compiler, &key).unwrap();
+            let declaration = slot.get_declaration(&full).unwrap().get_node(&full);
+            assert_eq!(
+                namespace.get_slot_declaration_node(&mut compiler, &key),
+                Some(declaration),
+                "{name}"
+            );
+        }
+        assert!(full.get_slot(&mut compiler, &"unrelated".into()).is_some());
+        compiler.with_transpilation_namespace(|filtered, compiler| {
+            assert!(filtered.get_slot(compiler, &"unrelated".into()).is_none());
+            assert!(filtered.get_slot(compiler, &"Math.later".into()).is_none());
+        });
     }
 
     #[test]

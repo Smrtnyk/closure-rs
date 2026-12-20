@@ -996,15 +996,22 @@ fn machine_is_busy(cpus: usize) -> bool {
 }
 
 fn machine_is_busy_excluding(cpus: usize, own_active: usize) -> bool {
-    let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") else {
-        return false;
-    };
-    let running = loadavg
-        .split_whitespace()
-        .nth(3)
-        .and_then(|field| field.split('/').next())
-        .and_then(|n| n.parse::<usize>().ok());
-    running.is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
+    runnable_threads().is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
+}
+
+// Rust-only (performance divergence): Linux reports the runnable count before
+// the slash in field four. Read only the prefix we need. Reading this virtual
+// file to EOF allocates a string and performs extra reads on every budget check.
+fn runnable_threads() -> Option<usize> {
+    use std::io::Read;
+    let mut buf = [0; 128];
+    let n = std::fs::File::open("/proc/loadavg")
+        .ok()?
+        .read(&mut buf)
+        .ok()?;
+    let loadavg = std::str::from_utf8(&buf[..n]).ok()?;
+    let (running, _) = loadavg.split_ascii_whitespace().nth(3)?.split_once('/')?;
+    running.parse().ok()
 }
 
 fn work(shared: &Shared) {

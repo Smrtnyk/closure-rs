@@ -265,7 +265,7 @@ impl DisambiguateProperties {
             // many more, about how many names the traversal finds (the externs have most of
             // them).
             let extern_names = compiler
-                .get_extern_properties()
+                .get_extern_property_set_js()
                 .map_or(0, |names| names.len());
             find_refs.reserve_property_names(extern_names + extern_names / 2);
             let externs_parent = externs.get_parent(compiler).unwrap();
@@ -686,7 +686,7 @@ impl DisambiguateProperties {
         );
 
         let extern_names = compiler
-            .get_extern_properties()
+            .get_extern_property_set_js()
             .map_or(0, |names| names.len());
         let (prop_index, mut extern_tracker) = if standard_layout {
             let (mut collector, js_events) = CompactExternCollector::new(

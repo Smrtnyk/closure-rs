@@ -44,11 +44,28 @@ fn fast_extern_load_mode() -> FastExternLoadMode {
 static FAST_EXTERN_BUNDLE_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/bundled_externs_fast.bin"));
 
+static FAST_EXTERN_BUNDLE: OnceLock<closure_parsing::extern_snapshot::FastExternBundle> =
+    OnceLock::new();
+
 fn fast_extern_bundle() -> &'static closure_parsing::extern_snapshot::FastExternBundle {
-    static BUNDLE: OnceLock<closure_parsing::extern_snapshot::FastExternBundle> = OnceLock::new();
-    BUNDLE.get_or_init(|| {
+    FAST_EXTERN_BUNDLE.get_or_init(|| {
         closure_parsing::extern_snapshot::FastExternBundle::parse(FAST_EXTERN_BUNDLE_BYTES)
     })
+}
+
+impl bundled_script::BundledScript {
+    /// Rust-only (performance divergence): a loaded bundle already holds the interned
+    /// spellings. Do not initialize the bundle for a legacy snapshot.
+    pub(crate) fn property_names(&self) -> impl ExactSizeIterator<Item = JsString> {
+        let cached = self.property_ids.zip(FAST_EXTERN_BUNDLE.get());
+        self.properties
+            .iter()
+            .enumerate()
+            .map(move |(i, &text)| match cached {
+                Some((ids, bundle)) => bundle.interned_string(ids[i]).clone(),
+                None => closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get(text),
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -233,6 +250,25 @@ mod tests {
         node::{Ast, JsDocComparison, RecursionMode, SideEffectComparison, TypeComparison},
         token::Token,
     };
+
+    #[test]
+    fn bundled_property_ids_match_the_original_spellings_in_order() {
+        super::fast_extern_bundle();
+        let mut checked = 0;
+        for file in SourceFile::bundled_externs(Environment::BROWSER) {
+            if let Some(summary) = file.bundled_script_summary() {
+                let names: Vec<_> = summary
+                    .property_names()
+                    .map(|name| name.to_string_lossy())
+                    .collect();
+                assert_eq!(names, summary.properties, "{}", file.get_name());
+                if summary.property_ids.is_some() {
+                    checked += names.len();
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
 
     #[test]
     fn bundled_dependencies_match_the_dependency_parser() {

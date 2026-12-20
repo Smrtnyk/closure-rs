@@ -329,7 +329,7 @@ impl Parser {
         // import ModuleSpecifier ;
         // import ModuleSpecifier ;
         if self.peek(TokenType::STRING) {
-            let module_specifier = required(self.eat(TokenType::STRING))?;
+            let module_specifier = required(self.eat_token(TokenType::STRING))?;
             self.eat_possibly_implicit_semi_colon();
             return Ok(ImportDeclarationTree::new(
                 &mut self.arena,
@@ -374,7 +374,7 @@ impl Parser {
             }
         }
         self.eat_predefined_string(PredefinedName::FROM);
-        let module_specifier = self.eat(TokenType::STRING);
+        let module_specifier = self.eat_token(TokenType::STRING);
         self.eat_possibly_implicit_semi_colon();
         Ok(ImportDeclarationTree::new(
             &mut self.arena,
@@ -494,7 +494,7 @@ impl Parser {
             || (is_export_specifier && self.peek_predefined_string(PredefinedName::FROM))
         {
             self.eat_predefined_string(PredefinedName::FROM);
-            module_specifier = self.eat(TokenType::STRING);
+            module_specifier = self.eat_token(TokenType::STRING);
         } else if is_export_specifier {
             let list = export_specifier_list.unwrap();
             let count = list.len();
@@ -1079,7 +1079,7 @@ impl Parser {
             let param = self.parse_parameter()?;
             self.scratch_trees.push(param);
             if !self.peek(TokenType::CLOSE_PAREN) {
-                let comma = self.eat(TokenType::COMMA);
+                let comma = self.eat_token(TokenType::COMMA);
                 if let Some(comma) = &comma {
                     self.scratch_positions.push(comma.get_start());
                 } else {
@@ -2163,7 +2163,7 @@ impl Parser {
             trailing_comma_token = None;
             if self.peek(TokenType::COMMA) {
                 let comma_start = self.get_tree_start_location();
-                trailing_comma_token = self.eat(TokenType::COMMA);
+                trailing_comma_token = self.eat_token(TokenType::COMMA);
                 // Consider the empty element to start & end immediately before the comma token.
                 let null_tree =
                     NullTree::new(&mut self.arena, SourceRange::new(comma_start, comma_start));
@@ -2177,7 +2177,7 @@ impl Parser {
                 };
                 self.scratch_trees.push(elem);
                 if !self.peek(TokenType::CLOSE_SQUARE) {
-                    trailing_comma_token = self.eat(TokenType::COMMA);
+                    trailing_comma_token = self.eat_token(TokenType::COMMA);
                 }
             }
         }
@@ -3052,7 +3052,7 @@ impl Parser {
         start: SourcePosition,
     ) -> P<Tree> {
         while self.peek(TokenType::QUESTION_QUESTION) {
-            let operator = required(self.eat(TokenType::QUESTION_QUESTION))?;
+            let operator = required(self.eat_token(TokenType::QUESTION_QUESTION))?;
             let right = self.parse_binary(expression_in, Self::BITWISE_OR)?;
             left = BinaryOperatorTree::new(
                 &mut self.arena,
@@ -3641,7 +3641,7 @@ impl Parser {
             let arg = self.parse_assignment_or_spread()?;
             self.scratch_trees.push(arg);
             if !self.peek(TokenType::CLOSE_PAREN) {
-                let comma = self.eat(TokenType::COMMA);
+                let comma = self.eat_token(TokenType::COMMA);
                 if let Some(comma) = &comma {
                     self.scratch_positions.push(comma.get_start());
                 }
@@ -3751,7 +3751,7 @@ impl Parser {
             let rest = self.parse_iter_rest(kind)?;
             self.scratch_trees.push(rest);
         }
-        if self.eat(TokenType::CLOSE_SQUARE).is_none() {
+        if self.eat_token(TokenType::CLOSE_SQUARE).is_none() {
             // If we get no closing bracket then return invalid tree to avoid compiler tripping
             // downstream. It's needed only for IDE mode where compiler continues processing even if
             // source has syntactic errors.
@@ -3983,7 +3983,7 @@ impl Parser {
     #[inline]
     fn eat_opt(&mut self, expected_token_type: TokenType) -> Option<Token> {
         if self.peek(expected_token_type) {
-            self.eat(expected_token_type)
+            self.eat_token(expected_token_type)
         } else {
             None
         }
@@ -4086,13 +4086,24 @@ impl Parser {
             None
         }
     }
+    /// Rust-only (performance divergence): omit the returned token when
+    /// only its position and any errors are observable.
+    #[inline]
+    fn eat(&mut self, expected: TokenType) {
+        if let Some(end) = self.scanner.discard_peeked(expected) {
+            self.last_source_position = end;
+        } else {
+            self.eat_token(expected);
+        }
+    }
+
     // Consumes the next token. If the consumed token is not of the expected type then report an error
     // and return null. Otherwise return the consumed token.
     //
     // @return The consumed token, or null if the next token is not of the expected type.
     // port: Parser#eat
     #[inline]
-    fn eat(&mut self, expected_token_type: TokenType) -> Option<Token> {
+    fn eat_token(&mut self, expected_token_type: TokenType) -> Option<Token> {
         let token = self.next_token();
         if token.type_ == expected_token_type {
             Some(token)

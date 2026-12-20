@@ -19,6 +19,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use closure_rhino::java_lang::{digit, parse_int};
+use closure_rhino::rhino_string_pool::RhinoStringPool;
 
 use super::{
     JsString,
@@ -119,6 +120,9 @@ pub struct Scanner {
     // `next_token()` avoid heap indirection and `VecDeque` allocation on the common path.
     peek0: Option<Token>,
     current_tokens: VecDeque<Token>,
+    // Rust-only (performance divergence): a small direct-mapped cache for repeated
+    // ASCII identifiers. Keep the allocation out of parsers for small files.
+    identifiers: Option<Box<[Option<JsString>; 256]>>,
     index: i32,
     comment_store: CommentStore,
     type_parameter_level: i32,
@@ -139,6 +143,8 @@ impl Scanner {
             // To help reason about the expected JVM performance unwrap "file" values.
             // The scanner is key to the parsing speed.
             contents_length: file.contents.length() as i32,
+            identifiers: (file.contents.length() >= 4096)
+                .then(|| Box::new(std::array::from_fn(|_| None))),
             source: file,
             peek0: None,
             current_tokens: VecDeque::new(),
@@ -218,6 +224,20 @@ impl Scanner {
             self.scan_token()
         }
     }
+    /// Rust-only (performance divergence): a parser discarding matched
+    /// punctuation only needs the end position. Leave mismatches and deeper
+    /// lookahead to next_token so error reporting and queue order are unchanged.
+    #[inline]
+    pub(super) fn discard_peeked(&mut self, expected: TokenType) -> Option<SourcePosition> {
+        let token = self.peek0.as_ref()?;
+        if token.type_ != expected || !self.current_tokens.is_empty() {
+            return None;
+        }
+        let end = token.location.end;
+        self.peek0 = None;
+        Some(end)
+    }
+
     // port: Scanner#clearTokenLookahead
     fn clear_token_lookahead(&mut self) {
         if let Some(token) = &self.peek0 {
@@ -363,10 +383,19 @@ impl Scanner {
     #[inline]
     pub fn peek_token_ref_0(&mut self) -> &Token {
         if self.peek0.is_none() {
-            self.peek0 = Some(self.scan_token());
+            return self.fill_lookahead();
         }
         self.peek0.as_ref().unwrap()
     }
+
+    // Rust-only (performance divergence): keep the code for constructing and
+    // storing a token out of every inlined lookahead check in the parser.
+    #[inline(never)]
+    fn fill_lookahead(&mut self) -> &Token {
+        let token = self.scan_token();
+        self.peek0.insert(token)
+    }
+
     /// Not in Java: `peekToken(index)` without cloning the token (its source positions hold
     /// reference-counted pointers), for the parser's very frequent peeks.
     #[inline]
@@ -375,7 +404,7 @@ impl Scanner {
             return self.peek_token_ref_0();
         }
         if self.peek0.is_none() {
-            self.peek0 = Some(self.scan_token());
+            self.fill_lookahead();
         }
         while self.current_tokens.len() < index {
             let token = self.scan_token();
@@ -530,10 +559,7 @@ impl Scanner {
         let start_offset = self.index;
         let units = self.source.contents.as_units();
         let rest = &units[start_offset as usize..];
-        self.index += rest
-            .iter()
-            .position(|&ch| Self::is_line_terminator(ch))
-            .unwrap_or(rest.len()) as i32;
+        self.index += LineNumberScanner::find_line_terminator(rest).unwrap_or(rest.len()) as i32;
         if self.index <= self.comment_store.last_comment_end_offset {
             return;
         }
@@ -613,13 +639,13 @@ impl Scanner {
             let mut found_line_terminator = false;
             while i < len {
                 let c = units[i];
-                if c == u16::from(b' ') || c == u16::from(b'\t') {
+                if c.wrapping_sub(0x21) < 0x80 - 0x21 {
+                    break;
+                } else if c == u16::from(b' ') || c == u16::from(b'\t') {
                     i += 1;
                 } else if c == u16::from(b'\n') || c == u16::from(b'\r') {
                     found_line_terminator = true;
                     i += 1;
-                } else if c > 0x0020 && c < 0x0080 {
-                    break;
                 } else if c == u16::from(b'\x0b')
                     || c == u16::from(b'\x0c')
                     || c == '\u{00a0}' as u16
@@ -913,10 +939,34 @@ impl Scanner {
         }
         self.index = i as i32;
         let slice = &units[begin_token as usize..i];
-        if let Some(k) = Keywords::get_by_units(slice) {
-            return Token::new(k.type_(), self.get_token_range(begin_token));
-        }
-        let value = closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get_slice(slice);
+        // A single ASCII unit goes straight to the pool's one-character table.
+        // For longer spellings, verify the entire slice before skipping keyword
+        // recognition and interning. Keywords never enter this cache.
+        let slot = if slice.len() > 1
+            && let Some(cache) = &mut self.identifiers
+        {
+            let mask = cache.len() - 1;
+            let index = usize::from(first_ch) * 7
+                + (slice.len() & mask) * 31
+                + usize::from(slice[slice.len() - 1]);
+            Some(&mut cache[index & mask])
+        } else {
+            None
+        };
+        let value = if let Some(Some(cached)) = slot.as_deref()
+            && cached.as_units() == slice
+        {
+            cached.clone()
+        } else {
+            if let Some(k) = Keywords::get_by_units(slice) {
+                return Token::new(k.type_(), self.get_token_range(begin_token));
+            }
+            let name = RhinoStringPool::add_or_get_slice(slice);
+            if let Some(slot) = slot {
+                *slot = Some(name.clone());
+            }
+            name
+        };
         IdentifierToken::new_non_private(self.get_token_range(begin_token), value)
     }
     // port: Scanner#scanNumberPostPeriod
@@ -1112,7 +1162,7 @@ impl Scanner {
             // value, so it is interned here instead: the pool returns the entry the IR factory's
             // `addOrGet` would, the token shares it without reference counting, and no temporary
             // string is made and freed per identifier.
-            closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get_slice(
+            RhinoStringPool::add_or_get_slice(
                 &self.source.contents.as_units()[value_start_index as usize..self.index as usize],
             )
         };
@@ -1843,5 +1893,53 @@ impl SkipTemplateCharactersResult {
     // port: Scanner.SkipTemplateCharactersResult#hasError
     fn has_error(&self) -> bool {
         self.error_level == Some(ErrorLevel::ERROR)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::util::ErrorReporter;
+
+    struct NoDiagnostics;
+    impl ErrorReporter for NoDiagnostics {
+        fn report_error(&mut self, pos: SourcePosition, msg: JsString) {
+            panic!("unexpected error at {pos}: {msg}");
+        }
+
+        fn report_warning(&mut self, pos: SourcePosition, msg: JsString) {
+            panic!("unexpected warning at {pos}: {msg}");
+        }
+    }
+
+    #[test]
+    fn colliding_identifiers_and_keywords_keep_their_spelling_and_location() {
+        // These four spellings have the same first and last units and length.
+        let words = ["lat", "lat", "let", "lit", "let", "lot", "lat", "x", "if"];
+        let text = words.join(" ") + &" ".repeat(4096);
+        let source = Arc::new(SourceFile::new("names.js", text));
+        let mut scanner = Scanner::new(Reporter::new(NoDiagnostics), false, source, 0);
+        let first = scanner.peek_token_at(0).get_start();
+        for _ in 0..2 {
+            assert_eq!(scanner.peek_token_at(2).type_, TokenType::LET);
+            assert!(scanner.discard_peeked(TokenType::IDENTIFIER).is_none());
+            let mut offset = 0;
+            for word in words {
+                let token = scanner.next_token();
+                let expected = match word {
+                    "let" => TokenType::LET,
+                    "if" => TokenType::IF,
+                    _ => TokenType::IDENTIFIER,
+                };
+                assert_eq!(token.type_, expected);
+                assert_eq!(token.to_string_utf16(), JsString::from(word));
+                assert_eq!(token.location.start.offset, offset);
+                offset += word.len() as i32;
+                assert_eq!(token.location.end.offset, offset);
+                offset += 1;
+            }
+            assert_eq!(scanner.next_token().type_, TokenType::END_OF_FILE);
+            scanner.set_position(first);
+        }
     }
 }

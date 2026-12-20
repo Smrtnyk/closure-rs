@@ -29,6 +29,7 @@ use closure_jstype::js_type::Nullability;
 use closure_jstype::prelude::*;
 use closure_jstype::{JSTypeRegistry, TypeId};
 use closure_parsing::parser::feature_set::{Feature, FeatureSet};
+use closure_rhino::js_string::JsString;
 use closure_rhino::jscomp_base::tri::Tri;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -882,6 +883,10 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
     /// a BLOCK or IF)
     // port: AstValidator#validateTypeInformation
     fn validate_type_information(&mut self, compiler: &mut C, n: NodeId) {
+        if self.type_validation_mode == TypeInfoValidation::NONE {
+            return;
+        }
+
         if n.get_is_in_closure_unaware_subtree(compiler) {
             // We don't expect closure-unaware code to have type information.
             // TODO: b/321233583 - Maybe this should be a separate validation step, to ensure that
@@ -889,10 +894,6 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
 
             return;
         }
-        if self.type_validation_mode == TypeInfoValidation::NONE {
-            return;
-        }
-
         if self.type_validation_mode == TypeInfoValidation::JSTYPE {
             let type_ = n.get_jstype(compiler);
 
@@ -1555,28 +1556,35 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
 
     // port: AstValidator#validateNonEmptyString
     fn validate_non_empty_string(&mut self, compiler: &mut C, n: NodeId) {
-        if self.validate_non_null_string(compiler, n) && n.get_string_ref(compiler).is_empty() {
+        if self
+            .validate_non_null_string(compiler, n)
+            .is_some_and(|s| s.is_empty())
+        {
             self.violation(compiler, "Expected non-empty string.", n);
         }
     }
 
     // port: AstValidator#validateEmptyString
     fn validate_empty_string(&mut self, compiler: &mut C, n: NodeId) {
-        if self.validate_non_null_string(compiler, n) && !n.get_string_ref(compiler).is_empty() {
+        if self
+            .validate_non_null_string(compiler, n)
+            .is_some_and(|s| !s.is_empty())
+        {
             self.violation(compiler, "Expected empty string.", n);
         }
     }
 
     // port: AstValidator#validateNonNullString
-    fn validate_non_null_string(&mut self, compiler: &mut C, n: NodeId) -> bool {
-        // Java catches the RuntimeException Node#getString throws for a non-string node; the Rust
-        // Node panics there. A Rust string node never holds null.
-        let ast: &Ast = compiler;
-        if catch_unwind(AssertUnwindSafe(|| n.get_string(ast))).is_err() {
-            self.violation(compiler, "Expected non-null string.", n);
-            return false;
+    fn validate_non_null_string<'a>(&mut self, ast: &'a Ast, n: NodeId) -> Option<&'a JsString> {
+        // Java catches the RuntimeException from getString on a non-string node.
+        // Borrow the value so the caller can check emptiness without a second lookup.
+        match catch_unwind(AssertUnwindSafe(|| n.get_string_ref(ast))) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.violation(ast, "Expected non-null string.", n);
+                None
+            }
         }
-        true
     }
 
     // port: AstValidator#validateName
@@ -2580,7 +2588,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
         // Validate that getString doesn't throw (Java catches UnsupportedOperationException; the
         // Rust Node panics like Java's exception).
         let ast: &Ast = compiler;
-        if catch_unwind(AssertUnwindSafe(|| n.get_string(ast))).is_err() {
+        if catch_unwind(AssertUnwindSafe(|| n.get_string_ref(ast))).is_err() {
             self.violation(compiler, "Invalid STRING node.", n);
         }
     }
@@ -2673,7 +2681,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
         if !function
             .get_first_child(compiler)
             .unwrap()
-            .get_string(compiler)
+            .get_string_ref(compiler)
             .is_empty()
         {
             self.violation(compiler, "Expected unnamed function expression.", n);
@@ -2697,7 +2705,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
         if !function
             .get_first_child(compiler)
             .unwrap()
-            .get_string(compiler)
+            .get_string_ref(compiler)
             .is_empty()
         {
             self.violation(compiler, "Expected unnamed function expression.", n);
@@ -2817,7 +2825,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
         if !function
             .get_first_child(compiler)
             .unwrap()
-            .get_string(compiler)
+            .get_string_ref(compiler)
             .is_empty()
         {
             self.violation(compiler, "Expected unnamed function expression.", n);
@@ -2841,7 +2849,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
         if !function
             .get_first_child(compiler)
             .unwrap()
-            .get_string(compiler)
+            .get_string_ref(compiler)
             .is_empty()
         {
             self.violation(compiler, "Expected unnamed function expression.", n);
@@ -2858,7 +2866,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
             // Validate that getString doesn't throw (Java catches UnsupportedOperationException;
             // the Rust Node panics like Java's exception).
             let ast: &Ast = compiler;
-            if catch_unwind(AssertUnwindSafe(|| n.get_string(ast))).is_err() {
+            if catch_unwind(AssertUnwindSafe(|| n.get_string_ref(ast))).is_err() {
                 let message = format!("getString failed for{}", n.get_token(compiler));
                 self.violation(compiler, &message, n);
             }
@@ -3098,12 +3106,9 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
         if !self.is_script_feature_validation_enabled {
             return;
         }
-        let script_features = NodeUtil::get_feature_set_of_script(compiler, current_script);
         // Checks that feature present in the AST is recorded in the SCRIPT node's featureSet.
-        if script_features.is_none()
-            || !NodeUtil::get_feature_set_of_script(compiler, current_script)
-                .unwrap()
-                .has(feature)
+        if NodeUtil::get_feature_set_of_script(compiler, current_script)
+            .is_none_or(|features| !features.has(feature))
         {
             let message = format!("SCRIPT node should be marked as containing feature {feature}");
             self.violation(compiler, &message, current_script);
@@ -3111,13 +3116,11 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
     }
 
     // port: AstValidator#validateProperties
-    fn validate_properties(&mut self, compiler: &mut C, n: NodeId) {
-        let mut error_messages: Vec<String> = Vec::new();
-        n.validate_properties(compiler, |error_message| error_messages.push(error_message));
-        // The consumer only lends the arena; report in the same order.
-        for error_message in error_messages {
-            self.violation(compiler, &error_message, n);
-        }
+    #[inline]
+    fn validate_properties(&mut self, ast: &Ast, n: NodeId) {
+        // The violation handler also borrows the arena immutably, so report in
+        // validation order without preparing a message buffer for every node.
+        n.validate_properties(ast, |message| self.violation(ast, &message, n));
     }
 
     // port: AstValidator#validateRequiredInlinings
@@ -3126,7 +3129,7 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
             return;
         }
         // Any node with JSDoc that says that it was required to be inlined is an error.
-        let jsdoc_info = n.get_jsdoc_info(compiler);
+        let jsdoc_info = n.get_jsdoc_info_ref(compiler);
         if jsdoc_info.is_some_and(|jsdoc_info| jsdoc_info.is_require_inlining()) {
             self.violation(compiler, "@requireInlining node failed to be inlined.", n);
         }

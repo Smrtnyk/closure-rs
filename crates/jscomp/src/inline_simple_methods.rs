@@ -949,9 +949,8 @@ impl InlineSimpleMethods {
                             )
                         && !facts.may_have_calls
                         && facts
-                            .properties
-                            .iter()
-                            .all(|&p| self.extern_properties.contains(&JsString::from(p)))
+                            .property_names()
+                            .all(|p| self.extern_properties.contains(&p))
                     {
                         let mut st = suffix;
                         while let Some(s) = st {
@@ -1678,9 +1677,8 @@ impl InlineSimpleMethods {
                             )
                         && !facts.may_have_calls
                         && facts
-                            .properties
-                            .iter()
-                            .all(|&p| self.extern_properties.contains(&JsString::from(p)))
+                            .property_names()
+                            .all(|p| self.extern_properties.contains(&p))
                     {
                         last_script = Some(c);
                         let mut suffix_nodes = Vec::new();

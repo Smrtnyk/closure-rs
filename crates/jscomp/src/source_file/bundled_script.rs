@@ -20,7 +20,6 @@
 //! uses the same field selectors during the host build and ordinary target traversals.
 use closure_rhino::{
     check_state,
-    fast_hash::IndexSet,
     js_string::JsString,
     node::{Ast, NodeId},
     token::Token,
@@ -30,8 +29,9 @@ use closure_rhino::{
 pub(crate) struct BundledScript {
     pub(crate) declarations: &'static [u8],
     pub(crate) properties: &'static [&'static str],
+    pub(crate) property_ids: Option<&'static [u32]>,
     pub(crate) type_fields: &'static [&'static str],
-    pub(crate) check_function_annotations: bool,
+    pub(crate) side_effect_statements: &'static [usize],
     pub(crate) may_have_calls: bool,
     pub(crate) may_have_module_syntax: bool,
     pub(crate) global_property_roots: Option<&'static [&'static str]>,
@@ -56,7 +56,7 @@ pub(crate) fn property(ast: &Ast, n: NodeId, parent: Option<NodeId>) -> Option<&
 
 // port: GatherExternProperties#gatherPropertiesFromJsTypeExpressionNode
 pub(crate) fn gather_type_fields(
-    names: &mut IndexSet<String>,
+    names: &mut impl FnMut(&JsString),
     ast: &Ast,
     js_type_expression_node: NodeId,
 ) {
@@ -73,7 +73,7 @@ pub(crate) fn gather_type_fields(
 }
 
 // port: GatherExternProperties#gatherPropertiesFromJsDocRecordType
-fn gather_record_fields(names: &mut IndexSet<String>, ast: &Ast, js_doc_record_node: NodeId) {
+fn gather_record_fields(names: &mut impl FnMut(&JsString), ast: &Ast, js_doc_record_node: NodeId) {
     check_state!(
         js_doc_record_node.get_token(ast) == Token::LB,
         &js_doc_record_node.to_string(ast)
@@ -98,7 +98,7 @@ fn gather_record_fields(names: &mut IndexSet<String>, ast: &Ast, js_doc_record_n
         if field_name.starts_with("'") || field_name.starts_with("\"") {
             field_name = field_name.substring(1, field_name.length() - 1);
         }
-        names.insert(field_name.to_string_lossy());
+        names(&field_name);
         if let Some(field_type_node) = field_type_node {
             gather_type_fields(names, ast, field_type_node);
         }

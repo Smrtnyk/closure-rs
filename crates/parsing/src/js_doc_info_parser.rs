@@ -331,7 +331,7 @@ impl<'a> JsDocInfoParser<'a> {
         let mut reporter = NullErrorReporter;
         let mut parser = Self::get_parser(ast, to_parse.into(), &mut reporter);
         parser.parse(ast);
-        parser.retrieve_and_reset_parsed_jsdoc_info()
+        parser.into_parsed_jsdoc_info()
     }
     // port: JsDocInfoParser#parseFileOverviewJsdoc
     pub fn parse_file_overview_jsdoc(
@@ -2642,6 +2642,10 @@ impl<'a> JsDocInfoParser<'a> {
     // port: JsDocInfoParser#retrieveAndResetParsedJSDocInfo
     pub fn retrieve_and_reset_parsed_jsdoc_info(&mut self) -> Option<Arc<JSDocInfo>> {
         self.jsdoc_builder.build()
+    }
+    /// Rust-only (performance divergence): the parser is discarded after the comment.
+    pub(crate) fn into_parsed_jsdoc_info(self) -> Option<Arc<JSDocInfo>> {
+        self.jsdoc_builder.build_once()
     }
     // port: JsDocInfoParser#getFileOverviewJSDocInfo
     pub fn get_file_overview_jsdoc_info(&self) -> Option<Arc<JSDocInfo>> {

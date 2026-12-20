@@ -4496,7 +4496,8 @@ impl InferenceTransfer<'_> {
                 if let Some(q_obj_name) = &q_obj_name
                     && k.is_string_key(compiler)
                 {
-                    let q_key_name = q_obj_name.concat(&JsString::from(".")).concat(&member_name);
+                    let q_key_name =
+                        q_obj_name.concat_with_separator(u16::from(b'.'), &member_name);
                     let var = Self::get_declared_var(compiler, &scope, &q_key_name);
                     let old_type = var.and_then(|var| var.get_type(compiler));
                     if let Some(var) = var

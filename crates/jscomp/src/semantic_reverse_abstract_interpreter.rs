@@ -553,9 +553,8 @@ impl SemanticReverseAbstractInterpreter {
         if !has_property {
             let qualified_name = object.get_qualified_name(&compiler.ast);
             if let Some(qualified_name) = qualified_name {
-                let property_qualified_name = qualified_name
-                    .concat(&JsString::from("."))
-                    .concat(property_name);
+                let property_qualified_name =
+                    qualified_name.concat_with_separator(u16::from(b'.'), property_name);
                 if blind_scope
                     .get_slot(compiler, &property_qualified_name)
                     .is_none()

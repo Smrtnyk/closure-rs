@@ -280,8 +280,15 @@ fn main() {
                 writeln!(fast_indices, "{:?} => Some({fast_idx}u16),", file.path).unwrap();
             }
             writeln!(node_counts, "{:?} => Some({node_count}),", file.path).unwrap();
-            if let Some(summary) = summary {
-                writeln!(summaries, "{:?} => Some(&{summary}),", file.path).unwrap();
+            if let Some((properties, summary)) = summary {
+                // Rust-only (performance divergence): this script has now been added to the
+                // merged bundle. Reuse its string table when all property names are present.
+                let ids = properties
+                    .iter()
+                    .map(|s| fast_bundle.interned_string_id(s))
+                    .collect::<Option<Vec<_>>>();
+                let ids = ids.map_or_else(|| "None".to_owned(), |ids| format!("Some(&{ids:?})"));
+                writeln!(summaries, "{:?} => Some(&BundledScript {{ properties: &{properties:?}, property_ids: {ids}, {summary} }}),", file.path).unwrap();
             }
             let filename = format!("extern-{i}.bin");
             feed(file.path.as_bytes());

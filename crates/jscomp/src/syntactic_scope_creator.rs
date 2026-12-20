@@ -699,7 +699,7 @@ impl<'a> ScopeScanner<'a> {
             n.to_string(compiler)
         );
         let name = n.get_string(compiler);
-        let name_hash = name.hash_code() as u32;
+        let name_hash = name.hash_bits_u32();
         if crate::abstract_scope::ImplicitVar::of(&name).is_none() {
             // Rust-only (performance divergence): fast path for non-implicit names using the
             // 2-bit `ScopeMirror::name_bits` Bloom filter to skip `VarMap::get` on both `s` and

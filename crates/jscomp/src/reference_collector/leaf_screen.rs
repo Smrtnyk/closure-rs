@@ -58,7 +58,6 @@ use crate::reference::Reference;
 use crate::scope::ScopeId;
 use crate::syntactic_scope_cache::SyntacticScopeCache;
 use crate::var::VarId;
-use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
@@ -157,7 +156,6 @@ enum Binding {
 #[derive(Default)]
 struct ScreenScratch {
     slot_to_local: Vec<u32>,
-    local_decls: Vec<NodeId>,
     refs: Vec<Vec<(NodeId, u32)>>,
     blocks: Vec<u32>,
 }
@@ -238,13 +236,20 @@ fn screen(
     let mut scratch = SCRATCH.take().unwrap_or_default();
     scratch.slot_to_local.clear();
     scratch.slot_to_local.resize(bindings.len(), u32::MAX);
-    scratch.local_decls.clear();
+    let mut screened_decls = Vec::with_capacity(declared_count);
     for (slot, &binding) in bindings.iter().enumerate() {
         if let Binding::Declared(decl) = binding {
-            let local_idx = scratch.local_decls.len();
-            scratch.slot_to_local[slot] = local_idx as u32;
-            scratch.local_decls.push(decl);
+            scratch.slot_to_local[slot] = screened_decls.len() as u32;
+            screened_decls.push((decl, is_decl_constant(ast, decl)));
         }
+    }
+    // A constants-only pass refuses every non-constant immediately. Keep
+    // the flag checks, but skip gathering references when no local is constant.
+    if kind == LeafScreen::InlineVariablesConstantsOnly
+        && !screened_decls.iter().any(|&(_, is_const)| is_const)
+    {
+        SCRATCH.set(Some(scratch));
+        return Some((bindings, screened_decls.into_boxed_slice()));
     }
     if scratch.refs.len() < declared_count {
         scratch.refs.resize_with(declared_count, Vec::new);
@@ -286,41 +291,19 @@ fn screen(
         }
     }
 
-    let mut screened_decls: Vec<(NodeId, bool)> = Vec::new();
     if ok {
-        screened_decls.reserve(declared_count);
-        match kind {
-            LeafScreen::InlineVariables => {
-                for (i, &declaration) in scratch.local_decls.iter().enumerate() {
-                    let is_const = is_decl_constant(ast, declaration);
-                    match is_refused(ast, is_const, &scratch.refs[i]) {
-                        Some(true) => screened_decls.push((declaration, is_const)),
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    }
+        ok = screened_decls
+            .iter()
+            .zip(&scratch.refs)
+            .all(|(&(_, is_const), refs)| match kind {
+                LeafScreen::InlineVariables => is_refused(ast, is_const, refs) == Some(true),
+                LeafScreen::InlineVariablesConstantsOnly => {
+                    is_refused_constants_only(ast, is_const, refs) == Some(true)
                 }
-            }
-            LeafScreen::InlineVariablesConstantsOnly => {
-                for (i, &declaration) in scratch.local_decls.iter().enumerate() {
-                    let is_const = is_decl_constant(ast, declaration);
-                    match is_refused_constants_only(ast, is_const, &scratch.refs[i]) {
-                        Some(true) => screened_decls.push((declaration, is_const)),
-                        _ => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            LeafScreen::FreeReferencesOnly | LeafScreen::None => {}
-        }
+                LeafScreen::FreeReferencesOnly | LeafScreen::None => unreachable!(),
+            });
     }
 
-    for v in &mut scratch.refs[..declared_count] {
-        v.clear();
-    }
     if scratch.refs.len() > 64 {
         scratch.refs.truncate(64);
     }
@@ -334,7 +317,8 @@ fn screen(
 
 /// The free references the frame of the screened leaf function `fn_node` notes (`clean_subtree`):
 /// the references of the free spellings that resolve around the function (`resolves`, by
-/// spelling), in the order of the sites, each with its block in the kept block structure (the
+/// spelling, or all free spellings when `resolves` is absent), in the order of the sites,
+/// each with its block in the kept block structure (the
 /// function's, the body's, then the blocks the sites enter), and the first NAME of each free
 /// spelling that resolves to nothing.
 fn free_sites(
@@ -342,37 +326,66 @@ fn free_sites(
     fn_node: NodeId,
     sites: &FunctionBodySites,
     bindings: &[Binding],
-    resolves: &[bool],
+    resolves: Option<&[bool]>,
 ) -> Option<FreeSites> {
     let body = fn_node.get_last_child(ast)?;
-    let mut stack: Vec<(NodeId, Option<u32>)> = vec![(fn_node, None), (body, None)];
-    let mut blocks: Vec<(NodeId, u32)> = Vec::new();
-    let mut names: IndexMap<u32, NodeId> = IndexMap::default();
+    // Rust-only (performance divergence): slots are dense and already in first
+    // reference order. Map each spelling once, keeping the order of both lists.
+    let mut names = Vec::new();
+    let mut absent = Vec::new();
+    // u32::MAX marks a slot without a resolved free name. Small bodies need
+    // no temporary heap allocation for this table.
+    let mut local = [u32::MAX; 16];
+    let mut spill;
+    let remap = if bindings.len() <= local.len() {
+        &mut local[..bindings.len()]
+    } else {
+        spill = vec![u32::MAX; bindings.len()];
+        &mut spill[..]
+    };
+    for (slot, (&name, &binding)) in sites.first_names.iter().zip(bindings).enumerate() {
+        if binding != Binding::Free {
+            continue;
+        }
+        if resolves.is_some_and(|resolved| !resolved[slot]) {
+            absent.push(name);
+            continue;
+        }
+        let index = u32::try_from(names.len()).ok()?;
+        if index & FREE_SITE_LVALUE_BIT != 0 {
+            return None;
+        }
+        remap[slot] = index;
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Some(FreeSites {
+            absent_names: absent.into_boxed_slice(),
+            ..Default::default()
+        });
+    }
+    // The function and body now have at least one free reference. Add each
+    // nested block at its first retained reference. The pending stack holds
+    // only the innermost blocks that do not yet have one.
+    let mut pending = Vec::new();
+    let mut blocks = vec![(fn_node, BASE), (body, 0)];
+    let mut parent = 1u32;
     let mut free = Vec::new();
     let mut lvalue_slot_mask = 0u64;
     for site in &sites.sites {
         match site.decode() {
             SiteKind::Reference(name, slot) => {
-                if bindings[slot as usize] != Binding::Free || !resolves[slot as usize] {
+                let index = remap[slot as usize];
+                if index == u32::MAX {
                     continue;
                 }
-                let entry = names.entry(slot);
-                let index = u32::try_from(entry.index()).ok()?;
-                if (index & FREE_SITE_LVALUE_BIT) != 0 {
-                    return None;
-                }
-                entry.or_insert(name);
-                let mut parent = BASE;
-                for (root, made) in stack.iter_mut() {
-                    parent = match *made {
-                        Some(i) => i,
-                        None => {
-                            let i = u32::try_from(blocks.len()).ok()?;
-                            blocks.push((*root, parent));
-                            *made = Some(i);
-                            i
-                        }
-                    };
+                if !pending.is_empty() {
+                    for &root in &pending {
+                        let i = u32::try_from(blocks.len()).ok()?;
+                        blocks.push((root, parent));
+                        parent = i;
+                    }
+                    pending.clear();
                 }
                 let packed_index = if Reference::is_lvalue_node(ast, name) {
                     lvalue_slot_mask |= 1u64 << (index as usize).min(63);
@@ -382,9 +395,11 @@ fn free_sites(
                 };
                 free.push((name, packed_index, parent));
             }
-            SiteKind::EnterBlock(n) => stack.push((n, None)),
+            SiteKind::EnterBlock(n) => pending.push(n),
             SiteKind::ExitBlock(_) => {
-                stack.pop();
+                if pending.pop().is_none() {
+                    parent = blocks[parent as usize].1;
+                }
             }
             SiteKind::EnterEmptyScope(_, _)
             | SiteKind::ExitEmptyScope
@@ -393,18 +408,11 @@ fn free_sites(
             SiteKind::Delegate(_) => return None,
         }
     }
-    let absent_names = sites
-        .first_names
-        .iter()
-        .zip(bindings.iter().zip(resolves))
-        .filter(|(_, (binding, resolves))| **binding == Binding::Free && !**resolves)
-        .map(|(&name, _)| name)
-        .collect();
     Some(FreeSites {
-        first_names: names.into_values().collect(),
+        first_names: names.into_boxed_slice(),
         blocks: blocks.into_boxed_slice(),
         sites: free.into_boxed_slice(),
-        absent_names,
+        absent_names: absent.into_boxed_slice(),
         lvalue_slot_mask,
     })
 }
@@ -581,8 +589,7 @@ pub(super) fn precompute(
         return None;
     }
     let (bindings, screened_decls) = screen(ast, fn_node, &sites, normalized, kind)?;
-    let all_free_resolved: Vec<bool> = bindings.iter().map(|b| *b == Binding::Free).collect();
-    let all_resolved_free = free_sites(ast, fn_node, &sites, &bindings, &all_free_resolved)?;
+    let all_resolved_free = free_sites(ast, fn_node, &sites, &bindings, None)?;
     Some(PreScreenedLeaf {
         body_stamp,
         sites,
@@ -636,7 +643,13 @@ pub(super) fn keep_precomputed(
                 resolves[idx] = true;
             }
         }
-        free_sites(compiler, fn_node, &pre.sites, &pre.bindings, &resolves)?
+        free_sites(
+            compiler,
+            fn_node,
+            &pre.sites,
+            &pre.bindings,
+            Some(&resolves),
+        )?
     };
     debug_assert_eq!(resolved_vars.len(), free.first_names.len());
     let screened_kind = if pre.screened_decls.is_empty() { 1 } else { 2 };
@@ -699,7 +712,7 @@ pub(super) fn screen_and_keep(
                 resolves.push(false);
             }
         }
-        let free = free_sites(compiler, fn_node, &sites, &bindings, &resolves)?;
+        let free = free_sites(compiler, fn_node, &sites, &bindings, Some(&resolves))?;
         debug_assert_eq!(resolved_vars.len(), free.first_names.len());
         (free, screened_decls)
     } else {
@@ -710,4 +723,117 @@ pub(super) fn screen_and_keep(
         CleanSubtreeCache::keep_screened(compiler, cache, fn_node, free, screened_decls),
         screened_kind,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compiler_options::CompilerOptions, source_file::SourceFile};
+
+    fn parse_function(source: &str) -> (AbstractCompiler, NodeId, Arc<FunctionBodySites>) {
+        let mut compiler = AbstractCompiler::new();
+        let file = SourceFile::from_code("input.js", source);
+        compiler.init(&[], &[Arc::new(file)], CompilerOptions::new());
+        compiler.parse_inputs();
+        let script = compiler.get_script_node("input.js").unwrap();
+        let function = script.get_first_child(&compiler).unwrap();
+        let body = function.get_last_child(&compiler).unwrap();
+        let sites = FunctionReferenceCache::sites(&mut compiler, body).unwrap();
+        (compiler, function, sites)
+    }
+
+    #[test]
+    fn retain_free_names_in_reference_order_and_drop_empty_branches() {
+        let (compiler, function, sites) = parse_function(
+            "function f(p) {
+                var local = known;
+                if (p) {
+                    ghost();
+                    outer++;
+                    if (cond) { outer += known; }
+                } else { missing(); }
+                outer();
+                known();
+            }",
+        );
+        let (bindings, _) = screen(
+            &compiler,
+            function,
+            &sites,
+            true,
+            LeafScreen::FreeReferencesOnly,
+        )
+        .unwrap();
+        let spellings = |nodes: &[NodeId]| {
+            nodes
+                .iter()
+                .map(|n| n.get_string_ref(&compiler).to_string_lossy())
+                .collect::<Vec<_>>()
+        };
+        let all = free_sites(&compiler, function, &sites, &bindings, None).unwrap();
+        assert_eq!(
+            spellings(&all.first_names),
+            ["known", "ghost", "outer", "cond", "missing"]
+        );
+        assert!(all.absent_names.is_empty());
+        assert_eq!(all.blocks.len(), 5);
+        let resolves: Vec<_> = sites
+            .first_names
+            .iter()
+            .map(|n| {
+                let name = n.get_string_ref(&compiler);
+                name == "known" || name == "outer"
+            })
+            .collect();
+        let partial = free_sites(&compiler, function, &sites, &bindings, Some(&resolves)).unwrap();
+        assert_eq!(spellings(&partial.first_names), ["known", "outer"]);
+        assert_eq!(
+            spellings(&partial.absent_names),
+            ["ghost", "cond", "missing"]
+        );
+        assert_eq!(partial.blocks.len(), 4);
+        assert_eq!(partial.lvalue_slot_mask, 2);
+        let references = partial
+            .sites
+            .iter()
+            .map(|&(_, slot, block)| (slot, block))
+            .collect::<Vec<_>>();
+        let write = 1 | FREE_SITE_LVALUE_BIT;
+        assert_eq!(
+            references,
+            [(0, 1), (write, 2), (write, 3), (0, 3), (1, 1), (0, 1)]
+        );
+
+        let none = vec![false; bindings.len()];
+        let empty = free_sites(&compiler, function, &sites, &bindings, Some(&none)).unwrap();
+        assert_eq!(empty.absent_names, all.first_names);
+        assert!(empty.blocks.is_empty());
+        assert!(empty.sites.is_empty());
+    }
+
+    #[test]
+    fn remap_many_names_before_packing_lvalues() {
+        let names = (0..70)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (compiler, function, sites) =
+            parse_function(&format!("function f() {{ use({names}); v62++; v69++; }}"));
+        let (bindings, _) = screen(
+            &compiler,
+            function,
+            &sites,
+            true,
+            LeafScreen::FreeReferencesOnly,
+        )
+        .unwrap();
+        let mut resolves = vec![true; bindings.len()];
+        resolves[0] = false;
+        let free = free_sites(&compiler, function, &sites, &bindings, Some(&resolves)).unwrap();
+        assert_eq!(*free.absent_names, sites.first_names[..1]);
+        assert_eq!(*free.first_names, sites.first_names[1..]);
+        assert_eq!(free.lvalue_slot_mask, (1 << 62) | (1 << 63));
+        assert_eq!(free.sites[70].1, FREE_SITE_LVALUE_BIT | 62);
+        assert_eq!(free.sites[71].1, FREE_SITE_LVALUE_BIT | 69);
+    }
 }

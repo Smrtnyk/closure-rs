@@ -54,7 +54,7 @@ impl PrebuildDependencyInfo {
         // TODO(moz): Support canceling all parsing on the first halting error
         for input in all_inputs {
             future_list.push(Box::new(move |compiler: &mut AbstractCompiler| {
-                input.get_dependency_info(compiler);
+                input.ensure_dependency_info(compiler);
             }));
         }
 

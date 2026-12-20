@@ -804,7 +804,7 @@ impl RemoveUnusedCodeCache {
         }
         let mut changed_mask = 0u64;
         for name in &changed {
-            changed_mask |= 1u64 << (name.hash_code() as u32 & 63);
+            changed_mask |= 1u64 << (name.hash_bits_u32() & 63);
         }
         let mut pending = Vec::new();
         let dropped = &mut self.accessor_dropped;
@@ -820,7 +820,7 @@ impl RemoveUnusedCodeCache {
                     Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::STRING_KEY
                 ) {
                     let s = n.get_string_ref(ast);
-                    if (changed_mask & (1u64 << (s.hash_code() as u32 & 63)) != 0)
+                    if (changed_mask & (1u64 << (s.hash_bits_u32() & 63)) != 0)
                         && changed.contains(s)
                     {
                         dropped.push(function);
@@ -1198,7 +1198,7 @@ pub struct RemoveUnusedCode {
     /// "Math.fround", and instance properties such as "String.prototype.repeat" and
     /// "Promise.prototype.finally".
     polyfills: JavaHashMultimap<PolyfillInfoId>,
-    /// Rust-only (performance divergence): 64-bit Bloom mask of `key.hash_code()` bits currently
+    /// Rust-only (performance divergence): 64-bit Bloom mask of `key.hash_bits_u32()` bits currently
     /// in `polyfills`, skipping `JavaHashMultimap::contains_key` probes on almost every NAME and
     /// GETPROP node during traversal.
     polyfill_hash_mask: u64,
@@ -5025,7 +5025,7 @@ impl RemoveUnusedCode {
         );
         let object_node = get_prop.get_first_child(compiler).unwrap();
         let prop_ref = get_prop.get_string_ref(compiler);
-        if self.polyfill_hash_mask & (1u64 << (prop_ref.hash_code() as u32 & 63)) != 0
+        if self.polyfill_hash_mask & (1u64 << (prop_ref.hash_bits_u32() & 63)) != 0
             && self.polyfills.contains_key(prop_ref)
         {
             let mut any_removable = false;
@@ -5278,7 +5278,7 @@ impl RemoveUnusedCode {
         // Rust-only: the name is read in place, copied only for a polyfill
         // (performance divergence).
         let name_ref = n.get_string_ref(compiler);
-        if self.polyfill_hash_mask & (1u64 << (name_ref.hash_code() as u32 & 63)) != 0
+        if self.polyfill_hash_mask & (1u64 << (name_ref.hash_bits_u32() & 63)) != 0
             && self.polyfills.contains_key(name_ref)
         {
             let name = n.get_string(compiler);
@@ -5411,7 +5411,7 @@ impl RemoveUnusedCode {
                     self.polyfill_mask_overflow = true;
                 }
             }
-            self.polyfill_hash_mask |= 1u64 << (key.hash_code() as u32 & 63);
+            self.polyfill_hash_mask |= 1u64 << (key.hash_bits_u32() & 63);
             self.polyfills.put(key, info);
             // Only traverse the callee (to mark it as used).  The arguments may be traversed
             // later.

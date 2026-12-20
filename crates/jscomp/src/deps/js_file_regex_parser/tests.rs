@@ -816,3 +816,26 @@ fn assert_deps(
     assert!(manager.lock().unwrap().get_errors().is_empty());
     assert!(manager.lock().unwrap().get_warnings().is_empty());
 }
+
+// Rust-only: pair hits are candidates, including matches in the low bytes of UTF-16.
+#[test]
+fn dependency_keywords_require_the_whole_spelling() {
+    fn scan(text: &str) -> (bool, bool) {
+        scan_goog_keywords_and_dot(&text.encode_utf16().collect::<Vec<_>>())
+    }
+    assert_eq!(scan("goog."), (false, true));
+    assert_eq!(scan("go\u{016f}g."), (false, false));
+    for word in [
+        "provide",
+        "require",
+        "module",
+        "forwardDeclare",
+        "addDependency",
+        "declareModuleId",
+    ] {
+        assert_eq!(scan(word), (true, false));
+        assert_eq!(scan(&word[..word.len() - 1]), (false, false));
+        assert_eq!(scan(&format!("πgoog.{word}")), (true, true));
+        assert_eq!(scan(&format!("{word} goog.")), (true, true));
+    }
+}

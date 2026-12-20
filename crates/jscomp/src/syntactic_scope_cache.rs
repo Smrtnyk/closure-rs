@@ -697,12 +697,8 @@ impl SyntacticScopeCache {
             let log_active = cache.root_log.active;
             let stamps = cache.stamps.as_mut_slice();
             let decl_stamps = cache.declaration_stamps.as_mut_slice();
-            let mut prev = None;
+            // The arena already coalesces consecutive edits to the same node.
             for &n in &changed {
-                if prev == Some(n) {
-                    continue;
-                }
-                prev = Some(n);
                 // Rust-only (performance divergence): fuse the change-scope stamp walk and the
                 // declaration-visibility stamp walk (`stamp_declaration_change_with_token`) into a
                 // single parent traversal so each changed node and ancestor reads `get_parent` and
@@ -727,24 +723,12 @@ impl SyntacticScopeCache {
                         } else {
                             slot.shallow = round;
                             slot.deep = round;
-                            if token == Token::FUNCTION {
-                                if let Some(functions) = &mut cache.changed_functions {
+                            if token == Token::FUNCTION || token == Token::SCRIPT {
+                                if token == Token::FUNCTION
+                                    && let Some(functions) = &mut cache.changed_functions
+                                {
                                     functions.push(current);
                                 }
-                                if log_active {
-                                    cache.root_log.structural.push(round, current);
-                                }
-                                let mut anc = current.get_parent(ast);
-                                while let Some(a) = anc {
-                                    let aslot = &mut stamps[a.arena_index()];
-                                    if aslot.deep == round {
-                                        break;
-                                    }
-                                    aslot.deep = round;
-                                    anc = a.get_parent(ast);
-                                }
-                                stamp_live = false;
-                            } else if token == Token::SCRIPT {
                                 if log_active {
                                     cache.root_log.structural.push(round, current);
                                 }
@@ -860,12 +844,8 @@ impl SyntacticScopeCache {
             let round32 = cache.flag_round;
             let log_active = cache.root_log.active;
             let flag_stamps = cache.flag_stamps.as_mut_slice();
-            let mut prev = None;
+            // The arena already coalesces consecutive edits to the same node.
             for &n in &changed_flags {
-                if prev == Some(n) {
-                    continue;
-                }
-                prev = Some(n);
                 let mut node = Some(n);
                 while let Some(current) = node {
                     let slot = &mut flag_stamps[current.arena_index()];
@@ -1248,7 +1228,18 @@ impl SyntacticScopeCache {
             }
             (None, None) => true,
         };
-        let fn_names_ok = if !entry.declares_functions {
+        if changed {
+            return None;
+        }
+        // Rust-only (performance divergence): a function name belongs to the function's
+        // change scope, but its structural edits also stamp every enclosing subtree.
+        // Without any such edits there is no need to re-read the declared names.
+        let fn_names_ok = if !entry.declares_functions
+            || cache
+                .stamps
+                .get(root.arena_index())
+                .is_none_or(|stamp| stamp.deep < entry.scanned_at)
+        {
             true
         } else if let Some(fn_decls) = cache.fn_decl_names.get(&scope) {
             let ast = &compiler.ast;
@@ -1258,7 +1249,7 @@ impl SyntacticScopeCache {
         } else {
             scope.declared_names_unchanged(compiler)
         };
-        if changed || !fn_names_ok {
+        if !fn_names_ok {
             return None;
         }
         let current_parent = scope.get_parent(compiler);
@@ -1828,6 +1819,36 @@ impl SyntacticScopeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_global_function_names_after_an_edit_inside_the_function() {
+        use crate::{
+            compiler::Compiler, compiler_options::CompilerOptions, source_file::SourceFile,
+            syntactic_scope_creator::SyntacticScopeCreator,
+        };
+        let mut compiler = Compiler::new();
+        let file = SourceFile::from_code("input.js", "function before() {}");
+        compiler.init(&[], &[Arc::new(file)], CompilerOptions::new());
+        compiler.parse_inputs();
+        let root = compiler.get_root().unwrap();
+        let script = compiler.get_script_node("input.js").unwrap();
+        let function = script.get_first_child(&compiler).unwrap();
+        let name = function.get_first_child(&compiler).unwrap();
+        let mut creator = SyntacticScopeCreator::new();
+        let before = JsString::from("before");
+        let after = JsString::from("after");
+        for _ in 0..2 {
+            compiler.start_scope_handout_round();
+            let scope = creator.create_scope(&mut compiler, root, None);
+            assert!(scope.get_own_slot(&mut compiler, &before).is_some());
+        }
+        // This edits the function's change scope without editing the script's.
+        name.set_string(&mut compiler, &after);
+        compiler.start_scope_handout_round();
+        let scope = creator.create_scope(&mut compiler, root, None);
+        assert!(scope.get_own_slot(&mut compiler, &before).is_none());
+        assert!(scope.get_own_slot(&mut compiler, &after).is_some());
+    }
 
     fn stamped(ast: &Ast, n: NodeId) -> Vec<NodeId> {
         let mut roots = Vec::new();

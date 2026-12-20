@@ -116,7 +116,7 @@ impl ConstCheck {
         name: &str,
     ) {
         let info = NodeUtil::get_best_jsdoc_info(compiler, n);
-        if info.is_none_or(|info| !info.get_suppressions().contains(&JsString::from("const"))) {
+        if info.is_none_or(|info| !info.has_suppression("const")) {
             if let Some((emit, log)) = &mut self.verify_capture {
                 log.push((n, Some(decl_node), name.to_string()));
                 if !*emit {

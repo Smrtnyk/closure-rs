@@ -374,6 +374,9 @@ impl Builder {
 }
 #[derive(Clone, Debug)]
 pub struct AssertionFunctionLookup {
+    // Rust-only (performance divergence): only construct a dotted name
+    // when an assertion can end with the callee's property.
+    property_mask: u64,
     internal: closure_rhino::fast_hash::IndexMap<AssertionFunctionId, AssertionFunctionSpec>,
 }
 impl AssertionFunctionLookup {
@@ -381,7 +384,16 @@ impl AssertionFunctionLookup {
     fn new(
         internal: closure_rhino::fast_hash::IndexMap<AssertionFunctionId, AssertionFunctionSpec>,
     ) -> Self {
-        Self { internal }
+        let mut property_mask = 0;
+        for key in internal.keys() {
+            if let AssertionFunctionId::String(name) = key {
+                property_mask |= crate::typed_scope::qualified_prop_suffix_bit(name);
+            }
+        }
+        Self {
+            internal,
+            property_mask,
+        }
     }
     // port: CodingConvention.AssertionFunctionLookup#of
     pub fn of(specs: impl IntoIterator<Item = AssertionFunctionSpec>) -> Self {
@@ -429,6 +441,19 @@ impl AssertionFunctionLookup {
             }
         }
         if callee.is_qualified_name(ast) {
+            if callee.is_get_prop(ast) {
+                let prop = callee.get_string_ref(ast);
+                // A synthetic property can itself contain a dot. Keep the
+                // original lookup in that case and for all possible matches.
+                if self.property_mask & crate::typed_scope::prop_name_bit(prop) == 0
+                    && !prop.as_units().contains(&u16::from(b'.'))
+                {
+                    debug_assert!(!self.internal.contains_key(&AssertionFunctionId::String(
+                        callee.get_qualified_name(ast).unwrap()
+                    )));
+                    return None;
+                }
+            }
             return self.internal.get(&AssertionFunctionId::String(
                 callee.get_qualified_name(ast).unwrap(),
             ));

@@ -44,6 +44,28 @@ impl Util {
         (b.wrapping_sub(0x20) < 0x60) & (b != 0x22) & (b != 0x3c) & (b != 0x3e) & (b != 0x5c)
     }
 
+    /// Rust-only (performance divergence): find the first byte requiring inspection
+    /// in each block. This also handles short runs without rescanning the failed block.
+    #[inline]
+    fn safe_ascii_prefix(mut text: &[u8]) -> usize {
+        let len = text.len();
+        while let Some(block) = text.first_chunk::<16>() {
+            let mut mask = 0u16;
+            for (i, &b) in block.iter().enumerate() {
+                mask |= u16::from(!Self::is_safe_json_ascii_byte(b)) << i;
+            }
+            if mask != 0 {
+                return len - text.len() + mask.trailing_zeros() as usize;
+            }
+            text = &text[block.len()..];
+        }
+        len - text.len()
+            + text
+                .iter()
+                .take_while(|&&b| Self::is_safe_json_ascii_byte(b))
+                .count()
+    }
+
     // port: Util#escapeString
     pub fn escape_string(s: impl Into<JsString>) -> JsString {
         let s = s.into();
@@ -154,31 +176,10 @@ impl Util {
             }
             let b = bytes[i];
             if b < 128 && Self::SAFE_JSON_ASCII[b as usize] {
-                let run_limit = (i + avail).min(n);
-                let mut j = i;
-                // Rust-only (performance divergence): 16 ASCII bytes per step while all are safe.
-                while j + 16 <= run_limit {
-                    let block: &[u8; 16] = bytes[j..j + 16].try_into().unwrap();
-                    if !block
-                        .iter()
-                        .fold(true, |all, &c| all & Self::is_safe_json_ascii_byte(c))
-                    {
-                        break;
-                    }
-                    buf[len..len + 16].copy_from_slice(block);
-                    len += 16;
-                    j += 16;
-                }
-                while j < run_limit {
-                    let c = bytes[j];
-                    if c >= 128 || !Self::SAFE_JSON_ASCII[c as usize] {
-                        break;
-                    }
-                    buf[len] = c;
-                    len += 1;
-                    j += 1;
-                }
-                i = j;
+                let run = Self::safe_ascii_prefix(&bytes[i..(i + avail).min(n)]);
+                buf[len..len + run].copy_from_slice(&bytes[i..i + run]);
+                len += run;
+                i += run;
                 continue;
             }
             if b >= 0x80 {
@@ -232,27 +233,9 @@ impl Util {
         while i < n {
             let b = bytes[i];
             if b < 128 && Self::SAFE_JSON_ASCII[b as usize] {
-                let start = i;
-                let mut j = i;
-                while j + 16 <= n {
-                    let block: &[u8; 16] = bytes[j..j + 16].try_into().unwrap();
-                    if !block
-                        .iter()
-                        .fold(true, |all, &c| all & Self::is_safe_json_ascii_byte(c))
-                    {
-                        break;
-                    }
-                    j += 16;
-                }
-                while j < n {
-                    let c = bytes[j];
-                    if c >= 128 || !Self::SAFE_JSON_ASCII[c as usize] {
-                        break;
-                    }
-                    j += 1;
-                }
-                out.push_str(&s[start..j]);
-                i = j;
+                let run = Self::safe_ascii_prefix(&bytes[i..]);
+                out.push_str(&s[i..i + run]);
+                i += run;
                 continue;
             }
             if b >= 0x80 {
@@ -411,6 +394,13 @@ mod escape_block_tests {
         for u in 0..=u16::MAX {
             let table = u < 128 && Util::SAFE_JSON_ASCII[u as usize];
             assert_eq!(Util::is_safe_json_ascii(u), table, "{u:#x}");
+            if let Ok(b) = u8::try_from(u) {
+                for i in 0..32 {
+                    let mut block = [b'a'; 32];
+                    block[i] = b;
+                    assert_eq!(Util::safe_ascii_prefix(&block), if table { 32 } else { i });
+                }
+            }
         }
     }
 
@@ -460,6 +450,7 @@ mod escape_block_tests {
             let mut actual = String::new();
             Util::write_escaped_utf8_bytes(&mut actual, text).unwrap();
             assert_eq!(actual, expected, "mismatch on {text:?}");
+            assert_eq!(Util::escape_utf8_bytes_to_string(text), expected);
         }
     }
 }

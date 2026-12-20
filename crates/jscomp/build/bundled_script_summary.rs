@@ -24,10 +24,9 @@ pub(super) fn generate(
     script: closure_rhino::node::NodeId,
     declaration_file: &str,
     declaration_records: &[u8],
-) -> Option<String> {
+) -> Option<(Vec<String>, String)> {
     use closure_rhino::{
         fast_hash::IndexSet,
-        jsdoc_info::Bit,
         node::{Ast, NodeId},
         token::Token,
     };
@@ -35,7 +34,8 @@ pub(super) fn generate(
     struct Records {
         properties: IndexSet<String>,
         fields: IndexSet<String>,
-        protector: bool,
+        check_statement: bool,
+        side_effect_statements: Vec<usize>,
         goog: bool,
         global_property_roots: IndexSet<String>,
         other_name_reference: bool,
@@ -142,7 +142,7 @@ pub(super) fn generate(
             } else {
                 in_function_scope
             };
-            for child in n.children(ast) {
+            for (index, child) in n.children(ast).enumerate() {
                 if child.is_script(ast) {
                     return None;
                 }
@@ -164,6 +164,11 @@ pub(super) fn generate(
                             | Token::LET
                     );
                 self.visit(ast, child, global, child_in_function_scope)?;
+                // Rust-only (performance divergence): a function's best JSDoc can
+                // come from an enclosing declaration, but never from another statement.
+                if token == Token::SCRIPT && std::mem::take(&mut self.check_statement) {
+                    self.side_effect_statements.push(index);
+                }
             }
             if let Some(name) = bundled_script::property(ast, n, n.get_parent(ast)) {
                 self.properties.insert(name.to_string_lossy());
@@ -173,7 +178,7 @@ pub(super) fn generate(
                 if !s.is_empty() {
                     self.name_hash_mask |= 1u64 << (s.hash_code() & 63);
                 }
-                self.protector |= s == "JSCOMPILER_PRESERVE";
+                self.check_statement |= s == "JSCOMPILER_PRESERVE";
                 self.goog |= s == "goog";
                 // These are the contexts in which NameRefInExternsCheck either ignores a
                 // declaration or asks whether a property root is in scope. Any other use
@@ -258,11 +263,18 @@ pub(super) fn generate(
                 return Some(());
             }
             if let Some(doc) = n.get_jsdoc_info_ref(ast) {
+                self.check_statement |= doc.is_no_side_effects();
                 doc.for_each_type_node(|root| {
                     // Only the preparse arena's implicit template bound is outside the
                     // file. The real bound is checked by the target before using the fields.
                     if root.arena_index() < ast.node_count() as usize {
-                        bundled_script::gather_type_fields(&mut self.fields, ast, root);
+                        bundled_script::gather_type_fields(
+                            &mut |name| {
+                                self.fields.insert(name.to_string_lossy());
+                            },
+                            ast,
+                            root,
+                        );
                     }
                 });
             }
@@ -317,10 +329,13 @@ pub(super) fn generate(
                 .collect::<Vec<_>>()
         )
     };
-    let check_functions = records.protector || ast.has_seen_jsdoc_bit(Bit::NOSIDEEFFECTS);
+    let side_effect_statements = records.side_effect_statements;
     let normalize_clean = records.normalize_clean;
     let name_hash_mask = records.name_hash_mask;
-    Some(format!(
-        "BundledScript {{ declarations: include_bytes!({declaration_file:?}), properties: &{properties:?}, type_fields: &{fields:?}, check_function_annotations: {check_functions}, may_have_calls: {may_have_calls}, may_have_module_syntax: {may_have_module_syntax}, global_property_roots: {global_property_roots}, declared_var_names: {declared_var_names}, extern_referenced_names: {extern_referenced_names}, normalize_clean: {normalize_clean}, name_hash_mask: {name_hash_mask:#x}u64 }}"
+    Some((
+        properties,
+        format!(
+            "declarations: include_bytes!({declaration_file:?}), type_fields: &{fields:?}, side_effect_statements: &{side_effect_statements:?}, may_have_calls: {may_have_calls}, may_have_module_syntax: {may_have_module_syntax}, global_property_roots: {global_property_roots}, declared_var_names: {declared_var_names}, extern_referenced_names: {extern_referenced_names}, normalize_clean: {normalize_clean}, name_hash_mask: {name_hash_mask:#x}u64"
+        ),
     ))
 }

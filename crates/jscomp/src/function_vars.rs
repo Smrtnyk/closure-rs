@@ -82,7 +82,7 @@ impl FunctionVar {
 
 /// Outcome of `FunctionVars::collect_for_fsiv` / `collect_for_coalesce` / `collect_for_dae`:
 /// allows early exit on variable-count limits or trivial no-op functions BEFORE running
-/// `capture_walk` over nested functions or building `IndexMap` tables.
+/// `capture_walk` over nested functions.
 pub(crate) enum CollectedVars {
     Vars(FunctionVars),
     TooManyVars,
@@ -90,6 +90,7 @@ pub(crate) enum CollectedVars {
 }
 
 /// The variables of a function, as `get_all_vars_declared_in_function` lists them.
+#[derive(Default)]
 pub(crate) struct FunctionVars {
     /// The scope roots in the order the traversal enters them: the FUNCTION, then (for a body
     /// that is a block) the function block, then the block scopes in it.
@@ -109,7 +110,7 @@ pub(crate) struct FunctionVars {
 
 #[inline]
 fn name_bit(name: &JsString) -> u64 {
-    1u64 << (name.hash_code() as u32 & 63)
+    1u64 << (name.hash_bits_u32() & 63)
 }
 
 impl FunctionVars {
@@ -131,7 +132,7 @@ impl FunctionVars {
             return None;
         }
         let collector = Collector::scan_function(ast, function)?;
-        let block_count = collector.scope_vars.get(1).map_or(0, IndexMap::len) as i32;
+        let block_count = collector.vars.scope_var_counts.get(1).copied().unwrap_or(0) as i32;
         if block_count > MAX_VARIABLES_TO_ANALYZE {
             return Some(CollectedVars::TooManyVars);
         }
@@ -139,23 +140,37 @@ impl FunctionVars {
     }
 
     /// Rust-only (performance divergence): `collect` for `CoalesceVariableNames`, returning
-    /// `TooManyVars` or `NoMerge` before `capture_walk` or table allocation when the shallow
+    /// `TooManyVars` or `NoMerge` before `capture_walk` when the shallow
     /// function scan already settles the function.
     pub(crate) fn collect_for_coalesce(ast: &Ast, function: NodeId) -> Option<CollectedVars> {
         if !function.is_function(ast) {
             return None;
         }
+        // Rust-only (performance divergence): a function with only parameter
+        // variables cannot merge any of them. A named expression also declares
+        // its own name. Leave patterns, defaults and the variable limit to the
+        // usual scan, since TooManyVars affects the enclosing traversal.
+        let name = function.get_first_child(ast)?;
+        let params = name.get_next(ast)?;
+        let body = params.get_next(ast)?;
+        let tokens = body.subtree_tokens(ast);
+        if (!body.has_children(ast)
+            || (!tokens.may_have_function_or_class() && !tokens.may_have_declaration()))
+            && (name.get_string_ref(ast).is_empty()
+                || !NodeUtil::is_function_expression(ast, function))
+            && params.is_param_list(ast)
+            && params.children(ast).enumerate().all(|(i, p)| {
+                i + 1 < MAX_VARIABLES_TO_ANALYZE as usize && p.is_name(ast) && !p.has_children(ast)
+            })
+        {
+            return Some(CollectedVars::NoMerge);
+        }
         let collector = Collector::scan_function(ast, function)?;
-        let total: usize = collector.scope_vars.iter().map(IndexMap::len).sum();
+        let total = collector.vars.ordered.len();
         if total as i32 >= MAX_VARIABLES_TO_ANALYZE {
             return Some(CollectedVars::TooManyVars);
         }
-        if total < 2
-            || collector
-                .scope_vars
-                .iter()
-                .all(|sv| sv.values().all(FunctionVar::is_param))
-        {
+        if total < 2 || collector.vars.ordered.iter().all(FunctionVar::is_param) {
             return Some(CollectedVars::NoMerge);
         }
         Self::finish_collect(ast, function, collector).map(CollectedVars::Vars)
@@ -168,20 +183,20 @@ impl FunctionVars {
         let Some(collector) = Collector::scan_function(ast, function) else {
             return true;
         };
-        let total: usize = collector.scope_vars.iter().map(IndexMap::len).sum();
+        let total = collector.vars.ordered.len();
         total as i32 >= MAX_VARIABLES_TO_ANALYZE
     }
 
     /// Rust-only (performance divergence): `collect` for `DeadAssignmentsElimination`, returning
-    /// `TooManyVars` before building tables when `function_scope + block_scope` exceeds
+    /// `TooManyVars` before `capture_walk` when `function_scope + block_scope` exceeds
     /// `MAX_VARIABLES_TO_ANALYZE`.
     pub(crate) fn collect_for_dae(ast: &Ast, function: NodeId) -> Option<CollectedVars> {
         if !function.is_function(ast) {
             return None;
         }
         let collector = Collector::scan_function(ast, function)?;
-        let fn_and_block =
-            collector.scope_vars[0].len() + collector.scope_vars.get(1).map_or(0, IndexMap::len);
+        let fn_and_block = collector.vars.scope_var_counts[0]
+            + collector.vars.scope_var_counts.get(1).copied().unwrap_or(0);
         if fn_and_block as i32 > MAX_VARIABLES_TO_ANALYZE {
             return Some(CollectedVars::TooManyVars);
         }
@@ -189,32 +204,14 @@ impl FunctionVars {
     }
 
     fn finish_collect(ast: &Ast, function: NodeId, collector: Collector<'_>) -> Option<Self> {
-        let has_nested_function = collector.has_nested_function;
-        let nested_fns = collector.nested_fns;
-        let nested_scope_pool = collector.nested_scope_pool;
-        // Rust-only (performance divergence): the tables are made at their final sizes, which
-        // the scan knows (only capacity changes).
-        let total: usize = collector.scope_vars.iter().map(IndexMap::len).sum();
-        let mut vars = FunctionVars {
-            scopes: collector.scopes,
-            scope_var_counts: Vec::with_capacity(collector.scope_vars.len()),
-            ordered: Vec::with_capacity(total),
-            all: IndexMap::with_capacity_and_hasher(total, Default::default()),
-            captured: Vec::new(),
-            has_nested_function,
-        };
-        if has_nested_function {
-            let mut own_name_bits = 0u64;
-            for scope_vars in collector.scope_vars {
-                vars.scope_var_counts.push(scope_vars.len());
-                for var in scope_vars.into_values() {
-                    // `NodeUtil.getAllVarsDeclaredInFunction`: `nameVarMap.put(v.getName(), v)`.
-                    let idx = vars.ordered.len();
-                    own_name_bits |= name_bit(&var.name);
-                    vars.all.insert(var.name.clone(), idx);
-                    vars.ordered.push(var);
-                }
-            }
+        let mut vars = collector.vars;
+        if vars.has_nested_function {
+            let nested_fns = collector.nested_fns;
+            let nested_scope_pool = collector.nested_scope_pool;
+            let own_name_bits = vars
+                .ordered
+                .iter()
+                .fold(0, |bits, v| bits | name_bit(&v.name));
             let mut inner_shadows: LookupMap<NodeId, LookupSet<JsString>> = LookupMap::default();
             let mut captured = Vec::new();
             if vars.has_unique_names() {
@@ -284,16 +281,6 @@ impl FunctionVars {
                 }
             }
             vars.captured = captured;
-        } else {
-            for scope_vars in collector.scope_vars {
-                vars.scope_var_counts.push(scope_vars.len());
-                for var in scope_vars.into_values() {
-                    // `NodeUtil.getAllVarsDeclaredInFunction`: `nameVarMap.put(v.getName(), v)`.
-                    let idx = vars.ordered.len();
-                    vars.all.insert(var.name.clone(), idx);
-                    vars.ordered.push(var);
-                }
-            }
         }
         Some(vars)
     }
@@ -1002,14 +989,12 @@ impl<'a> InnerShadowCollector<'a> {
 /// The scopes `get_all_vars_declared_in_function` enters for one function, and their variables.
 struct Collector<'a> {
     ast: &'a Ast,
-    /// The scope roots, in the order the traversal enters them.
-    scopes: Vec<NodeId>,
-    /// The variables of each scope by name, in declaration order (`ScopeData#vars`).
-    scope_vars: Vec<IndexMap<JsString, FunctionVar>>,
+    /// Rust-only (performance divergence): a scope's declarations are complete before the
+    /// next scope is entered. Build the final declaration order and name index directly,
+    /// avoiding a temporary ordered map for each scope and a second round of insertions.
+    vars: FunctionVars,
     /// The index of the function block scope.
     function_block: Option<usize>,
-    /// Whether `walk` met a FUNCTION.
-    has_nested_function: bool,
     /// Active stack of own scope indices (into `scopes`) during `walk`.
     scope_stack: Vec<usize>,
     /// Direct nested `FUNCTION` nodes discovered during `walk`, with `(fn_node, pool_start, pool_len)`
@@ -1025,22 +1010,17 @@ impl<'a> Collector<'a> {
     fn scan_function(ast: &'a Ast, function: NodeId) -> Option<Self> {
         let mut collector = Collector {
             ast,
-            scopes: Vec::new(),
-            scope_vars: Vec::new(),
+            vars: FunctionVars::default(),
             function_block: None,
-            has_nested_function: false,
             scope_stack: Vec::with_capacity(4),
             nested_fns: Vec::new(),
             nested_scope_pool: Vec::new(),
         };
         let fn_name = function.get_first_child(ast)?;
         collector.check_name(fn_name)?;
-        collector.enter_function_scope(function)?;
         let params = fn_name.get_next(ast)?;
         let body = params.get_next(ast)?;
-        // The traversal enters no scope in the name or the parameters (no CLASS is below them,
-        // and it does not enter the functions there).
-        collector.walk(params)?;
+        collector.enter_function_scope(function, fn_name, params)?;
         collector.walk(body)?;
         Some(collector)
     }
@@ -1062,26 +1042,44 @@ impl<'a> Collector<'a> {
     }
 
     fn new_scope(&mut self, root: NodeId) -> usize {
-        self.scopes.push(root);
-        self.scope_vars.push(IndexMap::default());
-        self.scopes.len() - 1
+        self.vars.scopes.push(root);
+        self.vars.scope_var_counts.push(0);
+        self.vars.scopes.len() - 1
     }
 
     // port: SyntacticScopeCreator.ScopeScanner#populate (FUNCTION)
-    fn enter_function_scope(&mut self, function: NodeId) -> Option<()> {
+    fn enter_function_scope(
+        &mut self,
+        function: NodeId,
+        fn_name: NodeId,
+        args: NodeId,
+    ) -> Option<()> {
         let ast = self.ast;
         let scope = self.new_scope(function);
         self.scope_stack.push(scope);
-        let fn_name = function.get_first_child(ast)?;
-        let args = fn_name.get_next(ast)?;
         if !args.is_param_list(ast) {
             return None;
         }
-        self.declare_lhs(scope, args)?;
+        // Rust-only (performance divergence): leaf parameters can be checked as
+        // they are declared. Defaults and patterns still need the full walk below.
+        let plain = args
+            .children(ast)
+            .all(|p| p.is_name(ast) && !p.has_children(ast));
+        if plain {
+            for param in args.children(ast) {
+                self.check_name(param)?;
+                self.declare_var(scope, param)?;
+            }
+        } else {
+            self.declare_lhs(scope, args)?;
+        }
         if !fn_name.get_string_ref(ast).is_empty()
             && NodeUtil::is_function_expression(ast, function)
         {
             self.declare_var(scope, fn_name)?;
+        }
+        if !plain {
+            self.walk(args)?;
         }
         Some(())
     }
@@ -1109,88 +1107,65 @@ impl<'a> Collector<'a> {
     /// The traversal below the function scope (it does not enter the functions below): every
     /// scope it enters, in order (a pre-order walk; with no FUNCTION entered and no CLASS, all
     /// scope roots are statements and the traversal visits the children of each node in order).
-    fn walk(&mut self, n: NodeId) -> Option<()> {
+    fn walk(&mut self, mut n: NodeId) -> Option<()> {
         let ast = self.ast;
-        let mut pushed_scope = false;
-        match n.get_token(ast) {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => return Some(()),
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                if let Some(c) = n.get_first_child(ast) {
-                    self.walk(c)?;
+        // Rust-only (performance divergence): descend the last child in place so
+        // e.g. a chain of property reads uses one frame. A scope still needs its
+        // own frame to pop the stack after the last child.
+        'descend: loop {
+            match n.get_token(ast) {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => return Some(()),
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    let Some(receiver) = n.get_first_child(ast) else {
+                        return Some(());
+                    };
+                    n = receiver;
+                    continue;
                 }
-                return Some(());
-            }
-            Token::FUNCTION => {
-                self.has_nested_function = true;
-                let start = self.nested_scope_pool.len() as u32;
-                let len = self.scope_stack.len() as u32;
-                self.nested_scope_pool.extend_from_slice(&self.scope_stack);
-                self.nested_fns.push((n, start, len));
-                return Some(());
-            }
-            Token::CLASS => return None,
-            Token::NAME => {
-                let s = n.get_string_ref(ast);
-                if matches!(s.length(), 4 | 5 | 7 | 9)
-                    && crate::abstract_scope::ImplicitVar::of(s).is_some()
-                {
-                    return None;
+                Token::FUNCTION => {
+                    self.vars.has_nested_function = true;
+                    let start = self.nested_scope_pool.len() as u32;
+                    let len = self.scope_stack.len() as u32;
+                    self.nested_scope_pool.extend_from_slice(&self.scope_stack);
+                    self.nested_fns.push((n, start, len));
+                    return Some(());
                 }
-                if let Some(mut c) = n.get_first_child(ast) {
-                    loop {
-                        self.walk(c)?;
-                        let Some(next) = c.get_next(ast) else {
-                            break;
-                        };
-                        c = next;
+                Token::CLASS => return None,
+                Token::NAME => self.check_name(n)?,
+                _ if Self::traversal_creates_block_scope(ast, n)? => {
+                    let scope = self.enter_block_scope(n)?;
+                    self.scope_stack.push(scope);
+                    for child in n.children(ast) {
+                        self.walk(child)?;
                     }
+                    self.scope_stack.pop();
+                    return Some(());
                 }
-                return Some(());
+                _ => {}
             }
-            Token::BLOCK => {
-                if n.is_synthetic_block(ast) {
-                    return None;
+            let mut child = n.get_first_child(ast);
+            while let Some(c) = child {
+                child = c.get_next(ast);
+                if child.is_none() {
+                    n = c;
+                    continue 'descend;
                 }
-                if n.get_parent(ast)
-                    .is_some_and(|p| !NodeUtil::is_switch_case(ast, p) && !p.is_catch(ast))
-                {
-                    let sc = self.enter_block_scope(n)?;
-                    self.scope_stack.push(sc);
-                    pushed_scope = true;
-                }
+                self.walk(c)?;
             }
-            Token::FOR
-            | Token::FOR_IN
-            | Token::FOR_OF
-            | Token::FOR_AWAIT_OF
-            | Token::SWITCH_BODY => {
-                let sc = self.enter_block_scope(n)?;
-                self.scope_stack.push(sc);
-                pushed_scope = true;
-            }
-            _ => {}
+            return Some(());
         }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            self.walk(c)?;
-            child = c.get_next(ast);
-        }
-        if pushed_scope {
-            self.scope_stack.pop();
-        }
-        Some(())
     }
 
     // port: SyntacticScopeCreator.ScopeScanner#populate (BLOCK, FOR, FOR_OF, FOR_AWAIT_OF, FOR_IN,
@@ -1212,25 +1187,6 @@ impl<'a> Collector<'a> {
         let ast = self.ast;
         if n.has_one_child(ast) && n.get_first_child(ast)?.is_name(ast) {
             return self.declare_var(s, n.get_first_child(ast)?);
-        }
-        if n.is_param_list(ast) {
-            let mut all_plain = true;
-            let mut c = n.get_first_child(ast);
-            while let Some(ch) = c {
-                if !ch.is_name(ast) {
-                    all_plain = false;
-                    break;
-                }
-                c = ch.get_next(ast);
-            }
-            if all_plain {
-                let mut c = n.get_first_child(ast);
-                while let Some(ch) = c {
-                    self.declare_var(s, ch)?;
-                    c = ch.get_next(ast);
-                }
-                return Some(());
-            }
         }
         let mut lhs_nodes = Vec::new();
         NodeUtil::visit_lhs_nodes_in_node_readonly(ast, n, &mut |lhs| lhs_nodes.push(lhs));
@@ -1345,32 +1301,30 @@ impl<'a> Collector<'a> {
         if name_ref == VarId::ARGUMENTS {
             return None;
         }
-        if let Some(existing) = self.scope_vars[s].get(name_ref) {
-            if existing.name_node == n {
+        debug_assert_eq!(s + 1, self.vars.scopes.len());
+        let index = self.vars.ordered.len();
+        let entry = self.vars.all.entry(name_ref.clone());
+        if let indexmap::map::Entry::Occupied(ref occupied) = entry {
+            let existing = &self.vars.ordered[*occupied.get()];
+            // port: SyntacticScopeCreator.ScopeScanner#isShadowingAllowed
+            // The latest declaration is in this scope for a redeclaration. The function
+            // body is populated immediately after the parameters, which it cannot shadow.
+            if existing.scope == s
+                || (Some(s) == self.function_block && existing.scope == 0 && existing.is_param())
+            {
                 return Some(());
             }
-            // A redeclaration (the default handler does nothing).
-            return Some(());
-        }
-        // port: SyntacticScopeCreator.ScopeScanner#isShadowingAllowed
-        if Some(s) == self.function_block
-            && self.scope_vars[0]
-                .get(name_ref)
-                .is_some_and(FunctionVar::is_param)
-        {
-            return Some(());
         }
         let declaration_type = Self::declaration_type(ast, n)?;
-        let name = name_ref.clone();
-        self.scope_vars[s].insert(
-            name.clone(),
-            FunctionVar {
-                name,
-                name_node: n,
-                scope: s,
-                declaration_type,
-            },
-        );
+        // NodeUtil.getAllVarsDeclaredInFunction keeps the first key's position on shadowing.
+        entry.insert_entry(index);
+        self.vars.scope_var_counts[s] += 1;
+        self.vars.ordered.push(FunctionVar {
+            name: name_ref.clone(),
+            name_node: n,
+            scope: s,
+            declaration_type,
+        });
         Some(())
     }
 
@@ -1608,6 +1562,8 @@ mod tests {
         let cases = [
             "function f(a, b) { var c = a; let d = b; const e = c + d; return e; }",
             "function f(a) { var a; return a; }",
+            "function f(a = 0) { if (p) { var a; var b; } var b; return a + b; }",
+            "function f(a) { { let a; { let a; (() => a)(); } } { let a; } return a; }",
             "function f(a = 1, {b, c: [d, ...e]} = {}, ...g) { var b2 = a + b + d; return g; }",
             "var x = function g(a) { var g; return a; };",
             "function f() { if (x) { let a = 1; var b = a; function h() {} } else { const c = 2; } }",
@@ -1645,6 +1601,45 @@ mod tests {
                 "no function handled in {src} ({total} functions)"
             );
         }
+    }
+
+    #[test]
+    fn coalesce_shortcut_respects_bindings_and_the_variable_limit() {
+        fn screen(src: &str) -> Option<super::CollectedVars> {
+            let mut compiler = Compiler::new();
+            compiler.init_options(CompilerOptions::new());
+            let script = compiler.parse_test_code(src);
+            assert!(compiler.get_errors().is_empty(), "{src}");
+            compiler.cached_subtree_size(script);
+            let mut function = script.get_first_child(&compiler).unwrap();
+            if function.is_expr_result(&compiler) {
+                function = function.get_first_child(&compiler).unwrap();
+            }
+            FunctionVars::collect_for_coalesce(&compiler, function)
+        }
+        use super::CollectedVars::{NoMerge, TooManyVars, Vars};
+        assert!(matches!(
+            screen("function f(x,y) {return x+y;}"),
+            Some(NoMerge)
+        ));
+        for src in [
+            "(function inner(x) {return inner(x);});",
+            "function f(x) {try {g(x);} catch (err) {g(err);} }",
+            "function f(x) {let {a,b} = x; return a+b;}",
+            "function f(x) {function g() {} return g(x);}",
+            "function f(x) {if (x) {var y = x;} return y;}",
+        ] {
+            assert!(matches!(screen(src), Some(Vars(_))), "{src}");
+        }
+        let params = (0..super::MAX_VARIABLES_TO_ANALYZE)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>();
+        let function = |p: &[String]| format!("function f({}) {{ return v0; }}", p.join(","));
+        assert!(matches!(
+            screen(&function(&params[..params.len() - 1])),
+            Some(NoMerge)
+        ));
+        assert!(matches!(screen(&function(&params)), Some(TooManyVars)));
     }
 
     #[test]

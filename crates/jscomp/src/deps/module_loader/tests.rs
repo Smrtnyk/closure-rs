@@ -319,6 +319,30 @@ fn test_duplicate_uris() {
         .unwrap();
     assert!(msg.contains("Duplicate module path"));
 }
+// Rust-only: preserve Java split's treatment of leading, interior and
+// trailing empty segments even when parent steps remove empty segments.
+#[test]
+fn canonical_paths_keep_interior_empty_segments() {
+    for (path, expected) in [
+        ("", ""),
+        ("/", ""),
+        ("///", ""),
+        ("/.", "/"),
+        ("//a///b//", "//a///b"),
+        ("a//../b", "a/b"),
+        (".././/../x", "../x"),
+        ("/a/../..//📦/./a..", "//📦/a.."),
+        ("./..//a/.../../π.js", "..//a/π.js"),
+        ("pkg/é/..//", "pkg"),
+    ] {
+        assert_eq!(ModuleNames::canonicalize_path(path), expected, "{path:?}");
+    }
+    assert_eq!(
+        ModuleNames::escape_path(r"c:\日本語\..\é []<>\π.js"),
+        "c-/é%20%5B%5D%3C%3E/π.js",
+    );
+}
+
 // port: ModuleLoaderTest#testCanonicalizePath
 #[test]
 fn test_canonicalize_path() {

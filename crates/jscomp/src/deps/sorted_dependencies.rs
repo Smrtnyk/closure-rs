@@ -44,14 +44,16 @@ impl<InputT: DependencyInfo + Clone + Eq + Hash> SortedDependencies<InputT> {
     // port: SortedDependencies#getStrongDependenciesOf
     pub fn get_strong_dependencies_of(&self, root_inputs: &[InputT], sorted: bool) -> Vec<InputT> {
         let mut included_inputs = IndexSet::<_>::default();
-        let mut worklist: VecDeque<InputT> = root_inputs.iter().cloned().collect();
+        // Rust-only (performance divergence): the worklist borrows its inputs
+        // from the roots or the symbol map. Only the result needs owned inputs.
+        let mut worklist: VecDeque<_> = root_inputs.iter().collect();
         while let Some(input) = worklist.pop_front() {
-            if included_inputs.insert(input.clone()) {
+            if included_inputs.insert(input) {
                 for symbol_name in input.get_required_symbols() {
                     if let Some(imported_symbol_name) =
                         self.exporting_input_by_symbol_name.get(&symbol_name)
                     {
-                        worklist.push_back(imported_symbol_name.clone());
+                        worklist.push_back(imported_symbol_name);
                     }
                 }
             }
@@ -90,28 +92,25 @@ impl<InputT: DependencyInfo + Clone + Eq + Hash> SortedDependencies<InputT> {
             .into_iter()
             .collect();
         let mut weak_inputs = IndexSet::<_>::default();
-        let mut worklist: VecDeque<InputT> = strong_inputs.iter().cloned().collect();
+        let mut worklist: VecDeque<_> = strong_inputs.iter().collect();
         while let Some(input) = worklist.pop_front() {
-            let is_strong = strong_inputs.contains(&input);
-            let edges = if is_strong {
-                input.get_type_requires().to_vec()
+            let is_strong = strong_inputs.contains(input);
+            let requires = if is_strong {
+                Vec::new()
             } else {
-                input
-                    .get_required_symbols()
-                    .into_iter()
-                    .chain(input.get_type_requires().iter().cloned())
-                    .collect()
+                input.get_required_symbols()
             };
+            let edges = requires.iter().chain(input.get_type_requires());
             if !is_strong && !weak_inputs.insert(input) {
                 continue;
             }
             for symbol_name in edges {
                 if let Some(imported_symbol_name) =
-                    self.exporting_input_by_symbol_name.get(&symbol_name)
+                    self.exporting_input_by_symbol_name.get(symbol_name)
                     && !strong_inputs.contains(imported_symbol_name)
                     && !weak_inputs.contains(imported_symbol_name)
                 {
-                    worklist.push_back(imported_symbol_name.clone());
+                    worklist.push_back(imported_symbol_name);
                 }
             }
         }
@@ -139,7 +138,9 @@ impl<InputT: DependencyInfo + Clone + Eq + Hash> SortedDependencies<InputT> {
             return;
         }
         self.completed_inputs.insert(input.clone());
-        if let Some(imports) = self.imported_input_by_importing_input.get(&input).cloned() {
+        // The input is already marked complete. Move its imports out in
+        // insertion order. The order of the outer lookup table is never read.
+        if let Some(imports) = self.imported_input_by_importing_input.swap_remove(&input) {
             for imported_input in imports {
                 self.order_input(imported_input);
             }

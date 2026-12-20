@@ -43,7 +43,7 @@ use closure_rhino::{
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
 /// Shared Java object identity; the source and InputId are immutable.
@@ -80,6 +80,14 @@ pub(crate) struct CompilerInputData {
     compiler: bool,
     module_path: Option<ModulePath>,
 }
+impl CompilerInputData {
+    fn dependencies(&self) -> &SimpleDependencyInfo {
+        self.dependency_info
+            .as_ref()
+            .expect("dependencies initialized")
+    }
+}
+
 #[derive(Default)]
 struct JsAst {
     root: Option<NodeId>,
@@ -570,29 +578,41 @@ impl fmt::Display for CompilerInput {
 impl CompilerInput {
     // port: CompilerInput#getRequires
     pub fn get_requires(&self, compiler: &mut AbstractCompiler) -> Vec<Require> {
-        if self.state.lock().unwrap().has_full_parse_dependency_info {
-            return self.state.lock().unwrap().ordered_requires.clone();
+        {
+            let state = self.state.lock().unwrap();
+            if state.has_full_parse_dependency_info {
+                return state.ordered_requires.clone();
+            }
         }
-        self.get_dependency_info(compiler).get_requires().to_vec()
+        self.dependency_state(compiler)
+            .dependencies()
+            .get_requires()
+            .to_vec()
     }
     // port: CompilerInput#getTypeRequires
     pub fn get_type_requires(&self, compiler: &mut AbstractCompiler) -> Vec<String> {
-        self.get_dependency_info(compiler)
+        self.dependency_state(compiler)
+            .dependencies()
             .get_type_requires()
             .to_vec()
     }
     // port: CompilerInput#getProvides
     pub fn get_provides(&self, compiler: &mut AbstractCompiler) -> Vec<String> {
-        self.get_dependency_info(compiler).get_provides().to_vec()
+        self.dependency_state(compiler)
+            .dependencies()
+            .get_provides()
+            .to_vec()
     }
     // port: CompilerInput#getHasExternsAnnotation
     pub fn get_has_externs_annotation(&self, compiler: &mut AbstractCompiler) -> bool {
-        self.get_dependency_info(compiler)
+        self.dependency_state(compiler)
+            .dependencies()
             .get_has_externs_annotation()
     }
     // port: CompilerInput#getHasNoCompileAnnotation
     pub fn get_has_no_compile_annotation(&self, compiler: &mut AbstractCompiler) -> bool {
-        self.get_dependency_info(compiler)
+        self.dependency_state(compiler)
+            .dependencies()
             .get_has_no_compile_annotation()
     }
     // port: CompilerInput#getKnownRequires
@@ -894,20 +914,32 @@ impl CompilerInput {
 
     // port: CompilerInput#getDependencyInfo
     pub fn get_dependency_info(&self, compiler: &mut AbstractCompiler) -> SimpleDependencyInfo {
-        if self.state.lock().unwrap().dependency_info.is_none() {
+        self.dependency_state(compiler).dependencies().clone()
+    }
+
+    pub(crate) fn ensure_dependency_info(&self, compiler: &mut AbstractCompiler) {
+        drop(self.dependency_state(compiler));
+    }
+
+    /// Rust-only (performance divergence): inspect the cached info under one
+    /// lock. A flag read copies nothing and a list read clones only that list.
+    /// Release the lock before parsing, which can read this input again.
+    fn dependency_state(
+        &self,
+        compiler: &mut AbstractCompiler,
+    ) -> MutexGuard<'_, CompilerInputData> {
+        let mut state = self.state.lock().unwrap();
+        if state.dependency_info.is_none() {
+            drop(state);
             let (info, lazy) = self.generate_dependency_info(compiler);
-            let mut state = self.state.lock().unwrap();
+            state = self.state.lock().unwrap();
             state.dependency_info = Some(info);
             state.is_lazy_dependency_info = lazy;
         }
-        let has_extras = {
-            let state = self.state.lock().unwrap();
-            !state.extra_requires.is_empty() || !state.extra_provides.is_empty()
-        };
-        if has_extras {
-            let load_flags = self.get_dependency_load_flags(compiler);
-            let mut state = self.state.lock().unwrap();
-            let info = state.dependency_info.as_ref().unwrap();
+        if !state.extra_requires.is_empty() || !state.extra_provides.is_empty() {
+            let load_flags = self.get_dependency_load_flags(compiler, state);
+            state = self.state.lock().unwrap();
+            let info = state.dependencies();
             let new_info = SimpleDependencyInfo::builder(self.get_name(), self.get_name())
                 .set_provides(Self::concat(info.get_provides(), &state.extra_provides))
                 .set_requires(Self::concat(info.get_requires(), &state.extra_requires))
@@ -922,13 +954,7 @@ impl CompilerInput {
             state.extra_requires.clear();
             state.extra_provides.clear();
         }
-        self.state
-            .lock()
-            .unwrap()
-            .dependency_info
-            .as_ref()
-            .unwrap()
-            .clone()
+        state
     }
     // port: CompilerInput#generateDependencyInfo
     fn generate_dependency_info(
@@ -1044,36 +1070,35 @@ impl CompilerInput {
     }
     // port: CompilerInput#isEs6Module
     pub fn is_es6_module(&self, compiler: &mut AbstractCompiler) -> bool {
-        self.get_dependency_info(compiler).is_es6_module()
+        self.dependency_state(compiler)
+            .dependencies()
+            .is_es6_module()
     }
     // port: CompilerInput#isGoogModule
     pub fn is_goog_module(&self, compiler: &mut AbstractCompiler) -> bool {
-        self.get_dependency_info(compiler).is_goog_module()
+        self.dependency_state(compiler)
+            .dependencies()
+            .is_goog_module()
     }
     // port: CompilerInput#getLoadFlags
     pub fn get_load_flags(&self, compiler: &mut AbstractCompiler) -> IndexMap<String, String> {
-        self.get_dependency_info(compiler);
-        self.get_dependency_load_flags(compiler)
+        let state = self.dependency_state(compiler);
+        self.get_dependency_load_flags(compiler, state)
     }
     // The load flags of the DependencyInfo: LazyParsedDependencyInfo#getLoadFlags when lazy.
     fn get_dependency_load_flags(
         &self,
         compiler: &mut AbstractCompiler,
+        state: MutexGuard<'_, CompilerInputData>,
     ) -> IndexMap<String, String> {
-        let (lazy, cached, info) = {
-            let state = self.state.lock().unwrap();
-            (
-                state.is_lazy_dependency_info,
-                state.lazy_load_flags.clone(),
-                state.dependency_info.as_ref().unwrap().clone(),
-            )
-        };
-        if !lazy {
-            return info.get_load_flags().clone();
+        if !state.is_lazy_dependency_info {
+            return state.dependencies().get_load_flags().clone();
         }
-        if let Some(flags) = cached {
-            return flags;
+        if let Some(flags) = &state.lazy_load_flags {
+            return flags.clone();
         }
+        let info = state.dependencies().clone();
+        drop(state);
         // generateDependencyInfo's LazyParsedDependencyInfo(info, this, compiler).
         let load_flags = LazyParsedDependencyInfo::new(info, self.clone())
             .get_load_flags(compiler)
@@ -1109,14 +1134,18 @@ impl CompilerInput {
         &self,
         compiler: &mut AbstractCompiler,
     ) -> CompilerInputDependencyInfo {
-        let info = self.get_dependency_info(compiler);
-        let requires = self.get_requires(compiler);
+        let state = self.dependency_state(compiler);
+        let info = state.dependencies();
+        let mut snapshot = crate::deps::simple_dependency_info::Builder::from(info);
+        if state.has_full_parse_dependency_info {
+            snapshot = snapshot.set_requires(state.ordered_requires.iter().cloned());
+        }
+        if info.get_name() != self.get_name() {
+            snapshot = snapshot.set_name(self.get_name());
+        }
         CompilerInputDependencyInfo {
             input: self.clone(),
-            info: crate::deps::simple_dependency_info::Builder::from(&info)
-                .set_requires(requires)
-                .set_name(self.get_name())
-                .build(),
+            info: Arc::new(snapshot.build()),
         }
     }
 }
@@ -1295,7 +1324,9 @@ impl DepsFinder {
 #[derive(Clone, Debug)]
 pub struct CompilerInputDependencyInfo {
     pub input: CompilerInput,
-    info: SimpleDependencyInfo,
+    // Rust-only (performance divergence): sorting copies a snapshot per
+    // dependency edge. Its fields are immutable even if the input changes.
+    info: Arc<SimpleDependencyInfo>,
 }
 impl PartialEq for CompilerInputDependencyInfo {
     fn eq(&self, other: &Self) -> bool {

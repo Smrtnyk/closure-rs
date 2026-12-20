@@ -39,8 +39,9 @@ static WINDOW_JS_STRING: LazyLock<JsString> =
     LazyLock::new(|| RhinoStringPool::add_or_get(WINDOW_NAME));
 
 static WINDOW_EXTERNS_SUPPRESSIONS: LazyLock<IndexSet<JsString>> = LazyLock::new(|| {
-    [JsString::from("const"), JsString::from("duplicate")]
+    ["const", "duplicate"]
         .into_iter()
+        .map(RhinoStringPool::add_or_get)
         .collect()
 });
 
@@ -129,7 +130,7 @@ impl DeclaredGlobalExternsOnWindow {
             // TODO(blickly): Remove these suppressions when all externs declarations on window are
             // gone.
             builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
-            let jsdoc_info = builder.build();
+            let jsdoc_info = builder.build_once();
             new_node.set_jsdoc_info(ast, jsdoc_info);
         }
 

@@ -474,6 +474,10 @@ impl SourceMapGeneratorV3 {
     }
     // port: SourceMapGeneratorV3#addSourcesContentMap
     fn add_sources_content_map(&self, out: &mut JavaAppendable<'_>) -> fmt::Result {
+        // A map without sourcesContent needs neither per-source lookups nor workers.
+        if self.source_file_content_map.is_empty() {
+            return Ok(());
+        }
         let entries: Vec<Option<&SourceContent>> = self
             .source_file_map
             .emitted_names()
@@ -1541,10 +1545,10 @@ pub struct SliceSegmentBuilder {
     merge_identical_segments: bool,
     is_first_slice: bool,
     initial_ancestor_mode: bool,
-    started: bool,
+    // Only a nonempty slice has bounds. The first mapping initializes all three.
     first_start: Option<FilePosition>,
-    last_start: Option<FilePosition>,
-    max_end: Option<FilePosition>,
+    last_start: FilePosition,
+    max_end: FilePosition,
     start_adj_pos: (i32, i32),
     max_used_end_line: i32,
     cur_line: i32,
@@ -1557,7 +1561,8 @@ pub struct SliceSegmentBuilder {
     last_emitted_source_out: i32,
     segments: Vec<EmittedSeg>,
     prev_emitted_line: i32,
-    prev_emitted_origin: Option<(i32, i32, i32, i32)>,
+    // An unmapped source (-1) cannot compare equal to any mapped segment.
+    prev_emitted_origin: (i32, i32, i32, i32),
     last_mapped: Option<(i32, i32, i32)>,
     last_named: Option<i32>,
 }
@@ -1567,9 +1572,10 @@ pub struct SliceSegmentBuilder {
 pub struct BuiltMappingSlice {
     is_first_slice: bool,
     cut_at_end: bool,
+    // Only a nonempty slice has bounds. The first mapping initializes all three.
     first_start: Option<FilePosition>,
-    last_start: Option<FilePosition>,
-    max_end: Option<FilePosition>,
+    last_start: FilePosition,
+    max_end: FilePosition,
     start_adj_pos: (i32, i32),
     end_adj_pos: (i32, i32),
     max_used_end_line: i32,
@@ -1678,7 +1684,7 @@ impl SliceSegmentBuilder {
 
     /// Rust-only (performance divergence): whether at least one mapping has been accepted.
     pub fn has_started(&self) -> bool {
-        self.started
+        self.first_start.is_some()
     }
 
     #[inline]
@@ -1840,27 +1846,22 @@ impl SliceSegmentBuilder {
             return;
         }
         let start_key = Self::pack_file_pos(adjusted_start);
-        if let Some(last_start) = self.last_start
-            && start_key < Self::pack_file_pos(last_start)
-        {
-            let (last_line, last_column) = (last_start.get_line(), last_start.get_column());
-            let (next_line, next_column) = (adjusted_start.get_line(), adjusted_start.get_column());
-            panic!(
-                "java.lang.IllegalStateException: Incorrect source mappings order, previous : ({last_line},{last_column})\nnew : ({next_line},{next_column})"
-            );
-        }
-        self.last_start = Some(adjusted_start);
-        match self.max_end {
-            None => self.max_end = Some(adjusted_end),
-            Some(prev_end) => {
-                if Self::pack_file_pos(adjusted_end) > Self::pack_file_pos(prev_end) {
-                    self.max_end = Some(adjusted_end);
-                }
+        if self.has_started() {
+            if start_key < Self::pack_file_pos(self.last_start) {
+                let (last_line, last_column) =
+                    (self.last_start.get_line(), self.last_start.get_column());
+                let (next_line, next_column) =
+                    (adjusted_start.get_line(), adjusted_start.get_column());
+                panic!(
+                    "java.lang.IllegalStateException: Incorrect source mappings order, previous : ({last_line},{last_column})\nnew : ({next_line},{next_column})"
+                );
             }
-        }
-        if !self.started {
-            self.started = true;
+            if Self::pack_file_pos(adjusted_end) > Self::pack_file_pos(self.max_end) {
+                self.max_end = adjusted_end;
+            }
+        } else {
             self.first_start = Some(adjusted_start);
+            self.max_end = adjusted_end;
             let adj_start = (
                 self.get_adjusted_line(adjusted_start),
                 self.get_adjusted_col(adjusted_start),
@@ -1871,6 +1872,7 @@ impl SliceSegmentBuilder {
                 self.cur_col = adj_start.1;
             }
         }
+        self.last_start = adjusted_start;
         let source_file = self.intern_source(source_name);
         let m = Mapping {
             source_file,
@@ -1887,8 +1889,7 @@ impl SliceSegmentBuilder {
             let previous = self.stack.pop().unwrap();
             self.maybe_visit(&previous);
         }
-        let parent = self.stack.last().copied();
-        self.maybe_visit_parent(parent.as_ref(), &m);
+        self.maybe_visit_parent(&m);
         self.stack.push(m);
     }
 
@@ -1896,27 +1897,28 @@ impl SliceSegmentBuilder {
     fn maybe_visit(&mut self, m: &Mapping) {
         let next_line = self.get_adjusted_line(m.end_position);
         let next_col = self.get_adjusted_col(m.end_position);
-        if Self::pack_pos(self.cur_line, self.cur_col) < Self::pack_pos(next_line, next_col) {
+        if (self.cur_line, self.cur_col) < (next_line, next_col) {
             self.visit(Some(m), next_line, next_col);
         }
     }
 
     #[inline]
-    fn maybe_visit_parent(&mut self, parent: Option<&Mapping>, m: &Mapping) {
+    fn maybe_visit_parent(&mut self, m: &Mapping) {
         let next_line = self.get_adjusted_line(m.start_position);
         let next_col = self.get_adjusted_col(m.start_position);
-        let cur_key = Self::pack_pos(self.cur_line, self.cur_col);
-        let next_key = Self::pack_pos(next_line, next_col);
+        let cur_key = (self.cur_line, self.cur_col);
+        let next_key = (next_line, next_col);
         assert!(cur_key <= next_key, "java.lang.IllegalStateException");
         if cur_key < next_key {
-            self.visit(parent, next_line, next_col);
+            let parent = self.stack.last().copied();
+            self.visit(parent.as_ref(), next_line, next_col);
         }
     }
 
     #[inline]
     fn visit(&mut self, m: Option<&Mapping>, next_line: i32, next_col: i32) {
         assert!(
-            Self::pack_pos(self.cur_line, self.cur_col) < Self::pack_pos(next_line, next_col),
+            (self.cur_line, self.cur_col) < (next_line, next_col),
             "java.lang.IllegalStateException"
         );
         let line = self.cur_line;
@@ -1925,7 +1927,7 @@ impl SliceSegmentBuilder {
             self.max_used_end_line = self.max_used_end_line.max(m.end_position.get_line());
             let orig_line = m.original_position.get_line();
             let orig_col = m.original_position.get_column();
-            let origin = Some((m.source_file, orig_line, orig_col, m.original_name));
+            let origin = (m.source_file, orig_line, orig_col, m.original_name);
             let merge = self.merge_identical_segments
                 && self.prev_emitted_line == line
                 && origin == self.prev_emitted_origin;
@@ -1968,7 +1970,7 @@ impl SliceSegmentBuilder {
                 original_name: UNMAPPED,
             });
             self.prev_emitted_line = line;
-            self.prev_emitted_origin = None;
+            self.prev_emitted_origin.0 = UNMAPPED;
         }
         self.cur_line = next_line;
         self.cur_col = next_col;
@@ -2001,7 +2003,7 @@ impl SliceSegmentBuilder {
     /// (the raw start position of the next slice's guaranteed-emitted first mapping), flushing
     /// closed stack entries and advancing the enclosing parent exactly up to `cut_position`.
     pub fn finish_at_cut(mut self, cut_position: FilePosition) -> BuiltMappingSlice {
-        if self.started {
+        if self.first_start.is_some() {
             let mut adjusted_cut = cut_position;
             if self.offset_position.get_line() != 0 || self.offset_position.get_column() != 0 {
                 let offset_line = self.offset_position.get_line();
@@ -2079,10 +2081,9 @@ impl SourceMapGeneratorV3 {
             merge_identical_segments: self.merge_identical_segments,
             is_first_slice,
             initial_ancestor_mode: false,
-            started: false,
             first_start: None,
-            last_start: None,
-            max_end: None,
+            last_start: FilePosition::default(),
+            max_end: FilePosition::default(),
             start_adj_pos: (0, 0),
             max_used_end_line: 0,
             cur_line: 0,
@@ -2095,7 +2096,7 @@ impl SourceMapGeneratorV3 {
             last_emitted_source_out: UNMAPPED,
             segments: Vec::with_capacity(estimated_mappings),
             prev_emitted_line: -1,
-            prev_emitted_origin: None,
+            prev_emitted_origin: (UNMAPPED, 0, 0, 0),
             last_mapped: None,
             last_named: None,
         }
@@ -2118,7 +2119,7 @@ impl SourceMapGeneratorV3 {
         // Validate inter-slice ordering and non-overlap before encoding.
         for pair in non_empty.windows(2) {
             let (prev, cur) = (&pair[0], &pair[1]);
-            let prev_last = prev.last_start.unwrap();
+            let prev_last = prev.last_start;
             let cur_first = cur.first_start.unwrap();
             let (pl, pc) = (prev_last.get_line(), prev_last.get_column());
             let (nl, nc) = (cur_first.get_line(), cur_first.get_column());
@@ -2131,7 +2132,7 @@ impl SourceMapGeneratorV3 {
                     return None;
                 }
             } else {
-                let prev_end = prev.max_end.unwrap();
+                let prev_end = prev.max_end;
                 let (el, ec) = (prev_end.get_line(), prev_end.get_column());
                 if el > nl || (el == nl && ec > nc) || prev.end_adj_pos > cur.start_adj_pos {
                     return None;
@@ -2289,11 +2290,16 @@ impl SourceMapGeneratorV3 {
                             n_remap: &[i32]|
          -> Vec<String> {
             const BLOCK: usize = 65_536;
+            // Rust-only (performance divergence): copy many VLQ segments at a time.
+            // A comma and up to five 32-bit values fit in 36 bytes (7 digits each).
+            const BATCH: usize = 128;
+            const MAX_SEGMENT: usize = 1 + 5 * 7;
             let mut blocks: Vec<String> = Vec::new();
-            let mut buf: Vec<u8> = Vec::with_capacity(BLOCK + 128);
+            let mut buf: Vec<u8> = Vec::with_capacity(BLOCK + BATCH + MAX_SEGMENT);
             let flush = |blocks: &mut Vec<String>, buf: &mut Vec<u8>| {
                 if !buf.is_empty() {
-                    let owned = std::mem::replace(buf, Vec::with_capacity(BLOCK + 128));
+                    let owned =
+                        std::mem::replace(buf, Vec::with_capacity(BLOCK + BATCH + MAX_SEGMENT));
                     blocks.push(String::from_utf8(owned).expect("VLQ output is ASCII"));
                 }
             };
@@ -2315,6 +2321,8 @@ impl SourceMapGeneratorV3 {
                 st.prev_line = gl;
                 st.prev_col = gc;
             }
+            let mut seg_buf = [0u8; BATCH + MAX_SEGMENT];
+            let mut seg_len = 0usize;
             for seg in &slice.segments[usize::from(plan.skip_first)..] {
                 if seg.line >= max_line {
                     assert!(
@@ -2323,8 +2331,13 @@ impl SourceMapGeneratorV3 {
                     );
                     continue;
                 }
-                let mut seg_buf = [0u8; 40];
-                let mut seg_len = 0usize;
+                if seg_len >= BATCH || st.prev_line != seg.line {
+                    buf.extend_from_slice(&seg_buf[..seg_len]);
+                    seg_len = 0;
+                    if buf.len() >= BLOCK {
+                        flush(&mut blocks, &mut buf);
+                    }
+                }
                 if st.prev_line != seg.line {
                     let semis = (seg.line - st.emitted_semicolons) as usize;
                     if semis > 0 {
@@ -2333,8 +2346,8 @@ impl SourceMapGeneratorV3 {
                     st.emitted_semicolons = seg.line;
                     st.prev_col = 0;
                 } else {
-                    seg_buf[0] = b',';
-                    seg_len = 1;
+                    seg_buf[seg_len] = b',';
+                    seg_len += 1;
                 }
                 Base64VLQ::encode_into_slice(
                     &mut seg_buf,
@@ -2372,12 +2385,9 @@ impl SourceMapGeneratorV3 {
                         st.prev_name_id = name_id;
                     }
                 }
-                buf.extend_from_slice(&seg_buf[..seg_len]);
                 st.prev_line = seg.line;
-                if buf.len() >= BLOCK {
-                    flush(&mut blocks, &mut buf);
-                }
             }
+            buf.extend_from_slice(&seg_buf[..seg_len]);
             drop(slice);
             if plan.is_last {
                 let trailing_semis =
@@ -2445,14 +2455,14 @@ impl SourceMapGeneratorV3 {
         for mut slice_blocks in encoded_slices {
             prefix_blocks.append(&mut slice_blocks);
         }
-        let sources_content = global_sources
-            .iter()
-            .map(|src| {
-                self.source_file_content_map
-                    .get(src)
-                    .and_then(|entry| entry.clone())
-            })
-            .collect();
+        let sources_content = if self.source_file_content_map.is_empty() {
+            Vec::new()
+        } else {
+            global_sources
+                .iter()
+                .map(|src| self.source_file_content_map.get(src).cloned().flatten())
+                .collect()
+        };
         let tail = ParallelV3Tail {
             emitted_sources: global_sources,
             emitted_names: global_names,
@@ -2468,6 +2478,38 @@ impl SourceMapGeneratorV3 {
 mod fast_path_tests {
     use super::*;
     use closure_rhino::rhino_string_pool::RhinoStringPool;
+
+    #[test]
+    fn staged_vlq_matches_serial_across_lines_slices_and_blocks() {
+        let mut serial = SourceMapGeneratorV3::new();
+        let parallel = SourceMapGeneratorV3::new();
+        let file = JsString::from("src.js");
+        let name = RhinoStringPool::add_or_get("value");
+        let mut slices = Vec::new();
+        for slice in 0..2 {
+            let mut builder = parallel.new_slice_builder(slice == 0, 16_000);
+            for i in 0..16_000 {
+                // Lines with a gap, exact repeats to merge, and deltas requiring seven digits.
+                let line = slice * 200 + i / 200 * 2;
+                let column = i % 200 * 3;
+                let start = FilePosition::new(line, column);
+                let end = FilePosition::new(line, column + 3);
+                let col = if i % 4 < 2 { i32::MAX } else { 0 };
+                let original = FilePosition::new(i / 4, col);
+                let symbol = (i % 6 < 4).then_some(&name);
+                serial.add_mapping_ref(Some(&file), symbol, original, start, end);
+                builder.add_mapping_ref(Some(&file), symbol, original, start, end);
+            }
+            slices.push(builder.finish());
+        }
+        let mut expected = String::new();
+        serial.write_to(&mut expected, None).unwrap();
+        let (blocks, tail) = parallel.assemble_parallel(None, slices, 2).unwrap();
+        let mut actual = blocks.concat();
+        tail.write_to(&mut actual).unwrap();
+        assert!(expected.len() > 2 * 65_536);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn mapping_names_dedups_interned_and_shared_in_any_order() {

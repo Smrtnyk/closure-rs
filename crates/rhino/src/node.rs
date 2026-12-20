@@ -430,12 +430,97 @@ pub(crate) fn try_inline_number(x: f64) -> Option<u16> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubtreeCacheMode {
+    On,
+    Off,
+    Verify,
+}
+
+/// Rust-only (performance divergence): collect these token groups while sizing a subtree.
+/// A missing bit proves the traversal can skip the subtree. Before sizing, on invalidation,
+/// and in the legacy counter, all groups are possible. Leaves never need a cached value.
+#[derive(Debug, Clone, Copy)]
+pub struct SubtreeTokens(u8);
+
+impl Default for SubtreeTokens {
+    fn default() -> Self {
+        Self(u8::MAX)
+    }
+}
+
+impl SubtreeTokens {
+    const FUNCTION_OR_CLASS: u8 = 1;
+    const DECLARATION: u8 = 2;
+    const ASSIGNMENT: u8 = 4;
+    const ACCESSOR: u8 = 8;
+    const CALL: u8 = 16;
+    const CHANGE_SCOPE: u8 = 32;
+    const GROUPS: [u8; Token::PLACEHOLDER3 as usize + 1] = {
+        let mut groups = [0; Token::PLACEHOLDER3 as usize + 1];
+        groups[Token::FUNCTION as usize] = Self::FUNCTION_OR_CLASS | Self::CHANGE_SCOPE;
+        groups[Token::SCRIPT as usize] = Self::CHANGE_SCOPE;
+        groups[Token::CALL as usize] = Self::CALL;
+        groups[Token::OPTCHAIN_CALL as usize] = Self::CALL;
+        groups[Token::CLASS as usize] = Self::FUNCTION_OR_CLASS;
+        groups[Token::VAR as usize] = Self::DECLARATION;
+        groups[Token::LET as usize] = Self::DECLARATION;
+        groups[Token::CONST as usize] = Self::DECLARATION;
+        groups[Token::CATCH as usize] = Self::DECLARATION;
+        groups[Token::IMPORT as usize] = Self::DECLARATION;
+        let mut i = Token::ASSIGN as usize;
+        while i <= Token::ASSIGN_COALESCE as usize {
+            groups[i] = Self::ASSIGNMENT;
+            i += 1;
+        }
+        groups[Token::INC as usize] = Self::ASSIGNMENT;
+        groups[Token::DEC as usize] = Self::ASSIGNMENT;
+        // Object.defineProperty, Object.defineProperties and Object.create can only
+        // supply accessors via an object literal descriptor. Most calls have none.
+        groups[Token::OBJECTLIT as usize] = Self::ACCESSOR;
+        groups[Token::GETTER_DEF as usize] = Self::ACCESSOR;
+        groups[Token::SETTER_DEF as usize] = Self::ACCESSOR;
+        groups
+    };
+
+    #[inline]
+    fn of(token: Token) -> u8 {
+        Self::GROUPS[token as usize]
+    }
+    #[inline]
+    pub fn may_have_function_or_class(self) -> bool {
+        self.0 & Self::FUNCTION_OR_CLASS != 0
+    }
+    #[inline]
+    pub fn may_have_change_scope(self) -> bool {
+        self.0 & Self::CHANGE_SCOPE != 0
+    }
+    #[inline]
+    pub fn may_have_declaration(self) -> bool {
+        self.0 & Self::DECLARATION != 0
+    }
+    #[inline]
+    pub fn may_have_assignment(self) -> bool {
+        self.0 & Self::ASSIGNMENT != 0
+    }
+    #[inline]
+    pub fn may_have_call(self) -> bool {
+        self.0 & Self::CALL != 0
+    }
+    #[inline]
+    pub fn may_have_accessors(self) -> bool {
+        self.0 & Self::ACCESSOR != 0
+    }
+}
+
 /// Rust-only (performance divergence): the tree links and token of a node, the fields every
 /// traversal reads. They live in their own dense array (`Ast::links`), apart from the rest of the
 /// node, so that walking the tree touches 20 bytes per node instead of the whole node.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct NodeLinks {
     token: Token,
+    #[serde(skip)]
+    subtree_tokens: SubtreeTokens,
     /// Low 13 bits: cached subtree size (0 = uncounted, `SUBTREE_SIZE_MASK` = large subtree), OR
     /// for `NodeKindTag::InlineNumber` (leaf nodes only) the exact integer value `0..=8191`.
     /// High 3 bits: `NodeKindTag`.
@@ -472,7 +557,8 @@ impl NodeLinks {
         self.subtree_size_and_kind & NodeKindTag::SUBTREE_SIZE_MASK
     }
     #[inline]
-    fn set_subtree_size(&mut self, size: u16) {
+    fn set_subtree_size(&mut self, size: u16, tokens: u8) {
+        self.subtree_tokens = SubtreeTokens(tokens);
         debug_assert!(self.kind_tag() != NodeKindTag::InlineNumber);
         self.subtree_size_and_kind = (self.subtree_size_and_kind & !NodeKindTag::SUBTREE_SIZE_MASK)
             | (size & NodeKindTag::SUBTREE_SIZE_MASK);
@@ -675,6 +761,7 @@ pub(crate) fn split_inline_from_list(
     }
     if !any_hoistable {
         let (list_mask, jsdoc, _) = prop_list_summary(head.as_ref());
+        let jsdoc = jsdoc.cloned();
         let mask = list_mask
             | if list_mask & INLINE_PROPS_MASK != 0 {
                 PROP_MASK_SPILLED_INLINE
@@ -726,6 +813,7 @@ pub(crate) fn split_inline_from_list(
         }
     }
     let (list_mask, jsdoc, _) = prop_list_summary(remaining.as_ref());
+    let jsdoc = jsdoc.cloned();
     let mask = list_mask
         | inline_mask
         | if list_mask & INLINE_PROPS_MASK != 0 {
@@ -743,10 +831,10 @@ pub(crate) fn split_inline_from_list(
     )
 }
 
-/// Rust-only: the `Ast::prop_masks` and `Ast::jsdocs` entries of a property list: the mask of
-/// its property types and the value of its first JSDOC_INFO item (the one `lookupProperty`
-/// finds).
-fn prop_list_summary(head: Option<&Arc<PropListItem>>) -> (u64, Option<Arc<JSDocInfo>>, bool) {
+/// Rust-only: compute the property mask and find the value of the first
+/// JSDOC_INFO item (the one lookupProperty finds).
+/// The third result marks property lists that need remapping after preparse.
+fn prop_list_summary(head: Option<&Arc<PropListItem>>) -> (u64, Option<&Arc<JSDocInfo>>, bool) {
     let mut mask = 0u64;
     let mut jsdoc = None;
     let mut refers_to_nodes = false;
@@ -760,7 +848,7 @@ fn prop_list_summary(head: Option<&Arc<PropListItem>>) -> (u64, Option<Arc<JSDoc
         }
         if item.prop_type == Prop::JSDOC_INFO as u8 && mask & (1u64 << item.prop_type) == 0 {
             jsdoc = Some(match &item.value {
-                PropValue::Object(ObjectProp::JSDocInfo(info)) => info.clone(),
+                PropValue::Object(ObjectProp::JSDocInfo(info)) => info,
                 PropValue::Object(_) => panic!("ClassCastException"),
                 PropValue::Int(_) => panic!("UnsupportedOperationException"),
             });
@@ -1156,10 +1244,6 @@ pub struct Ast {
     /// `Ast::props[i] == None` for ~95% of nodes and avoids millions of `Arc` refcount operations.
     source_files: Vec<u16>,
     source_file_table: Vec<Arc<dyn StaticSourceFile>>,
-    /// Rust-only (performance divergence): sparse mirror of each node's `Prop::JSDOC_INFO` item,
-    /// gated by `prop_masks[slot] & (1 << Prop::JSDOC_INFO as u8) != 0`. Replaces an 8B/node
-    /// dense column (>98% `None` on user JS) while keeping `get_jsdoc_info_ref` O(1).
-    jsdocs: crate::fast_hash::LookupMap<NodeId, Arc<JSDocInfo>>,
     links: Vec<NodeLinks>,
     /// Enabled on the first subtree size query so earlier child edits skip invalidation.
     tracking_subtree_sizes: bool,
@@ -1257,7 +1341,11 @@ impl Ast {
     /// `into`.
     pub fn take_changed_flag_nodes(&mut self, into: &mut Vec<NodeId>) {
         if !self.changed_flag_nodes.is_empty() {
-            into.append(&mut self.changed_flag_nodes);
+            if into.is_empty() {
+                std::mem::swap(into, &mut self.changed_flag_nodes);
+            } else {
+                into.append(&mut self.changed_flag_nodes);
+            }
         }
     }
 
@@ -1467,7 +1555,13 @@ impl Ast {
     pub fn take_changed_nodes(&mut self, into: &mut Vec<NodeId>) {
         if !self.changed_nodes.is_empty() {
             self.change_log_drain = self.change_log_drain.checked_add(1).unwrap();
-            into.append(&mut self.changed_nodes);
+            // Rust-only (performance divergence): let the scope cache exchange
+            // its empty scratch buffer for the log instead of copying each ID.
+            if into.is_empty() {
+                std::mem::swap(into, &mut self.changed_nodes);
+            } else {
+                into.append(&mut self.changed_nodes);
+            }
         }
     }
 
@@ -1560,10 +1654,7 @@ impl Ast {
         };
         self.prop_masks[slot] = keep_inline | list_mask | spilled;
         if let Some(info) = jsdoc {
-            self.presence.note_jsdoc(&info);
-            self.jsdocs.insert(n, info);
-        } else if old & (1u64 << Prop::JSDOC_INFO as u8) != 0 {
-            self.jsdocs.remove(&n);
+            self.presence.note_jsdoc(info);
         }
         self.props[slot] = head;
     }
@@ -1577,7 +1668,6 @@ impl Ast {
                 self.preparse_node_prop_slots.push(slot_u32);
             }
         }
-        let old = self.prop_masks[slot];
         if slot < self.change_times.len() {
             self.change_times[slot] = 0;
         }
@@ -1592,10 +1682,7 @@ impl Ast {
         };
         self.prop_masks[slot] = list_mask | spilled;
         if let Some(info) = jsdoc {
-            self.presence.note_jsdoc(&info);
-            self.jsdocs.insert(n, info);
-        } else if old & (1u64 << Prop::JSDOC_INFO as u8) != 0 {
-            self.jsdocs.remove(&n);
+            self.presence.note_jsdoc(info);
         }
         self.props[slot] = head;
     }
@@ -1645,9 +1732,6 @@ impl Ast {
         let slot = n.arena_index();
         let old = self.prop_masks[slot];
         self.prop_masks[slot] = old & (INLINE_PROPS_MASK | PROP_MASK_CONST_BITS);
-        if old & (1u64 << Prop::JSDOC_INFO as u8) != 0 {
-            self.jsdocs.remove(&n);
-        }
         self.props[slot].take()
     }
     #[inline]
@@ -1794,27 +1878,23 @@ impl Ast {
     /// Count exactly the nodes reachable from this root. The optimizer compares the
     /// result over several rounds that leave most of the tree intact.
     pub fn cached_subtree_size(&mut self, root: NodeId) -> i32 {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Mode {
-            On,
-            Off,
-            Verify,
-        }
-        fn cache_mode() -> Mode {
-            static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-            *MODE.get_or_init(|| {
-                match std::env::var("CLOSURE_RS_LARGE_SUBTREE_CACHE")
-                    .ok()
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    .as_deref()
-                {
-                    Some("off" | "0" | "false") => Mode::Off,
-                    Some("verify") => Mode::Verify,
-                    _ => Mode::On,
-                }
-            })
-        }
+        static MODE: std::sync::OnceLock<SubtreeCacheMode> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| {
+            match std::env::var("CLOSURE_RS_LARGE_SUBTREE_CACHE")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("off" | "0" | "false") => SubtreeCacheMode::Off,
+                Some("verify") => SubtreeCacheMode::Verify,
+                _ => SubtreeCacheMode::On,
+            }
+        });
+        self.cached_subtree_size_in_mode(root, mode)
+    }
+
+    fn cached_subtree_size_in_mode(&mut self, root: NodeId, mode: SubtreeCacheMode) -> i32 {
         fn parallel_threads(work_items: usize) -> usize {
             static ENABLED_CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let cpus = *ENABLED_CPUS.get_or_init(|| {
@@ -1855,32 +1935,41 @@ impl Ast {
             } else {
                 NodeKindTag::SUBTREE_SIZE_MASK
             };
-            links[index].set_subtree_size(clamped);
+            links[index].set_subtree_size(clamped, u8::MAX);
             total
         }
         fn count_uncapped(
             links: &mut [NodeLinks],
             large: &mut crate::fast_hash::LookupMap<NodeId, u32>,
             node: NodeId,
-        ) -> u32 {
+        ) -> (u32, u8) {
             let index = node.arena_index();
             let Some(first) = links[index].first else {
-                return 1;
+                return (1, SubtreeTokens::of(links[index].token));
             };
             let cached = links[index].subtree_size();
             if cached != 0 {
                 if cached != NodeKindTag::SUBTREE_SIZE_MASK {
-                    return u32::from(cached);
+                    return (u32::from(cached), links[index].subtree_tokens.0);
                 }
                 if let Some(&exact) = large.get(&node) {
-                    return exact;
+                    return (exact, links[index].subtree_tokens.0);
                 }
             }
             let mut total = 1u32;
+            let mut tokens = SubtreeTokens::of(links[index].token);
             let mut child = Some(first);
             while let Some(c) = child {
-                total = total.wrapping_add(count_uncapped(links, large, c));
-                child = links[c.arena_index()].next;
+                let link = &links[c.arena_index()];
+                child = link.next;
+                if link.first.is_none() {
+                    total = total.wrapping_add(1);
+                    tokens |= SubtreeTokens::of(link.token);
+                } else {
+                    let (count, groups) = count_uncapped(links, large, c);
+                    total = total.wrapping_add(count);
+                    tokens |= groups;
+                }
             }
             let clamped = if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
                 total as u16
@@ -1888,14 +1977,33 @@ impl Ast {
                 large.insert(node, total);
                 NodeKindTag::SUBTREE_SIZE_MASK
             };
-            links[index].set_subtree_size(clamped);
-            total
+            links[index].set_subtree_size(clamped, tokens);
+            (total, tokens)
+        }
+        // Rust-only (performance divergence): keep the current frame in local variables.
+        // Only suspended parents need stack space, reused across scripts by each worker.
+        struct SizeFrame {
+            node: NodeId,
+            next_child: Option<NodeId>,
+            total: u32,
+            tokens: u8,
+        }
+        impl SizeFrame {
+            fn new(node: NodeId, first: NodeId, token: Token) -> Self {
+                Self {
+                    node,
+                    next_child: Some(first),
+                    total: 1,
+                    tokens: SubtreeTokens::of(token),
+                }
+            }
         }
         fn count_script_readonly(
             links: &[NodeLinks],
             existing_large: &crate::fast_hash::LookupMap<NodeId, u32>,
             script: NodeId,
-            small_out: &mut Vec<(u32, u16)>,
+            stack: &mut Vec<SizeFrame>,
+            small_out: &mut Vec<(u32, u16, u8)>,
             large_out: &mut Vec<(NodeId, u32)>,
         ) -> u32 {
             let idx = script.arena_index();
@@ -1911,41 +2019,51 @@ impl Ast {
                     return exact;
                 }
             }
-            let mut stack: Vec<(NodeId, Option<NodeId>, u32)> = Vec::new();
-            stack.push((script, Some(first), 1));
+            debug_assert!(stack.is_empty());
+            let mut top = SizeFrame::new(script, first, links[idx].token);
             loop {
-                let top = stack.last_mut().unwrap();
-                if let Some(child) = top.1 {
+                if let Some(child) = top.next_child {
                     let c_idx = child.arena_index();
                     let c_link = &links[c_idx];
-                    top.1 = c_link.next;
+                    top.next_child = c_link.next;
                     let Some(c_first) = c_link.first else {
-                        top.2 = top.2.wrapping_add(1);
+                        top.total = top.total.wrapping_add(1);
+                        top.tokens |= SubtreeTokens::of(c_link.token);
                         continue;
                     };
                     let c_cached = c_link.subtree_size();
                     if c_cached != 0 {
                         if c_cached != NodeKindTag::SUBTREE_SIZE_MASK {
-                            top.2 = top.2.wrapping_add(u32::from(c_cached));
+                            top.total = top.total.wrapping_add(u32::from(c_cached));
+                            top.tokens |= c_link.subtree_tokens.0;
                             continue;
                         }
                         if let Some(&exact) = existing_large.get(&child) {
-                            top.2 = top.2.wrapping_add(exact);
+                            top.total = top.total.wrapping_add(exact);
+                            top.tokens |= c_link.subtree_tokens.0;
                             continue;
                         }
                     }
-                    stack.push((child, Some(c_first), 1));
+                    stack.push(top);
+                    top = SizeFrame::new(child, c_first, c_link.token);
                 } else {
-                    let (node, _, total) = stack.pop().unwrap();
+                    let SizeFrame {
+                        node,
+                        total,
+                        tokens,
+                        ..
+                    } = top;
                     let clamped = if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
                         total as u16
                     } else {
                         large_out.push((node, total));
                         NodeKindTag::SUBTREE_SIZE_MASK
                     };
-                    small_out.push((node.arena_index() as u32, clamped));
-                    if let Some(parent) = stack.last_mut() {
-                        parent.2 = parent.2.wrapping_add(total);
+                    small_out.push((node.arena_index() as u32, clamped, tokens));
+                    if let Some(parent) = stack.pop() {
+                        top = parent;
+                        top.total = top.total.wrapping_add(total);
+                        top.tokens |= tokens;
                     } else {
                         return total;
                     }
@@ -1956,7 +2074,7 @@ impl Ast {
             links: &[NodeLinks],
             large: &crate::fast_hash::LookupMap<NodeId, u32>,
             node: NodeId,
-        ) -> u32 {
+        ) -> (u32, u8) {
             let index = node.arena_index();
             if links[index].kind_tag() == NodeKindTag::InlineNumber {
                 assert!(
@@ -1967,7 +2085,7 @@ impl Ast {
                     !large.contains_key(&node),
                     "inline number node {node:?} present in large_subtree_sizes"
                 );
-                return 1;
+                return (1, SubtreeTokens::of(links[index].token));
             }
             let cached = links[index].subtree_size();
             let Some(first) = links[index].first else {
@@ -1979,12 +2097,15 @@ impl Ast {
                     !large.contains_key(&node),
                     "leaf node {node:?} present in large_subtree_sizes"
                 );
-                return 1;
+                return (1, SubtreeTokens::of(links[index].token));
             };
             let mut total = 1u32;
+            let mut tokens = SubtreeTokens::of(links[index].token);
             let mut child = Some(first);
             while let Some(c) = child {
-                total = total.wrapping_add(verify_subtree_sizes(links, large, c));
+                let (count, groups) = verify_subtree_sizes(links, large, c);
+                total = total.wrapping_add(count);
+                tokens |= groups;
                 child = links[c.arena_index()].next;
             }
             if total < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
@@ -2009,12 +2130,15 @@ impl Ast {
                     "large_subtree_sizes mismatch at {node:?}"
                 );
             }
-            total
+            assert_eq!(
+                links[index].subtree_tokens.0, tokens,
+                "subtree token mismatch at {node:?}"
+            );
+            (total, tokens)
         }
 
         self.tracking_subtree_sizes = true;
-        let mode = cache_mode();
-        if mode == Mode::Off {
+        if mode == SubtreeCacheMode::Off {
             return count_legacy(&mut self.links, root) as i32;
         }
         let root_idx = root.arena_index();
@@ -2069,12 +2193,13 @@ impl Ast {
                         let large_ref = &self.large_subtree_sizes;
                         let scripts_ref: &[NodeId] = &uncached_children;
                         let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                        type ScriptSizeBatch = (Vec<(u32, u16)>, Vec<(NodeId, u32)>);
+                        type ScriptSizeBatch = (Vec<(u32, u16, u8)>, Vec<(NodeId, u32)>);
                         let results: Vec<ScriptSizeBatch> = std::thread::scope(|scope| {
                             let mut handles = Vec::with_capacity(threads);
                             for _ in 0..threads {
                                 let next_idx = &next_idx;
                                 handles.push(scope.spawn(move || {
+                                    let mut stack = Vec::new();
                                     let mut small_out = Vec::new();
                                     let mut large_out = Vec::new();
                                     loop {
@@ -2087,6 +2212,7 @@ impl Ast {
                                             links_ref,
                                             large_ref,
                                             scripts_ref[i],
+                                            &mut stack,
                                             &mut small_out,
                                             &mut large_out,
                                         );
@@ -2097,8 +2223,8 @@ impl Ast {
                             handles.into_iter().map(|h| h.join().unwrap()).collect()
                         });
                         for (small_out, large_out) in results {
-                            for (idx, clamped) in small_out {
-                                self.links[idx as usize].set_subtree_size(clamped);
+                            for (idx, clamped, tokens) in small_out {
+                                self.links[idx as usize].set_subtree_size(clamped, tokens);
                             }
                             if !large_out.is_empty() {
                                 self.large_subtree_sizes.reserve(large_out.len());
@@ -2108,10 +2234,12 @@ impl Ast {
                             }
                         }
                         let mut sum = 1u32;
+                        let mut tokens = SubtreeTokens::of(root_link.token);
                         for c in all_children {
-                            let c_val =
+                            let (c_val, groups) =
                                 count_uncapped(&mut self.links, &mut self.large_subtree_sizes, c);
                             sum = sum.wrapping_add(c_val);
+                            tokens |= groups;
                         }
                         let clamped = if sum < u32::from(NodeKindTag::SUBTREE_SIZE_MASK) {
                             sum as u16
@@ -2119,7 +2247,7 @@ impl Ast {
                             self.large_subtree_sizes.insert(root, sum);
                             NodeKindTag::SUBTREE_SIZE_MASK
                         };
-                        self.links[root_idx].set_subtree_size(clamped);
+                        self.links[root_idx].set_subtree_size(clamped, tokens);
                         parallel_total = sum;
                         did_parallel = true;
                     }
@@ -2127,12 +2255,12 @@ impl Ast {
                 if did_parallel {
                     parallel_total
                 } else {
-                    count_uncapped(&mut self.links, &mut self.large_subtree_sizes, root)
+                    count_uncapped(&mut self.links, &mut self.large_subtree_sizes, root).0
                 }
             }
         };
-        if mode == Mode::Verify {
-            let expected = verify_subtree_sizes(&self.links, &self.large_subtree_sizes, root);
+        if mode == SubtreeCacheMode::Verify {
+            let (expected, _) = verify_subtree_sizes(&self.links, &self.large_subtree_sizes, root);
             assert_eq!(total, expected, "cached_subtree_size verify mismatch");
         }
         total as i32
@@ -2157,7 +2285,7 @@ impl Ast {
                     if prev == NodeKindTag::SUBTREE_SIZE_MASK {
                         self.large_subtree_sizes.remove(&node);
                     }
-                    link.set_subtree_size(0);
+                    link.set_subtree_size(0, u8::MAX);
                 }
             }
             let mut current = link.parent;
@@ -2174,7 +2302,7 @@ impl Ast {
                 if prev == NodeKindTag::SUBTREE_SIZE_MASK {
                     self.large_subtree_sizes.remove(&n);
                 }
-                link.set_subtree_size(0);
+                link.set_subtree_size(0, u8::MAX);
                 current = link.parent;
             }
         }
@@ -2294,7 +2422,7 @@ impl Ast {
         for (idx, &pm) in self.prop_masks.iter().enumerate() {
             if pm & jsdoc_bit != 0 {
                 let n = NodeId(NonZeroU32::new(idx as u32 + 1).unwrap());
-                if let Some(info) = self.jsdocs.get(&n)
+                if let Some(info) = n.get_jsdoc_info_ref(self)
                     && info.property_bits() & mask != 0
                 {
                     out.push(n);
@@ -2444,7 +2572,6 @@ impl Ast {
             side_effect_flags,
             source_files,
             source_file_table,
-            jsdocs,
             preparse_bound_first_use,
             mut preparse_node_prop_slots,
             ..
@@ -2490,6 +2617,7 @@ impl Ast {
             let base = map.base;
             let shift = |n: NodeId| NodeId(NonZeroU32::new(base + n.0.get()).unwrap());
             self.links.extend(links.into_iter().map(|link| NodeLinks {
+                subtree_tokens: Default::default(),
                 subtree_size_and_kind: if link.kind_tag() == NodeKindTag::InlineNumber {
                     link.subtree_size_and_kind
                 } else {
@@ -2558,6 +2686,7 @@ impl Ast {
                     overflow_sf_slots.push((i, usize::from(sf_id) - 1));
                 }
                 self.links.push(NodeLinks {
+                    subtree_tokens: Default::default(),
                     subtree_size_and_kind: if link.kind_tag() == NodeKindTag::InlineNumber {
                         link.subtree_size_and_kind
                     } else {
@@ -2598,12 +2727,6 @@ impl Ast {
                 let chained = Self::chain_prop_tail(head.as_ref(), tail);
                 self.set_prop_list_preserving_inline(dst, Some(chained));
             }
-        }
-        if !jsdocs.is_empty() {
-            self.jsdocs.reserve(jsdocs.len());
-            jsdocs.drain_into(|local_node, doc| {
-                self.jsdocs.insert(map.map(local_node), doc);
-            });
         }
         if !other_kinds.is_empty() {
             self.other_kinds.reserve(other_kinds.len());
@@ -2689,6 +2812,7 @@ impl Ast {
             self.prop_masks.push(0);
             self.source_files.push(0);
             self.links.push(NodeLinks {
+                subtree_tokens: Default::default(),
                 subtree_size_and_kind: 0,
                 token: link.token,
                 parent: link.parent.map(|n| map.map(n)),
@@ -2716,6 +2840,7 @@ impl Ast {
         );
         self.presence.note_token(token);
         self.links.push(NodeLinks {
+            subtree_tokens: Default::default(),
             subtree_size_and_kind: 0,
             token,
             parent: None,
@@ -3024,9 +3149,17 @@ impl NodeId {
     pub fn token_if_present(self, ast: &Ast) -> Option<Token> {
         ast.links.get(self.arena_index()).map(|links| links.token)
     }
+    #[inline]
+    pub fn subtree_tokens(self, ast: &Ast) -> SubtreeTokens {
+        ast[L(self)].subtree_tokens
+    }
     // port: Node#setToken
     pub fn set_token(self, ast: &mut Ast, token: Token) {
         ast.presence.note_token(token);
+        // The size is unchanged, but cached groups include the old token.
+        if SubtreeTokens::of(ast[L(self)].token) != SubtreeTokens::of(token) {
+            ast.invalidate_subtree_size(self);
+        }
         ast[L(self)].token = token;
         for index in ast.token_candidates.iter_mut().flatten() {
             index.note_token(self, token);
@@ -3471,11 +3604,6 @@ impl NodeId {
                     ast.preparse_node_prop_slots.push(slot_u32);
                 }
             }
-            if src_mask & (1u64 << Prop::JSDOC_INFO as u8) != 0
-                && let Some(doc) = ast.jsdocs.get(&other).cloned()
-            {
-                ast.jsdocs.insert(self, doc);
-            }
             ast.props[dst] = Some(head);
         }
         if src_mask & (1u64 << Prop::CHANGE_TIME as u8) != 0 {
@@ -3492,7 +3620,8 @@ impl NodeId {
         self
     }
     // port: Node#validateProperties
-    pub fn validate_properties(self, ast: &Ast, mut consumer: impl FnMut(String)) {
+    #[inline]
+    pub fn validate_properties(self, ast: &Ast, consumer: impl FnMut(String)) {
         const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
             | (1u64 << Prop::ARROW_FN as u8)
             | (1u64 << Prop::ASYNC_FN as u8)
@@ -3504,13 +3633,18 @@ impl NodeId {
             | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
             | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
         let present = ast.prop_masks[self.arena_index()] & PROP_BITS_MASK;
-        if present == 0 {
-            return;
+        // Rust-only (performance divergence): inline only the common empty
+        // check. A ROOT must still reject any property, including unvalidated ones.
+        let bits = present & VALIDATED_MASK;
+        if bits != 0 || (present != 0 && self.is_root(ast)) {
+            self.validate_property_bits(ast, bits, consumer);
         }
-        if ast[L(self)].token == Token::ROOT {
+    }
+
+    fn validate_property_bits(self, ast: &Ast, mut bits: u64, mut consumer: impl FnMut(String)) {
+        if self.is_root(ast) {
             consumer("ROOT has properties".into());
         }
-        let mut bits = present & VALIDATED_MASK;
         while bits != 0 {
             let prop_type = bits.trailing_zeros() as u8;
             bits &= bits - 1;
@@ -5951,11 +6085,6 @@ impl NodeId {
         ast.props[dst_slot] = ast.props[src_slot].clone();
         ast.prop_masks[dst_slot] = src_mask;
         ast.source_files[dst_slot] = ast.source_files[src_slot];
-        if src_mask & (1u64 << Prop::JSDOC_INFO as u8) != 0
-            && let Some(doc) = ast.jsdocs.get(&source).cloned()
-        {
-            ast.jsdocs.insert(dest, doc);
-        }
         if src_mask & (1u64 << Prop::CHANGE_TIME as u8) != 0 {
             let ct = ast.change_times.get(src_slot).copied().unwrap_or(0);
             ast.set_inline_change_time(dst_slot, ct);
@@ -6173,12 +6302,17 @@ impl NodeId {
     /// Rust-only: `get_jsdoc_info` by reference (no reference-count traffic).
     #[inline]
     pub fn get_jsdoc_info_ref(self, ast: &Ast) -> Option<&Arc<JSDocInfo>> {
-        // Rust-only (performance divergence): gate the sparse `Ast::jsdocs` lookup on the dense
-        // `Ast::prop_masks` presence bit (>98% false on user JS -> zero hash probes).
+        // Rust-only (performance divergence): the presence bit handles the
+        // common miss. JSDOC_INFO stays on the short property list, so no
+        // separate map or extra Arc is needed for the same object.
         if ast.prop_masks[self.0.get() as usize - 1] & (1u64 << Prop::JSDOC_INFO as u8) == 0 {
             return None;
         }
-        ast.jsdocs.get(&self)
+        match &self.lookup_list_item_ref(ast, Prop::JSDOC_INFO)?.value {
+            PropValue::Object(ObjectProp::JSDocInfo(info)) => Some(info),
+            PropValue::Object(_) => panic!("ClassCastException"),
+            PropValue::Int(_) => panic!("UnsupportedOperationException"),
+        }
     }
     // port: Node#setJSDocInfo
     pub fn set_jsdoc_info(self, ast: &mut Ast, info: Option<Arc<JSDocInfo>>) -> Self {
@@ -7271,6 +7405,64 @@ mod arena_storage_tests {
     use crate::jscomp_colors::standard_colors;
 
     #[test]
+    fn subtree_tokens_follow_changes_to_leaves_and_cached_branches() {
+        let mut ast = Ast::new();
+        let count =
+            |ast: &mut Ast, node| ast.cached_subtree_size_in_mode(node, SubtreeCacheMode::Verify);
+        let leaf = ast.new_node(Token::EMPTY);
+        let branch = ast.new_node_with_child(Token::BLOCK, leaf);
+        let root = ast.new_node_with_child(Token::ROOT, branch);
+        assert!(root.subtree_tokens(&ast).may_have_function_or_class());
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(!root.subtree_tokens(&ast).may_have_function_or_class());
+        assert!(!branch.subtree_tokens(&ast).may_have_accessors());
+
+        // set_token changes no links. The old summary must stop excluding the new token
+        // immediately, even when the changed node was an uncached leaf.
+        leaf.set_token(&mut ast, Token::FUNCTION);
+        assert!(root.subtree_tokens(&ast).may_have_function_or_class());
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(root.subtree_tokens(&ast).may_have_function_or_class());
+        assert!(root.subtree_tokens(&ast).may_have_change_scope());
+        // Both FUNCTION and CLASS can introduce bindings, but only the
+        // function starts a change scope. Scripts start one as well.
+        leaf.set_token(&mut ast, Token::CLASS);
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(root.subtree_tokens(&ast).may_have_function_or_class());
+        assert!(!root.subtree_tokens(&ast).may_have_change_scope());
+        leaf.set_token(&mut ast, Token::SCRIPT);
+        assert!(root.subtree_tokens(&ast).may_have_change_scope());
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(root.subtree_tokens(&ast).may_have_change_scope());
+        assert!(!root.subtree_tokens(&ast).may_have_function_or_class());
+        assert!(!root.subtree_tokens(&ast).may_have_assignment());
+        branch.set_token(&mut ast, Token::INC);
+        assert!(root.subtree_tokens(&ast).may_have_assignment());
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(root.subtree_tokens(&ast).may_have_assignment());
+
+        leaf.detach(&mut ast);
+        assert_eq!(count(&mut ast, root), 2);
+        assert!(!root.subtree_tokens(&ast).may_have_function_or_class());
+        let copy = branch.clone_tree(&mut ast);
+        copy.set_token(&mut ast, Token::OBJECTLIT);
+        root.add_child_to_back(&mut ast, copy);
+        assert!(root.subtree_tokens(&ast).may_have_accessors());
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(root.subtree_tokens(&ast).may_have_accessors());
+        assert!(!root.subtree_tokens(&ast).may_have_declaration());
+        assert!(!root.subtree_tokens(&ast).may_have_call());
+        copy.set_token(&mut ast, Token::CALL);
+        assert!(root.subtree_tokens(&ast).may_have_call());
+        assert_eq!(count(&mut ast, root), 3);
+        copy.set_token(&mut ast, Token::OPTCHAIN_CALL);
+        assert!(root.subtree_tokens(&ast).may_have_call());
+        copy.set_token(&mut ast, Token::NAME);
+        assert_eq!(count(&mut ast, root), 3);
+        assert!(!root.subtree_tokens(&ast).may_have_call());
+    }
+
+    #[test]
     fn subtree_sizes_follow_edits_to_both_trees() {
         let mut ast = Ast::new();
         let first = ast.new_node(Token::EMPTY);
@@ -7337,6 +7529,8 @@ mod arena_storage_tests {
     #[test]
     fn large_subtree_cache_and_parallel_cold_sizing_stay_exact() {
         let mut ast = Ast::new();
+        let count =
+            |ast: &mut Ast, node| ast.cached_subtree_size_in_mode(node, SubtreeCacheMode::Verify);
         let root = ast.new_node(Token::ROOT);
         let mut scripts = Vec::new();
         let mut empty_blocks = Vec::new();
@@ -7349,20 +7543,29 @@ mod arena_storage_tests {
                 let leaf = ast.new_node(Token::EMPTY);
                 block.add_child_to_back(&mut ast, leaf);
             }
+            if s == 3 {
+                block
+                    .get_first_child(&ast)
+                    .unwrap()
+                    .set_token(&mut ast, Token::VAR);
+            }
             let empty_leaf_block = ast.new_node(Token::BLOCK);
             script.add_child_to_back(&mut ast, empty_leaf_block);
             root.add_child_to_back(&mut ast, script);
             scripts.push(script);
             empty_blocks.push(empty_leaf_block);
-            let _ = s;
         }
         let expected_per_script = 1 + 1 + 9000 + 1;
         let expected_total = 1 + 6 * expected_per_script;
         // Cold parallel count on ROOT.
-        assert_eq!(ast.cached_subtree_size(root), expected_total);
+        assert_eq!(count(&mut ast, root), expected_total);
         assert!(ast.large_subtree_sizes.contains_key(&root));
+        assert!(root.subtree_tokens(&ast).may_have_declaration());
+        assert!(!root.subtree_tokens(&ast).may_have_assignment());
+        assert!(!scripts[2].subtree_tokens(&ast).may_have_declaration());
+        assert!(scripts[3].subtree_tokens(&ast).may_have_declaration());
         for &script in &scripts {
-            assert_eq!(ast.cached_subtree_size(script), expected_per_script);
+            assert_eq!(count(&mut ast, script), expected_per_script);
             assert!(ast.large_subtree_sizes.contains_key(&script));
         }
         // Mutating a previously-leaf child (empty_leaf_block) must still invalidate script & root!
@@ -7371,18 +7574,15 @@ mod arena_storage_tests {
         assert!(!ast.large_subtree_sizes.contains_key(&root));
         assert!(!ast.large_subtree_sizes.contains_key(&scripts[2]));
         assert!(ast.large_subtree_sizes.contains_key(&scripts[0]));
-        assert_eq!(ast.cached_subtree_size(root), expected_total + 1);
-        assert_eq!(ast.cached_subtree_size(scripts[2]), expected_per_script + 1);
+        assert_eq!(count(&mut ast, root), expected_total + 1);
+        assert_eq!(count(&mut ast, scripts[2]), expected_per_script + 1);
         // Shrinking a large subtree below 8191 evicts it from large_subtree_sizes.
         let detached = scripts[0].get_first_child(&ast).unwrap().detach(&mut ast);
         assert!(!ast.large_subtree_sizes.contains_key(&scripts[0]));
-        assert_eq!(ast.cached_subtree_size(scripts[0]), 2);
-        assert_eq!(
-            ast.cached_subtree_size(root),
-            expected_total + 1 - (1 + 9000)
-        );
+        assert_eq!(count(&mut ast, scripts[0]), 2);
+        assert_eq!(count(&mut ast, root), expected_total + 1 - (1 + 9000));
         scripts[0].add_child_to_front(&mut ast, detached);
-        assert_eq!(ast.cached_subtree_size(root), expected_total + 1);
+        assert_eq!(count(&mut ast, root), expected_total + 1);
     }
 
     #[test]

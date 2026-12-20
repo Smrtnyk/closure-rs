@@ -330,7 +330,7 @@ fn is_non_local_module_specifier_fast(
 
 /// Rust-only (performance divergence): zero-clone, zero-drop reusable per-thread spelling->slot
 /// table for `FunctionBodySites::collect_sites`. Functions with at most `INLINE_NAMES` distinct
-/// spellings scan compact cached Java hashes directly (comparing against `first_nodes[i]` in the
+/// spellings scan compact cached hash keys directly (comparing against `first_nodes[i]` in the
 /// AST only on hash match); larger functions spill into a reusable open-addressed `(hash, slot+1)`
 /// table with no `JsString` clones or atomic reference-count traffic.
 #[derive(Default)]
@@ -420,7 +420,7 @@ impl NameTable {
 
     #[inline]
     fn intern(&mut self, ast: &Ast, spelling: &JsString, node: NodeId) -> Option<u32> {
-        let hash = spelling.hash_code() as u32;
+        let hash = spelling.hash_bits_u32();
         if self.mask == 0 {
             for (i, &existing_hash) in self.inline_hashes[..self.inline_len].iter().enumerate() {
                 if existing_hash == hash
@@ -512,12 +512,12 @@ impl FunctionBodySites {
         thread_local! {
             /// Rust-only (performance divergence): the buffers the sites and spellings of a body
             /// are collected in, kept between bodies so that they do not grow by doubling for
-            /// each one; the outputs are copied out at their exact size.
-            static SCRATCH: std::cell::Cell<Option<CollectState>> =
+            /// each one. Take and return a single pointer, leaving the inline name table
+            /// in place. The outputs are copied out at their exact size.
+            static SCRATCH: std::cell::Cell<Option<Box<CollectState>>> =
                 const { std::cell::Cell::new(None) };
         }
         let mut state = SCRATCH.take().unwrap_or_default();
-        state.reset();
         let collected = Self::collect_sites::<DELEGATE>(ast, body, &mut state);
         state.reset();
         SCRATCH.set(Some(state));
@@ -1333,6 +1333,9 @@ impl FunctionReferenceCache {
         ) -> bool {
             let mut has_nested_fn = false;
             loop {
+                if !n.subtree_tokens(ast).may_have_function_or_class() {
+                    return has_nested_fn;
+                }
                 let token = n.get_token(ast);
                 if token == Token::FUNCTION {
                     if skip_externs && n.is_from_externs(ast) {
@@ -1424,6 +1427,9 @@ impl FunctionReferenceCache {
         ) -> bool {
             let mut has_nested_fn = false;
             loop {
+                if !n.subtree_tokens(ast).may_have_function_or_class() {
+                    return has_nested_fn;
+                }
                 let token = n.get_token(ast);
                 if token == Token::FUNCTION {
                     let mut fn_has_nested = false;
@@ -1506,6 +1512,9 @@ impl FunctionReferenceCache {
         ) -> Option<u16> {
             let mut max_child: Option<u16> = None;
             loop {
+                if !n.subtree_tokens(ast).may_have_function_or_class() {
+                    return max_child;
+                }
                 let token = n.get_token(ast);
                 if token == Token::FUNCTION {
                     if skip_externs && n.is_from_externs(ast) {
@@ -3301,6 +3310,32 @@ mod tests {
         let a = ast.new_string_with_token(Token::NAME, left);
         let b = ast.new_string_with_token(Token::NAME, right);
         (ast.new_node_with_children2(Token::BLOCK, a, b), b)
+    }
+
+    #[test]
+    fn colliding_spelling_keys_remain_distinct_after_spill_and_reuse() {
+        let mut ast = Ast::new();
+        // These long identifiers differ between the sampled prefix and suffix.
+        let prefix = "p".repeat(512);
+        let names: Vec<_> = (0..40)
+            .map(|i| ast.new_string_with_token(Token::NAME, format!("{prefix}{i:02}abcdefgh")))
+            .collect();
+        let mut table = NameTable::default();
+        for _ in 0..2 {
+            for (i, &node) in names.iter().enumerate() {
+                let name = node.get_string_ref(&ast);
+                assert_eq!(
+                    name.hash_bits_u32(),
+                    names[0].get_string_ref(&ast).hash_bits_u32()
+                );
+                assert_eq!(table.intern(&ast, name, node), Some(i as u32));
+            }
+            for (i, &node) in names.iter().enumerate().rev() {
+                let spelling = JsString::from_slice(node.get_string_ref(&ast).as_units());
+                assert_eq!(table.intern(&ast, &spelling, node), Some(i as u32));
+            }
+            table.clear();
+        }
     }
 
     #[test]

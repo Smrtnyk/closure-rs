@@ -274,6 +274,12 @@ impl DeadAssignmentsElimination {
             need_assign: bool,
             out: &mut Vec<(NodeId, NodeId)>,
         ) -> (bool, bool) {
+            let tokens = n.subtree_tokens(ast);
+            if !tokens.may_have_function_or_class()
+                && (!need_assign || !tokens.may_have_assignment())
+            {
+                return (false, false);
+            }
             match n.get_token(ast) {
                 Token::NUMBER
                 | Token::STRINGLIT
@@ -374,6 +380,12 @@ impl DeadAssignmentsElimination {
             out: &mut Vec<(NodeId, NodeId)>,
             functions: &mut Vec<NodeId>,
         ) -> (bool, bool) {
+            let tokens = n.subtree_tokens(ast);
+            if !tokens.may_have_function_or_class()
+                && (!need_assign || !tokens.may_have_assignment())
+            {
+                return (false, false);
+            }
             match n.get_token(ast) {
                 Token::NUMBER
                 | Token::STRINGLIT
@@ -456,6 +468,9 @@ impl DeadAssignmentsElimination {
     /// Rust-only (performance divergence): returns whether `block` contains any nested `FUNCTION`
     /// node (so the enclosing IIFE is guaranteed not to be a leaf function in DAE).
     fn block_has_nested_function(ast: &Ast, block: NodeId) -> bool {
+        if !block.subtree_tokens(ast).may_have_function_or_class() {
+            return false;
+        }
         let mut stack = Vec::new();
         let mut child = block.get_first_child(ast);
         while let Some(c) = child {

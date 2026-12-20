@@ -42,8 +42,11 @@
 //   src/com/google/javascript/rhino/Token.java.
 
 use std::fmt;
+
+// Rust-only (performance divergence): leave one byte in NodeLinks for subtree
+// token groups. The variant order used by serialized snapshots is unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u16)]
+#[repr(u8)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Token {
     RETURN,

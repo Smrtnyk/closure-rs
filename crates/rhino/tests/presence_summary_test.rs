@@ -206,3 +206,38 @@ fn verification_restores_a_summary_and_hashes_tree_contents() {
     x.set_string(&mut ast, "y");
     assert_ne!(hash(&ast, script), before);
 }
+
+// Rust-only: the presence bit must find JSDoc behind a newer list entry,
+// including after a preparse merge or a copy-on-write edit.
+#[test]
+fn jsdoc_follows_shared_property_lists() {
+    use closure_rhino::input_id::InputId;
+    use std::sync::Arc;
+
+    let mut preparse = Ast::new_for_preparse();
+    let script = IR::script(&mut preparse);
+    let mut builder = JSDocInfo::builder();
+    builder.record_export();
+    script.set_jsdoc_info(&mut preparse, builder.build());
+    script.set_input_id(&mut preparse, Some(Arc::new(InputId::new("source.js"))));
+
+    let mut ast = Ast::new();
+    IR::name(&mut ast, "earlier");
+    let script = ast.append_preparsed(preparse).map(script);
+    let copy = script.clone_node(&mut ast);
+    assert!(Arc::ptr_eq(
+        script.get_jsdoc_info_ref(&ast).unwrap(),
+        copy.get_jsdoc_info_ref(&ast).unwrap(),
+    ));
+    assert_eq!(ast.nodes_with_jsdoc_bit(Bit::EXPORT), [script, copy]);
+
+    copy.set_jsdoc_info(&mut ast, None);
+    assert!(copy.get_jsdoc_info_ref(&ast).is_none());
+    assert!(copy.get_input_id(&ast).is_some());
+    assert_eq!(ast.nodes_with_jsdoc_bit(Bit::EXPORT), [script]);
+    let mut replacement = JSDocInfo::builder();
+    replacement.record_provide_goog();
+    script.set_jsdoc_info(&mut ast, replacement.build());
+    assert_eq!(ast.nodes_with_jsdoc_bit(Bit::PROVIDE_GOOG), [script]);
+    assert!(ast.nodes_with_jsdoc_bit(Bit::EXPORT).is_empty());
+}

@@ -1349,7 +1349,7 @@ impl<'a> IRFactory<'a> {
         ParsedJsDoc {
             license: parser.get_license_text(),
             fileoverview: parser.get_file_overview_jsdoc_info(),
-            info: parser.retrieve_and_reset_parsed_jsdoc_info(),
+            info: parser.into_parsed_jsdoc_info(),
         }
     }
     // port: IRFactory#parseInlineTypeDoc

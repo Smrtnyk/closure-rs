@@ -1853,19 +1853,27 @@ impl ContextualRenamer {
                 len += 1;
             }
         }
-        let sign = usize::from(id < 0);
-        let mut out = Vec::with_capacity(base.len() + SEP.len() + sign + len);
-        out.extend_from_slice(base);
-        out.extend_from_slice(SEP);
+        // Rust-only (performance divergence): most generated names fit a
+        // small temporary buffer, and the pool copies the spelling only once.
+        let total = base.len() + SEP.len() + usize::from(id < 0) + len;
+        let mut inline = [0u16; 64];
+        let mut long;
+        let out = if total <= inline.len() {
+            &mut inline[..total]
+        } else {
+            long = vec![0u16; total];
+            &mut long[..]
+        };
+        out[..base.len()].copy_from_slice(base);
+        let suffix = &mut out[base.len()..];
+        suffix[..SEP.len()].copy_from_slice(SEP);
         if id < 0 {
-            out.push(b'-' as u16);
+            suffix[SEP.len()] = u16::from(b'-');
         }
-        for &d in digits[..len].iter().rev() {
-            out.push(d as u16);
+        for (unit, &digit) in suffix.iter_mut().rev().zip(&digits[..len]) {
+            *unit = u16::from(digit);
         }
-        // Rust-only (performance divergence): intern once per generated unique name so every
-        // reference renamed to it skips re-interning and shard locks in `set_string`.
-        RhinoStringPool::add_or_get_slice(&out)
+        RhinoStringPool::add_or_get_slice(out)
     }
 
     // port: MakeDeclaredNamesUnique.ContextualRenamer#reserveName
@@ -4162,4 +4170,20 @@ fn scan_vars_local(
         }
     }
     Ok(())
+}
+
+// Rust-only: names fitting the local buffer and its heap fallback must agree.
+#[test]
+fn unique_name_preserves_utf16_and_signed_decimal_suffix() {
+    for len in [0, 1, 44, 45, 46, 54, 55, 56, 512] {
+        let base = vec![0xd800; len];
+        let name = JsString::from_slice(&base);
+        for id in [i32::MIN, -9, 0, 1, 9, 10, 99, 100, i32::MAX] {
+            let mut expected = base.clone();
+            expected.extend("$jscomp$".encode_utf16());
+            expected.extend(id.to_string().encode_utf16());
+            let actual = ContextualRenamer::get_unique_name(&name, id);
+            assert_eq!(actual.as_units(), expected);
+        }
+    }
 }

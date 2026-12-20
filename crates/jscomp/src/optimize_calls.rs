@@ -285,7 +285,7 @@ impl CompilerPass for OptimizeCalls {
         }
 
         let accessor_summary = check_not_null!(compiler.get_accessor_summary()).clone();
-        check_not_null!(compiler.get_extern_properties());
+        check_not_null!(compiler.get_extern_property_set_js());
 
         let mut references = ReferenceMap::new();
         let collected_meta = ReferenceMapBuilder::collect(
@@ -956,26 +956,22 @@ impl<'a, 'u> SymRecorder<'a, 'u> {
     #[inline]
     fn record(&mut self, name: &'a JsString, node: NodeId) {
         if let Some(pid) = name.interned_pool_id() {
-            if let Some(&pos) = self.unit_pos_pool.get(&pid) {
-                self.unit_keys[pos as usize].2.push(node);
-                return;
-            }
-            if self.unit_pos_other.is_empty() {
-                let pos = self.unit_keys.len() as u32;
-                self.unit_pos_pool.insert(pid, pos);
+            // Only a new spelling gets the next slot. A non-interned copy
+            // may already have claimed a slot earlier in this unit.
+            let next = self.unit_keys.len() as u32;
+            let pos = *self.unit_pos_pool.entry(pid).or_insert_with(|| {
+                if self.unit_pos_other.is_empty() {
+                    next
+                } else {
+                    self.unit_pos_other.get(name).copied().unwrap_or(next)
+                }
+            });
+            if pos == next {
                 self.unit_keys
                     .push((Some(pid), name, SmallRefList::One(node)));
-                return;
-            }
-            if let Some(&pos) = self.unit_pos_other.get(name) {
-                self.unit_pos_pool.insert(pid, pos);
+            } else {
                 self.unit_keys[pos as usize].2.push(node);
-                return;
             }
-            let pos = self.unit_keys.len() as u32;
-            self.unit_pos_pool.insert(pid, pos);
-            self.unit_keys
-                .push((Some(pid), name, SmallRefList::One(node)));
             return;
         }
         if let Some(&pos) = self.unit_pos_other.get(name) {
@@ -1154,12 +1150,12 @@ impl IdSymRecorder {
 
     #[inline]
     fn record(&mut self, sym_id: u32, node: NodeId) {
-        if let Some(&pos) = self.unit_pos.get(&sym_id) {
-            self.unit_keys[pos as usize].1.push(node);
-        } else {
-            let pos = self.unit_keys.len() as u32;
-            self.unit_pos.insert(sym_id, pos);
+        let next = self.unit_keys.len() as u32;
+        let pos = *self.unit_pos.entry(sym_id).or_insert(next);
+        if pos == next {
             self.unit_keys.push((sym_id, SmallRefList::One(node)));
+        } else {
+            self.unit_keys[pos as usize].1.push(node);
         }
     }
 
@@ -3396,378 +3392,178 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         self.walk_node_in_script(n);
     }
 
-    /// Rust-only (performance divergence): fast inner walker once inside a `SCRIPT` (or non-root
-    /// statement), omitting dead `in_global_scope` tracking and handling all `visit` tokens inline
-    /// so `_ =>` never calls `visit`.
     fn walk_node_in_script(&mut self, n: NodeId) {
-        let ast = self.ast;
-        let token = n.get_token(ast);
-        match token {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => {}
-            Token::NAME => {
-                if let Some(first) = n.get_first_child(ast) {
-                    let mut child = Some(first);
-                    while let Some(c) = child {
-                        self.walk_node_in_script(c);
-                        child = c.get_next(ast);
-                    }
-                }
-                self.maybe_add_name_reference(n, n);
-            }
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                if let Some(c) = n.get_first_child(ast) {
-                    self.walk_node_in_script(c);
-                }
-                self.maybe_add_prop_reference(n.get_string_ref(ast), n);
-            }
-            Token::CALL => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_in_script(c);
-                    child = c.get_next(ast);
-                }
-                let fn_name = n.get_first_child(ast).unwrap();
-                if self
-                    .coding_convention
-                    .is_property_rename_function(ast, fn_name)
-                    && let Some(prop_name) = NodeUtil::get_argument_for_call_or_new(ast, n, 0)
-                {
-                    self.maybe_add_prop_reference(prop_name.get_string_ref(ast), n);
-                }
-            }
-            Token::STRING_KEY
-            | Token::GETTER_DEF
-            | Token::SETTER_DEF
-            | Token::MEMBER_FUNCTION_DEF
-            | Token::MEMBER_FIELD_DEF => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_in_script(c);
-                    child = c.get_next(ast);
-                }
-                if !n.is_quoted_string_key(ast) {
-                    self.maybe_add_prop_reference(n.get_string_ref(ast), n);
-                }
-            }
-            Token::SUPER => {
-                self.current_node = Some(n);
-                self.visit_super(n);
-            }
-            Token::SCRIPT => {
-                if n.is_from_externs(ast) {
-                    return;
-                }
-                let prev_script = self.current_script;
-                self.current_script = Some(n);
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_in_script(c);
-                    child = c.get_next(ast);
-                }
-                self.current_script = prev_script;
-            }
-            Token::CLASS => {
-                let class_name = n.get_first_child(ast).unwrap();
-                let extends_clause = class_name.get_next(ast).unwrap();
-                let body = extends_clause.get_next(ast).unwrap();
-                self.walk_node_in_script(extends_clause);
-                self.walk_node_in_script(class_name);
-                self.walk_node_in_script(body);
-            }
-            Token::CLASS_MEMBERS => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        self.walk_node_in_script(c.get_first_child(ast).unwrap());
-                    }
-                    child = c.get_next(ast);
-                }
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    match c.get_token(ast) {
-                        Token::COMPUTED_PROP => {
-                            self.walk_node_in_script(c.get_last_child(ast).unwrap());
-                        }
-                        Token::COMPUTED_FIELD_DEF => {
-                            if c.has_two_children(ast) {
-                                self.walk_node_in_script(c.get_last_child(ast).unwrap());
-                            }
-                        }
-                        _ => self.walk_node_in_script(c),
-                    }
-                    child = c.get_next(ast);
-                }
-            }
-            _ => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_in_script(c);
-                    child = c.get_next(ast);
-                }
-            }
-        }
+        self.walk_script::<true>(n, &mut |_, _| {});
     }
 
-    /// Rust-only (performance divergence): specialized walker for `!consider_externs` cached
-    /// walks — omits dead `in_global_scope` tracking and handles all `visit_recording_quoted`
-    /// tokens inline in one dispatch so `_ =>` never calls `visit_recording_quoted`.
     fn walk_node_recording_quoted(&mut self, n: NodeId, quoted: &mut Vec<(NodeId, bool)>) {
-        let ast = self.ast;
-        let token = n.get_token(ast);
-        match token {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => {}
-            Token::NAME => {
-                if let Some(first) = n.get_first_child(ast) {
-                    let mut child = Some(first);
-                    while let Some(c) = child {
-                        self.walk_node_recording_quoted(c, quoted);
-                        child = c.get_next(ast);
-                    }
-                }
-                self.maybe_add_name_reference(n, n);
-            }
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                if let Some(c) = n.get_first_child(ast) {
-                    self.walk_node_recording_quoted(c, quoted);
-                }
-                self.maybe_add_prop_reference(n.get_string_ref(ast), n);
-            }
-            Token::CALL => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_recording_quoted(c, quoted);
-                    child = c.get_next(ast);
-                }
-                let fn_name = n.get_first_child(ast).unwrap();
-                if self
-                    .coding_convention
-                    .is_property_rename_function(ast, fn_name)
-                    && let Some(prop_name) = NodeUtil::get_argument_for_call_or_new(ast, n, 0)
-                {
-                    self.maybe_add_prop_reference(prop_name.get_string_ref(ast), n);
-                }
-            }
-            Token::STRING_KEY
-            | Token::GETTER_DEF
-            | Token::SETTER_DEF
-            | Token::MEMBER_FUNCTION_DEF
-            | Token::MEMBER_FIELD_DEF => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_recording_quoted(c, quoted);
-                    child = c.get_next(ast);
-                }
-                let is_quoted = n.is_quoted_string_key(ast);
-                quoted.push((n, is_quoted));
-                if !is_quoted {
-                    self.maybe_add_prop_reference(n.get_string_ref(ast), n);
-                }
-            }
-            Token::SUPER => {
-                self.current_node = Some(n);
-                self.visit_super(n);
-            }
-            Token::SCRIPT => {
-                if n.is_from_externs(ast) {
-                    return;
-                }
-                let prev_script = self.current_script;
-                self.current_script = Some(n);
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_recording_quoted(c, quoted);
-                    child = c.get_next(ast);
-                }
-                self.current_script = prev_script;
-            }
-            Token::CLASS => {
-                let class_name = n.get_first_child(ast).unwrap();
-                let extends_clause = class_name.get_next(ast).unwrap();
-                let body = extends_clause.get_next(ast).unwrap();
-                self.walk_node_recording_quoted(extends_clause, quoted);
-                self.walk_node_recording_quoted(class_name, quoted);
-                self.walk_node_recording_quoted(body, quoted);
-            }
-            Token::CLASS_MEMBERS => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        self.walk_node_recording_quoted(c.get_first_child(ast).unwrap(), quoted);
-                    }
-                    child = c.get_next(ast);
-                }
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    match c.get_token(ast) {
-                        Token::COMPUTED_PROP => {
-                            self.walk_node_recording_quoted(c.get_last_child(ast).unwrap(), quoted);
-                        }
-                        Token::COMPUTED_FIELD_DEF => {
-                            if c.has_two_children(ast) {
-                                self.walk_node_recording_quoted(
-                                    c.get_last_child(ast).unwrap(),
-                                    quoted,
-                                );
-                            }
-                        }
-                        _ => self.walk_node_recording_quoted(c, quoted),
-                    }
-                    child = c.get_next(ast);
-                }
-            }
-            _ => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_recording_quoted(c, quoted);
-                    child = c.get_next(ast);
-                }
-            }
-        }
+        self.walk_script::<true>(n, &mut |key, is_quoted| quoted.push((key, is_quoted)));
     }
 
     fn walk_node_names_only(&mut self, n: NodeId) {
+        self.walk_script::<false>(n, &mut |_, _| {});
+    }
+
+    /// Rust-only (performance divergence): once inside a script the cached and
+    /// uncached walks share this dispatch. Only the cached walk records which
+    /// property keys were quoted. A names-only refresh reuses the saved properties.
+    fn walk_script<const PROPS: bool>(
+        &mut self,
+        mut n: NodeId,
+        quoted: &mut impl FnMut(NodeId, bool),
+    ) {
         let ast = self.ast;
-        let token = n.get_token(ast);
-        match token {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => {}
-            Token::NAME => {
-                if let Some(first) = n.get_first_child(ast) {
-                    let mut child = Some(first);
+        'descend: loop {
+            let token = n.get_token(ast);
+            match token {
+                Token::NUMBER
+                | Token::STRINGLIT
+                | Token::THIS
+                | Token::TRUE
+                | Token::FALSE
+                | Token::NULL
+                | Token::EMPTY
+                | Token::REGEXP
+                | Token::TEMPLATELIT_STRING
+                | Token::BIGINT
+                | Token::BREAK
+                | Token::CONTINUE
+                | Token::DEBUGGER => {}
+                Token::NAME => {
+                    if let Some(first) = n.get_first_child(ast) {
+                        let mut child = Some(first);
+                        while let Some(c) = child {
+                            self.walk_script::<PROPS>(c, quoted);
+                            child = c.get_next(ast);
+                        }
+                    }
+                    self.maybe_add_name_reference(n, n);
+                }
+                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                    if let Some(c) = n.get_first_child(ast) {
+                        self.walk_script::<PROPS>(c, quoted);
+                    }
+                    if PROPS {
+                        self.maybe_add_prop_reference(n.get_string_ref(ast), n);
+                    }
+                }
+                Token::CALL if PROPS => {
+                    let mut child = n.get_first_child(ast);
                     while let Some(c) = child {
-                        self.walk_node_names_only(c);
+                        self.walk_script::<PROPS>(c, quoted);
+                        child = c.get_next(ast);
+                    }
+                    let fn_name = n.get_first_child(ast).unwrap();
+                    if self
+                        .coding_convention
+                        .is_property_rename_function(ast, fn_name)
+                        && let Some(prop_name) = NodeUtil::get_argument_for_call_or_new(ast, n, 0)
+                    {
+                        self.maybe_add_prop_reference(prop_name.get_string_ref(ast), n);
+                    }
+                }
+                Token::STRING_KEY
+                | Token::GETTER_DEF
+                | Token::SETTER_DEF
+                | Token::MEMBER_FUNCTION_DEF
+                | Token::MEMBER_FIELD_DEF
+                    if PROPS =>
+                {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk_script::<PROPS>(c, quoted);
+                        child = c.get_next(ast);
+                    }
+                    let is_quoted = n.is_quoted_string_key(ast);
+                    quoted(n, is_quoted);
+                    if !is_quoted {
+                        self.maybe_add_prop_reference(n.get_string_ref(ast), n);
+                    }
+                }
+                Token::SUPER => {
+                    self.current_node = Some(n);
+                    self.visit_super::<PROPS>(n);
+                }
+                Token::SCRIPT => {
+                    if n.is_from_externs(ast) {
+                        return;
+                    }
+                    let prev_script = self.current_script;
+                    self.current_script = Some(n);
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        self.walk_script::<PROPS>(c, quoted);
+                        child = c.get_next(ast);
+                    }
+                    self.current_script = prev_script;
+                }
+                Token::CLASS => {
+                    let class_name = n.get_first_child(ast).unwrap();
+                    let extends_clause = class_name.get_next(ast).unwrap();
+                    let body = extends_clause.get_next(ast).unwrap();
+                    self.walk_script::<PROPS>(extends_clause, quoted);
+                    self.walk_script::<PROPS>(class_name, quoted);
+                    self.walk_script::<PROPS>(body, quoted);
+                }
+                Token::CLASS_MEMBERS => {
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
+                            self.walk_script::<PROPS>(c.get_first_child(ast).unwrap(), quoted);
+                        }
+                        child = c.get_next(ast);
+                    }
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        match c.get_token(ast) {
+                            Token::COMPUTED_PROP => {
+                                self.walk_script::<PROPS>(c.get_last_child(ast).unwrap(), quoted);
+                            }
+                            Token::COMPUTED_FIELD_DEF => {
+                                if c.has_two_children(ast) {
+                                    self.walk_script::<PROPS>(
+                                        c.get_last_child(ast).unwrap(),
+                                        quoted,
+                                    );
+                                }
+                            }
+                            _ => self.walk_script::<PROPS>(c, quoted),
+                        }
                         child = c.get_next(ast);
                     }
                 }
-                self.maybe_add_name_reference(n, n);
-            }
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                if let Some(c) = n.get_first_child(ast) {
-                    self.walk_node_names_only(c);
-                }
-            }
-            Token::SUPER => {
-                self.visit_names_only(n, token);
-            }
-            Token::SCRIPT => {
-                if n.is_from_externs(ast) {
-                    return;
-                }
-                let prev_script = self.current_script;
-                self.current_script = Some(n);
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_names_only(c);
-                    child = c.get_next(ast);
-                }
-                self.current_script = prev_script;
-            }
-            Token::CLASS => {
-                let class_name = n.get_first_child(ast).unwrap();
-                let extends_clause = class_name.get_next(ast).unwrap();
-                let body = extends_clause.get_next(ast).unwrap();
-                self.walk_node_names_only(extends_clause);
-                self.walk_node_names_only(class_name);
-                self.walk_node_names_only(body);
-            }
-            Token::CLASS_MEMBERS => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        self.walk_node_names_only(c.get_first_child(ast).unwrap());
-                    }
-                    child = c.get_next(ast);
-                }
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    match c.get_token(ast) {
-                        Token::COMPUTED_PROP => {
-                            self.walk_node_names_only(c.get_last_child(ast).unwrap());
+                _ => {
+                    // There is no postorder action. Descend into the last child
+                    // in place, keeping recursion only for earlier siblings.
+                    let mut child = n.get_first_child(ast);
+                    while let Some(c) = child {
+                        child = c.get_next(ast);
+                        if child.is_none() {
+                            n = c;
+                            continue 'descend;
                         }
-                        Token::COMPUTED_FIELD_DEF => {
-                            if c.has_two_children(ast) {
-                                self.walk_node_names_only(c.get_last_child(ast).unwrap());
-                            }
-                        }
-                        _ => self.walk_node_names_only(c),
+                        self.walk_script::<PROPS>(c, quoted);
                     }
-                    child = c.get_next(ast);
                 }
             }
-            _ => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node_names_only(c);
-                    child = c.get_next(ast);
-                }
-            }
+            break;
         }
     }
 
     #[inline]
     fn visit_names_only(&mut self, n: NodeId, token: Token) {
         match token {
-            Token::NAME => {
-                self.maybe_add_name_reference(n, n);
-            }
+            Token::NAME => self.maybe_add_name_reference(n, n),
             Token::SUPER => {
                 self.current_node = Some(n);
-                let ast = self.ast;
-                let parent = n.get_parent(ast).unwrap();
-                if parent.is_call(ast) && n.is_first_child_of(ast, Some(parent)) {
-                    let enclosing_class =
-                        check_not_null!(NodeUtil::get_enclosing_class(ast, parent));
-                    let extends_node = enclosing_class.get_second_child(ast).unwrap();
-                    check_state!(
-                        !extends_node.is_empty(ast),
-                        "super call appears in class without extends clause"
-                    );
-                    if extends_node.is_name(ast) {
-                        self.maybe_add_name_reference(extends_node, n);
-                    }
-                }
+                self.visit_super::<false>(n);
             }
             _ => {}
         }
     }
 
     // port: OptimizeCalls.ReferenceMapBuildingCallback#visitSuper
-    fn visit_super(&mut self, super_node: NodeId) {
+    fn visit_super<const PROPS: bool>(&mut self, super_node: NodeId) {
         let ast = self.ast;
         // Determine whether this is a super() constructor call.
         // If it is, identify the super class and record this as a reference to that.
@@ -3781,7 +3577,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             );
             if extends_node.is_name(ast) {
                 self.maybe_add_name_reference(extends_node, super_node);
-            } else if extends_node.is_get_prop(ast) {
+            } else if PROPS && extends_node.is_get_prop(ast) {
                 // NOTE: Theoretically we could also include an optional chain getprop here, but
                 // A) it's a runtime error if the value ends up being undefined, so that's bad code
                 // B) the author is indicating uncertainty, so we should be cautious.
@@ -3908,7 +3704,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
 
             Token::SUPER => {
                 self.current_node = Some(n);
-                self.visit_super(n);
+                self.visit_super::<true>(n);
             }
             // Ignore quoted and computed keys.
             // TODO(johnlenz): support symbols.
@@ -3966,7 +3762,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
 
             Token::SUPER => {
                 self.current_node = Some(n);
-                self.visit_super(n);
+                self.visit_super::<true>(n);
             }
             Token::COMPUTED_PROP
             | Token::COMPUTED_FIELD_DEF
