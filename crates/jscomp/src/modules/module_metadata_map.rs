@@ -262,6 +262,7 @@ pub struct ModuleMetadata {
     nested_modules: Vec<Arc<ModuleMetadata>>,
     read_toggles: Multiset<JsString>,
     ts_export_types: IndexMap<JsString, TsExportType>,
+    path_module_name: std::sync::OnceLock<JsString>,
     path: Option<ModulePath>,
 }
 
@@ -466,6 +467,13 @@ impl ModuleMetadata {
         &self.ts_export_types
     }
 
+    /// Rust-only (performance divergence): ES module and CommonJS renaming
+    /// uses this same immutable path for each local binding.
+    pub(crate) fn path_module_name(&self) -> &JsString {
+        self.path_module_name
+            .get_or_init(|| JsString::from(self.path().unwrap().to_module_name()))
+    }
+
     // port: ModuleMetadataMap.ModuleMetadata#path
     pub fn path(&self) -> Option<&ModulePath> {
         self.path.as_ref()
@@ -535,6 +543,7 @@ impl Builder {
             read_toggles: self.read_toggles_builder.clone(),
             ts_export_types: self.ts_export_types.clone(),
             path: self.path.clone(),
+            path_module_name: std::sync::OnceLock::new(),
         })
     }
 

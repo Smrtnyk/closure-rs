@@ -224,6 +224,46 @@ externSpace.externProp = {
 class ExternBar { }
 "#;
 
+// Rust-only regression for the two reference collection modes. Class keys
+// run before method bodies. Quoting skips the property, but its value is visited.
+#[test]
+fn preserve_reference_order_in_both_walks() {
+    for consider_externs in [false, true] {
+        let (mut harness, mut t) = OptimizeCallsTest::set_up();
+        t.consider_externs = Some(consider_externs);
+        harness
+            .test(
+                &mut t,
+                vec![srcs(
+                    r#"
+var base = {};
+var obj = {'hidden': base.first, visible: base.second};
+function read(arg) { return arg ? obj.visible.third : obj?.fourth; }
+class C {
+  method() { return base.fifth; }
+  [base.key]() { return base.sixth; }
+}
+"#,
+                )],
+            )
+            .unwrap();
+        let refs = t.references();
+        let props = refs.get_prop_references();
+        let names = props
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "first", "second", "visible", "third", "fourth", "key", "fifth", "method", "sixth"
+            ]
+        );
+        assert_tokens_in_order(props, "visible", &[Token::STRING_KEY, Token::GETPROP]);
+        assert_tokens_in_order(props, "fourth", &[Token::OPTCHAIN_GETPROP]);
+    }
+}
+
 #[test]
 fn test_reference_collection_ignoring_externs() {
     let (mut harness, mut t) = OptimizeCallsTest::set_up();

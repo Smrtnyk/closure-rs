@@ -46,7 +46,7 @@ impl AstFactoryStaticScope<AbstractCompiler> for TranspilationNamespace {
         name: &JsString,
     ) -> Option<Option<NodeId>> {
         let mut namespace = compiler.take_transpilation_namespace();
-        let slot = namespace.get_slot(compiler, name);
+        let slot = namespace.get_transpilation_slot(compiler, name);
         let result = slot.map(|slot| {
             slot.get_declaration(&namespace)
                 .expect("NullPointerException: getDeclaration()")

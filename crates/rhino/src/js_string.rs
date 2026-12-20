@@ -122,7 +122,7 @@ impl JsString {
     /// `hashCode()` if there are fewer than `LONG`, else a mix of the length and sixteen units
     /// (eight from the start, eight from the end; `long_key`).
     #[inline]
-    pub(crate) fn key_of_units(units: &[u16]) -> u32 {
+    pub fn key_of_units(units: &[u16]) -> u32 {
         Self::key(units)
     }
     /// Rust-only (performance divergence): exact same key as `key_of_units` computed directly on
@@ -301,8 +301,11 @@ impl JsString {
     pub(crate) fn from_slice_with_key(hash: u32, units: &[u16]) -> Self {
         Self(Repr::Shared(hash, units.into()))
     }
+    /// The cached key used by `Hash`. Equal strings always have equal keys, but
+    /// collisions still require an equality check. Long strings use a sampled
+    /// key, so use `hash_code` where Java's exact hash is observable.
     #[inline]
-    pub(crate) fn hash_bits_u32(&self) -> u32 {
+    pub fn hash_bits_u32(&self) -> u32 {
         self.hash_bits()
     }
     #[inline]
@@ -448,6 +451,17 @@ impl JsString {
             units[a.len()..].copy_from_slice(b);
         })
     }
+    /// Rust-only (performance divergence): concatenate two spellings around
+    /// a single UTF-16 separator in one allocation, without a temporary prefix.
+    pub fn concat_with_separator(&self, separator: u16, other: &Self) -> Self {
+        let (head, tail) = (self.as_units(), other.as_units());
+        Self::filled(head.len() + 1 + tail.len(), |units| {
+            units[..head.len()].copy_from_slice(head);
+            units[head.len()] = separator;
+            units[head.len() + 1..].copy_from_slice(tail);
+        })
+    }
+
     // port: String#replace(CharSequence,CharSequence)
     pub fn replace(&self, target: &Self, replacement: &Self) -> Self {
         let mut result = Vec::new();
@@ -935,6 +949,13 @@ mod java_hash_tests {
             let other = JsString::from_units(other);
             assert!(made[0] != other, "{len}");
             assert_eq!(made[0].cmp(&other), units[len / 2].cmp(&u16::from(b'#')));
+            // Namespace lookups borrow the portion before a dot, including when
+            // two roots differ only in units skipped by the long-string key.
+            let mut roots = crate::fast_hash::LookupSet::default();
+            roots.insert(made[0].clone());
+            let qualified = made[0].concat(&JsString::from(".property"));
+            assert!(roots.contains(&super::UnitsKey::new(&qualified.as_units()[..len])));
+            assert!(!roots.contains(&super::UnitsKey::new(other.as_units())));
         }
     }
 }

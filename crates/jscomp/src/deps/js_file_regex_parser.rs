@@ -27,6 +27,7 @@ use super::{
     simple_dependency_info::SimpleDependencyInfo,
 };
 use crate::{check_level::CheckLevel, js_error::JSError};
+use closure_parsing::parser::line_number_scanner::LineNumberScanner;
 use closure_rhino::fast_hash::IndexMap;
 use closure_rhino::{
     check_state,
@@ -334,43 +335,23 @@ impl JsFileRegexParser {
         let mut comments = Comments::default();
         let mut comment_scratch = std::mem::take(&mut self.comment_scratch);
         let mut doc_scratch = std::mem::take(&mut self.doc_scratch);
-        let mut pos = 0usize;
-        let len = units.len();
-        while pos < len {
-            let start = pos;
-            while pos < len {
-                let c = units[pos];
-                pos += 1;
-                if c == 10 || c == 13 {
-                    let end = pos - 1;
-                    if c == 13 && pos < len && units[pos] == 10 {
-                        pos += 1;
-                    }
-                    let line = &units[start..end];
-                    if !self.process_raw_line_units(
-                        file_path,
-                        line,
-                        &mut comments,
-                        &mut comment_scratch,
-                        &mut doc_scratch,
-                    ) {
-                        self.comment_scratch = comment_scratch;
-                        self.doc_scratch = doc_scratch;
-                        return;
-                    }
-                    break;
-                }
-                if pos == len {
-                    let line = &units[start..len];
-                    let _ = self.process_raw_line_units(
-                        file_path,
-                        line,
-                        &mut comments,
-                        &mut comment_scratch,
-                        &mut doc_scratch,
-                    );
-                }
+        let mut rest = units;
+        while !rest.is_empty() {
+            let end = LineNumberScanner::find_cr_or_lf(rest).unwrap_or(rest.len());
+            let (line, ending) = rest.split_at(end);
+            if !self.process_raw_line_units(
+                file_path,
+                line,
+                &mut comments,
+                &mut comment_scratch,
+                &mut doc_scratch,
+            ) {
+                break;
             }
+            rest = match ending {
+                [13, 10, tail @ ..] | [_, tail @ ..] => tail,
+                [] => break,
+            };
         }
         self.comment_scratch = comment_scratch;
         self.doc_scratch = doc_scratch;
@@ -534,67 +515,55 @@ fn find_ascii_units(hay: &[u16], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Single-pass scan for the six Closure dependency keywords (`provide`, `require`, `module`,
-/// `forwardDeclare`, `addDependency`, `declareModuleId`) and `"goog."`, triggering only on their
-/// distinguishing rare characters (`v`, `q`, `u`, `D`, `M`, `.`).
+/// Rust-only (performance divergence): a dependency word or "goog." can
+/// start at i only if the third and fourth letters match. The low and high
+/// bytes of a table entry flag candidates for those two positions. Always
+/// check the full spelling, since non-ASCII units can share the same low byte.
 #[inline]
 fn scan_goog_keywords_and_dot(line: &[u16]) -> (bool, bool) {
-    const TRIGGERS: [u8; 128] = {
-        let mut t = [0u8; 128];
-        t[b'v' as usize] = 1; // pro[v]ide
-        t[b'q' as usize] = 2; // re[q]uire
-        t[b'u' as usize] = 3; // mod[u]le
-        t[b'D' as usize] = 4; // forward[D]eclare / add[D]ependency
-        t[b'M' as usize] = 5; // declare[M]oduleId
-        t[b'.' as usize] = 6; // goog[.]
-        t
+    const NEEDLES: [&[u8]; 7] = [
+        b"goog.",
+        b"provide",
+        b"require",
+        b"module",
+        b"forwardDeclare",
+        b"addDependency",
+        b"declareModuleId",
+    ];
+    const PAIRS: [u16; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < NEEDLES.len() {
+            table[NEEDLES[i][2] as usize] |= 1 << i;
+            table[NEEDLES[i][3] as usize] |= 1 << (i + 8);
+            i += 1;
+        }
+        table
     };
-    let len = line.len();
-    if len < 5 {
+    if line.len() < 5 {
         return (false, false);
     }
     let mut has_word = false;
     let mut has_goog_dot = false;
-    for (i, &u) in line.iter().enumerate() {
-        if u >= 128 {
-            continue;
-        }
-        let kind = TRIGGERS[u as usize];
-        if kind == 0 {
-            continue;
-        }
-        match kind {
-            1 if !has_word && i >= 3 && starts_with_ascii(&line[i - 3..], b"provide") => {
-                has_word = true;
+    let mut previous = PAIRS[line[2] as u8 as usize];
+    // Even the shortest spelling ("goog.") needs one more unit after the pair.
+    for (i, &ch) in line[3..line.len() - 1].iter().enumerate() {
+        let current = PAIRS[ch as u8 as usize];
+        let mut hits = previous & (current >> 8);
+        previous = current;
+        while hits != 0 {
+            let k = hits.trailing_zeros() as usize;
+            if starts_with_ascii(&line[i..], NEEDLES[k]) {
+                if k == 0 {
+                    has_goog_dot = true;
+                } else {
+                    has_word = true;
+                }
+                if has_word && has_goog_dot {
+                    return (true, true);
+                }
             }
-            2 if !has_word && i >= 2 && starts_with_ascii(&line[i - 2..], b"require") => {
-                has_word = true;
-            }
-            3 if !has_word && i >= 3 && starts_with_ascii(&line[i - 3..], b"module") => {
-                has_word = true;
-            }
-            4 if !has_word
-                && ((i >= 7 && starts_with_ascii(&line[i - 7..], b"forwardDeclare"))
-                    || (i >= 3 && starts_with_ascii(&line[i - 3..], b"addDependency"))) =>
-            {
-                has_word = true;
-            }
-            5 if !has_word && i >= 7 && starts_with_ascii(&line[i - 7..], b"declareModuleId") => {
-                has_word = true;
-            }
-            6 if !has_goog_dot
-                && i >= 4
-                && line[i - 4] == u16::from(b'g')
-                && line[i - 3] == u16::from(b'o')
-                && line[i - 2] == u16::from(b'o')
-                && line[i - 1] == u16::from(b'g') =>
-            {
-                has_goog_dot = true;
-            }
-            _ => {}
-        }
-        if has_word && has_goog_dot {
-            break;
+            hits &= hits - 1;
         }
     }
     (has_word, has_goog_dot)

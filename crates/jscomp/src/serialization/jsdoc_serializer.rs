@@ -479,6 +479,6 @@ impl JSDocSerializer {
             builder.record_suppressions(&suppressions.into_iter().collect::<IndexSet<JsString>>());
         }
 
-        builder.build()
+        builder.build_once()
     }
 }

@@ -60,3 +60,17 @@ fn empty_strings_are_equal() {
     assert!(JsString::default().is_empty());
     assert_eq!(JsString::default().hash_code(), 0);
 }
+
+#[test]
+fn joined_names_preserve_utf16_units_and_hashes() {
+    for left in [vec![], vec![0xd800], vec![97; 150]] {
+        for right in [vec![], vec![0xdc00], vec![98; 260]] {
+            let a = JsString::from_slice(&left);
+            let b = JsString::from_slice(&right);
+            let joined = a.concat_with_separator(u16::from(b'$'), &b);
+            let expected = a.concat(&JsString::from("$")).concat(&b);
+            assert_eq!(joined, expected);
+            assert_eq!(joined.hash_code(), expected.hash_code());
+        }
+    }
+}

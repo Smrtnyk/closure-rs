@@ -534,14 +534,21 @@ impl<'a> Reader<'a> {
         if byte < 0x80 {
             return u64::from(byte);
         }
-        self.u_slow(byte)
+        // Rust-only (performance divergence): almost all values in the typed
+        // extern snapshot fit in two bytes. Keep both cases on the inline path.
+        let next = self.bytes[self.pos];
+        self.pos += 1;
+        let v = u64::from(byte & 0x7f) | (u64::from(next & 0x7f) << 7);
+        if next < 0x80 {
+            return v;
+        }
+        self.u_slow(v)
     }
 
     #[cold]
     #[inline(never)]
-    fn u_slow(&mut self, first: u8) -> u64 {
-        let mut v = u64::from(first & 0x7f);
-        let mut shift = 7;
+    fn u_slow(&mut self, mut v: u64) -> u64 {
+        let mut shift = 14;
         loop {
             let byte = self.bytes[self.pos];
             self.pos += 1;
@@ -4132,5 +4139,37 @@ impl JSTypeRegistry {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reader, Writer};
+
+    #[test]
+    fn read_adjacent_varints_across_length_boundaries() {
+        let values = [
+            0,
+            0x7f,
+            0x80,
+            0xff,
+            0x3fff,
+            0x4000,
+            0x1f_ffff,
+            0x20_0000,
+            u32::MAX as u64,
+            u64::MAX,
+            129,
+        ];
+        let mut writer = Writer::new();
+        for value in values {
+            writer.u(value);
+        }
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        for value in values {
+            assert_eq!(reader.u(), value);
+        }
+        assert!(reader.at_end());
     }
 }

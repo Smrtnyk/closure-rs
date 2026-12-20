@@ -25,6 +25,7 @@ use crate::node_util::NodeUtil;
 use crate::source_file::bundled_script::{gather_type_fields, property};
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::node::{NodeId, SnapshotUse};
+use closure_rhino::{js_string::JsString, rhino_string_pool::RhinoStringPool};
 
 /// Gathers property names defined in externs.
 ///
@@ -40,8 +41,8 @@ use closure_rhino::node::{NodeId, SnapshotUse};
 /// property externs in getOptimizations() instead of collecting all in both.
 #[derive(Debug, Clone)]
 pub struct GatherExternProperties {
-    /// Java's `LinkedHashSet<String>`; the compiler stores extern properties as Rust strings.
-    extern_properties: IndexSet<String>,
+    /// Java's `LinkedHashSet<String>`, kept in the form the optimizer reads.
+    extern_properties: IndexSet<JsString>,
     mode: Mode,
 }
 
@@ -74,14 +75,26 @@ impl Mode {
 }
 
 impl GatherExternProperties {
+    fn record(&mut self, name: &JsString) {
+        // Preserve the old UTF-8 round trip for strings with unpaired surrogates.
+        let name = if name
+            .as_units()
+            .iter()
+            .any(|u| (0xd800..=0xdfff).contains(u))
+        {
+            RhinoStringPool::add_or_get(name.to_string_lossy())
+        } else {
+            RhinoStringPool::add_or_get(name)
+        };
+        self.extern_properties.insert(name);
+    }
+
     // port: GatherExternProperties#GatherExternProperties
     pub fn new(compiler: &AbstractCompiler, mode: Mode) -> Self {
-        let mut extern_properties = IndexSet::<_>::default();
-        if let Some(properties) = compiler.get_extern_properties() {
-            extern_properties.extend(properties.iter().cloned());
-        }
         Self {
-            extern_properties,
+            extern_properties: compiler
+                .get_extern_property_set_js()
+                .map_or_else(IndexSet::default, |names| names.as_ref().clone()),
             mode,
         }
     }
@@ -91,7 +104,19 @@ impl CompilerPass for GatherExternProperties {
     // port: GatherExternProperties#process
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, _root: NodeId) {
         NodeTraversal::traverse(compiler, externs, self);
-        compiler.set_extern_properties(self.extern_properties.clone());
+        compiler.set_extern_property_set_js(self.extern_properties.clone());
+    }
+
+    // Rust-only (performance divergence): a discarded pass can transfer the ordered
+    // set to the compiler without copying every property name.
+    fn process_once(
+        mut self: Box<Self>,
+        compiler: &mut AbstractCompiler,
+        externs: NodeId,
+        _root: NodeId,
+    ) {
+        NodeTraversal::traverse(compiler, externs, self.as_mut());
+        compiler.set_extern_property_set_js(self.extern_properties);
     }
 }
 
@@ -115,21 +140,26 @@ impl Callback for GatherExternProperties {
         if NodeUtil::is_from_type_summary(t, script) {
             return false;
         }
-        let names = match self.mode {
-            Mode::CHECK => t
-                .bundled_script_prefix(script, SnapshotUse::SyntaxAndJsDoc)
-                .map(|(s, first)| (s.type_fields, first)),
-            Mode::OPTIMIZE => t
-                .bundled_script_prefix(script, SnapshotUse::Syntax)
-                .map(|(s, first)| (s.properties, first)),
+        let usage = match self.mode {
+            Mode::CHECK => SnapshotUse::SyntaxAndJsDoc,
+            Mode::OPTIMIZE => SnapshotUse::Syntax,
             // This mode interleaves type and syntax fields in the same set.
-            Mode::CHECK_AND_OPTIMIZE => None,
+            Mode::CHECK_AND_OPTIMIZE => return true,
         };
-        let Some((names, first)) = names else {
+        let Some((facts, first)) = t.bundled_script_prefix(script, usage) else {
             return true;
         };
-        self.extern_properties
-            .extend(names.iter().map(|&name| name.to_owned()));
+        if self.mode == Mode::CHECK {
+            self.extern_properties.extend(
+                facts
+                    .type_fields
+                    .iter()
+                    .copied()
+                    .map(RhinoStringPool::add_or_get),
+            );
+        } else {
+            self.extern_properties.extend(facts.property_names());
+        }
         t.traverse_script_suffix(script, parent, first, self);
         false
     }
@@ -139,14 +169,50 @@ impl Callback for GatherExternProperties {
         if self.mode.optimize()
             && let Some(name) = property(t, n, parent)
         {
-            self.extern_properties.insert(name.to_string_lossy());
+            self.record(name);
         }
         if self.mode.check()
             && let Some(js_doc_info) = n.get_jsdoc_info_ref(t)
         {
             js_doc_info.for_each_type_node(|root| {
-                gather_type_fields(&mut self.extern_properties, t, root)
+                gather_type_fields(&mut |name| self.record(name), t, root)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+
+    #[test]
+    fn extern_property_views_preserve_order_and_reset_together() {
+        let mut compiler = Compiler::new();
+        assert!(compiler.get_extern_properties_js().is_none());
+        compiler.set_extern_properties(["first".to_owned()].into_iter().collect());
+        let mut pass = GatherExternProperties::new(&compiler, Mode::OPTIMIZE);
+        pass.record(&JsString::from_units(vec![0xd800]));
+        pass.record(&JsString::from("first"));
+        pass.record(&JsString::from("�"));
+        pass.record(&JsString::from("🚀"));
+        compiler.set_extern_property_set_js(pass.extern_properties);
+        let expected = ["first", "�", "🚀"];
+        assert!(
+            compiler
+                .get_extern_properties()
+                .unwrap()
+                .iter()
+                .eq(expected)
+        );
+        assert_eq!(
+            compiler.get_extern_properties_js().unwrap(),
+            expected.map(JsString::from)
+        );
+        compiler.set_extern_properties(["new".to_owned()].into_iter().collect());
+        assert_eq!(
+            compiler.get_extern_properties_js().unwrap(),
+            &[JsString::from("new")]
+        );
     }
 }

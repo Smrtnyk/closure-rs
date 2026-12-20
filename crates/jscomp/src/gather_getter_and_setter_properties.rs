@@ -373,6 +373,9 @@ impl GatherGetterAndSetterProperties {
     }
 
     fn walk_subtree(ast: &Ast, n: NodeId, out: &mut Vec<(JsString, PropertyAccessKind)>) {
+        if !n.subtree_tokens(ast).may_have_accessors() {
+            return;
+        }
         let has_get_set =
             ast.has_seen_token(Token::GETTER_DEF) || ast.has_seen_token(Token::SETTER_DEF);
         if let Some(first_child) = n.get_first_child(ast) {
@@ -438,6 +441,10 @@ impl GatherGetterAndSetterProperties {
         let mut child = Some(first_child);
         while let Some(c) = child {
             let next = c.get_next(ast);
+            if !c.subtree_tokens(ast).may_have_accessors() {
+                child = next;
+                continue;
+            }
             if let Some(gc) = c.get_first_child(ast) {
                 if !HAS_CLASS_MEMBERS && !HAS_GET_SET {
                     // Rust-only (performance divergence): inline 1-leaf and 2-leaf expression
@@ -517,8 +524,13 @@ impl GatherGetterAndSetterProperties {
             if Platform::is_thread_interrupted() {
                 panic!("java.lang.InterruptedException");
             }
+            if !node.subtree_tokens(ast).may_have_accessors() {
+                return;
+            }
+            // Rust-only (performance divergence): renaming a plain parameter cannot
+            // introduce an accessor or change the callee of an Object.* call.
             if let Some((_facts, suffix)) =
-                ast.parsed_script_record::<BundledScript>(node, SnapshotUse::SyntaxAndNames)
+                ast.parsed_script_record::<BundledScript>(node, SnapshotUse::SyntaxAndNonParamNames)
             {
                 if suffix.is_some() {
                     let mut c = suffix;
@@ -1075,9 +1087,12 @@ mod tests {
             [Object.defineProperty({}, 'key2', {get() {}})]() {}
           }
           Object.create(null, {first: {set(v) {}}, last: {get() {}}});
+          Object.defineProperties(o, {x: {get: f, set: g}});
+          ignore(o);
         "#,
         );
         let root = IR::root(&mut compiler, &[script]);
+        compiler.cached_subtree_size(root);
         use PropertyAccessKind::*;
         assert_eq!(
             gather_both(&mut compiler, root),
@@ -1086,7 +1101,8 @@ mod tests {
                 ("key1".into(), GETTER_ONLY),
                 ("key2".into(), GETTER_ONLY),
                 ("body".into(), SETTER_ONLY),
-                ("last".into(), GETTER_ONLY)
+                ("last".into(), GETTER_ONLY),
+                ("x".into(), GETTER_AND_SETTER)
             ]
         );
     }
@@ -1099,6 +1115,7 @@ mod tests {
         let stmt = script.get_first_child(&compiler).unwrap();
         let call = stmt.get_first_child(&compiler).unwrap();
         let callee = call.get_first_child(&compiler).unwrap();
+        compiler.cached_subtree_size(root);
         let old_name = IR::name(&mut compiler, "before");
         let other = IR::script(&mut compiler);
         assert!(gather_both(&mut compiler, root).is_empty());

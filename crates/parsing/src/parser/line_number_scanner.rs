@@ -138,7 +138,7 @@ impl LineNumberScanner {
         self.last_line_start = self.next_line_start;
         // Rust-only (performance divergence): scan the UTF-16 slice once for the next delimiter.
         let rest = &self.source_file.contents.as_units()[self.last_line_start as usize..];
-        self.next_line_start = match rest.iter().position(|&ch| Self::is_line_terminator(ch)) {
+        self.next_line_start = match Self::find_line_terminator(rest) {
             Some(end) => {
                 let crlf =
                     rest[end] == u16::from(b'\r') && rest.get(end + 1) == Some(&u16::from(b'\n'));
@@ -148,17 +148,67 @@ impl LineNumberScanner {
         };
     }
 
+    /// Rust-only (performance divergence): examine a block of UTF-16 units at a
+    /// time. Use a non-short-circuiting comparison so the common scan can vectorize.
+    pub(super) fn find_line_terminator(text: &[u16]) -> Option<usize> {
+        Self::find_break(text, Self::is_line_terminator)
+    }
+
+    /// The dependency parser follows BufferedReader.readLine. U+2028 and
+    /// U+2029 are ordinary text there, unlike in JavaScript source.
+    #[inline]
+    pub fn find_cr_or_lf(text: &[u16]) -> Option<usize> {
+        Self::find_break(text, |ch| (ch == 10) | (ch == 13))
+    }
+
+    #[inline]
+    fn find_break(mut text: &[u16], is_break: impl Fn(u16) -> bool) -> Option<usize> {
+        let len = text.len();
+        while let Some(block) = text.first_chunk::<16>() {
+            let mut mask = 0u16;
+            for (i, &ch) in block.iter().enumerate() {
+                mask |= u16::from(is_break(ch)) << i;
+            }
+            if mask != 0 {
+                return Some(len - text.len() + mask.trailing_zeros() as usize);
+            }
+            text = &text[block.len()..];
+        }
+        text.iter()
+            .position(|&ch| is_break(ch))
+            .map(|pos| len - text.len() + pos)
+    }
+
     // port: LineNumberScanner#isLineTerminator
     #[inline]
     fn is_line_terminator(ch: u16) -> bool {
-        // Rust-only (performance divergence): printable ASCII and BMP chars in 0x0E..0x2028
-        // fail in a single unsigned range check.
-        if ch.wrapping_sub(0x000e) < (0x2028 - 0x000e) {
-            return false;
+        // U+2028 and U+2029 differ only in the low bit.
+        (ch == u16::from(b'\n')) | (ch == u16::from(b'\r')) | ((ch & !1) == 0x2028)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LineNumberScanner;
+
+    #[test]
+    fn line_terminators_across_block_boundaries() {
+        for len in 0..=48 {
+            let mut text = vec![0x0009; len];
+            text.extend_from_slice(&[0x000b, 0x000c, 0x00a0, 0x2027, 0x202a, 0xd800]);
+            assert_eq!(LineNumberScanner::find_line_terminator(&text), None);
+            let end = text.len();
+            for ch in [0x000a, 0x000d, 0x2028, 0x2029] {
+                text.truncate(end);
+                text.push(ch);
+                text.extend_from_slice(&[0x0061; 16]);
+                text.push(0x000a);
+                assert_eq!(LineNumberScanner::find_line_terminator(&text), Some(end));
+                assert_eq!(
+                    LineNumberScanner::find_cr_or_lf(&text),
+                    Some(if ch == 10 || ch == 13 { end } else { end + 17 })
+                );
+            }
         }
-        ch == u16::from(b'\n')
-            || ch == u16::from(b'\r')
-            || ch == '\u{2028}' as u16
-            || ch == '\u{2029}' as u16
     }
 }

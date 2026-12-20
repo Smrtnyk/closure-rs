@@ -4194,6 +4194,7 @@ fn prescreen_function_node(
             let sub = prescreen_expr_or_subnode::<false>(
                 ctx,
                 c,
+                c.get_token(ctx.ast),
                 features,
                 late_clean && ctx.track_late_clean,
                 out,
@@ -4232,6 +4233,16 @@ fn prescreen_expr_nested_fn_only<const STOP_AT_NESTED_SCOPE: bool>(
     features: u32,
     out: &mut Vec<CleanStmt>,
 ) -> SubtreeStatus {
+    // A cached subtree with neither FUNCTION nor SCRIPT has no nested
+    // change scope for this walk to visit.
+    if !n.subtree_tokens(ctx.ast).may_have_change_scope() {
+        return SubtreeStatus {
+            clean: true,
+            sensitive: false,
+            has_nested_fn: false,
+            late_clean: true,
+        };
+    }
     let token = n.get_token(ctx.ast);
     if token == Token::FUNCTION {
         if !STOP_AT_NESTED_SCOPE {
@@ -4257,34 +4268,12 @@ fn prescreen_expr_nested_fn_only<const STOP_AT_NESTED_SCOPE: bool>(
     let mut child = n.get_first_child(ctx.ast);
     while let Some(c) = child {
         if c.has_children(ctx.ast) {
-            let ct = c.get_token(ctx.ast);
-            if ct == Token::FUNCTION {
-                if !STOP_AT_NESTED_SCOPE {
-                    let st = prescreen_function_node(ctx, c, features, out);
-                    clean &= st.clean;
-                    has_nested_fn = true;
-                } else {
-                    return SubtreeStatus {
-                        clean: false,
-                        sensitive: true,
-                        has_nested_fn: true,
-                        late_clean: false,
-                    };
-                }
-            } else {
-                let st =
-                    prescreen_expr_nested_fn_only::<STOP_AT_NESTED_SCOPE>(ctx, c, features, out);
-                clean &= st.clean;
-                has_nested_fn |= st.has_nested_fn;
-                if STOP_AT_NESTED_SCOPE && !clean {
-                    return SubtreeStatus {
-                        clean: false,
-                        sensitive: true,
-                        has_nested_fn: true,
-                        late_clean: false,
-                    };
-                }
+            let st = prescreen_expr_nested_fn_only::<STOP_AT_NESTED_SCOPE>(ctx, c, features, out);
+            if STOP_AT_NESTED_SCOPE && !st.clean {
+                return st;
             }
+            clean &= st.clean;
+            has_nested_fn |= st.has_nested_fn;
         }
         child = c.get_next(ctx.ast);
     }
@@ -4388,6 +4377,7 @@ fn prescreen_statement<const STOP_AT_NESTED_SCOPE: bool>(
             prescreen_expr_or_subnode::<STOP_AT_NESTED_SCOPE>(
                 ctx,
                 c,
+                c.get_token(ctx.ast),
                 features,
                 late_clean && ctx.track_late_clean,
                 out,
@@ -4473,13 +4463,13 @@ fn prescreen_statement<const STOP_AT_NESTED_SCOPE: bool>(
 fn prescreen_expr_or_subnode<const STOP_AT_NESTED_SCOPE: bool>(
     ctx: &PrescreenCtx<'_>,
     mut n: NodeId,
+    mut token: Token,
     features: u32,
     check_late: bool,
     out: &mut Vec<CleanStmt>,
 ) -> SubtreeStatus {
     // Rust-only (performance divergence): unroll `GETPROP` chains (`this.a.b.c`) iteratively to
     // avoid recursive stack frames on every property access.
-    let mut token = n.get_token(ctx.ast);
     while token == Token::GETPROP {
         let Some(recv) = n.get_first_child(ctx.ast) else {
             return SubtreeStatus {
@@ -4625,7 +4615,7 @@ fn prescreen_expr_or_subnode<const STOP_AT_NESTED_SCOPE: bool>(
         // Full traversal: this expression is already dirty, so skip all `node_may_change` and
         // `node_has_late_only_trigger` checks below and only discover nested `FUNCTION`s.
         let mut has_nested_fn = false;
-        let mut c = first_child;
+        let mut c = first_child.filter(|_| n.subtree_tokens(ctx.ast).may_have_change_scope());
         while let Some(child) = c {
             if child.has_children(ctx.ast) {
                 let st = prescreen_expr_nested_fn_only::<false>(ctx, child, features, out);
@@ -4698,6 +4688,7 @@ fn prescreen_expr_or_subnode<const STOP_AT_NESTED_SCOPE: bool>(
             prescreen_expr_or_subnode::<STOP_AT_NESTED_SCOPE>(
                 ctx,
                 c,
+                c.get_token(ctx.ast),
                 features,
                 check_late && late_clean,
                 out,

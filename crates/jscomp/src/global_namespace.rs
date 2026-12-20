@@ -54,7 +54,7 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
-    js_string::JsString,
+    js_string::{JsString, UnitsKey},
     jsdoc_info::JSDocInfo,
     node::{Ast, NodeId, Prop, SnapshotUse, WatchedName},
     qualified_name::QualifiedName,
@@ -1278,7 +1278,8 @@ impl WatchedRootsFilter {
         if dot < 0 {
             self.roots.contains(name)
         } else {
-            self.roots.contains(&name.substring(0, dot as usize))
+            self.roots
+                .contains(&UnitsKey::new(&name.as_units()[..dot as usize]))
         }
     }
 }
@@ -1417,6 +1418,31 @@ impl GlobalNamespace {
         self.should_traverse_script = should_traverse_script;
     }
 
+    /// Rust-only (performance divergence): restrict the terminal transpilation
+    /// snapshot to the roots queried by the built-in passes. Its script predicate ignores
+    /// all but the first source script and externs, so omit the rest from the prescan too.
+    pub(crate) fn watch_transpilation_roots(&mut self, compiler: &AbstractCompiler) {
+        let root = self.root;
+        let scan = root
+            .get_first_child(compiler)
+            .filter(|_| {
+                root.children(compiler)
+                    .skip(1)
+                    .all(|s| s.is_script(compiler) && !s.is_from_externs(compiler))
+            })
+            .unwrap_or(root);
+        self.watched_roots = Some(WatchedRootsFilter::build(
+            &compiler.ast,
+            self.externs_root,
+            scan,
+            ["Math", "Object", "Function", "$jscomp"]
+                .into_iter()
+                .map(closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get)
+                .collect(),
+            false,
+        ));
+    }
+
     // port: GlobalNamespace#hasExternsRoot
     pub fn has_externs_root(&self) -> bool {
         self.externs_root.is_some()
@@ -1462,6 +1488,23 @@ impl GlobalNamespace {
     // port: GlobalNamespace#getParentScope
     pub fn get_parent_scope(&self) -> Option<&GlobalNamespace> {
         None
+    }
+
+    /// Keep the terminal filter in sync with AstFactory callers when adding rewrites.
+    pub(crate) fn get_transpilation_slot(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        name: &JsString,
+    ) -> Option<Name> {
+        if (cfg!(debug_assertions) || *GN_FAST_MODE == GnFastMode::Verify)
+            && let Some(filter) = &self.watched_roots
+        {
+            assert!(
+                filter.matches_name(name),
+                "unwatched transpilation name {name}"
+            );
+        }
+        self.get_slot(compiler, name)
     }
 
     // port: GlobalNamespace#getSlot
@@ -2731,7 +2774,7 @@ impl<'g> BuildGlobalNamespace<'g> {
                         .get(&name)
                         .is_some_and(|p| p.get_boolean_property(self.gn, NameProp::IS_PROVIDED))
             } else {
-                let top = name.substring(0, dot as usize);
+                let top = UnitsKey::new(&name.as_units()[..dot as usize]);
                 global_names.contains(&top)
                     || self
                         .gn

@@ -2206,7 +2206,7 @@ impl InlineFunctions {
         let mut candidate_names: LookupSet<JsString> = LookupSet::with_capacity(self.fns.len());
         for (name, fs) in &self.fns {
             if debug_logging || fs.can_inline() {
-                let h = name.hash_code() as usize;
+                let h = name.hash_bits_u32() as usize;
                 let bit = 1u64 << (h & 63);
                 cand_small_bloom |= bit;
                 cand_bloom[(h >> 6) & 63] |= bit;
@@ -2855,7 +2855,7 @@ impl CompilerPass for InlineFunctions {
             let mut candidate_names: LookupSet<JsString> = LookupSet::with_capacity(self.fns.len());
             for (name, fs) in &self.fns {
                 if debug_logging || fs.can_inline() {
-                    let h = name.hash_code() as usize;
+                    let h = name.hash_bits_u32() as usize;
                     name_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
                     candidate_names.insert(name.clone());
                 }
@@ -3725,6 +3725,11 @@ fn scan_candidate_functions_unit_listing(
             current_script: Option<NodeId>,
         ) {
             let ast = self.ast;
+            // A candidate call contains a function. Multi-name declarations are also events.
+            let tokens = n.subtree_tokens(ast);
+            if !tokens.may_have_function_or_class() && !tokens.may_have_declaration() {
+                return;
+            }
             let token = n.get_token(ast);
             match token {
                 Token::NUMBER
@@ -3955,7 +3960,7 @@ enum CandidateRefEvent {
 
 #[inline]
 fn bloom_may_contain(bloom: &[u64; 64], name: &JsString) -> bool {
-    let h = name.hash_code() as usize;
+    let h = name.hash_bits_u32() as usize;
     (bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
 }
 
@@ -4119,7 +4124,7 @@ fn scan_candidate_refs_unit_in(
 
         #[inline]
         fn record_unit_name(&mut self, name: &JsString) {
-            let h = name.hash_code() as usize;
+            let h = name.hash_bits_u32() as usize;
             let bit = 1u64 << (h & 63);
             self.unit_small_bloom |= bit;
             self.unit_large_bloom[(h >> 6) & 63] |= bit;
@@ -4759,7 +4764,7 @@ impl<'a, C: CallVisitorCallback> CallVisitor<'a, C> {
     fn build_name_bloom(fns: &IndexMap<JsString, FunctionState>) -> [u64; 64] {
         let mut bloom = [0u64; 64];
         for name in fns.keys() {
-            let h = name.hash_code() as usize;
+            let h = name.hash_bits_u32() as usize;
             bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
         }
         bloom
@@ -4767,7 +4772,7 @@ impl<'a, C: CallVisitorCallback> CallVisitor<'a, C> {
 
     #[inline]
     fn may_contain_name(&self, name: &JsString) -> bool {
-        let h = name.hash_code() as usize;
+        let h = name.hash_bits_u32() as usize;
         (self.name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
     }
 
@@ -5732,7 +5737,7 @@ impl<'a> FindCandidatesReferences<'a> {
         let mut name_bloom = [0u64; 64];
         for (name, fs) in fns.iter() {
             if debug_logging || fs.can_inline() {
-                let h = name.hash_code() as usize;
+                let h = name.hash_bits_u32() as usize;
                 name_bloom[(h >> 6) & 63] |= 1u64 << (h & 63);
             }
         }
@@ -5760,7 +5765,7 @@ impl<'a> FindCandidatesReferences<'a> {
 
     #[inline]
     fn may_contain_name(&self, name: &JsString) -> bool {
-        let h = name.hash_code() as usize;
+        let h = name.hash_bits_u32() as usize;
         (self.name_bloom[(h >> 6) & 63] & (1u64 << (h & 63))) != 0
     }
 

@@ -423,8 +423,9 @@ struct LocalScope<'a> {
     /// Compact 16-byte `(hash, local_idx, name)` tuples (4 per cache line): comparing inline
     /// `hash` first avoids dereferencing cold AST node `JsString` pointers on non-matching locals.
     vars: Vec<(u32, u32, &'a JsString)>,
-    map: Option<LookupMap<&'a JsString, usize>>,
-    use_map: bool,
+    // After 16 declarations the map owns the complete lookup table. The
+    // short list is only needed to populate it once.
+    map: LookupMap<&'a JsString, usize>,
 }
 
 impl<'a> LocalScope<'a> {
@@ -434,8 +435,7 @@ impl<'a> LocalScope<'a> {
             parent,
             hash_mask: 0,
             vars: Vec::new(),
-            map: None,
-            use_map: false,
+            map: LookupMap::default(),
         }
     }
 
@@ -444,12 +444,7 @@ impl<'a> LocalScope<'a> {
         self.parent = parent;
         self.hash_mask = 0;
         self.vars.clear();
-        if self.use_map {
-            self.use_map = false;
-            if let Some(map) = &mut self.map {
-                map.clear();
-            }
-        }
+        self.map.clear();
     }
 
     #[inline]
@@ -457,8 +452,8 @@ impl<'a> LocalScope<'a> {
         if (self.hash_mask & (1u64 << (hash & 63))) == 0 {
             return None;
         }
-        if self.use_map {
-            return self.map.as_ref().unwrap().get(name).copied();
+        if !self.map.is_empty() {
+            return self.map.get(name).copied();
         }
         for &(h, v, k) in &self.vars {
             if h == hash && k == name {
@@ -476,17 +471,15 @@ impl<'a> LocalScope<'a> {
     #[inline]
     fn insert(&mut self, name: &'a JsString, hash: u32, idx: usize) {
         self.hash_mask |= 1u64 << (hash & 63);
-        if self.use_map {
-            self.map.as_mut().unwrap().insert(name, idx);
-            self.vars.push((hash, idx as u32, name));
+        if !self.map.is_empty() {
+            self.map.insert(name, idx);
         } else {
             self.vars.push((hash, idx as u32, name));
             if self.vars.len() == 16 {
-                let map = self.map.get_or_insert_with(|| LookupMap::with_capacity(32));
+                self.map.reserve(32);
                 for &(_, v, k) in &self.vars {
-                    map.insert(k, v as usize);
+                    self.map.insert(k, v as usize);
                 }
-                self.use_map = true;
             }
         }
     }
@@ -501,6 +494,8 @@ struct LeafSimScratch<'a> {
     /// `scopes[0]` merges parameters and body `var`/hoisted-`function` declarations into one flat
     /// scope so `resolve_local` checks a single scope in the 99% common case.
     scopes: Vec<LocalScope<'a>>,
+    // Reset and reuse block scopes on demand, retaining worker-local buffers.
+    next_scope: usize,
     block_scopes: LookupMap<NodeId, usize>,
     outer_vars: Vec<(u32, &'a JsString, NodeId, u8)>,
     pinned_props: PinnedIdSet,
@@ -508,7 +503,9 @@ struct LeafSimScratch<'a> {
     worklist: VecDeque<SimWork>,
     flag_checks: Vec<(NodeId, u8)>,
     polyfill_ref_nodes: Vec<(NodeId, u128)>,
-    scan: Vec<(NodeId, usize)>,
+    // Carry the token already read by the literal screen. It fits in the
+    // padding of (NodeId, usize) on 64-bit targets.
+    scan: Vec<(NodeId, Token, usize)>,
     /// Worker-local cache mapping property name -> `prop_universe` / `NEW_PROP_BIT` ID (with
     /// optional `PROP_EXPORTED_*` bits), or `u32::MAX` for extern properties. Safe for `'a`
     /// (`&'a Ast` is immutable) and turns repeat `GETPROP` / `this.prop` lookups across all work
@@ -522,6 +519,7 @@ impl<'a> Default for LeafSimScratch<'a> {
             locals: Vec::with_capacity(16),
             param_count: 0,
             scopes: vec![LocalScope::new(None)],
+            next_scope: 1,
             block_scopes: LookupMap::default(),
             outer_vars: Vec::with_capacity(16),
             pinned_props: PinnedIdSet::default(),
@@ -537,15 +535,24 @@ impl<'a> Default for LeafSimScratch<'a> {
 
 impl<'a> LeafSimScratch<'a> {
     #[inline]
+    fn new_block_scope(&mut self, n: NodeId, parent: usize) -> usize {
+        let id = self.next_scope;
+        self.next_scope += 1;
+        if id == self.scopes.len() {
+            self.scopes.push(LocalScope::new(Some(parent)));
+        } else {
+            self.scopes[id].reset(Some(parent));
+        }
+        self.block_scopes.insert(n, id);
+        id
+    }
+
+    #[inline]
     fn reset_for_function(&mut self) {
         self.locals.clear();
         self.param_count = 0;
-        if self.scopes.is_empty() {
-            self.scopes.push(LocalScope::new(None));
-        } else {
-            self.scopes.truncate(1);
-            self.scopes[0].reset(None);
-        }
+        self.next_scope = 1;
+        self.scopes[0].reset(None);
         self.block_scopes.clear();
         self.outer_vars.clear();
         self.pinned_props.clear();
@@ -773,6 +780,10 @@ impl RemoveUnusedCode {
                     // `InlineFunctions`), skipping any `FUNCTION` subtree whose summary stamp
                     // is already valid in O(1).
                     if !changed_scripts.is_empty() {
+                        let may_contain_function = |n: NodeId| {
+                            n.subtree_tokens(ast).may_have_function_or_class()
+                                && (n.has_children(ast) || n.is_function(ast))
+                        };
                         let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(64);
                         let mut depth_stack: Vec<u8> = Vec::with_capacity(16);
                         for script in changed_scripts {
@@ -780,7 +791,9 @@ impl RemoveUnusedCode {
                             depth_stack.clear();
                             let mut ch = script.get_first_child(ast);
                             while let Some(c) = ch {
-                                stack.push((c, false));
+                                if may_contain_function(c) {
+                                    stack.push((c, false));
+                                }
                                 ch = c.get_next(ast);
                             }
                             while let Some((node, is_exit)) = stack.pop() {
@@ -834,7 +847,9 @@ impl RemoveUnusedCode {
                                 }
                                 let mut c = node.get_first_child(ast);
                                 while let Some(ch) = c {
-                                    stack.push((ch, false));
+                                    if may_contain_function(ch) {
+                                        stack.push((ch, false));
+                                    }
                                     c = ch.get_next(ast);
                                 }
                             }
@@ -944,7 +959,7 @@ impl RemoveUnusedCode {
                     return;
                 }
                 let bit = 1u128 << idx;
-                polyfill_key_mask |= 1u64 << (key.hash_code() as u32 & 63);
+                polyfill_key_mask |= 1u64 << (key.hash_bits_u32() & 63);
                 polyfill_bits.insert(key.clone(), bit);
             }
         }
@@ -1166,7 +1181,7 @@ impl RemoveUnusedCode {
                 }
                 for key in discovered {
                     if let Some(bit) = compiler.remove_unused_code_cache.polyfill_bit(&key) {
-                        polyfill_key_mask |= 1u64 << (key.hash_code() as u32 & 63);
+                        polyfill_key_mask |= 1u64 << (key.hash_bits_u32() & 63);
                         polyfill_bits.insert(key, bit);
                     } else {
                         self.polyfill_mask_overflow = true;
@@ -1234,7 +1249,7 @@ impl RemoveUnusedCode {
                     return Some(candidates.to_vec());
                 }
                 let bit = 1u128 << idx;
-                polyfill_key_mask |= 1u64 << (key.hash_code() as u32 & 63);
+                polyfill_key_mask |= 1u64 << (key.hash_bits_u32() & 63);
                 polyfill_bits.insert(key.clone(), bit);
             }
         }
@@ -1878,9 +1893,13 @@ fn summarize_work_unit_into<'a>(
             }
             let mut child = n.get_first_child(ast);
             while let Some(c) = child {
-                // Childless leaf nodes (e.g. `NAME`, `NUMBER`, `STRINGLIT`, `THIS`) can never be
-                // `FUNCTION`, `CALL`, or ancestors of one.
-                if c.has_children(ast) {
+                // Only functions and potential nested polyfill calls are of interest.
+                // Leaf nodes cannot contain either, even without a cached summary.
+                let groups = c.subtree_tokens(ast);
+                if (groups.may_have_function_or_class()
+                    || (ctx.remove_unused_polyfills && groups.may_have_call()))
+                    && c.has_children(ast)
+                {
                     state.stack.push((c, false));
                 }
                 child = c.get_next(ast);
@@ -1918,7 +1937,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
     #[inline]
     fn polyfill_bit(&self, name: &JsString) -> Option<u128> {
         if self.ctx.remove_unused_polyfills
-            && (self.ctx.polyfill_key_mask & (1u64 << (name.hash_code() as u32 & 63)) != 0)
+            && (self.ctx.polyfill_key_mask & (1u64 << (name.hash_bits_u32() & 63)) != 0)
         {
             self.ctx.polyfill_bits.get(name).copied()
         } else {
@@ -2068,7 +2087,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
 
     #[inline]
     fn resolve_local(&self, scope_idx: usize, name: &JsString) -> Option<usize> {
-        let hash = name.hash_code() as u32;
+        let hash = name.hash_bits_u32();
         let scope = &self.scratch.scopes[scope_idx];
         if let Some(v) = scope.get(name, hash) {
             return Some(v);
@@ -2089,7 +2108,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
         if name == &*ARGUMENTS_JS_STR {
             return false;
         }
-        let hash = name.hash_code() as u32;
+        let hash = name.hash_bits_u32();
         for (existing_h, existing, _, existing_flags) in &mut self.scratch.outer_vars {
             if *existing_h == hash && *existing == name {
                 *existing_flags |= flags;
@@ -2294,17 +2313,23 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
         let ast = self.ctx.ast;
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
-            if !is_noop_leaf_token(c.get_token(ast)) {
-                self.sim_node(c, scope_idx)?;
+            let tok = c.get_token(ast);
+            if !is_noop_leaf_token(tok) {
+                self.sim_node_with_token(c, scope_idx, tok)?;
             }
             child = c.get_next(ast);
         }
         Some(())
     }
 
+    #[inline]
     fn sim_node(&mut self, n: NodeId, scope_idx: usize) -> Option<()> {
+        self.sim_node_with_token(n, scope_idx, n.get_token(self.ctx.ast))
+    }
+
+    fn sim_node_with_token(&mut self, n: NodeId, scope_idx: usize, token: Token) -> Option<()> {
         let ast = self.ctx.ast;
-        match n.get_token(ast) {
+        match token {
             Token::FUNCTION => {
                 if NodeUtil::is_function_declaration(ast, n) {
                     let fn_name_node = n.get_first_child(ast).unwrap();
@@ -3022,7 +3047,7 @@ fn summarize_leaf<'a, 'c>(
             || fn_name_ref == &*ARGUMENTS_JS_STR
             || fn_name_ref == &*EVAL_JS_STR
             || (ctx.remove_unused_polyfills
-                && (ctx.polyfill_key_mask & (1u64 << (fn_name_ref.hash_code() as u32 & 63)) != 0)
+                && (ctx.polyfill_key_mask & (1u64 << (fn_name_ref.hash_bits_u32() & 63)) != 0)
                 && ctx.polyfill_bits.contains_key(fn_name_ref)))
     {
         return None;
@@ -3055,7 +3080,7 @@ fn summarize_leaf<'a, 'c>(
         if name == &*ARGUMENTS_JS_STR || name == &*EVAL_JS_STR || sim.may_match_polyfill(name) {
             return None;
         }
-        let hash = name.hash_code() as u32;
+        let hash = name.hash_bits_u32();
         if sim.scratch.scopes[0].contains(name, hash) {
             return None;
         }
@@ -3082,13 +3107,14 @@ fn summarize_leaf<'a, 'c>(
     // Syntax screen + scope discovery over `body`.
     let mut child = body.get_first_child(ast);
     while let Some(c) = child {
-        if !is_noop_leaf_token(c.get_token(ast)) {
-            sim.scratch.scan.push((c, 0));
+        let token = c.get_token(ast);
+        if !is_noop_leaf_token(token) {
+            sim.scratch.scan.push((c, token, 0));
         }
         child = c.get_next(ast);
     }
-    while let Some((n, cur_scope)) = sim.scratch.scan.pop() {
-        let tok = n.get_token(ast);
+    while let Some((n, tok, cur_scope)) = sim.scratch.scan.pop() {
+        let mut child_scope = cur_scope;
         match tok {
             Token::FUNCTION => {
                 // Absorb nested function expressions and local function declarations whose own
@@ -3114,7 +3140,7 @@ fn summarize_leaf<'a, 'c>(
                     {
                         return None;
                     }
-                    let hash = fn_name.hash_code() as u32;
+                    let hash = fn_name.hash_bits_u32();
                     if sim.scratch.scopes[decl_scope].contains(fn_name, hash) {
                         return None;
                     }
@@ -3168,7 +3194,7 @@ fn summarize_leaf<'a, 'c>(
             }
             Token::GETPROP | Token::OPTCHAIN_GETPROP | Token::STRING_KEY => {
                 let s = n.get_string_ref(ast);
-                sim.prop_access_mask |= 1u64 << (s.hash_code() as u32 & 63);
+                sim.prop_access_mask |= 1u64 << (s.hash_bits_u32() & 63);
             }
             Token::CALL | Token::OPTCHAIN_CALL => {
                 let callee = n.get_first_child(ast).unwrap();
@@ -3212,7 +3238,10 @@ fn summarize_leaf<'a, 'c>(
                     return None;
                 }
             }
-            Token::VAR => {
+            Token::VAR | Token::LET | Token::CONST => {
+                // var binds in the function scope. Initializers still use the current
+                // lexical scope for all three declaration kinds.
+                let scope = if tok == Token::VAR { 0 } else { cur_scope };
                 let mut decl = n.get_first_child(ast);
                 while let Some(d) = decl {
                     if !d.is_name(ast) {
@@ -3225,9 +3254,9 @@ fn summarize_leaf<'a, 'c>(
                     {
                         return None;
                     }
-                    let hash = name.hash_code() as u32;
-                    match sim.scratch.scopes[0].get(name, hash) {
-                        Some(i) if i < sim.scratch.param_count => return None,
+                    let hash = name.hash_bits_u32();
+                    match sim.scratch.scopes[scope].get(name, hash) {
+                        Some(i) if scope == 0 && i < sim.scratch.param_count => return None,
                         Some(_) => {}
                         None => {
                             if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
@@ -3247,60 +3276,14 @@ fn summarize_leaf<'a, 'c>(
                                 deferred_props: Vec::new(),
                                 had_named_prop_assign: false,
                             });
-                            sim.scratch.scopes[0].insert(name, hash, idx);
+                            sim.scratch.scopes[scope].insert(name, hash, idx);
                         }
                     }
-                    if let Some(init) = d.get_first_child(ast)
-                        && !is_noop_leaf_token(init.get_token(ast))
-                    {
-                        sim.scratch.scan.push((init, cur_scope));
-                    }
-                    decl = d.get_next(ast);
-                }
-                continue;
-            }
-            Token::LET | Token::CONST => {
-                let mut decl = n.get_first_child(ast);
-                while let Some(d) = decl {
-                    if !d.is_name(ast) {
-                        return None;
-                    }
-                    let name = d.get_string_ref(ast);
-                    if name == &*ARGUMENTS_JS_STR
-                        || name == &*EVAL_JS_STR
-                        || sim.may_match_polyfill(name)
-                    {
-                        return None;
-                    }
-                    let hash = name.hash_code() as u32;
-                    match sim.scratch.scopes[cur_scope].get(name, hash) {
-                        Some(i) if cur_scope == 0 && i < sim.scratch.param_count => return None,
-                        Some(_) => {}
-                        None => {
-                            if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
-                                return None;
-                            }
-                            let is_removable = ctx.remove_local_vars
-                                && !ctx.coding_convention.is_exported(name, true);
-                            let idx = sim.scratch.locals.len();
-                            sim.scratch.locals.push(LocalVar {
-                                is_removable,
-                                has_non_local: false,
-                                has_function_literal: false,
-                                requires_local_literal: false,
-                                has_removables: false,
-                                is_benign_unused_param: false,
-                                continuations: SimPending::Empty,
-                                deferred_props: Vec::new(),
-                                had_named_prop_assign: false,
-                            });
-                            sim.scratch.scopes[cur_scope].insert(name, hash, idx);
+                    if let Some(init) = d.get_first_child(ast) {
+                        let token = init.get_token(ast);
+                        if !is_noop_leaf_token(token) {
+                            sim.scratch.scan.push((init, token, cur_scope));
                         }
-                    }
-                    if let Some(init) = d.get_first_child(ast)
-                        && !is_noop_leaf_token(init.get_token(ast))
-                    {
-                        sim.scratch.scan.push((init, cur_scope));
                     }
                     decl = d.get_next(ast);
                 }
@@ -3309,9 +3292,7 @@ fn summarize_leaf<'a, 'c>(
             Token::CATCH => {
                 let exc = n.get_first_child(ast).unwrap();
                 let block = exc.get_next(ast).unwrap();
-                let catch_scope = sim.scratch.scopes.len();
-                sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
-                sim.scratch.block_scopes.insert(n, catch_scope);
+                let catch_scope = sim.scratch.new_block_scope(n, cur_scope);
                 if exc.is_name(ast) {
                     if sim.scratch.locals.len() >= MAX_LEAF_LOCALS {
                         return None;
@@ -3323,7 +3304,7 @@ fn summarize_leaf<'a, 'c>(
                     {
                         return None;
                     }
-                    let hash = name.hash_code() as u32;
+                    let hash = name.hash_bits_u32();
                     let is_removable =
                         ctx.remove_local_vars && !ctx.coding_convention.is_exported(name, true);
                     let idx = sim.scratch.locals.len();
@@ -3342,89 +3323,44 @@ fn summarize_leaf<'a, 'c>(
                 } else if !exc.is_empty(ast) {
                     return None;
                 }
-                sim.scratch.scan.push((block, catch_scope));
+                sim.scratch
+                    .scan
+                    .push((block, block.get_token(ast), catch_scope));
                 continue;
             }
             Token::FOR | Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
-                // Only allocate a block scope for `for*` when its header declares `let`/`const`.
-                let next_scope = if ctx.has_let_const
+                if ctx.has_let_const
                     && n.get_first_child(ast)
                         .is_some_and(|c| matches!(c.get_token(ast), Token::LET | Token::CONST))
                 {
-                    let id = sim.scratch.scopes.len();
-                    sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
-                    sim.scratch.block_scopes.insert(n, id);
-                    id
-                } else {
-                    cur_scope
-                };
-                let mut c = n.get_first_child(ast);
-                while let Some(ch) = c {
-                    if !is_noop_leaf_token(ch.get_token(ast)) {
-                        sim.scratch.scan.push((ch, next_scope));
-                    }
-                    c = ch.get_next(ast);
+                    child_scope = sim.scratch.new_block_scope(n, cur_scope);
                 }
-                continue;
             }
-            Token::BLOCK => {
-                // Skip allocating empty block scopes when the block has no direct `let`/`const`/
-                // `function` or synthetic-block children.
-                let mut needs_scope = false;
-                if NodeUtil::creates_block_scope(ast, n) {
-                    let mut c = n.get_first_child(ast);
-                    while let Some(ch) = c {
-                        let ctok = ch.get_token(ast);
-                        if matches!(ctok, Token::LET | Token::CONST | Token::FUNCTION)
-                            || (ctok == Token::BLOCK && ch.is_synthetic_block(ast))
-                        {
-                            needs_scope = true;
-                            break;
-                        }
-                        c = ch.get_next(ast);
-                    }
-                }
-                let next_scope = if needs_scope {
-                    let id = sim.scratch.scopes.len();
-                    sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
-                    sim.scratch.block_scopes.insert(n, id);
-                    id
-                } else {
-                    cur_scope
-                };
+            Token::BLOCK if NodeUtil::creates_block_scope(ast, n) => {
+                // Elide a block's scope unless a direct child introduces bindings
+                // or it contains a synthetic block.
                 let mut c = n.get_first_child(ast);
                 while let Some(ch) = c {
-                    if !is_noop_leaf_token(ch.get_token(ast)) {
-                        sim.scratch.scan.push((ch, next_scope));
+                    let token = ch.get_token(ast);
+                    if matches!(token, Token::LET | Token::CONST | Token::FUNCTION)
+                        || (token == Token::BLOCK && ch.is_synthetic_block(ast))
+                    {
+                        child_scope = sim.scratch.new_block_scope(n, cur_scope);
+                        break;
                     }
                     c = ch.get_next(ast);
                 }
-                continue;
             }
-            Token::SWITCH_BODY => {
-                let next_scope = if NodeUtil::creates_block_scope(ast, n) {
-                    let id = sim.scratch.scopes.len();
-                    sim.scratch.scopes.push(LocalScope::new(Some(cur_scope)));
-                    sim.scratch.block_scopes.insert(n, id);
-                    id
-                } else {
-                    cur_scope
-                };
-                let mut c = n.get_first_child(ast);
-                while let Some(ch) = c {
-                    if !is_noop_leaf_token(ch.get_token(ast)) {
-                        sim.scratch.scan.push((ch, next_scope));
-                    }
-                    c = ch.get_next(ast);
-                }
-                continue;
+            Token::SWITCH_BODY if NodeUtil::creates_block_scope(ast, n) => {
+                child_scope = sim.scratch.new_block_scope(n, cur_scope);
             }
             _ => {}
         }
         let mut c = n.get_first_child(ast);
         while let Some(ch) = c {
-            if !is_noop_leaf_token(ch.get_token(ast)) {
-                sim.scratch.scan.push((ch, cur_scope));
+            let token = ch.get_token(ast);
+            if !is_noop_leaf_token(token) {
+                sim.scratch.scan.push((ch, token, child_scope));
             }
             c = ch.get_next(ast);
         }
@@ -3508,4 +3444,36 @@ fn summarize_leaf<'a, 'c>(
         pinned_props,
         required_pinned_props,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusing_block_scopes_clears_both_small_and_large_bindings() {
+        let mut ast = Ast::new();
+        let a = ast.new_node(Token::BLOCK);
+        let b = ast.new_node(Token::BLOCK);
+        let names: Vec<_> = (0..32)
+            .map(|i| JsString::from(format!("local{i}")))
+            .collect();
+        let mut scratch = LeafSimScratch::default();
+        for count in [32, 1, 15, 16, 17] {
+            scratch.reset_for_function();
+            assert!(scratch.block_scopes.is_empty());
+            let outer = scratch.new_block_scope(a, 0);
+            let parent = if count % 2 == 0 { outer } else { 0 };
+            let inner = scratch.new_block_scope(b, parent);
+            let scope = &mut scratch.scopes[inner];
+            assert_eq!(scope.parent, Some(parent));
+            // Exercise exact comparisons even when the spelling hashes collide.
+            for (i, name) in names.iter().take(count).enumerate() {
+                scope.insert(name, 0, i);
+            }
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(scope.get(name, 0), (i < count).then_some(i));
+            }
+        }
+    }
 }

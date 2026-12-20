@@ -1024,15 +1024,16 @@ impl NodeUtil {
     pub const KNOWN_CONSTANTS: &'static [&'static str] = &["undefined", "Infinity", "NaN"];
     // port: NodeUtil#canBeSideEffected
     pub fn can_be_side_effected(ast: &Ast, n: NodeId) -> bool {
-        Self::can_be_side_effected_internal(
-            &mut SideEffectContext::Ast(ast),
-            n,
-            &Self::KNOWN_CONSTANTS
+        // Rust-only (performance divergence): share Java's three known
+        // constants across calls instead of rebuilding their set per node.
+        static CONSTANTS: LazyLock<IndexSet<JsString>> = LazyLock::new(|| {
+            NodeUtil::KNOWN_CONSTANTS
                 .iter()
-                .map(|s| JsString::from(*s))
-                .collect(),
-            None,
-        )
+                .copied()
+                .map(JsString::from)
+                .collect()
+        });
+        Self::can_be_side_effected_internal(&mut SideEffectContext::Ast(ast), n, &CONSTANTS, None)
     }
     // port: NodeUtil#canBeSideEffected(Node, Set<String>, Scope)
     // A compiler is required when a scope is supplied, because scopes live in its arena.
@@ -1070,7 +1071,7 @@ impl NodeUtil {
                         Self::is_constant_var(compiler, n, scope)
                     }
                 };
-                return !is_constant && !known_constants.contains(&n.get_string(context.ast()));
+                return !is_constant && !known_constants.contains(n.get_string_ref(context.ast()));
             }
             Token::GETPROP => {
                 return !n
@@ -1976,17 +1977,31 @@ impl NodeUtil {
     pub fn is_any_for(ast: &Ast, n: NodeId) -> bool {
         n.is_vanilla_for(ast) || n.is_for_in(ast) || n.is_for_of(ast) || n.is_for_await_of(ast)
     }
+    // Rust-only (performance divergence): combine overlapping token sets at
+    // compile time. Each predicate then reads a single entry by token.
+    const fn with_tokens(mut set: [bool; 256], tokens: &[Token]) -> [bool; 256] {
+        let mut i = 0;
+        while i < tokens.len() {
+            set[tokens[i] as usize] = true;
+            i += 1;
+        }
+        set
+    }
+
+    const LOOP_STRUCTURE: [bool; 256] = Self::with_tokens(
+        [false; 256],
+        &[
+            Token::FOR,
+            Token::FOR_IN,
+            Token::FOR_OF,
+            Token::FOR_AWAIT_OF,
+            Token::DO,
+            Token::WHILE,
+        ],
+    );
     // port: NodeUtil#isLoopStructure
     pub fn is_loop_structure(ast: &Ast, n: NodeId) -> bool {
-        matches!(
-            n.get_token(ast),
-            Token::FOR
-                | Token::FOR_IN
-                | Token::FOR_OF
-                | Token::FOR_AWAIT_OF
-                | Token::DO
-                | Token::WHILE
-        )
+        Self::LOOP_STRUCTURE[n.get_token(ast) as usize]
     }
     // port: NodeUtil#getLoopCodeBlock
     pub fn get_loop_code_block(ast: &Ast, n: NodeId) -> Option<NodeId> {
@@ -2010,25 +2025,22 @@ impl NodeUtil {
         }
         false
     }
+    const CONTROL_STRUCTURE: [bool; 256] = Self::with_tokens(
+        Self::LOOP_STRUCTURE,
+        &[
+            Token::WITH,
+            Token::IF,
+            Token::LABEL,
+            Token::TRY,
+            Token::CATCH,
+            Token::SWITCH,
+            Token::CASE,
+            Token::DEFAULT_CASE,
+        ],
+    );
     // port: NodeUtil#isControlStructure
     pub fn is_control_structure(ast: &Ast, n: NodeId) -> bool {
-        matches!(
-            n.get_token(ast),
-            Token::FOR
-                | Token::FOR_IN
-                | Token::FOR_OF
-                | Token::FOR_AWAIT_OF
-                | Token::DO
-                | Token::WHILE
-                | Token::WITH
-                | Token::IF
-                | Token::LABEL
-                | Token::TRY
-                | Token::CATCH
-                | Token::SWITCH
-                | Token::CASE
-                | Token::DEFAULT_CASE
-        )
+        Self::CONTROL_STRUCTURE[n.get_token(ast) as usize]
     }
     // port: NodeUtil#isControlStructureCodeBlock
     pub fn is_control_structure_code_block(ast: &Ast, parent: NodeId, n: NodeId) -> bool {
@@ -2067,9 +2079,13 @@ impl NodeUtil {
             _ => panic!("{} does not have a condition.", n.to_string(ast)),
         }
     }
+    const STATEMENT_BLOCK_TOKENS: &[Token] =
+        &[Token::ROOT, Token::SCRIPT, Token::BLOCK, Token::MODULE_BODY];
+    const STATEMENT_BLOCK: [bool; 256] =
+        Self::with_tokens([false; 256], Self::STATEMENT_BLOCK_TOKENS);
     // port: NodeUtil#isStatementBlock
     pub fn is_statement_block(ast: &Ast, n: NodeId) -> bool {
-        n.is_root(ast) || n.is_script(ast) || n.is_block(ast) || n.is_module_body(ast)
+        Self::STATEMENT_BLOCK[n.get_token(ast) as usize]
     }
     // port: NodeUtil#createsBlockScope
     pub fn creates_block_scope(ast: &Ast, n: NodeId) -> bool {
@@ -2128,16 +2144,17 @@ impl NodeUtil {
         Token::NAMESPACE_ELEMENTS,
         Token::INTERFACE_MEMBERS,
     ];
+    const STATEMENT_PARENT: [bool; 256] =
+        Self::with_tokens([false; 256], Self::IS_STATEMENT_PARENT);
     // port: NodeUtil#isStatementParent
     pub fn is_statement_parent(ast: &Ast, parent: NodeId) -> bool {
-        Self::IS_STATEMENT_PARENT.contains(&parent.get_token(ast))
+        Self::STATEMENT_PARENT[parent.get_token(ast) as usize]
     }
+    const DECLARATION_PARENT: [bool; 256] =
+        Self::with_tokens(Self::STATEMENT_PARENT, &[Token::DECLARE, Token::EXPORT]);
     // port: NodeUtil#isDeclarationParent
     pub fn is_declaration_parent(ast: &Ast, parent: NodeId) -> bool {
-        match parent.get_token(ast) {
-            Token::DECLARE | Token::EXPORT => true,
-            _ => Self::is_statement_parent(ast, parent),
-        }
+        Self::DECLARATION_PARENT[parent.get_token(ast) as usize]
     }
     // port: NodeUtil#isSwitchCase
     pub fn is_switch_case(ast: &Ast, n: NodeId) -> bool {
@@ -2559,63 +2576,52 @@ impl NodeUtil {
     }
     // port: NodeUtil#referencesArgumentsHelper
     pub fn references_arguments_helper(ast: &Ast, node: NodeId) -> bool {
-        // Rust-only (performance divergence): single-dispatch leaf/GETPROP/NAME fast walker with
-        // cached interned `"arguments"` `ptr_eq`.
+        // Rust-only (performance divergence): cache the interned "arguments" name so the
+        // common comparison between two interned names only checks identity.
         static ARGS_JS: std::sync::OnceLock<JsString> = std::sync::OnceLock::new();
         let args_js = ARGS_JS.get_or_init(|| {
             closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("arguments")
         });
-        fn walk(ast: &Ast, node: NodeId, args_js: &JsString) -> bool {
-            match node.get_token(ast) {
-                Token::NUMBER
-                | Token::STRINGLIT
-                | Token::THIS
-                | Token::TRUE
-                | Token::FALSE
-                | Token::NULL
-                | Token::EMPTY
-                | Token::REGEXP
-                | Token::TEMPLATELIT_STRING
-                | Token::BIGINT
-                | Token::BREAK
-                | Token::CONTINUE
-                | Token::DEBUGGER => return false,
-                Token::NAME => {
-                    let s = node.get_string_ref(ast);
-                    if s.ptr_eq(args_js) || s == "arguments" {
+        // The last child has no remaining siblings. Continue at that node
+        // without another recursive call, including through property chains.
+        fn walk(ast: &Ast, mut node: NodeId, args_js: &JsString) -> bool {
+            loop {
+                match node.get_token(ast) {
+                    Token::NUMBER
+                    | Token::STRINGLIT
+                    | Token::THIS
+                    | Token::TRUE
+                    | Token::FALSE
+                    | Token::NULL
+                    | Token::EMPTY
+                    | Token::REGEXP
+                    | Token::TEMPLATELIT_STRING
+                    | Token::BIGINT
+                    | Token::BREAK
+                    | Token::CONTINUE
+                    | Token::DEBUGGER => return false,
+                    Token::NAME if node.get_string_ref(ast) == args_js => return true,
+                    Token::GETPROP | Token::OPTCHAIN_GETPROP => {
+                        let Some(c) = node.get_first_child(ast) else {
+                            return false;
+                        };
+                        node = c;
+                        continue;
+                    }
+                    Token::FUNCTION if !node.is_arrow_function(ast) => return false,
+                    _ => {}
+                }
+                let Some(mut c) = node.get_first_child(ast) else {
+                    return false;
+                };
+                while let Some(next) = c.get_next(ast) {
+                    if walk(ast, c, args_js) {
                         return true;
                     }
-                    if let Some(mut c) = node.get_first_child(ast) {
-                        loop {
-                            if walk(ast, c, args_js) {
-                                return true;
-                            }
-                            let Some(next) = c.get_next(ast) else {
-                                break;
-                            };
-                            c = next;
-                        }
-                    }
-                    return false;
+                    c = next;
                 }
-                Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                    return node
-                        .get_first_child(ast)
-                        .is_some_and(|c| walk(ast, c, args_js));
-                }
-                Token::FUNCTION if !node.is_arrow_function(ast) => {
-                    return false;
-                }
-                _ => {}
+                node = c;
             }
-            let mut c = node.get_first_child(ast);
-            while let Some(ch) = c {
-                if walk(ast, ch, args_js) {
-                    return true;
-                }
-                c = ch.get_next(ast);
-            }
-            false
         }
         walk(ast, node, args_js)
     }
@@ -3879,13 +3885,13 @@ impl NodeUtil {
     pub const MATCH_NOT_FUNCTION: fn(&Ast, NodeId) -> bool = |ast, n| !n.is_function(ast);
     pub const MATCH_ANYTHING_BUT_NON_ARROW_FUNCTION: fn(&Ast, NodeId) -> bool =
         |ast, n| !Self::is_non_arrow_function(ast, n);
+    const SHALLOW_STATEMENT_TREE: [bool; 256] = Self::with_tokens(
+        Self::with_tokens(Self::CONTROL_STRUCTURE, Self::STATEMENT_BLOCK_TOKENS),
+        &[Token::SWITCH_BODY],
+    );
     // port: NodeUtil#isShallowStatementTree
     pub fn is_shallow_statement_tree(ast: &Ast, n: Option<NodeId>) -> bool {
-        n.is_none_or(|n| {
-            Self::is_control_structure(ast, n)
-                || Self::is_statement_block(ast, n)
-                || n.is_switch_body(ast)
-        })
+        n.is_none_or(|n| Self::SHALLOW_STATEMENT_TREE[n.get_token(ast) as usize])
     }
 }
 

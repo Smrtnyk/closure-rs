@@ -1432,11 +1432,10 @@ impl DefaultPassConfig {
             .set_precondition_check(Arc::new(Self::require_properties_are_statically_analyzable))
             .set_state_precondition_check(Arc::new(Self::require_optimization_colors))
             .set_internal_factory(Arc::new(|compiler| {
+                // Rust-only (performance divergence): use the same interned set as
+                // RenameProperties instead of converting every extern spelling again.
                 let extern_properties =
-                    closure_rhino::check_not_null!(compiler.get_extern_properties())
-                        .iter()
-                        .map(|name| closure_rhino::js_string::JsString::from(name.as_str()))
-                        .collect();
+                    closure_rhino::check_not_null!(compiler.get_extern_property_set_js());
                 Box::new(
                     crate::disambiguate::ambiguate_properties::AmbiguateProperties::new(
                         compiler,
@@ -1446,7 +1445,7 @@ impl DefaultPassConfig {
                         compiler
                             .get_options()
                             .get_property_reserved_naming_non_first_chars(),
-                        &extern_properties,
+                        extern_properties,
                     ),
                 )
             }))

@@ -956,19 +956,33 @@ pub struct JSDocInfo {
 }
 impl JSDocInfo {
     // port: JSDocInfo#JSDocInfo
-    fn new(bits: u64, props: &BTreeMap<u32, PropertyValue>) -> Self {
+    fn new(bits: u64, props: impl ExactSizeIterator<Item = (u32, PropertyValue)>) -> Self {
+        // Rust-only (performance divergence): pack owned values directly. Most
+        // declarations have at most one property, which fits inline.
+        let count = props.len();
         let mut keys = 0;
-        let mut values = vec![];
-        for (&bit, value) in props {
-            if !PROPERTIES[bit as usize].is_default(value) {
-                keys |= 1 << bit;
-                values.push(value.clone());
+        let mut values = props.filter_map(|(bit, value)| {
+            if PROPERTIES[bit as usize].is_default(&value) {
+                return None;
             }
-        }
+            keys |= 1 << bit;
+            Some(value)
+        });
+        let property_values = match (values.next(), values.next()) {
+            (None, _) => PackedPropertyValues::Empty,
+            (Some(value), None) => PackedPropertyValues::Single(value),
+            (Some(first), Some(second)) => {
+                let mut all = Vec::with_capacity(count);
+                all.push(first);
+                all.push(second);
+                all.extend(values);
+                PackedPropertyValues::Multiple(all)
+            }
+        };
         Self {
             property_bits: bits,
             property_keys_bitset: keys,
-            property_values: Self::pack_property_values(values.into_iter()),
+            property_values,
         }
     }
     // port: JSDocInfo#packPropertyValues
@@ -1080,11 +1094,15 @@ impl JSDocInfo {
         self.property_bits
     }
     // port: JSDocInfo#asMap
-    fn as_map(&self) -> BTreeMap<u32, PropertyValue> {
-        PROPERTIES
-            .iter()
-            .filter_map(|p| p.get(self).map(|v| (p.bit, v.clone())))
-            .collect()
+    fn property_entries(&self) -> impl ExactSizeIterator<Item = (u32, &PropertyValue)> {
+        // Rust-only (performance divergence): iterate the packed values in increasing
+        // property-bit order. Only a mutable builder needs to materialize the map.
+        let mut keys = self.property_keys_bitset;
+        self.property_values().iter().map(move |value| {
+            let bit = keys.trailing_zeros();
+            keys &= keys - 1;
+            (bit, value)
+        })
     }
     // port: JSDocInfo#builder
     pub fn builder() -> Builder {
@@ -1095,49 +1113,52 @@ impl JSDocInfo {
         // Copy collections: Closure does not mutate shared collections after build/toBuilder.
         Builder {
             bits: self.property_bits & !Bit::INLINE_TYPE.mask(),
-            props: self.as_map(),
+            props: self
+                .property_entries()
+                .map(|(bit, v)| (bit, v.clone()))
+                .collect(),
             populated: true,
             ..Builder::default()
         }
     }
     // port: JSDocInfo#toBuilder(TypeTransform)
-    fn to_builder_with_transform(
+    fn clone_with_transform(
         &self,
         ast: &mut Ast,
         mut transform: Option<&mut TypeTransform<'_>>,
-    ) -> Builder {
-        let mut builder = self.to_builder();
-        for (&bit, value) in builder.props.iter_mut() {
-            *value = PROPERTIES[bit as usize].clone_value(ast, value, &mut transform);
-        }
-        builder
+    ) -> Self {
+        Self::new(
+            self.property_bits & !Bit::INLINE_TYPE.mask(),
+            self.property_entries().map(|(bit, value)| {
+                (
+                    bit,
+                    PROPERTIES[bit as usize].clone_value(ast, value, &mut transform),
+                )
+            }),
+        )
     }
     // port: JSDocInfo#clone
     pub fn clone_info(&self) -> Self {
-        self.to_builder().build().unwrap().as_ref().clone()
+        // toBuilder clears the inline type bit. The other fields are already packed.
+        Self {
+            property_bits: self.property_bits & !Bit::INLINE_TYPE.mask(),
+            ..self.clone()
+        }
     }
     // port: JSDocInfo#clone(boolean)
     pub fn clone_with_type_nodes(&self, ast: &mut Ast, clone_type_nodes: bool) -> Self {
         if clone_type_nodes {
-            self.to_builder_with_transform(ast, Some(&mut |ast, t| Arc::new(t.copy(ast))))
-                .build()
-                .unwrap()
-                .as_ref()
-                .clone()
+            self.clone_with_transform(ast, Some(&mut |ast, t| Arc::new(t.copy(ast))))
         } else {
             self.clone_info()
         }
     }
     // port: JSDocInfo#cloneAndReplaceTypeNames
     pub fn clone_and_replace_type_names(&self, ast: &mut Ast, names: &IndexSet<JsString>) -> Self {
-        self.to_builder_with_transform(
+        self.clone_with_transform(
             ast,
             Some(&mut |ast, t| Arc::new(t.replace_names_with_unknown_type(ast, names))),
         )
-        .build()
-        .unwrap()
-        .as_ref()
-        .clone()
     }
     // port: JSDocInfo#areEquivalent
     pub fn are_equivalent(ast: &Ast, a: Option<&Self>, b: Option<&Self>) -> bool {
@@ -1930,8 +1951,11 @@ impl JSDocInfo {
     }
     // port: JSDocInfo#getSuppressions
     pub fn get_suppressions(&self) -> IndexSet<JsString> {
-        self.get_suppressions_and_their_description()
-            .iter()
+        SUPPRESSIONS
+            .get(self)
+            .and_then(PropertyValue::as_suppressions)
+            .into_iter()
+            .flatten()
             .flat_map(|(s, _)| s.iter().cloned())
             .collect()
     }
@@ -2199,11 +2223,17 @@ impl Builder {
     pub fn build(&mut self) -> Option<Arc<JSDocInfo>> {
         self.build_with_always(false)
     }
+    /// Rust-only (performance divergence): transfer the properties when the caller
+    /// discards the builder. The reusable Java-style build retains its collections.
+    pub fn build_once(self) -> Option<Arc<JSDocInfo>> {
+        self.populated
+            .then(|| Arc::new(JSDocInfo::new(self.bits, self.props.into_iter())))
+    }
     // port: JSDocInfo.Builder#build(boolean)
     pub fn build_with_always(&mut self, always: bool) -> Option<Arc<JSDocInfo>> {
         // Copy collections: Closure does not mutate shared collections after build/toBuilder.
         if self.populated || always {
-            let info = JSDocInfo::new(self.bits, &self.props);
+            let info = JSDocInfo::new(self.bits, self.props.iter().map(|(&k, v)| (k, v.clone())));
             self.populated = false;
             Some(Arc::new(info))
         } else {

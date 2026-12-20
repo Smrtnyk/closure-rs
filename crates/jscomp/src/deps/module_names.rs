@@ -16,7 +16,6 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
 //   src/com/google/javascript/jscomp/deps/ModuleNames.java.
 
-use closure_rhino::java_lang::string::split;
 pub struct ModuleNames;
 impl ModuleNames {
     pub const MODULE_SLASH: &'static str = "/";
@@ -30,38 +29,32 @@ impl ModuleNames {
     }
     // port: ModuleNames#escapePath
     pub fn escape_path(input: &str) -> String {
-        // Rust-only (performance divergence): single-pass escape before canonicalization instead
-        // of seven chained `String::replace` allocations.
-        let mut escaped = String::with_capacity(input.len());
-        for b in input.bytes() {
-            match b {
-                b':' => escaped.push('-'),
-                b'\\' => escaped.push('/'),
-                b' ' => escaped.push_str("%20"),
-                b'[' => escaped.push_str("%5B"),
-                b']' => escaped.push_str("%5D"),
-                b'<' => escaped.push_str("%3C"),
-                b'>' => escaped.push_str("%3E"),
-                _ if b < 0x80 => escaped.push(b as char),
-                _ => {
-                    // Non-ASCII: fall back to exact char-preserving single-pass loop.
-                    escaped.clear();
-                    for ch in input.chars() {
-                        match ch {
-                            ':' => escaped.push('-'),
-                            '\\' => escaped.push('/'),
-                            ' ' => escaped.push_str("%20"),
-                            '[' => escaped.push_str("%5B"),
-                            ']' => escaped.push_str("%5D"),
-                            '<' => escaped.push_str("%3C"),
-                            '>' => escaped.push_str("%3E"),
-                            _ => escaped.push(ch),
-                        }
-                    }
-                    break;
-                }
+        // Rust-only (performance divergence): copy runs between ASCII escapes.
+        // Leave the common path borrowed until canonicalization.
+        let mut escaped = String::new();
+        let mut start = 0;
+        for (i, b) in input.bytes().enumerate() {
+            let replacement = match b {
+                b':' => "-",
+                b'\\' => "/",
+                b' ' => "%20",
+                b'[' => "%5B",
+                b']' => "%5D",
+                b'<' => "%3C",
+                b'>' => "%3E",
+                _ => continue,
+            };
+            if start == 0 {
+                escaped.reserve(input.len());
             }
+            escaped.push_str(&input[start..i]);
+            escaped.push_str(replacement);
+            start = i + 1;
         }
+        if start == 0 {
+            return Self::canonicalize_path(input);
+        }
+        escaped.push_str(&input[start..]);
         Self::canonicalize_path(&escaped)
     }
     // port: ModuleNames#toJSIdentifier
@@ -116,50 +109,41 @@ impl ModuleNames {
     }
     // port: ModuleNames#canonicalizePath
     pub fn canonicalize_path(path: &str) -> String {
-        let parts = split(path, Self::MODULE_SLASH);
-        let mut buffer: Vec<Option<&str>> = vec![None; parts.len()];
-        let mut position = 0;
-        let mut available = 0;
-
-        let absolute_path = parts.len() > 1 && parts[0].is_empty();
-        if absolute_path {
-            // If the path starts with "/" (so the left side, index zero, is empty), then the path will
-            // always remain absolute. Make the first segment unavailable to touch.
-            available -= 1;
+        // Rust-only (performance divergence): Java split("/") drops all
+        // trailing empties, but keeps empties between slashes. The separator
+        // is ASCII, so borrowed UTF-8 segments give the same split.
+        let path = path.trim_end_matches('/');
+        // Both "." and ".." end in a dot followed by a slash or end of input.
+        if !path.ends_with('.') && !path.contains("./") {
+            return path.to_owned();
         }
-
-        for part in &parts {
-            if part == "." {
-                continue;
-            }
-
-            if part == ".." {
-                if available > 0 {
-                    // Consume the previous segment.
-                    position -= 1;
-                    available -= 1;
-                    buffer[position] = None;
-                } else if !absolute_path {
-                    // If this is a relative path, retain "..", as it can't be consumed on the left.
-                    buffer[position] = Some(part);
-                    position += 1;
+        let absolute = path.starts_with('/');
+        let mut out = String::with_capacity(path.len());
+        let mut count = 0;
+        // An absolute root and unmatched leading ".." cannot be removed.
+        let mut fixed = usize::from(absolute);
+        for part in path.split('/') {
+            match part {
+                "." => continue,
+                ".." if count > fixed => {
+                    out.truncate(out.rfind('/').unwrap_or(0));
+                    count -= 1;
+                    continue;
                 }
-                continue;
+                ".." if absolute => continue,
+                ".." => fixed += 1,
+                _ => {}
             }
-
-            buffer[position] = Some(part);
-            position += 1;
-            available += 1;
+            // port: ModuleNames#MODULE_JOINER
+            if count != 0 {
+                out.push('/');
+            }
+            out.push_str(part);
+            count += 1;
         }
-
-        if absolute_path && position == 1 {
-            return Self::MODULE_SLASH.into(); // special-case single absolute segment as joining [""] doesn't work
+        if absolute && count == 1 {
+            out.push('/');
         }
-        // port: ModuleNames#MODULE_JOINER (Joiner.on(MODULE_SLASH).join(Arrays.copyOf(buffer, position)))
-        buffer[..position]
-            .iter()
-            .map(|part| part.expect("null"))
-            .collect::<Vec<_>>()
-            .join(Self::MODULE_SLASH)
+        out
     }
 }

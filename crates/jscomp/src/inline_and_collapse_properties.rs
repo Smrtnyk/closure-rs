@@ -4311,8 +4311,7 @@ impl CollapseProperties {
             // If the name cannot be collapsed, skip it.
             let q_name = objlit_name
                 .get_full_name(namespace)
-                .concat(&JsString::from("."))
-                .concat(&prop_name);
+                .concat_with_separator(u16::from(b'.'), &prop_name);
             let p = self.name_map.get(&q_name).copied();
             if let Some(p) = p
                 && !self.can_collapse(compiler, namespace, p)
@@ -4460,18 +4459,20 @@ impl CollapseProperties {
             // encoding from '.' -> '$'.
             prop = prop.replace(&JsString::from("$"), &JsString::from("$0"));
         }
-        let dollar = JsString::from("$");
-        let mut result = root.concat(&dollar).concat(&prop);
+        // Preserve the unsuffixed spelling when checking numbered aliases.
+        let alias = root.concat_with_separator(u16::from(b'$'), &prop);
+        if !self.name_map.contains_key(&alias) {
+            return alias;
+        }
         let mut id = 1;
-        while self.name_map.contains_key(&result) {
-            result = root
-                .concat(&dollar)
-                .concat(&prop)
-                .concat(&dollar)
-                .concat(&JsString::from(id.to_string()));
+        loop {
+            let result =
+                alias.concat_with_separator(u16::from(b'$'), &JsString::from(id.to_string()));
+            if !self.name_map.contains_key(&result) {
+                return result;
+            }
             id += 1;
         }
-        result
     }
 }
 

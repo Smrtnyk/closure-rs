@@ -272,6 +272,7 @@ impl PackedRows<&[u8]> {
                 }
             };
             ast.links.push(NodeLinks {
+                subtree_tokens: Default::default(),
                 subtree_size_and_kind: packed_kind,
                 token: self.tokens[usize::from(row[20])],
                 parent: link(word(row, 0)),
@@ -299,10 +300,9 @@ impl PackedRows<&[u8]> {
                 .map(|row| properties[usize::from(word(row, 16))].5),
         );
         if has_any_jsdoc {
-            for (i, row) in rows.iter().enumerate() {
+            for row in rows {
                 if let Some(info) = &properties[usize::from(word(row, 16))].2 {
                     ast.presence.note_jsdoc(info);
-                    ast.jsdocs.insert(map.node_at(i), Arc::clone(info));
                 }
             }
         }
@@ -349,6 +349,7 @@ impl PackedRows<&[u8]> {
             };
             Node {
                 links: NodeLinks {
+                    subtree_tokens: Default::default(),
                     subtree_size_and_kind: 0,
                     token: self.tokens[usize::from(row[20])],
                     parent: link(0),
@@ -681,7 +682,6 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
                 let slot = dst.arena_index();
                 if let Some(info) = doc {
                     ast.presence.note_jsdoc(info);
-                    ast.jsdocs.insert(dst, Arc::clone(info));
                 }
                 ast.props[slot] = list.clone();
                 ast.prop_masks[slot] = mask;
@@ -1361,6 +1361,11 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
         u8::try_from(idx).expect("token table fits in u8")
     }
 
+    /// Index in the bundle's shared string table, independent of process-local pool IDs.
+    pub fn interned_string_id(&self, units: &[u16]) -> Option<u32> {
+        self.interned_strings.get(units).copied()
+    }
+
     fn intern_global_string(&mut self, units: &[u16]) -> u32 {
         if let Some(&id) = self.interned_strings.get(units) {
             return id;
@@ -1832,7 +1837,6 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
 struct LoadedProfile {
     spilled_head: Option<Arc<PropListItem>>,
     prop_mask: u64,
-    jsdoc: Option<Arc<JSDocInfo>>,
     inline_source_id: u16,
     change_time: i32,
     side_effect_flags: u8,
@@ -1907,6 +1911,11 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             scripts_bytes,
             total_nodes,
         }
+    }
+
+    #[inline]
+    pub fn interned_string(&self, id: u32) -> &JsString {
+        &self.interned[id as usize]
     }
 
     #[inline]
@@ -1994,7 +2003,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         source_id: Option<u16>,
         map: PreparsedIdMap,
         local_strings: &[JsString],
-    ) -> (Vec<LoadedProfile>, usize, bool, bool) {
+    ) -> (Vec<LoadedProfile>, bool, bool) {
         let expr_count = r.varint_u32() as usize;
         let mut expressions = Vec::with_capacity(expr_count);
         if expr_count > 0 {
@@ -2160,7 +2169,6 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         profiles.push(LoadedProfile {
             spilled_head: None,
             prop_mask: 0,
-            jsdoc: None,
             inline_source_id: 0,
             change_time: 0,
             side_effect_flags: 0,
@@ -2178,7 +2186,11 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             let mut prop_mask = r.varint_u64();
             let flags = r.u8();
             let mut inline_source_id = if flags & 1 != 0 { sf_id_val } else { 0 };
-            let jsdoc = (flags & 2 != 0).then(|| Arc::clone(&docs[r.varint_u32() as usize]));
+            if flags & 2 != 0 {
+                // The bundle stores this index as well as the property list.
+                // Keep reading and validating it for the same bundle format.
+                let _ = &docs[r.varint_u32() as usize];
+            }
             let mut spilled_head =
                 (flags & 4 != 0).then(|| Arc::clone(&spilled_props[r.varint_u32() as usize]));
             let change_time = if flags & 8 != 0 {
@@ -2202,14 +2214,13 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             profiles.push(LoadedProfile {
                 spilled_head,
                 prop_mask,
-                jsdoc,
                 inline_source_id,
                 change_time,
                 side_effect_flags,
             });
         }
         assert!(r.is_empty(), "trailing bytes in fast extern script");
-        (profiles, docs_count, has_any_ct, has_any_se)
+        (profiles, has_any_ct, has_any_se)
     }
 
     pub fn append_script(
@@ -2260,7 +2271,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
 
         if !needs_bound_insert {
             // Fast bulk path (127 of 128 scripts): constant link shift, zero serde, zero
-            // split_inline_from_list, zero note_jsdoc, single-pass column fill.
+            // split_inline_from_list, zero note_jsdoc.
             base.checked_add(u32::try_from(node_count).unwrap())
                 .expect("Node arena capacity exceeded");
             let map = PreparsedIdMap {
@@ -2268,23 +2279,11 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 bound_at: None,
             };
             let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let (profiles, docs_count, has_any_ct, has_any_se) =
+            let (profiles, has_any_ct, has_any_se) =
                 self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
 
             if !other_kinds.is_empty() {
                 ast.other_kinds.reserve(other_kinds.len());
-            }
-            if docs_count > 0 {
-                // Rust-only (performance divergence): pre-size `ast.jsdocs` once on the first
-                // script of the 128-file browser extern bundle instead of rehashing repeatedly as
-                // each extern script adds ~50-500 JSDoc entries. Cap at 28,000 (<= 7/8 of 32,768)
-                // so hashbrown allocates 32,768 buckets instead of rounding up to 65,536.
-                let reserve = if ast.jsdocs.is_empty() && self.script_table.len() >= 64 {
-                    docs_count.max(28_000)
-                } else {
-                    docs_count
-                };
-                ast.jsdocs.reserve(reserve);
             }
             ast.links.reserve(node_count);
             ast.strings.reserve(node_count);
@@ -2296,7 +2295,10 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             let mut other_iter = other_kinds.into_iter();
             let word = |row: &[u8; FAST_ROW_BYTES], at| u16::from_le_bytes([row[at], row[at + 1]]);
             let link = |local: u16| {
-                NonZeroU32::new(u32::from(local)).map(|n| NodeId(n.checked_add(base).unwrap()))
+                let shifted = u32::from(local)
+                    .checked_add(base)
+                    .expect("extern node index");
+                NonZeroU32::new(if local != 0 { shifted } else { 0 }).map(NodeId)
             };
             for (i, row) in rows.iter().enumerate() {
                 let first_link = link(word(row, 2));
@@ -2371,6 +2373,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     }
                 };
                 ast.links.push(NodeLinks {
+                    subtree_tokens: Default::default(),
                     subtree_size_and_kind: packed_kind,
                     token: self.tokens[usize::from(row[20])],
                     parent: link(word(row, 0)),
@@ -2379,19 +2382,20 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     previous: link(word(row, 6)),
                 });
                 ast.strings.push(str_slot);
-                ast.cold.push(NodeCold {
-                    lineno_charno: i32::from_le_bytes([row[8], row[9], row[10], row[11]]),
-                    length: i32::from_le_bytes([row[12], row[13], row[14], row[15]]),
-                    original_name: None,
-                });
                 let profile = &profiles[usize::from(word(row, 16))];
                 ast.props.push(profile.spilled_head.clone());
-                ast.prop_masks.push(profile.prop_mask);
-                ast.source_files.push(profile.inline_source_id);
-                if let Some(info) = &profile.jsdoc {
-                    ast.jsdocs.insert(map.node_at(i), Arc::clone(info));
-                }
             }
+            // Rust-only (performance divergence): fill these independent columns with
+            // exact-length iterators so the inner loops need no per-row capacity checks.
+            ast.cold.extend(rows.iter().map(|row| NodeCold {
+                lineno_charno: i32::from_le_bytes([row[8], row[9], row[10], row[11]]),
+                length: i32::from_le_bytes([row[12], row[13], row[14], row[15]]),
+                original_name: None,
+            }));
+            let metadata = rows.iter().map(|row| &profiles[usize::from(word(row, 16))]);
+            ast.prop_masks.extend(metadata.clone().map(|p| p.prop_mask));
+            ast.source_files
+                .extend(metadata.map(|p| p.inline_source_id));
             for (i, str_ref) in original_names {
                 NodeId::store_original_name(
                     ast,
@@ -2520,6 +2524,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     }
                 };
                 ast.links.push(NodeLinks {
+                    subtree_tokens: Default::default(),
                     subtree_size_and_kind: packed_kind,
                     token: self.tokens[usize::from(row[20])],
                     parent: link(word(row, 0)),
@@ -2548,11 +2553,8 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 );
             }
             let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let (profiles, docs_count, has_any_ct, has_any_se) =
+            let (profiles, has_any_ct, has_any_se) =
                 self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
-            if docs_count > 0 {
-                ast.jsdocs.reserve(docs_count);
-            }
             for (i, row) in rows.iter().enumerate() {
                 let profile_idx = usize::from(word(row, 16));
                 if profile_idx == 0 {
@@ -2564,9 +2566,6 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 ast.props[slot] = profile.spilled_head.clone();
                 ast.prop_masks[slot] = profile.prop_mask;
                 ast.source_files[slot] = profile.inline_source_id;
-                if let Some(info) = &profile.jsdoc {
-                    ast.jsdocs.insert(dst, Arc::clone(info));
-                }
                 if has_any_ct && profile.change_time != 0 {
                     ast.set_inline_change_time(slot, profile.change_time);
                 }
@@ -2764,6 +2763,7 @@ mod tests {
         let root = ast.new_node(Token::BLOCK);
         let empty = || Node {
             links: NodeLinks {
+                subtree_tokens: Default::default(),
                 subtree_size_and_kind: 0,
                 token: Token::EMPTY,
                 parent: None,

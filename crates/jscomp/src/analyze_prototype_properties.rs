@@ -339,7 +339,7 @@ impl AnalyzePrototypeProperties {
                 // The first run: the externs' property names and a little more than the benchmark
                 // bundles needed per node outside the externs.
                 let names = compiler
-                    .get_extern_properties()
+                    .get_extern_property_set_js()
                     .map_or(0, |names| names.len());
                 let nodes = compiler.estimated_program_nodes();
                 AnalysisSizes {
@@ -1748,8 +1748,8 @@ impl Callback for ProcessExternProperties<'_> {
                 t.bundled_script_prefix(script, closure_rhino::node::SnapshotUse::Syntax)
             && facts.normalize_clean
         {
-            for &name in facts.properties {
-                self.mark_extern_property(&JsString::from(name));
+            for name in facts.property_names() {
+                self.mark_extern_property(&name);
             }
             t.traverse_script_suffix(script, parent, first, self);
             return false;

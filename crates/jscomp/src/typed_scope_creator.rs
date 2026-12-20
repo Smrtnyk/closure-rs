@@ -2207,8 +2207,7 @@ impl<'a> AbstractScopeBuilder<'a> {
             <dyn ScopedName>::of(
                 imported_module_object
                     .get_name(compiler)
-                    .concat(&JsString::from("."))
-                    .concat(&optional_property.unwrap()),
+                    .concat_with_separator(u16::from(b'.'), &optional_property.unwrap()),
                 imported_module_object.get_scope_root(compiler),
             )
         };

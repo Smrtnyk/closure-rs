@@ -130,11 +130,7 @@ impl CheckExtraRequires {
             return;
         }
         let js_doc = NodeUtil::get_best_jsdoc_info(compiler, call);
-        if js_doc.is_some_and(|js_doc| {
-            js_doc
-                .get_suppressions()
-                .contains(&JsString::from("extraRequire"))
-        }) {
+        if js_doc.is_some_and(|js_doc| js_doc.has_suppression("extraRequire")) {
             // There is a @suppress {extraRequire} on the call node or its enclosing statement.
             // This is one of the acceptable places for a @suppress, per
             // https://github.com/google/closure-compiler/wiki/@suppress-annotations

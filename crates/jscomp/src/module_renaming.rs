@@ -61,15 +61,12 @@ impl ModuleRenaming {
             // scope), which joins back to the module name, so that the result is built from code
             // units without the intermediate strings (each a reference-count decrement when
             // dropped).
-            let mut units = variable_name.as_units().to_vec();
+            let module = module_metadata.path_module_name().as_units();
+            let local = variable_name.as_units();
+            let mut units = Vec::with_capacity(local.len() + 2 + module.len());
+            units.extend_from_slice(local);
             units.extend_from_slice(&[u16::from(b'$'); 2]);
-            units.extend(
-                module_metadata
-                    .path()
-                    .unwrap()
-                    .to_module_name()
-                    .encode_utf16(),
-            );
+            units.extend_from_slice(module);
             return QualifiedName::of_units(&units);
         }
         QualifiedName::of(variable_name.concat(&JsString::from("$$")).concat(
@@ -333,11 +330,11 @@ impl GlobalizedModuleName {
                 };
             }
             ModuleType::ES6_MODULE | ModuleType::COMMON_JS => {
-                let module_name = JsString::from(module_metadata.path().unwrap().to_module_name());
+                let module_name = module_metadata.path_module_name();
                 return GlobalizedModuleName {
                     alias_name: QualifiedName::of(module_name.clone()),
                     root_name_type: ModuleRenaming::get_name_root_type(
-                        &module_name,
+                        module_name,
                         &mut global_typed_scope,
                     ),
                 };

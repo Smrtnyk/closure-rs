@@ -206,6 +206,22 @@ pub(crate) enum PropertyTable {
     Large(Arc<LargePropertyTable>),
 }
 
+/// Rust-only (performance divergence): large property tables compare the same names
+/// many times in Java UTF-16 order. Cache up to eight leading bytes per sort key.
+/// Stop at the first unit >= 255 so two saturated units never compare by their suffix.
+/// The full string breaks all ties, including zero padding and non-Latin-1 text.
+fn property_sort_key(name: &JsString) -> (u64, &JsString) {
+    let mut prefix = [0; 8];
+    for (byte, &unit) in prefix.iter_mut().zip(name.as_units()) {
+        if unit >= u16::from(u8::MAX) {
+            *byte = u8::MAX;
+            break;
+        }
+        *byte = unit as u8;
+    }
+    (u64::from_be_bytes(prefix), name)
+}
+
 impl PropertyTable {
     #[inline]
     pub(crate) fn get(&self, name: &JsString) -> Option<PropertyId> {
@@ -728,22 +744,22 @@ impl PropertyMap {
         const INLINE_CAP: usize = 16;
         let mut inline: [Option<&JsString>; INLINE_CAP] = [None; INLINE_CAP];
         let mut inline_len = 0usize;
-        let mut spill: Vec<&JsString> = Vec::new();
+        let mut spill = Vec::new();
         macro_rules! push_matched {
             ($k:expr) => {{
                 let k = $k;
                 if pred(k) {
                     if !spill.is_empty() {
-                        spill.push(k);
+                        spill.push(property_sort_key(k));
                     } else if inline_len < INLINE_CAP {
                         inline[inline_len] = Some(k);
                         inline_len += 1;
                     } else {
                         spill.reserve(INLINE_CAP * 2);
                         for slot in &inline[..inline_len] {
-                            spill.push(slot.unwrap());
+                            spill.push(property_sort_key(slot.unwrap()));
                         }
-                        spill.push(k);
+                        spill.push(property_sort_key(k));
                     }
                 }
             }};
@@ -763,7 +779,7 @@ impl PropertyMap {
         }
         if !spill.is_empty() {
             spill.sort_unstable();
-            for name in spill {
+            for (_, name) in spill {
                 visit(name);
             }
         } else if inline_len == 1 {
@@ -1086,6 +1102,51 @@ impl PropertyMap {
         self.key_counter += delta;
         if let Some(cache) = self.cache.get() {
             cache.lock().unwrap().counter += delta;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_property_names_keep_utf16_order_across_prefix_collisions() {
+        let mut names: Vec<_> = (0..24)
+            .rev()
+            .map(|i| JsString::from(format!("longPrefix{i}")))
+            .collect();
+        for units in [
+            vec![0x100, 1],
+            vec![0xff, 2],
+            vec![0xd800],
+            vec![0xd800, 0xdc00],
+            vec![0xfffe],
+            vec![97, 0, 0],
+            vec![97],
+            vec![97, 0],
+            vec![],
+        ] {
+            names.push(JsString::from_units(units));
+        }
+        let mut map = PropertyMap::new();
+        for (i, name) in names.iter().enumerate() {
+            map.properties.insert(name.clone(), PropertyId(i as u32));
+        }
+        for limit in [0, 1, 16, 17, names.len()] {
+            let mut actual = Vec::new();
+            let mut seen = 0;
+            map.for_each_own_property_name_filtered(
+                |name| {
+                    assert_eq!(name, &names[seen]);
+                    seen += 1;
+                    seen > names.len() - limit
+                },
+                |name| actual.push(name.clone()),
+            );
+            let mut expected = names[names.len() - limit..].to_vec();
+            expected.sort_by(|a, b| a.as_units().cmp(b.as_units()));
+            assert_eq!(actual, expected);
         }
     }
 }

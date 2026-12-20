@@ -151,7 +151,7 @@ impl StrictModeCheck {
         let info = n.get_jsdoc_info(compiler);
         let allow_with = info
             .as_ref()
-            .is_some_and(|info| info.get_suppressions().contains(&JsString::from("with")));
+            .is_some_and(|info| info.has_suppression("with"));
         if !allow_with {
             self.report(compiler, n, &USE_OF_WITH, &[]);
         }
@@ -1843,7 +1843,7 @@ impl<'a> ScriptWorker<'a> {
             Token::WITH => {
                 let allow_with = n
                     .get_jsdoc_info_ref(ast)
-                    .is_some_and(|info| info.get_suppressions().contains(&JsString::from("with")));
+                    .is_some_and(|info| info.has_suppression("with"));
                 if !allow_with {
                     self.report_strict(n, &USE_OF_WITH, &[]);
                 }

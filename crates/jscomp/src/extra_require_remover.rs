@@ -173,11 +173,7 @@ impl ExtraRequireRemover {
         // suppression indicates that the goog.require is actually needed even though it does not
         // appear to be referenced in the file, so don't prune it.
         let js_doc = NodeUtil::get_best_jsdoc_info(compiler, call);
-        if js_doc.is_some_and(|js_doc| {
-            js_doc
-                .get_suppressions()
-                .contains(&JsString::from("extraRequire"))
-        }) {
+        if js_doc.is_some_and(|js_doc| js_doc.has_suppression("extraRequire")) {
             return;
         }
 

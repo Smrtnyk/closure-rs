@@ -290,7 +290,7 @@ impl ScopeId {
         scope
     }
 
-    /// Rust-only (performance divergence): 2-bit Bloom mask derived from the Java string hash,
+    /// Rust-only (performance divergence): 2-bit Bloom mask derived from the cached string key,
     /// cutting false-positive `VarMap::get` probes on small local scopes with zero extra memory.
     #[inline(always)]
     pub(crate) fn name_mask_for_hash(hash: u32) -> u64 {
@@ -301,7 +301,7 @@ impl ScopeId {
 
     #[inline(always)]
     fn name_bit(name: &JsString) -> u64 {
-        Self::name_mask_for_hash(name.hash_code() as u32)
+        Self::name_mask_for_hash(name.hash_bits_u32())
     }
 
     /// Rust-only (performance divergence): fast explicit-declaration presence check for
@@ -327,7 +327,7 @@ impl ScopeId {
             LookupName::Node(node) => node.get_string_ref(&compiler.ast),
             LookupName::Spelling(name) => name,
         };
-        let hash = name.hash_code() as u32;
+        let hash = name.hash_bits_u32();
         if matches!(hash, HASH_ARGUMENTS | HASH_THIS | HASH_SUPER | HASH_EXPORTS)
             && ImplicitVar::of(name).is_some()
         {
@@ -1464,13 +1464,10 @@ mod lookup_tests {
 
     #[test]
     fn implicit_var_hash_constants_match_js_string() {
-        assert_eq!(
-            HASH_ARGUMENTS,
-            JsString::from("arguments").hash_code() as u32
-        );
-        assert_eq!(HASH_THIS, JsString::from("this").hash_code() as u32);
-        assert_eq!(HASH_SUPER, JsString::from("super").hash_code() as u32);
-        assert_eq!(HASH_EXPORTS, JsString::from("exports").hash_code() as u32);
+        assert_eq!(HASH_ARGUMENTS, JsString::from("arguments").hash_bits_u32());
+        assert_eq!(HASH_THIS, JsString::from("this").hash_bits_u32());
+        assert_eq!(HASH_SUPER, JsString::from("super").hash_bits_u32());
+        assert_eq!(HASH_EXPORTS, JsString::from("exports").hash_bits_u32());
     }
 
     #[test]

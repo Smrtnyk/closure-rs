@@ -342,8 +342,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   (`Arc::make_mut`), so the clones that release the registry borrow are O(1).
 - `jscomp/data_flow_analysis.rs` keeps compiler-owned flow states in vectors indexed by
   graph node and edge ID. The graph-annotating analysis entry point supports callers that
-  inspect annotations. The work queue tracks graph IDs in a membership array and inserts
-  by priority using binary search.
+  inspect annotations. Small graphs with unique priorities use the priority bits described
+  below. Other queues track graph IDs in a membership array.
 - `parsing/config.rs`, `js_doc_info_parser.rs`: annotation / suppression / primitive-name maps
   are `Arc`-shared, not copied per JSDoc comment.
 - `parsing/parser/scanner.rs` `peek_token_ref_at`: the parser peeks token types and lines by
@@ -675,9 +675,11 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `jscomp/syntactic_scope_creator.rs` `ScopeScanner::scan_script`: a new global scope takes the
   top-level declarations of each unchanged script (the externs, mostly) from the scope cache and
   makes them again through `declareVar`, instead of walking the script's statements.
-- `rhino/node.rs` `Ast::jsdocs`: a dense per-node copy of the JSDOC_INFO item of the property
-  list, kept by `Ast::set_props`, so that `getJSDocInfo` reads one array instead of the node and
-  its list; `getStaticSourceFile`, `isFromExterns` read the SOURCE_FILE item by reference.
+- `rhino/node.rs` uses a presence bit to skip absent JSDoc and borrows the first
+  `JSDOC_INFO` item from the property list on a hit. Copies, edits and snapshot loads
+  need no separate JSDoc map. `rhino/node/snapshot.rs` still consumes the redundant
+  profile index for bundle compatibility. `getStaticSourceFile` and `isFromExterns`
+  read the `SOURCE_FILE` item by reference.
 - `rhino/js_string.rs`: an ASCII `&str` becomes a JS string in one exact-size allocation, the
   empty string (`""`, `Default`) is the string pool's entry (copied without a reference count,
   so parser threads do not contend for it), and `hashCode` is summed four code units per step
@@ -786,8 +788,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `rhino/java_util/bit_set.rs`: `BitSet` stores up to two 64-bit words inline (`Inline([u64; 2])`)
   before spilling to a heap `Vec<u64>`, avoiding heap allocation for dataflow lattices under 128 bits.
 - `rhino/node.rs`, `rhino/node/snapshot.rs`: `Ast::append_preparsed` remaps only slots recorded in
-  `preparse_node_prop_slots`; `Ast::nodes_with_jsdoc_bit` scans dense `Ast::jsdocs` when a JSDoc
-  flag has been observed; `Ast::changed_flag_nodes` tracks per-node mutations to `JSDOC_INFO`,
+  `preparse_node_prop_slots`. When a JSDoc flag has been observed, `Ast::nodes_with_jsdoc_bit`
+  scans the property masks. `Ast::changed_flag_nodes` tracks per-node mutations to `JSDOC_INFO`,
   `SIDE_EFFECT_FLAGS`, `IS_CONSTANT_NAME`, and `CONSTANT_VAR_FLAGS` for per-subtree cache
   invalidation.
 - `jscomp/syntactic_scope_cache.rs`, `syntactic_scope_creator.rs`: `ScopeContext::of` reuses a
@@ -2257,8 +2259,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `jscomp/compiler_input.rs`, `jscomp/declared_global_externs_on_window.rs`: `Ast` uses
   `SUBTREE_SIZE_MASK` (`8191`) as a sentinel into sparse `large_subtree_sizes: LookupMap<NodeId, u32>`
   with parallel cold script sizing (`CLOSURE_RS_LARGE_SUBTREE_CACHE=off|verify`), stores
-  `Prop::SOURCE_FILE` inline as `Vec<u16>` + `source_file_table` and moves `Ast::jsdocs` to a
-  mask-gated sparse `LookupMap`; `build.rs` packs the 128 bundled browser externs into a single
+  `Prop::SOURCE_FILE` inline as `Vec<u16>` + `source_file_table`. `build.rs` packs the 128
+  bundled browser externs into a single
   zero-serde `bundled_externs_fast.bin` with a deduplicated string table batch-interned via
   `THREAD_CACHE` and skips `LoadedProps` when type checking/inference is disabled
   (`CLOSURE_RS_FAST_EXTERN_LOAD=off|verify`); `DeclaredGlobalExternsOnWindow` hoists its suppression
@@ -2369,7 +2371,7 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `jscomp/graph/{check_paths_between_nodes,linked_directed_graph}.rs`:
   dense `Vec<u32>` `MustDef` (`CLOSURE_RS_DENSE_MUST_DEF=off|verify`) and `MaybeUse`
   (`CLOSURE_RS_DENSE_MAYBE_USE=off|verify`) lattices, cached `Vec<u128>` `LiveVariablesAnalysis`
-  borrowing `&FunctionVars` (`CLOSURE_RS_FAST_LIVENESS=off|verify`), `BinaryHeap` DFA worklist,
+  borrowing `&FunctionVars` (`CLOSURE_RS_FAST_LIVENESS=off|verify`), a `BinaryHeap` fallback for the DFA worklist,
   read-only `Vec<u8>`/`Vec<bool>` CFG path and reachability checks, deduplicated change-scope
   reporting and worker batch dedup in `RenameVars`/`RenameProperties`/`ContextualRenameInverter`/
   `Denormalize`, and two-phase no-separator parallel string interning in `Normalize` Pass 1.
@@ -2458,3 +2460,89 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `PrivateMemberReferenceCheck` outside `Token::CLASS_MEMBERS`; `PureFunctionIdentifier` propagates
   `returns_non_local` through parallel workers and verify mode; `IjsManifest` avoids per-line
   allocations via `Cow<str>`.
+- `rhino/{token,node,node/snapshot}.rs` use a byte for the token and a byte for subtree token
+  groups within the existing 20-byte links. The subtree size walk computes both summaries.
+  Edits invalidate them together, and unsized nodes conservatively allow every group.
+  `CLOSURE_RS_LARGE_SUBTREE_CACHE=verify` recomputes both. The function, declaration,
+  assignment, call and accessor scans in `jscomp` skip branches only when the group is
+  absent. Parallel sizing workers reuse a stack for suspended ancestors across scripts.
+  When `jscomp/peephole_optimizations_pass.rs` only needs nested change scopes, it skips
+  subtrees that contain neither a function nor a script.
+- `jscomp/{function_vars,syntactic_scope_cache}.rs` record ordered declarations and per-scope
+  counts in one pass, and exchange empty buffers with the arena when draining change logs.
+  Coalescing skips functions with only plain parameter bindings below the variable limit.
+  The scope cache rechecks declared function names only after an edit in the subtree.
+- `rhino/js_string.rs` exposes the same cached key used by `Hash` to the spelling tables and
+  Bloom filters in `jscomp/{scope,typed_scope,syntactic_scope_creator,reference_collector/function_body,
+  function_vars,flow_sensitive_inline_variables,inline_functions,remove_unused_code}`.
+  The exact spelling still determines identity. Java-visible hashes still use `hash_code`.
+- `jscomp/{compiler,global_namespace,transpilation_namespace}.rs` restrict the terminal
+  CLI's transpilation namespace to the roots queried by the remaining built-in rewrites
+  (`Math`, `Object`, `Function` and `$jscomp`). They capture declarations before any of those
+  rewrites. Debug builds and `CLOSURE_RS_GLOBAL_NAMESPACE_FAST=verify` check each lookup.
+  Public and custom-pass compilations retain the full namespace.
+- `jscomp/{build,build/bundled_script_summary,source_file/bundled_externs,check_side_effects,
+  gather_getter_and_setter_properties}.rs` reuse statement indices and property spellings
+  from bundled externs while the relevant syntax, names and annotations remain valid.
+  `parsing/extern_snapshot.rs` exposes bundle-local string indices and `rhino/node/snapshot.rs`
+  fills fixed-width arena columns in bulk.
+- `jscomp/{gather_extern_properties,compiler,default_pass_config}.rs` share one ordered JS
+  property set across optimizer passes, materializing the UTF-8 view only on demand.
+  `jstype/property_map.rs` sorts large filtered lists by a prefix and resolves ties in
+  full UTF-16 order.
+- `rhino/jsdoc_info.rs` packs builder values directly, moves properties from consumed
+  builders, and visits only set property bits when cloning. Suppression checks borrow
+  their entries. `jscomp/ast_validator.rs` borrows strings and reports property violations
+  directly in validation order.
+- `parsing/parser/{parser,scanner,line_number_scanner}.rs` consume cached punctuation
+  without cloning it, skip ASCII spacing directly and search for UTF-16 line endings
+  in 16-unit blocks. The scanner caches repeated ASCII identifiers in files of at least
+  4096 UTF-16 units. A hit requires the full spelling and never substitutes a keyword.
+- `sourcemap/{util,source_map_generator_v3}.rs` scan blocks for escapable bytes, share one
+  initialization check for slice bounds and batch Base64-VLQ segments between line breaks.
+  Maps without embedded content skip the per-file content lookups and temporary lists.
+- `jscomp/data_flow_analysis.rs` uses priority bits for AST graphs with up to 4095 nodes
+  and unique priorities in `1..=node_count + 1`. Requeueing a node sets the same bit.
+  For fewer than 64 nodes, the uniqueness check also builds the initial queue mask.
+  Other priorities keep heap ordering and custom comparators keep the original queue.
+- `jscomp/global_namespace.rs` looks up qualified roots with a borrowed UTF-16 prefix.
+  `rhino/fast_hash.rs` accepts equivalent borrowed keys for set membership.
+- `jscomp/remove_unused_code/parallel_leaf.rs` reuses worker-local block scopes, carries
+  the token already read when queuing a child and skips subtrees without functions or
+  relevant polyfill calls.
+- `jscomp/reference_collector/{function_body,leaf_screen}.rs` reuses a boxed scratch
+  buffer and maps dense name slots to free references in first-use order. Blocks are
+  recorded when a retained reference first needs them.
+- `jstype/js_type_registry/snapshot.rs` decodes the common one- and two-byte varints
+  inline while restoring the typed extern snapshot.
+- `jscomp/optimize_calls.rs` shares a traversal for ordinary, quoted-key and names-only
+  reference collection. It descends into the final child in place when no postorder
+  action remains and uses a single table lookup per interned key within each unit.
+- `jscomp/node_util.rs` builds token membership tables at compile time for loop,
+  control structure, statement and declaration predicates.
+- `jscomp/parallel_parse.rs` checks the runnable thread count with one short read of
+  `/proc/loadavg` when deciding how many workers to use.
+
+- `jscomp/node_util.rs` checks `arguments` with interned string equality and visits the
+  last child in the current stack frame. It still stops at non-arrow functions.
+- `jscomp/deps/js_file_regex_parser.rs` screens dependency keywords with a two-letter
+  table before checking the full spelling. It shares the UTF-16 line scanner in
+  `parsing/parser/line_number_scanner.rs` with only CR and LF enabled for BufferedReader.
+- `jscomp/deps/module_names.rs` copies unescaped runs and canonicalizes borrowed UTF-8
+  segments in one output buffer. It preserves the empty segments from Java's split.
+- `jscomp/{compiler_input,prebuild_dependency_info}.rs` read cached flags and lists under
+  the input lock and release it before parsing. Each immutable dependency snapshot
+  shares its data across clones.
+- `jscomp/deps/sorted_dependencies.rs` borrows inputs for the strong and weak dependency
+  worklists. Ordering consumes each completed input's imports in insertion order.
+- `jscomp/node_util.rs` builds the set of built-in constants once and tests
+  borrowed names for membership.
+- `jscomp/coding_convention.rs` rules out impossible assertion functions by
+  the final property of the callee. It checks Closure primitives first and
+  compares full names on possible matches, including synthetic dotted properties.
+- `jscomp/modules/module_metadata_map.rs` caches each immutable path's module
+  name so renaming can reuse it for every binding.
+- `rhino/js_string.rs` joins names around a separator in a single UTF-16
+  allocation during property renaming and type inference.
+- `jscomp/make_declared_names_unique.rs` interns short generated names from a
+  stack buffer. Long names keep a heap buffer. Both preserve all UTF-16 units.

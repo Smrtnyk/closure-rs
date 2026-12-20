@@ -310,3 +310,36 @@ fn parse_test_code(code: &str) -> (Compiler, NodeId) {
     let n = script.get_first_child(&compiler).unwrap();
     (compiler, n)
 }
+
+// Rust-only: the suffix filter must also accept synthetic dotted properties.
+#[test]
+fn assertion_callee_lookups_compare_full_spellings() {
+    use closure_jscomp::coding_convention::AssertionFunctionLookup;
+    let lookup = AssertionFunctionLookup::of(["check", "a.b.Aa"].map(|name| {
+        AssertionFunctionSpec::for_truthy()
+            .set_function_name(name)
+            .build()
+    }));
+    let mut ast = Ast::new();
+    let bare = IR::name(&mut ast, "check");
+    let a = IR::name(&mut ast, "a");
+    let dotted = IR::getprop(&mut ast, a, "b.Aa");
+    let a = IR::name(&mut ast, "a");
+    let ab = IR::getprop(&mut ast, a, "b");
+    let hit = IR::getprop(&mut ast, ab, "Aa");
+    let a = IR::name(&mut ast, "a");
+    let ab = IR::getprop(&mut ast, a, "b");
+    let collision = IR::getprop(&mut ast, ab, "BB");
+    let x = IR::name(&mut ast, "x");
+    let miss = IR::getprop(&mut ast, x, "Aa");
+    let matches = |n| {
+        lookup
+            .lookup_by_callee_with_optional_registry(&ast, None, n)
+            .is_some()
+    };
+    assert!(matches(bare));
+    assert!(matches(dotted));
+    assert!(matches(hit));
+    assert!(!matches(collision));
+    assert!(!matches(miss));
+}

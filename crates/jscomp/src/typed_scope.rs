@@ -58,29 +58,24 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TypedScope(pub(crate) NonZeroU32);
 
-/// Rust-only (performance divergence): 64-bit Bloom bit for a property name (or the final
-/// segment of a qualified name after its last `.`).
+/// Rust-only (performance divergence): qualified names insert their borrowed
+/// segments and probes use the spelling's cached key. Hash collisions only cause
+/// extra lookups. The scope still compares the complete name.
 #[inline]
-const fn units_bloom_bit(units: &[u16]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    let mut i = 0;
-    while i < units.len() {
-        h = (h ^ (units[i] as u64)).wrapping_mul(0x100000001b3);
-        i += 1;
-    }
-    1u64 << ((h ^ (h >> 32)) & 63)
+fn qualified_name_bit(key: u32) -> u64 {
+    1u64 << (key.wrapping_mul(0x9e37_79b1) >> 26)
 }
 
 #[inline]
 pub(crate) fn prop_name_bit(prop: &JsString) -> u64 {
-    units_bloom_bit(prop.as_units())
+    qualified_name_bit(prop.hash_bits_u32())
 }
 
 #[inline]
 pub(crate) fn qualified_prop_suffix_bit(qualified: &JsString) -> u64 {
     let units = qualified.as_units();
     match units.iter().rposition(|&u| u == u16::from(b'.')) {
-        Some(dot) => units_bloom_bit(&units[dot + 1..]),
+        Some(dot) => qualified_name_bit(JsString::key_of_units(&units[dot + 1..])),
         None => 0,
     }
 }
@@ -1738,6 +1733,25 @@ mod tests {
     use super::*;
     use crate::compiler::Compiler;
     use closure_rhino::ir::IR;
+
+    #[test]
+    fn qualified_suffix_masks_match_cached_property_keys() {
+        assert_eq!(qualified_prop_suffix_bit(&JsString::from("root")), 0);
+        for prop in [
+            JsString::from(""),
+            JsString::from("foo"),
+            JsString::from("π"),
+            JsString::from_units(vec![0xd800, 0x41]),
+            JsString::from_units(vec![0x61; 511]),
+            JsString::from_units(vec![0x61; 512]),
+            JsString::from_units(vec![0x61; 1024]),
+        ] {
+            let name = JsString::from("this.ns.").concat(&prop);
+            let bit = prop_name_bit(&prop);
+            assert_eq!(bit.count_ones(), 1);
+            assert_eq!(qualified_prop_suffix_bit(&name), bit);
+        }
+    }
 
     #[test]
     fn canonical_scope_views_keep_their_root_and_observe_later_bindings() {

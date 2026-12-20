@@ -197,10 +197,7 @@ impl<T: Eq + Hash> LookupSet<T> {
         self.0.reserve(additional);
     }
     #[inline]
-    pub fn contains<Q: ?Sized + Hash + Eq>(&self, value: &Q) -> bool
-    where
-        T: Borrow<Q>,
-    {
+    pub fn contains<Q: ?Sized + Hash + hashbrown::Equivalent<T>>(&self, value: &Q) -> bool {
         self.0.contains(value)
     }
     #[inline]

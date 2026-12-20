@@ -591,3 +591,47 @@ fn test_closure_primitive_id_affects_equality() {
     let other = builder.build().unwrap();
     assert!(JSDocInfo::are_equivalent(&ast, Some(&info), Some(&other)));
 }
+
+#[test]
+fn consuming_builder_preserves_property_order_and_defaults() {
+    assert!(JSDocInfo::builder().build_once().is_none());
+    let ast = Ast::new();
+    let mut builder = JSDocInfo::builder();
+    builder.record_constancy();
+    builder.record_visibility(INHERITED);
+    let flags = builder.build().unwrap();
+    builder.record_suppression("const");
+    let single = builder.build().unwrap();
+    builder.record_description("sample");
+    builder.record_suppression("duplicate");
+    let multiple = builder.build_once().unwrap();
+    for doc in [&flags, &single, &multiple] {
+        let copy = doc.to_builder().build_once().unwrap();
+        assert!(JSDocInfo::are_equivalent(&ast, Some(doc), Some(&copy)));
+        assert_eq!(copy.get_visibility(), INHERITED);
+        assert!(copy.has_const_annotation());
+    }
+    assert!(flags.get_suppressions().is_empty());
+    assert_eq!(single.get_suppressions().len(), 1);
+    assert_eq!(multiple.get_suppressions().len(), 2);
+    assert_eq!(multiple.get_description(), Some("sample".into()));
+}
+
+#[test]
+fn cloning_packed_properties_clears_the_inline_type_bit_like_to_builder() {
+    let mut ast = Ast::new();
+    let mut builder = JSDocInfo::builder();
+    builder.record_inline_type();
+    builder.record_description("sample");
+    builder.record_suppression("const");
+    let info = builder.build_once().unwrap();
+    let expected = info.to_builder().build_once().unwrap();
+    assert!(info.is_inline_type());
+    for doc in [
+        info.clone_info(),
+        info.clone_with_type_nodes(&mut ast, true),
+    ] {
+        assert!(!doc.is_inline_type());
+        assert!(JSDocInfo::are_equivalent(&ast, Some(&expected), Some(&doc)));
+    }
+}

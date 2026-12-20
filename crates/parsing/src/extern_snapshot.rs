@@ -74,6 +74,11 @@ impl FastExternBundleBuilder {
         Self(FastBundleBuilder::new())
     }
 
+    pub fn interned_string_id(&self, name: &str) -> Option<u32> {
+        self.0
+            .interned_string_id(&name.encode_utf16().collect::<Vec<_>>())
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.0
             .finish(|features| postcard::to_allocvec(features).expect("serialize feature table"))
@@ -88,6 +93,10 @@ impl FastExternBundle {
         Self(FastBundle::parse(bytes, |b| {
             postcard::from_bytes(b).expect("deserialize feature table")
         }))
+    }
+
+    pub fn interned_string(&self, id: u32) -> &JsString {
+        self.0.interned_string(id)
     }
 
     pub fn load(

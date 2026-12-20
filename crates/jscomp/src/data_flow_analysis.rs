@@ -608,11 +608,125 @@ impl<L: fmt::Display> fmt::Display for LinearFlowState<L> {
         write!(f, "IN: {} OUT: {}", self.input, self.output)
     }
 }
-/// Rust-only (performance divergence): backing queue for `UniqueQueue`. AST CFGs assign a
-/// strictly unique integer priority to every node, so a direct binary heap over `(priority, id)`
-/// preserves Java's exact dequeue order in O(log N) without `Box<dyn Fn>` indirect calls or
-/// O(N) `VecDeque::insert` shifts.
+/// Rust-only (performance divergence): ControlFlowAnalysis numbers AST nodes from one
+/// and assigns the implicit return a new priority at the end. In that case the inverse
+/// permutation has one hole. For up to 4095 nodes, two levels of bits give the next
+/// priority in constant time, including on loop back-edges. The bits also track membership.
+struct RankedQueue {
+    ranks: Box<[Rank]>,
+    /// For small graphs the entire set fits in `nonempty`. Otherwise each bit of
+    /// `nonempty` identifies a word in `pending` that still contains work.
+    nonempty: u64,
+    /// All valid priority bits when they fit in one word. Build this mask while
+    /// checking uniqueness so initializing the worklist only clears one bit.
+    small_mask: u64,
+    pending: Box<[u64]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rank {
+    /// Indexed by node ID.
+    bit: u16,
+    /// Indexed by priority bit. Zero marks an unused priority.
+    node_plus_one: u16,
+}
+
+impl RankedQueue {
+    fn new(priorities: impl ExactSizeIterator<Item = i32>, forward: bool) -> Option<Self> {
+        let count = priorities.len();
+        if count >= 64 * 64 {
+            return None;
+        }
+        let mut ranks = vec![Rank::default(); count + 1].into_boxed_slice();
+        let mut small_mask = 0u64;
+        for (id, priority) in priorities.enumerate() {
+            if priority <= 0 || priority as usize > count + 1 {
+                return None;
+            }
+            // Invert the ranks once so both directions pop the lowest set bit.
+            let rank = priority as usize - 1;
+            let bit = if forward { rank } else { count - rank };
+            if count < 64 {
+                let mask = 1u64 << bit;
+                if small_mask & mask != 0 {
+                    return None;
+                }
+                small_mask |= mask;
+            } else if ranks[bit].node_plus_one != 0 {
+                return None;
+            }
+            ranks[bit].node_plus_one = id as u16 + 1;
+            ranks[id].bit = bit as u16;
+        }
+        Some(Self {
+            ranks,
+            nonempty: 0,
+            small_mask,
+            pending: if count < 64 {
+                Box::default()
+            } else {
+                vec![0; (count + 1).div_ceil(64)].into_boxed_slice()
+            },
+        })
+    }
+
+    fn init_all_except(&mut self, count: usize, skip: DiGraphNode) {
+        let n = count.min(self.ranks.len() - 1);
+        if self.pending.is_empty() && n == self.ranks.len() - 1 {
+            self.nonempty = self.small_mask;
+            if skip.0 < n {
+                self.nonempty &= !(1 << self.ranks[skip.0].bit);
+            }
+            return;
+        }
+        self.clear();
+        for id in 0..n {
+            if id != skip.0 {
+                self.add(DiGraphNode(id));
+            }
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, node: DiGraphNode) {
+        assert!(node.0 < self.ranks.len() - 1);
+        let bit = self.ranks[node.0].bit as usize;
+        if self.pending.is_empty() {
+            self.nonempty |= 1 << bit;
+        } else {
+            self.pending[bit / 64] |= 1 << (bit % 64);
+            self.nonempty |= 1 << (bit / 64);
+        }
+    }
+
+    #[inline]
+    fn remove_first(&mut self) -> DiGraphNode {
+        let index = self.nonempty.trailing_zeros() as usize;
+        let bit = if self.pending.is_empty() {
+            self.nonempty &= self.nonempty - 1;
+            index
+        } else {
+            let word = &mut self.pending[index];
+            let bit = index * 64 + word.trailing_zeros() as usize;
+            *word &= *word - 1;
+            if *word == 0 {
+                self.nonempty &= self.nonempty - 1;
+            }
+            bit
+        };
+        DiGraphNode(usize::from(self.ranks[bit].node_plus_one) - 1)
+    }
+
+    fn clear(&mut self) {
+        self.nonempty = 0;
+        self.pending.fill(0);
+    }
+}
+
+/// Use a heap for larger AST graphs or custom priorities, and retain the original
+/// comparator and FIFO behavior for other graphs and standalone queues.
 enum UniqueQueueStorage {
+    Ranked(RankedQueue),
     ForwardHeap {
         priorities: Vec<i32>,
         heap: BinaryHeap<Reverse<(i32, usize)>>,
@@ -645,17 +759,23 @@ impl UniqueQueue {
             },
         }
     }
-    /// Rust-only (performance divergence): constructs a `UniqueQueue` tailored to `cfg`, using a
-    /// direct binary heap over the CFG's dense node priorities when `cfg.ast_comparator` is set.
+    /// Rust-only (performance divergence): constructs a `UniqueQueue` tailored to `cfg`, using
+    /// priority bits or a binary heap when `cfg.ast_comparator` is set.
     pub(crate) fn for_cfg<N: Clone + Eq + Hash>(
         cfg: &ControlFlowGraph<N>,
         is_forward: bool,
     ) -> Self {
         let node_count = cfg.get_node_count();
         let storage = if cfg.ast_comparator {
-            let priorities: Vec<i32> = (0..node_count)
-                .map(|i| cfg.node_priority(DiGraphNode(i)))
-                .collect();
+            let priorities = (0..node_count).map(|i| cfg.node_priority(DiGraphNode(i)));
+            if let Some(ranked) = RankedQueue::new(priorities.clone(), is_forward) {
+                return Self {
+                    seen_nodes: Vec::new(),
+                    seen_set: IndexSet::default(),
+                    storage: UniqueQueueStorage::Ranked(ranked),
+                };
+            }
+            let priorities = priorities.collect();
             if is_forward {
                 UniqueQueueStorage::ForwardHeap {
                     priorities,
@@ -683,10 +803,13 @@ impl UniqueQueue {
     /// except `skip` using O(N) heapify for heap-backed queues.
     pub(crate) fn init_all_except(&mut self, node_count: usize, skip: DiGraphNode) {
         self.seen_set.clear();
-        if self.seen_nodes.len() < node_count {
+        if !matches!(self.storage, UniqueQueueStorage::Ranked(_))
+            && self.seen_nodes.len() < node_count
+        {
             self.seen_nodes.resize(node_count, false);
         }
         match &mut self.storage {
+            UniqueQueueStorage::Ranked(ranked) => ranked.init_all_except(node_count, skip),
             UniqueQueueStorage::ForwardHeap { priorities, heap } => {
                 self.seen_nodes[..node_count].fill(true);
                 if skip.0 < node_count {
@@ -725,16 +848,20 @@ impl UniqueQueue {
         }
     }
     // port: DataFlowAnalysis.UniqueQueue#isEmpty
+    #[inline]
     pub fn is_empty(&self) -> bool {
         match &self.storage {
+            UniqueQueueStorage::Ranked(ranked) => ranked.nonempty == 0,
             UniqueQueueStorage::ForwardHeap { heap, .. } => heap.is_empty(),
             UniqueQueueStorage::BackwardHeap { heap, .. } => heap.is_empty(),
             UniqueQueueStorage::Custom { queue, .. } => queue.is_empty(),
         }
     }
     // port: DataFlowAnalysis.UniqueQueue#removeFirst
+    #[inline]
     pub fn remove_first(&mut self) -> DiGraphNode {
         let t = match &mut self.storage {
+            UniqueQueueStorage::Ranked(ranked) => return ranked.remove_first(),
             UniqueQueueStorage::ForwardHeap { heap, .. } => DiGraphNode(heap.pop().unwrap().0.1),
             UniqueQueueStorage::BackwardHeap { heap, .. } => DiGraphNode(heap.pop().unwrap().1),
             UniqueQueueStorage::Custom { queue, .. } => queue.pop_front().unwrap(),
@@ -747,14 +874,17 @@ impl UniqueQueue {
         t
     }
     // port: DataFlowAnalysis.UniqueQueue#add
+    #[inline]
     pub fn add(&mut self, t: DiGraphNode) {
         let added = if let Some(seen) = self.seen_nodes.get_mut(t.0) {
             !std::mem::replace(seen, true)
         } else {
-            self.seen_set.insert(t)
+            // The ranked queue already tracks membership in its priority bits.
+            matches!(self.storage, UniqueQueueStorage::Ranked(_)) || self.seen_set.insert(t)
         };
         if added {
             match &mut self.storage {
+                UniqueQueueStorage::Ranked(ranked) => ranked.add(t),
                 UniqueQueueStorage::ForwardHeap { priorities, heap } => {
                     heap.push(Reverse((priorities[t.0], t.0)));
                 }
@@ -777,6 +907,7 @@ impl UniqueQueue {
         self.seen_nodes.fill(false);
         self.seen_set.clear();
         match &mut self.storage {
+            UniqueQueueStorage::Ranked(ranked) => ranked.clear(),
             UniqueQueueStorage::ForwardHeap { heap, .. } => heap.clear(),
             UniqueQueueStorage::BackwardHeap { heap, .. } => heap.clear(),
             UniqueQueueStorage::Custom { queue, .. } => queue.clear(),
@@ -927,5 +1058,71 @@ impl<L: crate::graph::annotation::Annotation> crate::graph::annotation::Annotati
             self.input.to_string(),
             self.output.to_string()
         )
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn priority_bits_preserve_order_and_requeue_nodes() {
+        for count in [2, 63, 64, 65, 127, 128, 4095, 4096] {
+            let mut cfg = ControlFlowGraph::new(1usize, false, false);
+            cfg.ast_comparator = true;
+            for id in 2..count {
+                cfg.create_node(Some(id));
+            }
+            // Leave a hole in the middle as ControlFlowAnalysis does when reassigning
+            // the implicit return. Priorities run counter to the order of the arena.
+            let mut priorities: Vec<_> = (1..=count as i32 + 1).rev().collect();
+            priorities.remove(count / 2);
+            for (id, &p) in priorities.iter().enumerate() {
+                DiGraphNode(id).set_priority(&mut cfg, p);
+            }
+            let skip = cfg.get_implicit_return();
+            for forward in [true, false] {
+                let mut queue = UniqueQueue::for_cfg(&cfg, forward);
+                assert_eq!(
+                    matches!(queue.storage, UniqueQueueStorage::Ranked(_)),
+                    count < 4096
+                );
+                let mut expected = Vec::new();
+                queue.init_all_except(count, skip);
+                for id in 0..count {
+                    if id != skip.0 {
+                        queue.add(DiGraphNode(id));
+                        expected.push(id);
+                    }
+                }
+                expected.sort_by_key(|&id| {
+                    if forward {
+                        priorities[id]
+                    } else {
+                        -priorities[id]
+                    }
+                });
+                let first = queue.remove_first();
+                assert_eq!(first, DiGraphNode(expected[0]));
+                queue.add(first);
+                queue.add(first);
+                for id in expected {
+                    assert_eq!(queue.remove_first(), DiGraphNode(id));
+                }
+                assert!(queue.is_empty());
+                queue.add(skip);
+                queue.clear();
+                assert!(queue.is_empty());
+                queue.add(skip);
+                assert_eq!(queue.remove_first(), skip);
+            }
+        }
+    }
+
+    #[test]
+    fn nonstandard_priorities_keep_heap_order() {
+        for priorities in [[1, 1], [1, 4], [0, 1], [-1, -1]] {
+            assert!(RankedQueue::new(priorities.into_iter(), true).is_none());
+        }
     }
 }

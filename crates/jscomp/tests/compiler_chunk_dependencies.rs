@@ -805,3 +805,41 @@ fn test_weakly_reachable_extern_sources_not_moved_to_weak_chunk() {
     assert_eq!(direct_weak_extern.get_kind(), SourceKind::EXTERN);
     assert_eq!(transitive_weak_extern.get_kind(), SourceKind::EXTERN);
 }
+
+// Rust-only: a dependency sort holds immutable snapshots while inputs
+// receive additional provides, requires and the full parse order.
+#[test]
+fn dependency_snapshots_keep_the_require_order_at_capture() {
+    use closure_jscomp::deps::dependency_info::DependencyInfo;
+    let mut compiler = Compiler::new();
+    let input = CompilerInput::new(code("entry.js", &["entry"], &["first"], ""));
+    input.set_compiler(&compiler);
+
+    let initial = input.dependency_snapshot(&mut compiler);
+    let retained = initial.clone();
+    let original = initial.get_requires().to_vec();
+    let extra = Require::goog_require_symbol("extra");
+    input.add_require(extra.clone());
+    input.add_provide("alias");
+    let extended = input.dependency_snapshot(&mut compiler);
+    assert_eq!(extended.get_provides(), &["entry", "alias"]);
+    assert_eq!(
+        extended.get_requires(),
+        &[original.as_slice(), &[extra.clone()]].concat()
+    );
+    assert_eq!(input.get_requires(&mut compiler), extended.get_requires());
+    assert_eq!(input.get_provides(&mut compiler), extended.get_provides());
+
+    input.add_ordered_require(extra.clone());
+    input.set_has_full_parse_dependency_info(true);
+    let parsed = input.dependency_snapshot(&mut compiler);
+    assert_eq!(parsed.get_requires(), &[extra]);
+    assert_eq!(parsed.get_provides(), extended.get_provides());
+    assert_eq!(retained.get_requires(), original);
+    assert_eq!(retained.get_provides(), &["entry"]);
+    assert_eq!(initial.get_load_flags(), retained.get_load_flags());
+    assert_eq!(
+        input.get_dependency_info(&mut compiler).get_requires(),
+        extended.get_requires()
+    );
+}
