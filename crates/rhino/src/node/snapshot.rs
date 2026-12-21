@@ -704,12 +704,13 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
         strings: &[JsString],
     ) -> Vec<Arc<PropListItem>> {
         let string = |id: usize| strings[id].clone();
-        let mut expression_source: Option<Arc<str>> = None;
+        let mut expression_source: Option<Arc<String>> = None;
         let expressions: Vec<_> = self
             .expression_roots
             .into_iter()
             .map(|root| {
-                let name = expression_source.get_or_insert_with(|| source.get_name().into());
+                let name =
+                    expression_source.get_or_insert_with(|| Arc::new(source.get_name().to_owned()));
                 Arc::new(JSTypeExpression::with_shared_source(
                     map.map(root),
                     name.clone(),
@@ -734,32 +735,32 @@ impl<F: super::OpaqueProp + Clone> AstSnapshot<F> {
                     DocValue::Types(v) => {
                         PropertyValue::TypeList(v.into_iter().map(expr).collect())
                     }
-                    DocValue::TypeMap(v) => PropertyValue::TypeMap(
+                    DocValue::TypeMap(v) => PropertyValue::TypeMap(Box::new(
                         v.into_iter()
                             .map(|(k, e)| (string(k), e.map(expr)))
                             .collect(),
-                    ),
-                    DocValue::NodeMap(v) => PropertyValue::NodeMap(
+                    )),
+                    DocValue::NodeMap(v) => PropertyValue::NodeMap(Box::new(
                         v.into_iter()
                             .map(|(k, n)| (string(k), map.map(n)))
                             .collect(),
-                    ),
+                    )),
                     DocValue::Int(n) => PropertyValue::Int(n),
                     DocValue::IdGenerator(g) => PropertyValue::IdGenerator(g),
                     DocValue::String(s) => PropertyValue::Str(string(s)),
                     DocValue::Strings(v) => {
                         PropertyValue::StrList(v.into_iter().map(string).collect())
                     }
-                    DocValue::StringMap(v) => PropertyValue::StrMap(
+                    DocValue::StringMap(v) => PropertyValue::StrMap(Box::new(
                         v.into_iter().map(|(k, s)| (string(k), string(s))).collect(),
-                    ),
+                    )),
                     DocValue::Suppressions(v) => PropertyValue::Suppressions(
                         v.into_iter()
                             .map(|(keys, s)| (keys.into_iter().map(string).collect(), string(s)))
                             .collect(),
                     ),
                     DocValue::StringSet(v) => {
-                        PropertyValue::StrSet(v.into_iter().map(string).collect())
+                        PropertyValue::StrSet(Box::new(v.into_iter().map(string).collect()))
                     }
                     DocValue::ClosureUnawareMode(m) => PropertyValue::ClosureUnawareMode(m),
                 });
@@ -2028,7 +2029,7 @@ impl<'a> Rows<'a> {
 struct PropsReader<'a, F> {
     bundle: &'a FastBundle<F>,
     source: &'a Arc<dyn StaticSourceFile>,
-    source_name: Arc<str>,
+    source_name: Arc<String>,
     bound: Option<&'a Arc<JSTypeExpression>>,
     map: PreparsedIdMap,
     local_strings: &'a [JsString],
@@ -2109,7 +2110,7 @@ impl<F: super::OpaqueProp + Clone> PropsReader<'_, F> {
                     let e = self.expression(r);
                     m.insert(k, e);
                 }
-                PropertyValue::TypeMap(m)
+                PropertyValue::TypeMap(Box::new(m))
             }
             5 => {
                 let len = r.varint_u32() as usize;
@@ -2119,7 +2120,7 @@ impl<F: super::OpaqueProp + Clone> PropsReader<'_, F> {
                     let n = NodeId(NonZeroU32::new(r.varint_u32()).expect("node id"));
                     m.insert(k, self.map.map(n));
                 }
-                PropertyValue::NodeMap(m)
+                PropertyValue::NodeMap(Box::new(m))
             }
             6 => PropertyValue::Int(r.i32()),
             7 => PropertyValue::IdGenerator(id_generator_from_u8(r.u8())),
@@ -2140,7 +2141,7 @@ impl<F: super::OpaqueProp + Clone> PropsReader<'_, F> {
                     let s = self.string(r);
                     m.insert(k, s);
                 }
-                PropertyValue::StrMap(m)
+                PropertyValue::StrMap(Box::new(m))
             }
             11 => {
                 let len = r.varint_u32() as usize;
@@ -2166,7 +2167,7 @@ impl<F: super::OpaqueProp + Clone> PropsReader<'_, F> {
                 for _ in 0..len {
                     set.insert(self.string(r));
                 }
-                PropertyValue::StrSet(set)
+                PropertyValue::StrSet(Box::new(set))
             }
             13 => PropertyValue::ClosureUnawareMode(closure_unaware_from_u8(r.u8())),
             tag => panic!("invalid JSDoc value tag {tag}"),
@@ -2369,7 +2370,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         let mut props = PropsReader {
             bundle: self,
             source,
-            source_name: source.get_name().into(),
+            source_name: Arc::new(source.get_name().to_owned()),
             bound: ast.implicit_template_bound.as_ref(),
             map,
             local_strings,

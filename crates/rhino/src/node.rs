@@ -259,7 +259,11 @@ pub enum PropValue {
     Int(i32),
     Object(ObjectProp),
 }
+/// Rust-only (performance divergence): the alignment makes the shared allocation 64 bytes, which
+/// it took anyway: mimalloc's aligned allocation is quick for powers of two and over-allocates for
+/// other sizes.
 #[derive(Debug)]
+#[repr(align(16))]
 pub struct PropListItem {
     pub prop_type: u8,
     pub value: PropValue,

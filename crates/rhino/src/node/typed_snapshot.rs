@@ -382,7 +382,7 @@ impl JSDocInfo {
             PropertyValue::TypeMap(map) => {
                 digest.feed(4);
                 digest.feed(map.len() as u64);
-                for (k, e) in map {
+                for (k, e) in map.iter() {
                     digest.feed_units(k.as_units());
                     digest.feed(e.as_ref().map_or(0, |e| rel(e.get_root()) + 1));
                 }
@@ -390,7 +390,7 @@ impl JSDocInfo {
             PropertyValue::NodeMap(map) => {
                 digest.feed(5);
                 digest.feed(map.len() as u64);
-                for (k, n) in map {
+                for (k, n) in map.iter() {
                     digest.feed_units(k.as_units());
                     digest.feed(rel(*n));
                 }
@@ -414,7 +414,7 @@ impl JSDocInfo {
             PropertyValue::StrMap(map) => {
                 digest.feed(10);
                 digest.feed(map.len() as u64);
-                for (k, s) in map {
+                for (k, s) in map.iter() {
                     digest.feed_units(k.as_units());
                     digest.feed_units(s.as_units());
                 }
@@ -423,7 +423,7 @@ impl JSDocInfo {
             PropertyValue::StrSet(set) => {
                 digest.feed(12);
                 digest.feed(set.len() as u64);
-                for s in set {
+                for s in set.iter() {
                     digest.feed_units(s.as_units());
                 }
             }

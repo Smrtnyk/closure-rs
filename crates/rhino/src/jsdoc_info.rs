@@ -502,7 +502,7 @@ impl Property {
                     .map(|t| transform.as_mut().map_or_else(|| t.clone(), |f| f(ast, t)))
                     .collect(),
             ),
-            (PropertyKind::TypeMap, PropertyValue::TypeMap(v)) => PropertyValue::TypeMap(
+            (PropertyKind::TypeMap, PropertyValue::TypeMap(v)) => PropertyValue::TypeMap(Box::new(
                 v.iter()
                     .map(|(k, t)| {
                         (
@@ -513,7 +513,7 @@ impl Property {
                         )
                     })
                     .collect(),
-            ),
+            )),
             _ => arg.clone(),
         }
     }
@@ -601,21 +601,23 @@ fn type_equivalent(
         _ => false,
     }
 }
+/// Rust-only (performance divergence): the rare maps and sets are boxed, so that a `JSDocInfo`
+/// (there are thousands in the bundled externs) is small.
 #[derive(Clone, Debug)]
 pub enum PropertyValue {
     Null,
     Visibility(Visibility),
     TypeExpr(Option<Arc<JSTypeExpression>>),
     TypeList(Vec<Arc<JSTypeExpression>>),
-    TypeMap(TypeMap),
-    NodeMap(IndexMap<JsString, NodeId>),
+    TypeMap(Box<TypeMap>),
+    NodeMap(Box<IndexMap<JsString, NodeId>>),
     Int(i32),
     IdGenerator(IdGenerator),
     Str(JsString),
     StrList(Vec<JsString>),
-    StrMap(IndexMap<JsString, JsString>),
+    StrMap(Box<IndexMap<JsString, JsString>>),
     Suppressions(Suppressions),
-    StrSet(IndexSet<JsString>),
+    StrSet(Box<IndexSet<JsString>>),
     Markers(Vec<Marker>),
     ClosureUnawareMode(PerFileClosureUnawareMode),
 }
@@ -954,6 +956,8 @@ pub struct JSDocInfo {
     pub(crate) property_keys_bitset: u64,
     pub(crate) property_values: PackedPropertyValues,
 }
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<JSDocInfo>() == 48);
 impl JSDocInfo {
     // port: JSDocInfo#JSDocInfo
     fn new(bits: u64, props: impl ExactSizeIterator<Item = (u32, PropertyValue)>) -> Self {
@@ -1008,14 +1012,14 @@ impl JSDocInfo {
                 PropertyValue::TypeList(list) => {
                     PropertyValue::TypeList(list.iter().map(&mut *map_expr).collect())
                 }
-                PropertyValue::TypeMap(m) => PropertyValue::TypeMap(
+                PropertyValue::TypeMap(m) => PropertyValue::TypeMap(Box::new(
                     m.iter()
                         .map(|(k, e)| (k.clone(), e.as_ref().map(&mut *map_expr)))
                         .collect(),
-                ),
-                PropertyValue::NodeMap(m) => PropertyValue::NodeMap(
+                )),
+                PropertyValue::NodeMap(m) => PropertyValue::NodeMap(Box::new(
                     m.iter().map(|(k, n)| (k.clone(), map_node(*n))).collect(),
-                ),
+                )),
                 PropertyValue::Markers(markers) => PropertyValue::Markers(
                     markers
                         .iter()
@@ -2480,7 +2484,10 @@ impl Builder {
     // port: JSDocInfo.Builder#recordModifies
     pub fn record_modifies(&mut self, modifies: &IndexSet<JsString>) -> bool {
         !self.has_any_singleton_side_effect_tags()
-            && self.populate_prop(MODIFIES, PropertyValue::StrSet(intern_set(modifies)))
+            && self.populate_prop(
+                MODIFIES,
+                PropertyValue::StrSet(Box::new(intern_set(modifies))),
+            )
     }
     // port: JSDocInfo.Builder#recordDefineType
     pub fn record_define_type(&mut self, r#type: Option<Arc<JSTypeExpression>>) -> bool {
@@ -2627,9 +2634,9 @@ impl Builder {
     // port: JSDocInfo.Builder#putPropEntry
     fn put_prop_entry(&mut self, prop: Property, key: JsString, value: EntryValue) -> bool {
         let default = || match prop.kind {
-            PropertyKind::TypeMap => PropertyValue::TypeMap(IndexMap::<_, _>::default()),
-            PropertyKind::NodeMap => PropertyValue::NodeMap(IndexMap::<_, _>::default()),
-            _ => PropertyValue::StrMap(IndexMap::<_, _>::default()),
+            PropertyKind::TypeMap => PropertyValue::TypeMap(Box::default()),
+            PropertyKind::NodeMap => PropertyValue::NodeMap(Box::default()),
+            _ => PropertyValue::StrMap(Box::default()),
         };
         match (self.get_prop_with_default(prop, default), value) {
             (PropertyValue::TypeMap(m), EntryValue::TypeExpr(v)) => {
