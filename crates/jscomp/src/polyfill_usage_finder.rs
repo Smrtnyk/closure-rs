@@ -40,6 +40,7 @@ use closure_rhino::{
     token::Token,
 };
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::VecDeque,
     sync::{Arc, LazyLock},
@@ -322,9 +323,7 @@ impl Polyfills {
             ));
             if is_prototype_method {
                 methods
-                    .entry(JsString::from(
-                        PROTOTYPE_PREFIX.with(|p| p.matcher(symbol).replace_all("")),
-                    ))
+                    .entry(JsString::from(&*without_prototype_prefix(symbol)))
                     .or_default()
                     .push(polyfill.clone());
             } else {
@@ -373,9 +372,24 @@ impl Polyfills {
     }
 }
 
-thread_local! {
-    // The regex of `symbol.replaceAll(".*\\.prototype\\.", "")` in Polyfills#fromTable.
-    static PROTOTYPE_PREFIX: Pattern = Pattern::compile(".*\\.prototype\\.");
+/// `symbol.replaceAll(".*\\.prototype\\.", "")` in Polyfills#fromTable, for a `symbol` that
+/// contains `.prototype.`.
+///
+/// Rust-only (performance divergence): without a regular expression, whose compilation and 149
+/// searches cost more than the rest of the table. The greedy `.*` ends the first match at the last
+/// `.prototype.`, and nothing after it matches. `.` stops at line terminators, so the match starts
+/// after the last one before that.
+fn without_prototype_prefix(symbol: &str) -> Cow<'_, str> {
+    const PROTOTYPE: &str = ".prototype.";
+    if symbol.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        return Cow::Owned(
+            Pattern::compile(".*\\.prototype\\.")
+                .matcher(symbol)
+                .replace_all(""),
+        );
+    }
+    let start = symbol.rfind(PROTOTYPE).unwrap() + PROTOTYPE.len();
+    Cow::Borrowed(&symbol[start..])
 }
 
 // Java String#trim: removes leading and trailing characters <= ' '.
@@ -1934,6 +1948,34 @@ impl<'a> FastGuardedScanner<'a> {
                 entry.guard_id,
                 Some(root_name),
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod prototype_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_is_removed_as_the_regular_expression_removes_it() {
+        let pattern = Pattern::compile(".*\\.prototype\\.");
+        for symbol in [
+            "Array.prototype.at",
+            "a.b.prototype.c.d",
+            "A.prototype.prototype.x",
+            "A.prototype.x.prototype.y",
+            "A.prototype.",
+            ".prototype.a",
+            "a\rB.prototype.c",
+            "A.prototype.b\rC.prototype.d",
+            "a\u{2028}B.prototype.c",
+            "\u{e9}.prototype.\u{1f600}",
+        ] {
+            assert_eq!(
+                without_prototype_prefix(symbol),
+                pattern.matcher(symbol).replace_all(""),
+                "{symbol:?}"
+            );
         }
     }
 }

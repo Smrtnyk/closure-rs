@@ -27,16 +27,38 @@
 
 //! JDK Pattern operations needed by compiler options and coding conventions.
 use regex::{Captures, Regex};
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 #[derive(Clone, Debug)]
 pub struct Pattern {
     pattern: String,
     flags: i32,
+    matchers: Arc<OnceLock<Matchers>>,
+}
+/// The regular expressions that stand for a pattern.
+#[derive(Debug)]
+struct Matchers {
     compiled: Regex,
     complete: Regex,
     final_terminator_group: Option<usize>,
 }
 impl Pattern {
+    /// Rust-only (performance divergence): `Pattern#compile` of a constant whose translation is
+    /// known to be valid, compiled when it is first matched: most compiles never match the
+    /// patterns of the default options (Java compiles them when it makes the options).
+    pub fn compile_on_use(pattern: &'static str) -> Self {
+        Self {
+            pattern: pattern.into(),
+            flags: 0,
+            matchers: Arc::default(),
+        }
+    }
+    fn matchers(&self) -> &Matchers {
+        self.matchers
+            .get_or_init(|| Matchers::compile(&self.pattern))
+    }
     // port: Pattern#compile(String)
     pub fn compile(pattern: &str) -> Self {
         Self::compile_with_flags(pattern, 0)
@@ -45,6 +67,32 @@ impl Pattern {
     pub fn compile_with_flags(pattern: &str, flags: i32) -> Self {
         // The four pinned Java patterns have flags=0. Preserve the Java source separately.
         crate::check_argument!(flags == 0, "Unsupported Pattern flags: %s", flags);
+        Self {
+            pattern: pattern.into(),
+            flags,
+            matchers: Arc::new(OnceLock::from(Matchers::compile(pattern))),
+        }
+    }
+    // port: Pattern#pattern
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+    // port: Pattern#flags
+    pub fn flags(&self) -> i32 {
+        self.flags
+    }
+    // port: Pattern#matcher
+    pub fn matcher<'p, 'i>(&'p self, input: &'i str) -> Matcher<'p, 'i> {
+        Matcher {
+            pattern: self.matchers(),
+            input,
+            next: Some(0),
+            captures: None,
+        }
+    }
+}
+impl Matchers {
+    fn compile(pattern: &str) -> Self {
         let mut translated = String::new();
         let mut escaped = false;
         let mut in_class = false;
@@ -90,28 +138,9 @@ impl Pattern {
             .capture_names()
             .position(|name| name == Some("__java_end"));
         Self {
-            pattern: pattern.into(),
-            flags,
             compiled,
             complete,
             final_terminator_group,
-        }
-    }
-    // port: Pattern#pattern
-    pub fn pattern(&self) -> &str {
-        &self.pattern
-    }
-    // port: Pattern#flags
-    pub fn flags(&self) -> i32 {
-        self.flags
-    }
-    // port: Pattern#matcher
-    pub fn matcher<'p, 'i>(&'p self, input: &'i str) -> Matcher<'p, 'i> {
-        Matcher {
-            pattern: self,
-            input,
-            next: Some(0),
-            captures: None,
         }
     }
 }
@@ -129,7 +158,7 @@ impl fmt::Display for Pattern {
     }
 }
 pub struct Matcher<'p, 'i> {
-    pattern: &'p Pattern,
+    pattern: &'p Matchers,
     input: &'i str,
     next: Option<usize>,
     captures: Option<Captures<'i>>,

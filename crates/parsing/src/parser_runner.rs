@@ -37,6 +37,12 @@ struct ResourceConfig {
 
 static RESOURCE_CONFIG: OnceLock<ResourceConfig> = OnceLock::new();
 
+/// Rust-only (performance divergence): the configuration without extra annotation names, built
+/// once. Java builds equal annotation and name sets for every `Config`; configurations that share
+/// them are cheap to compare (`Arc`s to one object are equal), and the compiler compares its
+/// configuration with the one of the bundled extern snapshots for each of the 128 files.
+static DEFAULT_NAMES: OnceLock<Config> = OnceLock::new();
+
 /// parser runner
 pub struct ParserRunner;
 
@@ -59,6 +65,45 @@ impl ParserRunner {
 
     // port: ParserRunner#createConfig(LanguageMode, JsDocParsing, RunMode, Set, boolean, StrictMode)
     pub fn create_config_full(
+        language_mode: LanguageMode,
+        jsdoc_parsing_mode: JsDocParsing,
+        run_mode: RunMode,
+        extra_annotation_names: Option<&IndexSet<JsString>>,
+        parse_inline_source_maps: bool,
+        strict_mode: StrictMode,
+    ) -> Config {
+        if extra_annotation_names.is_none_or(IndexSet::is_empty) {
+            return DEFAULT_NAMES
+                .get_or_init(|| {
+                    Self::create_config_with_names(
+                        language_mode,
+                        jsdoc_parsing_mode,
+                        run_mode,
+                        None,
+                        parse_inline_source_maps,
+                        strict_mode,
+                    )
+                })
+                .with_modes(
+                    language_mode,
+                    jsdoc_parsing_mode,
+                    run_mode,
+                    parse_inline_source_maps,
+                    strict_mode,
+                );
+        }
+        Self::create_config_with_names(
+            language_mode,
+            jsdoc_parsing_mode,
+            run_mode,
+            extra_annotation_names,
+            parse_inline_source_maps,
+            strict_mode,
+        )
+    }
+
+    /// The body of `createConfig`.
+    fn create_config_with_names(
         language_mode: LanguageMode,
         jsdoc_parsing_mode: JsDocParsing,
         run_mode: RunMode,

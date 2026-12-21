@@ -179,6 +179,27 @@ pub struct Config {
 }
 
 impl Config {
+    /// Rust-only (performance divergence): this configuration's names with other modes, sharing
+    /// the name collections (`ParserRunner::create_config_full`).
+    pub(crate) fn with_modes(
+        &self,
+        language_mode: LanguageMode,
+        js_doc_parsing_mode: JsDocParsing,
+        run_mode: RunMode,
+        parse_inline_source_maps: bool,
+        strict_mode: StrictMode,
+    ) -> Self {
+        Self {
+            language_mode,
+            strict_mode,
+            js_doc_parsing_mode,
+            run_mode,
+            annotations: Arc::clone(&self.annotations),
+            suppression_names: Arc::clone(&self.suppression_names),
+            closure_primitive_names: Arc::clone(&self.closure_primitive_names),
+            parse_inline_source_maps,
+        }
+    }
     /// Rust-only (performance divergence): an equal config that shares no reference-counted data
     /// with this one, for parsing on another thread (jscomp `parallel_parse`) without contending
     /// for the reference counts of the shared maps and strings.
