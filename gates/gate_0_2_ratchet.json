@@ -495,6 +495,8 @@
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper@0": "post-call not captured",
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper@1": "post-call not captured",
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper@2": "post-call not captured",
+   "PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCodeLoneSurrogate@0": "post-call not captured",
+   "PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCodeNul@0": "post-call not captured",
    "PolymerPassFindExternsTest#testFindsPolymerElementProps@0": "post-call not captured",
    "PolymerPassFindExternsTest#testFindsPolymerElementRoot@0": "post-call not captured",
    "PolymerPassFindExternsTest#testFindsPolymerElementRoot_inTypeSummary@0": "post-call not captured",
@@ -514,6 +516,9 @@
    "ReferenceCollectorTest#testBehavior_hoistedFunctionsInReferenceOrder_true@0": "post-call not captured",
    "ReferenceCollectorTest#testClassField_referencingGlobalVariable_escapeIffInstanceFields@0": "post-call not captured",
    "ReferenceCollectorTest#testThis@0": "post-call not captured",
+   "RemoveCastNodesAndTrailingCommasTest#preservesCastsWhenRemoveCastsIsFalse@0": "post-call not captured",
+   "RemoveCastNodesAndTrailingCommasTest#preservesTrailingCommasWhenRemoveTrailingCommasIsFalse@0": "post-call not captured",
+   "RemoveCastNodesAndTrailingCommasTest#stripsTrailingCommasByDefault@0": "post-call not captured",
    "RemoveUnusedCodeClassPropertiesTest#testClosureInFieldInitializerDoubleTraversalCrash@0": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_guardedGlobals@0": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_guardedGlobals@1": "post-call not captured",
@@ -583,8 +588,8 @@
    "SerializeAndDeserializeAstTest#includesExternsSummary@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#includesRuntimeLibraryPaths@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#includesShadowedCode@0": "post-call not captured",
+   "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithAscii@0": "descriptor-marked",
    "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithOriginalName@0": "descriptor-marked",
-   "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithUTF16@0": "descriptor-marked",
    "SerializeAndDeserializeAstTest#serializesFileWithPreloadedCode@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#serializesImportMetaFeature@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#serializesZipEntries@0": "descriptor-marked",
@@ -661,8 +666,6 @@
    "SerializeAndDeserializeAstTest#testTemplateLiteral_withIllegalEscape@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testTemplateLiteral_withSubstitution@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testTrailingComma@0": "post-call not captured",
-   "SerializeAndDeserializeAstTest#testTrailingComma@1": "post-call not captured",
-   "SerializeAndDeserializeAstTest#testTrailingComma@2": "post-call not captured",
    "SerializeAndDeserializeAstTest#testUnpairedSurrogateStrings@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testVanillaForLoop@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testVanillaFunctionDeclaration@0": "post-call not captured",
@@ -1280,7 +1283,7 @@
     "rate": 0.0
    },
    "{Es6NormalizeClasses, Es6RewriteClass, Es6RewriteDestructuring, MakeDeclaredNamesUnique, Normalize}": {
-    "changeExpecting": 162,
+    "changeExpecting": 167,
     "failed": 0,
     "faults": [
      "below90"
@@ -1298,7 +1301,7 @@
     "rate": 0.0
    },
    "{Es6NormalizeClasses, MakeDeclaredNamesUnique, Normalize, TypeCheck}": {
-    "changeExpecting": 292,
+    "changeExpecting": 291,
     "failed": 0,
     "faults": [
      "below90"
@@ -1834,6 +1837,8 @@
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper@0": "post-call not captured",
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper@1": "post-call not captured",
    "PeepholeRemoveDeadCodeTest#testUnusedClassWithStaticFieldSideEffects_thisAndSuper@2": "post-call not captured",
+   "PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCodeLoneSurrogate@0": "post-call not captured",
+   "PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCodeNul@0": "post-call not captured",
    "PolymerPassFindExternsTest#testFindsPolymerElementProps@0": "post-call not captured",
    "PolymerPassFindExternsTest#testFindsPolymerElementRoot@0": "post-call not captured",
    "PolymerPassFindExternsTest#testFindsPolymerElementRoot_inTypeSummary@0": "post-call not captured",
@@ -1854,6 +1859,9 @@
    "ReferenceCollectorTest#testBehavior_hoistedFunctionsInReferenceOrder_true@0": "post-call not captured",
    "ReferenceCollectorTest#testClassField_referencingGlobalVariable_escapeIffInstanceFields@0": "post-call not captured",
    "ReferenceCollectorTest#testThis@0": "post-call not captured",
+   "RemoveCastNodesAndTrailingCommasTest#preservesCastsWhenRemoveCastsIsFalse@0": "post-call not captured",
+   "RemoveCastNodesAndTrailingCommasTest#preservesTrailingCommasWhenRemoveTrailingCommasIsFalse@0": "post-call not captured",
+   "RemoveCastNodesAndTrailingCommasTest#stripsTrailingCommasByDefault@0": "post-call not captured",
    "RemoveUnusedCodeClassPropertiesTest#testClosureInFieldInitializerDoubleTraversalCrash@0": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_guardedGlobals@0": "post-call not captured",
    "RemoveUnusedCodeTest#testRemoveUnusedPolyfills_guardedGlobals@1": "post-call not captured",
@@ -1923,8 +1931,8 @@
    "SerializeAndDeserializeAstTest#includesExternsSummary@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#includesRuntimeLibraryPaths@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#includesShadowedCode@0": "post-call not captured",
+   "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithAscii@0": "descriptor-marked, post-call not captured",
    "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithOriginalName@0": "descriptor-marked, post-call not captured",
-   "SerializeAndDeserializeAstTest#serializeAndDeserializeFileOnDiskWithUTF16@0": "descriptor-marked, post-call not captured",
    "SerializeAndDeserializeAstTest#serializesFileWithPreloadedCode@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#serializesImportMetaFeature@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#serializesZipEntries@0": "descriptor-marked, post-call not captured",
@@ -2001,8 +2009,6 @@
    "SerializeAndDeserializeAstTest#testTemplateLiteral_withIllegalEscape@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testTemplateLiteral_withSubstitution@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testTrailingComma@0": "post-call not captured",
-   "SerializeAndDeserializeAstTest#testTrailingComma@1": "post-call not captured",
-   "SerializeAndDeserializeAstTest#testTrailingComma@2": "post-call not captured",
    "SerializeAndDeserializeAstTest#testUnpairedSurrogateStrings@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testVanillaForLoop@0": "post-call not captured",
    "SerializeAndDeserializeAstTest#testVanillaFunctionDeclaration@0": "post-call not captured",
@@ -2420,7 +2426,7 @@
  },
  "methodKey": "Binary#method: the record class's binary simple name (Outer$Inner) and the test method without parameters",
  "recordKey": "Class#method@call: Class = record file stem under corpus/unit/records/, method and call = the record's fields; ~n is appended when n >= 1 earlier records of the file have the same method and call (the key scripts/unit_ratchet_rebase.py maps records by)",
- "reference": "v20261214",
+ "reference": "v20261216",
  "schema": "closure-rs/gate02-ratchet/1",
  "strictPassing": [
   "b",
@@ -2428,12 +2434,12 @@
  ],
  "summary": {
   "dFailingUnits": 12,
-  "excluded": 1075,
-  "excludedFraction": 0.0407,
+  "excluded": 1078,
+  "excludedFraction": 0.040574,
   "postStateUnclassified": 1,
-  "records": 26413,
+  "records": 26569,
   "unclassifiedMethods": 138,
-  "unrepresentable": 1078,
-  "unrepresentableFraction": 0.040813
+  "unrepresentable": 1081,
+  "unrepresentableFraction": 0.040687
  }
 }
