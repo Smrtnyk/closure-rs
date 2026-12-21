@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 256ac6a:
+// Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/jscomp/WarningsGuard.java.
 
 use crate::{check_level::CheckLevel, diagnostic_group::DiagnosticGroup, js_error::JSError};
