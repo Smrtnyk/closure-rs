@@ -474,7 +474,7 @@ ReferenceCollectorTest	com.google.javascript.jscomp.ReferenceCollectorTest_Helpe
 ReferenceCollectorTest	com.google.javascript.jscomp.ReferenceCollectorTest_Helpers$Lambda_testObjectRest_declaration	com.google.javascript.jscomp.ReferenceCollectorTest_Helpers$Lambda_testObjectRest_declaration	<init>()
 ReferenceCollectorTest	com.google.javascript.jscomp.ReferenceCollectorTest_Helpers$VarFilter_testBehavior_afterVisitNode_nullReferenceWhenRejectedByVarFilter	com.google.javascript.jscomp.ReferenceCollectorTest_Helpers$VarFilter_testBehavior_afterVisitNode_nullReferenceWhenRejectedByVarFilter	<init>()
 ReferenceCollectorTest	com.google.javascript.jscomp.SyntacticScopeCreator	com.google.javascript.jscomp.SyntacticScopeCreator	<init>(com.google.javascript.jscomp.AbstractCompiler)
-RemoveCastNodesTest	com.google.javascript.jscomp.RemoveCastNodes	com.google.javascript.jscomp.RemoveCastNodes	<init>(com.google.javascript.jscomp.AbstractCompiler)
+RemoveCastNodesAndTrailingCommasTest	com.google.javascript.jscomp.RemoveCastNodesAndTrailingCommas	com.google.javascript.jscomp.RemoveCastNodesAndTrailingCommas	<init>(com.google.javascript.jscomp.AbstractCompiler,boolean,boolean)
 RemovePropertyRenamingCallsTest	com.google.javascript.jscomp.RemovePropertyRenamingCalls	com.google.javascript.jscomp.RemovePropertyRenamingCalls	<init>(com.google.javascript.jscomp.AbstractCompiler)
 RemoveUnnecessarySyntheticExternsTest	com.google.javascript.jscomp.Compiler.getSynthesizedExternsInput	com.google.javascript.jscomp.Compiler	getSynthesizedExternsInput()
 RemoveUnnecessarySyntheticExternsTest	com.google.javascript.jscomp.CompilerInput.getAstRoot	com.google.javascript.jscomp.CompilerInput	getAstRoot(com.google.javascript.jscomp.AbstractCompiler)

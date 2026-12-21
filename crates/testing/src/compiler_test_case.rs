@@ -1345,7 +1345,11 @@ impl CompilerTestCase {
                     }
                 } else if self.replace_types_with_colors {
                     c.borrow_mut().reset_recent_change();
-                    passes::remove_cast_nodes(&mut c.borrow_mut(), externs_root, main_root)?;
+                    passes::remove_cast_nodes_and_trailing_commas(
+                        &mut c.borrow_mut(),
+                        externs_root,
+                        main_root,
+                    )?;
                     passes::convert_types_to_colors(
                         &mut c.borrow_mut(),
                         externs_root,
@@ -1769,7 +1773,7 @@ impl CompilerTestCase {
             |p| p.normalize_expected,
         );
         if remove {
-            passes::remove_cast_nodes(&mut c.borrow_mut(), e, m)?;
+            passes::remove_cast_nodes_and_trailing_commas(&mut c.borrow_mut(), e, m)?;
         }
         if closure && !c.borrow().has_errors() {
             passes::gather_module_metadata(&mut c.borrow_mut(), e, m, false, "BROWSER")?;

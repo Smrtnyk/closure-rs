@@ -136,9 +136,16 @@ fn test_unescaped_unicode_line_separator_2019() {
     t.language_mode = LanguageMode::ECMASCRIPT_2019;
     t.assert_print(JsString::from("' '"), JsString::from("\"\\u2028\""));
     t.assert_print(JsString::from("\" \""), JsString::from("\"\\u2028\""));
+    let string = IR::string(&mut t.last_compiler, "\u{2028}");
+    let regexp = IR::regexp(&mut t.last_compiler, string);
+    t.assert_print_node("/\\u2028/", regexp);
     t.output_charset = Some("UTF-8".into());
     t.assert_print(JsString::from("' '"), JsString::from("\" \""));
     t.assert_print(JsString::from("\" \""), JsString::from("\" \""));
+    // still escaped in regular expressions even with UTF-8 output
+    let string = IR::string(&mut t.last_compiler, "\u{2028}");
+    let regexp = IR::regexp(&mut t.last_compiler, string);
+    t.assert_print_node("/\\u2028/", regexp);
 }
 // port: CodePrinterTest#testUnescapedUnicodeParagraphSeparator_2018
 #[test]
@@ -159,9 +166,16 @@ fn test_unescaped_unicode_paragraph_separator_2019() {
     t.language_mode = LanguageMode::ECMASCRIPT_2019;
     t.assert_print(JsString::from("' '"), JsString::from("\"\\u2029\""));
     t.assert_print(JsString::from("\" \""), JsString::from("\"\\u2029\""));
+    let string = IR::string(&mut t.last_compiler, "\u{2029}");
+    let regexp = IR::regexp(&mut t.last_compiler, string);
+    t.assert_print_node("/\\u2029/", regexp);
     t.output_charset = Some("UTF-8".into());
     t.assert_print(JsString::from("' '"), JsString::from("\" \""));
     t.assert_print(JsString::from("\" \""), JsString::from("\" \""));
+    // still escaped in regular expressions even with UTF-8 output
+    let string = IR::string(&mut t.last_compiler, "\u{2029}");
+    let regexp = IR::regexp(&mut t.last_compiler, string);
+    t.assert_print_node("/\\u2029/", regexp);
 }
 // port: CodePrinterTest#testOptionalCatchBlock
 #[test]

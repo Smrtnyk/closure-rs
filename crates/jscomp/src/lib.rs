@@ -158,7 +158,7 @@ pub mod performance_tracker;
 pub mod phase_optimizer;
 pub mod recent_change;
 pub mod reference_collector;
-pub mod remove_cast_nodes;
+pub mod remove_cast_nodes_and_trailing_commas;
 pub mod scoped_name;
 pub(crate) mod syntactic_scope_cache;
 pub mod syntactic_scope_creator;

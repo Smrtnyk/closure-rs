@@ -409,7 +409,9 @@ impl AliasUsage {
         // Given that replacement is GETPROP node, prefix is first child. It's also possible that
         // replacement is single-part namespace. Like goog.provide('Foo') in that case replacement
         // won't have children.
-        if replacement.has_children(compiler) {
+        if replacement.has_children(compiler)
+            && compiler.get_options().preserves_detailed_source_info()
+        {
             replacement
                 .get_first_child(compiler)
                 .unwrap()

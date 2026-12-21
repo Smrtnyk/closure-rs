@@ -47,7 +47,7 @@
 //   src/com/google/javascript/jscomp/GatherGetterAndSetterProperties.java,
 //   src/com/google/javascript/jscomp/GatherModuleMetadata.java,
 //   src/com/google/javascript/jscomp/GoogleCodingConvention.java,
-//   src/com/google/javascript/jscomp/RemoveCastNodes.java,
+//   src/com/google/javascript/jscomp/RemoveCastNodesAndTrailingCommas.java,
 //   src/com/google/javascript/jscomp/SourceInformationAnnotator.java,
 //   src/com/google/javascript/jscomp/SourceMap.java,
 //   src/com/google/javascript/jscomp/TypeCheck.java,
@@ -305,14 +305,15 @@ pub fn transpile_to_es5(
     })
 }
 
-// port: RemoveCastNodes#process
-pub fn remove_cast_nodes(
+// port: RemoveCastNodesAndTrailingCommas#process
+pub fn remove_cast_nodes_and_trailing_commas(
     compiler: &mut Compiler,
     externs: NodeId,
     root: NodeId,
 ) -> Result<(), Throwable> {
     use closure_jscomp::compiler_pass::CompilerPass;
-    closure_jscomp::remove_cast_nodes::RemoveCastNodes::new().process(compiler, externs, root);
+    closure_jscomp::remove_cast_nodes_and_trailing_commas::RemoveCastNodesAndTrailingCommas::new()
+        .process(compiler, externs, root);
     Ok(())
 }
 

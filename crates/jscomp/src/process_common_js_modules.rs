@@ -1468,7 +1468,9 @@ impl FindImportsAndExports {
         let init_module = IR::var_with_value(compiler, name, objectlit);
         let init_module_name = init_module.get_first_child(compiler).unwrap();
         init_module_name.put_boolean_prop(compiler, Prop::MODULE_EXPORT, true);
-        init_module_name.make_non_indexable(compiler);
+        if compiler.get_options().preserves_detailed_source_info() {
+            init_module_name.make_non_indexable(compiler);
+        }
         init_module.set_jsdoc_info(compiler, const_jsdoc());
         if direct_assignments == 0 || (!self.exports.is_empty() && !self.module_exports.is_empty())
         {

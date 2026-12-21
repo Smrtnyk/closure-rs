@@ -1098,6 +1098,7 @@ struct FixpointContext {
     reg_exp_global_references: bool,
     use_types_for_local_optimization: bool,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     assume_properties_are_statically_analyzable: bool,
     treat_global_scope_as_isolated: bool,
     output_es5: bool,
@@ -1135,6 +1136,7 @@ impl FixpointContext {
             && self.reg_exp_global_references == other.reg_exp_global_references
             && self.use_types_for_local_optimization == other.use_types_for_local_optimization
             && self.assume_getters_are_pure == other.assume_getters_are_pure
+            && self.assume_private_reads_are_pure == other.assume_private_reads_are_pure
             && self.assume_properties_are_statically_analyzable
                 == other.assume_properties_are_statically_analyzable
             && self.treat_global_scope_as_isolated == other.treat_global_scope_as_isolated
@@ -1479,6 +1481,7 @@ impl FixpointRun {
             reg_exp_global_references: compiler.has_reg_exp_global_references(),
             use_types_for_local_optimization: options.should_use_types_for_local_optimization(),
             assume_getters_are_pure: options.get_assume_getters_are_pure(),
+            assume_private_reads_are_pure: options.get_assume_private_reads_are_pure(),
             assume_properties_are_statically_analyzable: options
                 .get_assume_properties_are_statically_analyzable(),
             treat_global_scope_as_isolated: options.should_treat_global_scope_as_isolated(),
@@ -2724,6 +2727,7 @@ fn is_known_methods_getprop_target(ast: &Ast, target: NodeId, prop: &JsString) -
                     b'A' => *recv_name == "Array" && (*prop == "of" || *prop == "isArray"),
                     b'M' => *recv_name == "Math" && is_known_math_method(prop),
                     b'N' => *recv_name == "Number" && is_known_number_method(prop),
+                    b'S' => *recv_name == "String" && *prop == "fromCharCode",
                     b'g' => *recv_name == "goog" && *prop == "weakUsage",
                     _ => false,
                 }

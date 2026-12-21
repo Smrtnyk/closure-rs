@@ -18,7 +18,9 @@
 
 use closure_jscomp::{
     region::Region,
-    serialization::source_file_proto::{FileOnDisk, SourceFileProto, SourceKind as ProtoKind},
+    serialization::source_file_proto::{
+        FileOnDisk, Loader, SourceFileProto, SourceKind as ProtoKind, ZipEntryOnDisk,
+    },
     source_file::SourceFile,
 };
 use closure_rhino::{
@@ -752,4 +754,68 @@ fn test_missing_on_disk_source_file_get_line_offset_panics_fail_fast() {
         .unwrap_err(),
     );
     assert!(ex.contains("Expected line number between 1 and 1"), "{ex}");
+}
+// port: SourceFileTest#testSupportedAndUnsupportedCharsets. (Java's null charset is outside the
+// builder's type here.)
+#[test]
+fn test_supported_and_unsupported_charsets() {
+    fn assert_unsupported<T>(f: impl FnOnce() -> T) {
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .err()
+            .expect("an IllegalArgumentException");
+        let message = panic_text(error);
+        assert!(
+            message.contains("Only US-ASCII and UTF-8 are supported."),
+            "{message}"
+        );
+    }
+    let dir = TempDir::new();
+    let file = dir.file("charset_test.js");
+    fs::write(&file, "var x = 1;").unwrap();
+    for charset in [Charset::US_ASCII, Charset::UTF_8] {
+        assert_eq!(
+            SourceFile::from_path(&file, charset).get_code().unwrap(),
+            "var x = 1;"
+        );
+    }
+
+    let file = file.to_str().unwrap();
+    assert_unsupported(|| SourceFile::builder().with_charset(Charset::ISO_8859_1));
+    assert_unsupported(|| SourceFile::from_file_with_charset(file, Charset::UTF_16));
+    assert_unsupported(|| {
+        SourceFile::from_zip_file("/nonexistent/charset_test.js.zip", Charset::ISO_8859_1)
+    });
+
+    let empty_zip = dir.file("empty_charset_test.js.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&empty_zip).unwrap());
+    zip.start_file("README.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"not js").unwrap();
+    zip.finish().unwrap();
+    let empty_zip = empty_zip.to_str().unwrap();
+    assert_unsupported(|| {
+        SourceFile::from_zip_input(
+            empty_zip,
+            fs::File::open(empty_zip).unwrap(),
+            Charset::ISO_8859_1,
+        )
+    });
+
+    let mut file_on_disk_proto = SourceFileProto {
+        filename: "a.js".into(),
+        source_kind: ProtoKind::CODE,
+        ..Default::default()
+    };
+    let mut zip_entry_proto = file_on_disk_proto.clone();
+    file_on_disk_proto.loader = Loader::FILE_ON_DISK(FileOnDisk {
+        actual_path: file.into(),
+        charset: "ISO-8859-1".into(),
+    });
+    assert_unsupported(|| SourceFile::from_proto(&file_on_disk_proto));
+    zip_entry_proto.loader = Loader::ZIP_ENTRY(ZipEntryOnDisk {
+        zip_path: empty_zip.into(),
+        entry_name: "a.js".into(),
+        charset: "UTF-16".into(),
+    });
+    assert_unsupported(|| SourceFile::from_proto(&zip_entry_proto));
 }

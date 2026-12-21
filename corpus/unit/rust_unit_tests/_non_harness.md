@@ -102,7 +102,6 @@ Each class below is in scope (not under refactoring/, jscomp/ant/, jscomp/instru
 - com.google.javascript.jscomp.base.LinkedIdentityHashSetTest: A deterministic drop-in replacement for Sets.newIdentityHashSet. [src com/google/javascript/jscomp/base/LinkedIdentityHashSet.java]
 - com.google.javascript.jscomp.base.TriTest: An enum for ternary logic. [src com/google/javascript/jscomp/base/Tri.java]
 - com.google.javascript.jscomp.bundle.CachedTransformerTest: A Transformer that caches output from a delegate transformer. [src com/google/javascript/jscomp/bundle/CachedTransformer.java]
-- com.google.javascript.jscomp.bundle.CoverageInstrumenterTest: A source transformer for instrumenting code for coverage data collection. [src com/google/javascript/jscomp/bundle/CoverageInstrumenter.java]
 - com.google.javascript.jscomp.bundle.SourceTest: An abstract representation of a source file. [src com/google/javascript/jscomp/bundle/Source.java]
 - com.google.javascript.jscomp.bundle.TranspilerTest: A source transformer for lowering JS language versions. [src com/google/javascript/jscomp/bundle/Transpiler.java]
 - com.google.javascript.jscomp.colors.ColorIdTest: A probablistically unique ID for a Color. [src com/google/javascript/jscomp/colors/ColorId.java]

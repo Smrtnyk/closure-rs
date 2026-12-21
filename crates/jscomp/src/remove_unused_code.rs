@@ -1306,6 +1306,8 @@ pub struct RemoveUnusedCode {
     staged_active_count: usize,
     ready_staged: VecDeque<u64>,
     staged_other: Vec<u64>,
+    /// Stores Removable objects that are always dead regardless of variable/property liveness.
+    unconditional_removals: Vec<RemovableId>,
     force_no_defer: bool,
     force_record_staged: bool,
     /// Snapshot of `RemoveUnusedCodeCache::run_count` for the current pass invocation.
@@ -1399,6 +1401,7 @@ impl RemoveUnusedCode {
             staged_active_count: 0,
             ready_staged: VecDeque::new(),
             staged_other: Vec::new(),
+            unconditional_removals: Vec::new(),
             force_no_defer: false,
             force_record_staged: false,
             cache_run_count: 0,
@@ -1869,6 +1872,7 @@ impl RemoveUnusedCode {
                 });
         self.remove_unreferenced_vars_and_polyfills(compiler);
         self.remove_independently_removable_properties(compiler);
+        self.remove_unconditional_removals(compiler);
         for index in 0..self.all_function_param_scopes.len() {
             self.remove_unreferenced_function_args(compiler, self.all_function_param_scopes[index]);
         }
@@ -1893,6 +1897,13 @@ impl RemoveUnusedCode {
             self.leave_clean_run(compiler);
         } else if !self.is_process_once {
             self.sync_pinned_property_names_from_ids(&compiler.remove_unused_code_cache);
+        }
+    }
+
+    // port: RemoveUnusedCode#removeUnconditionalRemovals
+    fn remove_unconditional_removals(&mut self, compiler: &mut AbstractCompiler) {
+        for removable in std::mem::take(&mut self.unconditional_removals) {
+            self.removable_remove(compiler, removable);
         }
     }
 
@@ -5381,6 +5392,9 @@ impl RemoveUnusedCode {
             // TODO(bradfordcsmith): Should also handle Object.create() and
             // Object.defineProperty().
             self.traverse_object_define_properties_call(compiler, call_node, scope);
+        } else if is_jscomp_create_data_property_call(compiler, callee, call_node) {
+            self.abort_active_leaf();
+            self.traverse_jscomp_create_data_property_call(compiler, call_node, scope);
         } else if self.remove_unused_polyfills && is_jscomp_polyfill(compiler, callee) {
             self.abort_active_leaf();
             if self.deferred_active_count > 0 || self.staged_active_count > 0 {
@@ -5519,6 +5533,62 @@ impl RemoveUnusedCode {
         }
     }
 
+    /// Traverses `$jscomp.createDataProperty(targetObject, key, value)`.
+    ///
+    /// When the call result is unused and `key`/`value` are not spreads,
+    /// `$jscomp.createDataProperty` only defines an own data property on `targetObject`. The call
+    /// is therefore safe to remove if `targetObject` is either an unreferenced local variable
+    /// (enforced by `ClassSetupCall#preventsRemovalOfVariableWithNonLocalValueOrPrototype`) or a
+    /// fresh object literal that cannot escape, as long as side effects in `targetObject`, `key`,
+    /// and `value` are preserved.
+    // port: RemoveUnusedCode#traverseJscompCreateDataPropertyCall
+    fn traverse_jscomp_create_data_property_call(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        call_node: NodeId,
+        scope: ScopeId,
+    ) {
+        let callee = call_node.get_first_child(compiler).unwrap();
+        let target_object = callee.get_next(compiler).unwrap();
+        let key = target_object.get_next(compiler).unwrap();
+        let value = key.get_next(compiler).unwrap();
+
+        if !NodeUtil::is_expression_result_used(compiler, call_node)
+            && (target_object.is_name(compiler) || target_object.is_object_lit(compiler))
+            && !key.is_spread(compiler)
+            && !value.is_spread(compiler)
+        {
+            let mut builder = RemovableBuilder::new();
+            if target_object.is_name(compiler) {
+                let var_info = self.traverse_name_node(compiler, target_object, scope);
+                builder = builder.add_continuation(Continuation::new(callee, scope));
+                for arg in [key, value] {
+                    if self.may_have_side_effects(compiler, arg) {
+                        self.traverse_node(compiler, arg, scope);
+                    } else {
+                        builder = builder.add_continuation(Continuation::new(arg, scope));
+                    }
+                }
+                let removable = builder.build_class_setup_call(self, compiler, call_node);
+                self.var_info_add_removable(compiler, var_info, removable);
+            } else {
+                // InlineVariables may inline `var obj = {};` into
+                // `$jscomp.createDataProperty({}, k, v)`. Since the call's return value is unused,
+                // the freshly created object literal cannot escape and the call is dead aside from
+                // any side effects in its arguments.
+                for arg in [target_object, key, value] {
+                    if self.may_have_side_effects(compiler, arg) {
+                        self.traverse_node(compiler, arg, scope);
+                    }
+                }
+                let removable = builder.build_class_setup_call(self, compiler, call_node);
+                self.unconditional_removals.push(removable);
+            }
+        } else {
+            self.traverse_children(compiler, call_node, scope);
+        }
+    }
+
     /// Traverse `Object.defineProperties(someObject, propertyDefinitions);`.
     // port: RemoveUnusedCode#traverseObjectDefinePropertiesCall
     fn traverse_object_define_properties_call(
@@ -5611,6 +5681,34 @@ impl RemoveUnusedCode {
             "%s",
             name_node.to_string(compiler)
         )
+    }
+}
+
+/// Checks whether this is a recognizable call to $jscomp.createDataProperty(obj, key, value).
+// port: RemoveUnusedCode#isJscompCreateDataPropertyCall
+#[inline]
+fn is_jscomp_create_data_property_call(ast: &Ast, callee: NodeId, call_node: NodeId) -> bool {
+    match callee.get_token(ast) {
+        Token::NAME => {
+            // Need to work correctly after CollapseProperties.
+            let name = callee.get_string_ref(ast);
+            name.as_units().len() == 26
+                && name == "$jscomp$createDataProperty"
+                && call_node.is_call(ast)
+                && call_node.has_x_children(ast, 4)
+        }
+        Token::GETPROP => {
+            // Need to work correctly without CollapseProperties.
+            let property_name = callee.get_string_ref(ast);
+            property_name.as_units().len() == 18
+                && property_name == "createDataProperty"
+                && callee
+                    .get_first_child(ast)
+                    .is_some_and(|r| r.is_name(ast) && r.get_string_ref(ast) == "$jscomp")
+                && call_node.is_call(ast)
+                && call_node.has_x_children(ast, 4)
+        }
+        _ => false,
     }
 }
 
@@ -9976,18 +10074,28 @@ impl RemoveUnusedCode {
         call_node: NodeId,
         class_defining_call: bool,
     ) {
+        if already_removed(compiler, call_node) {
+            return;
+        }
         let parent = call_node.get_parent(compiler).unwrap();
 
         let mut replacement: Option<NodeId> = None;
         // Need to keep call args that have side effects.
         // Easiest thing to do is break apart the call node as we go.
-        // First child is the callee (aka. Object.defineProperties or equivalent)
-        call_node.remove_first_child(compiler);
-        while let Some(arg) = call_node.get_last_child(compiler) {
-            arg.detach(compiler);
+        // First child is the callee (aka. Object.defineProperties or equivalent).
+        let callee = call_node.get_first_child(compiler).unwrap();
+        while let Some(arg) = call_node
+            .get_last_child(compiler)
+            .filter(|&arg| arg != callee)
+        {
             // If this is a class defining call, the arguments are well defined and verified so
-            // they are always safe to drop.
-            if !class_defining_call && self.may_have_side_effects(compiler, arg) {
+            // they are always safe to drop. Check side effects before detaching because
+            // mayHaveSideEffects() inspects arg.getParent() (e.g. NodeUtil.isFunctionDeclaration()
+            // for a FUNCTION argument).
+            let keep_for_side_effects =
+                !class_defining_call && self.may_have_side_effects(compiler, arg);
+            arg.detach(compiler);
+            if keep_for_side_effects {
                 replacement = Some(match replacement {
                     None => arg,
                     Some(replacement) => {
@@ -9998,6 +10106,7 @@ impl RemoveUnusedCode {
                 NodeUtil::mark_functions_deleted(compiler, arg);
             }
         }
+        callee.detach(compiler);
 
         // This can be part of an arbitrary expression but the results must be unused.
         if let Some(replacement) = replacement {

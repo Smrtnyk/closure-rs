@@ -1507,12 +1507,6 @@ impl Callback for NormalizeStatements {
                 empty_clone.insert_after(t, expr);
                 self.report_code_change(t.get_compiler(), "WHILE node", n);
             }
-            Token::ARRAYLIT
-            | Token::CALL
-            | Token::PARAM_LIST
-            | Token::NEW
-            | Token::OBJECTLIT
-            | Token::OPTCHAIN_CALL => n.set_trailing_comma(t, false),
             Token::NAME => {
                 self.annotate_constants_by_convention(t.get_compiler(), n);
                 self.annotate_function_expression_name_as_constant(t, n);
@@ -3090,7 +3084,6 @@ enum Pass1StructuralOp {
     SplitVarDecl { parent: NodeId, var_node: NodeId },
     AssignShorthand(NodeId),
     WhileToFor(NodeId),
-    ClearTrailingComma(NodeId),
 }
 
 #[derive(Clone, Copy)]
@@ -3147,9 +3140,6 @@ enum Pass1WorkUnit {
         end: usize,
     },
     PostVisitGlobalName {
-        node: NodeId,
-    },
-    PostClearTrailingComma {
         node: NodeId,
     },
     DirectScript {
@@ -4035,16 +4025,6 @@ impl<'a> Pass1DirectWalker<'a> {
                 let empty_clone = empty.clone_node(compiler);
                 empty_clone.insert_after(compiler, expr);
                 self.norm.report_code_change(compiler, "WHILE node", n);
-            }
-            Token::ARRAYLIT
-            | Token::CALL
-            | Token::PARAM_LIST
-            | Token::NEW
-            | Token::OBJECTLIT
-            | Token::OPTCHAIN_CALL => {
-                if n.has_trailing_comma(compiler) {
-                    n.set_trailing_comma(compiler, false);
-                }
             }
             Token::DESTRUCTURING_LHS => {
                 self.norm.normalize_destructuring_lhs(compiler, n);
@@ -4962,25 +4942,10 @@ impl<'a> Pass1PreScanner<'a> {
             child = c.get_next(self.ast);
         }
 
-        match token {
-            Token::WHILE => {
-                self.plan
-                    .structural_ops
-                    .push(Pass1StructuralOp::WhileToFor(n));
-            }
-            Token::ARRAYLIT
-            | Token::CALL
-            | Token::PARAM_LIST
-            | Token::NEW
-            | Token::OBJECTLIT
-            | Token::OPTCHAIN_CALL => {
-                if n.has_trailing_comma(self.ast) {
-                    self.plan
-                        .structural_ops
-                        .push(Pass1StructuralOp::ClearTrailingComma(n));
-                }
-            }
-            _ => {}
+        if token == Token::WHILE {
+            self.plan
+                .structural_ops
+                .push(Pass1StructuralOp::WhileToFor(n));
         }
         Ok(())
     }
@@ -5110,9 +5075,6 @@ fn push_pass1_root_units(
             while let Some(a) = arg {
                 push_fn(a, a, call, headers, stmts, units);
                 arg = a.get_next(ast);
-            }
-            if call.has_trailing_comma(ast) {
-                units.push(Pass1WorkUnit::PostClearTrailingComma { node: call });
             }
             if let Some(var_name) = var_name_post {
                 units.push(Pass1WorkUnit::PostVisitGlobalName { node: var_name });
@@ -5496,7 +5458,6 @@ impl Normalize {
                         {
                             match *unit {
                                 Pass1WorkUnit::DirectScript { .. } => unreachable!(),
-                                Pass1WorkUnit::PostClearTrailingComma { .. } => {}
                                 Pass1WorkUnit::PostVisitGlobalName { node } => {
                                     if annotate_by_convention
                                         && !node.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
@@ -5605,7 +5566,6 @@ impl Normalize {
                                     all_prescanned = false;
                                     break;
                                 }
-                                Pass1WorkUnit::PostClearTrailingComma { .. } => {}
                                 Pass1WorkUnit::PostVisitGlobalName { node } => {
                                     if annotate_by_convention
                                         && !node.get_boolean_prop(ast, Prop::IS_CONSTANT_NAME)
@@ -5904,9 +5864,7 @@ fn run_pass1_prescan_workers(
                 }
                 Some(scanner.plan)
             }
-            Pass1WorkUnit::PostVisitGlobalName { .. }
-            | Pass1WorkUnit::PostClearTrailingComma { .. }
-            | Pass1WorkUnit::DirectScript { .. } => None,
+            Pass1WorkUnit::PostVisitGlobalName { .. } | Pass1WorkUnit::DirectScript { .. } => None,
         }
     };
 
@@ -6113,9 +6071,6 @@ fn apply_pass1_structural_ops(
                 let empty_clone = empty.clone_node(compiler);
                 empty_clone.insert_after(compiler, expr);
                 norm.report_code_change(compiler, "WHILE node", while_node);
-            }
-            Pass1StructuralOp::ClearTrailingComma(node) => {
-                node.set_trailing_comma(compiler, false);
             }
         }
     }
@@ -6451,9 +6406,6 @@ fn replay_pass1_plans(
         for (u_idx, unit) in units.iter().enumerate() {
             match *unit {
                 Pass1WorkUnit::DirectScript { .. } => unreachable!(),
-                Pass1WorkUnit::PostClearTrailingComma { node } => {
-                    node.set_trailing_comma(compiler, false);
-                }
                 Pass1WorkUnit::PostVisitGlobalName { node } => {
                     if annotate_by_convention {
                         norm.annotate_constants_by_convention(compiler, node);
@@ -6494,9 +6446,6 @@ fn replay_pass1_plans(
                                 norm.annotate_constants_by_convention(compiler, param);
                             }
                             p = param.get_next(compiler);
-                        }
-                        if h.params.has_trailing_comma(compiler) {
-                            h.params.set_trailing_comma(compiler, false);
                         }
                         active_iife = Some(header_idx);
                     }
@@ -6559,9 +6508,6 @@ fn replay_pass1_plans(
                     walker.walk_node(compiler, script, Some(parent));
                 }
             }
-            Pass1WorkUnit::PostClearTrailingComma { node } => {
-                node.set_trailing_comma(compiler, false);
-            }
             Pass1WorkUnit::PostVisitGlobalName { node } => {
                 if annotate_by_convention {
                     norm.annotate_constants_by_convention(compiler, node);
@@ -6603,9 +6549,6 @@ fn replay_pass1_plans(
                             norm.annotate_constants_by_convention(compiler, param);
                         }
                         p = param.get_next(compiler);
-                    }
-                    if h.params.has_trailing_comma(compiler) {
-                        h.params.set_trailing_comma(compiler, false);
                     }
                     renamer.enter_scope_names_collecting(&h.body_decls, &mut repls);
                     active_iife = Some((header_idx, repls));

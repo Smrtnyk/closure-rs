@@ -1816,11 +1816,9 @@ impl Es6NormalizeClasses {
         let hook_parent = hook.get_parent(compiler);
         if let Some(hook_parent) = hook_parent
             && (hook_parent.is_call(compiler) || hook_parent.is_opt_chain_call(compiler))
+            && hook_parent.get_first_child(compiler) == Some(hook)
         {
-            hook.set_is_parenthesized(compiler, true);
-            if hook_parent.get_first_child(compiler) == Some(hook) {
-                hook_parent.put_boolean_prop(compiler, NodeId::FREE_CALL, true);
-            }
+            hook_parent.put_boolean_prop(compiler, NodeId::FREE_CALL, true);
         }
         hook
     }
@@ -2473,7 +2471,6 @@ impl Es6NormalizeClasses {
         default_value: NodeId,
     ) -> NodeId {
         let undefined = self.ast_factory.create_undefined_value(t.get_compiler());
-        undefined.make_non_indexable(t);
         let param_name_clone = param_name.clone_node(t);
         let sheq = self
             .ast_factory

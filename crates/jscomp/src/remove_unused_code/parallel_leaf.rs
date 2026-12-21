@@ -37,8 +37,8 @@ use super::{
     MAX_LEAF_POLYFILL_REFS, NESTED_LEAF_RECORDING, OUTER_MARK_NOT_REMOVABLE,
     OUTER_REQUIRES_NON_REMOVABLE, PROP_EXTERN_BIT, PROTOTYPE_JS_STR, RemoveUnusedCode, SummarySlot,
     expr_reads_call_flags, expr_reads_new_flags, is_assignment_to_prototype, is_dot_prototype,
-    is_jscomp_polyfill, is_name_dot_prototype, is_object_define_properties_second_argument,
-    maybe_unwrap_qname_or_default_value_node,
+    is_jscomp_create_data_property_call, is_jscomp_polyfill, is_name_dot_prototype,
+    is_object_define_properties_second_argument, maybe_unwrap_qname_or_default_value_node,
 };
 use crate::{
     abstract_compiler::AbstractCompiler,
@@ -3208,6 +3208,9 @@ fn summarize_leaf<'a, 'c>(
                     && n.has_x_children(ast, 3)
                     && NodeUtil::is_object_define_properties_definition(ast, n)
                 {
+                    return None;
+                }
+                if is_jscomp_create_data_property_call(ast, callee, n) {
                     return None;
                 }
                 if ((callee_tok == Token::GETPROP

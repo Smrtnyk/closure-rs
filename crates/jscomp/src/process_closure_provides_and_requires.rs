@@ -1135,13 +1135,6 @@ impl ProvidedName {
         }
         check_state!(is_namespace_placeholder(compiler, decl));
         self.set_source_info(compiler, decl);
-        // This function introduces artifical nodes and we don't need them for indexing.
-        // Marking all but the last one as non-indexable. So if this function adds:
-        // foo.bar.baz = {};
-        // then we mark foo and bar as non-indexable.
-        lhs.get_first_child(compiler)
-            .unwrap()
-            .make_non_indexable_recursive(compiler);
         decl
     }
 

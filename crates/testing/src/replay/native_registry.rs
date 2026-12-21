@@ -65,7 +65,7 @@
 //   src/com/google/javascript/jscomp/Normalize.java,
 //   src/com/google/javascript/jscomp/PhaseOptimizer.java,
 //   src/com/google/javascript/jscomp/ProcessCommonJSModules.java,
-//   src/com/google/javascript/jscomp/RemoveCastNodes.java,
+//   src/com/google/javascript/jscomp/RemoveCastNodesAndTrailingCommas.java,
 //   src/com/google/javascript/jscomp/RemoveWeakSources.java,
 //   src/com/google/javascript/jscomp/RenameLabels.java,
 //   src/com/google/javascript/jscomp/ReplaceToggles.java,
@@ -221,8 +221,8 @@ pub fn entry(signature: &str) -> Option<Entry> {
         "com.google.javascript.jscomp.ConcretizeStaticInheritanceForInlining#<init>(com.google.javascript.jscomp.AbstractCompiler)" => {
             concretize_static_inheritance_for_inlining
         }
-        "com.google.javascript.jscomp.RemoveCastNodes#<init>(com.google.javascript.jscomp.AbstractCompiler)" => {
-            remove_cast_nodes
+        "com.google.javascript.jscomp.RemoveCastNodesAndTrailingCommas#<init>(com.google.javascript.jscomp.AbstractCompiler,boolean,boolean)" => {
+            remove_cast_nodes_and_trailing_commas
         }
         "com.google.javascript.jscomp.serialization.TypedAstSerializerTest_Helpers#<init>()" => {
             crate::replay::typed_ast_serializer_test_helpers::holder
@@ -1461,11 +1461,25 @@ fn j2cl_checks_pass(_ctx: &mut Ctx, args: Vec<DslValue>) -> Result<DslValue, Thr
         Box::new(closure_jscomp::j2cl_checks_pass::J2clChecksPass::new()),
     )
 }
-// port: RemoveCastNodes#RemoveCastNodes
-fn remove_cast_nodes(_ctx: &mut Ctx, args: Vec<DslValue>) -> Result<DslValue, Throwable> {
+// port: RemoveCastNodesAndTrailingCommas#RemoveCastNodesAndTrailingCommas
+fn remove_cast_nodes_and_trailing_commas(
+    _ctx: &mut Ctx,
+    args: Vec<DslValue>,
+) -> Result<DslValue, Throwable> {
+    let [
+        _,
+        DslValue::Bool(remove_casts),
+        DslValue::Bool(remove_trailing_commas),
+    ] = args.as_slice()
+    else {
+        return Err(bad());
+    };
     pass(
         &args,
-        Box::new(closure_jscomp::remove_cast_nodes::RemoveCastNodes::new()),
+        Box::new(closure_jscomp::remove_cast_nodes_and_trailing_commas::RemoveCastNodesAndTrailingCommas::with_options(
+            *remove_casts,
+            *remove_trailing_commas,
+        )),
     )
 }
 // port: RemoveWeakSources#RemoveWeakSources

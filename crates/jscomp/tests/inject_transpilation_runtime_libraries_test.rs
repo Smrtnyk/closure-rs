@@ -272,6 +272,47 @@ fn test_public_class_fields_proto_field_injects_global_ordinary_field_does_not()
     );
 }
 
+// port: InjectTranspilationRuntimeLibrariesTest#testComputedProperty_es5Out_injectsCreateDataProperty
+#[test]
+fn test_computed_property_es5_out_injects_create_data_property() {
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected = t.parse_and_run_injection_pass("var obj = {[k]: 1};");
+    assert_contains_exactly(&injected, &["es6/util/createdataproperty"]);
+
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected_for_class_method = t.parse_and_run_injection_pass("class A { [k]() {} }");
+    assert_contains_exactly(&injected_for_class_method, &["es6/util/createdataproperty"]);
+}
+
+// port: InjectTranspilationRuntimeLibrariesTest#testComputedProperty_es6Out_doesNotInjectCreateDataProperty
+#[test]
+fn test_computed_property_es6_out_does_not_inject_create_data_property() {
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    t.language_out = LanguageMode::ECMASCRIPT_2015;
+    let injected = t.parse_and_run_injection_pass("var obj = {['__proto__']: 1, [k]: 2};");
+    assert!(injected.is_empty(), "{injected:?} is empty");
+}
+
+// port: InjectTranspilationRuntimeLibrariesTest#testClassGetterSetter_es5Out_injectsCreateDataProperty
+#[test]
+fn test_class_getter_setter_es5_out_injects_create_data_property() {
+    let expected = &["util/global", "es6/util/createdataproperty"];
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected_for_getter =
+        t.parse_and_run_injection_pass("class A { get __proto__() { return 1; } }");
+    assert_contains_exactly(&injected_for_getter, expected);
+
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    let injected_for_setter = t.parse_and_run_injection_pass("class A { set x(v) {} }");
+    assert_contains_exactly(&injected_for_setter, expected);
+
+    let mut t = InjectTranspilationRuntimeLibrariesTest::setup();
+    t.language_out = LanguageMode::ECMASCRIPT_2015;
+    let injected_for_es6 =
+        t.parse_and_run_injection_pass("class A { get __proto__() { return 1; } }");
+    assert!(injected_for_es6.is_empty(), "{injected_for_es6:?} is empty");
+}
+
 // port: InjectTranspilationRuntimeLibrariesTest#testInjectRuntimeLibraries_forceInject
 #[test]
 fn test_inject_runtime_libraries_force_inject() {

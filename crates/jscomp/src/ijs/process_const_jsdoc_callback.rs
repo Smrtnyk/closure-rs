@@ -47,10 +47,6 @@ use std::sync::LazyLock;
 static GOOG_DEFINE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.define"));
 // port: ProcessConstJsdocCallback#GOOG_PROVIDE
 static GOOG_PROVIDE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.provide"));
-// port: ProcessConstJsdocCallback#GOOG_REQUIRE
-static GOOG_REQUIRE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("goog.require"));
-// port: ProcessConstJsdocCallback#CJS_REQUIRE
-static CJS_REQUIRE: LazyLock<QualifiedName> = LazyLock::new(|| QualifiedName::of("require"));
 
 pub trait ProcessConstJsdocCallback {
     /// Java's `private final FileInfo currentFile` field.
@@ -90,10 +86,6 @@ pub trait ProcessConstJsdocCallback {
                         if GOOG_PROVIDE.matches(t, callee) {
                             let provided = expr.get_last_child(t).unwrap().get_string(t);
                             self.current_file().mark_provided(Some(provided));
-                        } else if GOOG_REQUIRE.matches(t, callee) || CJS_REQUIRE.matches(t, callee)
-                        {
-                            let imported = expr.get_last_child(t).unwrap().get_string(t);
-                            self.current_file().record_import(imported);
                         } else if GOOG_DEFINE.matches(t, callee) {
                             self.current_file().record_define(t, expr);
                         }

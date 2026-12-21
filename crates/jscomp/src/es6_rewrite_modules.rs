@@ -500,7 +500,12 @@ impl Es6RewriteModules {
         let first = module_var.get_first_child(t).unwrap();
         let module_is_goog = module_name == "goog";
         first.set_string(t, module_name);
-        module_var.make_non_indexable_recursive(t);
+        if t.get_compiler()
+            .get_options()
+            .preserves_detailed_source_info()
+        {
+            module_var.make_non_indexable_recursive(t);
+        }
         self.declare_global_variable(first, t);
 
         // rewriteRequires is here (rather than being part of the main visit() method, because we

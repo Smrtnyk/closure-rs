@@ -222,7 +222,6 @@ impl Es6ConvertSuper {
             call_target = af.create_get_prop_with_unknown_type(compiler, call_target, "call");
             grandparent.add_child_to_front(compiler, call_target);
             let this_node = af.create_this(compiler, AstFactory::type_node(clazz));
-            this_node.make_non_indexable(compiler); // no direct correlation with original source
             this_node.insert_after(compiler, call_target);
             grandparent.srcref_tree_if_missing(compiler, parent);
 
@@ -244,7 +243,6 @@ impl Es6ConvertSuper {
             call_target = af.create_get_prop_with_unknown_type(compiler, call_target, "call");
             grandparent.add_child_to_front(compiler, call_target);
             let this_node = af.create_this_for_es6_class(compiler, clazz);
-            this_node.make_non_indexable(compiler); // no direct correlation with original source
             this_node.insert_after(compiler, call_target);
             grandparent.put_boolean_prop(compiler, Prop::FREE_CALL, false);
             grandparent.srcref_tree_if_missing(compiler, parent);
@@ -355,7 +353,6 @@ impl Es6ConvertSuper {
             } else {
                 af.create_this_for_es6_class(compiler, clazz)
             };
-            this_node.make_non_indexable(compiler); // no direct correlation with original source
             let reflect = af.create_constant_name(
                 compiler,
                 "Reflect",

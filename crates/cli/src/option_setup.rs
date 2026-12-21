@@ -843,6 +843,10 @@ pub fn options_fields(
                 options.get_assume_getters_are_pure().setup_json(),
             ),
             (
+                "assumePrivateReadsArePure".into(),
+                options.get_assume_private_reads_are_pure().setup_json(),
+            ),
+            (
                 "assumePropertiesAreStaticallyAnalyzable".into(),
                 options
                     .get_assume_properties_are_statically_analyzable()

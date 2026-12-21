@@ -33,7 +33,7 @@ pub fn multistage_serialize_and_deserialize(
 ) -> Result<crate::replay::replay_dsl::CompilerHandle, Throwable> {
     let e = compiler.get_externs_root().unwrap();
     let r = compiler.get_js_root().unwrap();
-    crate::harness_passes::remove_cast_nodes(compiler, e, r)?;
+    crate::harness_passes::remove_cast_nodes_and_trailing_commas(compiler, e, r)?;
     let error_manager = compiler.get_error_manager_handle();
     let mut baos: Vec<u8> = Vec::new();
     compiler.remove_recent_change_handler();

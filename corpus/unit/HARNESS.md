@@ -101,7 +101,7 @@ step where it acts. Values are taken after `harness.fieldsAfterGetOptions` is ap
    checking; InferConsts (`inferConsts`); GatherExternProperties
    (`gatherExternPropertiesEnabled`); then **multistageCompilation** (CTC:1197-1209: the
    whole AST goes through TypedAST serialization and deserialization into a new compiler,
-   which becomes `lastCompiler`) or **replaceTypesWithColors** (RemoveCastNodes +
+   which becomes `lastCompiler`) or **replaceTypesWithColors** (RemoveCastNodesAndTrailingCommas +
    ConvertTypesToColors); library injection from TypedASTs; ProcessClosureProvidesAndRequires
    (`rewriteClosureProvides`); transpilation to ES5 (`transpileEnabled`) else normalization
    (`normalizeEnabled`); PureFunctionIdentifier.Driver (`computeSideEffects`). On every
@@ -142,7 +142,7 @@ step where it acts. Values are taken after `harness.fieldsAfterGetOptions` is ap
       expectedSources, getOptions())` (so `fieldsAfterGetOptions` is applied again), then
       `parseInputs()`, which must not fail ("Unexpected parse error(s)"); then, in this order,
       with `hasErrors` = the expected-side compiler's error state at that moment:
-      1. RemoveCastNodes if `removeCastsExpected` (= `replaceTypesWithColors || multistageCompilation`);
+      1. RemoveCastNodesAndTrailingCommas if `removeCastsExpected` (= `replaceTypesWithColors || multistageCompilation`);
       2. GatherModuleMetadata(processCommonJs=false, BROWSER) then ProcessClosurePrimitives, if
          `closurePassForExpected` (= `closurePassEnabled && closurePassEnabledForExpected`) and not `hasErrors`;
       3. ClosureRewriteModule(null, null) then ScopedAliases, if `closureRewriteModuleForExpected` (= `rewriteClosureCode`);

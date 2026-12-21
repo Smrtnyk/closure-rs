@@ -67,15 +67,27 @@ impl DeclaredGlobalExternsOnWindow {
     // port: DeclaredGlobalExternsOnWindow#addWindowProperties
     fn add_window_properties(&mut self, compiler: &mut AbstractCompiler) {
         if !self.nodes.is_empty() {
+            let preserve_detailed_source_info =
+                compiler.get_options().preserves_detailed_source_info();
             for node in self.nodes.iter().copied() {
-                Self::add_extern(compiler, node, self.window_in_externs);
+                Self::add_extern(
+                    compiler,
+                    node,
+                    self.window_in_externs,
+                    preserve_detailed_source_info,
+                );
                 compiler.report_change_to_enclosing_scope(node);
             }
         }
     }
 
     // port: DeclaredGlobalExternsOnWindow#addExtern
-    fn add_extern(ast: &mut Ast, node: NodeId, define_on_window: bool) {
+    fn add_extern(
+        ast: &mut Ast,
+        node: NodeId,
+        define_on_window: bool,
+        preserve_detailed_source_info: bool,
+    ) {
         let name = node.get_string(ast);
         let old_jsdoc_info = NodeUtil::get_best_jsdoc_info(ast, node);
 
@@ -136,7 +148,9 @@ impl DeclaredGlobalExternsOnWindow {
 
         new_node.srcref_tree(ast, node);
         new_node.set_original_name(ast, Some(name));
-        new_node.make_non_indexable_recursive(ast);
+        if preserve_detailed_source_info {
+            new_node.make_non_indexable_recursive(ast);
+        }
         let expr_result = IR::expr_result(ast, new_node);
         node.get_grandparent(ast)
             .unwrap()

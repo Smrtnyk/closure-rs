@@ -944,7 +944,7 @@ pub static OPTIONS: &[NamedOptionDef] = &[
         index: 40,
         name: "--charset",
         aliases: &[],
-        usage: "Input and output charset for all files. By default, we accept UTF-8 as input and output US_ASCII",
+        usage: "Input and output charset for all files. Only US-ASCII and UTF-8 are supported; unsupported charsets emit a warning and fall back to defaults. By default, we accept UTF-8 as input and output US_ASCII",
         meta_var: "",
         hidden: false,
         required: false,
@@ -4229,22 +4229,7 @@ impl CommandLineRunner {
             .append_to(&mut text, &info, content)
             .map_err(RunnerException::from)?;
         let text: String = char::decode_utf16(text.as_units().iter().copied())
-            .map(|c| {
-                c.unwrap_or(
-                    if matches!(
-                        self.base.output_charset2,
-                        Some(
-                            closure_rhino::java_lang::charset::Charset::UTF_16
-                                | closure_rhino::java_lang::charset::Charset::UTF_16LE
-                                | closure_rhino::java_lang::charset::Charset::UTF_16BE
-                        )
-                    ) {
-                        '\u{fffd}'
-                    } else {
-                        '?'
-                    },
-                )
-            })
+            .map(|c| c.unwrap_or('?'))
             .collect();
         out.write_all(text.as_bytes())
             .map_err(RunnerException::from)

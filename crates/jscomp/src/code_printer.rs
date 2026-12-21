@@ -597,9 +597,11 @@ impl CodeConsumer for PrettyCodePrinter<'_> {
     }
     // port: CodePrinter.PrettyCodePrinter#optionalListSeparator
     #[inline]
-    fn optional_list_separator(&mut self) {
-        self.add_ascii(",");
-        self.maybe_line_break();
+    fn optional_list_separator(&mut self, ast: &Ast, list_node: NodeId) {
+        if list_node.has_trailing_comma(ast) {
+            self.add_ascii(",");
+            self.maybe_line_break();
+        }
     }
     // port: CodePrinter.PrettyCodePrinter#endFunction
     fn end_function(&mut self, statement_context: bool) {

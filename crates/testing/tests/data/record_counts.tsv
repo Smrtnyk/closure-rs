@@ -26,7 +26,7 @@ CheckAccessControlsPolymerTest	5	5	0	0
 CheckAccessControlsTest	235	235	0	0
 CheckArrayWithGoogObjectTest	4	4	0	0
 CheckClosureImportsTest	122	122	0	0
-CheckConformanceTest	500	500	0	0
+CheckConformanceTest	579	579	0	0
 CheckConstPrivatePropertiesTest	57	57	0	0
 CheckConstantCaseNamesTest	40	40	0	0
 CheckDebuggerStatementTest	8	8	0	0
@@ -106,7 +106,6 @@ ConvertChunksToESModulesTest	20	20	0	0
 ConvertToDottedPropertiesTest	98	98	0	0
 ConvertToTypedInterfaceTest	300	300	0	0
 CoverageInstrumentationPassTest	0	0	0	0
-CoverageInstrumenterTest	0	0	0	0
 CreateSyntheticBlocksTest	24	24	0	0
 CrossChunkCodeMotionTest	129	129	0	0
 CrossChunkMethodMotionTest	91	91	0	0
@@ -153,7 +152,7 @@ Es6RewriteRestParametersTest	16	16	0	0
 Es6RewriteScriptsToModulesTest	1	1	0	0
 Es6RewriteSpreadExpressionsTest	36	36	0	0
 Es6TemplateLiteralsTest	3	3	0	0
-Es6TranspilationIntegrationTest	185	185	0	0
+Es6TranspilationIntegrationTest	190	190	0	0
 Es7RewriteExponentialOperatorTest	9	9	0	0
 EsModuleIntegrationTest	4	0	4	0
 EvaluationOrderTest	0	0	0	0
@@ -199,12 +198,12 @@ InlineAndCollapsePropertiesTest	296	296	0	0
 InlineCostEstimatorTest	0	0	0	0
 InlineFunctionsTest	463	463	0	0
 InlineObjectLiteralsTest	106	106	0	0
-InlinePropertiesTest	56	56	0	0
+InlinePropertiesTest	58	58	0	0
 InlineSimpleMethodsTest	84	84	0	0
 InlineVariablesConstantsTest	31	31	0	0
 InlineVariablesTest	304	304	0	0
 InstrumentAsyncContextTest	76	76	0	0
-IntegrationTest	370	0	370	0
+IntegrationTest	376	0	376	0
 InvalidatingTypesTest	0	0	0	0
 IsolatePolyfillsTest	57	57	0	0
 J2clAssertRemovalPassTest	3	3	0	0
@@ -241,7 +240,7 @@ JsFileRegexParserTest	0	0	0	0
 JsMessageExtractorTest	0	0	0	0
 JsMessageTest	0	0	0	0
 JsMessageVisitorTest	0	0	0	0
-LateEs6ToEs3ConverterTest	73	73	0	0
+LateEs6ToEs3ConverterTest	86	86	0	0
 LazyParsedDependencyInfoTest	0	0	0	0
 LightweightMessageFormatterTest	0	0	0	0
 LinkedFlowScopeTest	0	0	0	0
@@ -288,7 +287,7 @@ PeepholeIntegrationTest	276	276	0	0
 PeepholeMinimizeConditionsTest	396	396	0	0
 PeepholeOptimizationsPassTest	12	12	0	0
 PeepholeRemoveDeadCodeTest	633	633	0	0
-PeepholeReplaceKnownMethodsTest	891	891	0	0
+PeepholeReplaceKnownMethodsTest	906	906	0	0
 PeepholeSubstituteAlternateSyntaxTest	255	255	0	0
 PerformanceTrackerTest	0	0	0	0
 PhaseOptimizerTest	0	0	0	0
@@ -314,13 +313,13 @@ RandomNameGeneratorTest	0	0	0	0
 RecordTypeTest	0	0	0	0
 ReferenceCollectorTest	38	38	0	0
 RegExpTreeTest	0	0	0	0
-RemoveCastNodesTest	2	2	0	0
+RemoveCastNodesAndTrailingCommasTest	5	5	0	0
 RemovePropertyRenamingCallsTest	2	2	0	0
 RemoveUnnecessarySyntheticExternsTest	27	27	0	0
-RemoveUnusedCodeClassPropertiesTest	120	120	0	0
+RemoveUnusedCodeClassPropertiesTest	119	119	0	0
 RemoveUnusedCodeNameAnalyzerTest	397	397	0	0
 RemoveUnusedCodePrototypePropertiesTest	119	119	0	0
-RemoveUnusedCodeTest	634	634	0	0
+RemoveUnusedCodeTest	660	660	0	0
 RemoveWeakSourcesTest	2	2	0	0
 RenameLabelsTest	22	22	0	0
 RenameLocalVarsTest	17	17	0	0
@@ -340,7 +339,7 @@ RewriteAsyncFunctionsTest	34	34	0	0
 RewriteAsyncIterationTest	29	29	0	0
 RewriteCallerCodeLocationTest	32	32	0	0
 RewriteCatchWithNoBindingTest	4	4	0	0
-RewriteClassMembersTest	286	286	0	0
+RewriteClassMembersTest	285	285	0	0
 RewriteDynamicImportsTest	50	50	0	0
 RewriteGlobalDeclarationsForTryCatchWrappingTest	14	14	0	0
 RewriteGoogJsImportsTest	13	13	0	0
@@ -356,10 +355,10 @@ RhinoStringPoolTest	0	0	0	0
 RuntimeJsLibManagerTest	0	0	0	0
 RuntimeLibraryTypedAstInjectionTest	3	3	0	0
 ScopeTest	0	0	0	0
-ScopedAliasesTest	141	141	0	0
+ScopedAliasesTest	143	143	0	0
 ScriptMetadataTest	1	1	0	0
 SemanticReverseAbstractInterpreterTest	0	0	0	0
-SerializeAndDeserializeAstTest	88	88	0	0
+SerializeAndDeserializeAstTest	86	86	0	0
 SerializeTypedAstPassTest	16	16	0	0
 SerializeTypesToPointersTest	0	0	0	0
 SortedDependenciesTest	0	0	0	0
@@ -392,7 +391,7 @@ TemplateTypeTest	0	0	0	0
 TemplatizedTypeTest	0	0	0	0
 TimelineTest	0	0	0	0
 TranspileAndOptimizeClosureUnawareTest	36	36	0	0
-TranspileOnlyIntegrationTest	9	0	9	0
+TranspileOnlyIntegrationTest	10	0	10	0
 TranspileResultTest	0	0	0	0
 TranspilerTest	0	0	0	0
 TriTest	0	0	0	0
@@ -423,7 +422,7 @@ UtilTest	0	0	0	0
 ValidityCheckTest	13	13	0	0
 VarCheckTest	228	228	0	0
 VariableMapTest	0	0	0	0
-VariableReferenceCheckTest	333	333	0	0
+VariableReferenceCheckTest	341	341	0	0
 VerboseMessageFormatterTest	0	0	0	0
 WarningsGuardTest	0	0	0	0
 WhitespaceWrapGoogModulesTest	1	1	0	0

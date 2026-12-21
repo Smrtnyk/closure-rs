@@ -47,6 +47,16 @@
     "observed.warnings"
    ],
    "note": "Source lines 236-245 (1 record, api compile; v20261208). Asserts empty errors and warnings, covered by observed.errors and observed.warnings."
+  },
+  {
+   "method": "testPreserveTypeAnnotations_keepsCastAndStripsTrailingCommas",
+   "status": "captured",
+   "via": [
+    "observed.errors",
+    "observed.warnings",
+    "observed.output"
+   ],
+   "note": "Source lines 248-259 (1 record, api compile; v20261216). Asserts empty errors/warnings and compiler.toSource(), covered by observed.errors, observed.warnings, observed.output."
   }
  ]
 }

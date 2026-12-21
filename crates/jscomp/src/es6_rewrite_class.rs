@@ -629,7 +629,6 @@ impl Es6RewriteClass {
             metadata.class_prototype_node().clone_tree(compiler)
         };
 
-        context.make_non_indexable_recursive(compiler);
         if member.is_computed_prop(compiler) {
             let key = member.remove_first_child(compiler).unwrap();
             self.ast_factory

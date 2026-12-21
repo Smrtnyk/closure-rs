@@ -157,6 +157,20 @@ fn test_compiler_supplier_compile_no_change() {
     assert!(result.source_map.is_empty());
 }
 
+// port: BaseTranspilerTest#testCompilerSupplier_stripsTrailingCommas
+#[test]
+fn test_compiler_supplier_strips_trailing_commas() {
+    let t = set_up(MockCompilerSupplier::default());
+    let result = t
+        .compiler
+        .compile(&source_js(), &JsString::from("const f = (a,) => [1,];"));
+    assert_eq!(
+        result.source,
+        JsString::from("var f = function(a) {\n  return [1];\n};\n")
+    );
+    assert!(result.transpiled);
+}
+
 // port: BaseTranspilerTest#testCompilerSupplier_error
 #[test]
 fn test_compiler_supplier_error() {

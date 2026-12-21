@@ -21,8 +21,8 @@
 //! Port of `PeepholeReplaceKnownMethodsTest.java`: unit tests for PeepholeReplaceKnownMethods.
 use closure_jscomp::{
     abstract_compiler::AbstractCompiler,
-    abstract_peephole_optimization::AbstractPeepholeOptimization, compiler_pass::CompilerPass,
-    peephole_optimizations_pass::PeepholeOptimizationsPass,
+    abstract_peephole_optimization::AbstractPeepholeOptimization, compiler_input::CompilerInput,
+    compiler_pass::CompilerPass, peephole_optimizations_pass::PeepholeOptimizationsPass,
     peephole_replace_known_methods::PeepholeReplaceKnownMethods,
 };
 use closure_rhino::fast_hash::IndexMap;
@@ -140,6 +140,32 @@ impl PeepholeReplaceKnownMethodsTest {
             format!("function f(/** string */ a) {{{js}}}"),
             format!("function f(/** string */ a) {{{expected}}}"),
         );
+    }
+
+    // port: PeepholeReplaceKnownMethodsTest#assertFoldedStringSurvivesCompilerState
+    fn assert_folded_string_survives_compiler_state(&mut self, call: &str, escape: &str) {
+        let expected = format!("x=\"{escape}\";");
+        self.fold(format!("x={call}"), expected.as_str());
+
+        let compiler = self.harness.get_last_compiler().unwrap();
+        let mut compiler = compiler.borrow_mut();
+        let mut state: Vec<u8> = Vec::new();
+        compiler.save_state(&mut state).unwrap();
+
+        let restored = self.harness.create_compiler().unwrap();
+        let mut restored = restored.borrow_mut();
+        let externs: Vec<_> = (compiler.get_externs_in_order().iter())
+            .map(CompilerInput::get_source_file_arc)
+            .collect();
+        let inputs: Vec<_> = (compiler.get_inputs_in_order().iter())
+            .map(CompilerInput::get_source_file_arc)
+            .collect();
+        assert_eq!(inputs.len(), 1);
+        restored.init(&externs, &inputs, compiler.get_options().clone());
+        restored
+            .restore_state(&mut std::io::Cursor::new(state))
+            .unwrap();
+        assert_eq!(restored.to_source(), expected.as_str());
     }
 }
 
@@ -946,6 +972,68 @@ fn test_fold_string_char_code_at() {
     // Template strings
     t.fold_same("x = `abcdef`.charCodeAt(0)");
     t.fold_same("x = `abcdef ${abc}`.charCodeAt(0)");
+}
+
+// port: PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCode
+#[test]
+fn test_fold_string_from_char_code() {
+    let mut t = PeepholeReplaceKnownMethodsTest::new();
+    t.fold("x = String.fromCharCode(115)", "x = 's'");
+    t.fold("x = String.fromCharCode()", "x = ''");
+    t.fold("x = String.fromCharCode(65, 66, 67)", "x = 'ABC'");
+    t.fold("x = String.fromCharCode(0xFEFF)", "x = '\\uFEFF'");
+    t.fold(
+        "x = String.fromCharCode(4294967361.5, -65470.9)",
+        "x = 'AB'",
+    );
+    t.fold(
+        "x = String.fromCharCode(0xD83D, 0xDE00)",
+        "x = '\\uD83D\\uDE00'",
+    );
+}
+
+// port: PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCodeNul
+#[test]
+fn test_fold_string_from_char_code_nul() {
+    PeepholeReplaceKnownMethodsTest::new()
+        .assert_folded_string_survives_compiler_state("String.fromCharCode(0)", "\\x00");
+}
+
+// port: PeepholeReplaceKnownMethodsTest#testFoldStringFromCharCodeLoneSurrogate
+#[test]
+fn test_fold_string_from_char_code_lone_surrogate() {
+    PeepholeReplaceKnownMethodsTest::new()
+        .assert_folded_string_survives_compiler_state("String.fromCharCode(0xD800)", "\\ud800");
+}
+
+// port: PeepholeReplaceKnownMethodsTest#testStringFromCharCodePreservesCallsOutsideFoldScope
+#[test]
+fn test_string_from_char_code_preserves_calls_outside_fold_scope() {
+    let mut t = PeepholeReplaceKnownMethodsTest::new();
+    t.fold_same("x = String.fromCharCode(65, foo())");
+    t.fold_same("x = String.fromCharCode(...[65, 66])");
+    t.fold_same("x = String.fromCharCode('65')");
+    t.fold_same("x = obj.String.fromCharCode(65)");
+    t.fold(
+        "function f(String) { return String.fromCharCode(65); }",
+        "function f(String$jscomp$1) { return String$jscomp$1.fromCharCode(65); }",
+    );
+}
+
+// port: PeepholeReplaceKnownMethodsTest#testStringFromCharCodeKeepsShorterCall
+#[test]
+fn test_string_from_char_code_keeps_shorter_call() {
+    PeepholeReplaceKnownMethodsTest::new()
+        .fold_same("x = String.fromCharCode(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)");
+}
+
+// port: PeepholeReplaceKnownMethodsTest#testStringFromCharCodeCountsNegativeSigns
+#[test]
+fn test_string_from_char_code_counts_negative_signs() {
+    PeepholeReplaceKnownMethodsTest::new().fold(
+        "x = String.fromCharCode(-1, -1, -1, -1, -1, -1)",
+        "x = '\\uffff\\uffff\\uffff\\uffff\\uffff\\uffff'",
+    );
 }
 
 // port: PeepholeReplaceKnownMethodsTest#testFoldStringSplit

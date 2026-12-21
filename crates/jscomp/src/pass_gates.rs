@@ -138,10 +138,13 @@ fn may_have_work(name: &str, compiler: &AbstractCompiler) -> bool {
         || seen(WatchedName::GoogColonPrefix)
         || compiler.has_seen_jsdoc_bit(Bit::PROVIDE_GOOG);
     match name {
-        // removeCastNodes (remove_cast_nodes.rs). (1) `RemoveCastNodes::new`: unit struct.
-        // (2) one post-order traversal of externs and sources (L1); `visit` acts only on a CAST
-        // node. (3) none. (4) only in the CAST branch.
-        "removeCastNodes" => compiler.has_seen_token(Token::CAST),
+        // removeCastNodesAndTrailingCommas (remove_cast_nodes_and_trailing_commas.rs). (1) stores
+        // two flags. (2) one post-order traversal of externs and sources (L1); `visit` acts only
+        // on a CAST node, and clears the trailing comma flag, which only `set_trailing_comma`
+        // sets. (3) none. (4) only in the CAST branch.
+        "removeCastNodesAndTrailingCommas" => {
+            compiler.has_seen_token(Token::CAST) || compiler.has_seen_trailing_comma()
+        }
 
         // checkSuper (check_super.rs). (1) empty context lists. (2) one traversal of the sources
         // (L1). A constructor context needs a constructor in CLASS_MEMBERS (`is_es6_constructor`);
@@ -407,7 +410,7 @@ mod tests {
     }
 
     const GATED: [&str; 18] = [
-        "removeCastNodes",
+        "removeCastNodesAndTrailingCommas",
         "checkSuper",
         "checkTypeImportCodeReferences",
         "checkGoogRequires",
@@ -502,8 +505,12 @@ mod tests {
 
     #[test]
     fn each_gate_opens_for_its_own_trigger() {
-        let cases: [(&str, MakeNodes); 13] = [
-            ("removeCastNodes", |c| {
+        let cases: [(&str, MakeNodes); 14] = [
+            ("removeCastNodesAndTrailingCommas", |c| {
+                let array = IR::arraylit(c, &[]);
+                array.set_trailing_comma(c, true);
+            }),
+            ("removeCastNodesAndTrailingCommas", |c| {
                 let x = IR::name(c, "x");
                 IR::cast(c, x, None);
             }),
@@ -583,7 +590,7 @@ mod tests {
         let (mut compiler, ..) = setup();
         let decisions = |compiler: &Compiler| {
             [Mode::On, Mode::Off, Mode::Verify, Mode::Log]
-                .map(|mode| decide_in(mode, "removeCastNodes", compiler))
+                .map(|mode| decide_in(mode, "removeCastNodesAndTrailingCommas", compiler))
         };
         assert_eq!(
             decisions(&compiler),
@@ -659,7 +666,7 @@ mod tests {
         let factory = {
             let runs = runs.clone();
             PassFactory::builder()
-                .set_name("removeCastNodes")
+                .set_name("removeCastNodesAndTrailingCommas")
                 .set_internal_factory(Arc::new(move |_| {
                     let runs = runs.clone();
                     Box::new(move |_: &mut Compiler, _, _| *runs.lock().unwrap() += 1)

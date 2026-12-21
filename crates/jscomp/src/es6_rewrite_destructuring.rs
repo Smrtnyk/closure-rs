@@ -1349,7 +1349,6 @@ impl Es6RewriteDestructuring {
         default_value: NodeId,
     ) -> NodeId {
         let undefined = self.ast_factory.create_undefined_value(compiler);
-        undefined.make_non_indexable(compiler);
         let getprop_clone = getprop.clone_tree(compiler);
         let sheq = self.ast_factory.create_sheq(compiler, getprop, undefined);
         self.ast_factory

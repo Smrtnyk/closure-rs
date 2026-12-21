@@ -1224,6 +1224,69 @@ fn test_serialize_properties_untranslatable_rhino_prop() {
     assert_eq!(result, 0);
 }
 
+// port: NodeTest#testSerializeProperties_nonIndexableNotSerialized
+#[test]
+fn test_serialize_properties_non_indexable_not_serialized() {
+    let mut ast = Ast::new();
+    let node = ast.new_string_with_token(Token::NAME, "x");
+    node.make_non_indexable(&mut ast);
+    assert!(!node.is_indexable(&ast));
+    assert_eq!(node.serialize_properties(&ast), 0);
+}
+
+// port: NodeTest#testDeserializeProperties_ignoresLegacyNonIndexable
+#[test]
+fn test_deserialize_properties_ignores_legacy_non_indexable() {
+    let mut ast = Ast::new();
+    let node = ast.new_string_with_token(Token::NAME, "x");
+    node.set_source_file_for_testing(&mut ast, "sourcefile");
+    let bits = bitset_from_node_properties(&[NodeProperty::NON_INDEXABLE]);
+    node.deserialize_properties(&mut ast, bits, false);
+    assert!(node.is_indexable(&ast));
+}
+
+// port: NodeTest#testSerializeProperties_trailingCommaNotSerialized
+#[test]
+fn test_serialize_properties_trailing_comma_not_serialized() {
+    let mut ast = Ast::new();
+    let list = ast.new_node(Token::ARRAYLIT);
+    list.set_trailing_comma(&mut ast, true);
+    assert!(list.has_trailing_comma(&ast));
+    assert_eq!(list.serialize_properties(&ast), 0);
+}
+
+// port: NodeTest#testDeserializeProperties_ignoresLegacyTrailingComma
+#[test]
+fn test_deserialize_properties_ignores_legacy_trailing_comma() {
+    let mut ast = Ast::new();
+    let list = ast.new_node(Token::ARRAYLIT);
+    list.set_source_file_for_testing(&mut ast, "sourcefile");
+    let bits = bitset_from_node_properties(&[NodeProperty::TRAILING_COMMA]);
+    list.deserialize_properties(&mut ast, bits, false);
+    assert!(!list.has_trailing_comma(&ast));
+}
+
+// port: NodeTest#testSerializeProperties_isParenthesizedNotSerialized
+#[test]
+fn test_serialize_properties_is_parenthesized_not_serialized() {
+    let mut ast = Ast::new();
+    let node = ast.new_string_with_token(Token::NAME, "x");
+    node.set_is_parenthesized(&mut ast, true);
+    assert!(node.get_is_parenthesized(&ast));
+    assert_eq!(node.serialize_properties(&ast), 0);
+}
+
+// port: NodeTest#testDeserializeProperties_ignoresLegacyIsParenthesized
+#[test]
+fn test_deserialize_properties_ignores_legacy_is_parenthesized() {
+    let mut ast = Ast::new();
+    let node = ast.new_string_with_token(Token::NAME, "x");
+    node.set_source_file_for_testing(&mut ast, "sourcefile");
+    let bits = bitset_from_node_properties(&[NodeProperty::IS_PARENTHESIZED]);
+    node.deserialize_properties(&mut ast, bits, false);
+    assert!(!node.get_is_parenthesized(&ast));
+}
+
 // port: NodeTest#testSerializeProperties_privateIdentifier
 #[test]
 fn test_serialize_properties_private_identifier() {

@@ -658,7 +658,7 @@ export interface CompilerFlags {
    */
   define?: Repeatable<string>;
   /**
-   * Input and output charset for all files. By default, we accept UTF-8 as input and output US_ASCII
+   * Input and output charset for all files. Only US-ASCII and UTF-8 are supported; unsupported charsets emit a warning and fall back to defaults. By default, we accept UTF-8 as input and output US_ASCII
    *
    * `--charset`. Category: Miscellaneous.
    */

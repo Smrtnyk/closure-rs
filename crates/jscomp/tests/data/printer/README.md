@@ -6,8 +6,8 @@ units, source-map JSON and collected licenses exactly. Every dumped NumberNode i
 against Java's `double_closure` result. Java rejection is checked by exception class and message.
 
 There are 120 fixtures: 95 corpus inputs and 25 supplemental probes.
-They run 4,680 configuration comparisons, including 833 source-map JSON comparisons and 375
-individual number checks. The UNDEFINED_TYPE probe accounts for 39 expected rejection results:
+They run 4,080 configuration comparisons, including 833 source-map JSON comparisons and 375
+individual number checks. The UNDEFINED_TYPE probe accounts for 34 expected rejection results:
 the reference CodeGenerator has no printing arm for this token.
 
 The complete sweep has 3,520 distinct successfully parsed D2 inputs. Java selected 3,600 paths
@@ -16,13 +16,13 @@ input and INCLUDE_ALL_COMMENTS, the reference jar, oracle_client.golden_env(), J
 and -Xss64m. It uses the oracle jar and its dump implementation as they are; PrinterGolden adds
 metadata to its own dump.
 
-Every fixture and sweep input runs the same 39 configurations:
+Every fixture and sweep input runs the same 34 configurations:
 
-- compact, line_break, cut_40, map_all, map_symbols, single_quotes, ascii, utf8, latin1;
+- compact, line_break, cut_40, map_all, map_symbols, single_quotes, ascii, utf8;
 - trusted, untrusted, strict, original_names, es5, es2015, es2019;
 - pretty, pretty_map_all, pretty_cut_40, pretty_line_break, quote_keywords, type_summary;
-- pretty_single_quotes_latin1, comments, pretty_comments, gents, es3, uncut_map, map_path;
-- builder_pretty, builder_line_break, utf16, utf16be, utf16le, ijs_keywords;
+- comments, pretty_comments, gents, es3, uncut_map, map_path;
+- builder_pretty, builder_line_break, ijs_keywords;
 - types, pretty_types, output_types, licenses.
 
 The probes cover operators, control flow, functions, classes, modules, patterns, optional chains,

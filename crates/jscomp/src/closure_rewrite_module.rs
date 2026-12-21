@@ -3201,7 +3201,9 @@ impl ClosureRewriteModule {
         // indexable. Given that replacement is GETPROP node, prefix is first child. It's also
         // possible that replacement is single-part namespace. Like goog.provide('Bar') in that
         // case replacement won't have children.
-        if new_qualified_name.has_children(compiler) {
+        if new_qualified_name.has_children(compiler)
+            && compiler.get_options().preserves_detailed_source_info()
+        {
             new_qualified_name
                 .get_first_child(compiler)
                 .unwrap()

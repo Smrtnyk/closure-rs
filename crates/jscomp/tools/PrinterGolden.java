@@ -18,7 +18,7 @@ import java.nio.file.*;
 import java.util.zip.GZIPOutputStream;
 
 public final class PrinterGolden {
-  static final String[] CONFIGS = {"compact", "line_break", "cut_40", "map_all", "map_symbols", "single_quotes", "ascii", "utf8", "latin1", "trusted", "untrusted", "strict", "original_names", "es5", "es2015", "es2019", "pretty", "pretty_map_all", "pretty_cut_40", "pretty_line_break", "quote_keywords", "type_summary", "pretty_single_quotes_latin1", "comments", "pretty_comments", "gents", "es3", "uncut_map", "map_path", "builder_pretty", "builder_line_break", "utf16", "utf16be", "utf16le", "ijs_keywords", "types", "pretty_types", "output_types", "licenses"};
+  static final String[] CONFIGS = {"compact", "line_break", "cut_40", "map_all", "map_symbols", "single_quotes", "ascii", "utf8", "trusted", "untrusted", "strict", "original_names", "es5", "es2015", "es2019", "pretty", "pretty_map_all", "pretty_cut_40", "pretty_line_break", "quote_keywords", "type_summary", "comments", "pretty_comments", "gents", "es3", "uncut_map", "map_path", "builder_pretty", "builder_line_break", "ijs_keywords", "types", "pretty_types", "output_types", "licenses"};
   static final class ProbeLicenseTracker implements CodePrinter.LicenseTracker {
     final java.util.LinkedHashSet<String> licenses=new java.util.LinkedHashSet<>();
     public void trackLicensesForNode(Node n) { if(n.getJSDocInfo()!=null && n.getJSDocInfo().getLicense()!=null)licenses.add(n.getJSDocInfo().getLicense()); }
@@ -182,7 +182,6 @@ public final class PrinterGolden {
           case "pretty_map_all":options.setPrettyPrint(true);options.setAlwaysGatherSourceMapInfo(true);break;
           case "pretty_cut_40":options.setPrettyPrint(true);options.setLineLengthThreshold(40);options.setAlwaysGatherSourceMapInfo(true);break;
           case "pretty_line_break":options.setPrettyPrint(true);options.setLineBreak(true);break;
-          case "pretty_single_quotes_latin1":options.setPrettyPrint(true);options.setPreferSingleQuotes(true);options.setOutputCharset(StandardCharsets.ISO_8859_1);break;
           case "quote_keywords":options.setQuoteKeywordProperties(true);break;
           case "comments":options.setPreserveNonJSDocComments(true);break;
           case "pretty_comments":options.setPrettyPrint(true);options.setPreserveNonJSDocComments(true);break;
@@ -190,9 +189,6 @@ public final class PrinterGolden {
           case "es3":options.setOutputFeatureSet(FeatureSet.ES3);break;
           case "uncut_map":options.setLineLengthThreshold(0);options.setAlwaysGatherSourceMapInfo(true);break;
           case "map_path":options.setSourceMapOutputPath("out.map");break;
-          case "utf16":options.setOutputCharset(StandardCharsets.UTF_16);break;
-          case "utf16be":options.setOutputCharset(StandardCharsets.UTF_16BE);break;
-          case "utf16le":options.setOutputCharset(StandardCharsets.UTF_16LE);break;
           case "ijs_keywords":options.setQuoteKeywordProperties(true);options.setIncrementalChecks(CompilerOptions.IncrementalCheckMode.GENERATE_IJS);options.setPreserveTypeAnnotations(false);break;
           case "line_break":options.setLineBreak(true);break;
           case "cut_40":options.setLineLengthThreshold(40);options.setAlwaysGatherSourceMapInfo(true);break;
@@ -201,7 +197,6 @@ public final class PrinterGolden {
           case "single_quotes":options.setPreferSingleQuotes(true);break;
           case "ascii":options.setOutputCharset(StandardCharsets.US_ASCII);break;
           case "utf8":options.setOutputCharset(StandardCharsets.UTF_8);break;
-          case "latin1":options.setOutputCharset(StandardCharsets.ISO_8859_1);break;
           case "trusted":options.setTrustedStrings(true);break;
           case "untrusted":options.setTrustedStrings(false);break;
           case "original_names":options.setUseOriginalNamesInOutput(true);break;

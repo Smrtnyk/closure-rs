@@ -470,7 +470,7 @@ pub trait CodeConsumer {
     }
     // port: CodeConsumer#optionalListSeparator
     #[inline]
-    fn optional_list_separator(&mut self) {}
+    fn optional_list_separator(&mut self, _ast: &Ast, _list_node: NodeId) {}
     /// Indicates the end of a statement and a ';' may need to be added. But we don't add it now, in
     /// case we're at the end of a block (in which case we don't have to add the ';'). See
     /// maybeEndStatement()

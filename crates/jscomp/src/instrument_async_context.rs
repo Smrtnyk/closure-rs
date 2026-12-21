@@ -694,7 +694,6 @@ impl InstrumentAsyncContext {
         );
         IR::member_function_def(t, inner_method_name.as_str(), new_inner_method)
             .insert_after(t, f_parent);
-        check_not_null!(new_inner_method.get_first_child(t)).make_non_indexable(t);
 
         // Move the async/generator flags from the original method to the new one.
         let is_async = f.is_async_function(t);
@@ -1117,7 +1116,6 @@ impl Callback for ArgumentsRenamer {
             {
                 n.set_original_name(t, Some("arguments".into()));
             }
-            n.make_non_indexable(t);
             n.put_boolean_prop(t, Prop::IS_CONSTANT_NAME, true);
         }
     }

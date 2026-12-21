@@ -30,7 +30,6 @@ use closure_rhino::{
 /// Class to keep track of what has been seen so far in a given file.
 pub struct FileInfo {
     provided_namespaces: IndexSet<JsString>,
-    required_local_names: IndexSet<JsString>,
     /// Java `MultimapBuilder.linkedHashKeys().arrayListValues()`.
     declarations: IndexMap<JsString, Vec<PotentialDeclaration>>,
     is_from_type_script: bool,
@@ -41,7 +40,6 @@ impl FileInfo {
     pub fn new(source_file_name: &str) -> Self {
         Self {
             provided_namespaces: IndexSet::<_>::default(),
-            required_local_names: IndexSet::<_>::default(),
             declarations: IndexMap::<_, _>::default(),
             is_from_type_script: source_file_name.ends_with(".closure.js"),
         }
@@ -95,22 +93,9 @@ impl FileInfo {
             .push(decl);
     }
 
-    // port: FileInfo#recordImport
-    pub fn record_import(&mut self, local_name: JsString) {
-        self.required_local_names.insert(local_name);
-    }
-
-    // port: FileInfo#isNameDeclared
-    pub fn is_name_declared(&self, fully_qualified_name: &JsString) -> bool {
-        self.declarations.contains_key(fully_qualified_name)
-    }
-
-    // port: FileInfo#containsPrefix
-    fn contains_prefix<'a>(
-        fully_qualified_name: &JsString,
-        prefix_namespaces: impl IntoIterator<Item = &'a JsString>,
-    ) -> bool {
-        for prefix in prefix_namespaces {
+    // port: FileInfo#isPrefixProvided
+    pub fn is_prefix_provided(&self, fully_qualified_name: &JsString) -> bool {
+        for prefix in &self.provided_namespaces {
             if fully_qualified_name == prefix
                 || fully_qualified_name.starts_with(prefix.concat(&JsString::from(".")))
             {
@@ -118,16 +103,6 @@ impl FileInfo {
             }
         }
         false
-    }
-
-    // port: FileInfo#isPrefixProvided
-    pub fn is_prefix_provided(&self, fully_qualified_name: &JsString) -> bool {
-        Self::contains_prefix(fully_qualified_name, &self.provided_namespaces)
-    }
-
-    // port: FileInfo#isPrefixRequired
-    pub fn is_prefix_required(&self, fully_qualified_name: &JsString) -> bool {
-        Self::contains_prefix(fully_qualified_name, &self.required_local_names)
     }
 
     // port: FileInfo#isStrictPrefixDeclared

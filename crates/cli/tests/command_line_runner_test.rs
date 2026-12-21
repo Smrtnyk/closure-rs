@@ -1557,12 +1557,97 @@ fn test_char_set_expansion() {
         h.get_compiler().get_options().get_output_charset(),
         Some(closure_rhino::java_lang::charset::Charset::US_ASCII)
     );
+    assert_eq!(h.err_reader.text(), "");
     h.args.push("--charset=UTF-8".into());
     h.test_same(&[""]);
     assert_eq!(
         h.get_compiler().get_options().get_output_charset(),
         Some(closure_rhino::java_lang::charset::Charset::UTF_8)
     );
+    assert_eq!(h.err_reader.text(), "");
+}
+// port: CommandLineRunnerTest#testCharsetAliases
+#[test]
+fn test_charset_aliases() {
+    use closure_rhino::java_lang::charset::Charset;
+    for (alias, charset) in [("ascii", Charset::US_ASCII), ("utf8", Charset::UTF_8)] {
+        let mut h = Harness::new();
+        h.args.push(format!("--charset={alias}"));
+        h.test_same(&[""]);
+        assert_eq!(
+            h.get_compiler().get_options().get_output_charset(),
+            Some(charset)
+        );
+        assert_eq!(h.err_reader.text(), "");
+    }
+}
+// port: CommandLineRunnerTest#testUnsupportedCharsetWarnsAndFallsBackToDefaults
+#[test]
+fn test_unsupported_charset_warns_and_falls_back_to_defaults() {
+    let dir = std::env::temp_dir().join(format!("closure-rs-charset-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (src_file, out_file) = (dir.join("input.js"), dir.join("output.js"));
+    std::fs::write(&src_file, "var moscow = \"Москва\";\n").unwrap();
+
+    let err = Capture::default();
+    let mut runner = CommandLineRunner::new(
+        &[
+            "--charset=KOI8-R".to_string(),
+            format!("--js={}", src_file.display()),
+            format!("--js_output_file={}", out_file.display()),
+            "--env=CUSTOM".to_string(),
+        ],
+        Box::new(std::io::empty()),
+        Box::new(Capture::default()),
+        Box::new(err.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(runner.do_run().unwrap(), 0);
+    assert_eq!(
+        runner
+            .base
+            .get_compiler()
+            .unwrap()
+            .get_options()
+            .get_output_charset(),
+        Some(closure_rhino::java_lang::charset::Charset::US_ASCII)
+    );
+    assert!(
+        err.text().contains(
+            "WARNING - Unsupported charset 'KOI8-R'. Only US-ASCII and UTF-8 are supported; \
+             defaulting to UTF-8 input and US-ASCII output."
+        ),
+        "{}",
+        err.text()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out_file).unwrap(),
+        "var moscow=\"\\u041c\\u043e\\u0441\\u043a\\u0432\\u0430\";\n"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+// port: CommandLineRunnerTest#testInvalidCharsetNameThrows
+#[test]
+fn test_invalid_charset_name_throws() {
+    for name in ["Bogus", "bad charset"] {
+        let mut runner = CommandLineRunner::new(
+            &[format!("--charset={name}")],
+            Box::new(std::io::empty()),
+            Box::new(Capture::default()),
+            Box::new(Capture::default()),
+        )
+        .unwrap();
+        let error = runner.do_run().unwrap_err();
+        assert_eq!(
+            error.1,
+            closure_cli::abstract_command_line_runner::RunnerExceptionKind::FlagUsage
+        );
+        assert!(
+            format!("{error:?}").contains(&format!("{name} is not a valid charset name.")),
+            "{error:?}"
+        );
+    }
 }
 // port: CommandLineRunnerTest#testProcessCJSWithPackageJsonBrowserField
 #[test]

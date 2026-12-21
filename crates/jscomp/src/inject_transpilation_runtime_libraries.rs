@@ -272,6 +272,17 @@ impl CompilerPass for InjectTranspilationRuntimeLibraries {
             self.inject_lib_for_field(compiler, "$jscomp.createTemplateTagFirstArgWithRaw");
         }
 
+        if must_be_compiled_away.contains(Feature::COMPUTED_PROPERTIES)
+            || (must_be_compiled_away.contains(Feature::CLASS_GETTER_SETTER)
+                && !output_features.contains(Feature::COMPUTED_PROPERTIES))
+        {
+            // `Es6RewriteClass` rewrites a class getter/setter named `__proto__` into a computed
+            // property `{['__proto__']: descriptor}`, which `LateEs6ToEs3Converter` then lowers
+            // through `$jscomp.createDataProperty` when computed properties are not supported in
+            // the output.
+            self.inject_lib_for_field(compiler, "$jscomp.createDataProperty");
+        }
+
         if must_be_compiled_away.contains(Feature::FOR_OF)
             || must_be_compiled_away.contains(Feature::ARRAY_DESTRUCTURING)
             || must_be_compiled_away.contains(Feature::OBJECT_PATTERN_REST)

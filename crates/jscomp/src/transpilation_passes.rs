@@ -550,6 +550,8 @@ impl TranspilationPasses {
             ]);
         }
         features_to_mark_removed = features_to_mark_removed
+            // STRING_CONTINUATION is transpiled away during parsing; TRAILING_COMMA is stripped
+            // during TypedAST serialization or non-TypedAST normalization.
             .with_features(&[Feature::STRING_CONTINUATION, Feature::TRAILING_COMMA]);
         features_to_mark_removed = features_to_mark_removed
             .with_features(&[Feature::ES_NEXT_RUNTIME, Feature::ES_UNSTABLE_RUNTIME]);

@@ -77,7 +77,6 @@ impl Callback for ThisAndArgumentsReferenceUpdater<'_> {
                         .expect("NullPointerException: thisType"),
                 )
                 .srcref(t, n);
-            name.make_non_indexable(t);
             if t.get_compiler()
                 .get_options()
                 .preserves_detailed_source_info()
@@ -203,7 +202,6 @@ impl ThisAndArgumentsContext {
             let this_var = IR::const_node(compiler, name, this_node);
             NodeUtil::add_feature_to_script(compiler, script, Feature::CONST_DECLARATIONS);
             this_var.srcref_tree_if_missing(compiler, self.scope_body);
-            Self::make_tree_non_indexable(compiler, this_var);
 
             match self.last_super_statement {
                 None => Self::insert_var_declaration(compiler, this_var, self.scope_body),
@@ -255,16 +253,6 @@ impl ThisAndArgumentsContext {
             }
         } else {
             scope_body.add_child_to_front(compiler, var_declaration);
-        }
-    }
-
-    // port: ThisAndArgumentsReferenceUpdater.ThisAndArgumentsContext#makeTreeNonIndexable
-    fn make_tree_non_indexable(compiler: &mut AbstractCompiler, n: NodeId) {
-        n.make_non_indexable(compiler);
-        let mut child = n.get_first_child(compiler);
-        while let Some(c) = child {
-            Self::make_tree_non_indexable(compiler, c);
-            child = c.get_next(compiler);
         }
     }
 }

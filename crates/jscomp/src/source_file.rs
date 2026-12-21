@@ -475,6 +475,7 @@ impl SourceFile {
     }
     // port: SourceFile#fromZipFile
     pub fn from_zip_file(zip_name: &str, input_charset: Charset) -> Result<Vec<Self>, IOException> {
+        validate_charset(input_charset);
         let input = fs::File::open(zip_name).map_err(|e| {
             IOException::new(format!(
                 "{zip_name} ({})",
@@ -493,6 +494,7 @@ impl SourceFile {
         input: impl Read,
         input_charset: Charset,
     ) -> Result<Vec<Self>, IOException> {
+        validate_charset(input_charset);
         let absolute_zip_path = std::path::absolute(zip_name)
             .map_err(|e| IOException::new(e.to_string()))?
             .to_string_lossy()
@@ -767,6 +769,14 @@ impl fmt::Display for SourceFile {
         f.write_str(&self.file_name)
     }
 }
+// port: SourceFile#validateCharset
+fn validate_charset(charset: Charset) {
+    check_argument!(
+        matches!(charset, Charset::US_ASCII | Charset::UTF_8),
+        "Unsupported charset: %s. Only US-ASCII and UTF-8 are supported.",
+        charset.name()
+    );
+}
 pub struct Builder {
     kind: SourceKind,
     charset: Charset,
@@ -800,8 +810,11 @@ impl Builder {
         self.kind = kind;
         self
     }
+    /// Set the charset to use when reading from an input stream or file. Only `US-ASCII` and
+    /// `UTF-8` are supported.
     // port: SourceFile.Builder#withCharset
     pub fn with_charset(mut self, charset: Charset) -> Self {
+        validate_charset(charset);
         self.charset = charset;
         self
     }

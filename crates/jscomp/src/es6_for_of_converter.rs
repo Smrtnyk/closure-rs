@@ -89,7 +89,6 @@ impl Es6ForOfConverter {
             format!("{ITER_BASE}{iter_id}").as_str(),
             AstFactory::type_color_id(standard_colors::ITERATOR_ID),
         );
-        iter_name.make_non_indexable(t);
         // `$jscomp$iter$0.next()`
         let iter_name_clone = iter_name.clone_tree(t);
         let get_next_prop = self.ast_factory.create_get_prop_with_unknown_type(
@@ -121,7 +120,6 @@ impl Es6ForOfConverter {
         let iter_result = self
             .ast_factory
             .create_name_with_unknown_type(t.get_compiler(), iterator_result_name.as_str());
-        iter_result.make_non_indexable(t);
 
         // `$jscomp.makeIterator(iterable)`
         let call_make_iterator = self

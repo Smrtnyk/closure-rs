@@ -708,31 +708,44 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         }
         result
     }
-    // port: AbstractCommandLineRunner#getInputCharset
-    pub fn get_input_charset(&self) -> Result<Charset, FlagUsageException> {
-        self.charset_or(Charset::UTF_8)
-    }
-    // port: AbstractCommandLineRunner#getLegacyOutputCharset
-    pub fn get_legacy_output_charset(&self) -> Result<Charset, FlagUsageException> {
-        self.charset_or(Charset::US_ASCII)
-    }
-    // port: AbstractCommandLineRunner#getOutputCharset2
-    pub fn get_output_charset2(&self) -> Result<Charset, FlagUsageException> {
-        self.charset_or(Charset::UTF_8)
-    }
-    fn charset_or(&self, default: Charset) -> Result<Charset, FlagUsageException> {
+    /// Resolves the configured `--charset` flag, returning `None` to use the default charsets
+    /// (UTF-8 for input and auxiliary outputs, US-ASCII for JS output).
+    ///
+    /// Only `US-ASCII` and `UTF-8` are supported. If another valid charset is specified, delegates
+    /// to `handle_unsupported_charset`.
+    // port: AbstractCommandLineRunner#resolveConfiguredCharset
+    fn resolve_configured_charset(&mut self) -> Result<Option<Charset>, FlagUsageException> {
         if self.config.charset.is_empty() {
-            return Ok(default);
+            return Ok(None);
         }
-        // Charset.forName is the shared JDK decoder's alias table. Do not invent an encoding.
-        if supported_charset(&self.config.charset) {
-            Ok(Charset::for_name(&self.config.charset))
+        let name = self.config.charset.to_ascii_lowercase();
+        if is_ascii_or_utf_8(&name) {
+            Ok(Some(Charset::for_name(&name)))
+        } else if crate::java_charset_names::OTHER_CHARSET_NAMES
+            .binary_search(&name.as_str())
+            .is_ok()
+        {
+            self.handle_unsupported_charset()
         } else {
             Err(FlagUsageException(format!(
                 "{} is not a valid charset name.",
                 self.config.charset
             )))
         }
+    }
+    /// Handles a valid charset name other than `US-ASCII` or `UTF-8`: emits a warning to
+    /// `get_error_print_stream` and returns `None`, so input and auxiliary outputs default to UTF-8
+    /// and JS output defaults to US-ASCII.
+    // port: AbstractCommandLineRunner#handleUnsupportedCharset
+    fn handle_unsupported_charset(&mut self) -> Result<Option<Charset>, FlagUsageException> {
+        let message = format!(
+            "WARNING - Unsupported charset '{}'. Only US-ASCII and UTF-8 are supported; \
+             defaulting to UTF-8 input and US-ASCII output.",
+            self.config.charset
+        );
+        // A PrintStream swallows write errors.
+        let _ = writeln!(self.get_error_print_stream(), "{message}");
+        Ok(None)
     }
     // port: AbstractCommandLineRunner#parseJsonFilesFromInputStream
     pub fn parse_json_files_from_input_stream(
@@ -848,55 +861,27 @@ impl CommandLineConfig {
     }
 }
 
-fn supported_charset(name: &str) -> bool {
+/// Whether the lower-cased charset name is an alias of `US-ASCII` or `UTF-8` in the reference JDK.
+fn is_ascii_or_utf_8(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "utf-8"
-            | "utf8"
-            | "unicode-1-1-utf-8"
-            | "us-ascii"
-            | "iso-ir-6"
+        name,
+        "646"
+            | "ansi_x3.4-1968"
             | "ansi_x3.4-1986"
-            | "iso_646.irv:1991"
             | "ascii"
-            | "iso646-us"
-            | "us"
-            | "ibm367"
+            | "ascii7"
             | "cp367"
             | "csascii"
-            | "646"
+            | "ibm367"
+            | "iso-ir-6"
+            | "iso646-us"
             | "iso_646.irv:1983"
-            | "ansi_x3.4-1968"
-            | "ascii7"
-            | "iso-8859-1"
-            | "iso-ir-100"
-            | "iso_8859-1"
-            | "latin1"
-            | "l1"
-            | "ibm819"
-            | "cp819"
-            | "csisolatin1"
-            | "819"
-            | "ibm-819"
-            | "iso8859_1"
-            | "iso_8859-1:1987"
-            | "iso_8859_1"
-            | "8859_1"
-            | "iso8859-1"
-            | "utf-16"
-            | "utf_16"
-            | "utf16"
-            | "unicode"
-            | "unicodebig"
-            | "utf-16be"
-            | "utf_16be"
-            | "iso-10646-ucs-2"
-            | "x-utf-16be"
-            | "unicodebigunmarked"
-            | "utf-16le"
-            | "utf_16le"
-            | "x-utf-16le"
-            | "unicodelittleunmarked"
+            | "iso_646.irv:1991"
+            | "unicode-1-1-utf-8"
+            | "us"
+            | "us-ascii"
+            | "utf-8"
+            | "utf8"
     )
 }
 use closure_jscomp::compiler_options::CompilerOptions;
@@ -992,10 +977,12 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         options.set_coding_convention(self.config.coding_convention.clone());
         options.set_summary_detail_level(self.config.summary_detail_level);
         options.set_trusted_strings(true);
-        self.legacy_output_charset = Some(self.get_legacy_output_charset()?);
-        options.set_output_charset(self.legacy_output_charset.unwrap_or(Charset::UTF_8));
-        self.output_charset2 = Some(self.get_output_charset2()?);
-        self.input_charset = Some(self.get_input_charset()?);
+        let configured_charset = self.resolve_configured_charset()?;
+        let legacy_output_charset = configured_charset.unwrap_or(Charset::US_ASCII);
+        self.legacy_output_charset = Some(legacy_output_charset);
+        options.set_output_charset(legacy_output_charset);
+        self.output_charset2 = Some(configured_charset.unwrap_or(Charset::UTF_8));
+        self.input_charset = Some(configured_charset.unwrap_or(Charset::UTF_8));
         if !self.config.js_output_file.is_empty() && self.config.skip_normal_outputs {
             return Err(FlagUsageException(
                 "skip_normal_outputs and js_output_file cannot be used together.".into(),

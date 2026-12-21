@@ -2303,7 +2303,7 @@ fn test_computed_properties_using_symbol() {
             // m1
             // Ideally, we should be moving this code out of m1, but this would require us to move
             // an `ASSIGN` node which we don't want to do.
-            &"var $jscomp$compprop98447280$0 = {};\nvar a = ($jscomp$compprop98447280$0[Symbol.iterator] = 1, $jscomp$compprop98447280$0);\n",
+            &"var $jscomp$compprop98447280$0 = {};\nvar a = ((0, $jscomp.createDataProperty)($jscomp$compprop98447280$0, Symbol.iterator, 1), $jscomp$compprop98447280$0);\n",
             // m2
             &"a;",
         ]),

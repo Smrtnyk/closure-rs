@@ -23,6 +23,7 @@ use closure_jscomp::{
     accessor_summary::{AccessorSummary, PropertyAccessKind},
     ast_analyzer::{AstAnalyzer, Options},
     check_level::CheckLevel,
+    closure_unaware_options::ClosureUnawareOptions,
     compiler_options::{CompilerOptions, LanguageMode},
     diagnostic_groups::ES5_STRICT,
     node_util::NodeUtil,
@@ -109,6 +110,7 @@ struct ParseHelper {
     use_types_for_local_optimizations: bool,
     has_global_regexp_references: bool,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     assume_builtins_pure: bool,
     accessor_summary: Arc<AccessorSummary>,
 }
@@ -122,6 +124,7 @@ impl ParseHelper {
             use_types_for_local_optimizations: false,
             has_global_regexp_references: true,
             assume_getters_are_pure: true,
+            assume_private_reads_are_pure: true,
             assume_builtins_pure: true,
             accessor_summary: Arc::new(AccessorSummary::create(accessors)),
         }
@@ -187,6 +190,7 @@ impl ParseHelper {
                 .set_use_types_for_local_optimization(self.use_types_for_local_optimizations)
                 .set_has_regexp_global_references(self.has_global_regexp_references)
                 .set_assume_getters_are_pure(self.assume_getters_are_pure)
+                .set_assume_private_reads_are_pure(self.assume_private_reads_are_pure)
                 .set_assume_known_builtins_are_pure(self.assume_builtins_pure)
                 .build(),
             Some(self.accessor_summary.clone()),
@@ -1084,19 +1088,16 @@ fn may_have_side_effects_cases() -> Vec<AnalysisCase> {
             .expect(true)
             .js("Symbol()")
             .assume_builtins_pure(false),
-        // Expected behavior: the private reads `o.#x`, `o?.#x`, and `this.#x` have side effects,
-        // but `#x in o` doesn't. A private read throws a TypeError if the object has no `#x`,
-        // also on `this` (as in `C.prototype.m.call(other)`), and code uses that as a brand
-        // check. `#x in o` throws only if `o` is not an object, like `'x' in o`, which has no
-        // side effects either.
-        //
-        // TODO(b/236744850): Private member reads are treated as free of side effects.
-        // Current behavior: `mayHaveSideEffects` returns false for the 3 reads below. It also
-        //   returns false for the last case, `#x in o`, which is correct.
-        // Why it's a bug: passes remove the brand checks. For example, `PeepholeRemoveDeadCode`
-        //   removes `if (o.#x) {}`, so
-        //   `try { if (o.#x) {} return true; } catch (e) { return false; }` returns true for
-        //   any `o`.
+        // Won't fix (b/236744850): Private non-accessor reads (`o.#x`, `o?.#x`, `this.#x`) are
+        // treated as free of side effects, just like `#x in o`.
+        // Native behavior: Reading `o.#x` throws a TypeError if the receiver has no `#x`, whereas
+        //   `#x in o` returns a boolean and only throws if `o` is not an Object, like `'x' in o`.
+        // Current behavior: `mayHaveSideEffects` returns `false` for all 4 expressions below.
+        // Why it's a bug: Dead-code elimination removes brand checks such as
+        //   `try { o.#x; return true; } catch { return false; }`.
+        // Why we won't fix it: Like `o.x` on null/undefined and `o[k]`, treating every private
+        //   field read as potentially throwing would block dead-code and unused-code elimination
+        //   across classes using private fields; `#x in o` is the supported brand-check idiom.
         kase()
             .expect(false)
             .token(Token::GETPROP)
@@ -1560,4 +1561,113 @@ fn no_side_effects_for_known_constructor() {
             "{constructor_name}"
         );
     }
+}
+
+// port: AstAnalyzerTest.PrivateReadSideEffectsTests: both predicates of one node.
+fn assert_side_effects(
+    parse_helper: &mut ParseHelper,
+    token: Token,
+    js: &str,
+    may_have_side_effects: bool,
+) {
+    let (mut compiler, node) = parse_helper.parse_first(token, js);
+    let analyzer = parse_helper.get_ast_analyzer();
+    assert_eq!(
+        analyzer.may_have_side_effects(&mut compiler, node),
+        may_have_side_effects,
+        "may_have_side_effects: {js}"
+    );
+    assert_eq!(
+        analyzer.node_type_may_have_side_effects(&mut compiler, node),
+        may_have_side_effects,
+        "node_type_may_have_side_effects: {js}"
+    );
+}
+
+// port: AstAnalyzerTest.PrivateReadSideEffectsTests#privateReadPureWhenAssumed
+#[test]
+fn private_read_pure_when_assumed() {
+    let mut parse_helper = ParseHelper::new();
+    parse_helper.assume_private_reads_are_pure = true;
+    let h = &mut parse_helper;
+    assert_side_effects(
+        h,
+        Token::GETPROP,
+        "class C { #x = 1; m(o) { o.#x; } }",
+        false,
+    );
+    assert_side_effects(
+        h,
+        Token::OPTCHAIN_GETPROP,
+        "class C { #x = 1; m(o) { o?.#x; } }",
+        false,
+    );
+}
+
+// port: AstAnalyzerTest.PrivateReadSideEffectsTests#privateReadHasSideEffectsWhenNotAssumed
+#[test]
+fn private_read_has_side_effects_when_not_assumed() {
+    let mut parse_helper = ParseHelper::new();
+    parse_helper.assume_private_reads_are_pure = false;
+    let h = &mut parse_helper;
+    assert_side_effects(
+        h,
+        Token::GETPROP,
+        "class C { #x = 1; m(o) { o.#x; } }",
+        true,
+    );
+    assert_side_effects(
+        h,
+        Token::OPTCHAIN_GETPROP,
+        "class C { #x = 1; m(o) { o?.#x; } }",
+        true,
+    );
+}
+
+// port: AstAnalyzerTest.PrivateReadSideEffectsTests#privateBrandCheckAndPublicReadUnaffectedByAssumePrivateReadsArePure
+#[test]
+fn private_brand_check_and_public_read_unaffected_by_assume_private_reads_are_pure() {
+    let mut parse_helper = ParseHelper::new();
+    parse_helper.assume_private_reads_are_pure = false;
+    let h = &mut parse_helper;
+    assert_side_effects(h, Token::IN, "class C { #x = 1; m(o) { #x in o; } }", false);
+    assert_side_effects(h, Token::GETPROP, "class C { m(o) { o.x; } }", false);
+    assert_side_effects(
+        h,
+        Token::OPTCHAIN_GETPROP,
+        "class C { m(o) { o?.x; } }",
+        false,
+    );
+}
+
+// port: AstAnalyzerTest.PrivateReadSideEffectsTests#compilerForwardsAssumePrivateReadsArePureToAstAnalyzer
+#[test]
+fn compiler_forwards_assume_private_reads_are_pure_to_ast_analyzer() {
+    for assume_pure in [false, true] {
+        let (mut compiler, get_prop) =
+            ParseHelper::new().parse_first(Token::GETPROP, "class C { #x = 1; m(o) { o.#x; } }");
+        let mut options = CompilerOptions::new();
+        options.set_assume_private_reads_are_pure(assume_pure);
+        let mut other = Compiler::new();
+        other.init_options(options);
+        let analyzer = other.get_ast_analyzer();
+        assert_eq!(
+            analyzer.may_have_side_effects(&mut compiler, get_prop),
+            !assume_pure
+        );
+    }
+}
+
+// port: AstAnalyzerTest.PrivateReadSideEffectsTests#closureUnawareOptionsMarksPrivateReadsAsSideEffectful
+#[test]
+fn closure_unaware_options_marks_private_reads_as_side_effectful() {
+    let (mut compiler, get_prop) =
+        ParseHelper::new().parse_first(Token::GETPROP, "class C { #x = 1; m(o) { o.#x; } }");
+    let mut other = Compiler::new();
+    other.init_options(ClosureUnawareOptions::convert(&CompilerOptions::new()));
+    other.set_accessor_summary(Arc::new(AccessorSummary::create(
+        IndexMap::<_, _>::default(),
+    )));
+    let analyzer = other.get_ast_analyzer();
+    assert!(analyzer.may_have_side_effects(&mut compiler, get_prop));
 }

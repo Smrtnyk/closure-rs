@@ -97,18 +97,6 @@ pub(super) fn generate(
             {
                 self.normalize_clean = false;
             }
-            if matches!(
-                token,
-                Token::ARRAYLIT
-                    | Token::CALL
-                    | Token::PARAM_LIST
-                    | Token::NEW
-                    | Token::OBJECTLIT
-                    | Token::OPTCHAIN_CALL
-            ) && n.has_trailing_comma(ast)
-            {
-                self.normalize_clean = false;
-            }
             if token == Token::IMPORT_STAR {
                 self.extern_referenced_names_invalid = true;
             }

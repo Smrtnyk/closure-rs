@@ -71,7 +71,7 @@ pub static EARLY_REFERENCE_ERROR: DiagnosticType = DiagnosticType::error(
 // port: VariableReferenceCheck#ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT
 pub static ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT: DiagnosticType = DiagnosticType::error(
     "JSC_ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT",
-    "Invalid assignment to private method ''{0}''. Private methods cannot be reassigned.",
+    "Invalid assignment to private member ''{0}''. Private methods and getter-only private accessors cannot be assigned.",
 );
 
 // port: VariableReferenceCheck#REASSIGNED_CONSTANT
@@ -1074,14 +1074,15 @@ impl Behavior for ReferenceCheckingBehavior<'_> {
     }
 }
 
-/// Checks classes for illegal assignments to private methods. Skips scripts without
-/// `Feature::PRIVATE_ELEMENTS`.
+/// Checks classes for illegal assignments to private methods and getter-only private accessors.
+/// Skips scripts without `Feature::PRIVATE_ELEMENTS`.
 // port: VariableReferenceCheck.PrivateMemberReferenceCheck
 #[derive(Default)]
 struct PrivateMemberReferenceCheck {
     // Stack of enclosing class private member scopes, innermost last. Maps each private member
-    // name (including `#`) to whether it is a private method (non-assignable).
-    private_member_is_method_stack: Vec<Option<LookupMap<JsString, bool>>>,
+    // name (including `#`) to whether it is non-writable (a private method or getter-only
+    // accessor).
+    non_writable_private_members_stack: Vec<Option<LookupMap<JsString, bool>>>,
 }
 
 impl Callback for PrivateMemberReferenceCheck {
@@ -1099,18 +1100,32 @@ impl Callback for PrivateMemberReferenceCheck {
             });
         }
         if n.is_class_members(t) {
-            let mut class_private_members: Option<LookupMap<JsString, bool>> = None;
+            let mut non_writable_members: Option<LookupMap<JsString, bool>> = None;
             let mut member = n.get_first_child(t);
             while let Some(m) = member {
-                if m.is_private_identifier(t) {
-                    class_private_members
-                        .get_or_insert_with(LookupMap::default)
-                        .insert(m.get_string(t), m.is_member_function_def(t));
-                }
                 member = m.get_next(t);
+                if !m.is_private_identifier(t) {
+                    continue;
+                }
+                let members = non_writable_members.get_or_insert_with(LookupMap::default);
+                let name = m.get_string(t);
+                match m.get_token(t) {
+                    Token::MEMBER_FUNCTION_DEF => {
+                        members.insert(name, true);
+                    }
+                    // A getter-only private accessor is non-writable unless paired with a setter.
+                    Token::GETTER_DEF => {
+                        members.entry(name).or_insert(true);
+                    }
+                    // Fields and setters (including getter+setter pairs) are writable.
+                    Token::SETTER_DEF | Token::MEMBER_FIELD_DEF => {
+                        members.insert(name, false);
+                    }
+                    _ => panic!("Unexpected private class member: {}", m.to_string(t)),
+                }
             }
-            self.private_member_is_method_stack
-                .push(class_private_members);
+            self.non_writable_private_members_stack
+                .push(non_writable_members);
         }
         true
     }
@@ -1118,17 +1133,17 @@ impl Callback for PrivateMemberReferenceCheck {
     // port: VariableReferenceCheck.PrivateMemberReferenceCheck#visit
     fn visit(&mut self, t: &mut NodeTraversal<'_>, n: NodeId, parent: Option<NodeId>) {
         if n.is_class_members(t) {
-            self.private_member_is_method_stack.pop();
+            self.non_writable_private_members_stack.pop();
         } else if n.is_get_prop(t)
             && n.is_private_identifier(t)
             && NodeUtil::is_l_value(t, n)
             && !parent.expect("NullPointerException").is_vanilla_for(t)
         {
-            for class_private_members in self.private_member_is_method_stack.iter().rev() {
-                if let Some(map) = class_private_members
-                    && let Some(&is_method) = map.get(n.get_string_ref(t))
+            for non_writable_members in self.non_writable_private_members_stack.iter().rev() {
+                if let Some(map) = non_writable_members
+                    && let Some(&is_non_writable) = map.get(n.get_string_ref(t))
                 {
-                    if is_method {
+                    if is_non_writable {
                         let name = n.get_string(t).to_string();
                         let error =
                             JSError::make(t, n, &ILLEGAL_PRIVATE_MEMBER_ASSIGNMENT, &[&name]);

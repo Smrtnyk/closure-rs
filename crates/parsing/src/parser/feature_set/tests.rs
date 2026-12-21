@@ -24,6 +24,18 @@ use crate::parser::testing::feature_set_subject::assert_fs;
 fn test_contains() {
     assert_fs(FeatureSet::ALL).has(Feature::TYPE_ANNOTATION);
     assert_fs(FeatureSet::ALL).has(Feature::MODULES);
+    // (Java also checks that no set contains a null feature.)
+    let modules = FeatureSet::BARE_MINIMUM.with_features(&[Feature::MODULES]);
+    assert!(FeatureSet::ALL.contains_feature(Feature::TYPE_ANNOTATION));
+    assert!(FeatureSet::ALL.contains_feature(Feature::MODULES));
+    assert!(!FeatureSet::BARE_MINIMUM.contains_feature(Feature::MODULES));
+    assert!(modules.contains_feature(Feature::MODULES));
+    assert!(!modules.contains_feature(Feature::CLASSES));
+    assert!(
+        !FeatureSet::ALL
+            .without(Feature::MODULES)
+            .contains_feature(Feature::MODULES)
+    );
 }
 
 // port: FeatureSetTest#testWithoutModules

@@ -118,11 +118,6 @@ fn options(config: &str) -> CompilerOptions {
             options.set_pretty_print(true);
             options.set_line_break(true);
         }
-        "pretty_single_quotes_latin1" => {
-            options.set_pretty_print(true);
-            options.set_prefer_single_quotes(true);
-            options.set_output_charset(Charset::ISO_8859_1);
-        }
         "quote_keywords" => options.set_quote_keyword_properties(true),
         "comments" => options.set_preserve_non_jsdoc_comments(true),
         "pretty_comments" => {
@@ -147,9 +142,6 @@ fn options(config: &str) -> CompilerOptions {
             options.set_preserve_type_annotations(false);
         }
         "es3" => options.set_output_feature_set(FeatureSet::ES3),
-        "utf16" => options.set_output_charset(Charset::UTF_16),
-        "utf16be" => options.set_output_charset(Charset::UTF_16BE),
-        "utf16le" => options.set_output_charset(Charset::UTF_16LE),
         "line_break" => options.set_line_break(true),
         "cut_40" => {
             options.set_line_length_threshold(40);
@@ -166,7 +158,6 @@ fn options(config: &str) -> CompilerOptions {
         "single_quotes" => options.set_prefer_single_quotes(true),
         "ascii" => options.set_output_charset(Charset::US_ASCII),
         "utf8" => options.set_output_charset(Charset::UTF_8),
-        "latin1" => options.set_output_charset(Charset::ISO_8859_1),
         "trusted" => options.set_trusted_strings(true),
         "untrusted" => options.set_trusted_strings(false),
         "original_names" => options.set_use_original_names_in_output(true),

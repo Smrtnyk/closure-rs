@@ -115,13 +115,15 @@ enum CleanKey {
 
 /// Rust-only (performance divergence): compiler-owned cache of unchanged leaf functions known to
 /// produce zero flow-sensitive inlines under the current purity environment (`AccessorSummary`,
-/// `has_reg_exp_global_references`, and `assume_getters_are_pure`). Per-function `SIDE_EFFECT_FLAGS`
+/// `has_reg_exp_global_references`, `assume_getters_are_pure` and
+/// `assume_private_reads_are_pure`). Per-function `SIDE_EFFECT_FLAGS`
 /// updates are tracked per subtree via `SyntacticScopeCache::subtree_stamp_with_flags`.
 #[derive(Default)]
 pub(crate) struct FlowInlineCleanCache {
     accessor_summary: Option<Arc<AccessorSummary>>,
     has_reg_exp_global_references: bool,
     assume_getters_are_pure: bool,
+    assume_private_reads_are_pure: bool,
     clean_leaves: LookupMap<NodeId, (u32, u32)>,
     /// The same for functions with functions in them, under their `DeepFunctionStamp`.
     clean_deep: LookupMap<NodeId, DeepFunctionStamp>,
@@ -133,6 +135,7 @@ impl FlowInlineCleanCache {
         accessor_summary: Option<&Arc<AccessorSummary>>,
         has_reg_exp_global_references: bool,
         assume_getters_are_pure: bool,
+        assume_private_reads_are_pure: bool,
     ) {
         let accessor_same = match (&self.accessor_summary, accessor_summary) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
@@ -142,6 +145,7 @@ impl FlowInlineCleanCache {
         if !accessor_same
             || self.has_reg_exp_global_references != has_reg_exp_global_references
             || self.assume_getters_are_pure != assume_getters_are_pure
+            || self.assume_private_reads_are_pure != assume_private_reads_are_pure
         {
             self.clean_leaves.clear();
             self.clean_deep.clear();
@@ -149,6 +153,7 @@ impl FlowInlineCleanCache {
         self.accessor_summary = accessor_summary.cloned();
         self.has_reg_exp_global_references = has_reg_exp_global_references;
         self.assume_getters_are_pure = assume_getters_are_pure;
+        self.assume_private_reads_are_pure = assume_private_reads_are_pure;
     }
 
     /// Whether `fn_node` has a clean record that still holds: it would inline nothing.
@@ -1949,10 +1954,13 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                 let accessor = compiler.get_accessor_summary().cloned();
                 let has_regexp_globals = compiler.has_reg_exp_global_references();
                 let assume_getters_pure = compiler.get_options().get_assume_getters_are_pure();
+                let assume_private_reads_pure =
+                    compiler.get_options().get_assume_private_reads_are_pure();
                 compiler.flow_inline_clean_cache.sync_environment(
                     accessor.as_ref(),
                     has_regexp_globals,
                     assume_getters_pure,
+                    assume_private_reads_pure,
                 );
             }
             let raw_candidates = if *UNIT_CACHE_MODE == UnitCacheMode::Off {

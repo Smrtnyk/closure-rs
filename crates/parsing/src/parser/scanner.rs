@@ -18,7 +18,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use closure_rhino::java_lang::{digit, parse_int};
+use closure_rhino::java_lang::parse_int;
 use closure_rhino::rhino_string_pool::RhinoStringPool;
 
 use super::{
@@ -1240,6 +1240,11 @@ impl Scanner {
                 hex_digits = &value[escape_start + 3..escape_end];
                 escape_end += 1;
             }
+            // `parse_int` accepts any Unicode digit, so the digits have to be checked here rather
+            // than relying on it to reject them.
+            if !Self::is_hex_digits(hex_digits) {
+                return None;
+            }
             // Identifiers are carried around the compiler as sequences of char (UTF-16 code
             // units), so a code point that does not fit in a single char cannot be represented
             // here. The value used to be cast straight to char, which silently kept only the low
@@ -1704,9 +1709,19 @@ impl Scanner {
     fn peek_hex_digit(&self) -> bool {
         Self::is_hex_digit(self.peek_char())
     }
+    /// Whether `ch` is an ECMAScript `HexDigit`, i.e. one of ASCII 0-9, a-f or A-F.
+    ///
+    /// Not `Character.digit(ch, 16)`: that also accepts the digits of every other script and the
+    /// fullwidth forms of a-f, which are not `HexDigit`s.
     // port: Scanner#isHexDigit
     fn is_hex_digit(ch: u16) -> bool {
-        digit(ch, 0x10) >= 0
+        u8::try_from(ch).is_ok_and(|ch| ch.is_ascii_hexdigit())
+    }
+    /// Whether every character of `s` is a `HexDigit`. Vacuously true for the empty string, which
+    /// the sole caller already rejects through `parse_int`.
+    // port: Scanner#isHexDigits
+    fn is_hex_digits(s: &[u16]) -> bool {
+        s.iter().all(|&ch| Self::is_hex_digit(ch))
     }
     // port: Scanner#skipHexDigits
     fn skip_hex_digits(&mut self) -> bool {

@@ -120,7 +120,6 @@ impl SynthesizeExplicitConstructors {
             );
         }
         member_def.srcref_tree_if_missing(t, class_node);
-        member_def.make_non_indexable_recursive(t);
         class_members.add_child_to_front(t, member_def);
         let script = t.get_current_script().unwrap();
         NodeUtil::add_feature_to_script(t.get_compiler(), script, Feature::MEMBER_DECLARATIONS);
