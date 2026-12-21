@@ -55,6 +55,10 @@ static INTERNED_CHUNKS: [OnceLock<Box<[OnceLock<JsString>; POOL_CHUNK_LEN]>>; PO
     [const { OnceLock::new() }; POOL_MAX_CHUNKS];
 
 fn register_interned(hash: u32, units: &[u16]) -> JsString {
+    register_interned_static(hash, Box::leak(units.into()))
+}
+
+fn register_interned_static(hash: u32, leaked_units: &'static [u16]) -> JsString {
     let idx = NEXT_INTERNED_ID.fetch_add(1, AtomicOrdering::Relaxed) as usize;
     let chunk_idx = idx >> POOL_CHUNK_BITS;
     assert!(
@@ -62,7 +66,6 @@ fn register_interned(hash: u32, units: &[u16]) -> JsString {
         "exceeded maximum interned string table capacity"
     );
     let id = [idx as u8, (idx >> 8) as u8, (idx >> 16) as u8];
-    let leaked_units: &'static [u16] = Box::leak(units.into());
     let js = JsString(Repr::Interned(hash, id, leaked_units));
     let chunk = INTERNED_CHUNKS[chunk_idx]
         .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
@@ -135,17 +138,6 @@ impl JsString {
             Self::long_key_narrow(bytes)
         }
     }
-    /// Rust-only (performance divergence): exact same key as `key_of_units` computed directly on
-    /// little-endian UTF-16 bytes without expanding to `Vec<u16>`.
-    #[inline]
-    pub(crate) fn key_of_wide_le_bytes(bytes: &[u8]) -> u32 {
-        let len = bytes.len() / 2;
-        if len < LONG {
-            Self::java_hash_wide_le(bytes)
-        } else {
-            Self::long_key_wide_le(bytes)
-        }
-    }
     #[inline]
     fn key(units: &[u16]) -> u32 {
         if units.len() < LONG {
@@ -168,16 +160,6 @@ impl JsString {
             k.wrapping_mul(31).wrapping_add(u32::from(b))
         })
     }
-    #[inline(never)]
-    fn long_key_wide_le(bytes: &[u8]) -> u32 {
-        let len = bytes.len() / 2;
-        let head = bytes[..16].as_chunks::<2>().0;
-        let tail = bytes[bytes.len() - 16..].as_chunks::<2>().0;
-        head.iter().chain(tail).fold(len as u32, |k, &pair| {
-            k.wrapping_mul(31)
-                .wrapping_add(u32::from(u16::from_le_bytes(pair)))
-        })
-    }
     fn java_hash_narrow(bytes: &[u8]) -> u32 {
         const P2: i32 = 31 * 31;
         const P3: i32 = P2 * 31;
@@ -194,16 +176,6 @@ impl JsString {
         }
         tail.iter()
             .fold(h, |h, &b| h.wrapping_mul(31).wrapping_add(i32::from(b))) as u32
-    }
-    fn java_hash_wide_le(bytes: &[u8]) -> u32 {
-        let (pairs, _) = bytes.as_chunks::<2>();
-        let mut h = 0i32;
-        for &pair in pairs {
-            h = h
-                .wrapping_mul(31)
-                .wrapping_add(i32::from(u16::from_le_bytes(pair)));
-        }
-        h as u32
     }
     /// Rust-only: `String#hashCode` of `units`, `Σ units[i]·31^(n-1-i)` (mod 2^32).
     fn java_hash(units: &[u16]) -> u32 {
@@ -296,6 +268,11 @@ impl JsString {
     /// A pool entry for code units with a precomputed `JsString::key_of_units` hash.
     pub(crate) fn interned_copy_with_key(hash: u32, units: &[u16]) -> Self {
         register_interned(hash, units)
+    }
+    /// A pool entry for code units that are part of the binary, with their precomputed
+    /// `JsString::key_of_units` hash.
+    pub(crate) fn interned_static_with_key(hash: u32, units: &'static [u16]) -> Self {
+        register_interned_static(hash, units)
     }
     /// A non-interned string for code units with a precomputed `JsString::key_of_units` hash.
     pub(crate) fn from_slice_with_key(hash: u32, units: &[u16]) -> Self {

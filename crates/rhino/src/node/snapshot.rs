@@ -937,9 +937,9 @@ impl<F: super::OpaqueProp + Clone> Encoder<'_, F> {
 // table (batch-interned once per process), build-time pre-split property profiles, and precomputed
 // PresenceSummary (including all JSDoc bits).
 
-const FAST_BUNDLE_MAGIC: &[u8; 8] = b"CRSBEX02";
+const FAST_BUNDLE_MAGIC: &[u8; 8] = b"CRSBEX03";
+/// Bytes per node in the columns of a script (`Rows`).
 const FAST_ROW_BYTES: usize = 21;
-const FAST_OTHER_KIND: u16 = u16::MAX;
 const LOCAL_STRING_BIT: u32 = 1u32 << 31;
 
 const ALL_TOKENS: &[crate::token::Token] = {
@@ -1138,15 +1138,6 @@ fn write_varint_u32(out: &mut Vec<u8>, mut v: u32) {
     out.push(v as u8);
 }
 
-#[inline]
-fn write_varint_u64(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
 struct BinReader<'a> {
     bytes: &'a [u8],
 }
@@ -1203,23 +1194,6 @@ impl<'a> BinReader<'a> {
         loop {
             let b = self.u8();
             v |= u32::from(b & 0x7f) << shift;
-            if b < 0x80 {
-                return v;
-            }
-            shift += 7;
-        }
-    }
-    #[inline]
-    fn varint_u64(&mut self) -> u64 {
-        let b0 = self.u8();
-        if b0 < 0x80 {
-            return u64::from(b0);
-        }
-        let mut v = u64::from(b0 & 0x7f);
-        let mut shift = 7u32;
-        loop {
-            let b = self.u8();
-            v |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
                 return v;
             }
@@ -1319,10 +1293,261 @@ enum SpilledValKey {
 struct ProfileKey {
     prop_mask: u64,
     has_inline_source: bool,
-    jsdoc_idx: Option<u32>,
     spilled_head: Option<u32>,
     change_time: i32,
     side_effect_flags: u8,
+}
+
+/// How the script blobs of a bundle refer to a type expression, a JSDoc or a property list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotRef {
+    Unused,
+    /// The only reference holds the value.
+    Inline,
+    /// An entry of the table of the values with several references.
+    Shared(u32),
+}
+impl SnapshotRef {
+    /// Counts a reference; returns whether it is the first.
+    fn count(&mut self) -> bool {
+        let first = *self == Self::Unused;
+        *self = if first { Self::Inline } else { Self::Shared(0) };
+        first
+    }
+    /// Numbers the shared entries.
+    fn number(all: &mut [Self]) {
+        let shared = all.iter_mut().filter_map(|r| match r {
+            Self::Shared(id) => Some(id),
+            _ => None,
+        });
+        for (number, id) in (0..).zip(shared) {
+            *id = number;
+        }
+    }
+}
+
+/// The type expressions, JSDocs and property lists of a snapshot, as `FastBundleBuilder` writes
+/// them.
+struct SnapshotRefs<'a, F> {
+    snapshot: &'a AstSnapshot<F>,
+    strings: &'a [u32],
+    lists: &'a crate::fast_hash::IndexSet<(u8, Option<u32>, SpilledValKey)>,
+    list_ids: Vec<SnapshotRef>,
+    doc_ids: Vec<SnapshotRef>,
+    /// By `DocValue`'s index, whose entry 0 is the implicit template bound.
+    expression_ids: Vec<SnapshotRef>,
+}
+impl<F> SnapshotRefs<'_, F> {
+    /// Counts the references reachable from the lists `heads` and numbers the shared values.
+    fn number(&mut self, heads: impl Iterator<Item = u32>) {
+        self.expression_ids[0] = SnapshotRef::Shared(0);
+        for head in heads {
+            let mut list = Some(head);
+            // The rest of a list that was seen before is counted already.
+            while let Some(id) = list.filter(|&id| self.list_ids[id as usize].count()) {
+                let (_, next, value) = self.lists[id as usize];
+                if let SpilledValKey::Doc(doc) = value
+                    && self.doc_ids[doc as usize].count()
+                {
+                    for value in &self.snapshot.docs[doc as usize].values {
+                        let ids = &mut self.expression_ids;
+                        match value {
+                            DocValue::Type(e) => e.iter().for_each(|&e| {
+                                ids[e].count();
+                            }),
+                            DocValue::Types(list) => list.iter().for_each(|&e| {
+                                ids[e].count();
+                            }),
+                            DocValue::TypeMap(map) => {
+                                map.iter().filter_map(|&(_, e)| e).for_each(|e| {
+                                    ids[e].count();
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                list = next;
+            }
+        }
+        SnapshotRef::number(&mut self.expression_ids);
+        SnapshotRef::number(&mut self.doc_ids);
+        SnapshotRef::number(&mut self.list_ids);
+    }
+
+    /// The tables of the shared values: roots of expressions, JSDocs, lists. An entry refers to
+    /// earlier tables and, in the last one, to earlier entries.
+    fn write_shared(&self, buf: &mut Vec<u8>) {
+        let shared = |ids: &[SnapshotRef]| -> Vec<usize> {
+            (0..ids.len())
+                .filter(|&i| matches!(ids[i], SnapshotRef::Shared(_)))
+                .collect()
+        };
+        // Entry 0 is the implicit template bound, which has no local root.
+        let expressions = shared(&self.expression_ids);
+        write_varint_u32(buf, expressions.len() as u32 - 1);
+        for &e in &expressions[1..] {
+            write_varint_u32(buf, self.snapshot.expression_roots[e - 1].0.get());
+        }
+        let docs = shared(&self.doc_ids);
+        write_varint_u32(buf, docs.len() as u32);
+        for doc in docs {
+            self.write_doc(buf, doc);
+        }
+        let lists = shared(&self.list_ids);
+        write_varint_u32(buf, lists.len() as u32);
+        for list in lists {
+            self.write_list(buf, list);
+        }
+    }
+
+    /// 0 for none, an odd number for a shared expression, else twice the local root.
+    fn write_expression_ref(&self, buf: &mut Vec<u8>, e: Option<usize>) {
+        let r = e.map_or(0, |e| match self.expression_ids[e] {
+            SnapshotRef::Shared(id) => id << 1 | 1,
+            _ => self.snapshot.expression_roots[e - 1].0.get() << 1,
+        });
+        write_varint_u32(buf, r);
+    }
+
+    /// 0 for none, 1 for a list that follows, else a shared one.
+    fn write_list_ref(&self, buf: &mut Vec<u8>, list: Option<u32>) {
+        let Some(list) = list else {
+            return write_varint_u32(buf, 0);
+        };
+        if let SnapshotRef::Shared(id) = self.list_ids[list as usize] {
+            write_varint_u32(buf, id + 2);
+        } else {
+            write_varint_u32(buf, 1);
+            self.write_list(buf, list as usize);
+        }
+    }
+
+    fn write_list(&self, buf: &mut Vec<u8>, list: usize) {
+        let (key, next, value) = self.lists[list];
+        buf.push(key);
+        match value {
+            SpilledValKey::Int(v) => {
+                buf.push(0);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            SpilledValKey::Source => buf.push(1),
+            SpilledValKey::Features(fi) => {
+                buf.push(2);
+                write_varint_u32(buf, fi);
+            }
+            SpilledValKey::Doc(doc) => {
+                if let SnapshotRef::Shared(id) = self.doc_ids[doc as usize] {
+                    buf.push(3);
+                    write_varint_u32(buf, id);
+                } else {
+                    buf.push(6);
+                    self.write_doc(buf, doc as usize);
+                }
+            }
+            SpilledValKey::Node(n) => {
+                buf.push(4);
+                write_varint_u32(buf, n);
+            }
+            SpilledValKey::SeenTags(bits) => {
+                buf.push(5);
+                buf.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        self.write_list_ref(buf, next);
+    }
+
+    fn write_doc(&self, buf: &mut Vec<u8>, doc: usize) {
+        let doc = &self.snapshot.docs[doc];
+        buf.extend_from_slice(&doc.bits.to_le_bytes());
+        buf.extend_from_slice(&doc.keys.to_le_bytes());
+        write_varint_u32(buf, doc.values.len() as u32);
+        for v in &doc.values {
+            match v {
+                DocValue::Null => buf.push(0),
+                DocValue::Visibility(vis) => {
+                    buf.push(1);
+                    buf.push(visibility_to_u8(*vis));
+                }
+                DocValue::Type(opt) => {
+                    buf.push(2);
+                    self.write_expression_ref(buf, *opt);
+                }
+                DocValue::Types(list) => {
+                    buf.push(3);
+                    write_varint_u32(buf, list.len() as u32);
+                    for &e in list {
+                        self.write_expression_ref(buf, Some(e));
+                    }
+                }
+                DocValue::TypeMap(list) => {
+                    buf.push(4);
+                    write_varint_u32(buf, list.len() as u32);
+                    for &(k, e) in list {
+                        write_varint_u32(buf, self.strings[k]);
+                        self.write_expression_ref(buf, e);
+                    }
+                }
+                DocValue::NodeMap(list) => {
+                    buf.push(5);
+                    write_varint_u32(buf, list.len() as u32);
+                    for &(k, n) in list {
+                        write_varint_u32(buf, self.strings[k]);
+                        write_varint_u32(buf, n.0.get());
+                    }
+                }
+                DocValue::Int(n) => {
+                    buf.push(6);
+                    buf.extend_from_slice(&n.to_le_bytes());
+                }
+                DocValue::IdGenerator(g) => {
+                    buf.push(7);
+                    buf.push(id_generator_to_u8(*g));
+                }
+                DocValue::String(s) => {
+                    buf.push(8);
+                    write_varint_u32(buf, self.strings[*s]);
+                }
+                DocValue::Strings(list) => {
+                    buf.push(9);
+                    write_varint_u32(buf, list.len() as u32);
+                    for &s in list {
+                        write_varint_u32(buf, self.strings[s]);
+                    }
+                }
+                DocValue::StringMap(list) => {
+                    buf.push(10);
+                    write_varint_u32(buf, list.len() as u32);
+                    for &(k, s) in list {
+                        write_varint_u32(buf, self.strings[k]);
+                        write_varint_u32(buf, self.strings[s]);
+                    }
+                }
+                DocValue::Suppressions(list) => {
+                    buf.push(11);
+                    write_varint_u32(buf, list.len() as u32);
+                    for (keys, desc) in list {
+                        write_varint_u32(buf, keys.len() as u32);
+                        for &k in keys {
+                            write_varint_u32(buf, self.strings[k]);
+                        }
+                        write_varint_u32(buf, self.strings[*desc]);
+                    }
+                }
+                DocValue::StringSet(list) => {
+                    buf.push(12);
+                    write_varint_u32(buf, list.len() as u32);
+                    for &s in list {
+                        write_varint_u32(buf, self.strings[s]);
+                    }
+                }
+                DocValue::ClosureUnawareMode(m) => {
+                    buf.push(13);
+                    buf.push(closure_unaware_to_u8(*m));
+                }
+            }
+        }
+    }
 }
 
 /// Build-time accumulator merging many bundled extern snapshots into one direct zero-serde blob.
@@ -1330,7 +1555,6 @@ pub struct FastBundleBuilder<F> {
     tokens: crate::fast_hash::IndexSet<crate::token::Token>,
     features: crate::fast_hash::IndexSet<F>,
     interned_strings: IndexMap<Vec<u16>, u32>,
-    interned_bytes: Vec<u8>,
     scripts: Vec<Vec<u8>>,
 }
 
@@ -1346,7 +1570,6 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
             tokens: crate::fast_hash::IndexSet::default(),
             features: crate::fast_hash::IndexSet::default(),
             interned_strings: IndexMap::default(),
-            interned_bytes: Vec::new(),
             scripts: Vec::new(),
         }
     }
@@ -1372,7 +1595,6 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
         }
         let id = u32::try_from(self.interned_strings.len()).expect("interned string count");
         assert!(id < (LOCAL_STRING_BIT - 1), "global string table overflow");
-        write_packed_units(&mut self.interned_bytes, units);
         self.interned_strings.insert(units.to_vec(), id);
         id
     }
@@ -1452,7 +1674,6 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
             let mut inline_mask = 0u64;
             let mut list_mask = 0u64;
             let mut has_inline_source = false;
-            let mut jsdoc_idx: Option<u32> = None;
             let mut spilled_head: Option<u32> = None;
             let mut change_time = 0i32;
             let mut side_effect_flags = 0u8;
@@ -1497,13 +1718,7 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
                         Value::Int(v) => SpilledValKey::Int(*v),
                         Value::Source => SpilledValKey::Source,
                         Value::Features(fi) => SpilledValKey::Features(feature_remap[*fi]),
-                        Value::Doc(di) => {
-                            let d = u32::try_from(*di).expect("doc idx");
-                            if item.key == Prop::JSDOC_INFO as u8 {
-                                jsdoc_idx = Some(d);
-                            }
-                            SpilledValKey::Doc(d)
-                        }
+                        Value::Doc(di) => SpilledValKey::Doc(u32::try_from(*di).expect("doc idx")),
                         Value::Node(n) => SpilledValKey::Node(n.0.get()),
                         Value::SeenTags(bits) => SpilledValKey::SeenTags(*bits),
                     };
@@ -1523,14 +1738,12 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
             let key = ProfileKey {
                 prop_mask,
                 has_inline_source,
-                jsdoc_idx,
                 spilled_head,
                 change_time,
                 side_effect_flags,
             };
             let profile_id = if key.prop_mask == 0
                 && !key.has_inline_source
-                && key.jsdoc_idx.is_none()
                 && key.spilled_head.is_none()
                 && key.change_time == 0
                 && key.side_effect_flags == 0
@@ -1558,45 +1771,60 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
         // to properties (no bound) or materialize nodes first (when creating implicit_template_bound).
         let node_count = u32::try_from(snapshot.nodes.len()).ok()?;
         buf.extend_from_slice(&node_count.to_le_bytes());
-        let mut other_kinds: Vec<&Kind> = Vec::new();
+        let mut other_kinds: Vec<(u32, &Kind)> = Vec::new();
         let mut original_names: Vec<(u32, u32)> = Vec::new();
-        for (i, node) in snapshot.nodes.iter().enumerate() {
+        let mut listed: Vec<(u16, u16)> = Vec::new();
+        for node in &snapshot.nodes {
             let link = node.links;
             for id in [link.parent, link.first, link.next, link.previous] {
                 buf.extend_from_slice(&(id.map_or(0, |n| n.0.get()) as u16).to_le_bytes());
             }
+        }
+        for node in &snapshot.nodes {
             buf.extend_from_slice(&node.lineno_charno.to_le_bytes());
             buf.extend_from_slice(&node.length.to_le_bytes());
+        }
+        for (i, node) in snapshot.nodes.iter().enumerate() {
             let profile_id = node.head.map_or(0, |h| prop_to_profile[h]);
             buf.extend_from_slice(&profile_id.to_le_bytes());
-            let kind_or_str = match &node.kind {
+            if profile_id != 0 && profiles[usize::from(profile_id) - 1].spilled_head.is_some() {
+                listed.push((i as u16, profile_id));
+            }
+        }
+        for (i, node) in snapshot.nodes.iter().enumerate() {
+            let string = match &node.kind {
                 Kind::Plain => 0u16,
-                Kind::String(s) => {
-                    let sr = string_remap[*s];
-                    if sr & LOCAL_STRING_BIT == 0 && sr < u32::from(FAST_OTHER_KIND - 1) {
-                        (sr + 1) as u16
-                    } else {
-                        other_kinds.push(&node.kind);
-                        FAST_OTHER_KIND
-                    }
+                Kind::String(s)
+                    if string_remap[*s] & LOCAL_STRING_BIT == 0
+                        && string_remap[*s] < u32::from(u16::MAX) =>
+                {
+                    (string_remap[*s] + 1) as u16
                 }
                 kind => {
-                    other_kinds.push(kind);
-                    FAST_OTHER_KIND
+                    other_kinds.push((i as u32, kind));
+                    0
                 }
             };
-            buf.extend_from_slice(&kind_or_str.to_le_bytes());
-            buf.push(self.intern_token(link.token));
+            buf.extend_from_slice(&string.to_le_bytes());
             if let Some(name) = node.original_name {
                 original_names.push((i as u32, string_remap[name]));
             }
         }
+        for node in &snapshot.nodes {
+            buf.push(self.intern_token(node.links.token));
+        }
+        buf.extend_from_slice(&(listed.len() as u32).to_le_bytes());
+        for (row, profile) in listed {
+            buf.extend_from_slice(&row.to_le_bytes());
+            buf.extend_from_slice(&profile.to_le_bytes());
+        }
 
         // other_kinds
         write_varint_u32(&mut buf, u32::try_from(other_kinds.len()).ok()?);
-        for kind in other_kinds {
+        for (row, kind) in other_kinds {
+            write_varint_u32(&mut buf, row);
             match kind {
-                Kind::Plain => buf.push(0),
+                Kind::Plain => unreachable!("a plain node has no kind record"),
                 Kind::Number(n) => {
                     buf.push(1);
                     buf.extend_from_slice(&n.to_le_bytes());
@@ -1633,154 +1861,30 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
             write_packed_units(&mut buf, units);
         }
 
-        // expression_roots
-        write_varint_u32(
-            &mut buf,
-            u32::try_from(snapshot.expression_roots.len()).ok()?,
-        );
-        for root in &snapshot.expression_roots {
-            write_varint_u32(&mut buf, root.0.get());
-        }
+        // The type expressions, JSDocs and property lists with several references; any other is
+        // written at its reference.
+        let mut refs = SnapshotRefs {
+            snapshot,
+            strings: &string_remap,
+            lists: &spilled_props,
+            list_ids: vec![SnapshotRef::Unused; spilled_props.len()],
+            doc_ids: vec![SnapshotRef::Unused; snapshot.docs.len()],
+            expression_ids: vec![SnapshotRef::Unused; snapshot.expression_roots.len() + 1],
+        };
+        refs.number(profiles.iter().filter_map(|p| p.spilled_head));
+        refs.write_shared(&mut buf);
 
-        // docs
-        write_varint_u32(&mut buf, u32::try_from(snapshot.docs.len()).ok()?);
-        for doc in &snapshot.docs {
-            write_varint_u64(&mut buf, doc.bits);
-            write_varint_u64(&mut buf, doc.keys);
-            write_varint_u32(&mut buf, u32::try_from(doc.values.len()).ok()?);
-            for v in &doc.values {
-                match v {
-                    DocValue::Null => buf.push(0),
-                    DocValue::Visibility(vis) => {
-                        buf.push(1);
-                        buf.push(visibility_to_u8(*vis));
-                    }
-                    DocValue::Type(opt) => {
-                        buf.push(2);
-                        write_varint_u32(&mut buf, opt.map_or(0, |e| e as u32 + 1));
-                    }
-                    DocValue::Types(list) => {
-                        buf.push(3);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for &e in list {
-                            write_varint_u32(&mut buf, e as u32);
-                        }
-                    }
-                    DocValue::TypeMap(list) => {
-                        buf.push(4);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for &(k, e) in list {
-                            write_varint_u32(&mut buf, string_remap[k]);
-                            write_varint_u32(&mut buf, e.map_or(0, |id| id as u32 + 1));
-                        }
-                    }
-                    DocValue::NodeMap(list) => {
-                        buf.push(5);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for &(k, n) in list {
-                            write_varint_u32(&mut buf, string_remap[k]);
-                            write_varint_u32(&mut buf, n.0.get());
-                        }
-                    }
-                    DocValue::Int(n) => {
-                        buf.push(6);
-                        buf.extend_from_slice(&n.to_le_bytes());
-                    }
-                    DocValue::IdGenerator(g) => {
-                        buf.push(7);
-                        buf.push(id_generator_to_u8(*g));
-                    }
-                    DocValue::String(s) => {
-                        buf.push(8);
-                        write_varint_u32(&mut buf, string_remap[*s]);
-                    }
-                    DocValue::Strings(list) => {
-                        buf.push(9);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for &s in list {
-                            write_varint_u32(&mut buf, string_remap[s]);
-                        }
-                    }
-                    DocValue::StringMap(list) => {
-                        buf.push(10);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for &(k, s) in list {
-                            write_varint_u32(&mut buf, string_remap[k]);
-                            write_varint_u32(&mut buf, string_remap[s]);
-                        }
-                    }
-                    DocValue::Suppressions(list) => {
-                        buf.push(11);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for (keys, desc) in list {
-                            write_varint_u32(&mut buf, keys.len() as u32);
-                            for &k in keys {
-                                write_varint_u32(&mut buf, string_remap[k]);
-                            }
-                            write_varint_u32(&mut buf, string_remap[*desc]);
-                        }
-                    }
-                    DocValue::StringSet(list) => {
-                        buf.push(12);
-                        write_varint_u32(&mut buf, list.len() as u32);
-                        for &s in list {
-                            write_varint_u32(&mut buf, string_remap[s]);
-                        }
-                    }
-                    DocValue::ClosureUnawareMode(m) => {
-                        buf.push(13);
-                        buf.push(closure_unaware_to_u8(*m));
-                    }
-                }
-            }
-        }
-
-        // spilled_props
-        write_varint_u32(&mut buf, u32::try_from(spilled_props.len()).ok()?);
-        for &(key, next, val) in &spilled_props {
-            buf.push(key);
-            write_varint_u32(&mut buf, next.map_or(0, |id| id + 1));
-            match val {
-                SpilledValKey::Int(v) => {
-                    buf.push(0);
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-                SpilledValKey::Source => buf.push(1),
-                SpilledValKey::Features(fi) => {
-                    buf.push(2);
-                    write_varint_u32(&mut buf, fi);
-                }
-                SpilledValKey::Doc(di) => {
-                    buf.push(3);
-                    write_varint_u32(&mut buf, di);
-                }
-                SpilledValKey::Node(n) => {
-                    buf.push(4);
-                    write_varint_u32(&mut buf, n);
-                }
-                SpilledValKey::SeenTags(bits) => {
-                    buf.push(5);
-                    buf.extend_from_slice(&bits.to_le_bytes());
-                }
-            }
-        }
-
-        // profiles (1..=profiles.len())
+        // profiles (1..=profiles.len()): the presence masks, then the rest
         write_varint_u32(&mut buf, u32::try_from(profiles.len()).ok()?);
         for p in &profiles {
-            write_varint_u64(&mut buf, p.prop_mask);
+            buf.extend_from_slice(&p.prop_mask.to_le_bytes());
+        }
+        for p in &profiles {
             let flags = u8::from(p.has_inline_source)
-                | (u8::from(p.jsdoc_idx.is_some()) << 1)
-                | (u8::from(p.spilled_head.is_some()) << 2)
                 | (u8::from(p.change_time != 0) << 3)
                 | (u8::from(p.side_effect_flags != 0) << 4);
             buf.push(flags);
-            if let Some(d) = p.jsdoc_idx {
-                write_varint_u32(&mut buf, d);
-            }
-            if let Some(h) = p.spilled_head {
-                write_varint_u32(&mut buf, h);
-            }
+            refs.write_list_ref(&mut buf, p.spilled_head);
             if p.change_time != 0 {
                 buf.extend_from_slice(&p.change_time.to_le_bytes());
             }
@@ -1797,11 +1901,12 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
     pub fn finish(self, encode_features: impl FnOnce(&[F]) -> Vec<u8>) -> Vec<u8> {
         let features_vec: Vec<F> = self.features.into_iter().collect();
         let features_bytes = encode_features(&features_vec);
+        let interned_bytes = RhinoStringPool::pack_unique(self.interned_strings.keys());
         let total_scripts_len: usize = self.scripts.iter().map(Vec::len).sum();
         let mut out = Vec::with_capacity(
             64 + self.tokens.len() * 2
                 + features_bytes.len()
-                + self.interned_bytes.len()
+                + interned_bytes.len()
                 + self.scripts.len() * 8
                 + total_scripts_len,
         );
@@ -1815,9 +1920,8 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
         out.extend_from_slice(&(features_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&features_bytes);
         // Global deduplicated interned string table.
-        out.extend_from_slice(&(self.interned_strings.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.interned_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.interned_bytes);
+        out.extend_from_slice(&(interned_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&interned_bytes);
         // Script table + concatenated script blobs.
         out.extend_from_slice(&(self.scripts.len() as u32).to_le_bytes());
         let mut offset = 0u32;
@@ -1834,29 +1938,286 @@ impl<F: super::OpaqueProp + Clone + Eq + std::hash::Hash> FastBundleBuilder<F> {
     }
 }
 
-struct LoadedProfile {
-    spilled_head: Option<Arc<PropListItem>>,
-    prop_mask: u64,
-    inline_source_id: u16,
-    change_time: i32,
-    side_effect_flags: u8,
+/// The property states of a script's nodes; a node refers to one by index (0: no properties).
+struct LoadedProfiles {
+    heads: Vec<Option<Arc<PropListItem>>>,
+    masks: Vec<u64>,
+    sources: Vec<u16>,
+    /// The profiles with a change time or side effect flags.
+    marks: Vec<(u16, i32, u8)>,
+}
+impl LoadedProfiles {
+    /// Sets the change time and side effect flags of the nodes whose profile has them.
+    fn mark(&self, ast: &mut Ast, rows: Rows<'_>, map: PreparsedIdMap) {
+        if self.marks.is_empty() {
+            return;
+        }
+        for (i, &profile) in rows.profiles.iter().enumerate() {
+            let profile = u16::from_le_bytes(profile);
+            if let Some(&(_, change_time, flags)) = self.marks.iter().find(|m| m.0 == profile) {
+                let slot = map.node_at(i).arena_index();
+                if change_time != 0 {
+                    ast.set_inline_change_time(slot, change_time);
+                }
+                if flags != 0 {
+                    ast.set_inline_side_effect_flags(slot, flags);
+                }
+            }
+        }
+    }
 }
 
 enum FastOtherKind {
-    Plain,
     Number(f64),
     BigInt(Arc<BigInt>),
     String(u32),
     Template { raw: u32, cooked: Option<u32> },
 }
 
+/// The columns of a script's nodes, with one fixed-width entry per node in each but the last.
+///
+/// Rust-only (performance divergence): separate columns, like the arena's, so that each arena
+/// column is filled by one loop over exact-length slices, without a branch or a bounds check per
+/// field.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    /// Parent, first child, next and previous sibling, as local ids (0: none).
+    links: &'a [[u8; 8]],
+    /// Position and length.
+    cold: &'a [[u8; 8]],
+    profiles: &'a [[u8; 2]],
+    /// The bundle's interned string (1-based); 0 for a node with no string and for the nodes
+    /// listed in the script's other kinds.
+    strings: &'a [[u8; 2]],
+    tokens: &'a [u8],
+    /// The nodes whose profile has a property list, with the profile.
+    listed: &'a [[u8; 4]],
+}
+impl<'a> Rows<'a> {
+    fn read(r: &mut BinReader<'a>, nodes: usize) -> Self {
+        let rows = Self {
+            links: r.slice(nodes * 8).as_chunks().0,
+            cold: r.slice(nodes * 8).as_chunks().0,
+            profiles: r.slice(nodes * 2).as_chunks().0,
+            strings: r.slice(nodes * 2).as_chunks().0,
+            tokens: r.slice(nodes),
+            listed: &[],
+        };
+        let listed = r.u32() as usize;
+        Self {
+            listed: r.slice(listed * 4).as_chunks().0,
+            ..rows
+        }
+    }
+    /// The two parts of the columns read by `append_nodes`, split before node `at`.
+    fn split_at(self, at: usize) -> (Self, Self) {
+        let at = at.min(self.links.len());
+        let part = |range: std::ops::Range<usize>| Self {
+            links: &self.links[range.clone()],
+            cold: &self.cold[range.clone()],
+            profiles: &self.profiles[range.clone()],
+            strings: &self.strings[range.clone()],
+            tokens: &self.tokens[range],
+            listed: &[],
+        };
+        (part(0..at), part(at..self.links.len()))
+    }
+}
+
+/// Reads what `SnapshotRefs` writes: the property lists of one script.
+struct PropsReader<'a, F> {
+    bundle: &'a FastBundle<F>,
+    source: &'a Arc<dyn StaticSourceFile>,
+    source_name: Arc<str>,
+    bound: Option<&'a Arc<JSTypeExpression>>,
+    map: PreparsedIdMap,
+    local_strings: &'a [JsString],
+    // The values with several references.
+    expressions: Vec<Arc<JSTypeExpression>>,
+    docs: Vec<Arc<JSDocInfo>>,
+    lists: Vec<Arc<PropListItem>>,
+}
+impl<F: super::OpaqueProp + Clone> PropsReader<'_, F> {
+    fn read_shared(&mut self, r: &mut BinReader<'_>) {
+        for _ in 0..r.varint_u32() {
+            let expression = self.new_expression(r.varint_u32());
+            self.expressions.push(expression);
+        }
+        for _ in 0..r.varint_u32() {
+            let doc = self.doc(r);
+            self.docs.push(doc);
+        }
+        for _ in 0..r.varint_u32() {
+            let list = self.list(r);
+            self.lists.push(list);
+        }
+    }
+
+    #[inline]
+    fn string(&self, r: &mut BinReader<'_>) -> JsString {
+        self.bundle.get_string(self.local_strings, r.varint_u32())
+    }
+
+    #[inline]
+    fn new_expression(&self, local_root: u32) -> Arc<JSTypeExpression> {
+        let local_root = NodeId(NonZeroU32::new(local_root).expect("expr root"));
+        Arc::new(JSTypeExpression::with_shared_source(
+            self.map.map(local_root),
+            Arc::clone(&self.source_name),
+        ))
+    }
+
+    #[inline]
+    fn expression(&self, r: &mut BinReader<'_>) -> Option<Arc<JSTypeExpression>> {
+        let e = r.varint_u32();
+        if e & 1 == 0 {
+            return (e != 0).then(|| self.new_expression(e >> 1));
+        }
+        Some(Arc::clone(match (e >> 1).checked_sub(1) {
+            Some(i) => &self.expressions[i as usize],
+            None => self.bound.expect("parsed template bound"),
+        }))
+    }
+
+    fn doc(&self, r: &mut BinReader<'_>) -> Arc<JSDocInfo> {
+        let bits = r.u64();
+        let keys = r.u64();
+        let count = r.varint_u32();
+        // Rust-only (performance divergence): straight into the document's own storage.
+        let values = (0..count).map(|_| self.doc_value(r));
+        Arc::new(JSDocInfo::from_snapshot_properties(bits, keys, values))
+    }
+
+    fn doc_value(&self, r: &mut BinReader<'_>) -> PropertyValue {
+        match r.u8() {
+            0 => PropertyValue::Null,
+            1 => PropertyValue::Visibility(visibility_from_u8(r.u8())),
+            2 => PropertyValue::TypeExpr(self.expression(r)),
+            3 => {
+                let len = r.varint_u32() as usize;
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.extend(self.expression(r));
+                }
+                PropertyValue::TypeList(v)
+            }
+            4 => {
+                let len = r.varint_u32() as usize;
+                let mut m = IndexMap::with_capacity_and_hasher(len, Default::default());
+                for _ in 0..len {
+                    let k = self.string(r);
+                    let e = self.expression(r);
+                    m.insert(k, e);
+                }
+                PropertyValue::TypeMap(m)
+            }
+            5 => {
+                let len = r.varint_u32() as usize;
+                let mut m = IndexMap::with_capacity_and_hasher(len, Default::default());
+                for _ in 0..len {
+                    let k = self.string(r);
+                    let n = NodeId(NonZeroU32::new(r.varint_u32()).expect("node id"));
+                    m.insert(k, self.map.map(n));
+                }
+                PropertyValue::NodeMap(m)
+            }
+            6 => PropertyValue::Int(r.i32()),
+            7 => PropertyValue::IdGenerator(id_generator_from_u8(r.u8())),
+            8 => PropertyValue::Str(self.string(r)),
+            9 => {
+                let len = r.varint_u32() as usize;
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(self.string(r));
+                }
+                PropertyValue::StrList(v)
+            }
+            10 => {
+                let len = r.varint_u32() as usize;
+                let mut m = IndexMap::with_capacity_and_hasher(len, Default::default());
+                for _ in 0..len {
+                    let k = self.string(r);
+                    let s = self.string(r);
+                    m.insert(k, s);
+                }
+                PropertyValue::StrMap(m)
+            }
+            11 => {
+                let len = r.varint_u32() as usize;
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let klen = r.varint_u32() as usize;
+                    let mut set = crate::fast_hash::IndexSet::with_capacity_and_hasher(
+                        klen,
+                        Default::default(),
+                    );
+                    for _ in 0..klen {
+                        set.insert(self.string(r));
+                    }
+                    let desc = self.string(r);
+                    v.push((set, desc));
+                }
+                PropertyValue::Suppressions(v)
+            }
+            12 => {
+                let len = r.varint_u32() as usize;
+                let mut set =
+                    crate::fast_hash::IndexSet::with_capacity_and_hasher(len, Default::default());
+                for _ in 0..len {
+                    set.insert(self.string(r));
+                }
+                PropertyValue::StrSet(set)
+            }
+            13 => PropertyValue::ClosureUnawareMode(closure_unaware_from_u8(r.u8())),
+            tag => panic!("invalid JSDoc value tag {tag}"),
+        }
+    }
+
+    #[inline]
+    fn list_ref(&self, r: &mut BinReader<'_>) -> Option<Arc<PropListItem>> {
+        match r.varint_u32() {
+            0 => None,
+            1 => Some(self.list(r)),
+            id => Some(Arc::clone(&self.lists[id as usize - 2])),
+        }
+    }
+
+    /// Recursive in the length of the list, at most one entry per property.
+    fn list(&self, r: &mut BinReader<'_>) -> Arc<PropListItem> {
+        let prop_type = r.u8();
+        let value = match r.u8() {
+            0 => PropValue::Int(r.i32()),
+            1 => PropValue::Object(ObjectProp::StaticSourceFile(Arc::clone(self.source))),
+            2 => PropValue::Object(self.bundle.features[r.varint_u32() as usize].1.clone()),
+            3 => PropValue::Object(ObjectProp::JSDocInfo(Arc::clone(
+                &self.docs[r.varint_u32() as usize],
+            ))),
+            4 => {
+                let n = NodeId(NonZeroU32::new(r.varint_u32()).expect("prop node"));
+                PropValue::Object(ObjectProp::Node(self.map.map(n)))
+            }
+            5 => PropValue::Object(ObjectProp::SeenTags(SeenTags::new(r.u64()))),
+            6 => PropValue::Object(ObjectProp::JSDocInfo(self.doc(r))),
+            tag => panic!("invalid list value tag {tag}"),
+        };
+        Arc::new(PropListItem {
+            prop_type,
+            value,
+            next: self.list_ref(r),
+        })
+    }
+}
+
 /// Runtime view of the merged bundled externs blob. Constructed once per process in a `OnceLock`:
 /// decodes the token/feature tables and batch-interns the deduplicated string table once.
 pub struct FastBundle<F> {
-    tokens: Vec<crate::token::Token>,
+    /// By the bundle's token number; the unused numbers never occur.
+    tokens: [crate::token::Token; 256],
     features: Vec<(F, ObjectProp)>,
-    interned: Vec<JsString>,
-    interned_static: Vec<Option<&'static JsString>>,
+    /// The interned strings, 1-based (the first entry stands for no string).
+    interned: Vec<Option<&'static JsString>>,
+    /// The interned strings when the pool keeps reference-counted ones (then `interned` has none).
+    refcounted: Vec<JsString>,
     script_table: Vec<(u32, u32)>,
     scripts_bytes: &'static [u8],
     /// Rust-only (performance divergence): sum of node counts across all scripts in the bundle,
@@ -1869,9 +2230,9 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         let mut r = BinReader::new(bytes);
         assert_eq!(r.slice(8), FAST_BUNDLE_MAGIC, "invalid fast extern bundle");
         let token_count = r.u32() as usize;
-        let mut tokens = Vec::with_capacity(token_count);
-        for _ in 0..token_count {
-            tokens.push(ALL_TOKENS[usize::from(r.u16())]);
+        let mut tokens = [crate::token::Token::EMPTY; 256];
+        for token in &mut tokens[..token_count] {
+            *token = ALL_TOKENS[usize::from(r.u16())];
         }
         let features_len = r.u32() as usize;
         let features_raw = decode_features(r.slice(features_len));
@@ -1882,11 +2243,8 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 (f, prop)
             })
             .collect();
-        let interned_count = r.u32() as usize;
         let interned_len = r.u32() as usize;
-        let interned_bytes = r.slice(interned_len);
-        let (interned, interned_static) =
-            RhinoStringPool::intern_unique_from_packed(interned_bytes, interned_count);
+        let (interned, refcounted) = RhinoStringPool::intern_unique_packed(r.slice(interned_len));
         let script_count = r.u32() as usize;
         let mut script_table = Vec::with_capacity(script_count);
         for _ in 0..script_count {
@@ -1906,7 +2264,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             tokens,
             features,
             interned,
-            interned_static,
+            refcounted,
             script_table,
             scripts_bytes,
             total_nodes,
@@ -1915,24 +2273,28 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
 
     #[inline]
     pub fn interned_string(&self, id: u32) -> &JsString {
-        &self.interned[id as usize]
+        match self.interned[id as usize + 1] {
+            Some(s) => s,
+            None => &self.refcounted[id as usize],
+        }
     }
 
     #[inline]
     fn get_string(&self, local_strings: &[JsString], str_ref: u32) -> JsString {
         if str_ref & LOCAL_STRING_BIT == 0 {
-            self.interned[str_ref as usize].clone()
+            self.interned_string(str_ref).clone()
         } else {
             local_strings[(str_ref & !LOCAL_STRING_BIT) as usize].clone()
         }
     }
 
-    fn read_other_kinds(r: &mut BinReader<'_>) -> Vec<FastOtherKind> {
+    /// The kinds that are neither plain nor a string of `Rows::strings`, with their nodes.
+    fn read_other_kinds(r: &mut BinReader<'_>) -> Vec<(u32, FastOtherKind)> {
         let count = r.varint_u32() as usize;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
+            let row = r.varint_u32();
             let kind = match r.u8() {
-                0 => FastOtherKind::Plain,
                 1 => FastOtherKind::Number(r.f64()),
                 2 => {
                     let len = r.varint_u32() as usize;
@@ -1950,7 +2312,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 }
                 tag => panic!("invalid fast extern kind tag {tag}"),
             };
-            out.push(kind);
+            out.push((row, kind));
         }
         out
     }
@@ -2003,176 +2365,34 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
         source_id: Option<u16>,
         map: PreparsedIdMap,
         local_strings: &[JsString],
-    ) -> (Vec<LoadedProfile>, bool, bool) {
-        let expr_count = r.varint_u32() as usize;
-        let mut expressions = Vec::with_capacity(expr_count);
-        if expr_count > 0 {
-            let source_name: Arc<str> = source.get_name().into();
-            for _ in 0..expr_count {
-                let local_root = NodeId(NonZeroU32::new(r.varint_u32()).expect("expr root"));
-                expressions.push(Arc::new(JSTypeExpression::with_shared_source(
-                    map.map(local_root),
-                    Arc::clone(&source_name),
-                )));
-            }
-        }
-        let bound = ast.implicit_template_bound.as_ref();
-        let get_expr = |id: u32| -> Arc<JSTypeExpression> {
-            match id.checked_sub(1) {
-                Some(i) => Arc::clone(&expressions[i as usize]),
-                None => Arc::clone(bound.expect("parsed template bound")),
-            }
+    ) -> LoadedProfiles {
+        let mut props = PropsReader {
+            bundle: self,
+            source,
+            source_name: source.get_name().into(),
+            bound: ast.implicit_template_bound.as_ref(),
+            map,
+            local_strings,
+            expressions: Vec::new(),
+            docs: Vec::new(),
+            lists: Vec::new(),
         };
+        props.read_shared(r);
 
-        let docs_count = r.varint_u32() as usize;
-        let mut docs: Vec<Arc<JSDocInfo>> = Vec::with_capacity(docs_count);
-        for _ in 0..docs_count {
-            let bits = r.varint_u64();
-            let keys = r.varint_u64();
-            let val_count = r.varint_u32() as usize;
-            let read_val = |r: &mut BinReader<'_>| -> PropertyValue {
-                match r.u8() {
-                    0 => PropertyValue::Null,
-                    1 => PropertyValue::Visibility(visibility_from_u8(r.u8())),
-                    2 => {
-                        let e = r.varint_u32();
-                        PropertyValue::TypeExpr(e.checked_sub(1).map(&get_expr))
-                    }
-                    3 => {
-                        let len = r.varint_u32() as usize;
-                        let mut v = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            v.push(get_expr(r.varint_u32()));
-                        }
-                        PropertyValue::TypeList(v)
-                    }
-                    4 => {
-                        let len = r.varint_u32() as usize;
-                        let mut m = IndexMap::with_capacity_and_hasher(len, Default::default());
-                        for _ in 0..len {
-                            let k = self.get_string(local_strings, r.varint_u32());
-                            let e = r.varint_u32().checked_sub(1).map(&get_expr);
-                            m.insert(k, e);
-                        }
-                        PropertyValue::TypeMap(m)
-                    }
-                    5 => {
-                        let len = r.varint_u32() as usize;
-                        let mut m = IndexMap::with_capacity_and_hasher(len, Default::default());
-                        for _ in 0..len {
-                            let k = self.get_string(local_strings, r.varint_u32());
-                            let n = NodeId(NonZeroU32::new(r.varint_u32()).expect("node id"));
-                            m.insert(k, map.map(n));
-                        }
-                        PropertyValue::NodeMap(m)
-                    }
-                    6 => PropertyValue::Int(r.i32()),
-                    7 => PropertyValue::IdGenerator(id_generator_from_u8(r.u8())),
-                    8 => PropertyValue::Str(self.get_string(local_strings, r.varint_u32())),
-                    9 => {
-                        let len = r.varint_u32() as usize;
-                        let mut v = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            v.push(self.get_string(local_strings, r.varint_u32()));
-                        }
-                        PropertyValue::StrList(v)
-                    }
-                    10 => {
-                        let len = r.varint_u32() as usize;
-                        let mut m = IndexMap::with_capacity_and_hasher(len, Default::default());
-                        for _ in 0..len {
-                            let k = self.get_string(local_strings, r.varint_u32());
-                            let s = self.get_string(local_strings, r.varint_u32());
-                            m.insert(k, s);
-                        }
-                        PropertyValue::StrMap(m)
-                    }
-                    11 => {
-                        let len = r.varint_u32() as usize;
-                        let mut v = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            let klen = r.varint_u32() as usize;
-                            let mut set = crate::fast_hash::IndexSet::with_capacity_and_hasher(
-                                klen,
-                                Default::default(),
-                            );
-                            for _ in 0..klen {
-                                set.insert(self.get_string(local_strings, r.varint_u32()));
-                            }
-                            let desc = self.get_string(local_strings, r.varint_u32());
-                            v.push((set, desc));
-                        }
-                        PropertyValue::Suppressions(v)
-                    }
-                    12 => {
-                        let len = r.varint_u32() as usize;
-                        let mut set = crate::fast_hash::IndexSet::with_capacity_and_hasher(
-                            len,
-                            Default::default(),
-                        );
-                        for _ in 0..len {
-                            set.insert(self.get_string(local_strings, r.varint_u32()));
-                        }
-                        PropertyValue::StrSet(set)
-                    }
-                    13 => PropertyValue::ClosureUnawareMode(closure_unaware_from_u8(r.u8())),
-                    tag => panic!("invalid fast extern doc value tag {tag}"),
-                }
-            };
-            let info = match val_count {
-                0 => JSDocInfo::from_snapshot_properties(bits, keys, std::iter::empty()),
-                1 => {
-                    let v = read_val(r);
-                    JSDocInfo::from_snapshot_properties(bits, keys, std::iter::once(v))
-                }
-                n => {
-                    // Rust-only (performance divergence): stream directly via `ExactSizeIterator`
-                    // without allocating a temporary `Vec<PropertyValue>` per multi-property JSDoc.
-                    JSDocInfo::from_snapshot_properties(bits, keys, (0..n).map(|_| read_val(r)))
-                }
-            };
-            docs.push(Arc::new(info));
-        }
-
-        let spilled_count = r.varint_u32() as usize;
-        let mut spilled_props: Vec<Arc<PropListItem>> = Vec::with_capacity(spilled_count);
-        for _ in 0..spilled_count {
-            let prop_type = r.u8();
-            let next = r
-                .varint_u32()
-                .checked_sub(1)
-                .map(|id| Arc::clone(&spilled_props[id as usize]));
-            let value = match r.u8() {
-                0 => PropValue::Int(r.i32()),
-                1 => PropValue::Object(ObjectProp::StaticSourceFile(Arc::clone(source))),
-                2 => PropValue::Object(self.features[r.varint_u32() as usize].1.clone()),
-                3 => PropValue::Object(ObjectProp::JSDocInfo(Arc::clone(
-                    &docs[r.varint_u32() as usize],
-                ))),
-                4 => {
-                    let n = NodeId(NonZeroU32::new(r.varint_u32()).expect("prop node"));
-                    PropValue::Object(ObjectProp::Node(map.map(n)))
-                }
-                5 => PropValue::Object(ObjectProp::SeenTags(SeenTags::new(r.u64()))),
-                tag => panic!("invalid spilled prop value tag {tag}"),
-            };
-            spilled_props.push(Arc::new(PropListItem {
-                prop_type,
-                value,
-                next,
-            }));
-        }
-
-        let sf_id_val = source_id.unwrap_or(0);
         let profile_count = r.varint_u32() as usize;
-        let mut profiles = Vec::with_capacity(profile_count + 1);
-        profiles.push(LoadedProfile {
-            spilled_head: None,
-            prop_mask: 0,
-            inline_source_id: 0,
-            change_time: 0,
-            side_effect_flags: 0,
-        });
+        let (masks, _) = r.slice(profile_count * 8).as_chunks::<8>();
+        let mut profiles = LoadedProfiles {
+            heads: Vec::with_capacity(profile_count + 1),
+            masks: Vec::with_capacity(profile_count + 1),
+            sources: Vec::with_capacity(profile_count + 1),
+            marks: Vec::new(),
+        };
+        profiles.heads.push(None);
+        profiles.masks.push(0);
+        profiles.sources.push(0);
+        profiles
+            .masks
+            .extend(masks.iter().map(|&mask| u64::from_le_bytes(mask)));
         let spilled_source_tail = source_id.is_none().then(|| {
             PropListItem::object(
                 Prop::SOURCE_FILE as u8,
@@ -2180,47 +2400,142 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                 None,
             )
         });
-        let mut has_any_ct = false;
-        let mut has_any_se = false;
-        for _ in 0..profile_count {
-            let mut prop_mask = r.varint_u64();
+        for id in 1..=profile_count {
             let flags = r.u8();
-            let mut inline_source_id = if flags & 1 != 0 { sf_id_val } else { 0 };
-            if flags & 2 != 0 {
-                // The bundle stores this index as well as the property list.
-                // Keep reading and validating it for the same bundle format.
-                let _ = &docs[r.varint_u32() as usize];
+            let mut spilled_head = props.list_ref(r);
+            if flags & (8 | 16) != 0 {
+                let change_time = if flags & 8 != 0 { r.i32() } else { 0 };
+                let side_effect_flags = if flags & 16 != 0 { r.u8() } else { 0 };
+                profiles
+                    .marks
+                    .push((id as u16, change_time, side_effect_flags));
             }
-            let mut spilled_head =
-                (flags & 4 != 0).then(|| Arc::clone(&spilled_props[r.varint_u32() as usize]));
-            let change_time = if flags & 8 != 0 {
-                has_any_ct = true;
-                r.i32()
-            } else {
-                0
-            };
-            let side_effect_flags = if flags & 16 != 0 {
-                has_any_se = true;
-                r.u8()
-            } else {
-                0
-            };
-            if flags & 1 != 0 && source_id.is_none() {
-                inline_source_id = 0;
-                let tail = Arc::clone(spilled_source_tail.as_ref().unwrap());
-                spilled_head = Some(Ast::chain_prop_tail(spilled_head.as_ref(), tail));
-                prop_mask |= super::PROP_MASK_SPILLED_INLINE;
+            let mut inline_source_id = 0;
+            if flags & 1 != 0 {
+                match (source_id, &spilled_source_tail) {
+                    (Some(source_id), _) => inline_source_id = source_id,
+                    (None, tail) => {
+                        let tail = Arc::clone(tail.as_ref().unwrap());
+                        spilled_head = Some(Ast::chain_prop_tail(spilled_head.as_ref(), tail));
+                        profiles.masks[id] |= super::PROP_MASK_SPILLED_INLINE;
+                    }
+                }
             }
-            profiles.push(LoadedProfile {
-                spilled_head,
-                prop_mask,
-                inline_source_id,
-                change_time,
-                side_effect_flags,
-            });
+            profiles.heads.push(spilled_head);
+            profiles.sources.push(inline_source_id);
         }
         assert!(r.is_empty(), "trailing bytes in fast extern script");
-        (profiles, has_any_ct, has_any_se)
+        profiles
+    }
+
+    /// Appends the nodes of `rows` to the arena's links, strings and positions, each local id
+    /// mapped by `link`.
+    #[inline]
+    fn append_nodes(
+        &self,
+        ast: &mut Ast,
+        rows: Rows<'_>,
+        link: impl Fn(u16) -> Option<NodeId> + Copy,
+    ) {
+        let plain = NodeLinks::pack_kind(NodeKindTag::Node);
+        let string = NodeLinks::pack_kind(NodeKindTag::String);
+        ast.links
+            .extend(rows.links.iter().zip(rows.tokens).zip(rows.strings).map(
+                |((links, &token), &s)| {
+                    let at = |i: usize| link(u16::from_le_bytes([links[i], links[i + 1]]));
+                    NodeLinks {
+                        token: self.tokens[usize::from(token)],
+                        subtree_tokens: Default::default(),
+                        subtree_size_and_kind: if s == [0, 0] { plain } else { string },
+                        parent: at(0),
+                        first: at(2),
+                        next: at(4),
+                        previous: at(6),
+                    }
+                },
+            ));
+        ast.strings.extend(
+            rows.strings
+                .iter()
+                .map(|&s| self.interned[usize::from(u16::from_le_bytes(s))]),
+        );
+        ast.cold.extend(rows.cold.iter().map(|cold| {
+            let [a, b, c, d, e, f, g, h] = *cold;
+            NodeCold {
+                lineno_charno: i32::from_le_bytes([a, b, c, d]),
+                length: i32::from_le_bytes([e, f, g, h]),
+                original_name: None,
+            }
+        }));
+    }
+
+    /// Completes the nodes `append_nodes` made: the kinds listed apart, and every string when
+    /// the string pool's entries are reference counted.
+    fn set_other_kinds(
+        &self,
+        ast: &mut Ast,
+        rows: Rows<'_>,
+        other_kinds: Vec<(u32, FastOtherKind)>,
+        local_strings: &[JsString],
+        map: PreparsedIdMap,
+    ) {
+        let owned = |ast: &mut Ast, n: NodeId, s: JsString| {
+            ast.has_owned_strings = true;
+            ast.other_kinds
+                .insert(n, OtherNodeKind::OwnedString(Box::new(s)));
+            NodeLinks::pack_kind(NodeKindTag::OwnedString)
+        };
+        if !self.refcounted.is_empty() {
+            for (i, &s) in rows.strings.iter().enumerate() {
+                if let Some(id) = u16::from_le_bytes(s).checked_sub(1) {
+                    let n = map.node_at(i);
+                    let kind = owned(ast, n, self.interned_string(u32::from(id)).clone());
+                    ast.links[n.arena_index()].subtree_size_and_kind = kind;
+                }
+            }
+        }
+        ast.other_kinds.reserve(other_kinds.len());
+        for (row, kind) in other_kinds {
+            let n = map.node_at(row as usize);
+            let slot = n.arena_index();
+            let kind = match kind {
+                FastOtherKind::Number(number) => match try_inline_number(number) {
+                    Some(small) if ast.links[slot].first.is_none() => {
+                        NodeLinks::pack_inline_number(small)
+                    }
+                    _ => {
+                        ast.other_kinds.insert(n, OtherNodeKind::Number(number));
+                        NodeLinks::pack_kind(NodeKindTag::Number)
+                    }
+                },
+                FastOtherKind::BigInt(bigint) => {
+                    ast.other_kinds.insert(n, OtherNodeKind::BigInt(bigint));
+                    NodeLinks::pack_kind(NodeKindTag::BigInt)
+                }
+                FastOtherKind::String(str_ref) => {
+                    let interned = (str_ref & LOCAL_STRING_BIT == 0)
+                        .then(|| self.interned[str_ref as usize + 1])
+                        .flatten();
+                    if interned.is_some() {
+                        ast.strings[slot] = interned;
+                        NodeLinks::pack_kind(NodeKindTag::String)
+                    } else {
+                        owned(ast, n, self.get_string(local_strings, str_ref))
+                    }
+                }
+                FastOtherKind::Template { raw, cooked } => {
+                    ast.other_kinds.insert(
+                        n,
+                        OtherNodeKind::TemplateLiteralSubstring(Box::new(TemplateLiteralStrings {
+                            raw: self.get_string(local_strings, raw),
+                            cooked: cooked.map(|c| self.get_string(local_strings, c)),
+                        })),
+                    );
+                    NodeLinks::pack_kind(NodeKindTag::TemplateLiteralSubstring)
+                }
+            };
+            ast.links[slot].subtree_size_and_kind = kind;
+        }
     }
 
     pub fn append_script(
@@ -2246,10 +2561,7 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             jsdoc_bits: r.u64(),
         };
         let node_count = r.u32() as usize;
-        let rows_bytes = r.slice(node_count * FAST_ROW_BYTES);
-        let (rows, remainder) = rows_bytes.as_chunks::<FAST_ROW_BYTES>();
-        debug_assert!(remainder.is_empty());
-
+        let rows = Rows::read(&mut r, node_count);
         let other_kinds = Self::read_other_kinds(&mut r);
         let original_names = Self::read_original_names(&mut r);
         let local_strings = Self::read_local_strings(&mut r);
@@ -2267,135 +2579,12 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
             ast.source_files.reserve(need);
         }
         let base = ast.node_count();
-        let needs_bound_insert = bound_first_use.is_some() && ast.implicit_template_bound.is_none();
-
-        if !needs_bound_insert {
-            // Fast bulk path (127 of 128 scripts): constant link shift, zero serde, zero
-            // split_inline_from_list, zero note_jsdoc.
-            base.checked_add(u32::try_from(node_count).unwrap())
-                .expect("Node arena capacity exceeded");
-            let map = PreparsedIdMap {
-                base,
-                bound_at: None,
-            };
-            let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let (profiles, has_any_ct, has_any_se) =
-                self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
-
-            if !other_kinds.is_empty() {
-                ast.other_kinds.reserve(other_kinds.len());
-            }
-            ast.links.reserve(node_count);
-            ast.strings.reserve(node_count);
-            ast.cold.reserve(node_count);
-            ast.props.reserve(node_count);
-            ast.prop_masks.reserve(node_count);
-            ast.source_files.reserve(node_count);
-
-            let mut other_iter = other_kinds.into_iter();
-            let word = |row: &[u8; FAST_ROW_BYTES], at| u16::from_le_bytes([row[at], row[at + 1]]);
-            let link = |local: u16| {
-                let shifted = u32::from(local)
-                    .checked_add(base)
-                    .expect("extern node index");
-                NonZeroU32::new(if local != 0 { shifted } else { 0 }).map(NodeId)
-            };
-            for (i, row) in rows.iter().enumerate() {
-                let first_link = link(word(row, 2));
-                let kind_or_str = word(row, 18);
-                let (packed_kind, str_slot) = match kind_or_str {
-                    0 => (NodeLinks::pack_kind(NodeKindTag::Node), None),
-                    FAST_OTHER_KIND => {
-                        let dst = map.node_at(i);
-                        match other_iter.next().expect("fast extern other kind") {
-                            FastOtherKind::Plain => (NodeLinks::pack_kind(NodeKindTag::Node), None),
-                            FastOtherKind::Number(number) => {
-                                if first_link.is_none()
-                                    && let Some(small) = try_inline_number(number)
-                                {
-                                    (NodeLinks::pack_inline_number(small), None)
-                                } else {
-                                    ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
-                                    (NodeLinks::pack_kind(NodeKindTag::Number), None)
-                                }
-                            }
-                            FastOtherKind::BigInt(bigint) => {
-                                ast.other_kinds.insert(dst, OtherNodeKind::BigInt(bigint));
-                                (NodeLinks::pack_kind(NodeKindTag::BigInt), None)
-                            }
-                            FastOtherKind::String(str_ref) => {
-                                if str_ref & LOCAL_STRING_BIT == 0
-                                    && let Some(static_s) = self.interned_static[str_ref as usize]
-                                {
-                                    (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
-                                } else {
-                                    ast.has_owned_strings = true;
-                                    ast.other_kinds.insert(
-                                        dst,
-                                        OtherNodeKind::OwnedString(Box::new(
-                                            self.get_string(&local_strings, str_ref),
-                                        )),
-                                    );
-                                    (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
-                                }
-                            }
-                            FastOtherKind::Template { raw, cooked } => {
-                                ast.other_kinds.insert(
-                                    dst,
-                                    OtherNodeKind::TemplateLiteralSubstring(Box::new(
-                                        TemplateLiteralStrings {
-                                            raw: self.get_string(&local_strings, raw),
-                                            cooked: cooked
-                                                .map(|c| self.get_string(&local_strings, c)),
-                                        },
-                                    )),
-                                );
-                                (
-                                    NodeLinks::pack_kind(NodeKindTag::TemplateLiteralSubstring),
-                                    None,
-                                )
-                            }
-                        }
-                    }
-                    v => {
-                        let idx = usize::from(v - 1);
-                        if let Some(static_s) = self.interned_static[idx] {
-                            (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
-                        } else {
-                            let dst = map.node_at(i);
-                            ast.has_owned_strings = true;
-                            ast.other_kinds.insert(
-                                dst,
-                                OtherNodeKind::OwnedString(Box::new(self.interned[idx].clone())),
-                            );
-                            (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
-                        }
-                    }
-                };
-                ast.links.push(NodeLinks {
-                    subtree_tokens: Default::default(),
-                    subtree_size_and_kind: packed_kind,
-                    token: self.tokens[usize::from(row[20])],
-                    parent: link(word(row, 0)),
-                    first: first_link,
-                    next: link(word(row, 4)),
-                    previous: link(word(row, 6)),
-                });
-                ast.strings.push(str_slot);
-                let profile = &profiles[usize::from(word(row, 16))];
-                ast.props.push(profile.spilled_head.clone());
-            }
-            // Rust-only (performance divergence): fill these independent columns with
-            // exact-length iterators so the inner loops need no per-row capacity checks.
-            ast.cold.extend(rows.iter().map(|row| NodeCold {
-                lineno_charno: i32::from_le_bytes([row[8], row[9], row[10], row[11]]),
-                length: i32::from_le_bytes([row[12], row[13], row[14], row[15]]),
-                original_name: None,
-            }));
-            let metadata = rows.iter().map(|row| &profiles[usize::from(word(row, 16))]);
-            ast.prop_masks.extend(metadata.clone().map(|p| p.prop_mask));
-            ast.source_files
-                .extend(metadata.map(|p| p.inline_source_id));
+        // `append_nodes` adds local ids to `base` without a check.
+        base.checked_add(u32::try_from(node_count).unwrap() + 1)
+            .expect("Node arena capacity exceeded");
+        let bound_at = bound_first_use.filter(|_| ast.implicit_template_bound.is_none());
+        let map = PreparsedIdMap { base, bound_at };
+        let set_original_names = |ast: &mut Ast| {
             for (i, str_ref) in original_names {
                 NodeId::store_original_name(
                     ast,
@@ -2403,178 +2592,84 @@ impl<F: super::OpaqueProp + Clone> FastBundle<F> {
                     Some(self.get_string(&local_strings, str_ref)),
                 );
             }
-            if has_any_ct || has_any_se {
-                for (i, row) in rows.iter().enumerate() {
-                    let p = &profiles[usize::from(word(row, 16))];
-                    if p.change_time != 0 {
-                        ast.set_inline_change_time(map.node_at(i).arena_index(), p.change_time);
-                    }
-                    if p.side_effect_flags != 0 {
-                        ast.set_inline_side_effect_flags(
-                            map.node_at(i).arena_index(),
-                            p.side_effect_flags,
-                        );
-                    }
+        };
+        let Some(at) = bound_at else {
+            // 127 of 128 scripts: every link moves by the same distance.
+            let source_id = ast.alloc_source_file_id(Arc::clone(&source));
+            let profiles = self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
+
+            self.append_nodes(ast, rows, |local| {
+                let id = u32::from(local).wrapping_add(base);
+                NonZeroU32::new(if local != 0 { id } else { 0 }).map(NodeId)
+            });
+            let start = ast.props.len();
+            ast.props
+                .extend(std::iter::repeat_with(|| None).take(node_count));
+            if source_id.is_some() {
+                for &[a, b, c, d] in rows.listed {
+                    let profile = usize::from(u16::from_le_bytes([c, d]));
+                    ast.props[start + usize::from(u16::from_le_bytes([a, b]))] =
+                        profiles.heads[profile].clone();
+                }
+            } else {
+                // The source file is in the lists then, so any node can have one.
+                for (props, &profile) in ast.props[start..].iter_mut().zip(rows.profiles) {
+                    *props = profiles.heads[usize::from(u16::from_le_bytes(profile))].clone();
                 }
             }
+            let ids = rows
+                .profiles
+                .iter()
+                .map(|&profile| usize::from(u16::from_le_bytes(profile)));
+            ast.prop_masks
+                .extend(ids.clone().map(|id| profiles.masks[id]));
+            ast.source_files.extend(ids.map(|id| profiles.sources[id]));
+            self.set_other_kinds(ast, rows, other_kinds, &local_strings, map);
+            set_original_names(ast);
+            profiles.mark(ast, rows, map);
             if record_loaded_props {
                 ast.snapshot_watches.pending_loaded =
                     Some(Box::new(super::snapshot_watch::LoadedProps {
                         start: base,
-                        lists: profiles
+                        lists: profiles.heads.into_iter().zip(profiles.masks).collect(),
+                        index: rows
+                            .profiles
                             .iter()
-                            .map(|p| (p.spilled_head.clone(), p.prop_mask))
+                            .map(|&profile| u16::from_le_bytes(profile))
                             .collect(),
-                        index: rows.iter().map(|row| word(row, 16)).collect(),
                         source_name: source.get_name().to_owned(),
                     }));
             }
-            (map.map(local_root), script_feature)
-        } else {
-            // Bound-introducing script (1 of 128): insert nodes first so
-            // `ast.implicit_template_bound` exists before decoding JSDoc type expressions.
-            let at = bound_first_use.unwrap();
-            let map = PreparsedIdMap {
-                base,
-                bound_at: Some(at),
-            };
-            let extra = node_count + 1;
-            ast.links.reserve(extra);
-            ast.strings.reserve(extra);
-            ast.cold.reserve(extra);
-            ast.props.reserve(extra);
-            ast.prop_masks.reserve(extra);
-            ast.source_files.reserve(extra);
-            if !other_kinds.is_empty() {
-                ast.other_kinds.reserve(other_kinds.len());
-            }
-
-            let mut other_iter = other_kinds.into_iter();
-            let word = |row: &[u8; FAST_ROW_BYTES], at| u16::from_le_bytes([row[at], row[at + 1]]);
-            let link = |local: u16| NonZeroU32::new(u32::from(local)).map(|n| map.map(NodeId(n)));
-            for (i, row) in rows.iter().enumerate() {
-                if i as u32 == at {
-                    crate::js_type_expression::JSTypeExpression::implicit_template_bound(ast);
-                }
-                let dst = map.node_at(i);
-                let first_link = link(word(row, 2));
-                let kind_or_str = word(row, 18);
-                let (packed_kind, str_slot) = match kind_or_str {
-                    0 => (NodeLinks::pack_kind(NodeKindTag::Node), None),
-                    FAST_OTHER_KIND => match other_iter.next().expect("fast extern other kind") {
-                        FastOtherKind::Plain => (NodeLinks::pack_kind(NodeKindTag::Node), None),
-                        FastOtherKind::Number(number) => {
-                            if first_link.is_none()
-                                && let Some(small) = try_inline_number(number)
-                            {
-                                (NodeLinks::pack_inline_number(small), None)
-                            } else {
-                                ast.other_kinds.insert(dst, OtherNodeKind::Number(number));
-                                (NodeLinks::pack_kind(NodeKindTag::Number), None)
-                            }
-                        }
-                        FastOtherKind::BigInt(bigint) => {
-                            ast.other_kinds.insert(dst, OtherNodeKind::BigInt(bigint));
-                            (NodeLinks::pack_kind(NodeKindTag::BigInt), None)
-                        }
-                        FastOtherKind::String(str_ref) => {
-                            if str_ref & LOCAL_STRING_BIT == 0
-                                && let Some(static_s) = self.interned_static[str_ref as usize]
-                            {
-                                (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
-                            } else {
-                                ast.has_owned_strings = true;
-                                ast.other_kinds.insert(
-                                    dst,
-                                    OtherNodeKind::OwnedString(Box::new(
-                                        self.get_string(&local_strings, str_ref),
-                                    )),
-                                );
-                                (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
-                            }
-                        }
-                        FastOtherKind::Template { raw, cooked } => {
-                            ast.other_kinds.insert(
-                                dst,
-                                OtherNodeKind::TemplateLiteralSubstring(Box::new(
-                                    TemplateLiteralStrings {
-                                        raw: self.get_string(&local_strings, raw),
-                                        cooked: cooked.map(|c| self.get_string(&local_strings, c)),
-                                    },
-                                )),
-                            );
-                            (
-                                NodeLinks::pack_kind(NodeKindTag::TemplateLiteralSubstring),
-                                None,
-                            )
-                        }
-                    },
-                    v => {
-                        let idx = usize::from(v - 1);
-                        if let Some(static_s) = self.interned_static[idx] {
-                            (NodeLinks::pack_kind(NodeKindTag::String), Some(static_s))
-                        } else {
-                            ast.has_owned_strings = true;
-                            ast.other_kinds.insert(
-                                dst,
-                                OtherNodeKind::OwnedString(Box::new(self.interned[idx].clone())),
-                            );
-                            (NodeLinks::pack_kind(NodeKindTag::OwnedString), None)
-                        }
-                    }
-                };
-                ast.links.push(NodeLinks {
-                    subtree_tokens: Default::default(),
-                    subtree_size_and_kind: packed_kind,
-                    token: self.tokens[usize::from(row[20])],
-                    parent: link(word(row, 0)),
-                    first: first_link,
-                    next: link(word(row, 4)),
-                    previous: link(word(row, 6)),
-                });
-                ast.strings.push(str_slot);
-                ast.cold.push(NodeCold {
-                    lineno_charno: i32::from_le_bytes([row[8], row[9], row[10], row[11]]),
-                    length: i32::from_le_bytes([row[12], row[13], row[14], row[15]]),
-                    original_name: None,
-                });
-                ast.props.push(None);
-                ast.prop_masks.push(0);
-                ast.source_files.push(0);
-            }
-            if node_count as u32 == at {
+            return (map.map(local_root), script_feature);
+        };
+        // The script that introduces the implicit template bound (1 of 128): its nodes come
+        // first, because the bound's node lies among them and the JSDoc type expressions
+        // decoded with the properties refer to it.
+        let link = |local: u16| NonZeroU32::new(u32::from(local)).map(|n| map.map(NodeId(n)));
+        let (before, after) = rows.split_at(at as usize);
+        for (part, then_bound) in [(before, true), (after, false)] {
+            self.append_nodes(ast, part, link);
+            let nodes = ast.links.len();
+            ast.props.resize_with(nodes, || None);
+            ast.prop_masks.resize(nodes, 0);
+            ast.source_files.resize(nodes, 0);
+            if then_bound {
                 crate::js_type_expression::JSTypeExpression::implicit_template_bound(ast);
             }
-            for (i, str_ref) in original_names {
-                NodeId::store_original_name(
-                    ast,
-                    map.node_at(i as usize),
-                    Some(self.get_string(&local_strings, str_ref)),
-                );
-            }
-            let source_id = ast.alloc_source_file_id(Arc::clone(&source));
-            let (profiles, has_any_ct, has_any_se) =
-                self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
-            for (i, row) in rows.iter().enumerate() {
-                let profile_idx = usize::from(word(row, 16));
-                if profile_idx == 0 {
-                    continue;
-                }
-                let profile = &profiles[profile_idx];
-                let dst = map.node_at(i);
-                let slot = dst.arena_index();
-                ast.props[slot] = profile.spilled_head.clone();
-                ast.prop_masks[slot] = profile.prop_mask;
-                ast.source_files[slot] = profile.inline_source_id;
-                if has_any_ct && profile.change_time != 0 {
-                    ast.set_inline_change_time(slot, profile.change_time);
-                }
-                if has_any_se && profile.side_effect_flags != 0 {
-                    ast.set_inline_side_effect_flags(slot, profile.side_effect_flags);
-                }
-            }
-            (map.map(local_root), script_feature)
         }
+        self.set_other_kinds(ast, rows, other_kinds, &local_strings, map);
+        set_original_names(ast);
+        let source_id = ast.alloc_source_file_id(Arc::clone(&source));
+        let profiles = self.read_profiles(&mut r, ast, &source, source_id, map, &local_strings);
+        for (i, &profile) in rows.profiles.iter().enumerate() {
+            let profile = usize::from(u16::from_le_bytes(profile));
+            let slot = map.node_at(i).arena_index();
+            ast.props[slot] = profiles.heads[profile].clone();
+            ast.prop_masks[slot] = profiles.masks[profile];
+            ast.source_files[slot] = profiles.sources[profile];
+        }
+        profiles.mark(ast, rows, map);
+        (map.map(local_root), script_feature)
     }
 }
 
