@@ -1,0 +1,8 @@
+# Options of the C code of the global allocator (mimalloc, crates/cli/src/main.rs), which its crate
+# has no feature for. Rust-only (performance divergence, crates/DESIGN.md); a CFLAGS of the
+# environment replaces them, which costs only speed.
+# MI_SKIP_COLLECT_ON_EXIT: do not return the free memory page by page when the process ends.
+# MI_ENABLE_LARGE_PAGES=0: allocate the tables of 64 to 512 KiB one after the other instead of in a
+# 4 MiB block for each size, so that they share huge pages (the kernel zeroes each one touched).
+[env]
+CFLAGS = "-DMI_SKIP_COLLECT_ON_EXIT=1 -DMI_ENABLE_LARGE_PAGES=0"
