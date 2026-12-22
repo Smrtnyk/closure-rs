@@ -798,6 +798,68 @@ impl ScopeId {
             })
     }
 
+    /// Rust-only (performance divergence): how many of the first vars of this scope have a name
+    /// node for which `holds`, which is true for no var after one for which it is false.
+    pub(crate) fn count_first_vars(
+        self,
+        compiler: &AbstractCompiler,
+        holds: impl Fn(Option<NodeId>) -> bool,
+    ) -> usize {
+        let arena = ScopeArena::read(compiler);
+        let vars = &arena.scopes[self.index()].abstract_scope.vars;
+        let (mut from, mut to) = (0, vars.len());
+        while from < to {
+            let middle = from.midpoint(to);
+            let (_, var) = vars.get_index(middle).unwrap();
+            if holds(arena.vars[var.index()].name_node) {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
+        }
+        from
+    }
+
+    /// Rust-only (performance divergence): a new global scope for `root_node` with copies of the
+    /// first `count` vars of this global scope, as a new scan of the code that declares them makes
+    /// it (`SyntacticScopeCache::copy_handed_out_global`, `copy_first_scripts_of_parent`).
+    pub(crate) fn copy_as_rescanned(
+        self,
+        compiler: &mut AbstractCompiler,
+        root_node: NodeId,
+        count: usize,
+    ) -> Self {
+        let copy = Self::create_global_scope(compiler, root_node);
+        compiler.scope_mirror.scopes[copy.index()].name_bits =
+            compiler.scope_mirror.scopes[self.index()].name_bits;
+        let arena = ScopeArena::write(compiler);
+        let all = &arena.scopes[self.index()].abstract_scope.vars;
+        let mut vars = if count == all.len() {
+            all.clone()
+        } else {
+            crate::var_map::VarMap::from_ordered(
+                all.iter()
+                    .take(count)
+                    .map(|(name, var)| (name.clone(), *var))
+                    .collect(),
+            )
+        };
+        vars.for_each_value_mut(|var| {
+            let of = &arena.vars[var.index()];
+            let data = crate::abstract_var::AbstractVarData {
+                name: of.name.clone(),
+                name_node: of.name_node,
+                implicit_goog_namespace_strength: of.implicit_goog_namespace_strength,
+                input: of.input.clone(),
+                index: of.index,
+                scope: Some(copy),
+            };
+            *var = VarId::push(arena, data);
+        });
+        arena.scopes[copy.index()].abstract_scope.vars = vars;
+        copy
+    }
+
     /// Rust-only (performance divergence): marks whether the `SyntacticScopeCache` keeps this
     /// scope.
     pub(crate) fn set_kept(self, compiler: &mut AbstractCompiler, kept: bool) {

@@ -3195,6 +3195,16 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   (`escape_part`): the helpers that escape `sourcesContent` share a long text in memory (256 Ki code
   units or more, such as the only source of a bundle's input map) in parts of 128 Ki. An escape
   depends on the unit and its neighbours, which each part reads from the whole text.
+- `jscomp/syntactic_scope_cache.rs` (`copy_handed_out_global`, `copy_first_scripts_of_parent`),
+  `jscomp/scope.rs` (`copy_as_rescanned`): a global scope that Java scans again is copied, with new
+  scope and var objects, in two cases. A pass that asks for the global scope a second time gets a
+  copy of the kept one, if that is still what a scan makes (the rules of
+  `SyntacticScopeCache::reuse`; a pass that changed the scope has evicted it). The scope of the
+  externs root is made of the first vars of the scope of the externs and the code: a scan declares
+  the names script by script, the externs come first, and a later declaration of the same name
+  changes nothing. Only if no extern script changed since or declares a Closure namespace, and if
+  the scan of the externs is known to call no redeclaration handler. `CLOSURE_RS_GLOBAL_SCOPE_COPY=off`
+  scans instead; `CLOSURE_RS_SCOPE_CACHE=verify` compares each copy with a scan.
 - `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
   laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
   instrumented copy count its branches, and the blocks and functions that run together are put next
