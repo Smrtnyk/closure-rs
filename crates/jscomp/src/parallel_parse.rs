@@ -66,6 +66,11 @@ const THREAD_NAME: &str = "closure-preparse";
 static PARALLEL_ENABLED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_PARALLEL").as_deref() != Ok("off"));
 
+/// Rust-only (performance divergence): `CLOSURE_RS_PARALLEL=force` starts worker threads on a busy
+/// machine too, so that tests of the parallel paths do not depend on what else runs.
+static PARALLEL_FORCED: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("CLOSURE_RS_PARALLEL").as_deref() == Ok("force"));
+
 /// Rust-only (performance divergence): `CLOSURE_RS_PARALLEL_ANALYSIS` for the read-only analyses
 /// that passes run on worker threads before they do their work serially (`off`: never; `verify`:
 /// also do the work the analysis lets them skip, and check that it changes nothing).
@@ -996,7 +1001,9 @@ fn machine_is_busy(cpus: usize) -> bool {
 }
 
 fn machine_is_busy_excluding(cpus: usize, own_active: usize) -> bool {
-    runnable_threads().is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
+    !*PARALLEL_FORCED
+        && runnable_threads()
+            .is_some_and(|running| running.saturating_sub(1 + own_active) * 2 >= cpus)
 }
 
 // Rust-only (performance divergence): Linux reports the runnable count before
