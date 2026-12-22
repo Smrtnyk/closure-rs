@@ -2073,21 +2073,13 @@ impl FunctionReferenceCache {
                 if mode == ParallelAnalysisMode::Off {
                     return Self::precompute_parallel(compiler, root, PrecomputePlan::SitesOnly);
                 }
-                if mode == ParallelAnalysisMode::On
-                    && (root_chars < 1_000_000
-                        || crate::parallel_parse::parallel_thread_count(usize::MAX, 64, 8) < 2)
-                {
-                    return PrecomputeOutput::default();
-                }
+                // This analysis of the functions costs less than that of the traversal, which makes the
+                // scopes of each, so it is worth it on the compiler thread alone too.
+                let is_large = root_chars >= 1_000_000;
                 let _ = SyntacticScopeCache::take_changed_functions(compiler);
                 let mut levels = collect_all_functions_by_height(&compiler.ast, root, true, true);
                 let high_fns = levels.pop().unwrap_or_default();
                 let total_fns: usize = levels.iter().map(Vec::len).sum();
-                if mode == ParallelAnalysisMode::On
-                    && crate::parallel_parse::parallel_thread_count(total_fns, 64, 8) < 2
-                {
-                    return PrecomputeOutput::default();
-                }
                 type WorkItem = (
                     NodeId,
                     NodeId,
@@ -2132,7 +2124,17 @@ impl FunctionReferenceCache {
                     if work.is_empty() {
                         continue;
                     }
-                    let threads = crate::parallel_parse::parallel_thread_count(work.len(), 64, 8);
+                    let threads = if is_large {
+                        crate::parallel_parse::parallel_thread_count(work.len(), 64, 8)
+                    } else {
+                        crate::parallel_parse::parallel_thread_count_for_chars(
+                            work.len(),
+                            64,
+                            root_chars,
+                            250_000,
+                            8,
+                        )
+                    };
                     let ast = &compiler.ast;
                     let completed = &out.vrc_leaves;
                     let allow_delegating = is_nonleaf || *super::DELEGATING_SITES;
@@ -2207,7 +2209,9 @@ impl FunctionReferenceCache {
                         }
                     }
                 }
-                precompute_delegating_bodies_parallel(compiler, &high_fns, true);
+                if is_large {
+                    precompute_delegating_bodies_parallel(compiler, &high_fns, true);
+                }
                 out
             }
         }
