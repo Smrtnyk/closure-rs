@@ -1324,11 +1324,14 @@ impl CodeBuilder {
     pub fn append(&mut self, text: impl Into<closure_rhino::js_string::JsString>) -> &mut Self {
         let text = text.into();
         self.sb.extend_from_slice(text.as_units());
+        // Rust-only (performance divergence): counted in blocks, most of which have no line end;
+        // Java looks for each one from the last.
         let mut last_index = None;
-        for (i, c) in text.as_units().iter().enumerate() {
-            if *c == 10 {
-                self.line_count = self.line_count.wrapping_add(1);
-                last_index = Some(i);
+        for (block, units) in text.as_units().chunks(64).enumerate() {
+            let line_ends = units.iter().map(|&c| u8::from(c == 10)).sum::<u8>();
+            if line_ends != 0 {
+                self.line_count = self.line_count.wrapping_add(line_ends.into());
+                last_index = units.iter().rposition(|&c| c == 10).map(|i| block * 64 + i);
             }
         }
         if let Some(index) = last_index {
@@ -3540,7 +3543,8 @@ enum HeldCode {
 
 impl HeldCode {
     fn new(units: Vec<u16>) -> Self {
-        if units.iter().all(|&unit| unit <= 0xff) {
+        // Not `all`: without an early exit the units are looked at many at a time.
+        if units.iter().fold(0, |any, &unit| any | unit) <= 0xff {
             HeldCode::Narrow(units.iter().map(|&unit| unit as u8).collect())
         } else {
             HeldCode::Wide(JsString::from_units(units))

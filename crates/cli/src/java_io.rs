@@ -22,27 +22,19 @@ use std::io::{self, Write};
 pub fn encode(value: &JsString, charset: Charset, emit_bom: bool) -> Vec<u8> {
     encode_units(value.as_units(), charset, emit_bom)
 }
-/// Rust-only: `encode` of code units, with a fast path for ASCII in UTF-8 (performance divergence).
+/// `encode` of code units.
 fn encode_units(units: &[u16], charset: Charset, emit_bom: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(units.len());
     if charset == Charset::UTF_16 && emit_bom && !units.is_empty() {
         out.extend([0xfe, 0xff]);
     }
-    let mut units = units;
     if charset == Charset::UTF_8 {
-        let ascii = units.iter().position(|u| *u >= 0x80).unwrap_or(units.len());
-        out.extend(units[..ascii].iter().map(|u| *u as u8));
-        units = &units[ascii..];
+        encode_utf8(units, &mut out);
+        return out;
     }
     for c in char::decode_utf16(units.iter().copied()) {
         match charset {
-            Charset::UTF_8 => match c {
-                Ok(c) => {
-                    let mut bytes = [0; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut bytes).as_bytes());
-                }
-                Err(_) => out.push(b'?'),
-            },
+            Charset::UTF_8 => unreachable!("encoded above"),
             Charset::US_ASCII | Charset::ISO_8859_1 => {
                 let max = if charset == Charset::US_ASCII {
                     127
@@ -68,6 +60,38 @@ fn encode_units(units: &[u16], charset: Charset, emit_bom: bool) -> Vec<u8> {
         }
     }
     out
+}
+/// The number of ASCII characters at the start of `text`, UTF-16 or Latin-1. Rust-only (performance
+/// divergence): the code to write is nearly all ASCII, so it is searched many characters at a time.
+fn ascii_prefix_len<T: Copy + Into<u16>>(text: &[T]) -> usize {
+    let blocks = text
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .take_while(|block| block.iter().fold(0, |all, &c| all | c.into()) < 0x80)
+        .count();
+    let rest = &text[blocks * 32..];
+    let more = rest.iter().position(|&c| c.into() >= 0x80);
+    blocks * 32 + more.unwrap_or(rest.len())
+}
+/// `encode` in UTF-8, the runs of ASCII characters apart from the others. An ASCII character is no
+/// part of a surrogate pair.
+fn encode_utf8(mut units: &[u16], out: &mut Vec<u8>) {
+    while !units.is_empty() {
+        let (ascii, rest) = units.split_at(ascii_prefix_len(units));
+        out.extend(ascii.iter().map(|&u| u as u8));
+        let others = rest.iter().position(|&u| u < 0x80).unwrap_or(rest.len());
+        for c in char::decode_utf16(rest[..others].iter().copied()) {
+            match c {
+                Ok(c) => {
+                    let mut bytes = [0; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut bytes).as_bytes());
+                }
+                Err(_) => out.push(b'?'),
+            }
+        }
+        units = &rest[others..];
+    }
 }
 pub struct EncodedWriter<'a> {
     stream: Box<dyn Write + 'a>,
@@ -263,7 +287,7 @@ impl JavaAppendable for EncodedWriter<'_> {
                 self.stream.write_all(bytes)?;
             }
             Charset::UTF_8 => {
-                let ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(bytes.len());
+                let ascii = ascii_prefix_len(bytes);
                 if ascii > 0 {
                     self.stream.write_all(&bytes[..ascii])?;
                 }
@@ -271,12 +295,15 @@ impl JavaAppendable for EncodedWriter<'_> {
                     let mut buf = Vec::with_capacity(65_536);
                     for chunk in bytes[ascii..].chunks(32_768) {
                         buf.clear();
-                        for &b in chunk {
+                        let mut rest = chunk;
+                        while let Some(&b) = rest.first() {
                             if b < 0x80 {
-                                buf.push(b);
+                                let (ascii, others) = rest.split_at(ascii_prefix_len(rest));
+                                buf.extend_from_slice(ascii);
+                                rest = others;
                             } else {
-                                buf.push(0xc0 | (b >> 6));
-                                buf.push(0x80 | (b & 0x3f));
+                                buf.extend([0xc0 | (b >> 6), 0x80 | (b & 0x3f)]);
+                                rest = &rest[1..];
                             }
                         }
                         self.stream.write_all(&buf)?;
@@ -284,7 +311,7 @@ impl JavaAppendable for EncodedWriter<'_> {
                 }
             }
             Charset::US_ASCII => {
-                let ascii = bytes.iter().position(|&b| b >= 0x80).unwrap_or(bytes.len());
+                let ascii = ascii_prefix_len(bytes);
                 if ascii > 0 {
                     self.stream.write_all(&bytes[..ascii])?;
                 }
@@ -584,5 +611,68 @@ impl Write for PrintStream {
             state.trouble = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Java's encoder, a character at a time.
+    fn utf8_by_character(units: &[u16]) -> Vec<u8> {
+        char::decode_utf16(units.iter().copied())
+            .flat_map(|c| c.map_or("?".to_owned(), String::from).into_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn utf8_of_runs_is_that_of_the_characters() {
+        let pieces: [&[u16]; 7] = [
+            &[b'a' as u16; 70],
+            &[b'b' as u16],
+            &[0xe9],
+            &[0x7f, 0x80],
+            &[0xd83d, 0xde00],
+            &[0xd83d],
+            &[0xde00, 0x4e2d],
+        ];
+        for a in 0..pieces.len() {
+            for b in 0..pieces.len() {
+                for c in 0..pieces.len() {
+                    for d in 0..pieces.len() {
+                        let units = [pieces[a], pieces[b], pieces[c], pieces[d]].concat();
+                        assert_eq!(
+                            encode_units(&units, Charset::UTF_8, false),
+                            utf8_by_character(&units),
+                            "{units:x?}"
+                        );
+                    }
+                }
+            }
+        }
+        for length in 0..100 {
+            assert_eq!(ascii_prefix_len(&vec![b'x'; length]), length);
+            let mut text = vec![b'x'; 100];
+            text[length] = 0x80;
+            assert_eq!(ascii_prefix_len(&text), length);
+        }
+    }
+
+    #[test]
+    fn latin1_is_written_like_utf16() {
+        for charset in [Charset::UTF_8, Charset::US_ASCII, Charset::ISO_8859_1] {
+            for other in [0, 1, 31, 32, 33, 64, 32_767, 32_768, 70_000] {
+                let mut bytes = vec![b'x'; 70_100];
+                bytes[other] = 0xe9;
+                bytes[70_050] = 0xff;
+                let mut written = Vec::new();
+                let mut writer = EncodedWriter::new(Box::new(&mut written), charset);
+                writer.append_latin1(&bytes).unwrap();
+                writer.flush().unwrap();
+                drop(writer);
+                let units: Vec<u16> = bytes.iter().map(|&b| b.into()).collect();
+                assert!(written == encode_units(&units, charset, false), "{other}");
+            }
+        }
     }
 }

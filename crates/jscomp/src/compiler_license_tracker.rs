@@ -22,13 +22,51 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{
     js_string::JsString,
     node::{Ast, NodeId},
+    static_source_file::StaticSourceFile,
 };
 use std::sync::{Arc, Mutex};
 type Scripts = Arc<Mutex<IndexMap<String, NodeId>>>;
+
+/// The trackers' `lastSeenFile`.
+///
+/// Rust-only (performance divergence): Java compares the name of every node's file with it. The
+/// file of nearly every node is the very object of the node before, whose name is known to be the
+/// same.
+#[derive(Default)]
+struct LastSeenFile {
+    name: String,
+    file: Option<Arc<dyn StaticSourceFile>>,
+}
+
+impl LastSeenFile {
+    /// Makes `file` the last seen one and returns whether its name is another one than before.
+    #[inline]
+    fn changes_to(&mut self, file: &Arc<dyn StaticSourceFile>) -> bool {
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|last| std::ptr::addr_eq(Arc::as_ptr(last), Arc::as_ptr(file)))
+        {
+            return false;
+        }
+        self.set(file)
+    }
+
+    #[inline(never)]
+    fn set(&mut self, file: &Arc<dyn StaticSourceFile>) -> bool {
+        self.file = Some(file.clone());
+        if self.name == file.get_name() {
+            return false;
+        }
+        self.name = file.get_name().into();
+        true
+    }
+}
+
 struct SeenState {
     globally_unique_licenses: IndexSet<JsString>,
     currently_seen_licenses: IndexSet<JsString>,
-    last_seen_file: String,
+    last_seen_file: LastSeenFile,
 }
 struct SeenSetLicenseTracker {
     scripts: Scripts,
@@ -43,7 +81,7 @@ impl SeenSetLicenseTracker {
             state: Mutex::new(SeenState {
                 globally_unique_licenses: IndexSet::<_>::default(),
                 currently_seen_licenses: IndexSet::<_>::default(),
-                last_seen_file: String::new(),
+                last_seen_file: LastSeenFile::default(),
             }),
             scripts_only,
         }
@@ -68,13 +106,10 @@ impl LicenseTracker for SeenSetLicenseTracker {
         };
         // Rust-only (performance divergence): tracking has exclusive access to this tracker.
         let state = self.state.get_mut().unwrap();
-        // The name is copied only when it changes (most nodes are in the last seen file).
-        if file.get_name() == state.last_seen_file {
+        if !state.last_seen_file.changes_to(file) {
             return;
         }
-        let file: String = file.get_name().into();
-        state.last_seen_file = file.clone();
-        let Some(license) = license_for_file(ast, &self.scripts, &file) else {
+        let Some(license) = license_for_file(ast, &self.scripts, file.get_name()) else {
             return;
         };
         if state.globally_unique_licenses.contains(&license) {
@@ -104,7 +139,7 @@ impl LicenseTracker for SeenSetLicenseTracker {
 #[derive(Default)]
 pub(crate) struct RecordingLicenseTracker {
     nodes: Vec<NodeId>,
-    last_seen_file: String,
+    last_seen_file: LastSeenFile,
 }
 
 impl RecordingLicenseTracker {
@@ -122,10 +157,7 @@ impl LicenseTracker for RecordingLicenseTracker {
         let Some(file) = node.get_static_source_file_ref(ast) else {
             return;
         };
-        let name = file.get_name();
-        if self.last_seen_file != name {
-            self.last_seen_file.clear();
-            self.last_seen_file.push_str(name);
+        if self.last_seen_file.changes_to(file) {
             self.nodes.push(node);
         }
     }
@@ -185,7 +217,7 @@ struct ChunkState {
     licenses_from_chunks: IndexMap<JSChunk, IndexSet<JsString>>,
     have_initialized_current_chunk_licenses: bool,
     current_chunk_licences_in_t_deps: IndexSet<JsString>,
-    last_seen_file: String,
+    last_seen_file: LastSeenFile,
     licenses_new_in_current_file: IndexSet<JsString>,
     current_chunk: Option<JSChunk>,
 }
@@ -204,7 +236,7 @@ impl ChunkGraphAwareLicenseTracker {
                 licenses_from_chunks: IndexMap::<_, _>::default(),
                 have_initialized_current_chunk_licenses: false,
                 current_chunk_licences_in_t_deps: IndexSet::<_>::default(),
-                last_seen_file: String::new(),
+                last_seen_file: LastSeenFile::default(),
                 licenses_new_in_current_file: IndexSet::<_>::default(),
                 current_chunk: None,
             }),
@@ -245,12 +277,9 @@ impl LicenseTracker for ChunkGraphAwareLicenseTracker {
         };
         // Rust-only (performance divergence): tracking has exclusive access to this tracker.
         let state = self.state.get_mut().unwrap();
-        // The name is copied only when it changes (most nodes are in the last seen file).
-        if state.last_seen_file == source_file.get_name() {
+        if !state.last_seen_file.changes_to(source_file) {
             return;
         }
-        let source_file: String = source_file.get_name().into();
-        state.last_seen_file = source_file.clone();
         if !state.have_initialized_current_chunk_licenses {
             for dep in state.current_chunk.as_ref().unwrap().get_all_dependencies() {
                 self.log.lock().unwrap().log(&mut || {
@@ -268,7 +297,7 @@ impl LicenseTracker for ChunkGraphAwareLicenseTracker {
             }
             state.have_initialized_current_chunk_licenses = true;
         }
-        let Some(license) = license_for_file(ast, &self.scripts, &source_file) else {
+        let Some(license) = license_for_file(ast, &self.scripts, source_file.get_name()) else {
             return;
         };
         if state.current_chunk_licences_in_t_deps.contains(&license) {
