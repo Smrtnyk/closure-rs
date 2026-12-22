@@ -233,7 +233,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/source_file/bundled_script.rs");
     println!("cargo:rerun-if-changed=build/bundled_script_summary.rs");
     println!("cargo:rerun-if-changed=build/bundled_script_nodes.rs");
-    let mut param_names = bundled_script_nodes::ParamNames::default();
+    let mut shared_tables = bundled_script_nodes::SharedTables::default();
     let mut summaries = String::from("match name {\n");
     let mut sizes = String::from("match name {\n");
     let mut node_counts = String::from("match name {\n");
@@ -311,7 +311,7 @@ fn main() {
                 let nodes = nodes
                     .filter(|_| fast_index.is_some())
                     .and_then(|nodes| {
-                        param_names.table(&nodes, |name| fast_bundle.interned_string_id(name))
+                        shared_tables.table(&nodes, |name| fast_bundle.interned_string_id(name))
                     })
                     .map_or_else(|| "None".to_owned(), |nodes| format!("Some(&{nodes})"));
                 writeln!(summaries, "{:?} => Some(&BundledScript {{ properties: &{properties:?}, property_ids: {ids}, nodes: {nodes}, {summary} }}),", file.path).unwrap();
@@ -356,7 +356,12 @@ fn main() {
     .unwrap();
     fs::write(
         out.join("bundled_renamed_params.rs"),
-        param_names.renamed() + "\n",
+        shared_tables.renamed_params() + "\n",
+    )
+    .unwrap();
+    fs::write(
+        out.join("bundled_definitions.rs"),
+        shared_tables.definitions() + "\n",
     )
     .unwrap();
     summaries.push_str("_ => None,\n}\n");

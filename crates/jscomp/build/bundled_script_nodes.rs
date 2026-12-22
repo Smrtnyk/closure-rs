@@ -15,9 +15,11 @@
  */
 
 //! Rust-only (performance divergence): the positions of the NAME nodes of a bundled extern
-//! script, by what they are (`NodeTable`), so that the passes that act on some of them need not
-//! walk the script.
+//! script, by what they are (`NodeTable`), and those of the definitions of each name and property
+//! in all of them (`Definitions`), so that the passes that act on some of them need not walk the
+//! script.
 
+use super::bundled_script::Definitions;
 use closure_rhino::{
     fast_hash::{IndexMap, IndexSet},
     node::{Ast, NodeId},
@@ -33,6 +35,10 @@ pub(super) struct ScriptNodes {
     /// Position and parameter name.
     params: Vec<(u16, String)>,
     references: IndexMap<String, Vec<u16>>,
+    /// The NAMEs, GETPROPs and keys that PureFunctionIdentifier does not take for a value that is
+    /// read (`isDefinitelyRValue`), except the parameters.
+    name_definitions: Vec<(String, u16)>,
+    property_definitions: Vec<(String, u16)>,
 }
 
 /// The table of a script made only of declarations, properties, assignments and functions with
@@ -65,7 +71,10 @@ impl ScriptNodes {
         match n.get_token(ast) {
             Token::EMPTY if !n.has_children(ast) => {}
             Token::EXPR_RESULT if n.has_one_child(ast) => {
-                self.expression(ast, n.get_first_child(ast)?)?;
+                let value = n.get_first_child(ast)?;
+                // A stub.
+                self.definition(ast, value)?;
+                self.expression(ast, value)?;
             }
             Token::VAR if n.has_one_child(ast) => {
                 let name = n.get_first_child(ast)?;
@@ -73,6 +82,7 @@ impl ScriptNodes {
                     return None;
                 }
                 self.globals.push(position(name)?);
+                self.definition(ast, name)?;
                 self.reference(ast, name)?;
                 if let Some(value) = name.get_first_child(ast) {
                     self.expression(ast, value)?;
@@ -81,6 +91,7 @@ impl ScriptNodes {
             Token::FUNCTION => {
                 let name = n.get_first_child(ast)?;
                 self.globals.push(position(name)?);
+                self.definition(ast, name)?;
                 self.reference(ast, name)?;
                 self.function(ast, n)?;
             }
@@ -100,6 +111,17 @@ impl ScriptNodes {
         Some(())
     }
 
+    fn definition(&mut self, ast: &Ast, n: NodeId) -> Option<()> {
+        let list = match n.get_token(ast) {
+            Token::NAME => &mut self.name_definitions,
+            Token::GETPROP | Token::STRING_KEY => &mut self.property_definitions,
+            _ => return Some(()),
+        };
+        let name = String::from_utf16(n.get_string_ref(ast).as_units()).ok()?;
+        list.push((name, position(n)?));
+        Some(())
+    }
+
     fn expression(&mut self, ast: &Ast, n: NodeId) -> Option<()> {
         match n.get_token(ast) {
             Token::NAME if !n.has_children(ast) => self.reference(ast, n)?,
@@ -115,6 +137,7 @@ impl ScriptNodes {
                 if !matches!(target.get_token(ast), Token::GETPROP | Token::GETELEM) {
                     return None;
                 }
+                self.definition(ast, target)?;
                 self.expression(ast, target)?;
                 self.expression(ast, n.get_second_child(ast)?)?;
             }
@@ -128,6 +151,7 @@ impl ScriptNodes {
                     {
                         return None;
                     }
+                    self.definition(ast, key)?;
                     self.expression(ast, key.get_first_child(ast)?)?;
                 }
             }
@@ -202,12 +226,20 @@ fn literal(ast: &Ast, n: NodeId) -> Option<()> {
     Some(())
 }
 
-/// The tables of all scripts share the numbering of the parameter names and one list of the names
-/// Normalize gives them (`$jscomp$1`, ... appended in the order of the occurrences).
+/// What the tables of all scripts share.
 #[derive(Default)]
-pub(super) struct ParamNames(IndexMap<String, usize>);
+pub(super) struct SharedTables {
+    scripts: u16,
+    /// The parameter names in their numbering, with the count of their occurrences.
+    param_names: IndexMap<String, usize>,
+    names: DefinitionLists,
+    properties: DefinitionLists,
+}
 
-impl ParamNames {
+/// By name: its index in the bundle's string table, and the definitions as script and position.
+type DefinitionLists = IndexMap<String, (u32, Vec<(u16, u16)>)>;
+
+impl SharedTables {
     /// The Rust source of a script's `NodeTable`, or `None` when a name is not in the bundle's
     /// string table.
     pub(super) fn table(
@@ -215,6 +247,15 @@ impl ParamNames {
         nodes: &ScriptNodes,
         string_id: impl Fn(&str) -> Option<u32>,
     ) -> Option<String> {
+        let script = self.scripts;
+        let with_ids = |definitions: &[(String, u16)]| {
+            definitions
+                .iter()
+                .map(|(name, position)| Some((name.clone(), string_id(name)?, *position)))
+                .collect::<Option<Vec<_>>>()
+        };
+        let names = with_ids(&nodes.name_definitions)?;
+        let properties = with_ids(&nodes.property_definitions)?;
         let ids = nodes
             .references
             .keys()
@@ -228,25 +269,34 @@ impl ParamNames {
         }
         let mut params = Vec::new();
         for (position, name) in &nodes.params {
-            let entry = self.0.entry(name.clone());
+            let entry = self.param_names.entry(name.clone());
             let index = u16::try_from(entry.index()).ok()?;
             *entry.or_default() += 1;
             params.push((*position, index));
         }
+        for (lists, definitions) in [(&mut self.names, names), (&mut self.properties, properties)] {
+            for (name, id, position) in definitions {
+                let (_, list) = lists.entry(name).or_insert_with(|| (id, Vec::new()));
+                list.push((script, position));
+            }
+        }
+        self.scripts += 1;
         Some(format!(
-            "NodeTable {{ root: {}, node_count: {}, globals: &{:?}, params: &{params:?}, reference_ids: &{ids:?}, reference_ends: &{ends:?}, references: &{positions:?} }}",
+            "NodeTable {{ script: {script}, root: {}, node_count: {}, globals: &{:?}, params: &{params:?}, reference_ids: &{ids:?}, reference_ends: &{ends:?}, references: &{positions:?} }}",
             nodes.root, nodes.node_count, nodes.globals,
         ))
     }
 
     /// The Rust source of the `RenamedParams`: for each parameter name, as many renamed ones as
     /// there are occurrences (the first keeps its name unless a global has it).
-    pub(super) fn renamed(&self) -> String {
+    /// These are the names Normalize gives them (`$jscomp$1`, ... appended in the order of the
+    /// occurrences).
+    pub(super) fn renamed_params(&self) -> String {
         let mut starts = vec![0u32];
         let mut keys: Vec<u32> = Vec::new();
         let mut ends = vec![0u32];
         let mut units: Vec<u16> = Vec::new();
-        for (name, &count) in &self.0 {
+        for (name, &count) in &self.param_names {
             for id in 1..=count {
                 let renamed: Vec<u16> = format!("{name}$jscomp${id}").encode_utf16().collect();
                 keys.push(closure_rhino::js_string::JsString::from_slice(&renamed).hash_bits_u32());
@@ -259,4 +309,35 @@ impl ParamNames {
             "RenamedParams {{ starts: &{starts:?}, keys: &{keys:?}, ends: &{ends:?}, units: &{units:?} }}"
         )
     }
+
+    /// The Rust source of the `ScriptDefinitions` of the names and the properties.
+    pub(super) fn definitions(&self) -> String {
+        format!(
+            "ScriptDefinitions {{ scripts: {}, names: {}, properties: {} }}",
+            self.scripts,
+            definitions(&self.names),
+            definitions(&self.properties)
+        )
+    }
+}
+
+fn definitions(lists: &DefinitionLists) -> String {
+    let mut slots = vec![0u16; (lists.len() * 2).next_power_of_two()];
+    let mut ids: Vec<u32> = Vec::new();
+    let mut ends: Vec<u16> = Vec::new();
+    let mut nodes: Vec<(u16, u16)> = Vec::new();
+    for (name, (id, list)) in lists {
+        let hash = closure_rhino::js_string::JsString::from(name.as_str()).hash_bits_u32();
+        let mut slot = Definitions::first_slot(hash, slots.len());
+        while slots[slot] != 0 {
+            slot = (slot + 1) % slots.len();
+        }
+        ids.push(*id);
+        nodes.extend(list);
+        ends.push(u16::try_from(nodes.len()).unwrap());
+        slots[slot] = u16::try_from(ids.len()).unwrap();
+    }
+    format!(
+        "Definitions {{ slots: &{slots:?}, ids: &{ids:?}, ends: &{ends:?}, nodes: &{nodes:?} }}"
+    )
 }

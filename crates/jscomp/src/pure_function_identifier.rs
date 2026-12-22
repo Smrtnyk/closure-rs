@@ -233,6 +233,16 @@ impl PureFunctionIdentifier {
         }
     }
 
+    /// Rust-only: an instance with the same parameters that has processed nothing.
+    fn fresh(&self, compiler: &AbstractCompiler) -> Self {
+        Self::new_with_implicit_pure_fn(
+            compiler,
+            self.assume_getters_are_pure,
+            self.validate_artificial_purity,
+            self.implicit_pure_fn,
+        )
+    }
+
     fn add_function_stack_entry(&mut self, entry: FunctionStackEntry) -> FunctionEntryId {
         let id = FunctionEntryId(self.function_stack_entries.len());
         self.function_stack_entries.push(entry);
@@ -527,7 +537,7 @@ impl PureFunctionIdentifier {
     /// pure. Therefore, this method explicitly lists the accepted parents. Anything that's
     /// unrecognized is considered not an R-value. This is insurance against new syntax.
     // port: PureFunctionIdentifier#isDefinitelyRValue
-    fn is_definitely_r_value(ast: &Ast, rvalue: NodeId) -> bool {
+    pub(crate) fn is_definitely_r_value(ast: &Ast, rvalue: NodeId) -> bool {
         let parent = rvalue.get_parent(ast).unwrap();
 
         match parent.get_token(ast) {
@@ -1623,6 +1633,21 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
         let mode = *PFI_PARALLEL_MODE;
         let root_chars = root_source_chars(&compiler.ast, root);
         self.populate_datastructures_for_analysis_traversal(compiler, references, root_chars, mode);
+        // Rust-only (performance divergence): the names that `references` lacks change the order
+        // of the summaries, which is that of the UNUSED_ARTIFICIAL_PURE_ANNOTATION reports, and
+        // an extern definition ends the search for artificially pure ones.
+        if references.lacks_unused_externs()
+            && !self.artificially_pure_literals_for_debugging.is_empty()
+        {
+            *references = ReferenceMap::with_all_externs(compiler, externs, root);
+            *self = Self {
+                has_processed: true,
+                ..self.fresh(compiler)
+            };
+            self.populate_datastructures_for_analysis_traversal(
+                compiler, references, root_chars, mode,
+            );
+        }
         self.analyze_externs(compiler, externs);
 
         let initial_summary_count = self.summaries.len();
@@ -1642,12 +1667,7 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
         if mode == PfiParallelMode::Verify
             && self.artificially_pure_literals_for_debugging.is_empty()
         {
-            let mut serial = Self::new_with_implicit_pure_fn(
-                compiler,
-                self.assume_getters_are_pure,
-                self.validate_artificial_purity,
-                self.implicit_pure_fn,
-            );
+            let mut serial = self.fresh(compiler);
             serial.populate_datastructures_for_analysis_traversal(
                 compiler,
                 references,
@@ -1696,6 +1716,37 @@ impl CallGraphCompilerPass for PureFunctionIdentifier {
                     call_node.to_string(compiler),
                     par_flags,
                     ser_flags
+                );
+            }
+        }
+
+        if references.lacks_unused_externs() && *PFI_EXTERNS_MODE == PfiParallelMode::Verify {
+            let all_references = ReferenceMap::with_all_externs(compiler, externs, root);
+            let mut expected = self.fresh(compiler);
+            expected.populate_datastructures_for_analysis_traversal(
+                compiler,
+                &all_references,
+                root_chars,
+                PfiParallelMode::Off,
+            );
+            expected.analyze_externs(compiler, externs);
+            NodeTraversal::traverse(
+                compiler,
+                root,
+                &mut FunctionBodyAnalyzer::new(&mut expected, true),
+            );
+            expected.propagate_side_effects(compiler);
+            assert_eq!(self.all_function_calls, expected.all_function_calls);
+            assert!(expected.artificially_pure_literals_for_debugging.is_empty());
+            for &call_node in &self.all_function_calls {
+                assert_eq!(
+                    self.compute_call_side_effect_flags(compiler, call_node)
+                        .value_of(),
+                    expected
+                        .compute_call_side_effect_flags(compiler, call_node)
+                        .value_of(),
+                    "CLOSURE_RS_PFI_EXTERNS=verify: {}",
+                    call_node.to_string(compiler)
                 );
             }
         }
@@ -3200,6 +3251,7 @@ impl CompilerPass for Driver {
         OptimizeCalls::builder()
             .set_compiler(compiler)
             .set_consider_externs(true)
+            .leave_out_unused_externs(*PFI_EXTERNS_MODE != PfiParallelMode::Off)
             .add_pass(Box::new(pass))
             .build()
             .process(compiler, externs, root);
@@ -3216,6 +3268,18 @@ enum PfiParallelMode {
     On,
     Verify,
 }
+
+/// Rust-only (performance divergence): `CLOSURE_RS_PFI_EXTERNS=off` collects every reference in the
+/// bundled externs instead of those that make a difference (`ReferenceMap::lacks_unused_externs`);
+/// `=verify` does both and asserts that the calls get the same `SideEffectFlags`.
+static PFI_EXTERNS_MODE: std::sync::LazyLock<PfiParallelMode> =
+    std::sync::LazyLock::new(
+        || match std::env::var("CLOSURE_RS_PFI_EXTERNS").as_deref() {
+            Ok("off") => PfiParallelMode::Off,
+            Ok("verify") => PfiParallelMode::Verify,
+            _ => PfiParallelMode::On,
+        },
+    );
 
 /// Rust-only (performance divergence): `CLOSURE_RS_PFI_PARALLEL=off` runs serial
 /// `FunctionBodyAnalyzer` via `NodeTraversal`; `=verify` runs both and asserts identical

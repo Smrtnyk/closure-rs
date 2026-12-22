@@ -93,6 +93,11 @@ pub(crate) static RENAMED_PARAMS: bundled_script::RenamedParams = {
     include!(concat!(env!("OUT_DIR"), "/bundled_renamed_params.rs"))
 };
 
+static DEFINITIONS: bundled_script::ScriptDefinitions = {
+    use bundled_script::{Definitions, ScriptDefinitions};
+    include!(concat!(env!("OUT_DIR"), "/bundled_definitions.rs"))
+};
+
 /// Rust-only (performance divergence): the NAMEs of a bundled script in this arena, by the
 /// positions the build recorded (`NodeTable`).
 #[derive(Clone, Copy)]
@@ -164,6 +169,69 @@ impl ScriptNames {
                         .iter()
                         .map(move |&at| self.nodes.node(at)),
                 )
+            })
+    }
+}
+
+/// Rust-only (performance divergence): where a set of bundled scripts defines a name or property
+/// (`ScriptDefinitions`).
+pub(crate) struct DefinitionFinder {
+    scripts: Vec<Option<ScriptNames>>,
+}
+
+impl DefinitionFinder {
+    pub(crate) fn new() -> Self {
+        Self {
+            scripts: vec![None; DEFINITIONS.scripts],
+        }
+    }
+
+    /// How many properties the bundled scripts define.
+    pub(crate) fn property_count() -> usize {
+        DEFINITIONS.properties.ids.len()
+    }
+
+    /// Adds a script; false when the same file was added before.
+    pub(crate) fn add(&mut self, script: ScriptNames) -> bool {
+        let place = &mut self.scripts[usize::from(script.table.script)];
+        let is_new = place.is_none();
+        place.get_or_insert(script);
+        is_new
+    }
+
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = ScriptNames> {
+        self.scripts.iter().copied().flatten()
+    }
+
+    /// The NAMEs that may define `name`, except parameters.
+    pub(crate) fn names(
+        &self,
+        name: &JsString,
+    ) -> impl Iterator<Item = closure_rhino::node::NodeId> {
+        self.nodes(&DEFINITIONS.names, name)
+    }
+
+    /// The GETPROPs and object literal keys, quoted or not, that may define the property `name`.
+    pub(crate) fn properties(
+        &self,
+        name: &JsString,
+    ) -> impl Iterator<Item = closure_rhino::node::NodeId> {
+        self.nodes(&DEFINITIONS.properties, name)
+    }
+
+    fn nodes(
+        &self,
+        definitions: &bundled_script::Definitions,
+        name: &JsString,
+    ) -> impl Iterator<Item = closure_rhino::node::NodeId> {
+        FAST_EXTERN_BUNDLE
+            .get()
+            .map_or(&[][..], |bundle| {
+                definitions.get(name, |id| bundle.interned_string(id))
+            })
+            .iter()
+            .filter_map(|&(script, position)| {
+                Some(self.scripts[usize::from(script)]?.nodes.node(position))
             })
     }
 }
@@ -1532,6 +1600,72 @@ mod tests {
             for extra in ["", "Array.x = Array2; window.Array = 1;"] {
                 assert_bundled_like_ordinary_externs(FILES, extra, code, *configure);
             }
+        }
+    }
+
+    /// PureFunctionIdentifier leaves out the definitions that make no difference.
+    #[test]
+    fn calls_of_bundled_externs_have_the_side_effects_of_ordinary_ones() {
+        const FILES: &[&str] = &[
+            "/es3.js",
+            "/es5.js",
+            "/es6.js",
+            "/window.js",
+            "/w3c_dom1.js",
+            "/w3c_event.js",
+            "/html5.js",
+        ];
+        for (extra, code) in [
+            (
+                "",
+                "Math.max(1, 2); Math.random(); 'a'.trim(); window.Math.min(1); alert(3);",
+            ),
+            (
+                "",
+                "new Map; new Array(3); new Promise(alert); Object.keys({}); [].push(1);",
+            ),
+            ("", "var f = window.parseInt, g = window.alert; f(1); g(2);"),
+            (
+                "",
+                "({ trim: function() { window.x = 1; } }).trim(); 'a'.trim(); ''.trimEnd();",
+            ),
+            (
+                "",
+                "function Map2() {} Map2.prototype.trim = function() {}; new Map2().trim();",
+            ),
+            (
+                "",
+                "/** @nosideeffects */ window.f = function() { alert(1); }; window.f(); window.f;",
+            ),
+            (
+                "",
+                "/** @nosideeffects */ String.prototype.trim = function() { alert(1); }; ''.trim();",
+            ),
+            (
+                "",
+                "class A extends Map { get trim() { return alert; } } new A; ''.trim();",
+            ),
+            (
+                "/** @nosideeffects */ function pure() {} var alias = pure;",
+                "alias(); pure();",
+            ),
+            (
+                "/** @const */ var ns = {}; ns.trim = Math.random; ns.a = ns.b = ns.trim;",
+                "ns.a();",
+            ),
+            (
+                "ns.stub; var ns; String.prototype.trim;",
+                "''.trim(); ns.stub();",
+            ),
+        ] {
+            assert_bundled_like_ordinary_externs(FILES, extra, code, &|options| {
+                crate::compilation_level::CompilationLevel::ADVANCED_OPTIMIZATIONS
+                    .set_options_for_compilation_level(options);
+                options.set_warning_level(
+                    crate::diagnostic_groups::ARTIFICIAL_FUNCTION_PURITY_VALIDATION.clone(),
+                    crate::check_level::CheckLevel::WARNING,
+                );
+            });
         }
     }
 }

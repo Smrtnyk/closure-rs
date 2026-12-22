@@ -50,6 +50,8 @@ pub(crate) struct BundledScript {
 /// contain (see `Ast::parsed_script_nodes` for finding the nodes).
 #[derive(Debug)]
 pub(crate) struct NodeTable {
+    /// The number of the script in `ScriptDefinitions`.
+    pub(crate) script: u16,
     pub(crate) root: u16,
     pub(crate) node_count: u32,
     /// The names of the top-level `var` and function declarations, in order.
@@ -78,6 +80,51 @@ impl NodeTable {
     pub(crate) fn positions(&self, i: usize) -> &'static [u16] {
         let start = i.checked_sub(1).map_or(0, |i| self.reference_ends[i]);
         &self.references[usize::from(start)..usize::from(self.reference_ends[i])]
+    }
+}
+
+/// Rust-only (performance divergence): the NAMEs, GETPROPs and object literal keys in the bundled
+/// scripts that may define a name or property, that is, those PureFunctionIdentifier does not take
+/// for a value that is read, by the name. Parameters are not among them.
+#[derive(Debug)]
+pub(crate) struct ScriptDefinitions {
+    pub(crate) scripts: usize,
+    pub(crate) names: Definitions,
+    pub(crate) properties: Definitions,
+}
+
+/// A hash table with linear probing.
+#[derive(Debug)]
+pub(crate) struct Definitions {
+    /// One more than the index of the name, or zero.
+    pub(crate) slots: &'static [u16],
+    /// The names as indices into the bundle's string table.
+    pub(crate) ids: &'static [u32],
+    /// The definitions of the i-th name are `nodes[ends[i - 1]..ends[i]]`: the number of the
+    /// script and the position in it.
+    pub(crate) ends: &'static [u16],
+    pub(crate) nodes: &'static [(u16, u16)],
+}
+
+impl Definitions {
+    pub(crate) fn first_slot(hash: u32, slots: usize) -> usize {
+        (hash.wrapping_mul(0x9E37_79B1) >> 7) as usize & (slots - 1)
+    }
+
+    pub(crate) fn get<'a>(
+        &self,
+        name: &JsString,
+        interned_string: impl Fn(u32) -> &'a JsString,
+    ) -> &'static [(u16, u16)] {
+        let mut slot = Self::first_slot(name.hash_bits_u32(), self.slots.len());
+        while let Some(i) = usize::from(self.slots[slot]).checked_sub(1) {
+            if interned_string(self.ids[i]) == name {
+                let start = i.checked_sub(1).map_or(0, |i| self.ends[i]);
+                return &self.nodes[usize::from(start)..usize::from(self.ends[i])];
+            }
+            slot = (slot + 1) % self.slots.len();
+        }
+        &[]
     }
 }
 

@@ -22,6 +22,7 @@ use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
 use crate::node_traversal::{Callback, NodeTraversal};
 use crate::node_util::NodeUtil;
+use crate::source_file::bundled_externs::DefinitionFinder;
 use crate::source_file::bundled_script::{gather_type_fields, property};
 use closure_rhino::fast_hash::IndexSet;
 use closure_rhino::node::{NodeId, SnapshotUse};
@@ -150,6 +151,11 @@ impl Callback for GatherExternProperties {
             return true;
         };
         let facts = record.data;
+        if self.mode == Mode::OPTIMIZE && self.extern_properties.is_empty() {
+            // Only capacity: most compilations have all browser externs.
+            self.extern_properties
+                .reserve(DefinitionFinder::property_count());
+        }
         if self.mode == Mode::CHECK {
             self.extern_properties.extend(
                 facts

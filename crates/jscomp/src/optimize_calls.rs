@@ -40,6 +40,9 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+mod bundled_references;
+use bundled_references::BundledReferences;
+
 /// Rust-only (performance divergence): `CLOSURE_RS_OPTCALLS_PARALLEL_SCREEN=off|verify`
 /// (default `on`) controls parallel candidate screening in `OptimizeParameters` and
 /// `OptimizeReturns`.
@@ -95,6 +98,7 @@ where
 pub struct OptimizeCalls {
     passes: Vec<Box<dyn CallGraphCompilerPass>>,
     consider_externs: bool,
+    leave_out_unused_externs: bool,
 }
 
 pub struct Builder {
@@ -104,6 +108,7 @@ pub struct Builder {
     compiler: bool,
     passes: Vec<Box<dyn CallGraphCompilerPass>>,
     consider_externs: Option<bool>, // Nullable to force users to specify a value.
+    leave_out_unused_externs: bool,
 }
 
 impl Builder {
@@ -121,6 +126,14 @@ impl Builder {
         self
     }
 
+    /// Rust-only (performance divergence): lets the [`ReferenceMap`] lack references in the
+    /// bundled externs that make no difference to PureFunctionIdentifier, the only pass this is
+    /// for (`optimize_calls/bundled_references.rs`). See [`ReferenceMap::lacks_unused_externs`].
+    pub fn leave_out_unused_externs(mut self, b: bool) -> Self {
+        self.leave_out_unused_externs = b;
+        self
+    }
+
     // port: OptimizeCalls.Builder#addPass
     pub fn add_pass(mut self, pass: Box<dyn CallGraphCompilerPass>) -> Self {
         self.passes.push(pass);
@@ -132,7 +145,9 @@ impl Builder {
         check_not_null!(self.compiler.then_some(()));
         let consider_externs = check_not_null!(self.consider_externs);
 
-        OptimizeCalls::new(self.passes, consider_externs)
+        let mut result = OptimizeCalls::new(self.passes, consider_externs);
+        result.leave_out_unused_externs = self.leave_out_unused_externs;
+        result
     }
 
     // port: OptimizeCalls.Builder#Builder
@@ -141,6 +156,7 @@ impl Builder {
             compiler: false,
             passes: Vec::new(),
             consider_externs: None,
+            leave_out_unused_externs: false,
         }
     }
 }
@@ -151,6 +167,7 @@ impl OptimizeCalls {
         Self {
             passes,
             consider_externs,
+            leave_out_unused_externs: false,
         }
     }
 
@@ -288,6 +305,7 @@ impl CompilerPass for OptimizeCalls {
         check_not_null!(compiler.get_extern_property_set_js());
 
         let mut references = ReferenceMap::new();
+        references.lacks_unused_externs = self.leave_out_unused_externs && self.consider_externs;
         let collected_meta = ReferenceMapBuilder::collect(
             compiler,
             externs,
@@ -335,11 +353,38 @@ pub struct ReferenceMap {
     /// Rust-only (performance divergence): set when a `CallGraphCompilerPass` obtains mutable
     /// access to `names`/`props` or inserts references directly, preventing incremental reuse.
     mutated_by_pass: bool,
+    lacks_unused_externs: bool,
 }
 
 impl ReferenceMap {
     fn new() -> Self {
         Self::default()
+    }
+
+    /// Rust-only: whether references in the externs may be missing that make no difference to
+    /// PureFunctionIdentifier (`Builder::leave_out_unused_externs`).
+    pub(crate) fn lacks_unused_externs(&self) -> bool {
+        self.lacks_unused_externs
+    }
+
+    /// Rust-only: the map with all references in the externs.
+    pub(crate) fn with_all_externs(
+        compiler: &mut AbstractCompiler,
+        externs: NodeId,
+        root: NodeId,
+    ) -> Self {
+        let accessor_summary = check_not_null!(compiler.get_accessor_summary()).clone();
+        let mut references = Self::new();
+        ReferenceMapBuilder::collect(
+            compiler,
+            externs,
+            root,
+            true,
+            &accessor_summary,
+            &mut references,
+        );
+        OptimizeCalls::eliminate_accessors_from(compiler, &mut references);
+        references
     }
 
     // port: OptimizeCalls.ReferenceMap#addReference
@@ -2118,6 +2163,7 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         // non-module script) so multi-script, chunked and single-bundle compilations scan units in
         // parallel while keeping edits localized across runs and merging in exact AST order.
         let mut units: Vec<OptCallUnit> = Vec::new();
+        let mut bundled = references.lacks_unused_externs.then(BundledReferences::new);
         {
             let ast: &Ast = &compiler.ast;
             let coding_convention = compiler.get_coding_convention();
@@ -2193,6 +2239,22 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                                     st = s.get_next(ast);
                                 }
                                 flush_chunk(&mut units, &mut chunk, &mut chunk_chars);
+                            } else if is_externs
+                                && c.is_script(ast)
+                                && let Some(rest) =
+                                    bundled.as_mut().and_then(|b| b.add_script(ast, c))
+                            {
+                                let nodes: Vec<NodeId> =
+                                    std::iter::successors(rest, |n| n.get_next(ast)).collect();
+                                if !nodes.is_empty() {
+                                    units.push(OptCallUnit {
+                                        script: Some(c),
+                                        parent: Some(c),
+                                        nodes,
+                                        chars: 0,
+                                        visit_only: false,
+                                    });
+                                }
                             } else {
                                 units.push(OptCallUnit {
                                     script: None,
@@ -2325,6 +2387,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                     fail.payload,
                 );
             }
+            if let Some(bundled) = bundled {
+                bundled.add_definitions(&compiler.ast, references, |name| {
+                    global_names.contains(name)
+                });
+            }
             return None;
         }
 
@@ -2456,6 +2523,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         });
         references.names = merged_names;
         references.props = merged_props;
+        if let Some(bundled) = bundled {
+            bundled.add_definitions(&compiler.ast, references, |name| {
+                global_names.contains(name)
+            });
+        }
         None
     }
 
