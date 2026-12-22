@@ -1923,11 +1923,15 @@ impl Compiler {
         {
             return Ok(());
         }
-        // Rust-only (performance divergence): after the additions that wait for an input map. None
-        // of these files is read then (see `source_map_read_error`).
+        // Rust-only (performance divergence): after the additions that wait for an input map. Code
+        // that a file on disk gave can leave the memory before that, and another read could fail. So
+        // none of the files that wait can turn out to be unreadable (see `source_map_read_error`).
         let mut additions = self.source_map_additions.lock().unwrap();
         if !additions.is_empty()
-            && (self.sources_stay_unchanged || files.iter().all(|file| file.has_source_in_memory()))
+            && (self.sources_stay_unchanged
+                || files
+                    .iter()
+                    .all(|file| file.has_source_in_memory() && file.file_read().is_none()))
         {
             additions.push(SourceMapAddition::Files(files.to_vec()));
             return Ok(());
@@ -8736,5 +8740,55 @@ mod resolve_sibling_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod source_map_additions_tests {
+    use super::*;
+    use crate::source_map_input::SourceMapInput;
+
+    /// The sources that wait for an input map after `init` with `source`.
+    fn waiting(source: Arc<SourceFile>) -> Vec<Vec<Arc<SourceFile>>> {
+        let map =
+            r#"{"version": 3, "file": "a.js", "sources": ["a.ts"], "names": [], "mappings": ""}"#;
+        let map = SourceMapInput::new(Arc::new(SourceFile::from_code("a.js.map", map)));
+        let mut options = CompilerOptions::new();
+        options.set_source_map_output_path("out.map".into());
+        options.set_source_map_include_sources_content(true);
+        options.set_apply_input_source_maps(true);
+        options.set_input_source_maps([("a.js".to_owned(), Arc::new(map))].into_iter().collect());
+        let mut compiler = Compiler::new();
+        // As in `compile`, on a machine with threads to spare.
+        compiler.defer_input_source_maps = true;
+        compiler.has_input_map_decoder.set(true).unwrap();
+        compiler.init(&[], &[source], options);
+        let additions = std::mem::take(&mut *compiler.source_map_additions.lock().unwrap());
+        additions
+            .into_iter()
+            .filter_map(|addition| match addition {
+                SourceMapAddition::Files(files) => Some(files),
+                SourceMapAddition::InputMap(_) => None,
+            })
+            .collect()
+    }
+
+    /// The compiler drops the code of a file on disk after the parse, and by the time the map is
+    /// decoded the file may be gone: Java has read it in `init`.
+    #[test]
+    fn only_code_that_needs_no_file_waits_for_an_input_map() {
+        let preloaded = Arc::new(SourceFile::from_code("a.js", "alert(1);"));
+        preloaded.get_code().unwrap();
+        let files = waiting(preloaded.clone());
+        assert!(files.len() == 1 && files[0].len() == 1);
+        assert!(Arc::ptr_eq(&files[0][0], &preloaded));
+        let path = std::env::temp_dir().join(format!("closure-rs-sma-{}.js", std::process::id()));
+        std::fs::write(&path, "alert(1);").unwrap();
+        let on_disk = Arc::new(SourceFile::from_file(path.to_str().unwrap()));
+        on_disk.get_code().unwrap();
+        assert!(on_disk.has_source_in_memory());
+        let files = waiting(on_disk);
+        std::fs::remove_file(&path).unwrap();
+        assert!(files.is_empty());
     }
 }
