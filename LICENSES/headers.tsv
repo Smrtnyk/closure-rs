@@ -24,6 +24,7 @@ crates/cli/src/gson/json_reader.rs	b76abb4ecd5f3cd7	Apache-2.0	gson:com/google/g
 crates/cli/src/gson/json_writer.rs	71bc145e681d09af	Apache-2.0	gson:com/google/gson/stream/JsonWriter.java; gson:com/google/gson/Gson.java; gson:com/google/gson/internal/Streams.java
 crates/cli/src/gson/mod.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/src/java_charset_names.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/cli/src/java_file.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/src/java_frames.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/src/java_io.rs	c065fa9121e344fb	Apache-2.0	closure:src/com/google/javascript/jscomp/AbstractCommandLineRunner.java
 crates/cli/src/java_util_logging_level.rs	322fc2ba37b98b96	Apache-2.0	-
@@ -1103,7 +1104,7 @@ crates/rhino/src/java_lang/character_bmp.rs	74afcf79a1f665af	GPL-2.0-only WITH C
 crates/rhino/src/java_lang/character_bmp_data.rs	34fa9feb584cb27a	GPL-2.0-only WITH Classpath-exception-2.0 AND Unicode-DFS-2016	jdk:java.base/java/lang/Character.java
 crates/rhino/src/java_lang/character_case_data.rs	34fa9feb584cb27a	GPL-2.0-only WITH Classpath-exception-2.0 AND Unicode-DFS-2016	jdk:java.base/java/lang/Character.java
 crates/rhino/src/java_lang/character_data.rs	34fa9feb584cb27a	GPL-2.0-only WITH Classpath-exception-2.0 AND Unicode-DFS-2016	jdk:java.base/java/lang/Character.java
-crates/rhino/src/java_lang/charset.rs	850dfa0d406e4829	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/nio/charset/Charset.java; jdk:java.base/java/nio/charset/CharsetDecoder.java; jdk:java.base/sun/nio/cs/UTF_8.java; jdk:java.base/sun/nio/cs/UnicodeDecoder.java; jdk:java.base/java/nio/charset/CharsetEncoder.java
+crates/rhino/src/java_lang/charset.rs	9fe26bdf739d0443	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/nio/charset/Charset.java; jdk:java.base/java/nio/charset/CharsetDecoder.java; jdk:java.base/sun/nio/cs/UTF_8.java; jdk:java.base/java/lang/String.java; jdk:java.base/sun/nio/cs/UnicodeDecoder.java; jdk:java.base/java/nio/charset/CharsetEncoder.java
 crates/rhino/src/java_lang/concurrent_hash_map.rs	fe5a5b12870939f5	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/util/concurrent/ConcurrentHashMap.java
 crates/rhino/src/java_lang/double.rs	71a8f73873f86939	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/lang/Double.java; jdk:java.base/jdk/internal/math/FloatingDecimal.java
 crates/rhino/src/java_lang/formatter.rs	6776a849141ab4fb	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/util/Formatter.java; jdk:java.base/jdk/internal/math/FormattedFPDecimal.java

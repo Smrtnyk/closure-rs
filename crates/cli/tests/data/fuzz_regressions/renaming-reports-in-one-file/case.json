@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "o.js",
+  "--variable_renaming_report",
+  "m",
+  "--property_renaming_report",
+  "./m"
+ ],
+ "origin": "reviewed by hand against Java: the property map, written last, is what the file holds",
+ "unix": true,
+ "exit_code": 0,
+ "outputs": [
+  "m",
+  "o.js"
+ ]
+}

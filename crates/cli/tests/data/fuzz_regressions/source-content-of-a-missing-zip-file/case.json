@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "g.zip!/in.js",
+  "--js_output_file",
+  "o.js",
+  "--create_source_map",
+  "o.map",
+  "--source_map_include_content"
+ ],
+ "origin": "reviewed by hand against Java: Compiler.addFilesToSourceMap ends the run",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": []
+}

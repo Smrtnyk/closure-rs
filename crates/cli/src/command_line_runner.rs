@@ -3680,7 +3680,10 @@ impl CommandLineRunner {
                     .collect();
                 AbstractCommandLineRunner::<Compiler, CompilerOptions>::create_js_chunks(
                     &specs, &inputs,
-                )?
+                )
+                .map_err(|e| {
+                    e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_JS_CHUNKS)
+                })?
             };
             for chunk in &values {
                 output_file_names.push(self.base.get_chunk_output_file_name(&chunk.get_name())?);
@@ -3709,11 +3712,22 @@ impl CommandLineRunner {
                     &filename,
                 );
             } else {
+                crate::abstract_command_line_runner::check_input_names(
+                    sources.iter().map(|source| {
+                        closure_rhino::static_source_file::StaticSourceFile::get_name(&**source)
+                    }),
+                    closure_jscomp::js_chunk::STRONG_CHUNK_NAME,
+                )
+                .map_err(|e| {
+                    e.at(crate::java_frames::COMPILER_INIT_ADD_INPUT)
+                        .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_INIT)
+                })?;
                 self.base
                     .compiler
                     .as_mut()
                     .unwrap()
                     .init(&externs, &sources, options.clone());
+                self.check_source_map_sources(&sources)?;
             }
         }
         let result = if self.base.config.skip_normal_outputs {
@@ -3746,6 +3760,9 @@ impl CommandLineRunner {
             // reported.
             if let Some(error) = refused {
                 return Err(error.into());
+            }
+            if chunks.is_none() {
+                self.check_source_map_sources(&sources)?;
             }
             self.base.compiler.as_mut().unwrap().generate_report();
             if let Err(error) = compilation {
@@ -3799,6 +3816,18 @@ impl CommandLineRunner {
         exit_status.map_err(|e| {
             e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_PROCESS_RESULTS)
         })
+    }
+    /// The exception of `Compiler#init` for a source that the source map cannot quote.
+    fn check_source_map_sources(
+        &mut self,
+        sources: &[Arc<closure_jscomp::source_file::SourceFile>],
+    ) -> Result<(), RunnerException> {
+        let compiler = self.base.compiler.as_mut().unwrap();
+        match compiler.source_map_read_error(sources) {
+            Some((source, error)) => Err(crate::java_io::source_map_read_error(&source, &error)
+                .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_INIT)),
+            None => Ok(()),
+        }
     }
     /// Runs the native entry point, which discards the compiler when the process exits.
     /// A caller that keeps the runner can inspect its compiler after `run()`.
@@ -4355,10 +4384,12 @@ impl CommandLineRunner {
     // port: AbstractCommandLineRunner#outputManifest
     pub fn output_manifest(&mut self) -> Result<(), RunnerException> {
         self.output_manifest_or_bundle(&self.base.config.output_manifests.clone(), true)
+            .map_err(|e| e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_MANIFEST))
     }
     // port: AbstractCommandLineRunner#outputBundle
     pub fn output_bundle(&mut self) -> Result<(), RunnerException> {
         self.output_manifest_or_bundle(&self.base.config.output_bundles.clone(), false)
+            .map_err(|e| e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_BUNDLE))
     }
     // port: AbstractCommandLineRunner#outputManifestOrBundle
     pub fn output_manifest_or_bundle(
@@ -4390,7 +4421,11 @@ impl CommandLineRunner {
                     let mut out = self
                         .base
                         .file_name_to_output_writer2(Some(&path))
-                        .map_err(RunnerException::from)?
+                        .map_err(|e| {
+                            RunnerException::from(e).at(
+                                crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_MANIFEST_OR_BUNDLE_OF_CHUNK,
+                            )
+                        })?
                         .unwrap();
                     if is_manifest {
                         self.base
@@ -4406,7 +4441,10 @@ impl CommandLineRunner {
                 let mut out = self
                     .base
                     .file_name_to_output_writer2(Some(&path))
-                    .map_err(RunnerException::from)?
+                    .map_err(|e| {
+                        RunnerException::from(e)
+                            .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_MANIFEST_OR_BUNDLE)
+                    })?
                     .unwrap();
                 if self.base.config.chunk.is_empty() {
                     let chunk = self
@@ -4450,7 +4488,10 @@ impl CommandLineRunner {
             let mut out = self
                 .base
                 .file_name_to_output_writer2(Some(path))
-                .map_err(RunnerException::from)?
+                .map_err(|e| {
+                    RunnerException::from(e)
+                        .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNK_GRAPH)
+                })?
                 .unwrap();
             AbstractCommandLineRunner::<Compiler, CompilerOptions>::print_chunk_graph_json_to(
                 self.base
@@ -4495,10 +4536,10 @@ impl CommandLineRunner {
             );
             text.extend_from_slice(dot.as_bytes());
             text.push(b'\n');
-            let mut out = self
-                .base
-                .create_default_output()
-                .map_err(RunnerException::from)?;
+            let mut out = self.base.create_default_output().map_err(|e| {
+                RunnerException::from(e)
+                    .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_AST)
+            })?;
             out.write_all(&text).map_err(RunnerException::from)?;
             AbstractCommandLineRunner::<Compiler, CompilerOptions>::close_appendable(out)
                 .map_err(RunnerException::from)?;
@@ -4518,10 +4559,10 @@ impl CommandLineRunner {
             root.append_string_tree(compiler, &mut text)
                 .map_err(RunnerException::from)?;
             text.push('\n');
-            let mut out = self
-                .base
-                .create_default_output()
-                .map_err(RunnerException::from)?;
+            let mut out = self.base.create_default_output().map_err(|e| {
+                RunnerException::from(e)
+                    .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_TREE)
+            })?;
             out.write_all(text.as_bytes())
                 .map_err(RunnerException::from)?;
             AbstractCommandLineRunner::<Compiler, CompilerOptions>::close_appendable(out)
@@ -4544,7 +4585,11 @@ impl CommandLineRunner {
             let mut out = self
                 .base
                 .create_default_output()
-                .map_err(RunnerException::from)?;
+                .map_err(|e| {
+                    RunnerException::from(e).at(
+                        crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_TREE_JSON,
+                    )
+                })?;
             out.write_all(text.as_bytes())
                 .map_err(RunnerException::from)?;
             AbstractCommandLineRunner::<Compiler, CompilerOptions>::close_appendable(out)
@@ -4552,14 +4597,24 @@ impl CommandLineRunner {
             return Ok(0);
         }
         if self.base.config.skip_normal_outputs {
-            self.output_manifest()?;
-            self.output_bundle()?;
-            self.output_chunk_graph_json()?;
+            self.output_manifest().map_err(|e| {
+                e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_MANIFEST_ONLY)
+            })?;
+            self.output_bundle().map_err(|e| {
+                e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_BUNDLE_ONLY)
+            })?;
+            self.output_chunk_graph_json().map_err(|e| {
+                e.at(
+                    crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNK_GRAPH_ONLY,
+                )
+            })?;
             return Ok(0);
         }
         let result = result.unwrap();
         if options.get_output_js() != OutputJs::NONE && result.success {
-            self.output_chunk_graph_json()?;
+            self.output_chunk_graph_json().map_err(|e| {
+                e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNK_GRAPH)
+            })?;
             if chunks.is_none() {
                 self.base
                     .output_single_binary_for_cli(options)
@@ -4571,7 +4626,11 @@ impl CommandLineRunner {
                 if !self.base.is_output_in_json() {
                     self.base
                         .output_source_map(options, &self.base.config.js_output_file.clone())
-                        .map_err(RunnerException::from)?;
+                        .map_err(|e| {
+                            RunnerException::from(e).at(
+                                crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_SOURCE_MAP,
+                            )
+                        })?;
                 }
             } else {
                 let chunks = self
@@ -4585,7 +4644,12 @@ impl CommandLineRunner {
                     .to_vec();
                 if let Some(error) = self
                     .base
-                    .output_chunk_binary_and_source_maps(&chunks, options)?
+                    .output_chunk_binary_and_source_maps(&chunks, options)
+                    .map_err(|e| {
+                        e.at(
+                            crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNKS,
+                        )
+                    })?
                 {
                     self.base.compiler.as_mut().unwrap().report(
                         closure_jscomp::js_error::JSError::make_without_location(
@@ -4612,12 +4676,18 @@ impl CommandLineRunner {
                 .map_err(RunnerException::from)?;
                 out.flush().map_err(RunnerException::from)?;
             }
-            self.base.output_name_maps(self)?;
+            self.base.output_name_maps(self).map_err(|e| {
+                e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_NAME_MAPS)
+            })?;
             self.base
                 .output_string_map()
                 .map_err(RunnerException::from)?;
-            self.output_manifest()?;
-            self.output_bundle()?;
+            self.output_manifest().map_err(|e| {
+                e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_MANIFEST)
+            })?;
+            self.output_bundle().map_err(|e| {
+                e.at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_BUNDLE)
+            })?;
             if self.base.is_output_in_json() {
                 self.base
                     .output_json_stream()

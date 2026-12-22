@@ -1,0 +1,12 @@
+{
+ "argv": [
+  "--js",
+  "z.zip!/in.js",
+  "--js_output_file",
+  "o.js"
+ ],
+ "origin": "reviewed by hand against Java: the message of java.util.zip.ZipFile",
+ "unix": true,
+ "exit_code": 1,
+ "outputs": []
+}

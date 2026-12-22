@@ -47,6 +47,30 @@
  * questions.
  */
 /*
+ * Copyright (c) 1994, 2024, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+/*
  * Copyright (c) 2000, 2019, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
@@ -70,7 +94,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Ported from OpenJDK 21 (the src.zip of Temurin-21.0.12.1+1):
+// Ported from OpenJDK 21 (the src.zip of Temurin-21.0.12.1+1): java.base/java/lang/String.java,
 //   java.base/java/nio/charset/Charset.java, java.base/java/nio/charset/CharsetDecoder.java,
 //   java.base/java/nio/charset/CharsetEncoder.java, java.base/sun/nio/cs/UTF_8.java,
 //   java.base/sun/nio/cs/UnicodeDecoder.java.
@@ -206,6 +230,49 @@ pub fn ascii_string(units: &[u16]) -> Option<String> {
     String::from_utf8(units.iter().map(|&unit| unit as u8).collect()).ok()
 }
 // port: UTF_8.Decoder#decodeBufferLoop
+/// Where `String#newStringNoRepl` stops in text that is not in this charset, for its stack trace:
+/// the line of `String.java` that calls `throwMalformed`, and the length of the
+/// `MalformedInputException`. `None` for well-formed text, and for other charsets than US-ASCII and
+/// UTF-8.
+pub fn malformed_input(charset: Charset, bytes: &[u8]) -> Option<(u32, usize)> {
+    if charset == Charset::US_ASCII {
+        return (!bytes.is_ascii()).then_some((793, 1));
+    }
+    if charset != Charset::UTF_8 {
+        return None;
+    }
+    // port: String#decodeUTF8_UTF16
+    let not_continuation = |b: u8| b & 0xc0 != 0x80;
+    let bad_second_of_3 = |b1: u8, b2: u8| b1 == 0xe0 && b2 & 0xe0 == 0x80 || not_continuation(b2);
+    // The text before the first malformed byte is as Rust has it, too; Java looks at whole
+    // sequences from there on.
+    let start = std::str::from_utf8(bytes).err()?.valid_up_to();
+    let rest = &bytes[start..];
+    Some(match *rest {
+        [0xc2..=0xdf, _, ..] => (1135, 1),
+        [0xc2..=0xdf] => (1145, 1),
+        [0xe0..=0xef, b2, b3, ..] => {
+            if bad_second_of_3(rest[0], b2) || not_continuation(b3) {
+                (1155, 3)
+            } else {
+                (1164, 3) // a surrogate
+            }
+        }
+        [b1 @ 0xe0..=0xef, b2] if bad_second_of_3(b1, b2) => (1175, 2),
+        [0xe0..=0xef, ..] => (1181, 1),
+        [0xf0..=0xf7, _, _, _, ..] => (1194, 4),
+        [0xf5..=0xf7, ..] => (1208, 1),
+        [b1 @ 0xf0..=0xf4, b2, ..]
+            if b1 == 0xf0 && !(0x90..=0xbf).contains(&b2)
+                || b1 == 0xf4 && b2 & 0xf0 != 0x80
+                || not_continuation(b2) =>
+        {
+            (1208, 1)
+        }
+        [0xf0..=0xf4, ..] => (1214, 1),
+        _ => (1224, 1),
+    })
+}
 fn decode_utf8(bytes: &[u8], i: usize) -> (Vec<u16>, usize, bool) {
     let b = bytes[i];
     if b < 128 {

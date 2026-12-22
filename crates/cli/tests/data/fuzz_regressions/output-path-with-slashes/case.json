@@ -1,0 +1,20 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "x//y/",
+  "--create_source_map",
+  "m/",
+  "--output_manifest",
+  "l//"
+ ],
+ "origin": "reviewed by hand against Java: java.io.File leaves out doubled slashes and those at the end",
+ "unix": true,
+ "exit_code": 0,
+ "outputs": [
+  "l",
+  "m",
+  "x/y"
+ ]
+}

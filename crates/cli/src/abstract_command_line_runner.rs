@@ -20,6 +20,7 @@
 //   src/com/google/javascript/jscomp/Compiler.java,
 //   src/com/google/javascript/jscomp/FlagUsageException.java.
 
+use crate::java_frames::{ABSTRACT_COMMAND_LINE_RUNNER_CREATE_JS_CHUNKS_ADD_INPUT, JS_CHUNK_ADD};
 use crate::java_io::{OutputWriter, PrintStream};
 use closure_jscomp::check_level::CheckLevel;
 use closure_jscomp::source_map::{DetailLevel, Format, PrefixLocationMapping};
@@ -86,6 +87,29 @@ impl RunnerException {
         }
         self
     }
+}
+
+/// The `IllegalStateException` of `JSChunk.add` for the second input of one name in a chunk (a file
+/// that is given twice).
+pub(crate) fn check_input_names<'a>(
+    names: impl Iterator<Item = &'a str>,
+    chunk: &str,
+) -> Result<(), RunnerException> {
+    let mut seen = closure_rhino::fast_hash::LookupSet::default();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(RunnerException::java_exception(
+                "java.lang.IllegalStateException",
+                format!("{name} already exist in chunk {chunk}"),
+                vec![
+                    "com.google.common.base.Preconditions.checkState(Preconditions.java:889)"
+                        .into(),
+                ],
+            )
+            .at(JS_CHUNK_ADD));
+        }
+    }
+    Ok(())
 }
 
 // Throwable#printStackTrace and #printEnclosedStackTrace for RunnerException, ported from OpenJDK
@@ -1370,7 +1394,7 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
     pub fn create_js_chunks(
         specs: &[JsChunkSpec],
         inputs: &[CompilerInput],
-    ) -> Result<Vec<JSChunk>, FlagUsageException> {
+    ) -> Result<Vec<JSChunk>, RunnerException> {
         assert!(!specs.is_empty());
         let mut names = Vec::new();
         let mut chunks: IndexMap<String, JSChunk> = IndexMap::<_, _>::default();
@@ -1379,10 +1403,9 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         let mut minimum = 0i32;
         for spec in specs {
             if chunks.contains_key(&spec.name) {
-                return Err(FlagUsageException(format!(
-                    "Duplicate chunk name: {}",
-                    spec.name
-                )));
+                return Err(
+                    FlagUsageException(format!("Duplicate chunk name: {}", spec.name)).into(),
+                );
             }
             let chunk = JSChunk::new(&spec.name);
             for dep in &spec.deps {
@@ -1409,12 +1432,14 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             if expected > total {
                 return Err(FlagUsageException(format!(
                     "Not enough JS files specified. Expected {expected} but found {total}"
-                )));
+                ))
+                .into());
             }
             if expected < total {
                 return Err(FlagUsageException(format!(
                     "Too many JS files specified. Expected {expected} but found {total}"
-                )));
+                ))
+                .into());
             }
         }
         let mut left = total;
@@ -1423,7 +1448,10 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             if i == names.len() - 1 && count == -1 {
                 count = left;
             }
-            for input in &inputs[(left - count) as usize..left as usize] {
+            let inputs = &inputs[(left - count) as usize..left as usize];
+            check_input_names(inputs.iter().map(|input| input.get_name()), name)
+                .map_err(|e| e.at(ABSTRACT_COMMAND_LINE_RUNNER_CREATE_JS_CHUNKS_ADD_INPUT))?;
+            for input in inputs {
                 chunks[name].add(input.clone());
             }
             left -= count;
@@ -1683,24 +1711,32 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
     }
     // port: AbstractCommandLineRunner#maybeCreateDirsForPath
     pub fn maybe_create_dirs_for_path(path_prefix: &str) {
-        if !path_prefix.is_empty()
-            && let Some(parent) = std::path::Path::new(path_prefix).parent()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        crate::java_file::make_parent_dirs(path_prefix);
     }
     // port: AbstractCommandLineRunner#closeAppendable
     pub fn close_appendable(mut output: Box<dyn OutputWriter + '_>) -> std::io::Result<()> {
         output.flush()?;
         output.close()
     }
+    /// The path of the file that Java opens for the output `name`. Once the code is written to the
+    /// standard output, that is closed, which leaves `/dev/null` under its descriptor: what is
+    /// written to `/dev/stdout` afterwards is lost.
+    fn output_path<'n>(&self, name: &'n str) -> std::borrow::Cow<'n, str> {
+        let path = crate::java_file::path_of(name);
+        if self.default_js_output.is_closed() && crate::java_file::is_standard_output(&path) {
+            return "/dev/null".into();
+        }
+        path
+    }
     // port: AbstractCommandLineRunner#filenameToOutputStream
     pub fn filename_to_output_stream(
+        &self,
         file_name: Option<&str>,
     ) -> std::io::Result<Option<Box<dyn Write>>> {
         file_name
             .map(|name| {
-                std::fs::File::create(name)
+                let path = self.output_path(name);
+                std::fs::File::create(&*path)
                     .map(|file| {
                         // Rust-only (performance divergence): buffer output file writes (256 KiB)
                         // so small separators (e.g. `,` between `sourcesContent` entries) never
@@ -1710,7 +1746,7 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
                     })
                     .map_err(|error| {
                         std::io::Error::other(
-                            crate::java_io::file_not_found(error, name, true, true)
+                            crate::java_io::file_not_found(error, &path, true, true)
                                 .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM),
                         )
                     })
@@ -1749,7 +1785,8 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         if self.is_in_test_mode() {
             return Ok(Some(Box::new(std::io::Cursor::new(Vec::<u8>::new()))));
         }
-        Ok(Self::filename_to_output_stream(file_name)
+        Ok(self
+            .filename_to_output_stream(file_name)
             .map_err(|e| {
                 std::io::Error::other(
                     RunnerException::from(e)
@@ -1769,7 +1806,8 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         if self.is_in_test_mode() {
             return Ok(Some(Box::new(std::io::Cursor::new(Vec::<u8>::new()))));
         }
-        Ok(Self::filename_to_output_stream(file_name)
+        Ok(self
+            .filename_to_output_stream(file_name)
             .map_err(|e| {
                 std::io::Error::other(
                     RunnerException::from(e)
@@ -1828,6 +1866,7 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
             || options.get_debug_log_directory().is_some()
             || config.restored_compilation_stage != -1
             || config.typed_ast_list_input_filename.is_some()
+            || config.skip_normal_outputs
             || self.is_in_test_mode()
         {
             return false;
@@ -2237,7 +2276,7 @@ impl
         let Some(filename) = &self.config.save_compilation_state_to_filename else {
             return;
         };
-        let result = std::fs::File::create(filename).and_then(|file| {
+        let result = std::fs::File::create(&*self.output_path(filename)).and_then(|file| {
             self.compiler
                 .as_mut()
                 .unwrap()
@@ -2311,7 +2350,15 @@ impl
             .map_err(std::io::Error::other)?
             .unwrap();
         Self::maybe_create_dirs_for_path(&out_name);
-        let mut out = self.file_name_to_output_writer2(Some(&out_name))?.unwrap();
+        let mut out = self
+            .file_name_to_output_writer2(Some(&out_name))
+            .map_err(|e| {
+                std::io::Error::other(
+                    RunnerException::from(e)
+                        .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_SOURCE_MAP),
+                )
+            })?
+            .unwrap();
         let mut writer = crate::java_io::StreamingFmtWriter::new(&mut *out);
         let fmt_res = if let Some((name, mut prepared)) = prepared_map
             && name == associated_name
@@ -2377,27 +2424,59 @@ impl
             variable_map_output_path.and_then(|p| compiler.get_variable_map().map(|m| (p, m)));
         let prop_job =
             property_map_output_path.and_then(|p| compiler.get_property_map().map(|m| (p, m)));
-        match (var_job, prop_job) {
-            (Some((var_path, var_map)), Some((prop_path, prop_map))) => {
-                // Rust-only (performance divergence): write variable and property renaming reports
-                // concurrently; report any variable-map error first to match sequential order.
-                let (prop_res, var_res) = closure_rhino::helper_threads::run_beside(
-                    std::thread::Builder::new(),
-                    || prop_map.save(&prop_path),
-                    || var_map.save(&var_path),
-                );
-                var_res.map_err(RunnerException::from)?;
-                prop_res.map_err(RunnerException::from)?;
-            }
-            (Some((var_path, var_map)), None) => {
-                var_map.save(&var_path).map_err(RunnerException::from)?;
-            }
-            (None, Some((prop_path, prop_map))) => {
-                prop_map.save(&prop_path).map_err(RunnerException::from)?;
-            }
-            (None, None) => {}
+        // Rust-only (performance divergence): write variable and property renaming reports
+        // concurrently if both files can be opened and are two regular files; report any
+        // variable-map error first to match sequential order.
+        if let (Some((var_path, var_map)), Some((prop_path, prop_map))) = (&var_job, &prop_job)
+            && let Some([mut var_file, mut prop_file]) =
+                Self::open_together([&self.output_path(var_path), &self.output_path(prop_path)])
+        {
+            let (prop_res, var_res) = closure_rhino::helper_threads::run_beside(
+                std::thread::Builder::new(),
+                || prop_file.write_all(&prop_map.to_bytes()),
+                || var_file.write_all(&var_map.to_bytes()),
+            );
+            var_res.map_err(RunnerException::from)?;
+            prop_res.map_err(RunnerException::from)?;
+            return Ok(());
+        }
+        for (job, frame) in [
+            (
+                var_job,
+                crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_VARIABLE_MAP,
+            ),
+            (
+                prop_job,
+                crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_PROPERTY_MAP,
+            ),
+        ] {
+            let Some((path, map)) = job else {
+                continue;
+            };
+            // As `VariableMap::save`, with the frames of Java for the error.
+            let path = self.output_path(&path);
+            std::fs::File::create(&*path)
+                .map_err(|e| crate::java_io::variable_map_open_error(e, &path).at(frame))?
+                .write_all(&map.to_bytes())
+                .map_err(RunnerException::from)?;
         }
         Ok(())
+    }
+    /// Opens the files for writing, in this order. `None` if one cannot be opened (those after it are
+    /// left alone), is no regular file, or is another one of them under a second name.
+    fn open_together<const N: usize>(paths: [&str; N]) -> Option<[std::fs::File; N]> {
+        use crate::unchanged_sources::{are_distinct, is_regular_or_new};
+        if !paths.iter().all(|path| is_regular_or_new(path)) {
+            return None;
+        }
+        let mut files = Vec::with_capacity(N);
+        for path in paths {
+            files.push(std::fs::File::create(path).ok()?);
+        }
+        if !are_distinct(files.iter()) {
+            return None;
+        }
+        files.try_into().ok()
     }
     // port: AbstractCommandLineRunner#outputStringMap
     pub fn output_string_map(&self) -> std::io::Result<()> {
@@ -2825,18 +2904,18 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
     fn open_chunk_files(
         specs: &[(String, String, String)],
     ) -> Option<Vec<(std::fs::File, std::fs::File)>> {
+        use crate::java_file::path_of;
         use crate::unchanged_sources::{are_distinct, is_regular_or_new};
-        if !specs
-            .iter()
-            .all(|(map, code, _)| is_regular_or_new(map) && is_regular_or_new(code))
-        {
+        if !specs.iter().all(|(map, code, _)| {
+            is_regular_or_new(&path_of(map)) && is_regular_or_new(&path_of(code))
+        }) {
             return None;
         }
         let mut files = Vec::with_capacity(specs.len());
         for (map, code, _) in specs {
-            let map = std::fs::File::create(map).ok()?;
+            let map = std::fs::File::create(&*path_of(map)).ok()?;
             Self::maybe_create_dirs_for_path(code);
-            files.push((map, std::fs::File::create(code).ok()?));
+            files.push((map, std::fs::File::create(&*path_of(code)).ok()?));
         }
         are_distinct(files.iter().flat_map(|(map, code)| [map, code])).then_some(files)
     }
@@ -3077,13 +3156,20 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                     let path = self.expand_source_map_path(options, Some(&chunk.get_name()))?;
                     map_file_out = self
                         .file_name_to_output_writer2(path.as_deref())
-                        .map_err(RunnerException::from)?;
+                        .map_err(|e| {
+                            RunnerException::from(e).at(
+                                crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNKS_SOURCE_MAP,
+                            )
+                        })?;
                 }
                 let filename = self.get_chunk_output_file_name(&chunk.get_name())?;
                 Self::maybe_create_dirs_for_path(&filename);
                 let mut out = self
                     .file_name_to_legacy_output_writer(Some(&filename))
-                    .map_err(RunnerException::from)?
+                    .map_err(|e| {
+                        RunnerException::from(e)
+                            .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNKS_CODE)
+                    })?
                     .unwrap();
                 let mut prepared_chunk = prepared.as_mut().map(|p| p.next().unwrap());
                 let prepared_map = prepared_chunk
@@ -3102,6 +3188,9 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                     tracker.set_current_chunk_context(chunk.clone());
                     self.write_chunk_output(&filename, &mut out, &mut tracker, chunk)?;
                 }
+                // Java writes the map to its buffer before it closes the code file, and the map's file
+                // after that: the map stays empty if the code cannot be written.
+                Self::close_appendable(out).map_err(RunnerException::from)?;
                 if options.should_gather_source_map_info() {
                     let out = map_file_out.as_mut().unwrap();
                     let mut writer = crate::java_io::StreamingFmtWriter::new(&mut **out);
@@ -3123,7 +3212,6 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                     writer.finish().map_err(RunnerException::from)?;
                     fmt_res.map_err(RunnerException::from)?;
                 }
-                Self::close_appendable(out).map_err(RunnerException::from)?;
                 if Self::should_generate_map_per_chunk(options)
                     && let Some(map) = map_file_out.take()
                 {

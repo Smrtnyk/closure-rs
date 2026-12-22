@@ -726,7 +726,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   callable in place with the same bookkeeping (Java's executor starts a thread per call, six
   per compile); the thread is parked, not joined, when the exit code is known. One allocator
   heap serves the whole compile instead of one per stage: less memory (6-25% less peak RSS)
-  and no heap collection at each thread's exit.
+  and no heap collection at each thread's exit. If a limit on the address space leaves no room for
+  that stack, a smaller one is tried (down to an eighth), and else the first thread compiles.
 - `jscomp/source_map.rs` `addMapping`, `source_file_mapping.rs` `get_source_mapping_cached`,
   `compiler_source_excerpt_provider.rs`: the output source map keeps the parsed input map of
   the file it is mapping and the original path it last resolved, so that mapping a printed
@@ -1382,6 +1383,15 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   sections of the compiler, the source map writer and the runner. It is one if `/proc/self/limits`
   limits the address space or the data size: the stacks of helper threads count there although they
   are hardly used, and the compilation would run out of memory.
+- `cli/abstract_command_line_runner.rs` (`output_name_maps`, `open_together`): the two renaming
+  reports are written at the same time, after both files were opened in Java's order, if they are
+  two regular files (or new ones); else one after another, as in Java, which writes no property map
+  after an error of the variable map.
+- `cli/java_file.rs`: names of output files are used as `java.io.File` normalizes them, and their
+  directories made as by `File.mkdirs` (not a divergence: Rust's own functions differ). An output
+  named `/dev/stdout` after the code went to the standard output is lost, because Java has closed it
+  by then. Not reproduced: the frames of the JDK below an error while an output is written (a full
+  disk); they depend on how much text Java's buffers held.
 - `rhino/helper_threads.rs` (`run_on_threads`, `run_beside`): how parallel sections start their
   helpers. The system may refuse a thread (a limit on tasks or on the address space). The calling
   thread always takes part, takes items from the same source as the helpers and does alone what no
@@ -1390,7 +1400,7 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   do the same: the prebuild of `compiler_input.rs` does the chunk of a refused thread on the caller,
   the sourcesContent writer of `source_map_generator_v3.rs` escapes the text itself without helpers,
   the parse workers, the background decode of input source maps and `head_start.rs` only prepare
-  what the compiler otherwise makes itself. Only the compiler thread has to start. Tests: the
+  what the compiler otherwise makes itself. Tests: the
   module's unit tests, `cli/tests/limited_memory_cli_test.rs`.
 - `jscomp/syntactic_scope_cache.rs` (`stamp_declaration_change`), `scope.rs` (`set_parent`,
   `set_depth_below_parent`): in a function's change scope, a kept syntactic scope goes stale only
@@ -2081,8 +2091,11 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   by device and inode, elsewhere by length and times; an output that does not exist yet and has `..`
   in its path counts as doubt. Otherwise the code is read where Java reads it, at the start and at
   every reset of the map, and `prepare_chunk_outputs` is not used, because Java resets the map after
-  it opened the files of the first chunk, one of which may be a source. A file that cannot be read
-  is reported by the parser.
+  it opened the files of the first chunk, one of which may be a source. Without chunks Java ends the
+  run in `Compiler.init` if it cannot read a source ("Cannot read code of a source map's source
+  file."): when the code is read later, the runner looks for such a source once the compilation has
+  errors, before it reports them (`Compiler::source_map_read_error`). With chunks the parser reports
+  the file, as in Java.
 - `jscomp/source_map_input.rs` (`decode_raw`, `adopt_decoded_from`), `jscomp/source_file.rs`
   (`has_code_of_by_bytes`): an input source map's text is read without keeping it in its source file
   (Java keeps it until the end) and dropped once parsed; a map that replaces another of the same

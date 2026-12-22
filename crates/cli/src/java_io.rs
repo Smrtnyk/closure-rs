@@ -556,6 +556,190 @@ pub fn variable_map_load_error(
         .at(crate::java_frames::VARIABLE_MAP_LOAD_READ)
 }
 
+/// The `FileNotFoundException` of a name map that cannot be opened for writing, up to
+/// `VariableMap.save`.
+pub fn variable_map_open_error(
+    error: io::Error,
+    path: &str,
+) -> crate::abstract_command_line_runner::RunnerException {
+    file_not_found(error, path, true, false)
+        .at("com.google.common.io.Files$FileByteSink.openStream(Files.java:194)")
+        .at("com.google.common.io.Files$FileByteSink.openStream(Files.java:182)")
+        .at("com.google.common.io.ByteSink.write(ByteSink.java:101)")
+        .at("com.google.common.io.Files.write(Files.java:269)")
+        .at(crate::java_frames::VARIABLE_MAP_SAVE_WRITE)
+}
+
+/// The `RuntimeException` of `Compiler#addFilesToSourceMap` for a source that cannot be read, up to
+/// `Compiler.init`.
+pub fn source_map_read_error(
+    source: &closure_jscomp::source_file::SourceFile,
+    error: &closure_rhino::java_lang::io_exception::IOException,
+) -> crate::abstract_command_line_runner::RunnerException {
+    use crate::{abstract_command_line_runner::RunnerException, java_frames::*};
+    let cause = if source.is_zip_entry() {
+        zip_read_error(source, error)
+    } else {
+        file_read_error(source, error)
+    };
+    RunnerException::java_exception(
+        "java.lang.RuntimeException",
+        "Cannot read code of a source map's source file.".into(),
+        vec![COMPILER_ADD_FILES_ERROR.into()],
+    )
+    .caused_by(
+        cause
+            .at(SOURCE_FILE_GET_CODE)
+            .at(COMPILER_ADD_FILES_GET_CODE),
+    )
+    .at(COMPILER_INIT_ADD_FILES)
+}
+
+/// The exception that `java.nio.file` throws for an error of the system, up to `frames`.
+fn nio_exception(
+    kind: io::ErrorKind,
+    message: String,
+    frames: &[&str],
+) -> crate::abstract_command_line_runner::RunnerException {
+    let (class, line) = match kind {
+        io::ErrorKind::NotFound => ("NoSuchFileException", 92),
+        io::ErrorKind::PermissionDenied => ("AccessDeniedException", 90),
+        _ => ("FileSystemException", 100),
+    };
+    let translate = format!(
+        "java.base/sun.nio.fs.UnixException.translateToIOException(UnixException.java:{line})"
+    );
+    let exception = [
+        &*translate,
+        "java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:106)",
+        "java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:111)",
+    ];
+    crate::abstract_command_line_runner::RunnerException::java_exception(
+        &format!("java.nio.file.{class}"),
+        message,
+        exception.iter().chain(frames).map(|&f| f.into()).collect(),
+    )
+}
+
+/// The exception of `Files.readString`, up to `SourceFile.CodeLoader.OnDisk.loadUncachedCode`.
+fn file_read_error(
+    source: &closure_jscomp::source_file::SourceFile,
+    error: &closure_rhino::java_lang::io_exception::IOException,
+) -> crate::abstract_command_line_runner::RunnerException {
+    use crate::{abstract_command_line_runner::RunnerException, java_frames::*};
+    let path = source.file_read().unwrap();
+    if let Err(open_error) = std::fs::File::open(path) {
+        return nio_exception(
+            open_error.kind(),
+            error.get_message().into(),
+            &[
+                "java.base/sun.nio.fs.UnixFileSystemProvider.newByteChannel(UnixFileSystemProvider.java:261)",
+                "java.base/java.nio.file.Files.newByteChannel(Files.java:380)",
+                "java.base/java.nio.file.Files.newByteChannel(Files.java:432)",
+                "java.base/java.nio.file.Files.readAllBytes(Files.java:3281)",
+                "java.base/java.nio.file.Files.readString(Files.java:3359)",
+            ],
+        )
+        .at(SOURCE_FILE_READ_STRING);
+    }
+    let exception =
+        RunnerException::java_exception("java.io.IOException", error.get_message().into(), vec![])
+            .at(SOURCE_FILE_DECODE_ERROR);
+    let charset = source.charset();
+    let malformed = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| closure_rhino::java_lang::charset::malformed_input(charset, &bytes));
+    let Some((line, length)) = malformed else {
+        return exception;
+    };
+    let mut frames = vec!["java.base/java.lang.String.throwMalformed(String.java:1268)".to_owned()];
+    if charset == closure_rhino::java_lang::charset::Charset::US_ASCII {
+        frames.push("java.base/java.lang.String.throwMalformed(String.java:1273)".into());
+        frames.push(format!(
+            "java.base/java.lang.String.newStringNoRepl1(String.java:{line})"
+        ));
+    } else {
+        frames.push(format!(
+            "java.base/java.lang.String.decodeUTF8_UTF16(String.java:{line})"
+        ));
+        frames.push("java.base/java.lang.String.newStringUTF8NoRepl(String.java:749)".into());
+        frames.push("java.base/java.lang.String.newStringNoRepl1(String.java:780)".into());
+    }
+    exception.caused_by(
+        RunnerException::java_exception(
+            "java.nio.charset.MalformedInputException",
+            format!("Input length = {length}"),
+            frames,
+        )
+        .at("java.base/java.lang.String.newStringNoRepl(String.java:762)")
+        .at("java.base/java.lang.System$2.newStringNoRepl(System.java:2481)")
+        .at("java.base/java.nio.file.Files.readString(Files.java:3362)")
+        .at(SOURCE_FILE_READ_STRING),
+    )
+}
+
+/// The exception of `JSCompZipFileCache.CachedZipFile.refreshIfNeeded`, up to
+/// `SourceFile.CodeLoader.AtZip.loadUncachedCode`.
+fn zip_read_error(
+    source: &closure_jscomp::source_file::SourceFile,
+    error: &closure_rhino::java_lang::io_exception::IOException,
+) -> crate::abstract_command_line_runner::RunnerException {
+    use crate::{abstract_command_line_runner::RunnerException, java_frames::*};
+    let path = source.file_read().unwrap();
+    let message = error.get_message().to_owned();
+    let exception = if let Err(stat_error) = std::fs::metadata(path) {
+        nio_exception(
+            stat_error.kind(),
+            message,
+            &[
+                "java.base/sun.nio.fs.UnixFileAttributeViews$Basic.readAttributes(UnixFileAttributeViews.java:55)",
+                "java.base/sun.nio.fs.UnixFileSystemProvider.readAttributes(UnixFileSystemProvider.java:171)",
+                "java.base/sun.nio.fs.LinuxFileSystemProvider.readAttributes(LinuxFileSystemProvider.java:99)",
+                "java.base/java.nio.file.Files.readAttributes(Files.java:1854)",
+                "java.base/java.nio.file.Files.getLastModifiedTime(Files.java:2397)",
+            ],
+        )
+        .at(CACHED_ZIP_FILE_LAST_MODIFIED)
+    } else {
+        let (class, frames): (_, &[&str]) = if std::fs::File::open(path).is_err() {
+            (
+                "java.io.FileNotFoundException",
+                &[
+                    "java.base/java.io.RandomAccessFile.open0(Native Method)",
+                    "java.base/java.io.RandomAccessFile.open(RandomAccessFile.java:356)",
+                    "java.base/java.io.RandomAccessFile.<init>(RandomAccessFile.java:273)",
+                    "java.base/java.io.RandomAccessFile.<init>(RandomAccessFile.java:223)",
+                    "java.base/java.util.zip.ZipFile$Source.<init>(ZipFile.java:1492)",
+                ],
+            )
+        } else if message == closure_jscomp::js_comp_zip_file_cache::NO_END_HEADER {
+            (
+                "java.util.zip.ZipException",
+                &[
+                    "java.base/java.util.zip.ZipFile$Source.findEND(ZipFile.java:1649)",
+                    "java.base/java.util.zip.ZipFile$Source.initCEN(ZipFile.java:1657)",
+                    "java.base/java.util.zip.ZipFile$Source.<init>(ZipFile.java:1495)",
+                ],
+            )
+        } else {
+            ("java.util.zip.ZipException", &[])
+        };
+        let frames = frames.iter().map(|&frame| frame.into()).collect();
+        RunnerException::java_exception(class, message, frames)
+            .at("java.base/java.util.zip.ZipFile$Source.get(ZipFile.java:1458)")
+            .at("java.base/java.util.zip.ZipFile$CleanableResource.<init>(ZipFile.java:724)")
+            .at("java.base/java.util.zip.ZipFile.<init>(ZipFile.java:251)")
+            .at("java.base/java.util.zip.ZipFile.<init>(ZipFile.java:180)")
+            .at("java.base/java.util.zip.ZipFile.<init>(ZipFile.java:194)")
+            .at(CACHED_ZIP_FILE_OPEN)
+    };
+    exception
+        .at(CACHED_ZIP_FILE_GET_ENTRY_STREAM)
+        .at(ZIP_FILE_CACHE_GET_ENTRY_STREAM)
+        .at(SOURCE_FILE_ZIP_OPEN)
+        .at(SOURCE_FILE_ZIP_READ)
+}
+
 /// Java PrintStream suppresses write/flush IOException and remembers the trouble bit.
 /// FileOutputStreams opened for output writers retain their ordinary throwing behavior.
 struct PrintStreamState {
@@ -586,6 +770,9 @@ impl PrintStream {
             state.stream = Box::new(io::sink());
             state.closed = true;
         }
+    }
+    pub fn is_closed(&self) -> bool {
+        self.0.borrow().closed
     }
     // port: PrintStream#checkError
     pub fn check_error(&mut self) -> bool {

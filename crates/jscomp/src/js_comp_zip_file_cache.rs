@@ -58,6 +58,8 @@ struct CachedZipFile {
     last_modified: Option<SystemTime>,
     entry_indices: IndexMap<String, usize>,
 }
+/// The message of the `ZipException` for a file that is no zip file.
+pub const NO_END_HEADER: &str = "zip END header not found";
 impl CachedZipFile {
     // port: JSCompZipFileCache.CachedZipFile#CachedZipFile
     fn new(zip_name: &str) -> Self {
@@ -104,9 +106,18 @@ impl CachedZipFile {
             return Ok(());
         }
         self.maybe_close();
-        let file = fs::File::open(&self.path).map_err(|e| IOException::from_io(e, &self.path))?;
-        self.zip_file =
-            Some(zip::ZipArchive::new(file).map_err(|e| IOException::new(e.to_string()))?);
+        // The errors of `java.util.zip.ZipFile`.
+        let file = fs::File::open(&self.path).map_err(|e| {
+            IOException::new(format!("{} ({})", self.path, IOException::reason(&e)))
+        })?;
+        self.zip_file = Some(zip::ZipArchive::new(file).map_err(|e| {
+            IOException::new(match e {
+                zip::result::ZipError::InvalidArchive(why) if why.contains("EOCD") => {
+                    NO_END_HEADER.to_owned()
+                }
+                e => e.to_string(),
+            })
+        })?);
         self.entry_indices.clear();
         let archive = self.zip_file.as_mut().unwrap();
         for index in 0..archive.len() {

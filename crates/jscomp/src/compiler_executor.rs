@@ -29,6 +29,8 @@ pub struct CompilerExecutor {
     debug_message: Option<String>,
 }
 pub const COMPILER_STACK_SIZE: usize = 1 << 26;
+/// The smallest stack to try if the system refuses a thread with `COMPILER_STACK_SIZE`.
+const MIN_COMPILER_STACK_SIZE: usize = 1 << 23;
 /// Rust-only (performance divergence): work for the process's first thread, which otherwise only
 /// waits for the compiler thread (`run_on_waiting_thread`).
 type Job = Box<dyn FnOnce() + Send>;
@@ -100,8 +102,12 @@ impl CompilerExecutor {
         let _ = WAITING_THREAD.set(Box::new(move |job| {
             let _ = jobs.send(Event::Job(job));
         }));
-        Self::get_default_executor_service()
-            .spawn(move || {
+        // Kept here: what a thread that cannot be started is given is dropped.
+        let process = Arc::new(Mutex::new(Some((sender, f))));
+        let run = |process: Arc<Mutex<Option<_>>>| {
+            move || {
+                let (sender, f): (mpsc::Sender<Event<T>>, _) =
+                    process.lock().unwrap().take().expect("run once");
                 PROCESS_COMPILER_THREAD.with(|flag| flag.set(true));
                 // Rust-only (performance divergence): keep a thread-local string-pool cache on the
                 // compiler thread so interning avoids shard mutex locks across the compilation.
@@ -112,8 +118,25 @@ impl CompilerExecutor {
                 loop {
                     thread::park();
                 }
-            })
-            .expect("Unable to start compiler thread");
+            }
+        };
+        // Where the address space is limited (`ulimit -v`), there may be room for a smaller stack
+        // only, or for none: this thread has one.
+        let mut stack_size = COMPILER_STACK_SIZE;
+        while Self::get_default_executor_service()
+            .stack_size(stack_size)
+            .spawn(run(process.clone()))
+            .is_err()
+        {
+            stack_size /= 2;
+            if stack_size < MIN_COMPILER_STACK_SIZE {
+                let (_, f) = process.lock().unwrap().take().expect("run once");
+                // No thread waits for jobs: they are dropped (`run_on_waiting_thread`).
+                drop(receiver);
+                PROCESS_COMPILER_THREAD.with(|flag| flag.set(true));
+                return closure_rhino::rhino_string_pool::RhinoStringPool::with_thread_cache(f);
+            }
+        }
         loop {
             match receiver
                 .recv()

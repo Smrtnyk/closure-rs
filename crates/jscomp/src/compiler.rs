@@ -289,6 +289,11 @@ pub struct Compiler {
     defer_input_source_maps: bool,
     /// Rust-only (performance divergence): see `set_sources_stay_unchanged`.
     sources_stay_unchanged: bool,
+    /// See `source_map_read_error`.
+    source_map_read_error: Option<(
+        Arc<SourceFile>,
+        closure_rhino::java_lang::io_exception::IOException,
+    )>,
     pending_source_map_files: Vec<Arc<crate::source_map_input::SourceMapInput>>,
 }
 
@@ -427,6 +432,7 @@ impl Compiler {
             deferred_json_presences: IndexMap::<_, _>::default(),
             defer_input_source_maps: false,
             sources_stay_unchanged: false,
+            source_map_read_error: None,
             pending_source_map_files: Vec::new(),
         }
     }
@@ -590,7 +596,30 @@ impl Compiler {
             chunk.add(CompilerInput::new_with_extern(source.clone(), false));
         }
         self.init_chunks(externs, vec![chunk], options);
-        self.add_files_to_source_map(sources);
+        self.source_map_read_error = self.add_files_to_source_map(sources).err();
+    }
+    /// The first of `sources`, given to `init`, that cannot be read for the `sourcesContent` of the
+    /// source map. Java throws a `RuntimeException` in `init` then ("Cannot read code of a source
+    /// map's source file."), which ends the run. If they are read later
+    /// (`set_sources_stay_unchanged`), this is known once there was an error: ask again after the
+    /// compilation.
+    pub fn source_map_read_error(
+        &mut self,
+        sources: &[Arc<SourceFile>],
+    ) -> Option<(
+        Arc<SourceFile>,
+        closure_rhino::java_lang::io_exception::IOException,
+    )> {
+        if self.sources_stay_unchanged
+            && self.has_errors()
+            && self.source_map.is_some()
+            && self.get_options().get_source_map_include_sources_content()
+        {
+            return sources
+                .iter()
+                .find_map(|source| Some((source.clone(), source.get_code().err()?)));
+        }
+        self.source_map_read_error.take()
     }
 
     // port: Compiler#getErrors
@@ -1253,7 +1282,8 @@ impl Compiler {
             &format!("{SYNTHETIC_FILE_NAME_PREFIX}{filename}] "),
             js,
         ));
-        self.add_files_to_source_map(std::slice::from_ref(&source));
+        // Code in memory can be read.
+        let _ = self.add_files_to_source_map(std::slice::from_ref(&source));
         self.parse_code_helper(source)
     }
     // port: Compiler#getDefaultErrorReporter
@@ -1755,18 +1785,34 @@ impl Compiler {
             && self.get_options().get_source_map_include_sources_content()
     }
     // port: Compiler#addFilesToSourceMap
-    fn add_files_to_source_map(&self, files: &[Arc<SourceFile>]) {
+    fn add_files_to_source_map(
+        &self,
+        files: &[Arc<SourceFile>],
+    ) -> Result<
+        (),
+        (
+            Arc<SourceFile>,
+            closure_rhino::java_lang::io_exception::IOException,
+        ),
+    > {
+        let mut unreadable = Ok(());
         if self.get_options().get_source_map_include_sources_content()
             && let Some(map) = &self.source_map
         {
             let mut map = map.lock().unwrap();
             for file in files {
-                // A file that cannot be read is reported when it is parsed.
-                if !self.sources_stay_unchanged
-                    && let Ok(code) = file.get_code()
-                {
-                    map.add_source_file(&file.get_name().into(), Some(&code));
-                    continue;
+                if !self.sources_stay_unchanged {
+                    match file.get_code() {
+                        Ok(code) => {
+                            map.add_source_file(&file.get_name().into(), Some(&code));
+                            continue;
+                        }
+                        // Java throws here. A caller that goes on gets the error from the parser.
+                        Err(error) if unreadable.is_ok() => {
+                            unreadable = Err((file.clone(), error));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 // Rust-only (performance divergence): Java reads every file's code here; it is
                 // read when a map that names the file is written, without retaining it in
@@ -1823,6 +1869,7 @@ impl Compiler {
                 }
             }
         }
+        unreadable
     }
     // port: Compiler#compile(SourceFile, SourceFile, CompilerOptions)
     pub fn compile_single(
@@ -5971,7 +6018,8 @@ impl Compiler {
                     })
                     .map(|input| input.get_source_file_arc())
                     .collect();
-                self.add_files_to_source_map(&files);
+                // They were read before, or their errors reported.
+                let _ = self.add_files_to_source_map(&files);
             }
         }
     }
@@ -7362,7 +7410,8 @@ impl Compiler {
                 &format!("js/{resource_name}.js"),
             );
         let source = Arc::new(SourceFile::from_code(path, original_code));
-        self.add_files_to_source_map(std::slice::from_ref(&source));
+        // Code in memory can be read.
+        let _ = self.add_files_to_source_map(std::slice::from_ref(&source));
         self.parse_code_helper(source)
     }
 }

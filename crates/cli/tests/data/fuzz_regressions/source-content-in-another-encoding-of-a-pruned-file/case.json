@@ -1,0 +1,20 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js",
+  "c.js",
+  "--dependency_mode",
+  "PRUNE",
+  "--entry_point",
+  "goog:a",
+  "--js_output_file",
+  "o.js",
+  "--create_source_map",
+  "o.map",
+  "--source_map_include_content"
+ ],
+ "origin": "reviewed by hand against Java: Compiler.addFilesToSourceMap reads every source",
+ "exit_code": 254,
+ "outputs": []
+}

@@ -1,0 +1,12 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "n/q/../m/o.js"
+ ],
+ "origin": "reviewed by hand against Java: File.mkdirs makes n/m, but not n/q",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": []
+}
