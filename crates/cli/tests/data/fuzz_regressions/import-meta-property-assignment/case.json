@@ -1,0 +1,14 @@
+{
+ "argv": [
+  "--js",
+  "in.js",
+  "--chunk=m:1",
+  "--chunk_output_type=ES_MODULES",
+  "--chunk_output_path_prefix=out/"
+ ],
+ "origin": "review of the leading checks: assigning to a property of `import.meta`",
+ "exit_code": 0,
+ "outputs": [
+  "out/m.js"
+ ]
+}

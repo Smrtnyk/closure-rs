@@ -1842,7 +1842,7 @@ pub(crate) fn close_type_resolver(
                 outcome = Some("verified".to_owned());
             }
             Err(reason) => {
-                registry.resolution_watch_stop();
+                registry.resolution_compare(ast, data, &slot);
                 outcome = Some(format!("not applicable: {reason}"));
             }
         }
@@ -3128,6 +3128,41 @@ mod tests {
             "{:?}",
             restored.diagnostics
         );
+    }
+
+    /// `ExternTypes::may_match_differently` passes over the type of `Window`: a check of all extern
+    /// statements never asks whether it matches a structural interface.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn extern_types_compared_structurally() {
+        // Another prototype of an extern class has `TypeCheck` look at every statement.
+        let source = "AudioListener.prototype = Object.create(AudioNode.prototype); window.x = 1;";
+        let mut names: Vec<String> = Vec::new();
+        for all_warnings in [false, true] {
+            let mut options = options();
+            if all_warnings {
+                options.set_warning_level(
+                    crate::diagnostic_groups::STRICT_CHECK_TYPES.clone(),
+                    crate::check_level::CheckLevel::WARNING,
+                );
+            }
+            options.set_checks_only(true);
+            let mut compiler = Compiler::new();
+            compiler.get_type_registry().take_structural_comparisons();
+            let input = Arc::new(SourceFile::from_code("app.js", source));
+            compiler.compile(&externs(), &[input], options);
+            assert_eq!(compiler.typed_externs.outcome.as_deref(), Some("restored"));
+            let compared = compiler.get_type_registry().take_structural_comparisons();
+            assert!(!compared.is_empty());
+            let reg = compiler.get_type_registry();
+            names.extend(compared.iter().map(|(subtype, _)| {
+                let ctor = subtype.get_constructor(reg);
+                ctor.and_then(|ctor| ctor.get_reference_name(reg))
+                    .map_or_else(String::new, |name| name.to_string())
+            }));
+        }
+        assert!(names.iter().any(|name| name == "Array"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "Window"), "{names:?}");
     }
 
     /// `TypeCheck#is_known_good_nominal_type`: with restored externs, the classes of the bundle whose

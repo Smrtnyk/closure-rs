@@ -64,7 +64,7 @@ use closure_jstype::{
     JSTypeRegistry, TypeId,
     function_type::Parameter,
     js_type::SubtypingMode,
-    js_type_registry::PropDefinitionKind,
+    js_type_registry::{PropDefinitionKind, extern_changes::ExternTypes},
     prelude::{
         EnumElementType, EnumType, FunctionType, JSType, NamedType, ObjectType, TemplatizedType,
     },
@@ -505,7 +505,8 @@ const TC_FLAG_IS_LOW_CONFIDENCE: u16 = 1 << 9;
 /// their owning types or global bindings.
 struct BundledExternCheckState {
     fast_extern_active: bool,
-    typed_externs_restored: bool,
+    /// The externs' types when they were restored (`typed_externs`), and what changed since.
+    extern_types: Option<ExternTypes>,
     /// Sorted coalesced `[start, end)` arena-index ranges of verified `BundledScript` prefixes, and
     /// that of the statements appended to them when `typed_externs_restored`.
     bundled_ranges: Vec<(u32, u32)>,
@@ -514,7 +515,9 @@ struct BundledExternCheckState {
 }
 
 impl BundledExternCheckState {
-    fn for_externs(compiler: &AbstractCompiler, externs_root: NodeId) -> Self {
+    /// None when every statement must be checked: the program changed a type of the externs in
+    /// another way than by adding properties.
+    fn for_externs(compiler: &mut AbstractCompiler, externs_root: NodeId) -> Option<Self> {
         let typed_externs_restored = compiler.typed_externs.outcome.as_deref() == Some("restored");
         let mut ranges: Vec<(u32, u32)> = Vec::new();
         if externs_root.is_root(compiler) {
@@ -550,12 +553,19 @@ impl BundledExternCheckState {
             }
             bundled_ranges.push((start, end));
         }
-        Self {
+        let mut state = Self {
             fast_extern_active: !bundled_ranges.is_empty(),
-            typed_externs_restored,
+            extern_types: None,
             bundled_ranges,
             clean_bundled_types: Vec::new(),
+        };
+        let extern_types = compiler
+            .get_type_registry()
+            .extern_changes_take(&|node| state.in_bundled_ranges(node));
+        if typed_externs_restored {
+            state.extern_types = Some(extern_types?);
         }
+        Some(state)
     }
 
     #[inline]
@@ -889,7 +899,7 @@ impl TypeCheck {
                 }
                 SkipExternTypeCheckMode::On => {
                     self.bundled_extern_state =
-                        Some(BundledExternCheckState::for_externs(compiler, node));
+                        BundledExternCheckState::for_externs(compiler, node);
                     self.run_traversal(compiler, node, top_scope);
                     self.bundled_extern_state = None;
                 }
@@ -988,8 +998,7 @@ impl TypeCheck {
         compiler.set_error_manager(Box::new(BlackHoleErrorManager::new()));
         let fast_validator = Arc::new(TypeValidator::new(compiler));
         self.validator = Arc::clone(&fast_validator);
-        self.bundled_extern_state =
-            Some(BundledExternCheckState::for_externs(compiler, externs_root));
+        self.bundled_extern_state = BundledExternCheckState::for_externs(compiler, externs_root);
         self.run_traversal(compiler, externs_root, top_scope);
         self.bundled_extern_state = None;
 
@@ -1253,7 +1262,7 @@ impl TypeCheck {
         let typed_externs_restored = self
             .bundled_extern_state
             .as_ref()
-            .is_some_and(|s| s.typed_externs_restored);
+            .is_some_and(|s| s.extern_types.is_some());
 
         match declarations::kind(record) {
             declarations::PROPERTY => {
@@ -1528,7 +1537,7 @@ impl TypeCheck {
             || !self
                 .bundled_extern_state
                 .as_ref()
-                .is_some_and(|state| state.typed_externs_restored && state.in_bundled_ranges(stmt))
+                .is_some_and(|state| state.extern_types.is_some() && state.in_bundled_ranges(stmt))
         {
             return false;
         }
@@ -1561,15 +1570,14 @@ impl TypeCheck {
         true
     }
 
-    /// Rust-only (performance divergence): verifies (with memoization) that a bundled browser
-    /// extern type `ty` and all of its own properties, prototype/instance properties, and
-    /// recursive supertypes/interfaces originate strictly from verified bundled extern ranges
-    /// (i.e. were not mutated or extended by user externs or user JS).
+    /// Rust-only (performance divergence): whether `ty` is a type of the bundled externs and
+    /// neither it, its prototype and instances nor its supertypes got properties from the program
+    /// (`BundledExternCheckState::extern_types`: nothing else changed).
     fn is_bundled_type_clean(&mut self, compiler: &mut AbstractCompiler, ty: TypeId) -> bool {
         let Some(state) = self.bundled_extern_state.as_mut() else {
             return false;
         };
-        if !state.typed_externs_restored {
+        if state.extern_types.is_none() {
             return false;
         }
         let idx = ty.0 as usize;
@@ -1614,151 +1622,65 @@ impl TypeCheck {
             && self.is_bundled_type_clean(compiler, function_type)
     }
 
-    fn object_own_props_in_bundled_ranges(
-        compiler: &mut AbstractCompiler,
-        state: &BundledExternCheckState,
-        obj: TypeId,
-    ) -> bool {
-        let syms = {
-            let reg = compiler.type_registry_if_present().unwrap();
-            let map = closure_jstype::object_type::get_property_map(obj, reg);
-            if !map.all_own_string_properties(|prop_id| {
-                prop_id
-                    .get_node(reg)
-                    .is_none_or(|node| state.in_bundled_ranges(node))
-            }) {
-                return false;
-            }
-            map.get_own_known_symbols()
-        };
-        if !syms.is_empty() {
-            let (reg, ast) = compiler.get_type_registry_and_ast();
-            for sym in syms {
-                if let Some(prop_id) = obj.get_own_slot(reg, ast, SymbolKey::new(sym))
-                    && let Some(node) = prop_id.get_node(reg)
-                    && !state.in_bundled_ranges(node)
-                {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     fn compute_bundled_type_clean(&mut self, compiler: &mut AbstractCompiler, ty: TypeId) -> bool {
         use closure_jstype::js_type_class::JSTypeClass;
-        let cls = ty.get_type_class(compiler.get_type_registry());
-        match cls {
+        let state = self.bundled_extern_state.as_ref().unwrap();
+        let extern_types = state.extern_types.as_ref().unwrap();
+        let (reg, ast) = compiler.get_type_registry_and_ast();
+        if !extern_types.unchanged(ty) {
+            return false;
+        }
+        let mut related = Vec::new();
+        match ty.get_type_class(reg) {
             JSTypeClass::FUNCTION => {
-                // Check source node, own props, prototype/instance props, and collect supertypes.
-                let (source_ok, deps) = {
-                    let state = self.bundled_extern_state.as_ref().unwrap();
-                    let src_ok = FunctionType::get_source(ty, compiler.get_type_registry())
-                        .is_none_or(|n| state.in_bundled_ranges(n));
-                    if !src_ok || !Self::object_own_props_in_bundled_ranges(compiler, state, ty) {
+                if ty.has_instance_type(reg) {
+                    let prototype = ty.get_prototype(reg, ast);
+                    if !extern_types.unchanged(prototype)
+                        || !ty
+                            .get_instance_type(reg)
+                            .is_none_or(|instance| extern_types.unchanged(instance))
+                    {
                         return false;
                     }
-                    let has_inst = ty.has_instance_type(compiler.get_type_registry());
-                    if has_inst {
-                        let (proto_ty, inst_ty, proto_slot_node) = {
-                            let (reg, ast) = compiler.get_type_registry_and_ast();
-                            let proto = ty.get_prototype(reg, ast);
-                            let inst = ty.get_instance_type(reg);
-                            let slot_node = ty
-                                .get_own_slot(reg, ast, "prototype")
-                                .and_then(|s| s.get_node(reg));
-                            (proto, inst, slot_node)
-                        };
-                        let state = self.bundled_extern_state.as_ref().unwrap();
-                        if proto_slot_node.is_some_and(|n| !state.in_bundled_ranges(n)) {
-                            return false;
-                        }
-                        if !Self::object_own_props_in_bundled_ranges(compiler, state, proto_ty) {
-                            return false;
-                        }
-                        if let Some(inst) = inst_ty
-                            && !Self::object_own_props_in_bundled_ranges(compiler, state, inst)
-                        {
-                            return false;
-                        }
+                }
+                let interfaces = if ty.is_constructor(reg) {
+                    if let Some(sup) = ty.get_super_class_constructor(reg, ast)
+                        && sup != ty
+                    {
+                        related.push(sup);
                     }
-                    let mut deps = Vec::new();
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    if ty.is_constructor(reg) {
-                        if let Some(sup) = ty.get_super_class_constructor(reg, ast)
-                            && sup != ty
-                        {
-                            deps.push(sup);
-                        }
-                        for iface in ty.get_own_implemented_interfaces(reg) {
-                            let raw = iface.get_raw_type(reg);
-                            let Some(iface_ctor) = raw.get_constructor(reg) else {
-                                return false;
-                            };
-                            if !iface_ctor.is_interface(reg) {
-                                return false;
-                            }
-                            deps.push(iface_ctor);
-                        }
-                    } else if ty.is_interface(reg) {
-                        for ext in ty.get_extended_interfaces(reg) {
-                            let raw = ext.get_raw_type(reg);
-                            let Some(ext_ctor) = raw.get_constructor(reg) else {
-                                return false;
-                            };
-                            if !ext_ctor.is_interface(reg) {
-                                return false;
-                            }
-                            deps.push(ext_ctor);
-                        }
-                    }
-                    (true, deps)
+                    ty.get_own_implemented_interfaces(reg)
+                } else if ty.is_interface(reg) {
+                    ty.get_extended_interfaces(reg)
+                } else {
+                    Vec::new()
                 };
-                if !source_ok {
-                    return false;
-                }
-                for dep in deps {
-                    if !self.is_bundled_type_clean(compiler, dep) {
-                        return false;
+                for interface in interfaces {
+                    match interface.get_raw_type(reg).get_constructor(reg) {
+                        Some(ctor) if ctor.is_interface(reg) => related.push(ctor),
+                        _ => return false,
                     }
                 }
-                true
             }
             JSTypeClass::INSTANCE_OBJECT | JSTypeClass::PROTOTYPE_OBJECT => {
-                let owner_or_ctor = {
-                    let reg = compiler.get_type_registry();
-                    if ty.is_function_prototype_type(reg) {
-                        ty.get_owner_function(reg)
-                    } else {
-                        ty.get_constructor(reg)
-                    }
+                let owner = if ty.is_function_prototype_type(reg) {
+                    ty.get_owner_function(reg)
+                } else {
+                    ty.get_constructor(reg)
                 };
-                if let Some(ctor) = owner_or_ctor {
-                    return self.is_bundled_type_clean(compiler, ctor);
+                if owner.is_some() {
+                    related.extend(owner);
+                } else {
+                    let prototype = ty.get_implicit_prototype(reg, ast);
+                    related.extend(prototype.filter(|&prototype| prototype != ty));
                 }
-                let state = self.bundled_extern_state.as_ref().unwrap();
-                if !Self::object_own_props_in_bundled_ranges(compiler, state, ty) {
-                    return false;
-                }
-                let imp_proto = {
-                    let (reg, ast) = compiler.get_type_registry_and_ast();
-                    ty.get_implicit_prototype(reg, ast)
-                };
-                if let Some(p) = imp_proto
-                    && p != ty
-                {
-                    return self.is_bundled_type_clean(compiler, p);
-                }
-                true
             }
-            JSTypeClass::ENUM => {
-                let state = self.bundled_extern_state.as_ref().unwrap();
-                let src_ok = EnumType::get_source(ty, compiler.get_type_registry())
-                    .is_none_or(|n| state.in_bundled_ranges(n));
-                src_ok && Self::object_own_props_in_bundled_ranges(compiler, state, ty)
-            }
-            _ => false,
+            JSTypeClass::ENUM => {}
+            _ => return false,
         }
+        related
+            .into_iter()
+            .all(|related| self.is_bundled_type_clean(compiler, related))
     }
 
     /// Rust-only: Java's `type instanceof FunctionType` (FunctionType and its subclasses

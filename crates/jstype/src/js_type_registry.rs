@@ -90,6 +90,7 @@ pub const OBJECT_ELEMENT_TEMPLATE: &str = "IOBJECT_VALUE";
 
 /// Rust-only: the `Set<String> forwardDeclaredTypes` Java's registry shares with its creator; the
 /// registry only asks `contains`.
+pub mod extern_changes;
 pub mod resolution;
 pub mod snapshot;
 
@@ -177,6 +178,14 @@ pub struct JSTypeRegistry {
     /// Rust-only (performance divergence): whether a type or property restored for the bundled
     /// externs changed before they resolve (see `resolution`).
     extern_watch: resolution::ExternWatch,
+    /// Rust-only (performance divergence): `data_mut` and `property_mut` note a possible change of
+    /// the types and properties with smaller ids (see `resolution` and `extern_changes`).
+    noted_types: u32,
+    noted_properties: u32,
+    extern_changes: Option<Box<extern_changes::ExternChanges>>,
+    /// Rust-only: for a test, the types compared with structural interfaces.
+    #[cfg(debug_assertions)]
+    structural_comparisons: Option<IndexSet<(TypeId, TypeId)>>,
     i_object_index_template_key: Option<TypeId>,
     i_object_element_template_key: Option<TypeId>,
     iterable_value_template: Option<TypeId>,
@@ -1208,6 +1217,11 @@ impl JSTypeRegistry {
             property_mutation_epoch: 0,
             snapshot_lookups: None,
             extern_watch: resolution::ExternWatch::default(),
+            noted_types: 0,
+            noted_properties: 0,
+            extern_changes: None,
+            #[cfg(debug_assertions)]
+            structural_comparisons: None,
             i_object_index_template_key: None,
             i_object_element_template_key: None,
             iterable_value_template: None,
@@ -1242,6 +1256,20 @@ impl JSTypeRegistry {
         registry.builtin_interner = Some(BuiltinTypeInterner::create(&mut registry, ast));
         registry
     }
+    /// Rust-only: for a test, notes the comparisons from now on and returns those noted so far.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn take_structural_comparisons(&mut self) -> IndexSet<(TypeId, TypeId)> {
+        self.structural_comparisons
+            .replace(IndexSet::default())
+            .unwrap_or_default()
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn note_structural_comparison(&mut self, subtype: TypeId, supertype: TypeId) {
+        if let Some(comparisons) = &mut self.structural_comparisons {
+            comparisons.insert((subtype, supertype));
+        }
+    }
     #[inline]
     pub fn type_count(&self) -> usize {
         self.types.len()
@@ -1252,7 +1280,7 @@ impl JSTypeRegistry {
     }
     #[inline]
     pub(crate) fn data_mut(&mut self, id: TypeId) -> &mut JSTypeData {
-        if id.0 < self.extern_watch.types {
+        if id.0 < self.noted_types {
             self.note_watched_type(id);
         }
         &mut self.types[id.0 as usize]
@@ -1290,7 +1318,7 @@ impl JSTypeRegistry {
         &self.properties[id.0 as usize]
     }
     pub(crate) fn property_mut(&mut self, id: PropertyId) -> &mut PropertyData {
-        if id.0 < self.extern_watch.properties {
+        if id.0 < self.noted_properties {
             self.note_watched_property(id);
         }
         &mut self.properties[id.0 as usize]

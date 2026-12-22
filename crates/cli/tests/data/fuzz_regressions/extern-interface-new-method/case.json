@@ -1,0 +1,17 @@
+{
+ "argv": [
+  "-W",
+  "VERBOSE",
+  "--externs",
+  "e.js",
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "as extern-class-new-prototype: the extern classes do not implement a new method of an extern interface",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

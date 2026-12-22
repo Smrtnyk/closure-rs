@@ -1127,10 +1127,15 @@ impl PropertyMap {
     pub fn values(&self) -> Vec<PropertyId> {
         self.properties.sorted_values()
     }
-    /// Rust-only (performance divergence): tests `pred` on every own string `PropertyId` in
-    /// insertion order without allocating or sorting a `Vec`.
+    /// Rust-only (performance divergence): tests `pred` on every own property without allocating or
+    /// sorting a `Vec`.
     #[inline]
-    pub fn all_own_string_properties(&self, mut pred: impl FnMut(PropertyId) -> bool) -> bool {
+    pub fn all_own_properties(&self, mut pred: impl FnMut(PropertyId) -> bool) -> bool {
+        if let Some(symbols) = &self.known_symbols
+            && !symbols.iter().all(|&(_, prop)| pred(prop))
+        {
+            return false;
+        }
         match &self.properties {
             PropertyTable::Empty => true,
             PropertyTable::Small(s) => {

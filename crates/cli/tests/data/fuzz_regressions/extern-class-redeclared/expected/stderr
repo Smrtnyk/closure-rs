@@ -1,0 +1,25 @@
+externs.zip//html5.js:2138:0: WARNING - [JSC_HIDDEN_SUPERCLASS_PROPERTY_MISMATCH] mismatch of the blur property type and the type of the property it overrides from superclass Element
+original: function(this:Element): undefined
+override: function(this:HTMLElement): undefined
+  2138| HTMLElement.prototype.blur = function() {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//html5.js:2145:0: WARNING - [JSC_HIDDEN_SUPERCLASS_PROPERTY_MISMATCH] mismatch of the focus property type and the type of the property it overrides from superclass Element
+original: function(this:Element, FocusOptions=): undefined
+override: function(this:HTMLElement, FocusOptions=): undefined
+  2145| HTMLElement.prototype.focus = function(opt_options) {};
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:478:0: WARNING - [JSC_HIDDEN_SUPERCLASS_PROPERTY_MISMATCH] mismatch of the click property type and the type of the property it overrides from superclass Element
+original: function(this:Element): undefined
+override: function(this:HTMLElement): undefined
+  478| HTMLElement.prototype.click = function() {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom2.js:995:0: WARNING - [JSC_HIDDEN_SUPERCLASS_PROPERTY_MISMATCH] mismatch of the remove property type and the type of the property it overrides from superclass Element
+original: function(this:Element): undefined
+override: function(this:HTMLSelectElement, number=): undefined
+  995| HTMLSelectElement.prototype.remove = function(opt_index) {};
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+0 error(s), 4 warning(s), 100.0% typed

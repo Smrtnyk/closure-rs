@@ -2513,6 +2513,11 @@ impl JSTypeRegistry {
             property_mutation_epoch: _,
             snapshot_lookups: _,
             extern_watch: _,
+            noted_types: _,
+            noted_properties: _,
+            extern_changes: _,
+            #[cfg(debug_assertions)]
+                structural_comparisons: _,
             i_object_index_template_key,
             i_object_element_template_key,
             iterable_value_template,
@@ -4145,6 +4150,11 @@ impl JSTypeRegistry {
             property_mutation_epoch: _,
             snapshot_lookups: _,
             extern_watch: _,
+            noted_types: _,
+            noted_properties: _,
+            extern_changes: _,
+            #[cfg(debug_assertions)]
+                structural_comparisons: _,
             i_object_index_template_key,
             i_object_element_template_key,
             iterable_value_template,

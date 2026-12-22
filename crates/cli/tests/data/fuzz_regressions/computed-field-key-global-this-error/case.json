@@ -1,0 +1,12 @@
+{
+ "argv": [
+  "--jscomp_error=globalThis",
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "as computed-field-key-global-this: the exit code",
+ "exit_code": 1,
+ "outputs": []
+}

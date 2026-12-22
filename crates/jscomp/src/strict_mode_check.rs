@@ -2357,13 +2357,11 @@ fn try_traverse_leading_parallel(
         // for several threads too: `run_parallel_leading` splits it.
         crate::parallel_parse::parallel_thread_count_for_long_pass(usize::MAX, 2, script_chars)
     };
-    Some(run_parallel_leading(
-        compiler,
-        root,
-        &scripts,
-        threads,
-        default_level,
-    ))
+    // A check that panics does so again in the `Shared` traversal, which reports the node and what
+    // the checks found before it. The workers change nothing.
+    crate::parallel_parse::catch_unwind_quietly(|| {
+        run_parallel_leading(compiler, root, &scripts, threads, default_level)
+    })
 }
 
 /// Rust-only (performance divergence): the traversal of checkJsDocAndEs6Modules, a

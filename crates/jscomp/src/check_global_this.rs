@@ -251,12 +251,10 @@ impl Callback for CheckGlobalThis {
         root: NodeId,
         marks: &mut PathMarks,
     ) -> bool {
-        static TOKENS: TokenSet = TokenSet::of(&[
-            Token::THIS,
-            Token::FUNCTION,
-            Token::MEMBER_FIELD_DEF,
-            Token::COMPUTED_FIELD_DEF,
-        ]);
+        // Not COMPUTED_FIELD_DEF: `shouldTraverse` refuses the field, but the traversal of a class
+        // goes through the computed names of its members before it asks about the members.
+        static TOKENS: TokenSet =
+            TokenSet::of(&[Token::THIS, Token::FUNCTION, Token::MEMBER_FIELD_DEF]);
         let ast: &Ast = compiler;
         root.skim_subtree(ast, &TOKENS, |n, token| {
             if token == Token::THIS {

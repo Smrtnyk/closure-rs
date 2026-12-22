@@ -1,0 +1,1 @@
+var $jscomp$compField$100294322$2=(()=>{try{f()}catch($jscomp$unused$catch$100294322$0){g()}return"x"})();class A{m(){try{f()}catch($jscomp$unused$catch$100294322$1){g()}}[$jscomp$compField$100294322$2](){}};

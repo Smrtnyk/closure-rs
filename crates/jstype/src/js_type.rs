@@ -485,7 +485,12 @@ pub(crate) fn prototype_data_opt_mut(
     t: TypeId,
     reg: &mut JSTypeRegistry,
 ) -> Option<&mut crate::prototype_object_type::PrototypeObjectTypeData> {
-    match &mut reg.data_mut(t).kind {
+    prototype_data_of_mut(&mut reg.data_mut(t).kind)
+}
+pub(crate) fn prototype_data_of_mut(
+    kind: &mut JSTypeKind,
+) -> Option<&mut crate::prototype_object_type::PrototypeObjectTypeData> {
+    match kind {
         JSTypeKind::Enum(d) => Some(&mut d.prototype),
         JSTypeKind::Function(d) => Some(&mut d.prototype),
         JSTypeKind::InstanceObject(d) => Some(&mut d.prototype),

@@ -377,16 +377,18 @@ fn read_slot(r: &mut Reader<'_>) -> SlotState {
     }
 }
 
-/// Counts what resolution reports.
+/// Keeps what resolution reports: whether it is an error, the message, the file, line and column.
 #[derive(Default)]
-struct Reports(Vec<String>);
+struct Reports(Vec<(bool, String, String, i32, i32)>);
 
 impl ErrorReporter for Reports {
-    fn warning(&mut self, message: &str, _: &str, _: i32, _: i32) {
-        self.0.push(message.to_owned());
+    fn warning(&mut self, message: &str, file: &str, line: i32, column: i32) {
+        self.0
+            .push((false, message.to_owned(), file.to_owned(), line, column));
     }
-    fn error(&mut self, message: &str, _: &str, _: i32, _: i32) {
-        self.0.push(message.to_owned());
+    fn error(&mut self, message: &str, file: &str, line: i32, column: i32) {
+        self.0
+            .push((true, message.to_owned(), file.to_owned(), line, column));
     }
 }
 
@@ -451,6 +453,7 @@ impl JSTypeRegistry {
             synthetic,
             ..ExternWatch::default()
         };
+        self.extern_changes_start();
     }
 
     /// Whether types are watched.
@@ -461,6 +464,7 @@ impl JSTypeRegistry {
     /// Stops watching.
     pub fn resolution_watch_stop(&mut self) {
         self.extern_watch = ExternWatch::default();
+        self.extern_changes_stop();
     }
 
     /// Says that the declaration the externs deferred to the end of the global scope with this
@@ -477,23 +481,33 @@ impl JSTypeRegistry {
     #[cold]
     #[inline(never)]
     pub(crate) fn note_watched_type(&mut self, t: TypeId) {
+        if self.extern_watch.deferred.is_none() {
+            self.keep_extern_type(t);
+        }
         let global_this = self.get_native_type_opt(JSTypeNative::GLOBAL_THIS);
         let watch = &mut self.extern_watch;
-        if watch.change.is_some() || global_this == Some(t) {
+        if t.0 >= watch.types || global_this == Some(t) {
             return;
         }
         match watch.deferred {
             Some(number) => watch.deferred_changes.push((number, t)),
-            None => watch.change = Some(WatchedChange::Type(t)),
+            None if watch.change.is_none() => watch.change = Some(WatchedChange::Type(t)),
+            None => {}
         }
     }
 
     #[cold]
     #[inline(never)]
     pub(crate) fn note_watched_property(&mut self, p: PropertyId) {
+        if self.extern_watch.deferred.is_none() {
+            self.keep_extern_property(p);
+        }
         let watch = &mut self.extern_watch;
         let (start, count) = watch.synthetic;
-        if watch.change.is_none() && !(start..start + count).contains(&p.0) {
+        if p.0 < watch.properties
+            && watch.change.is_none()
+            && !(start..start + count).contains(&p.0)
+        {
             watch.change = Some(WatchedChange::Property(p));
         }
     }
@@ -591,6 +605,20 @@ impl JSTypeRegistry {
         if let Some(change) = self.watched_change() {
             return Err(change);
         }
+        self.extern_changes_stop();
+        self.resolve_and_capture(ast, slot, &mut Reports::default(), false)
+    }
+
+    /// `resolution_capture`. With `extended`, the program may have given the watched types
+    /// properties, whose types resolve with them. After an error the watched types may be in the
+    /// queue still.
+    fn resolve_and_capture(
+        &mut self,
+        ast: &Ast,
+        slot: GlobalSlot<'_>,
+        reports: &mut Reports,
+        extended: bool,
+    ) -> Result<Captured, String> {
         let resolved_early = self.types_of_extern_scopes()?;
         let watch = std::mem::take(&mut self.extern_watch);
         let externs = watch.types as usize;
@@ -612,13 +640,12 @@ impl JSTypeRegistry {
             }
         }
         self.snapshot_start_lookup_log();
-        let mut reports = Reports::default();
         for _ in 0..watch.queue {
             let t = self.resolver.resolution_queue.pop_front().unwrap();
-            t.resolve_with_reporter(self, ast, &mut reports);
+            t.resolve_with_reporter(self, ast, reports);
         }
         let log = self.snapshot_take_lookup_log().unwrap();
-        if let Some(report) = reports.0.first() {
+        if let Some((_, report, ..)) = reports.0.first() {
             return Err(format!("resolution reports: {report}"));
         }
         if !log.forward_declared.is_empty() {
@@ -684,19 +711,20 @@ impl JSTypeRegistry {
         let later: Vec<(TypeId, PropertyId)> = (watch.properties..property_total as u32)
             .map(PropertyId)
             .filter(|&p| self.property(p).type_ != property_types[p.0 as usize])
-            .map(|p| {
+            .filter_map(|p| {
                 let owner = watch
                     .deferred_changes
                     .iter()
                     .map(|&(_, t)| t)
-                    .find(|t| t.get_property_map(self).values().contains(&p))
-                    .ok_or_else(|| {
-                        format!(
-                            "resolution changed the program's property {:?}",
-                            self.property(p).name
-                        )
-                    })?;
-                Ok::<_, String>((owner, p))
+                    .find(|t| t.get_property_map(self).values().contains(&p));
+                match owner {
+                    Some(owner) => Some(Ok((owner, p))),
+                    None if extended => None,
+                    None => Some(Err(format!(
+                        "resolution changed the program's property {:?}",
+                        self.property(p).name
+                    ))),
+                }
             })
             .collect::<Result<_, _>>()?;
         w.u(later.len() as u64);
@@ -714,6 +742,9 @@ impl JSTypeRegistry {
         let mut known = Vec::new();
         for (t, before) in before.iter().enumerate() {
             let after = Fields::of(&self.types[t]);
+            if t >= externs && extended {
+                break;
+            }
             if t >= externs {
                 let mut before = before.clone();
                 let id = TypeId(t as u32);
@@ -888,6 +919,35 @@ impl JSTypeRegistry {
         })
     }
 
+    /// Resolves the watched types after the program changed some of them, and finds out for
+    /// `TypeCheck` whether the others change as in every compile (see `extern_changes`).
+    pub fn resolution_compare(&mut self, ast: &Ast, data: &[u8], slot: GlobalSlot<'_>) {
+        if !self.extern_changes_before_resolution() {
+            self.resolution_watch_stop();
+            return;
+        }
+        let (types, properties) = (self.types.len() as u32, self.properties.len() as u32);
+        let mut reports = Reports::default();
+        let captured = self.resolve_and_capture(ast, slot, &mut reports, true);
+        self.extern_watch = ExternWatch::default();
+        let mut reporter = self.get_error_reporter();
+        for (is_error, message, file, line, column) in reports.0 {
+            if is_error {
+                reporter.error(&message, &file, line, column);
+            } else {
+                reporter.warning(&message, &file, line, column);
+            }
+        }
+        match captured {
+            Ok(captured) if captured.changes == split(data).0 => self
+                .extern_changes_after_resolution(
+                    types..self.types.len() as u32,
+                    properties..self.properties.len() as u32,
+                ),
+            _ => self.extern_changes_stop(),
+        }
+    }
+
     /// Changes the watched types as resolving them does, and takes them from the queue.
     pub fn resolution_apply(&mut self, ast: &Ast, checked: Checked<'_>) {
         let Checked {
@@ -895,6 +955,10 @@ impl JSTypeRegistry {
             changes: mut r,
             memos: mut m,
         } = checked;
+        if !self.extern_changes_before_resolution() {
+            self.extern_changes_stop();
+        }
+        let (types, properties_made) = (self.types.len() as u32, self.properties.len() as u32);
         let watch = std::mem::take(&mut self.extern_watch);
         let externs = watch.types;
         for (p, t) in properties {
@@ -954,6 +1018,10 @@ impl JSTypeRegistry {
         self.bump_prototype_mutation_epoch();
         self.bump_property_mutation_epoch();
         self.resolver.resolution_queue.drain(..watch.queue);
+        self.extern_changes_after_resolution(
+            types..self.types.len() as u32,
+            properties_made..self.properties.len() as u32,
+        );
     }
 
     /// Resolves the watched types and compares what that changes with `data`.

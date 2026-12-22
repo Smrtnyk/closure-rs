@@ -704,6 +704,12 @@ impl Compiler {
             .report_change_to_change_scope(&mut self.ast, change_scope_root);
     }
 
+    /// Rust-only (performance divergence): see `ChangeTracker::report_changes_to_change_scope`.
+    pub fn report_changes_to_change_scope(&mut self, change_scope_root: NodeId, count: u32) {
+        self.change_tracker
+            .report_changes_to_change_scope(&mut self.ast, change_scope_root, count);
+    }
+
     // port: Compiler#reportFunctionDeleted
     pub fn report_function_deleted(&mut self, n: NodeId) {
         self.change_tracker

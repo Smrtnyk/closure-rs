@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "-W",
+  "VERBOSE",
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "as extern-class-new-prototype: new properties with the names of properties of structural extern interfaces",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

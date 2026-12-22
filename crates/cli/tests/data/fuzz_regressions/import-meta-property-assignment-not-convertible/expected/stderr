@@ -1,0 +1,5 @@
+in.js:2:0: ERROR - [JSC_CANNOT_CONVERT] This code cannot be transpiled. import.meta. Use --chunk_output_type=ES_MODULES to allow passthrough support.
+  2| import.meta.x = 1;
+     ^^^^^^^^^^^
+
+1 error(s), 0 warning(s)

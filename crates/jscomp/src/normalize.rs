@@ -3678,7 +3678,7 @@ impl<'a> Pass1DirectWalker<'a> {
         let renamed_may_be_constant = !compiler
             .get_coding_convention()
             .numbered_names_are_not_constant();
-        let mut renamed = false;
+        let mut renamed = 0;
         for (param, index) in names.params() {
             let new_name = self
                 .renamer
@@ -3686,15 +3686,13 @@ impl<'a> Pass1DirectWalker<'a> {
             let is_new = new_name.is_some();
             if let Some(new_name) = new_name {
                 param.set_string(compiler, new_name);
-                renamed = true;
+                renamed += 1;
             }
             if self.annotate_by_convention && (!is_new || renamed_may_be_constant) {
                 self.norm.annotate_constants_by_convention(compiler, param);
             }
         }
-        if renamed {
-            compiler.report_change_to_change_scope(script);
-        }
+        compiler.report_changes_to_change_scope(script, renamed);
         let mut next = if generated_constants {
             generated.or(rest)
         } else {

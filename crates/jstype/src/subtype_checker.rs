@@ -409,6 +409,8 @@ impl SubtypeChecker {
                 .expect("NullPointerException")
             && supertype.is_structural_type(reg)
         {
+            #[cfg(debug_assertions)]
+            reg.note_structural_comparison(subtype, supertype);
             if covariant_key == Some(reg.get_readonly_array_element_key())
                 && self.is_native_array_type(reg, ast, subtype)
             {

@@ -1,0 +1,13 @@
+{
+ "argv": [
+  "--compilation_level=ADVANCED",
+  "--jscomp_error=checkTypes",
+  "--js",
+  "in.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the TypeCheck skip for bundled externs: a new prototype of an extern class changes what the checks of other extern statements find",
+ "exit_code": 3,
+ "outputs": []
+}

@@ -2551,6 +2551,24 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `cli/java_charset_names.rs`: `--charset` accepts the names `Charset.forName` knows in the
   reference JDK. Names of charsets other than US-ASCII and UTF-8 are a sorted table, because they
   only decide between the warning for an unsupported charset and the error for an unknown one.
+- `jstype/js_type_registry/extern_changes.rs`, `jstype/js_type_registry.rs` (`noted_types`,
+  `noted_properties`), `jscomp/type_check.rs` (`BundledExternCheckState`): which statements of the
+  bundled externs `TypeCheck` passes over. It finds nothing in the bundle alone, so a statement
+  needs no check while the types that it looks at are as they were restored. From the restore to
+  `TypeCheck`, `data_mut` and `property_mut` keep what a type or property of the externs was before
+  its first change, and `extern_changes_take` compares. When the program did more than adding
+  properties (another prototype, supertype, interface or property type, an extern declared again),
+  every statement is checked. So is it when a type with a new property is a structural interface, or
+  when a structural interface of the externs has a property of that name, since types that did not
+  change may then match others; the type of `Window` is exempt, because no check compares it with a
+  structural interface (test `extern_types_compared_structurally`). Otherwise only the statements
+  about types with new properties and their subtypes are checked. Properties that the compiler
+  derives without the program do not count: `call`, `bind` and `apply` of a function type that was
+  asked for them, and what `addMissingInterfaceProperties` declares. When the recorded resolution
+  does not apply, `resolution_compare` resolves the types and compares what that changes with the
+  record; if anything differs, every statement is checked. Golden cases
+  `cli/tests/data/fuzz_regressions/extern-*`; `CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off` checks
+  everything.
 - `jstype/js_type_registry/resolution.rs`, `jstype/js_type_resolver.rs` (`Closer::close_with`),
   `jstype/js_type_registry.rs` (`extern_watch`, `data_mut`, `property_mut`, `data_mut_memo`),
   `jscomp/typed_scope_creator/typed_externs.rs` (`close_type_resolver`), `typed_externs.bin`: what
@@ -2693,8 +2711,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   (`CLOSURE_RS_DIRECT_COLOR_POOL=off|verify`). `RemoveTypesAndApplyColors` converts the nodes of a
   bundled script that nothing changed since it was loaded by arena position, without walking its
   tree (`CLOSURE_RS_FAST_TYPES_TO_COLORS=off|verify`). When the typed externs were restored from
-  `typed_externs.bin`, `TypeCheck` also skips, for types that nothing outside the bundle changed,
-  the interface checks of classes declared by function expressions and the `window.X = X;`
+  `typed_externs.bin`, `TypeCheck` also skips, for types that nothing outside the bundle changed
+  (next item), the interface checks of classes declared by function expressions and the `window.X = X;`
   statements `DeclaredGlobalExternsOnWindow` appends, which the restore has compared with the
   recorded ones. `InferJSDocInfo` trusts the statement records of unchanged scripts
   (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=off|verify` for both; test

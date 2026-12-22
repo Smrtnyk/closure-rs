@@ -1,0 +1,13 @@
+externs.zip//w3c_dom1.js:1879:0: ERROR - [JSC_INTERFACE_METHOD_NOT_IMPLEMENTED] property addEventListener on interface EventTarget is not implemented by type Window
+  1879| function Window() {}
+        ^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom1.js:1879:0: ERROR - [JSC_INTERFACE_METHOD_NOT_IMPLEMENTED] property dispatchEvent on interface EventTarget is not implemented by type Window
+  1879| function Window() {}
+        ^^^^^^^^^^^^^^^^^^^^
+
+externs.zip//w3c_dom1.js:1879:0: ERROR - [JSC_INTERFACE_METHOD_NOT_IMPLEMENTED] property removeEventListener on interface EventTarget is not implemented by type Window
+  1879| function Window() {}
+        ^^^^^^^^^^^^^^^^^^^^
+
+3 error(s), 0 warning(s), 100.0% typed
