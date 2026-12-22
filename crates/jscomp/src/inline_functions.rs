@@ -48,7 +48,7 @@ use closure_rhino::{
     check_argument, check_state,
     ir::IR,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1253,13 +1253,16 @@ impl InlineFunctions {
     /// Rust-only (performance divergence): short-circuiting check equivalent to
     /// `FunctionArgumentInjector::inspect_function_body::<true>(ast, fn_node).has_inner_closures`.
     fn has_inner_closures_fast(ast: &Ast, fn_node: NodeId) -> bool {
+        static CLOSURES: TokenSet = TokenSet::of(&[
+            Token::FUNCTION,
+            Token::MEMBER_FIELD_DEF,
+            Token::COMPUTED_FIELD_DEF,
+        ]);
         let body = fn_node.get_last_child(ast).unwrap();
-        NodeUtil::has(
-            ast,
-            body,
-            &|ast, n| NodeUtil::is_function_or_non_static_class_field_initializer(ast, n),
-            &|_, _| true,
-        )
+        body.subtree_has(ast, &CLOSURES, |n, token| {
+            token == Token::FUNCTION
+                || NodeUtil::non_static_class_field_initializer(ast, n).is_some()
+        })
     }
 
     fn body_has_declarations(ast: &Ast, fn_node: NodeId) -> bool {
@@ -4917,114 +4920,29 @@ fn hoist_scope_caller_fn(ast: &Ast, root: NodeId, scope_root: NodeId) -> Option<
 /// `FunctionInjector::inner_function_of`, stopping as soon as 2 inner functions/initializers are
 /// found.
 fn inner_function_of_fast(ast: &Ast, container_fn: NodeId) -> CachedInnerFunction {
-    #[inline]
-    fn record(n: NodeId, found: &mut CachedInnerFunction) -> bool {
-        match *found {
-            CachedInnerFunction::NoFunctions => {
-                *found = CachedInnerFunction::One(n);
-                false
-            }
-            CachedInnerFunction::One(_) | CachedInnerFunction::MultipleFunctions => {
-                *found = CachedInnerFunction::MultipleFunctions;
-                true
-            }
-        }
-    }
-    // Rust-only (performance divergence): detect non-static class field initializers at their
-    // `MEMBER_FIELD_DEF` / `COMPUTED_FIELD_DEF` parent so leaf and `GETPROP` nodes short-circuit
-    // without touching `get_parent`.
-    fn walk(ast: &Ast, n: NodeId, container_fn: NodeId, found: &mut CachedInnerFunction) {
-        match n.get_token(ast) {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => return,
-            Token::NAME => {
-                if let Some(mut c) = n.get_first_child(ast) {
-                    loop {
-                        walk(ast, c, container_fn, found);
-                        if *found == CachedInnerFunction::MultipleFunctions {
-                            return;
-                        }
-                        let Some(next) = c.get_next(ast) else {
-                            break;
-                        };
-                        c = next;
-                    }
-                }
-                return;
-            }
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                if let Some(c) = n.get_first_child(ast) {
-                    walk(ast, c, container_fn, found);
-                }
-                return;
-            }
-            Token::FUNCTION => {
-                if n != container_fn && record(n, found) {
-                    return;
-                }
-            }
-            Token::MEMBER_FIELD_DEF => {
-                let non_static = !n.is_static_member(ast);
-                let mut c = n.get_first_child(ast);
-                while let Some(child) = c {
-                    if non_static
-                        && child != container_fn
-                        && !child.is_function(ast)
-                        && record(child, found)
-                    {
-                        return;
-                    }
-                    walk(ast, child, container_fn, found);
-                    if *found == CachedInnerFunction::MultipleFunctions {
-                        return;
-                    }
-                    c = child.get_next(ast);
-                }
-                return;
-            }
-            Token::COMPUTED_FIELD_DEF => {
-                if let Some(key) = n.get_first_child(ast) {
-                    walk(ast, key, container_fn, found);
-                    if *found == CachedInnerFunction::MultipleFunctions {
-                        return;
-                    }
-                    if let Some(init) = key.get_next(ast) {
-                        if !n.is_static_member(ast)
-                            && init != container_fn
-                            && !init.is_function(ast)
-                            && record(init, found)
-                        {
-                            return;
-                        }
-                        walk(ast, init, container_fn, found);
-                    }
-                }
-                return;
-            }
-            _ => {}
-        }
-        let mut c = n.get_first_child(ast);
-        while let Some(child) = c {
-            walk(ast, child, container_fn, found);
-            if *found == CachedInnerFunction::MultipleFunctions {
-                return;
-            }
-            c = child.get_next(ast);
-        }
-    }
+    // A non-static class field initializer is found at its `MEMBER_FIELD_DEF` or
+    // `COMPUTED_FIELD_DEF` parent; of the other nodes only the tree links are read.
+    static CLOSURES: TokenSet = TokenSet::of(&[
+        Token::FUNCTION,
+        Token::MEMBER_FIELD_DEF,
+        Token::COMPUTED_FIELD_DEF,
+    ]);
     let mut found = CachedInnerFunction::NoFunctions;
-    walk(ast, container_fn, container_fn, &mut found);
+    container_fn.subtree_has(ast, &CLOSURES, |n, token| {
+        let inner = if token == Token::FUNCTION {
+            (n != container_fn).then_some(n)
+        } else {
+            // An initializer that is a function is recorded when the walk is at the function.
+            NodeUtil::non_static_class_field_initializer(ast, n).filter(|&f| !f.is_function(ast))
+        };
+        if let Some(inner) = inner {
+            found = match found {
+                CachedInnerFunction::NoFunctions => CachedInnerFunction::One(inner),
+                _ => CachedInnerFunction::MultipleFunctions,
+            };
+        }
+        found == CachedInnerFunction::MultipleFunctions
+    });
     found
 }
 
@@ -7264,6 +7182,112 @@ impl ShouldRequireInlining {
 mod tests {
     use super::*;
     use crate::{Compiler, compiler_options::CompilerOptions};
+
+    fn inner_functions(ast: &Ast, n: NodeId, function: NodeId, out: &mut Vec<NodeId>) {
+        if n != function && NodeUtil::is_function_or_non_static_class_field_initializer(ast, n) {
+            out.push(n);
+        }
+        for child in n.children(ast) {
+            inner_functions(ast, child, function, out);
+        }
+    }
+
+    /// The walks over the tree links find what Java's recursions over all nodes find.
+    #[test]
+    fn walks_of_a_function_match_plain_recursions() {
+        for source in [
+            "function f(a) { return a.b; }",
+            "function f(a = () => 1) { return a; }",
+            "function f() { return function() {}; }",
+            "function f() { return () => () => eval; }",
+            "function f() { class C { x = 1; } }",
+            "function f() { class C { x = () => 1; } }",
+            "function f() { class C { x; static y = 1; ['z']; } }",
+            "function f() { class C { static x = () => 1; } }",
+            "function f() { class C { ['x'] = 1; } }",
+            "function f() { class C { [() => 1] = 1; } }",
+            "function f() { class C { static ['x'] = 1; m() {} } }",
+            "function f() { var eval = 1; }",
+            "function f(a) { if (a) { a[eval('1')] = 1; } }",
+            "function eval() {}",
+        ] {
+            let mut compiler = Compiler::new();
+            compiler.init_options(CompilerOptions::new());
+            let script = compiler.parse_test_code(source);
+            let ast = &compiler.ast;
+            let function = script.get_first_child(ast).unwrap();
+            let mut inner = Vec::new();
+            inner_functions(ast, function, function, &mut inner);
+            assert_eq!(
+                inner_function_of_fast(ast, function),
+                match inner[..] {
+                    [] => CachedInnerFunction::NoFunctions,
+                    [inner] => CachedInnerFunction::One(inner),
+                    _ => CachedInnerFunction::MultipleFunctions,
+                },
+                "{source}"
+            );
+            let body = function.get_last_child(ast).unwrap();
+            inner.clear();
+            inner_functions(ast, body, function, &mut inner);
+            assert_eq!(
+                InlineFunctions::has_inner_closures_fast(ast, function),
+                !inner.is_empty(),
+                "{source}"
+            );
+            assert_eq!(
+                references_eval_readonly(ast, function),
+                NodeUtil::has(
+                    ast,
+                    function,
+                    &|ast, n| n.is_name(ast) && n.get_string_ref(ast) == "eval",
+                    &|ast, n| n == function || !n.is_function(ast),
+                ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimum_requirements_look_into_inner_functions() {
+        for (source, expected) in [
+            ("function f(a) { return a.b; }", true),
+            ("function f() { return arguments; }", false),
+            ("function f() { return () => arguments; }", false),
+            (
+                "function f() { return function() { return arguments; }; }",
+                true,
+            ),
+            (
+                "function f() { return function() { return () => arguments; }; }",
+                true,
+            ),
+            ("function f() { return function() { eval('1'); }; }", false),
+            ("function f() { return function() { return f; }; }", false),
+            ("function f() { return () => f(); }", false),
+            ("function f() { return new.target; }", false),
+            (
+                "function f() { return { g() { return super.h; } }; }",
+                false,
+            ),
+            (
+                "function f() { (function() {})(); return arguments; }",
+                false,
+            ),
+        ] {
+            let mut compiler = Compiler::new();
+            compiler.init_options(CompilerOptions::new());
+            let script = compiler.parse_test_code(source);
+            let ast = &compiler.ast;
+            let function = script.get_first_child(ast).unwrap();
+            let name = function.get_first_child(ast).unwrap().get_string(ast);
+            assert_eq!(
+                FunctionInjector::function_meets_minimum_requirements(ast, &name, function),
+                expected,
+                "{source}"
+            );
+        }
+    }
 
     /// Builds a padded JS program > 16KB for each broadened splitting shape and asserts that
     /// `cache_units` actually splits them and emits the exact same Walk 1 & Walk 2 event sequences

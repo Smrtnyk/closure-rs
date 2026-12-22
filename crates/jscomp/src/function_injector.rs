@@ -35,7 +35,7 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet};
 use closure_rhino::{
     check_argument, check_state,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::{
@@ -431,71 +431,38 @@ impl FunctionInjector {
         }
         impl MinReqCheck<'_> {
             fn blocks(&self, n: NodeId, in_nested_non_arrow: bool) -> bool {
+                static LOOKED_AT: TokenSet = TokenSet::of(&[
+                    Token::SUPER,
+                    Token::NEW_TARGET,
+                    Token::NAME,
+                    Token::FUNCTION,
+                ]);
                 let ast = self.ast;
-                match n.get_token(ast) {
-                    Token::NUMBER
-                    | Token::STRINGLIT
-                    | Token::THIS
-                    | Token::TRUE
-                    | Token::FALSE
-                    | Token::NULL
-                    | Token::EMPTY
-                    | Token::REGEXP
-                    | Token::TEMPLATELIT_STRING
-                    | Token::BIGINT
-                    | Token::BREAK
-                    | Token::CONTINUE
-                    | Token::DEBUGGER => return false,
-                    Token::SUPER | Token::NEW_TARGET => return true,
-                    Token::NAME => {
-                        let s = n.get_string_ref(ast);
-                        if (!in_nested_non_arrow && (s.ptr_eq(self.args_js) || s == "arguments"))
-                            || s.ptr_eq(self.eval_js)
-                            || s == "eval"
-                            || (self.check_fn_name && s == self.fn_name)
-                            || (self.check_rec_name && s == self.fn_recursion_name)
-                        {
-                            return true;
-                        }
-                        if let Some(mut c) = n.get_first_child(ast) {
-                            loop {
-                                if self.blocks(c, in_nested_non_arrow) {
-                                    return true;
-                                }
-                                let Some(next) = c.get_next(ast) else {
-                                    break;
-                                };
-                                c = next;
-                            }
-                        }
+                let mut blocked = false;
+                n.skim_subtree(ast, &LOOKED_AT, |n, token| {
+                    if blocked {
                         return false;
                     }
-                    Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                        return n
-                            .get_first_child(ast)
-                            .is_some_and(|c| self.blocks(c, in_nested_non_arrow));
-                    }
-                    Token::FUNCTION => {
-                        let next_non_arrow = in_nested_non_arrow || !n.is_arrow_function(ast);
-                        let mut c = n.get_first_child(ast);
-                        while let Some(ch) = c {
-                            if self.blocks(ch, next_non_arrow) {
-                                return true;
-                            }
-                            c = ch.get_next(ast);
+                    match token {
+                        Token::NAME => {
+                            let s = n.get_string_ref(ast);
+                            blocked = (!in_nested_non_arrow && s == self.args_js)
+                                || s == self.eval_js
+                                || (self.check_fn_name && s == self.fn_name)
+                                || (self.check_rec_name && s == self.fn_recursion_name);
                         }
-                        return false;
+                        Token::FUNCTION => {
+                            if !in_nested_non_arrow && !n.is_arrow_function(ast) {
+                                blocked = self.blocks(n, true);
+                                return false;
+                            }
+                        }
+                        // `super` and `new.target`.
+                        _ => blocked = true,
                     }
-                    _ => {}
-                }
-                let mut c = n.get_first_child(ast);
-                while let Some(ch) = c {
-                    if self.blocks(ch, in_nested_non_arrow) {
-                        return true;
-                    }
-                    c = ch.get_next(ast);
-                }
-                false
+                    !blocked
+                });
+                blocked
             }
         }
 
@@ -1652,59 +1619,18 @@ fn arguments_interned_js() -> &'static JsString {
     ARGS.get_or_init(|| closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("arguments"))
 }
 
-/// Rust-only (performance divergence): direct leaf-skipping scan matching `NodeUtil::has(ast,
-/// fn_node, NAME("eval"), !FUNCTION || n == fn_node)` with cached interned `ptr_eq`.
+/// Rust-only (performance divergence): `NodeUtil::has(ast, fn_node, NAME("eval"), !FUNCTION ||
+/// n == fn_node)`, reading only the tree links of the nodes that are neither names nor functions.
 pub(crate) fn references_eval_fast(ast: &Ast, fn_node: NodeId) -> bool {
+    static NAMES_AND_FUNCTIONS: TokenSet = TokenSet::of(&[Token::NAME, Token::FUNCTION]);
     let eval_js = eval_interned_js();
-    fn walk(ast: &Ast, n: NodeId, root_fn: NodeId, eval_js: &JsString) -> bool {
-        match n.get_token(ast) {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::THIS
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => return false,
-            Token::NAME => {
-                let s = n.get_string_ref(ast);
-                if s.ptr_eq(eval_js) || s == "eval" {
-                    return true;
-                }
-                if let Some(mut c) = n.get_first_child(ast) {
-                    loop {
-                        if walk(ast, c, root_fn, eval_js) {
-                            return true;
-                        }
-                        let Some(next) = c.get_next(ast) else {
-                            break;
-                        };
-                        c = next;
-                    }
-                }
-                return false;
-            }
-            Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                return n
-                    .get_first_child(ast)
-                    .is_some_and(|c| walk(ast, c, root_fn, eval_js));
-            }
-            Token::FUNCTION if n != root_fn => return false,
-            _ => {}
+    let mut found = false;
+    fn_node.skim_subtree(ast, &NAMES_AND_FUNCTIONS, |n, token| {
+        if token == Token::FUNCTION {
+            return n == fn_node;
         }
-        let mut c = n.get_first_child(ast);
-        while let Some(ch) = c {
-            if walk(ast, ch, root_fn, eval_js) {
-                return true;
-            }
-            c = ch.get_next(ast);
-        }
-        false
-    }
-    walk(ast, fn_node, fn_node, eval_js)
+        found = found || n.get_string_ref(ast) == eval_js;
+        !found
+    });
+    found
 }

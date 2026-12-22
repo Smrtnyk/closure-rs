@@ -29,7 +29,7 @@ use closure_rhino::{
     check_argument, check_not_null, check_state,
     ir::IR,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 
@@ -339,31 +339,67 @@ impl FunctionArgumentInjector {
         enclosing_receiver: bool,
         facts: &mut FunctionBodyFacts,
     ) {
-        let closure = NodeUtil::is_function_or_non_static_class_field_initializer(ast, n);
-        let captured = in_inner_closure || closure;
-        if FOR_INLINING {
-            facts.has_inner_closures |= closure;
-            facts.references_receiver |= enclosing_receiver && (n.is_this(ast) || n.is_super(ast));
-        }
-        if n.is_name(ast)
-            && names.contains(n.get_string_ref(ast))
-            && (captured || Self::can_name_value_change(ast, n))
-        {
-            facts.modified_parameters.insert(n.get_string(ast));
-        }
-        // A nested arrow still uses the enclosing receiver. An ordinary function owns its own.
-        let enclosing_receiver =
-            FOR_INLINING && enclosing_receiver && !NodeUtil::is_non_arrow_function(ast, n);
-        for child in n.children(ast) {
-            Self::inspect_body::<FOR_INLINING>(
-                ast,
-                child,
-                names,
-                captured,
-                enclosing_receiver,
-                facts,
-            );
-        }
+        // Rust-only (performance divergence): of the nodes with other tokens the walk reads only
+        // the tree links. It is in the order of Java's recursion; this function calls itself only
+        // where `in_inner_closure` or `enclosing_receiver` changes.
+        static INSPECTED: TokenSet = TokenSet::of(&[
+            Token::NAME,
+            Token::THIS,
+            Token::SUPER,
+            Token::FUNCTION,
+            Token::MEMBER_FIELD_DEF,
+            Token::COMPUTED_FIELD_DEF,
+        ]);
+        n.skim_subtree(ast, &INSPECTED, |n, token| {
+            let (key, closure_part, closure_receiver) = match token {
+                Token::NAME => {
+                    if names.contains(n.get_string_ref(ast))
+                        && (in_inner_closure || Self::can_name_value_change(ast, n))
+                    {
+                        facts.modified_parameters.insert(n.get_string(ast));
+                    }
+                    return true;
+                }
+                Token::THIS | Token::SUPER => {
+                    facts.references_receiver |= FOR_INLINING && enclosing_receiver;
+                    return true;
+                }
+                // A nested arrow still uses the enclosing receiver. An ordinary function owns its
+                // own.
+                Token::FUNCTION => (
+                    None,
+                    n.get_first_child(ast),
+                    enclosing_receiver && n.is_arrow_function(ast),
+                ),
+                _ => {
+                    let Some(value) = NodeUtil::non_static_class_field_initializer(ast, n) else {
+                        return true;
+                    };
+                    let key = n.get_first_child(ast).filter(|&key| key != value);
+                    (key, Some(value), enclosing_receiver)
+                }
+            };
+            facts.has_inner_closures |= FOR_INLINING;
+            if in_inner_closure && closure_receiver == enclosing_receiver {
+                return true;
+            }
+            if let Some(key) = key {
+                Self::inspect_body::<FOR_INLINING>(
+                    ast,
+                    key,
+                    names,
+                    in_inner_closure,
+                    enclosing_receiver,
+                    facts,
+                );
+            }
+            let mut child = closure_part;
+            while let Some(c) = child {
+                Self::inspect_body::<FOR_INLINING>(ast, c, names, true, closure_receiver, facts);
+                child = c.get_next(ast);
+            }
+            false
+        });
     }
 
     /// This is similar to NodeUtil.isLValue except that object properties and array member
@@ -955,6 +991,22 @@ mod body_facts_tests {
                 "function outer(x) { class C { field = x; } }",
                 false,
                 vec!["x"],
+            ),
+            // The computed name of a field is evaluated once, with the class; its value is not.
+            (
+                "function outer(x, y, z) { class C { [z ? y = 1 : 0] = this.a + x; } }",
+                true,
+                vec!["y", "x"],
+            ),
+            (
+                "function outer(x) { class C { static a = x; [x]; b; } return () => 1; }",
+                false,
+                vec![],
+            ),
+            (
+                "function outer(x, y) { return function(a = x) { return () => this.b(y); }; }",
+                false,
+                vec!["x", "y"],
             ),
         ] {
             let script = compiler.parse_test_code(source);

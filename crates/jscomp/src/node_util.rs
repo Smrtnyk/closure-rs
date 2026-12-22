@@ -29,7 +29,7 @@ use closure_rhino::{
     js_type_expression::JSTypeExpression,
     jscomp_base::{js_comp_doubles::JSCompDoubles, tri::Tri},
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, Prop},
+    node::{Ast, NodeId, Prop, TokenSet},
     qualified_name::QualifiedName,
     static_source_file::StaticSourceFile,
     token::Token,
@@ -2512,6 +2512,16 @@ impl NodeUtil {
         }
         false
     }
+    /// Rust-only: the initializer of the MEMBER_FIELD_DEF or COMPUTED_FIELD_DEF `field`, if it has
+    /// one and is not static: the child for which `is_non_static_class_field_initializer` is true.
+    pub(crate) fn non_static_class_field_initializer(ast: &Ast, field: NodeId) -> Option<NodeId> {
+        let initializer = if field.is_member_field_def(ast) {
+            field.get_first_child(ast)
+        } else {
+            field.get_second_child(ast)
+        };
+        initializer.filter(|_| !field.is_static_member(ast))
+    }
     /// Returns whether `n` is a function or a non-static class field initializer: both are code
     /// whose evaluation is deferred until later (and possibly repeated), and which may capture
     /// variables from the enclosing scope.
@@ -2582,48 +2592,19 @@ impl NodeUtil {
         let args_js = ARGS_JS.get_or_init(|| {
             closure_rhino::rhino_string_pool::RhinoStringPool::add_or_get("arguments")
         });
-        // The last child has no remaining siblings. Continue at that node
-        // without another recursive call, including through property chains.
-        fn walk(ast: &Ast, mut node: NodeId, args_js: &JsString) -> bool {
-            loop {
-                match node.get_token(ast) {
-                    Token::NUMBER
-                    | Token::STRINGLIT
-                    | Token::THIS
-                    | Token::TRUE
-                    | Token::FALSE
-                    | Token::NULL
-                    | Token::EMPTY
-                    | Token::REGEXP
-                    | Token::TEMPLATELIT_STRING
-                    | Token::BIGINT
-                    | Token::BREAK
-                    | Token::CONTINUE
-                    | Token::DEBUGGER => return false,
-                    Token::NAME if node.get_string_ref(ast) == args_js => return true,
-                    Token::GETPROP | Token::OPTCHAIN_GETPROP => {
-                        let Some(c) = node.get_first_child(ast) else {
-                            return false;
-                        };
-                        node = c;
-                        continue;
-                    }
-                    Token::FUNCTION if !node.is_arrow_function(ast) => return false,
-                    _ => {}
-                }
-                let Some(mut c) = node.get_first_child(ast) else {
-                    return false;
-                };
-                while let Some(next) = c.get_next(ast) {
-                    if walk(ast, c, args_js) {
-                        return true;
-                    }
-                    c = next;
-                }
-                node = c;
+        // Nearly no function refers to `arguments`: the walk reads only the tree links of the
+        // nodes that are neither names nor functions.
+        static NAMES_AND_FUNCTIONS: TokenSet = TokenSet::of(&[Token::NAME, Token::FUNCTION]);
+        let mut found = false;
+        node.skim_subtree(ast, &NAMES_AND_FUNCTIONS, |n, token| {
+            if token == Token::FUNCTION {
+                // Only an arrow function shares the `arguments` of the function around it.
+                return !found && n.is_arrow_function(ast);
             }
-        }
-        walk(ast, node, args_js)
+            found = found || n.get_string_ref(ast) == args_js;
+            !found
+        });
+        found
     }
     // port: NodeUtil#isObjectCallMethod
     pub fn is_object_call_method(ast: &Ast, call_node: NodeId, method_name: &JsString) -> bool {

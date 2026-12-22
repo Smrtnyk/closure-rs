@@ -30,6 +30,7 @@ use closure_rhino::{
     jstype::TypeId,
     node::{Ast, NodeId},
     static_source_file::StaticSourceFile,
+    token::Token,
 };
 use std::{fmt::Debug, sync::Arc};
 pub static OBJECTLIT_EXPECTED: DiagnosticType = DiagnosticType::warning(
@@ -286,8 +287,20 @@ impl CodingConvention for ClosureCodingConvention {
         if self.proxy.is_property_rename_function(ast, name_node) {
             return true;
         }
-        GOOG_REFLECT_OBJECTPROPERTY.matches(ast, name_node)
-            || GOOG_REFLECT_OBJECTPROPERTY_MANGLED.matches(ast, name_node)
+        // Rust-only (performance divergence): several passes ask this for every call and every
+        // variable. A GETPROP can only be `goog.reflect.objectProperty`, a name only its mangled
+        // form, and the length of the string rules out nearly all of them.
+        match name_node.get_token(ast) {
+            Token::GETPROP => {
+                name_node.get_string_ref(ast).length() == "objectProperty".len()
+                    && GOOG_REFLECT_OBJECTPROPERTY.matches(ast, name_node)
+            }
+            Token::NAME | Token::MEMBER_FUNCTION_DEF => {
+                name_node.get_string_ref(ast).length() == "goog$reflect$objectProperty".len()
+                    && GOOG_REFLECT_OBJECTPROPERTY_MANGLED.matches(ast, name_node)
+            }
+            _ => false,
+        }
     }
     // port: ClosureCodingConvention#isFunctionCallThatAlwaysThrows
     fn is_function_call_that_always_throws(

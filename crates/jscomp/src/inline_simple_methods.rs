@@ -32,7 +32,7 @@ use closure_rhino::{
     check_not_null, check_state,
     ir::IR,
     js_string::JsString,
-    node::{Ast, NodeId, SnapshotUse},
+    node::{Ast, NodeId, SnapshotUse, TokenSet},
     token::Token,
 };
 use std::any::Any;
@@ -1233,155 +1233,17 @@ impl<'a> UnitWalker<'a> {
         name.ptr_eq(self.proto_js) || (name.as_units().len() == 9 && *name == "prototype")
     }
 
-    fn walk_node(&mut self, n: NodeId, parent: Option<NodeId>) {
-        let ast = self.ast;
-        let token = n.get_token(ast);
-        match token {
-            Token::NUMBER
-            | Token::STRINGLIT
-            | Token::TRUE
-            | Token::FALSE
-            | Token::NULL
-            | Token::THIS
-            | Token::EMPTY
-            | Token::REGEXP
-            | Token::TEMPLATELIT_STRING
-            | Token::BIGINT
-            | Token::BREAK
-            | Token::CONTINUE
-            | Token::DEBUGGER => {}
-            Token::NAME => {
-                if let Some(mut c) = n.get_first_child(ast) {
-                    loop {
-                        self.walk_node(c, Some(n));
-                        let Some(next) = c.get_next(ast) else {
-                            break;
-                        };
-                        c = next;
-                    }
-                }
-            }
-            Token::GETPROP => {
-                if let Some(c) = n.get_first_child(ast) {
-                    self.walk_node(c, Some(n));
-                }
-                let name = n.get_string_ref(ast);
-                let parent = parent.unwrap();
-                if self.is_prototype_name(name) {
-                    self.process_prototype_parent(parent);
-                } else if parent.is_assign(ast) && parent.get_first_child(ast) == Some(n) {
-                    let next = n.get_next(ast);
-                    self.add_possible_signature(name, next);
-                }
-            }
-            Token::GETELEM => {
-                let first = n.get_first_child(ast);
-                if let Some(c1) = first {
-                    self.walk_node(c1, Some(n));
-                    let mut c = c1.get_next(ast);
-                    while let Some(ch) = c {
-                        self.walk_node(ch, Some(n));
-                        c = ch.get_next(ast);
-                    }
-                    if let Some(key) = c1.get_next(ast)
-                        && key.is_string_lit(ast)
-                    {
-                        let name = key.get_string_ref(ast);
-                        let parent = parent.unwrap();
-                        if self.is_prototype_name(name) {
-                            self.process_prototype_parent(parent);
-                        } else if parent.is_assign(ast) && parent.get_first_child(ast) == Some(n) {
-                            let next = n.get_next(ast);
-                            self.add_possible_signature(name, next);
-                        }
-                    }
-                }
-            }
-            Token::CALL => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node(c, Some(n));
-                    child = c.get_next(ast);
-                }
-                let callee = n.get_first_child(ast).unwrap();
-                if self
-                    .coding_convention
-                    .is_property_rename_function(ast, callee)
-                {
-                    let name = n.get_second_child(ast).unwrap().get_string_ref(ast);
-                    self.mark_not_inlineable(name);
-                }
-                if self.collect_calls {
-                    match callee.get_token(ast) {
-                        Token::GETPROP => {
-                            let name = callee.get_string_ref(ast);
-                            if !self.is_extern_prop(name) && !self.is_not_inlineable(name) {
-                                self.raw_calls.push(n);
-                            }
-                        }
-                        Token::CALL => {
-                            self.raw_calls.push(n);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Token::OBJECTLIT => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node(c, Some(n));
-                    child = c.get_next(ast);
-                }
-                self.visit(n, parent, token);
-            }
-            Token::SCRIPT => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node(c, Some(n));
-                    child = c.get_next(ast);
-                }
-            }
-            Token::CLASS => {
-                let class_name = n.get_first_child(ast).unwrap();
-                let extends_clause = class_name.get_next(ast).unwrap();
-                let body = extends_clause.get_next(ast).unwrap();
-                self.walk_node(extends_clause, Some(n));
-                self.walk_node(class_name, Some(n));
-                self.walk_node(body, Some(n));
-            }
-            Token::CLASS_MEMBERS => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    if c.is_computed_prop(ast) || c.is_computed_field_def(ast) {
-                        self.walk_node(c.get_first_child(ast).unwrap(), Some(c));
-                    }
-                    child = c.get_next(ast);
-                }
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    match c.get_token(ast) {
-                        Token::COMPUTED_PROP => {
-                            self.walk_node(c.get_last_child(ast).unwrap(), Some(c));
-                        }
-                        Token::COMPUTED_FIELD_DEF => {
-                            if c.has_two_children(ast) {
-                                self.walk_node(c.get_last_child(ast).unwrap(), Some(c));
-                            }
-                        }
-                        _ => self.walk_node(c, Some(n)),
-                    }
-                    child = c.get_next(ast);
-                }
-                self.visit(n, parent, token);
-            }
-            _ => {
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_node(c, Some(n));
-                    child = c.get_next(ast);
-                }
-            }
-        }
+    /// Rust-only (performance divergence): Java traverses every node; `visit` acts only on these,
+    /// so the walk reads nothing but the tree links of the others. The order is the traversal's.
+    fn walk_unit(&mut self, unit: NodeId) {
+        static VISITED: TokenSet = TokenSet::of(&[
+            Token::GETPROP,
+            Token::GETELEM,
+            Token::OBJECTLIT,
+            Token::CLASS_MEMBERS,
+            Token::CALL,
+        ]);
+        unit.skim_visits(self.ast, &VISITED, &mut |n, token| self.visit(n, token));
     }
 
     // port: InlineSimpleMethods#addPossibleSignature
@@ -1429,16 +1291,16 @@ impl<'a> UnitWalker<'a> {
 
     // port: InlineSimpleMethods.GatherSignatures#visit
     // port: InlineSimpleMethods.InlineTrivialAccessors#visit (the calls it looks at)
-    fn visit(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
+    fn visit(&mut self, n: NodeId, token: Token) {
         let ast = self.ast;
         match token {
             Token::GETPROP | Token::GETELEM => {
                 let Some(name) = InlineSimpleMethods::get_prop_name_ref(ast, n) else {
                     return;
                 };
-                let parent = parent.unwrap();
+                let parent = n.get_parent(ast).unwrap();
 
-                if *name == "prototype" {
+                if self.is_prototype_name(name) {
                     self.process_prototype_parent(parent);
                 } else if parent.is_assign(ast) && n.is_first_child_of(ast, Some(parent)) {
                     let next = n.get_next(ast);
@@ -1833,7 +1695,8 @@ impl InlineSimpleMethods {
             );
             match catch_unwind(AssertUnwindSafe(|| {
                 for &node in nodes {
-                    walker.walk_node(node, *parent);
+                    debug_assert_eq!(node.get_parent(ast), *parent);
+                    walker.walk_unit(node);
                 }
             })) {
                 Ok(()) => Ok(walker.finish()),

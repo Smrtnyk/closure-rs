@@ -3021,6 +3021,7 @@ fn summarize_leaf<'a, 'c>(
     discovered_polyfills: Option<&std::sync::Mutex<Vec<JsString>>>,
 ) -> Option<PrecomputedLeaf> {
     let ast = ctx.ast;
+    let (arguments, eval) = (&*ARGUMENTS_JS_STR, &*EVAL_JS_STR);
     if function.get_length(ast) > MAX_LEAF_CHARS {
         return None;
     }
@@ -3042,8 +3043,8 @@ fn summarize_leaf<'a, 'c>(
     if is_named
         && (!is_fn_decl
             || (name_value_used && !parent.is_some_and(|p| p.is_script(ast)))
-            || fn_name_ref == &*ARGUMENTS_JS_STR
-            || fn_name_ref == &*EVAL_JS_STR
+            || fn_name_ref == arguments
+            || fn_name_ref == eval
             || (ctx.remove_unused_polyfills
                 && (ctx.polyfill_key_mask & (1u64 << (fn_name_ref.hash_bits_u32() & 63)) != 0)
                 && ctx.polyfill_bits.contains_key(fn_name_ref)))
@@ -3075,7 +3076,7 @@ fn summarize_leaf<'a, 'c>(
             return None;
         }
         let name = p.get_string_ref(ast);
-        if name == &*ARGUMENTS_JS_STR || name == &*EVAL_JS_STR || sim.may_match_polyfill(name) {
+        if name == arguments || name == eval || sim.may_match_polyfill(name) {
             return None;
         }
         let hash = name.hash_bits_u32();
@@ -3132,8 +3133,8 @@ fn summarize_leaf<'a, 'c>(
                     };
                     let fn_name = n.get_first_child(ast)?.get_string_ref(ast);
                     if fn_name.is_empty()
-                        || fn_name == &*ARGUMENTS_JS_STR
-                        || fn_name == &*EVAL_JS_STR
+                        || fn_name == arguments
+                        || fn_name == eval
                         || sim.may_match_polyfill(fn_name)
                     {
                         return None;
@@ -3183,8 +3184,8 @@ fn summarize_leaf<'a, 'c>(
                 {
                     return None;
                 }
-                if (name == &*ARGUMENTS_JS_STR && function.is_arrow_function(ast))
-                    || name == &*EVAL_JS_STR
+                if (name == arguments && function.is_arrow_function(ast))
+                    || name == eval
                     || sim.may_match_polyfill(name)
                 {
                     return None;
@@ -3249,10 +3250,7 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let name = d.get_string_ref(ast);
-                    if name == &*ARGUMENTS_JS_STR
-                        || name == &*EVAL_JS_STR
-                        || sim.may_match_polyfill(name)
-                    {
+                    if name == arguments || name == eval || sim.may_match_polyfill(name) {
                         return None;
                     }
                     let hash = name.hash_bits_u32();
@@ -3299,10 +3297,7 @@ fn summarize_leaf<'a, 'c>(
                         return None;
                     }
                     let name = exc.get_string_ref(ast);
-                    if name == &*ARGUMENTS_JS_STR
-                        || name == &*EVAL_JS_STR
-                        || sim.may_match_polyfill(name)
-                    {
+                    if name == arguments || name == eval || sim.may_match_polyfill(name) {
                         return None;
                     }
                     let hash = name.hash_bits_u32();

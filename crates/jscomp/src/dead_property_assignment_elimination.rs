@@ -47,7 +47,7 @@ use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap, LookupSet};
 use closure_rhino::{
     check_argument, check_not_null, check_state,
     js_string::JsString,
-    node::{Ast, NodeId},
+    node::{Ast, NodeId, TokenSet},
     token::Token,
 };
 use std::collections::VecDeque;
@@ -489,41 +489,80 @@ fn walk_and_analyze_leaf_bodies(
     traversal: &mut FindCandidateAssignmentTraversal<'_>,
     out: &mut Vec<NodeId>,
 ) -> (bool, u32) {
-    if n.is_function(ast) {
-        let fn_name = n.get_first_child(ast).unwrap();
-        let params = fn_name.get_next(ast).unwrap();
-        let body = params.get_next(ast).unwrap();
-        if params.has_children(ast) {
-            walk_and_analyze_leaf_bodies(ast, cutoff, params, traversal, out);
+    // The other nodes of the tree are passed over reading nothing but their links.
+    static SCANNED: TokenSet = TokenSet::of(&[
+        Token::FUNCTION,
+        Token::MEMBER_FIELD_DEF,
+        Token::COMPUTED_FIELD_DEF,
+        Token::ASSIGN,
+        Token::ASSIGN_BITOR,
+        Token::ASSIGN_BITXOR,
+        Token::ASSIGN_BITAND,
+        Token::ASSIGN_LSH,
+        Token::ASSIGN_RSH,
+        Token::ASSIGN_URSH,
+        Token::ASSIGN_ADD,
+        Token::ASSIGN_SUB,
+        Token::ASSIGN_MUL,
+        Token::ASSIGN_EXPONENT,
+        Token::ASSIGN_DIV,
+        Token::ASSIGN_MOD,
+        Token::ASSIGN_OR,
+        Token::ASSIGN_AND,
+        Token::ASSIGN_COALESCE,
+    ]);
+    let mut has_inner = false;
+    let mut assigns = 0u32;
+    n.skim_subtree(ast, &SCANNED, |n, token| {
+        match token {
+            Token::FUNCTION => {
+                has_inner = true;
+                analyze_leaf_function(ast, cutoff, n, traversal, out);
+                return false;
+            }
+            Token::MEMBER_FIELD_DEF | Token::COMPUTED_FIELD_DEF => {
+                has_inner |= NodeUtil::non_static_class_field_initializer(ast, n).is_some();
+            }
+            _ => {
+                if n.get_first_child(ast)
+                    .is_some_and(|lhs| lhs.is_get_prop(ast))
+                {
+                    assigns = assigns.saturating_add(1);
+                }
+            }
         }
-        let (body_has_inner, body_assigns) =
-            walk_and_analyze_leaf_bodies(ast, cutoff, body, traversal, out);
-        if !body_has_inner
-            && body_assigns >= 2
-            && body.has_children(ast)
-            && cutoff.is_none_or(|c| n.get_change_time(ast) > c)
-        {
-            analyze_prescanned_body_into(ast, body, traversal, out);
-        }
-        return (true, 0);
-    }
-    let mut has_inner = NodeUtil::is_non_static_class_field_initializer(ast, n);
-    let mut assigns = if NodeUtil::is_assignment_op(ast, n)
-        && n.get_first_child(ast)
-            .is_some_and(|lhs| lhs.is_get_prop(ast))
-    {
-        1u32
-    } else {
-        0u32
-    };
-    let mut child = n.get_first_child(ast);
-    while let Some(c) = child {
-        let (ch_inner, ch_assigns) = walk_and_analyze_leaf_bodies(ast, cutoff, c, traversal, out);
-        has_inner |= ch_inner;
-        assigns = assigns.saturating_add(ch_assigns);
-        child = c.get_next(ast);
-    }
+        true
+    });
     (has_inner, assigns)
+}
+
+/// The part of `walk_and_analyze_leaf_bodies` for a function.
+fn analyze_leaf_function(
+    ast: &Ast,
+    cutoff: Option<i32>,
+    n: NodeId,
+    traversal: &mut FindCandidateAssignmentTraversal<'_>,
+    out: &mut Vec<NodeId>,
+) {
+    let fn_name = n.get_first_child(ast).unwrap();
+    let params = fn_name.get_next(ast).unwrap();
+    let body = params.get_next(ast).unwrap();
+    let start = out.len();
+    if params.has_children(ast) {
+        walk_and_analyze_leaf_bodies(ast, cutoff, params, traversal, out);
+    }
+    let after_params = out.len();
+    let (body_has_inner, body_assigns) =
+        walk_and_analyze_leaf_bodies(ast, cutoff, body, traversal, out);
+    if !body_has_inner
+        && body_assigns >= 2
+        && body.has_children(ast)
+        && cutoff.is_none_or(|c| n.get_change_time(ast) > c)
+    {
+        analyze_prescanned_body_into(ast, body, traversal, out);
+        // Java enters the function before the functions in its parameters.
+        out[start..].rotate_left(after_params - start);
+    }
 }
 
 /// Rust-only (performance divergence): mirrors `AbstractChangedScopeCallback` pre-order collection
@@ -1314,4 +1353,55 @@ fn analyze_function_body_legacy(
         }
     }
     (!removable.is_empty()).then_some(removable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Compiler, compiler_options::CompilerOptions};
+
+    /// The functions of which the reference path removes writes, in document order.
+    fn reference_writes(ast: &Ast, n: NodeId, out: &mut Vec<NodeId>) {
+        if n.is_function(ast) {
+            let body = NodeUtil::get_function_body(ast, n);
+            let writes =
+                analyze_function_body_legacy(ast, body, &IndexSet::default(), &IndexMap::default());
+            out.extend(writes.unwrap_or_default());
+        }
+        for child in n.children(ast) {
+            reference_writes(ast, child, out);
+        }
+    }
+
+    #[test]
+    fn leaf_functions_are_those_of_the_reference_path() {
+        let mut removed = 0;
+        for source in [
+            "function f(a) { a.b = 1; a.b = 2; }",
+            "function f(a) { a.b += 1; a.b = 2; } function g(a) { a.b = 1; }",
+            "function f(a) { a.b = 1; a.b = 2; function g() { a.c = 1; a.c = 2; } }",
+            "function f(a, g = (a) => { a.b = 1; a.b = 2; }) { a.c = 1; a.c = 2; }",
+            "function f(a) { a.b = 1; a.b = 2; class C { x = 1; } }",
+            "function f(a) { a.b = 1; a.b = 2; class C { x; } }",
+            "function f(a) { a.b = 1; a.b = 2; class C { static x = 1; } }",
+            "function f(a) { a.b = 1; a.b = 2; class C { ['x'] = 1; } }",
+            "function f(a) { a.b = 1; a.b = 2; class C { ['x']; } }",
+            "function f(a) { a.b = 1; a.b = 2; class C { static ['x'] = 1; } }",
+            "class C { x = (a) => { a.b = 1; a.b = 2; }; y() { this.z = 1; this.z = 2; } }",
+        ] {
+            let mut compiler = Compiler::new();
+            compiler.init_options(CompilerOptions::new());
+            let script = compiler.parse_test_code(source);
+            let mut expected = Vec::new();
+            reference_writes(&compiler, script, &mut expected);
+            removed += expected.len();
+
+            let (extern_props, accessors) = (IndexSet::default(), IndexMap::default());
+            let mut traversal = FindCandidateAssignmentTraversal::new(&extern_props, &accessors);
+            let mut writes = Vec::new();
+            walk_and_analyze_leaf_bodies(&compiler, None, script, &mut traversal, &mut writes);
+            assert_eq!(writes, expected, "{source}");
+        }
+        assert!(removed > 5);
+    }
 }
