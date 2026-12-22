@@ -345,6 +345,10 @@ pub struct CheckAccessControls {
     /// Rust-only (performance divergence): raw receiver `TypeId`s whose `boxed_or_unknown` +
     /// `autobox` + `dereference` + `finish_prototype_walk` chain has already been executed.
     finished_receiver_walks: Vec<bool>,
+    /// Rust-only (performance divergence): the receiver of the last property that
+    /// `try_check_bundled_getprop_spine` found nothing to report for. The externs declare the
+    /// properties of a type one after the other.
+    last_safe_receiver: Option<NodeId>,
     /// Rust-only (performance divergence): global variable names in `externs` already verified to
     /// have neither `@private` nor `@package` visibility (valid while
     /// `default_visibility_for_files.is_empty()`).
@@ -381,6 +385,7 @@ impl CheckAccessControls {
             fast_active: *FAST_ACCESS_CONTROLS_MODE != FastAccessControlsMode::Off,
             finished_proto_walks: Vec::new(),
             finished_receiver_walks: Vec::new(),
+            last_safe_receiver: None,
             safe_global_names: LookupMap::default(),
             cached_extern_global_scope: None,
             hoist_scope_deprecated_cache: None,
@@ -394,6 +399,7 @@ impl CheckAccessControls {
         self.fast_active = fast_active;
         self.finished_proto_walks.clear();
         self.finished_receiver_walks.clear();
+        self.last_safe_receiver = None;
         self.safe_global_names.clear();
         self.cached_extern_global_scope = None;
         self.hoist_scope_deprecated_cache = None;
@@ -517,6 +523,22 @@ impl CheckAccessControls {
         safe
     }
 
+    /// Rust-only: whether `b` is the same chain of names with the same types as `a`, which is one of
+    /// GETPROPs over a NAME.
+    fn is_same_receiver(ast: &Ast, mut a: NodeId, mut b: NodeId) -> bool {
+        while a.get_token(ast) == b.get_token(ast)
+            && a.get_jstype(ast) == b.get_jstype(ast)
+            && a.get_string_ref(ast) == b.get_string_ref(ast)
+        {
+            match (a.get_first_child(ast), b.get_first_child(ast)) {
+                (Some(of_a), Some(of_b)) => (a, b) = (of_a, of_b),
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Rust-only (performance divergence): checks a `GETPROP` spine (from `leaf_gp` down to its
     /// root `NAME`) in a bundled extern statement at top-level global scope where
     /// `default_visibility_for_files.is_empty()` and `deprecation_depth == 0`.
@@ -528,10 +550,15 @@ impl CheckAccessControls {
         leaf_gp: NodeId,
         is_bare_property_stmt: bool,
     ) -> bool {
+        let receiver = leaf_gp.get_first_child(t).unwrap();
+        // What is below was checked with the last property; checking it again changes nothing.
+        let is_checked_receiver = self
+            .last_safe_receiver
+            .is_some_and(|last| Self::is_same_receiver(t, last, receiver));
         let mut spine = [leaf_gp; 8];
         let mut len = 0usize;
         let mut cur = leaf_gp;
-        while cur.is_get_prop(t) {
+        while cur.is_get_prop(t) && !(is_checked_receiver && len == 1) {
             if len >= spine.len() {
                 return false;
             }
@@ -539,7 +566,7 @@ impl CheckAccessControls {
             len += 1;
             cur = cur.get_first_child(t).unwrap();
         }
-        if !cur.is_name(t) || cur.has_children(t) {
+        if !is_checked_receiver && (!cur.is_name(t) || cur.has_children(t)) {
             return false;
         }
         // Reject if any property on the spine has explicit visibility annotations, or (for an
@@ -560,7 +587,7 @@ impl CheckAccessControls {
                 }
             }
         }
-        if !self.is_global_name_visibility_safe(t, cur) {
+        if !is_checked_receiver && !self.is_global_name_visibility_safe(t, cur) {
             return false;
         }
         // Visit GETPROPs in exact post-order (from root outward to `leaf_gp`).
@@ -590,6 +617,7 @@ impl CheckAccessControls {
                 }
             }
         }
+        self.last_safe_receiver = Some(receiver);
         true
     }
 
@@ -605,9 +633,9 @@ impl CheckAccessControls {
     ) -> bool {
         match declarations::kind(record) {
             declarations::PROPERTY => {
-                let Some(leaf_gp) = declarations::bare_property(t, stmt) else {
-                    return false;
-                };
+                // The record of an unchanged script, or the caller, vouches for this.
+                debug_assert!(declarations::bare_property(t, stmt).is_some());
+                let leaf_gp = stmt.get_first_child(t).unwrap();
                 self.try_check_bundled_getprop_spine(t, leaf_gp, true)
             }
             declarations::ASSIGNMENT if (record & declarations::HAS_FUNCTION) != 0 => {
@@ -716,6 +744,30 @@ impl CheckAccessControls {
             }
             _ => false,
         }
+    }
+
+    /// Rust-only (performance divergence): `try_check_bundled_extern_stmt` for a statement that
+    /// `DeclaredGlobalExternsOnWindow` appended to a bundled extern: `window.x;`, or `window.X = X;`
+    /// for a class, an enum or a namespace.
+    fn try_check_appended_extern_stmt(&mut self, t: &mut NodeTraversal<'_>, stmt: NodeId) -> bool {
+        if !stmt.is_expr_result(t) || !stmt.has_one_child(t) {
+            return false;
+        }
+        let expr = stmt.get_first_child(t).unwrap();
+        if expr.is_get_prop(t) {
+            return declarations::bare_property(t, stmt).is_some()
+                && self.try_check_bundled_extern_stmt(t, stmt, declarations::PROPERTY);
+        }
+        if !expr.is_assign(t) || !expr.has_two_children(t) {
+            return false;
+        }
+        let target = expr.get_first_child(t).unwrap();
+        let value = expr.get_second_child(t).unwrap();
+        target.is_get_prop(t)
+            && value.is_name(t)
+            && !value.has_children(t)
+            && self.try_check_bundled_getprop_spine(t, target, false)
+            && self.is_global_name_visibility_safe(t, value)
     }
 
     // port: CheckAccessControls#enterAccessControlScope
@@ -2448,7 +2500,14 @@ impl Callback for CheckAccessControls {
                 }
                 stmt = next;
             }
-            t.traverse_script_suffix(script, parent, suffix, self);
+            let mut appended = suffix;
+            while let Some(s) = appended {
+                appended = s.get_next(t);
+                if !self.try_check_appended_extern_stmt(t, s) {
+                    t.traverse_replayed_child(s, script, self);
+                }
+            }
+            t.traverse_script_suffix(script, parent, None, self);
             return false;
         }
         self.should_traverse(t, script, parent)
