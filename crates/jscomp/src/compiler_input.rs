@@ -670,7 +670,12 @@ impl CompilerInput {
         let mut uncached = Vec::new();
         for input in inputs {
             let state = input.state.lock().unwrap();
-            if state.compiler && state.dependency_info.is_none() && seen.insert(input.clone()) {
+            // What a pipe holds is read later, where Java reads it.
+            if state.compiler
+                && state.dependency_info.is_none()
+                && input.source_file.can_be_read_again()
+                && seen.insert(input.clone())
+            {
                 uncached.push(input.clone());
             }
         }

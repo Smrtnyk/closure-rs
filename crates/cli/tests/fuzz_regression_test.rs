@@ -16,8 +16,9 @@
 
 //! Regression cases for differential-fuzzing fixes (fuzz/findings/): each directory under
 //! tests/data/fuzz_regressions/ holds the inputs, the argv (and optionally the input file that is
-//! piped to stdin) and the Java reference bytes captured by tools/generate_fuzz_regressions.py.
-//! The binary runs in a scratch copy of the case with the golden environment, and its exit code,
+//! piped to stdin, variables of the environment for the binary, and whether the case needs the
+//! device files of Unix) and the Java reference bytes captured by
+//! tools/generate_fuzz_regressions.py. The binary runs in a scratch copy of the case with the golden environment, and its exit code,
 //! stdout, stderr and every file it creates must be identical to Java's.
 
 use std::{
@@ -76,6 +77,9 @@ fn fuzz_regressions_match_java_bytes() {
         let name = case.file_name().unwrap().to_string_lossy().into_owned();
         let meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(case.join("case.json")).unwrap()).unwrap();
+        if cfg!(not(unix)) && meta["unix"] == true {
+            continue;
+        }
         let args: Vec<&str> = meta["argv"]
             .as_array()
             .unwrap()
@@ -104,6 +108,13 @@ fn fuzz_regressions_match_java_bytes() {
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
             .env("TZ", "UTC")
+            .envs(
+                meta["env"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, value)| (name, value.as_str().unwrap())),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

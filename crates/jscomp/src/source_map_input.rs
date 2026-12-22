@@ -185,6 +185,10 @@ impl SourceMapInput {
         if !*ENABLED || std::ptr::eq(self, earlier) {
             return;
         }
+        // Java reads a map when it decodes it, if it does; what a pipe holds can be read once.
+        if !self.source_file.can_be_read_again() || !earlier.source_file.can_be_read_again() {
+            return;
+        }
         if decode_earlier {
             earlier.predecode_into_cache();
         }

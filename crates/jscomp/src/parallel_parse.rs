@@ -871,6 +871,10 @@ fn start_jobs(
         if early && unified && source_file.get_name().ends_with(".json") {
             continue;
         }
+        // The compiler reads the text of a pipe itself, once and where Java does.
+        if !source_file.can_be_read_again() {
+            continue;
+        }
         let (context, slot) = if source_file.is_extern() {
             (ConfigContext::EXTERNS, 1)
         } else {
@@ -887,13 +891,11 @@ fn start_jobs(
         let Some(config) = config else {
             continue;
         };
-        if source_file.is_extern() {
-            let Ok(code) = source_file.read_source_uncached() else {
-                continue;
-            };
-            if source_file.extern_snapshot(&config, &code).is_some() {
-                continue;
-            }
+        if source_file.is_bundled_browser_extern()
+            && let Ok(code) = source_file.read_source_uncached()
+            && source_file.extern_snapshot(&config, &code).is_some()
+        {
+            continue;
         }
         let kind = StaticSourceFile::get_kind(source_file);
         job_of.insert(input.clone(), jobs.len());

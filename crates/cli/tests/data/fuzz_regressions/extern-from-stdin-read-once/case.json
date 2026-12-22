@@ -1,0 +1,22 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--externs",
+  "/dev/stdin",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "stdin": "ext.js",
+ "env": {
+  "CLOSURE_RS_PARALLEL": "force"
+ },
+ "unix": true,
+ "origin": "The helper threads read a user extern to see whether it is a bundled one, and what a pipe holds can be read once only: the compiler then read an empty file (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

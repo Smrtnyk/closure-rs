@@ -325,6 +325,12 @@ impl SourceFile {
             .collect()
     }
 
+    /// Whether this file was made by `bundled_externs` for the browser environment. Its code is in
+    /// memory from the start.
+    pub(crate) fn is_bundled_browser_extern(&self) -> bool {
+        self.bundled_browser_extern
+    }
+
     fn is_original_bundled_extern(&self, code: Option<&SourceCode>) -> bool {
         if !self.bundled_browser_extern || !self.is_extern() {
             return false;

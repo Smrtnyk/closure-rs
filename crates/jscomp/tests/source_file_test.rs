@@ -819,3 +819,40 @@ fn test_supported_and_unsupported_charsets() {
     });
     assert_unsupported(|| SourceFile::from_proto(&zip_entry_proto));
 }
+
+/// Rust-only: helper threads and source maps read again only what gives the same text again; the
+/// text of anything else is kept, as Java keeps it, by the first read.
+#[test]
+fn only_a_regular_file_is_read_again() {
+    let dir = TempDir::new();
+    let path = |name: &str| dir.file(name).to_string_lossy().into_owned();
+    fs::write(dir.file("a.js"), "var a;").unwrap();
+    let mut regular = vec![path("a.js")];
+    let mut other = vec![path("missing.js"), dir.0.to_string_lossy().into_owned()];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("a.js", dir.file("link.js")).unwrap();
+        regular.push(path("link.js"));
+        symlink("/dev/null", dir.file("null.js")).unwrap();
+        symlink("missing.js", dir.file("dangling.js")).unwrap();
+        other.extend([path("null.js"), path("dangling.js")]);
+        other.extend(["/dev/null".into(), "/dev/stdin".into()]);
+    }
+    for name in &regular {
+        let file = SourceFile::from_file(name);
+        assert!(file.can_be_read_again(), "{name}");
+        assert_eq!(file.load_code_uncached().unwrap().to_string(), "var a;");
+        assert!(!file.has_source_in_memory(), "{name}");
+    }
+    for name in &other {
+        assert!(!SourceFile::from_file(name).can_be_read_again(), "{name}");
+    }
+    assert!(SourceFile::from_code(&path("missing.js"), "var a;").can_be_read_again());
+    #[cfg(unix)]
+    {
+        let null = SourceFile::from_file("/dev/null");
+        assert_eq!(null.load_code_uncached().unwrap().to_string(), "");
+        assert!(null.has_source_in_memory());
+    }
+}
