@@ -6196,11 +6196,11 @@ impl Compiler {
     // port: Compiler#clearJSTypeRegistry
     pub fn clear_js_type_registry(&mut self) {
         self.js_type_registry_state = crate::abstract_compiler::JsTypeRegistryState::CLEARED;
+        let mut registry = self.type_registry.take();
         // Rust-only: the typed scopes outlive the registry, which held their arena.
-        if let Some(arena) = self
-            .type_registry
-            .take()
-            .and_then(|mut registry| registry.set_scope_storage(None))
+        if let Some(arena) = registry
+            .as_mut()
+            .and_then(|registry| registry.set_scope_storage(None))
         {
             self.typed_scope_arena = *arena
                 .downcast()
@@ -6211,6 +6211,7 @@ impl Compiler {
         self.clear_typed_scope_creator();
         // Rust-only (performance divergence): reclaim typed-scope arena memory once type checking
         // has finished and no live typed scope or creator remains.
+        let mut scopes = crate::typed_scope::TypedScopeArena::default();
         if self.typed_scope_creator.is_none()
             && self.top_scope.is_none()
             && !self
@@ -6218,9 +6219,16 @@ impl Compiler {
                 .as_ref()
                 .is_some_and(|o| o.preserves_detailed_source_info())
         {
-            self.typed_scope_arena = crate::typed_scope::TypedScopeArena::default();
+            scopes = std::mem::take(&mut self.typed_scope_arena);
             self.typed_scope_mirror = Vec::new();
         }
+        // Rust-only (performance divergence): Java leaves these to its garbage collector. To free
+        // them takes 1 to 3% of the time of a small compilation.
+        crate::compiler_executor::CompilerExecutor::drop_on_waiting_thread((
+            registry,
+            scopes,
+            self.ast.take_replaced_props(),
+        ));
     }
     // port: Compiler#getJsTypeRegistryState
     pub fn get_js_type_registry_state(&self) -> crate::abstract_compiler::JsTypeRegistryState {

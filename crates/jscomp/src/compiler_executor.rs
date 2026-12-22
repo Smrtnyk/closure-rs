@@ -137,6 +137,14 @@ impl CompilerExecutor {
             run(Box::new(job));
         }
     }
+    /// Rust-only, not in Java (performance divergence): drops a large structure on the thread that
+    /// waits in `run_process_on_compiler_thread`, if it has a CPU of its own. For values whose drop
+    /// has no effect but to free their memory.
+    pub(crate) fn drop_on_waiting_thread(value: impl Send + 'static) {
+        if crate::parallel_parse::has_cpu_for_waiting_thread() {
+            Self::run_on_waiting_thread(move || drop(value));
+        }
+    }
     /// The body of a compiler-thread call: `CompilerExecutor.<anonymous>#call` with the
     /// thread trace handling of `runInCompilerThread`.
     fn run_as_compiler_thread<T>(

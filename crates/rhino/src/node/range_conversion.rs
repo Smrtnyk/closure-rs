@@ -192,6 +192,9 @@ impl Ast {
     /// and that was converted before, the result is copied. So `convert` may change only properties
     /// outside of `Prop::TYPE_BEFORE_CAST` that are kept in lists, in a way that depends only on the
     /// list.
+    ///
+    /// The lists that this takes from nodes are kept for `take_replaced_props`, unless the loader
+    /// kept them itself: they are the last references to most of the externs' JSDoc.
     pub fn convert_props_in_range(
         &mut self,
         (start, end): (u32, u32),
@@ -211,6 +214,7 @@ impl Ast {
         // Whether `converted` has the result for the list; it may be the empty list.
         let mut is_converted: Vec<bool> = Vec::new();
         let mut by_key: LookupMap<u32, Arc<PropListItem>> = LookupMap::default();
+        let mut replaced = std::mem::take(&mut self.replaced_props);
         if let Some(loaded) = &loaded {
             converted.resize(loaded.lists.len(), None);
             is_converted.resize(loaded.lists.len(), false);
@@ -229,7 +233,8 @@ impl Ast {
                 match conversion(info) {
                     DocConversion::Drop => {
                         self.record_flag_change(n);
-                        self.props[slot] = None;
+                        let list = self.props[slot].take();
+                        replaced.extend(list.filter(|_| loaded.is_none()));
                         self.prop_masks[slot] = present & !DOC;
                         continue;
                     }
@@ -237,7 +242,8 @@ impl Ast {
                         if let Some(converted) = by_key.get(&key) {
                             let converted = Some(Arc::clone(converted));
                             self.record_flag_change(n);
-                            self.props[slot] = converted;
+                            let list = std::mem::replace(&mut self.props[slot], converted);
+                            replaced.extend(list.filter(|_| loaded.is_none()));
                         } else {
                             convert(self, n);
                             // The JSDoc is still all there is in the list, unless it is gone.
@@ -275,6 +281,13 @@ impl Ast {
             }
         }
         self.snapshot_watches.ranges[position].loaded = loaded;
+        self.replaced_props = replaced;
+    }
+
+    /// The property lists that `convert_props_in_range` has replaced since the last call, for the
+    /// caller to drop where it likes.
+    pub fn take_replaced_props(&mut self) -> Vec<Arc<PropListItem>> {
+        std::mem::take(&mut self.replaced_props)
     }
 }
 

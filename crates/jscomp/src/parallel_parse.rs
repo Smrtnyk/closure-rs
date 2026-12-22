@@ -170,6 +170,12 @@ pub(crate) fn head_start_cpus() -> usize {
     }
 }
 
+/// Rust-only (performance divergence): whether the thread that waits for the compiler thread can
+/// work beside it.
+pub(crate) fn has_cpu_for_waiting_thread() -> bool {
+    *PARALLEL_ENABLED && available_cpus() >= 2
+}
+
 /// Rust-only (performance divergence): whether spawning one background helper thread is permitted
 /// by `CLOSURE_RS_PARALLEL`, CPU count, and the busy-machine guard.
 pub(crate) fn can_spawn_background_worker() -> bool {

@@ -1307,6 +1307,8 @@ pub struct Ast {
     /// The getter/setter and object-literal passes alternate their token selections.
     token_candidates: [Option<Box<TokenCandidates>>; 2],
     snapshot_watches: snapshot_watch::Watches,
+    /// Rust-only (performance divergence): see `take_replaced_props`.
+    replaced_props: Vec<Arc<PropListItem>>,
     /// Rust-only (performance divergence): the nodes whose children, token or string changed since
     /// the last `take_changed_nodes`, in order, without immediate repeats.
     changed_nodes: Vec<NodeId>,
