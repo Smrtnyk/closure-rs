@@ -1,0 +1,9 @@
+a.js:19:28: WARNING - [JSC_INEXISTENT_PROPERTY] Property a never defined on Window
+  19| window.result = pick(window.a, window.b);
+                                  ^
+
+a.js:19:38: WARNING - [JSC_INEXISTENT_PROPERTY] Property b never defined on Window
+  19| window.result = pick(window.a, window.b);
+                                            ^
+
+0 error(s), 2 warning(s), 57.8% typed

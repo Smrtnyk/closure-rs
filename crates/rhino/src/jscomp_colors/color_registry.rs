@@ -115,6 +115,10 @@ impl ColorRegistry {
     pub fn all_disambiguation_supertypes(&self) -> &[Color] {
         &self.supertypes.supertypes
     }
+    /// Rust-only: how many colors have a supertype.
+    pub fn subtype_count(&self) -> usize {
+        self.supertypes.subtypes.len()
+    }
     // port: ColorRegistry#getMismatchLocationsForDebugging
     pub fn get_mismatch_locations_for_debugging(&self) -> &IndexMap<ColorId, IndexSet<String>> {
         &self.mismatch_locations

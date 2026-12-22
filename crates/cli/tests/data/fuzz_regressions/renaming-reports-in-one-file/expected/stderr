@@ -1,0 +1,17 @@
+a.js:1:32: WARNING - [JSC_USED_GLOBAL_THIS] dangerous use of the global this object
+  1| window["f"] = function(first) { this.prop = { long: first }; return this.prop.long; };
+                                     ^^^^
+
+a.js:1:68: WARNING - [JSC_USED_GLOBAL_THIS] dangerous use of the global this object
+  1| window["f"] = function(first) { this.prop = { long: first }; return this.prop.long; };
+                                                                         ^^^^
+
+a.js:2:19: WARNING - [JSC_USED_GLOBAL_THIS] dangerous use of the global this object
+  2| function Local() { this.member = 1; }
+                        ^^^^
+
+a.js:3:14: WARNING - [JSC_NOT_A_CONSTRUCTOR] cannot instantiate non-constructor, found type: function(): undefined
+  3| window["g"] = new Local().member + Local;
+                   ^^^^^^^^^^^
+
+0 error(s), 4 warning(s), 57.9% typed

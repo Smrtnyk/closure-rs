@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "-O",
+  "SIMPLE",
+  "--env",
+  "CUSTOM",
+  "--jscomp_off=*",
+  "--js",
+  "in.js",
+  "--print_tree_json"
+ ],
+ "origin": "comparison of --print_tree_json with Java: change_time counts every change",
+ "exit_code": 0,
+ "outputs": []
+}

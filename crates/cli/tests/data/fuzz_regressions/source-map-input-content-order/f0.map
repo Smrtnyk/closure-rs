@@ -1,0 +1,1 @@
+{"version": 3, "file": "f0.map", "sources": ["f1.js", "x.ts", "f0.js"], "sourcesContent": ["F1 FROM F0 MAP", "X FROM F0 MAP", "F0 FROM F0 MAP"], "names": [], "mappings": "AAAA,OCAA,QCAA;AAAA"}

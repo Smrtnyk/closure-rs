@@ -61,7 +61,9 @@ fn a_limited_address_space_does_not_end_the_compilation() {
     let free = run(&dir, "unlimited");
     assert!(free.status.success(), "{free:?}");
     let expected = outputs();
-    for limit in ["700000", "900000"] {
+    // The last two leave little beside the memory that the allocator reserves first (1 GiB): no room
+    // for the usual stack of the compiler thread, or for any.
+    for limit in ["700000", "900000", "1105920", "1126400"] {
         let limited = run(&dir, limit);
         assert_eq!(limited.status.code(), free.status.code(), "{limited:?}");
         assert_eq!(limited.stderr, free.stderr);

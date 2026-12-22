@@ -37,7 +37,8 @@ pub(crate) fn stay_unchanged(
     }
     let mut written = Vec::new();
     for output in outputs.iter().filter(|output| !output.is_empty()) {
-        let path = Path::new(output);
+        let output = crate::java_file::path_of(output);
+        let path = Path::new(&*output);
         if let Ok(metadata) = fs::metadata(path) {
             if !metadata.is_file() && output != "/dev/null" {
                 return false;

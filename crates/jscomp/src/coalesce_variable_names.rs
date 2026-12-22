@@ -2052,7 +2052,11 @@ impl CompilerPass for CoalesceVariableNames {
         if !self.use_pseudo_names && compiler.get_coding_convention().export_tests_are_pure() {
             let functions = Self::collect_functions_parallel(&compiler.ast, root);
             let mode = *crate::parallel_parse::PARALLEL_ANALYSIS;
-            let direct_mode = *DIRECT_APPLY_MODE;
+            let direct_mode = if compiler.get_change_tracker_ref().change_times_are_shown() {
+                DirectApplyMode::Off
+            } else {
+                *DIRECT_APPLY_MODE
+            };
             let root_chars = crate::parallel_parse::root_source_chars(&compiler.ast, root);
             let screen_threads = crate::parallel_parse::parallel_thread_count_for_chars(
                 functions.len(),

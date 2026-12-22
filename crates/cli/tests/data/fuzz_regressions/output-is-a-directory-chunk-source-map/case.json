@@ -1,0 +1,23 @@
+{
+ "argv": [
+  "--chunk",
+  "a:1",
+  "--chunk",
+  "b:1:a",
+  "--js",
+  "a.js",
+  "--js",
+  "b.js",
+  "--chunk_output_path_prefix",
+  "./o-",
+  "--create_source_map",
+  "%outname%.map"
+ ],
+ "origin": "reviewed by hand against Java: the chunk before it is written; the stack trace",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": [
+  "o-a.js",
+  "o-a.js.map"
+ ]
+}

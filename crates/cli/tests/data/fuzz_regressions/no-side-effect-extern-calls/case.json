@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--compilation_level=SIMPLE",
+  "--externs=ex.js",
+  "--jscomp_warning=uselessCode",
+  "--js=f0.js",
+  "--js=f1.js",
+  "--js_output_file=out.js"
+ ],
+ "origin": "unused results of calls to extern functions with and without @nosideeffects, in the shapes their declarations can have; the names of most of those in the bundled externs come from the build",
+ "exit_code": 0,
+ "outputs": [
+  "out.js"
+ ]
+}

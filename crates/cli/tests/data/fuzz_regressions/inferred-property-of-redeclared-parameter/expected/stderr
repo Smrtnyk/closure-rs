@@ -1,0 +1,70 @@
+a.js:4:0: WARNING - [JSC_MISSING_JSDOC] Function must have JSDoc.
+   4| function f(n, x) {
+      ^^^^^^^^^^^^^^^^^^
+   5|   var n = {b: x, c: 'c'};
+      ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  16|   };
+      ^^^^
+  17| }
+      ^
+
+a.js:5:2: WARNING - [JSC_VAR] Using `var` (prefer `const` or `let`).
+  5|   var n = {b: x, c: 'c'};
+       ^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:5:6: WARNING - [JSC_REDECLARED_VARIABLE] Redeclared variable: n
+  5|   var n = {b: x, c: 'c'};
+           ^^^^^^^^^^^^^^^^^^
+
+a.js:10:17: WARNING - [JSC_TYPE_MISMATCH] actual parameter 1 of wantString does not match formal parameter
+found   : number
+required: string
+  10|     wantString(n.c);
+                       ^
+
+a.js:15:17: WARNING - [JSC_TYPE_MISMATCH] actual parameter 1 of wantString does not match formal parameter
+found   : number
+required: string
+  15|     wantString(n.b);
+                       ^
+
+a.js:19:0: WARNING - [JSC_MISSING_JSDOC] Function must have JSDoc.
+  19| function g(n, x) {
+      ^^^^^^^^^^^^^^^^^^
+  20|   n = {b: 2};
+      ^^^^^^^^^^^^^
+...
+  24|   };
+      ^^^^
+  25| }
+      ^
+
+a.js:21:15: WARNING - [JSC_TYPE_MISMATCH] actual parameter 1 of wantString does not match formal parameter
+found   : number
+required: string
+  21|   wantString(n.b);
+                     ^
+
+a.js:27:0: WARNING - [JSC_MISSING_JSDOC] Function must have JSDoc.
+  27| function h(x) {
+      ^^^^^^^^^^^^^^^
+  28|   var n = {b: x};
+      ^^^^^^^^^^^^^^^^^
+...
+  33|   };
+      ^^^^
+  34| }
+      ^
+
+a.js:28:2: WARNING - [JSC_VAR] Using `var` (prefer `const` or `let`).
+  28|   var n = {b: x};
+        ^^^^^^^^^^^^^^^
+
+a.js:30:15: WARNING - [JSC_TYPE_MISMATCH] actual parameter 1 of wantString does not match formal parameter
+found   : number
+required: string
+  30|   wantString(n.b);
+                     ^
+
+0 error(s), 10 warning(s), 83.6% typed

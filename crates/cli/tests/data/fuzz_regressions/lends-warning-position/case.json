@@ -1,0 +1,12 @@
+{
+ "argv": [
+  "--jscomp_warning=*",
+  "--jscomp_off=lintChecks",
+  "--checks_only",
+  "--js",
+  "a.js"
+ ],
+ "origin": "the warning about an incompatible @lends is reported at the token after the name (Java reads it before the warning)",
+ "exit_code": 0,
+ "outputs": []
+}

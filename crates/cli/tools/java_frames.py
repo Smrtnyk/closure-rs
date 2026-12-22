@@ -105,6 +105,97 @@ FRAMES = [
      r"Method filenameToOutputStream:", None),
     ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM", "AbstractCommandLineRunner", "filenameToOutputStream",
      r'Method java/io/FileOutputStream\."<init>"', None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_AST", "AbstractCommandLineRunner", "processResults",
+     r"Method createDefaultOutput:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_TREE", "AbstractCommandLineRunner", "processResults",
+     r"Method createDefaultOutput:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_TREE_JSON", "AbstractCommandLineRunner", "processResults",
+     r"Method createDefaultOutput:", 2),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_SOURCE_MAP", "AbstractCommandLineRunner", "processResults",
+     r"Method outputSourceMap:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_SOURCE_MAP", "AbstractCommandLineRunner", "outputSourceMap",
+     r"Method fileNameToOutputWriter2:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNKS", "AbstractCommandLineRunner", "processResults",
+     r"Method outputChunkBinaryAndSourceMaps:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNKS_SOURCE_MAP", "AbstractCommandLineRunner",
+     "outputChunkBinaryAndSourceMaps", r"Method fileNameToOutputWriter2:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNKS_CODE", "AbstractCommandLineRunner",
+     "outputChunkBinaryAndSourceMaps", r"Method fileNameToLegacyOutputWriter:", None),
+    # processResults writes the manifests, bundles and the chunk graph alone (skipNormalOutputs) or
+    # with the other outputs.
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_MANIFEST_ONLY", "AbstractCommandLineRunner", "processResults",
+     r"Method outputManifest:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_MANIFEST", "AbstractCommandLineRunner", "processResults",
+     r"Method outputManifest:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_BUNDLE_ONLY", "AbstractCommandLineRunner", "processResults",
+     r"Method outputBundle:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_BUNDLE", "AbstractCommandLineRunner", "processResults",
+     r"Method outputBundle:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNK_GRAPH_ONLY", "AbstractCommandLineRunner", "processResults",
+     r"Method outputChunkGraphJson:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNK_GRAPH", "AbstractCommandLineRunner", "processResults",
+     r"Method outputChunkGraphJson:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_MANIFEST", "AbstractCommandLineRunner", "outputManifest",
+     r"Method outputManifestOrBundle:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_BUNDLE", "AbstractCommandLineRunner", "outputBundle",
+     r"Method outputManifestOrBundle:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_MANIFEST_OR_BUNDLE_OF_CHUNK", "AbstractCommandLineRunner", "outputManifestOrBundle",
+     r"Method fileNameToOutputWriter2:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_MANIFEST_OR_BUNDLE", "AbstractCommandLineRunner", "outputManifestOrBundle",
+     r"Method fileNameToOutputWriter2:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNK_GRAPH", "AbstractCommandLineRunner", "outputChunkGraphJson",
+     r"Method fileNameToOutputWriter2:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_NAME_MAPS", "AbstractCommandLineRunner", "processResults",
+     r"Method outputNameMaps:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_VARIABLE_MAP", "AbstractCommandLineRunner", "outputNameMaps",
+     r"Method com/google/javascript/jscomp/VariableMap\.save:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_PROPERTY_MAP", "AbstractCommandLineRunner", "outputNameMaps",
+     r"Method com/google/javascript/jscomp/VariableMap\.save:", 1),
+    ("VARIABLE_MAP_SAVE_WRITE", "VariableMap", "save", r"Method com/google/common/io/Files\.write:", None),
+    # The sources that --source_map_include_content reads before the compilation.
+    ("ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_INIT", "AbstractCommandLineRunner", "doRun",
+     r"Method com/google/javascript/jscomp/Compiler\.init:", None),
+    ("COMPILER_INIT_ADD_INPUT", "Compiler", "init", r"Method com/google/javascript/jscomp/JSChunk\.add:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_JS_CHUNKS_ADD_INPUT", "AbstractCommandLineRunner", "createJsChunks",
+     r"Method com/google/javascript/jscomp/JSChunk\.add:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_JS_CHUNKS", "AbstractCommandLineRunner", "doRun",
+     r"Method createJsChunks:", None),
+    ("JS_CHUNK_ADD", "JSChunk", "add(com.google.javascript.jscomp.CompilerInput)",
+     r"Preconditions\.checkState:\(ZLjava/lang/String;Ljava/lang/Object;Ljava/lang/Object;\)", None),
+    ("COMPILER_INIT_ADD_FILES", "Compiler", "init", r"Method addFilesToSourceMap:", None),
+    ("COMPILER_ADD_FILES_ERROR", "Compiler", "addFilesToSourceMap", RUNTIME_EXCEPTION, None),
+    ("COMPILER_ADD_FILES_GET_CODE", "Compiler", "addFilesToSourceMap",
+     r"Method com/google/javascript/jscomp/SourceFile\.getCode:", None),
+    ("SOURCE_FILE_GET_CODE", "SourceFile", "getCode", r"loadUncachedCode:", None),
+    ("SOURCE_FILE_READ_STRING", "SourceFile$CodeLoader$OnDisk", "loadUncachedCode",
+     r"Method java/nio/file/Files\.readString:", None),
+    ("SOURCE_FILE_DECODE_ERROR", "SourceFile$CodeLoader$OnDisk", "loadUncachedCode",
+     r'Method java/io/IOException\."<init>"', None),
+    # A --jszip file that cannot be opened.
+    ("SOURCE_FILE_FROM_ZIP_FILE", "SourceFile", "fromZipFile",
+     r'Method java/io/FileInputStream\."<init>"', None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_FROM_ZIP_FILE", "AbstractCommandLineRunner",
+     "createInputs(java.util.List, java.util.List, boolean, java.util.List)", r"SourceFile\.fromZipFile:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS", "AbstractCommandLineRunner",
+     "createInputs(java.util.List, boolean, java.util.List)", r"Method createInputs:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_WITH_JSON", "AbstractCommandLineRunner",
+     "createInputs(java.util.List, java.util.List, java.util.List)", r"Method createInputs:", None),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS_WITH_JSON", "AbstractCommandLineRunner",
+     "createSourceInputs", r"Method createInputs:", 0),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS", "AbstractCommandLineRunner",
+     "createSourceInputs", r"Method createInputs:", 1),
+    ("ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_SOURCE_INPUTS", "AbstractCommandLineRunner", "doRun",
+     r"Method createSourceInputs:", None),
+    ("SOURCE_FILE_ZIP_READ", "SourceFile$CodeLoader$AtZip", "loadUncachedCode", r"Method openUncachedReader:", None),
+    ("SOURCE_FILE_ZIP_OPEN", "SourceFile$CodeLoader$AtZip", "openUncachedReader",
+     r"JSCompZipFileCache\.getEntryStream:", None),
+    ("ZIP_FILE_CACHE_GET_ENTRY_STREAM", "JSCompZipFileCache", "getEntryStream", r"getEntryStream:", None),
+    ("CACHED_ZIP_FILE_GET_ENTRY_STREAM", "JSCompZipFileCache$CachedZipFile", "getEntryStream",
+     r"Method refreshIfNeeded:", None),
+    ("CACHED_ZIP_FILE_LAST_MODIFIED", "JSCompZipFileCache$CachedZipFile", "refreshIfNeeded",
+     r"getLastModifiedTime:", None),
+    ("CACHED_ZIP_FILE_OPEN", "JSCompZipFileCache$CachedZipFile", "refreshIfNeeded",
+     r'ZipFile\."<init>"', None),
     # VariableMap#load and the parse error of a malformed map.
     ("VARIABLE_MAP_LOAD_READ", "VariableMap", "load", r"Method com/google/common/io/Files\.toByteArray:", None),
     ("VARIABLE_MAP_LOAD_FROM_BYTES", "VariableMap", "load", r"Method fromBytes:", None),
@@ -145,7 +236,8 @@ LINE = re.compile(r"^\s+line (\d+): (\d+)$")
 
 def disassemble(classes: list[str]) -> dict:
     """{class: {method key: (instructions [(bci, opcode, comment)], line table [(bci, line)])}};
-    a method key is "name" and "name(param types)" (a constructor's name is <init>)."""
+    a method key is "name" and "name(param types)", the types with and without their type arguments
+    (a constructor's name is <init>)."""
     r = subprocess.run([str(rt.JDK / "javap"), "-c", "-l", "-p", "-cp", rt.REF_JAR, *(PKG + c for c in classes)],
                        check=True, capture_output=True, text=True, env=rt.child_env())
     out, cls, method, section = {}, None, None, None
@@ -164,7 +256,10 @@ def disassemble(classes: list[str]) -> dict:
             if m and cls:
                 name = "<init>" if m.group(1) == PKG + cls else m.group(1)
                 method = ([], [])
-                for key in (name, f"{name}({m.group(2)})"):
+                erased = m.group(2)
+                while "<" in erased:
+                    erased = re.sub(r"<[^<>]*>", "", erased)
+                for key in dict.fromkeys((name, f"{name}({m.group(2)})", f"{name}({erased})")):
                     out[cls].setdefault(key, []).append(method)
             continue
         if line.strip() in ("Code:", "LineNumberTable:", "LocalVariableTable:", "Exception table:",

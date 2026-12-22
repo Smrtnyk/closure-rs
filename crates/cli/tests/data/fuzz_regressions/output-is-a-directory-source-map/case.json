@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "o.js",
+  "--create_source_map",
+  "d"
+ ],
+ "origin": "reviewed by hand against Java: the stack trace of an output that cannot be opened",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": [
+  "o.js"
+ ]
+}

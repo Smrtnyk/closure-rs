@@ -1,0 +1,21 @@
+java.lang.RuntimeException: Cannot read code of a source map's source file.
+	at com.google.javascript.jscomp.Compiler.addFilesToSourceMap(Compiler.java:4245)
+	at com.google.javascript.jscomp.Compiler.init(Compiler.java:771)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1306)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.run(AbstractCommandLineRunner.java:541)
+	at com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2241)
+Caused by: java.io.IOException: Failed to read: a.js, is this input UTF-8 encoded?
+	at com.google.javascript.jscomp.SourceFile$CodeLoader$OnDisk.loadUncachedCode(SourceFile.java:1004)
+	at com.google.javascript.jscomp.SourceFile.getCode(SourceFile.java:222)
+	at com.google.javascript.jscomp.Compiler.addFilesToSourceMap(Compiler.java:4243)
+	... 4 more
+Caused by: java.nio.charset.MalformedInputException: Input length = 3
+	at java.base/java.lang.String.throwMalformed(String.java:1268)
+	at java.base/java.lang.String.decodeUTF8_UTF16(String.java:1155)
+	at java.base/java.lang.String.newStringUTF8NoRepl(String.java:749)
+	at java.base/java.lang.String.newStringNoRepl1(String.java:780)
+	at java.base/java.lang.String.newStringNoRepl(String.java:762)
+	at java.base/java.lang.System$2.newStringNoRepl(System.java:2481)
+	at java.base/java.nio.file.Files.readString(Files.java:3362)
+	at com.google.javascript.jscomp.SourceFile$CodeLoader$OnDisk.loadUncachedCode(SourceFile.java:1002)
+	... 6 more

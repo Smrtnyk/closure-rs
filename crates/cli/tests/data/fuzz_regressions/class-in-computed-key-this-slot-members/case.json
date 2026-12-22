@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--checks_only",
+  "--jscomp_warning=*",
+  "--js",
+  "a.js"
+ ],
+ "origin": "as class-in-computed-key-this-slot: other members, a superclass that is this.a, a named class",
+ "exit_code": 0,
+ "outputs": []
+}

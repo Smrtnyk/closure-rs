@@ -1,0 +1,12 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "n/../o.js"
+ ],
+ "origin": "reviewed by hand against Java: File.mkdirs finds that the parent exists, does not make n, and the file cannot be opened",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": []
+}

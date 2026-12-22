@@ -118,6 +118,14 @@ impl SyntacticScopeCreator<'_> {
         } else {
             None
         };
+        if let Some(context) = &context {
+            SyntacticScopeCache::copy_handed_out_global(
+                compiler,
+                n,
+                context,
+                !self.default_handler,
+            );
+        }
         if let Some(context) = &context
             && let Some(scope) =
                 SyntacticScopeCache::reuse(compiler, n, parent, context, !self.default_handler)
@@ -138,6 +146,19 @@ impl SyntacticScopeCreator<'_> {
                             !self.default_handler,
                             &mut ScopeScanner::script_declarations_now,
                         )
+                    })
+                    .or_else(|| {
+                        SyntacticScopeCache::copy_first_scripts_of_parent(compiler, n, context)
+                            .then(|| {
+                                SyntacticScopeCache::reuse(
+                                    compiler,
+                                    n,
+                                    parent,
+                                    context,
+                                    !self.default_handler,
+                                )
+                            })
+                            .flatten()
                     })
         {
             if SyntacticScopeCache::verifying() {

@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--checks_only",
+  "--jscomp_warning=*",
+  "--js",
+  "a.js"
+ ],
+ "origin": "as typed-percent-var-of-parameter-property: type warnings for reads of such properties, and for variables that are no parameter",
+ "exit_code": 0,
+ "outputs": []
+}

@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--jszip",
+  "no.zip"
+ ],
+ "origin": "random flags against Java: the stack trace of a --jszip file that cannot be opened",
+ "exit_code": 254,
+ "outputs": []
+}

@@ -86,12 +86,29 @@ impl Util {
     }
 
     fn write_escaped_units<const BUFFER: usize>(out: &mut dyn Write, s: &JsString) -> fmt::Result {
+        Self::write_escaped_part::<BUFFER>(out, s, 0..s.length())
+    }
+
+    /// Rust-only (performance divergence): what `write_escaped_string` writes for the code units
+    /// `part` of `s`, with the quote before the first and after the last unit of `s`. The parts of a
+    /// string give, one after the other, what the whole string gives.
+    pub(crate) fn escape_part(s: &JsString, part: std::ops::Range<usize>) -> String {
+        let mut escaped = String::with_capacity(part.len() + part.len() / 16 + 2);
+        Self::write_escaped_part::<16384>(&mut escaped, s, part).expect("writing to a String");
+        escaped
+    }
+
+    fn write_escaped_part<const BUFFER: usize>(
+        out: &mut dyn Write,
+        s: &JsString,
+        part: std::ops::Range<usize>,
+    ) -> fmt::Result {
         let units = s.as_units();
         let mut buf = [0u8; BUFFER];
         buf[0] = b'"';
-        let mut len = 1;
-        let mut i = 0;
-        let n = units.len();
+        let mut len = usize::from(part.start == 0);
+        let mut i = part.start;
+        let n = part.end;
         while i < n {
             // Fast-path runs of plain printable ASCII that never need escaping.
             let avail = (buf.len() - 7).saturating_sub(len);
@@ -161,7 +178,8 @@ impl Util {
             i += 1;
         }
         buf[len] = b'"';
-        out.write_str(std::str::from_utf8(&buf[..=len]).unwrap())
+        len += usize::from(n == units.len());
+        out.write_str(std::str::from_utf8(&buf[..len]).unwrap())
     }
 
     /// Rust-only (performance divergence): escape valid UTF-8 bytes directly to JSON ASCII without
@@ -435,6 +453,29 @@ mod escape_block_tests {
                 // The HTML sequences look at neighbouring units; compare with the escapes of the
                 // scalar path, which the blocks never take for '<' or '>'.
                 assert!(actual.starts_with('"') && actual.ends_with('"'));
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_parts_join_to_the_escaped_text() {
+        let mut units: Vec<u16> =
+            "ab\"\\<!--</script></SCRIPT></\u{017f}cript>-->]]>-> ]> \u{0}\t\n\r\u{7f}\u{80}\u{2028}\u{1f600}"
+                .encode_utf16()
+                .collect();
+        units.extend([0xd83d, 0x3c, 0xde00, 0x2d, 0x2d, 0x3e]);
+        let text = JsString::from_units(units);
+        let mut whole = String::new();
+        Util::write_escaped_string(&mut whole, &text).unwrap();
+        for from in 0..=text.length() {
+            for to in from..=text.length() {
+                let mut parts = String::new();
+                for part in [0..from, from..to, to..text.length()] {
+                    if !part.is_empty() {
+                        parts.push_str(&Util::escape_part(&text, part));
+                    }
+                }
+                assert_eq!(parts, whole, "{from} {to}");
             }
         }
     }

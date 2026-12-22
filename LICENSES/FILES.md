@@ -161,7 +161,7 @@ License: GPL-2.0-only WITH Classpath-exception-2.0; the files ported from the Ap
 - `crates/rhino/src/java_lang/character_bmp_data.rs`: java.base/java/lang/Character.java
 - `crates/rhino/src/java_lang/character_case_data.rs`: java.base/java/lang/Character.java
 - `crates/rhino/src/java_lang/character_data.rs`: java.base/java/lang/Character.java
-- `crates/rhino/src/java_lang/charset.rs`: java.base/java/nio/charset/Charset.java, java.base/java/nio/charset/CharsetDecoder.java, java.base/sun/nio/cs/UTF_8.java, java.base/sun/nio/cs/UnicodeDecoder.java, java.base/java/nio/charset/CharsetEncoder.java
+- `crates/rhino/src/java_lang/charset.rs`: java.base/java/nio/charset/Charset.java, java.base/java/nio/charset/CharsetDecoder.java, java.base/sun/nio/cs/UTF_8.java, java.base/java/lang/String.java, java.base/sun/nio/cs/UnicodeDecoder.java, java.base/java/nio/charset/CharsetEncoder.java
 - `crates/rhino/src/java_lang/concurrent_hash_map.rs`: java.base/java/util/concurrent/ConcurrentHashMap.java
 - `crates/rhino/src/java_lang/double.rs`: java.base/java/lang/Double.java, java.base/jdk/internal/math/FloatingDecimal.java
 - `crates/rhino/src/java_lang/formatter.rs`: java.base/java/util/Formatter.java, java.base/jdk/internal/math/FormattedFPDecimal.java

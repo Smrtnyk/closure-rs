@@ -89,12 +89,19 @@ impl IOException {
     pub fn get_message(&self) -> &str {
         &self.message
     }
+    /// The text of the system (`strerror`), to which Rust adds the error's number.
+    pub fn reason(error: &io::Error) -> String {
+        let text = error.to_string();
+        text.split(" (os error ").next().unwrap().to_owned()
+    }
     // port: UnixException#translateToIOException
     pub fn from_io(error: io::Error, path: &str) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound => Self::new(path),
             io::ErrorKind::PermissionDenied => Self::new(path),
-            _ => Self::new(error.to_string()),
+            // The path is open already: the read fails.
+            io::ErrorKind::IsADirectory => Self::new(Self::reason(&error)),
+            _ => Self::new(format!("{path}: {}", Self::reason(&error))),
         }
     }
 }

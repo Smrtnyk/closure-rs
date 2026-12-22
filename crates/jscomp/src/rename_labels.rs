@@ -91,6 +91,7 @@ impl RenameLabels {
         let mut callback = ProcessLabels::new(self, self.mark_changes);
         let direct_mode = effective_direct_mode();
         if direct_mode != DirectMode::Off
+            && !compiler.get_change_tracker_ref().change_times_are_shown()
             && let Some(labels) = outermost_labels(compiler, root)
         {
             if direct_mode == DirectMode::Verify {

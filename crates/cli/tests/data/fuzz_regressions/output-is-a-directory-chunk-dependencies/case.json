@@ -1,0 +1,14 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "o.js",
+  "--output_chunk_dependencies",
+  "d"
+ ],
+ "origin": "reviewed by hand against Java: the stack trace of an output that cannot be opened",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": []
+}

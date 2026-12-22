@@ -1,0 +1,7 @@
+java.lang.IllegalStateException: a.js already exist in chunk a
+	at com.google.common.base.Preconditions.checkState(Preconditions.java:889)
+	at com.google.javascript.jscomp.JSChunk.add(JSChunk.java:153)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.createJsChunks(AbstractCommandLineRunner.java:941)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1291)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.run(AbstractCommandLineRunner.java:541)
+	at com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2241)

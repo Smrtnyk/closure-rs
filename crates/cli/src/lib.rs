@@ -22,6 +22,7 @@ pub mod args4j;
 pub mod command_line_runner;
 pub mod gson;
 mod java_charset_names;
+pub mod java_file;
 pub mod java_frames;
 pub mod java_io;
 pub mod java_util_logging_level;

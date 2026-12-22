@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--summary_detail_level=3",
+  "--js=a.js",
+  "--js=b.js",
+  "--js_output_file=out.js",
+  "--jscomp_warning=accessControls",
+  "--jscomp_warning=visibility",
+  "--jscomp_warning=constantProperty",
+  "--jscomp_warning=checkTypes",
+  "--jscomp_warning=deprecated",
+  "--jscomp_warning=reportUnknownTypes"
+ ],
+ "origin": "recorded checks of the bundled externs (typed_externs.bin): constant and private properties that the program declares on extern objects, in two files",
+ "exit_code": 0,
+ "outputs": [
+  "out.js"
+ ]
+}

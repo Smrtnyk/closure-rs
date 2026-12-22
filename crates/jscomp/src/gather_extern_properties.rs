@@ -151,10 +151,12 @@ impl Callback for GatherExternProperties {
             return true;
         };
         let facts = record.data;
-        if self.mode == Mode::OPTIMIZE && self.extern_properties.is_empty() {
-            // Only capacity: most compilations have all browser externs.
+        let expected = DefinitionFinder::property_count();
+        if self.mode == Mode::OPTIMIZE && self.extern_properties.capacity() < expected {
+            // Only capacity: most compilations have all browser externs. The set starts with the
+            // names that the checks collected.
             self.extern_properties
-                .reserve(DefinitionFinder::property_count());
+                .reserve(expected - self.extern_properties.len());
         }
         if self.mode == Mode::CHECK {
             self.extern_properties.extend(

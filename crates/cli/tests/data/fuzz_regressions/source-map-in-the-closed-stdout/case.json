@@ -1,0 +1,12 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--create_source_map",
+  "/dev/stdout"
+ ],
+ "origin": "reviewed by hand against Java: the code closes the standard output, what is written to /dev/stdout afterwards is lost",
+ "unix": true,
+ "exit_code": 0,
+ "outputs": []
+}

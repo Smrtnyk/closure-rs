@@ -259,6 +259,14 @@ impl SourceFile {
             CodeLoader::Preloaded { .. } | CodeLoader::StubSourceFileCodeLoader => None,
         }
     }
+    /// The charset that a file's code is decoded with.
+    pub fn charset(&self) -> Charset {
+        self.loader.get_charset()
+    }
+    /// Whether the code is an entry of a zip file, which `file_read` names.
+    pub fn is_zip_entry(&self) -> bool {
+        matches!(self.loader, CodeLoader::AtZip { .. })
+    }
     /// Rust-only: whether reading the code gives the same text each time, and at once, while nobody
     /// writes its file: code in memory or a regular file. A pipe has its text for one reader, and
     /// may keep that one waiting: only the compiler reads it, where Java does.
@@ -506,16 +514,8 @@ impl SourceFile {
     // port: SourceFile#fromZipFile
     pub fn from_zip_file(zip_name: &str, input_charset: Charset) -> Result<Vec<Self>, IOException> {
         validate_charset(input_charset);
-        let input = fs::File::open(zip_name).map_err(|e| {
-            IOException::new(format!(
-                "{zip_name} ({})",
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    "No such file or directory".into()
-                } else {
-                    e.to_string()
-                }
-            ))
-        })?;
+        let input = fs::File::open(zip_name)
+            .map_err(|e| IOException::new(format!("{zip_name} ({})", IOException::reason(&e))))?;
         Self::from_zip_input(zip_name, input, input_charset)
     }
     // port: SourceFile#fromZipInput

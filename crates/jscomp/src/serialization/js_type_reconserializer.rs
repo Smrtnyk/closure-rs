@@ -467,6 +467,9 @@ impl JSTypeReconserializer {
         property_pointer: PropertyPointerSource,
         serialization_mode: SerializationOptions,
     ) -> Self {
+        // Rust-only (performance divergence): room for the records, of which there is about one for
+        // six types.
+        let records = (registry.type_count() / 4).clamp(2048, 8192);
         let mut this = Self {
             hasher: JSTypeColorIdHasher::new(registry),
             invalidating_types,
@@ -475,8 +478,11 @@ impl JSTypeReconserializer {
             unknown_record: -1,
             top_function_record: -1,
             type_to_record_cache: Vec::new(),
-            seen_type_records: IndexMap::with_capacity_and_hasher(2048, Default::default()),
-            disambiguate_edges: SupertypeEdges::default(),
+            seen_type_records: IndexMap::with_capacity_and_hasher(records, Default::default()),
+            disambiguate_edges: SupertypeEdges {
+                subtypes: Vec::with_capacity(records),
+                supertypes: Vec::with_capacity(records),
+            },
             state: State::COLLECTING_TYPES,
         };
 

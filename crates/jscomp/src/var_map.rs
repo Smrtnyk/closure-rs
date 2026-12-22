@@ -244,6 +244,13 @@ impl<V> VarMap<V> {
             .chain(map.into_iter().flatten())
     }
 
+    pub fn for_each_value_mut(&mut self, f: impl FnMut(&mut V)) {
+        match self {
+            Self::Inline(entries) => entries.iter_mut().flatten().map(|(_, v)| v).for_each(f),
+            Self::Map(map) => map.values_mut().for_each(f),
+        }
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.iter().map(|(_, value)| value)
     }

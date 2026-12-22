@@ -24,6 +24,7 @@ crates/cli/src/gson/json_reader.rs	b76abb4ecd5f3cd7	Apache-2.0	gson:com/google/g
 crates/cli/src/gson/json_writer.rs	71bc145e681d09af	Apache-2.0	gson:com/google/gson/stream/JsonWriter.java; gson:com/google/gson/Gson.java; gson:com/google/gson/internal/Streams.java
 crates/cli/src/gson/mod.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/src/java_charset_names.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/cli/src/java_file.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/src/java_frames.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/src/java_io.rs	c065fa9121e344fb	Apache-2.0	closure:src/com/google/javascript/jscomp/AbstractCommandLineRunner.java
 crates/cli/src/java_util_logging_level.rs	322fc2ba37b98b96	Apache-2.0	-
@@ -49,6 +50,7 @@ crates/cli/tests/option_setup_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/out_of_scope_flags_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/output_pipes_cli_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/parallel_checks_test.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/cli/tests/peephole_fixpoint_cli_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/read_only_walks_cli_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/typed_externs_cli_test.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/cli/tests/utf16_output_test.rs	322fc2ba37b98b96	Apache-2.0	-
@@ -592,6 +594,7 @@ crates/jscomp/src/type_validator.rs	50ac9c961f6a2629	Apache-2.0	closure:src/com/
 crates/jscomp/src/typed_code_generator.rs	ce9b7a92b9dea5ac	Apache-2.0	closure:src/com/google/javascript/jscomp/TypedCodeGenerator.java
 crates/jscomp/src/typed_scope.rs	e5f556a7f7650ae8	Apache-2.0	closure:src/com/google/javascript/jscomp/TypedScope.java; closure:src/com/google/javascript/jscomp/AbstractScope.java; closure:src/com/google/javascript/jscomp/TypedVar.java
 crates/jscomp/src/typed_scope_creator.rs	04fa32ca11cef8aa	Apache-2.0	closure:src/com/google/javascript/jscomp/TypedScopeCreator.java; closure:src/com/google/javascript/jscomp/NodeTraversal.java
+crates/jscomp/src/typed_scope_creator/extern_checks.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/typed_scope_creator/extern_inference.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/typed_scope_creator/typed_externs.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/typed_scope_creator_rhino.rs	0e92f03bd97ce4b4	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/StaticTypedScope.java
@@ -854,7 +857,9 @@ crates/jstype/src/js_type_iterations.rs	e76c57e4873cca6c	(MPL-1.1 OR GPL-2.0-or-
 crates/jstype/src/js_type_native.rs	de9447a1dbff7a64	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeNative.java
 crates/jstype/src/js_type_registry.rs	759854242b9c6d75	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeRegistry.java
 crates/jstype/src/js_type_registry/extern_changes.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/jstype/src/js_type_registry/extern_checks.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/extern_inference.rs	322fc2ba37b98b96	Apache-2.0	-
+crates/jstype/src/js_type_registry/registered_types.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/resolution.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/snapshot.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_resolver.rs	e53fc3de61c7c206	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeResolver.java
@@ -1103,7 +1108,7 @@ crates/rhino/src/java_lang/character_bmp.rs	74afcf79a1f665af	GPL-2.0-only WITH C
 crates/rhino/src/java_lang/character_bmp_data.rs	34fa9feb584cb27a	GPL-2.0-only WITH Classpath-exception-2.0 AND Unicode-DFS-2016	jdk:java.base/java/lang/Character.java
 crates/rhino/src/java_lang/character_case_data.rs	34fa9feb584cb27a	GPL-2.0-only WITH Classpath-exception-2.0 AND Unicode-DFS-2016	jdk:java.base/java/lang/Character.java
 crates/rhino/src/java_lang/character_data.rs	34fa9feb584cb27a	GPL-2.0-only WITH Classpath-exception-2.0 AND Unicode-DFS-2016	jdk:java.base/java/lang/Character.java
-crates/rhino/src/java_lang/charset.rs	850dfa0d406e4829	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/nio/charset/Charset.java; jdk:java.base/java/nio/charset/CharsetDecoder.java; jdk:java.base/sun/nio/cs/UTF_8.java; jdk:java.base/sun/nio/cs/UnicodeDecoder.java; jdk:java.base/java/nio/charset/CharsetEncoder.java
+crates/rhino/src/java_lang/charset.rs	9fe26bdf739d0443	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/nio/charset/Charset.java; jdk:java.base/java/nio/charset/CharsetDecoder.java; jdk:java.base/sun/nio/cs/UTF_8.java; jdk:java.base/java/lang/String.java; jdk:java.base/sun/nio/cs/UnicodeDecoder.java; jdk:java.base/java/nio/charset/CharsetEncoder.java
 crates/rhino/src/java_lang/concurrent_hash_map.rs	fe5a5b12870939f5	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/util/concurrent/ConcurrentHashMap.java
 crates/rhino/src/java_lang/double.rs	71a8f73873f86939	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/lang/Double.java; jdk:java.base/jdk/internal/math/FloatingDecimal.java
 crates/rhino/src/java_lang/formatter.rs	6776a849141ab4fb	GPL-2.0-only WITH Classpath-exception-2.0	jdk:java.base/java/util/Formatter.java; jdk:java.base/jdk/internal/math/FormattedFPDecimal.java

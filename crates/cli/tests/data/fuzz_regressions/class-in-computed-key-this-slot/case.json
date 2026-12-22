@@ -1,0 +1,11 @@
+{
+ "argv": [
+  "--checks_only",
+  "--jscomp_warning=*",
+  "--js",
+  "a.js"
+ ],
+ "origin": "a class in a computed key gets its type twice; the slot `this` of its static field, made for the first type, keeps it, and so does the lookup of this.a in the type registry",
+ "exit_code": 0,
+ "outputs": []
+}

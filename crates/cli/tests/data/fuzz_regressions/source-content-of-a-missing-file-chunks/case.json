@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "--chunk",
+  "a:1",
+  "--chunk",
+  "b:1:a",
+  "--js",
+  "a.js",
+  "--js",
+  "nope.js",
+  "--chunk_output_path_prefix",
+  "./o-",
+  "--create_source_map",
+  "%outname%.map",
+  "--source_map_include_content"
+ ],
+ "origin": "reviewed by hand against Java: with chunks the sources are read for the map after the compilation: an ordinary error",
+ "unix": true,
+ "exit_code": 1,
+ "outputs": []
+}

@@ -56,7 +56,13 @@ fn advanced_compile_restores_the_typed_externs() {
     let outcome = std::fs::read_to_string(&log).unwrap_or_default();
     assert_eq!(
         outcome.lines().collect::<Vec<_>>(),
-        ["restored", "resolution applied", "inference applied"],
+        [
+            "restored",
+            "resolution applied",
+            "inference applied",
+            "checks applied",
+            "access controls applied",
+        ],
         "the typed externs data did not apply to an ADVANCED compile of the CLI; if it is stale, \
          make it again with CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp \
          --lib typed_externs_data_is_current"

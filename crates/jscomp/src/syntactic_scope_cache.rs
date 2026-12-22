@@ -413,6 +413,10 @@ impl ScopeContext {
     }
 }
 
+/// See `SyntacticScopeCache::copy_handed_out_global`.
+static GLOBAL_SCOPE_COPY: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("CLOSURE_RS_GLOBAL_SCOPE_COPY").as_deref() != Ok("off"));
+
 /// The bookkeeping of a kept scope.
 #[derive(Clone, Copy, Default)]
 struct Entry {
@@ -1437,6 +1441,180 @@ impl SyntacticScopeCache {
         Some(scope)
     }
 
+    /// Rust-only (performance divergence): when the kept global scope of `root` was handed out in
+    /// this pass already, but is still what a scan makes, keeps a copy of it in its place, which
+    /// `reuse` then hands out: Java scans the global scope anew for every request, so a pass that
+    /// asks twice gets two scopes, each with vars of its own. Whether the scope is still what a
+    /// scan makes is decided by the rules of `reuse`. A pass that declared or undeclared a name in
+    /// the scope it received has evicted it (`note_mutation`), so the copied vars are the scanned
+    /// ones; implicit vars and the closure-jstype view are made anew on first use, as in a new
+    /// scope. `CLOSURE_RS_GLOBAL_SCOPE_COPY=off` leaves the request to a scan;
+    /// `CLOSURE_RS_SCOPE_CACHE=verify` checks the copy against a new scan.
+    pub(crate) fn copy_handed_out_global(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        context: &ScopeContext,
+        without_redeclarations: bool,
+    ) {
+        let Some(scripts) = &context.scripts else {
+            return;
+        };
+        let round = compiler.scope_handout_round();
+        let cache = &compiler.syntactic_scope_cache;
+        let Some(scope) = cache
+            .by_root
+            .get(root.arena_index())
+            .and_then(|slot| NonZeroU32::new(*slot))
+            .map(ScopeId)
+        else {
+            return;
+        };
+        let entry = cache.entries[scope.index()];
+        if !*GLOBAL_SCOPE_COPY
+            || entry.handed_out_in != round
+            || (without_redeclarations && entry.redeclared)
+            || entry.script.is_some()
+            || entry.change_root.is_some()
+            || scope.get_parent(compiler).is_some()
+            || cache.global_scripts.get(&scope) != Some(scripts)
+            || scripts
+                .iter()
+                .any(|script| cache.changed_since(*script, entry.scanned_at))
+            || (entry.declares_functions && !scope.declared_names_unchanged(compiler))
+        {
+            return;
+        }
+        let scripts = scripts.clone();
+        let vars = scope.get_var_count(compiler) as usize;
+        let copy = scope.copy_as_rescanned(compiler, root, vars);
+        let cache = &mut compiler.syntactic_scope_cache;
+        let lists = cache.global_declarations.swap_remove(&scope);
+        cache.global_scripts.swap_remove(&scope);
+        scope.set_kept(compiler, false);
+        Self::keep_copy(compiler, root, copy, entry, scripts, lists);
+    }
+
+    /// Rust-only (performance divergence): when no scope is kept for the ROOT node `root` (the
+    /// externs), but one for its parent (the externs and the code), whose first scripts are those of
+    /// `root`, keeps a scope for `root` with a copy of the vars that those scripts declare: a scan
+    /// of the parent declares the names of its scripts in order, so its first vars are, in the same
+    /// order and with the same numbers, those a scan of `root` makes. They end before the first var
+    /// whose name node lies in another script. Only if a scan would still make them (the rules of
+    /// `reuse`, for the scripts of `root`; the others do not matter), no script of `root` declares a
+    /// Closure namespace, and it is known that the scan of `root` calls no redeclaration handler:
+    /// that of the parent called none, or the scripts make as many declarations as vars.
+    /// `CLOSURE_RS_GLOBAL_SCOPE_COPY=off` leaves the request to a scan;
+    /// `CLOSURE_RS_SCOPE_CACHE=verify` checks the copy against a new scan. Returns whether `reuse`
+    /// can hand out a copy now.
+    pub(crate) fn copy_first_scripts_of_parent(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        context: &ScopeContext,
+    ) -> bool {
+        let Some(scripts) = &context.scripts else {
+            return false;
+        };
+        let Some(parent) = root.get_parent(compiler) else {
+            return false;
+        };
+        let cache = &compiler.syntactic_scope_cache;
+        let kept_of = |root: NodeId| {
+            cache
+                .by_root
+                .get(root.arena_index())
+                .and_then(|slot| NonZeroU32::new(*slot))
+                .map(ScopeId)
+        };
+        let (Some(scope), None) = (kept_of(parent), kept_of(root)) else {
+            return false;
+        };
+        let entry = cache.entries[scope.index()];
+        let (Some(all_scripts), Some(all_lists)) = (
+            cache.global_scripts.get(&scope),
+            cache.global_declarations.get(&scope),
+        ) else {
+            return false;
+        };
+        if !*GLOBAL_SCOPE_COPY
+            || scripts.is_empty()
+            || !parent.is_root(compiler)
+            || !all_scripts.starts_with(scripts)
+            || all_lists.len() != all_scripts.len()
+            || scope.get_parent(compiler).is_some()
+            || scripts
+                .iter()
+                .any(|script| cache.changed_since(*script, entry.scanned_at))
+            || (entry.declares_functions && !scope.declared_names_unchanged(compiler))
+        {
+            return false;
+        }
+        let lists = &all_lists[..scripts.len()];
+        let mut declarations = 0;
+        for list in lists {
+            let Some(list) = list else {
+                return false;
+            };
+            if list
+                .iter()
+                .any(|declaration| matches!(declaration, ScriptDeclaration::GoogNamespace(_)))
+            {
+                return false;
+            }
+            declarations += list.len();
+        }
+        // Any var after the first `vars` was made by a script that is not below `root`.
+        let vars = scope.count_first_vars(compiler, |name_node| {
+            let mut node = name_node;
+            while let Some(parent) = node.and_then(|node| node.get_parent(compiler)) {
+                if parent == root {
+                    return true;
+                }
+                node = Some(parent);
+            }
+            false
+        });
+        if entry.redeclared && declarations != vars {
+            return false;
+        }
+        let entry = Entry {
+            redeclared: false,
+            ..entry
+        };
+        let (scripts, lists) = (scripts.clone(), lists.into());
+        let copy = scope.copy_as_rescanned(compiler, root, vars);
+        Self::keep_copy(compiler, root, copy, entry, scripts, Some(lists));
+        true
+    }
+
+    /// Keeps `copy` as the scope of the ROOT node `root`, not handed out yet.
+    fn keep_copy(
+        compiler: &mut AbstractCompiler,
+        root: NodeId,
+        copy: ScopeId,
+        entry: Entry,
+        scripts: Box<[NodeId]>,
+        lists: Option<GlobalDeclarations>,
+    ) {
+        let round = compiler.scope_handout_round();
+        let cache = &mut compiler.syntactic_scope_cache;
+        if cache.by_root.len() <= root.arena_index() {
+            grow_column_compact(&mut cache.by_root, root.arena_index() + 1, 0);
+        }
+        cache.by_root[root.arena_index()] = u32::try_from(copy.index() + 1).unwrap();
+        if cache.entries.len() <= copy.index() {
+            cache.entries.resize(copy.index() + 1, Entry::default());
+        }
+        cache.entries[copy.index()] = Entry {
+            handed_out_in: round.wrapping_sub(1),
+            ..entry
+        };
+        if let Some(lists) = lists {
+            cache.global_declarations.insert(copy, lists);
+        }
+        cache.global_scripts.insert(copy, scripts);
+        copy.set_kept(compiler, true);
+    }
+
     /// Keeps `scope`, just scanned from `root` in `scan_round` `scanned_at`, for reuse;
     /// `redeclared`: whether the scan called the redeclaration handler; `fn_decls`: `(name_node,
     /// name)` pairs for any `Token::FUNCTION`-parented vars declared directly in `scope` by the
@@ -2006,6 +2184,101 @@ mod tests {
         let scope = creator.create_scope(&mut compiler, root, None);
         assert!(scope.get_own_slot(&mut compiler, &before).is_none());
         assert!(scope.get_own_slot(&mut compiler, &after).is_some());
+    }
+
+    fn compiler_of(externs: &[&str], inputs: &[&str]) -> crate::compiler::Compiler {
+        use crate::source_file::SourceFile;
+        let files = |prefix: &str, codes: &[&str]| -> Vec<_> {
+            codes
+                .iter()
+                .enumerate()
+                .map(|(i, code)| Arc::new(SourceFile::from_code(&format!("{prefix}{i}.js"), *code)))
+                .collect()
+        };
+        let mut compiler = crate::compiler::Compiler::new();
+        compiler.init(
+            &files("extern", externs),
+            &files("input", inputs),
+            crate::compiler_options::CompilerOptions::new(),
+        );
+        compiler.parse_inputs();
+        compiler
+    }
+
+    fn names(compiler: &crate::compiler::Compiler, scope: ScopeId) -> Vec<String> {
+        let vars = scope.get_var_iterable(compiler).into_iter().enumerate();
+        vars.map(|(i, var)| {
+            assert_eq!(var.get_index(compiler), i32::try_from(i).unwrap());
+            assert_eq!(var.get_scope(compiler), scope);
+            var.get_name(compiler).to_string()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_pass_gets_a_global_scope_of_its_own_for_every_request() {
+        use crate::syntactic_scope_creator::SyntacticScopeCreator;
+        let mut compiler = compiler_of(
+            &["var e1; function e2() {} var e1;"],
+            &["var a; function b() {} let c;"],
+        );
+        let root = compiler.get_root().unwrap();
+        let mut creator = SyntacticScopeCreator::new();
+        compiler.start_scope_handout_round();
+        let scopes: Vec<_> = (0..3)
+            .map(|_| creator.create_scope(&mut compiler, root, None))
+            .collect();
+        let a = JsString::from("a");
+        for (i, scope) in scopes.iter().enumerate() {
+            assert_eq!(names(&compiler, *scope), ["e1", "e2", "a", "b", "c"]);
+            for other in &scopes[..i] {
+                assert_ne!(scope, other);
+                assert_ne!(
+                    scope.get_own_slot(&mut compiler, &a),
+                    other.get_own_slot(&mut compiler, &a)
+                );
+            }
+        }
+        // What the pass does to a scope shows in no other scope.
+        let var = scopes[2].get_own_slot(&mut compiler, &a).unwrap();
+        scopes[2].undeclare(&mut compiler, var);
+        assert_eq!(names(&compiler, scopes[1]), ["e1", "e2", "a", "b", "c"]);
+        let scope = creator.create_scope(&mut compiler, root, None);
+        assert_eq!(names(&compiler, scope), ["e1", "e2", "a", "b", "c"]);
+        // Nor is a scope copied that no longer is what a scan makes.
+        let function = compiler.get_script_node("input0.js").unwrap();
+        let function = function.get_second_child(&compiler).unwrap();
+        let name = function.get_first_child(&compiler).unwrap();
+        name.set_string(&mut compiler, JsString::from("d"));
+        let scope = creator.create_scope(&mut compiler, root, None);
+        assert_eq!(names(&compiler, scope), ["e1", "e2", "a", "d", "c"]);
+    }
+
+    #[test]
+    fn the_scope_of_the_externs_is_the_start_of_the_global_scope() {
+        use crate::syntactic_scope_creator::SyntacticScopeCreator;
+        for (externs, inputs, expected) in [
+            // The code declares names of the externs again.
+            (
+                &["var e1;", "function e2() {} var e3;"][..],
+                &["var e2; var a;", "var e1;"][..],
+                &["e1", "e2", "e3"][..],
+            ),
+            // The externs do.
+            (&["var e1; var e2;", "var e1;"], &["var a;"], &["e1", "e2"]),
+            (&["var e1; var e1;", "var e2;"], &[""], &["e1", "e2"]),
+            (&["", ""], &["var a;"], &[]),
+        ] {
+            let mut compiler = compiler_of(externs, inputs);
+            let root = compiler.get_root().unwrap();
+            let externs_root = compiler.get_externs_root().unwrap();
+            let mut creator = SyntacticScopeCreator::new();
+            compiler.start_scope_handout_round();
+            creator.create_scope(&mut compiler, root, None);
+            let scope = creator.create_scope(&mut compiler, externs_root, None);
+            assert_eq!(names(&compiler, scope), expected);
+            assert_eq!(scope.get_root_node(&compiler), externs_root);
+        }
     }
 
     #[test]

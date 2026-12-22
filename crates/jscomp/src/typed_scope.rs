@@ -315,6 +315,9 @@ pub(crate) struct VarWatch {
     /// was replaced in or removed from its scope since (see `extern_inference`).
     externs: usize,
     extern_removed: bool,
+    /// The scope that they were declared in, and how often a var was declared there since.
+    global: Option<TypedScope>,
+    global_declarations: usize,
 }
 
 impl VarWatch {
@@ -352,14 +355,20 @@ impl VarWatch {
         self.touched(var);
     }
 
-    /// The first `count` vars are those of the bundled externs.
-    pub(crate) fn set_externs(&mut self, count: usize) {
+    /// The first `count` vars are those of the bundled externs, declared in `global`.
+    pub(crate) fn set_externs(&mut self, count: usize, global: TypedScope) {
         (self.externs, self.extern_removed) = (count, false);
+        (self.global, self.global_declarations) = (Some(global), 0);
     }
 
     /// The number of the vars of the bundled externs, while all of them are declared.
     pub(crate) fn declared_externs(&self) -> Option<usize> {
         (!self.extern_removed).then_some(self.externs)
+    }
+
+    /// This number grows with every declaration in the scope of the bundled externs.
+    pub(crate) fn global_declarations(&self) -> usize {
+        self.global_declarations
     }
 
     /// Notes that the caller changed vars or declarations otherwise.
@@ -1097,6 +1106,9 @@ impl AbstractScope for TypedScope {
         let arena = TypedScopeArena::write(compiler);
         let scope = &mut arena.scopes[self.index()];
         let was_empty = scope.abstract_scope.vars.is_empty();
+        if arena.watch.global == Some(self) {
+            arena.watch.global_declarations += 1;
+        }
         if dot > 0 {
             let root = name.substring(0, dot as usize);
             if root == "this" {

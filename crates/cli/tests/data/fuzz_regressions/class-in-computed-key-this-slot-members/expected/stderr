@@ -1,0 +1,67 @@
+a.js:1:0: WARNING - [JSC_VAR] Using `var` (prefer `const` or `let`).
+  1| var x;
+     ^^^^^^
+
+a.js:3:4: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+   3|   [(class {
+          ^^^^^^^
+   4|     static a = (class extends (this) {
+      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  11|     });
+      ^^^^^^^
+  12|   })];
+      ^^^
+
+a.js:4:16: WARNING - [JSC_TYPE_MISMATCH] mismatch in declaration of superclass type
+found   : 
+required: 
+  4|     static a = (class extends (this) {
+                     ^^^^^^^^^^^^^^^^^^^^^^
+  5|       static [this.a.b] = this.a.c;
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  6|       static b = this.a;
+     ^^^^^^^^^^^^^^^^^^^^^^^^
+  7|     });
+     ^^^^^
+
+a.js:5:21: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  5|       static [this.a.b] = this.a.c;
+                          ^
+
+a.js:9:21: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+   9|       static [this.c.d] = 1;
+                           ^
+
+a.js:9:21: WARNING - [JSC_INEXISTENT_PROPERTY] Property d never defined on this.c
+   9|       static [this.c.d] = 1;
+                           ^
+
+a.js:13:11: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  13|   static [(class N {
+                 ^^^^^^^^^
+  14|     static a = (class extends (this) {
+      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  17|     });
+      ^^^^^^^
+  18|   })] = x;
+      ^^^
+
+a.js:15:33: WARNING - [JSC_INEXISTENT_PROPERTY] Property b never defined on this.a
+  15|       static m() { return this.a.b; }
+                                       ^
+
+a.js:16:18: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  16|       get [this.a.b]() { return super.a; }
+                        ^
+
+a.js:16:18: WARNING - [JSC_INEXISTENT_PROPERTY] Property b never defined on this.a
+  16|       get [this.a.b]() { return super.a; }
+                        ^
+
+a.js:16:38: WARNING - [JSC_INEXISTENT_PROPERTY] Property a never defined on <anonymous@a.js:13>
+  16|       get [this.a.b]() { return super.a; }
+                                            ^
+
+0 error(s), 11 warning(s), 89.5% typed

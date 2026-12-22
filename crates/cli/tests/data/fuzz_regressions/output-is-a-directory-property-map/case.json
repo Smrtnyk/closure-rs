@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "o.js",
+  "--variable_renaming_report",
+  "v",
+  "--property_renaming_report",
+  "d"
+ ],
+ "origin": "reviewed by hand against Java: the variable map is written before the property map fails",
+ "unix": true,
+ "exit_code": 254,
+ "outputs": [
+  "o.js",
+  "v"
+ ]
+}

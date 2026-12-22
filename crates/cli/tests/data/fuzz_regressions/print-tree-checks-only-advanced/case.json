@@ -1,0 +1,13 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--checks_only",
+  "--print_tree",
+  "--js",
+  "a.js"
+ ],
+ "origin": "--print_tree with --checks_only: the tree keeps its types, as nothing turns them into colors; the port looked for colors",
+ "exit_code": 0,
+ "outputs": []
+}

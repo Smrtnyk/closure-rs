@@ -1,0 +1,85 @@
+ROOT : global this
+    SCRIPT 1:0  [length: 395] [source_file: a.js] [input_id: InputId: a.js] [feature_set: [class, const declaration, for-of loop, let declaration, member declaration, template literal, Optional chaining]]
+        CLASS 1:0  [length: 112] [source_file: a.js] : (typeof Shape)
+            NAME Shape 1:6  [length: 5] [source_file: a.js] [constant_var_flags: 2] : (typeof Shape)
+            EMPTY 1:0  [length: 112] [source_file: a.js]
+            CLASS_MEMBERS 1:0  [length: 112] [source_file: a.js]
+                MEMBER_FUNCTION_DEF constructor 2:2  [length: 11] [source_file: a.js] : (typeof Shape)
+                    FUNCTION  2:2  [length: 45] [source_file: a.js] : (typeof Shape)
+                        NAME  2:2  [length: 11] [source_file: a.js]
+                        PARAM_LIST 2:13  [length: 6] [source_file: a.js]
+                            NAME size 2:14  [length: 4] [source_file: a.js] [constant_var_flags: 2] : ?
+                        BLOCK 2:20  [length: 27] [source_file: a.js]
+                            EXPR_RESULT 3:4  [length: 17] [source_file: a.js]
+                                ASSIGN 3:4  [length: 16] [source_file: a.js] : ?
+                                    GETPROP size 3:9  [length: 4] [source_file: a.js] : ?
+                                        THIS 3:4  [length: 4] [source_file: a.js] : Shape
+                                    NAME size 3:16  [length: 4] [source_file: a.js] : ?
+                MEMBER_FUNCTION_DEF area 5:2  [length: 4] [source_file: a.js] : function(this:Shape): ?
+                    FUNCTION  5:2  [length: 46] [source_file: a.js] : function(this:Shape): ?
+                        NAME  5:2  [length: 4] [source_file: a.js]
+                        PARAM_LIST 5:6  [length: 2] [source_file: a.js]
+                        BLOCK 5:9  [length: 39] [source_file: a.js]
+                            RETURN 6:4  [length: 29] [source_file: a.js]
+                                MUL 6:11  [length: 21] [source_file: a.js] : number
+                                    GETPROP size 6:16  [length: 4] [source_file: a.js] : ?
+                                        THIS 6:11  [length: 4] [source_file: a.js] : Shape
+                                    GETPROP size 6:28  [length: 4] [source_file: a.js] : ?
+                                        THIS 6:23  [length: 4] [source_file: a.js] : Shape
+        FUNCTION pick 9:0  [length: 239] [source_file: a.js] : function(?, ?): ?
+            NAME pick 9:9  [length: 4] [source_file: a.js] [constant_var_flags: 2] : function(?, ?): ?
+            PARAM_LIST 9:13  [length: 15] [source_file: a.js]
+                NAME first 9:14  [length: 5] [source_file: a.js] [constant_var_flags: 2] : ?
+                NAME second 9:21  [length: 6] [source_file: a.js] [constant_var_flags: 2] : ?
+            BLOCK 9:29  [length: 210] [source_file: a.js]
+                LET 10:2  [length: 44] [source_file: a.js]
+                    NAME local 10:6  [length: 39] [source_file: a.js] : (Shape|null)
+                        HOOK 10:14  [length: 31] [source_file: a.js] : (Shape|null)
+                            NAME first 10:14  [length: 5] [source_file: a.js] : ?
+                            NEW 10:22  [length: 16] [source_file: a.js] : Shape
+                                NAME Shape 10:26  [length: 5] [source_file: a.js] : (typeof Shape)
+                                NAME first 10:32  [length: 5] [source_file: a.js] : ??
+                            NULL 10:41  [length: 4] [source_file: a.js] : null
+                IF 11:2  [length: 37] [source_file: a.js]
+                    NOT 11:6  [length: 6] [source_file: a.js] : boolean
+                        NAME local 11:7  [length: 5] [source_file: a.js] : (Shape|null)
+                    BLOCK 11:14  [length: 25] [source_file: a.js]
+                        EXPR_RESULT 12:4  [length: 15] [source_file: a.js]
+                            ASSIGN 12:4  [length: 14] [source_file: a.js] : ?
+                                NAME local 12:4  [length: 5] [source_file: a.js] : ?
+                                NAME second 12:12  [length: 6] [source_file: a.js] : ?
+                FOR_OF 14:2  [length: 101] [source_file: a.js]
+                    CONST 14:7  [length: 10] [source_file: a.js]
+                        NAME item 14:13  [length: 4] [source_file: a.js] [constant_var_flags: 1] : ?
+                    ARRAYLIT 14:21  [length: 15] [source_file: a.js] : Array<?>
+                        NAME local 14:22  [length: 5] [source_file: a.js] : ?
+                        NAME second 14:29  [length: 6] [source_file: a.js] : ?
+                    BLOCK 14:38  [length: 65] [source_file: a.js]
+                        EXPR_RESULT 15:4  [length: 55] [source_file: a.js]
+                            CALL 15:4  [length: 54] [source_file: a.js] : undefined
+                                GETPROP log 15:19  [length: 3] [source_file: a.js] : function(this:Console, ...*): undefined
+                                    GETPROP console 15:11  [length: 7] [source_file: a.js] : Console
+                                        NAME window 15:4  [length: 6] [source_file: a.js] : Window
+                                CALL 15:23  [length: 11] [source_file: a.js] : ?
+                                    GETPROP area 15:28  [length: 4] [source_file: a.js] : ?
+                                        NAME item 15:23  [length: 4] [source_file: a.js] : ?
+                                OPTCHAIN_GETPROP size 15:42  [length: 4] [source_file: a.js] [start_of_opt_chain: 1] : ?
+                                    NAME item 15:36  [length: 4] [source_file: a.js] : ?
+                                TEMPLATELIT 15:49  [length: 8] [source_file: a.js] : string
+                                    TEMPLATELIT_STRING 15:49  [length: 2] [source_file: a.js] : string
+                                    TEMPLATELIT_SUB 15:51  [length: 4] [source_file: a.js]
+                                        NAME item 15:51  [length: 4] [source_file: a.js] : ?
+                                    TEMPLATELIT_STRING 15:56  [length: 1] [source_file: a.js] : string
+                RETURN 17:2  [length: 13] [source_file: a.js]
+                    NAME local 17:9  [length: 5] [source_file: a.js] : ?
+        EXPR_RESULT 19:0  [length: 41] [source_file: a.js]
+            ASSIGN 19:0  [length: 40] [source_file: a.js] : ?
+                GETPROP result 19:7  [length: 6] [source_file: a.js] : ?
+                    NAME window 19:0  [length: 6] [source_file: a.js] : Window
+                CALL 19:16  [length: 24] [free_call: 1] [source_file: a.js] : ?
+                    NAME pick 19:16  [length: 4] [source_file: a.js] : function(?, ?): ?
+                    GETPROP a 19:28  [length: 1] [source_file: a.js] : ?
+                        NAME window 19:21  [length: 6] [source_file: a.js] : Window
+                    GETPROP b 19:38  [length: 1] [source_file: a.js] : ?
+                        NAME window 19:31  [length: 6] [source_file: a.js] : Window
+

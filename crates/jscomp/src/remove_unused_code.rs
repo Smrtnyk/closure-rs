@@ -86,6 +86,7 @@ use closure_rhino::{
 };
 use std::{
     collections::VecDeque,
+    ops::Range,
     sync::{Arc, LazyLock},
 };
 
@@ -587,6 +588,8 @@ struct ActiveStagedReplay {
     polyfills_at_start: usize,
     marked_any_polyfill: bool,
     active: bool,
+    /// `EventOrder::seen_function_values` when the function was reached.
+    seen_function_values: u32,
 }
 
 /// Rust-only (performance divergence): cached resolution of a [`LeafFunctionSummary`]'s
@@ -1144,6 +1147,72 @@ struct DeferredFn {
     summary: Arc<LeafFunctionSummary>,
     resolved: Option<Arc<ResolvedOuter>>,
     active: bool,
+    /// `EventOrder::seen_function_values` when the function was reached.
+    seen_function_values: u32,
+}
+
+/// Rust-only (performance divergence): the order of a run, as far as its result depends on it.
+///
+/// Replaying a summary, or traversing a function later because its summary has to wait, moves the
+/// events of a run. All of them lead to the same end state in any order but one: `v.p = value` can
+/// be removed by itself only if a function or class was assigned to `v` before
+/// (`removable_is_static_property`); otherwise it pins `p`. So a run compares the order of these
+/// two events with the order in Java wherever they decide something:
+///
+/// - Everything a traversal does without going through the worklist happens in the order of the
+///   source, and everything in the subtree of its root that does go through it, later. An event in
+///   the traversal from a root `r` thus comes before every later event in the subtree of `r`, in
+///   Java too (`RealVarInfo::events`, `RealVarInfo::function_value_root`).
+/// - A function traversed after having waited misses the values assigned meanwhile (`waited`).
+///
+/// Where the order may differ the run starts again without summaries (`traverse_in_order`). Until
+/// then it has read the tree only.
+#[derive(Default)]
+struct EventOrder {
+    /// The root of the running traversal: the node of the continuation, or a function that has
+    /// waited. None while a summary is replayed (in Java what it does lies in later traversals).
+    root: Option<NodeId>,
+    /// How many vars got their first function or class value so far.
+    function_values: u32,
+    /// The vars (by that count) that got it while the function traversed now was waiting.
+    waited: Range<u32>,
+    /// A summary was replayed or had to wait in this run.
+    moved: bool,
+    /// An assignment that pinned a property may come after a function value of its var in Java.
+    pin_in_doubt: bool,
+}
+
+/// Whether `node` is `root` or lies in its subtree.
+fn is_inside(ast: &Ast, node: NodeId, root: NodeId) -> bool {
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if n == root {
+            return true;
+        }
+        current = n.get_parent(ast);
+    }
+    false
+}
+
+impl EventOrder {
+    /// The count of function values that a function which has to wait now has seen.
+    fn seen_function_values(&self) -> u32 {
+        if self.waited.is_empty() {
+            self.function_values
+        } else {
+            self.waited.start
+        }
+    }
+}
+
+/// The traversals that the events of a var lie in, for `EventOrder`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarEvents {
+    None,
+    /// All in the traversal from this root.
+    From(NodeId),
+    /// In several ones, or in the replay of a summary.
+    Several,
 }
 
 #[derive(Clone, Copy)]
@@ -1317,6 +1386,9 @@ pub struct RemoveUnusedCode {
     direct_pin_leaf: u32,
     /// Current property gate index inside the active top-level [`StagedRecorder`] (`0` = root).
     active_top_gate: u32,
+    order: EventOrder,
+    /// This run goes without summaries, in Java's order (`traverse_in_order`).
+    in_order: bool,
 }
 
 impl RemoveUnusedCode {
@@ -1407,6 +1479,8 @@ impl RemoveUnusedCode {
             cache_run_count: 0,
             direct_pin_leaf: NO_LEAF,
             active_top_gate: 0,
+            order: EventOrder::default(),
+            in_order: false,
         };
         // All Vars that are completely unremovable will share this VarInfo instance.
         this.canonical_unremovable_var_info = this.new_var_info(VarInfo::CanonicalUnremovable);
@@ -1648,6 +1722,7 @@ impl CompilerPass for RemoveUnusedCode {
         // Rust-only (performance divergence): a run that provably changes nothing is skipped
         // (`try_skip_clean_run`).
         self.clean_skip_context = single_run
+            && !self.in_order
             && *CLEAN_SKIP != CleanSkip::Off
             && *USE_LEAF_CACHE
             && compiler.get_coding_convention().export_tests_are_pure();
@@ -1756,7 +1831,13 @@ impl RemoveUnusedCode {
 
         self.can_cache_var_lookup =
             self.reuse_var_classification && !self.unremovable_log.as_ref().unwrap().is_logging();
+        self.order = EventOrder::default();
         self.can_use_leaf_cache = *USE_LEAF_CACHE
+            && !self.in_order
+            // A reused pass keeps what earlier runs pinned, so it could not start again.
+            && self.is_process_once
+            // The summaries report the changes in another order than Java.
+            && !compiler.get_change_tracker_ref().change_times_are_shown()
             && compiler.get_coding_convention().export_tests_are_pure()
             && !self.removal_log.as_ref().unwrap().is_logging()
             && !self.unremovable_log.as_ref().unwrap().is_logging();
@@ -1860,6 +1941,10 @@ impl RemoveUnusedCode {
 
         self.worklist.push_back(Continuation::new(root, scope));
         self.drain_worklist(compiler);
+        if self.order_in_doubt(compiler) {
+            self.traverse_in_order(compiler, root);
+            return;
+        }
 
         // Rust-only (performance divergence): whether this run changes the tree, for `CleanRun`.
         let before_removals =
@@ -2457,7 +2542,9 @@ impl RemoveUnusedCode {
             polyfills_at_start: self.polyfill_infos.len(),
             marked_any_polyfill: false,
             active: true,
+            seen_function_values: self.order.seen_function_values(),
         });
+        self.order.moved = true;
         self.staged_active_count += 1;
 
         // Fire unconditional root gate (branch 0) immediately.
@@ -2692,6 +2779,24 @@ impl RemoveUnusedCode {
         }
     }
 
+    /// Traverses a function that had to wait since `seen_function_values` (`EventOrder`).
+    fn traverse_waited_function(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        function: NodeId,
+        parent_scope: ScopeId,
+        seen_function_values: u32,
+    ) {
+        let root = self.order.root.replace(function);
+        let waited = std::mem::replace(
+            &mut self.order.waited,
+            seen_function_values..self.order.function_values,
+        );
+        self.traverse_function(compiler, function, parent_scope);
+        self.order.root = root;
+        self.order.waited = waited;
+    }
+
     fn flush_deferred_before_polyfill(&mut self, compiler: &mut AbstractCompiler) {
         if self.staged_active_count > 0 {
             self.finalize_completed_staged_replays(compiler);
@@ -2702,12 +2807,13 @@ impl RemoveUnusedCode {
                 }
                 let function = self.staged_replays[r_idx].function;
                 let parent_scope = self.staged_replays[r_idx].parent_scope;
+                let seen = self.staged_replays[r_idx].seen_function_values;
                 self.staged_replays[r_idx].active = false;
                 self.staged_active_count -= 1;
                 self.active_leaf = NO_LEAF;
                 self.active_top_gate = 0;
                 self.force_no_defer = true;
-                self.traverse_function(compiler, function, parent_scope);
+                self.traverse_waited_function(compiler, function, parent_scope, seen);
                 self.force_no_defer = false;
                 self.clear_last_outer_vars();
                 self.active_leaf = NO_LEAF;
@@ -2718,6 +2824,7 @@ impl RemoveUnusedCode {
         }
         let n_def = self.deferred_fns.len();
         for def_id in 0..n_def {
+            let seen = self.deferred_fns[def_id].seen_function_values;
             let (active, function, parent_scope, leaf_owner, top_gate, polyfill_independent) = {
                 let d = &self.deferred_fns[def_id];
                 let s = &d.summary;
@@ -2745,7 +2852,7 @@ impl RemoveUnusedCode {
                     0
                 };
                 self.force_no_defer = true;
-                self.traverse_function(compiler, function, parent_scope);
+                self.traverse_waited_function(compiler, function, parent_scope, seen);
                 self.force_no_defer = false;
                 self.clear_last_outer_vars();
                 self.active_leaf = NO_LEAF;
@@ -2774,10 +2881,16 @@ impl RemoveUnusedCode {
                     }
                     match self.check_deferred_ready(compiler, def_idx) {
                         DeferredStatus::Ready => {
-                            let (function, parent_scope, leaf_owner, top_gate) = {
+                            let (function, parent_scope, leaf_owner, top_gate, seen) = {
                                 let d = &mut self.deferred_fns[def_idx];
                                 d.active = false;
-                                (d.function, d.parent_scope, d.leaf_owner, d.top_gate)
+                                (
+                                    d.function,
+                                    d.parent_scope,
+                                    d.leaf_owner,
+                                    d.top_gate,
+                                    d.seen_function_values,
+                                )
                             };
                             self.deferred_active_count -= 1;
                             self.activate_deferred_leaf_owner(leaf_owner);
@@ -2786,7 +2899,7 @@ impl RemoveUnusedCode {
                             } else {
                                 0
                             };
-                            self.traverse_function(compiler, function, parent_scope);
+                            self.traverse_waited_function(compiler, function, parent_scope, seen);
                             self.clear_last_outer_vars();
                             self.active_leaf = NO_LEAF;
                             self.active_top_gate = 0;
@@ -2838,10 +2951,16 @@ impl RemoveUnusedCode {
                         match self.check_deferred_ready(compiler, def_idx) {
                             DeferredStatus::Ready => {
                                 made_progress = true;
-                                let (function, parent_scope, leaf_owner, top_gate) = {
+                                let (function, parent_scope, leaf_owner, top_gate, seen) = {
                                     let d = &mut self.deferred_fns[def_idx];
                                     d.active = false;
-                                    (d.function, d.parent_scope, d.leaf_owner, d.top_gate)
+                                    (
+                                        d.function,
+                                        d.parent_scope,
+                                        d.leaf_owner,
+                                        d.top_gate,
+                                        d.seen_function_values,
+                                    )
                                 };
                                 self.deferred_active_count -= 1;
                                 self.activate_deferred_leaf_owner(leaf_owner);
@@ -2850,7 +2969,12 @@ impl RemoveUnusedCode {
                                 } else {
                                     0
                                 };
-                                self.traverse_function(compiler, function, parent_scope);
+                                self.traverse_waited_function(
+                                    compiler,
+                                    function,
+                                    parent_scope,
+                                    seen,
+                                );
                                 self.clear_last_outer_vars();
                                 self.active_leaf = NO_LEAF;
                                 self.active_top_gate = 0;
@@ -2895,10 +3019,16 @@ impl RemoveUnusedCode {
                     if !self.deferred_fns[def_id].active {
                         continue;
                     }
-                    let (function, parent_scope, leaf_owner, top_gate) = {
+                    let (function, parent_scope, leaf_owner, top_gate, seen) = {
                         let d = &mut self.deferred_fns[def_id];
                         d.active = false;
-                        (d.function, d.parent_scope, d.leaf_owner, d.top_gate)
+                        (
+                            d.function,
+                            d.parent_scope,
+                            d.leaf_owner,
+                            d.top_gate,
+                            d.seen_function_values,
+                        )
                     };
                     self.deferred_active_count -= 1;
                     self.activate_deferred_leaf_owner(leaf_owner);
@@ -2909,7 +3039,7 @@ impl RemoveUnusedCode {
                     };
                     self.force_no_defer = true;
                     self.force_record_staged = leaf_owner == NO_LEAF;
-                    self.traverse_function(compiler, function, parent_scope);
+                    self.traverse_waited_function(compiler, function, parent_scope, seen);
                     self.force_no_defer = false;
                     self.force_record_staged = false;
                     self.clear_last_outer_vars();
@@ -2941,12 +3071,13 @@ impl RemoveUnusedCode {
                 if let Some((r_idx, _)) = best {
                     let function = self.staged_replays[r_idx].function;
                     let parent_scope = self.staged_replays[r_idx].parent_scope;
+                    let seen = self.staged_replays[r_idx].seen_function_values;
                     self.staged_replays[r_idx].active = false;
                     self.staged_active_count -= 1;
                     self.active_leaf = NO_LEAF;
                     self.active_top_gate = 0;
                     self.force_no_defer = true;
-                    self.traverse_function(compiler, function, parent_scope);
+                    self.traverse_waited_function(compiler, function, parent_scope, seen);
                     self.force_no_defer = false;
                     self.clear_last_outer_vars();
                     self.active_leaf = NO_LEAF;
@@ -3046,7 +3177,9 @@ impl RemoveUnusedCode {
             } else {
                 0
             };
+            self.order.root = Some(continuation.node);
             self.continuation_apply(compiler, continuation);
+            self.order.root = None;
             self.clear_last_outer_vars();
             self.active_leaf = prev_leaf;
             self.active_top_gate = prev_top_gate;
@@ -3100,9 +3233,11 @@ impl RemoveUnusedCode {
     /// steps (summaries reorder them already), with two exceptions. A reference to a polyfill
     /// counts only once the polyfill is registered. And `v.p = ...` can be removed by itself only
     /// if a function or class was assigned to `v` earlier in the run
-    /// (`removable_is_static_property`): neither the summaries replayed late nor the check here
-    /// see to that order (a known gap, for a var that is assigned a function after its
-    /// declaration). So this run changes nothing if every change the tree took since
+    /// (`removable_is_static_property`). The previous run had Java's order there (`EventOrder`; one
+    /// that started again for it leaves no `CleanRun`), and a changed function cannot move the two
+    /// against each other: it makes no summary if it assigns a function or class to a var around
+    /// it, and it requires `p` to be pinned if it holds a `v.p = ...` that can be removed at the
+    /// end of the previous run. So this run changes nothing if every change the tree took since
     /// (`SyntacticScopeCache::nodes_changed_since`, which misses no structural change and no
     /// in-place change of the flags a run reads) lies in functions, and the innermost function
     /// around each change whose contribution to the previous run was a summary (replayed or made
@@ -3402,7 +3537,9 @@ impl RemoveUnusedCode {
         };
         SyntacticScopeCache::deep_function_stamp(compiler, function);
         let first = self.leaf_recorders.len();
+        self.order.root = Some(function);
         self.traverse_function(compiler, function, parent_scope);
+        self.order.root = None;
         self.drain_worklist(compiler);
         // What a nested function requires is in its own recorder.
         Self::propagate_required_pinned_props(&mut self.leaf_recorders);
@@ -6875,6 +7012,7 @@ impl RemoveUnusedCode {
                                 false
                             };
                             if outer_fast_ok {
+                                self.order.moved = true;
                                 if summary.name_non_local
                                     && let Some(res) = slot.resolved.as_deref()
                                     && let Some(&(var, _, _)) = res.vars.first()
@@ -7009,6 +7147,8 @@ impl RemoveUnusedCode {
             }
         }
         if let Some((summary, cached_resolved)) = hit_pair {
+            self.order.moved = true;
+            let order_root = self.order.root.take();
             let prev_direct_pin = std::mem::replace(&mut self.direct_pin_leaf, NO_LEAF);
             let prev_top_gate = self.active_top_gate;
             let mut hit_gate = prev_top_gate;
@@ -7267,6 +7407,7 @@ impl RemoveUnusedCode {
             }
             self.direct_pin_leaf = prev_direct_pin;
             self.active_top_gate = prev_top_gate;
+            self.order.root = order_root;
             return;
         }
         if hit_marked_polyfill {
@@ -7290,7 +7431,9 @@ impl RemoveUnusedCode {
                 summary,
                 resolved,
                 active: true,
+                seen_function_values: self.order.seen_function_values(),
             });
+            self.order.moved = true;
             self.deferred_active_count += 1;
             if let Some(prop_id) = blocking_prop {
                 self.watch_deferred_prop(prop_id, def_id);
@@ -7846,6 +7989,7 @@ impl RemoveUnusedCode {
                         let outer_depth = if is_indep {
                             None
                         } else {
+                            self.note_kept_prop_assign(removable, false);
                             self.outer_named_prop_assign_depth(compiler, removable)
                         };
                         if is_indep {
@@ -7924,6 +8068,7 @@ impl RemoveUnusedCode {
                     }
                     self.removables_by_prop_id[idx].push(removable);
                 } else {
+                    self.note_kept_prop_assign(removable, true);
                     let outer_depth = if self.active_leaf != NO_LEAF {
                         self.outer_named_prop_assign_depth(compiler, removable)
                     } else {
@@ -7993,6 +8138,7 @@ impl RemoveUnusedCode {
                     let outer_depth = if is_indep {
                         None
                     } else {
+                        self.note_kept_prop_assign(removable, false);
                         self.outer_named_prop_assign_depth(compiler, removable)
                     };
                     let property_name = Self::removable_property_name_ref(
@@ -8095,6 +8241,7 @@ impl RemoveUnusedCode {
                 self.removables_for_property_names
                     .put(property_name, removable);
             } else {
+                self.note_kept_prop_assign(removable, true);
                 let property_name = self.removable_get_property_name(compiler, removable);
                 let outer_depth = if self.active_leaf != NO_LEAF {
                     self.outer_named_prop_assign_depth(compiler, removable)
@@ -8807,6 +8954,9 @@ struct Removable {
     is_this_dot_property_reference: bool,
 
     is_removed: bool,
+    /// Rust-only: for `var.p = value`, whether a function or class was assigned to the var when
+    /// Java comes to the assignment (`EventOrder`).
+    after_function_value: bool,
     created_top_gate: u32,
 
     kind: RemovableKind,
@@ -8822,6 +8972,7 @@ impl Removable {
             is_this_dot_property_reference: builder.is_this_dot_property_reference,
             target_node,
             is_removed: false,
+            after_function_value: false,
             created_top_gate: 0,
             kind,
         }
@@ -10383,6 +10534,17 @@ struct RealVarInfo {
     non_local_top_gate: u32,
     req_local_top_gate: u32,
     fn_class_top_gate: u32,
+    /// The traversals of the removables added to the var and of its marking (`EventOrder`).
+    events: VarEvents,
+    /// The traversal in which the first function or class was assigned to the var, and the
+    /// number of vars that had one before (`EventOrder::function_values`).
+    function_value_root: Option<NodeId>,
+    function_value_index: u32,
+    /// The events of the var up to the last `var.p = value` that was found not to be removable
+    /// because no function or class was assigned to the var yet, and whether one of these
+    /// assignments pinned a property that was not pinned.
+    kept_prop_assigns: VarEvents,
+    pinned_by_prop_assign: bool,
 }
 
 impl RealVarInfo {
@@ -10401,7 +10563,22 @@ impl RealVarInfo {
             non_local_top_gate: 0,
             req_local_top_gate: 0,
             fn_class_top_gate: 0,
+            events: VarEvents::None,
+            function_value_root: None,
+            function_value_index: 0,
+            kept_prop_assigns: VarEvents::None,
+            pinned_by_prop_assign: false,
         }
+    }
+
+    /// Records an event of the var in the traversal from `root` (`EventOrder`).
+    #[inline]
+    fn note_event(&mut self, root: Option<NodeId>) {
+        self.events = match (self.events, root) {
+            (VarEvents::None, Some(root)) => VarEvents::From(root),
+            (VarEvents::From(known), Some(root)) if known == root => return,
+            _ => VarEvents::Several,
+        };
     }
 }
 
@@ -10598,6 +10775,117 @@ impl RemoveUnusedCode {
         }
     }
 
+    /// Rust-only (performance divergence): records that the function or class `value` is assigned
+    /// to a var (`EventOrder`). When Java may do that before an assignment `var.p = value` that
+    /// was kept here because no function was assigned yet, the order of the run is in doubt if
+    /// that pinned `p`, and no summary may say that the assignment pins it.
+    fn note_function_value(&mut self, ast: &Ast, var_info: VarInfoId, value: NodeId) {
+        let root = self.order.root;
+        let index = self.order.function_values;
+        let real = self.real_var_info(var_info);
+        let kept = real.kept_prop_assigns;
+        let pinned = real.pinned_by_prop_assign;
+        if !real.has_function_or_class_literal_value {
+            real.function_value_root = root;
+            real.function_value_index = index;
+            self.order.function_values += 1;
+        }
+        let in_order = match kept {
+            VarEvents::None => true,
+            VarEvents::From(root) => is_inside(ast, value, root),
+            VarEvents::Several => false,
+        };
+        if !in_order {
+            self.order.pin_in_doubt |= pinned;
+            self.abort_active_leaf();
+        }
+    }
+
+    /// Rust-only (performance divergence): records that `removable`, which is not independently
+    /// removable, is kept (`EventOrder`); `pins`: that pins its property.
+    #[inline]
+    fn note_kept_prop_assign(&mut self, removable: RemovableId, pins: bool) {
+        if self.remove_unused_this_properties
+            && let RemovableKind::Assign {
+                kind: Kind::NAMED_PROPERTY,
+                var_info: Some(var_info),
+                ..
+            } = self.removables[removable.0].kind
+            && !self.removable_is_prototype_dot_property_reference(removable)
+            && let VarInfo::Real(real) = &mut self.var_infos[var_info.0]
+        {
+            real.kept_prop_assigns = real.events;
+            real.pinned_by_prop_assign |= pins;
+        }
+    }
+
+    /// Rust-only (performance divergence): whether this run may keep or remove something else than
+    /// Java because it did things in another order (`EventOrder`).
+    fn order_in_doubt(&self, compiler: &AbstractCompiler) -> bool {
+        if !self.order.moved || !self.remove_unused_this_properties {
+            return false;
+        }
+        if self.order.pin_in_doubt {
+            return true;
+        }
+        // The assignments about to be removed because a function or class was assigned to the var.
+        let in_doubt = |removable: RemovableId| {
+            let RemovableKind::Assign {
+                assign_node,
+                kind: Kind::NAMED_PROPERTY,
+                var_info: Some(var_info),
+            } = self.removables[removable.0].kind
+            else {
+                return false;
+            };
+            let VarInfo::Real(real) = &self.var_infos[var_info.0] else {
+                return false;
+            };
+            !self.removable_is_prototype_property(compiler, removable)
+                && !(self.removables[removable.0].after_function_value
+                    && real
+                        .function_value_root
+                        .is_some_and(|root| is_inside(compiler, assign_node, root)))
+        };
+        if self.use_dense_props {
+            self.unpinned_prop_order.iter().any(|&prop_id| {
+                !self.pinned_prop_ids[prop_id as usize]
+                    && self.removables_by_prop_id[prop_id as usize]
+                        .as_slice()
+                        .iter()
+                        .any(|&removable| in_doubt(removable))
+            })
+        } else {
+            self.removables_for_property_names
+                .key_set()
+                .iter()
+                .flat_map(|name| self.removables_for_property_names.get(name))
+                .any(in_doubt)
+        }
+    }
+
+    /// Rust-only (performance divergence): runs the pass on the unchanged tree again, without
+    /// summaries and thus in Java's order.
+    fn traverse_in_order(&mut self, compiler: &mut AbstractCompiler, root: NodeId) {
+        let mut builder = Self::builder(compiler);
+        builder.remove_local_vars = self.remove_local_vars;
+        builder.remove_globals = self.remove_globals;
+        builder.preserve_function_expression_names = self.preserve_function_expression_names;
+        builder.remove_unused_prototype_properties = self.remove_unused_prototype_properties;
+        builder.remove_unused_this_properties = self.remove_unused_this_properties;
+        builder.remove_unused_object_define_properties_definitions =
+            self.remove_unused_object_define_properties_definitions;
+        builder.remove_unused_polyfills = self.remove_unused_polyfills;
+        builder.assume_getters_are_pure = self.assume_getters_are_pure;
+        builder.disambiguate_properties = self.disambiguate_properties;
+        let mut again = Box::new(builder.build());
+        again.in_order = true;
+        let externs = root
+            .get_previous(compiler)
+            .expect("the externs come before the scripts");
+        again.process_once(compiler, externs, root);
+    }
+
     // port: RemoveUnusedCode.RealVarInfo#addRemovable
     fn real_var_info_add_removable(
         &mut self,
@@ -10605,7 +10893,10 @@ impl RemoveUnusedCode {
         var_info: VarInfoId,
         removable: RemovableId,
     ) {
-        let scope_depth = self.real_var_info(var_info).scope_depth;
+        let order_root = self.order.root;
+        let real = self.real_var_info(var_info);
+        let scope_depth = real.scope_depth;
+        real.note_event(order_root);
         if self.removable_is_variable_assignment(compiler, removable) {
             // class name {}
             // function name {}
@@ -10620,6 +10911,7 @@ impl RemoveUnusedCode {
                 if let Some(local_value) = local_value
                     && (local_value.is_function(compiler) || local_value.is_class(compiler))
                 {
+                    self.note_function_value(compiler, var_info, local_value);
                     let top_gate = self.active_top_gate;
                     let is_local_staged = self.active_top_staged_if_local(scope_depth).is_some();
                     let real = self.real_var_info(var_info);
@@ -10654,11 +10946,15 @@ impl RemoveUnusedCode {
         ) {
             let top_gate = self.active_top_gate;
             let is_local_staged = self.active_top_staged_if_local(scope_depth).is_some();
+            let waited = self.order.waited.clone();
             let real = self.real_var_info(var_info);
             if !real.requires_local_literal_value_for_removal && is_local_staged {
                 real.req_local_top_gate = top_gate;
             }
             real.requires_local_literal_value_for_removal = true;
+            let after_function_value = real.has_function_or_class_literal_value
+                && !waited.contains(&real.function_value_index);
+            self.removables[removable.0].after_function_value = after_function_value;
         }
         let trigger_not_removable = {
             let real = self.real_var_info(var_info);
@@ -10777,6 +11073,7 @@ impl RemoveUnusedCode {
             VarInfo::Real(real) => {
                 if real.is_entirely_removable {
                     real.is_entirely_removable = false;
+                    real.note_event(self.order.root);
                     let real_scope_depth = real.scope_depth;
                     let var_name = real.var_name.clone();
                     let removables = std::mem::take(&mut real.removables);
@@ -10836,6 +11133,7 @@ impl RemoveUnusedCode {
             VarInfo::Real(real) => {
                 let prev = real.has_non_local_or_non_literal_value;
                 real.has_non_local_or_non_literal_value = true;
+                real.note_event(self.order.root);
                 (prev, real.scope_depth)
             }
         };

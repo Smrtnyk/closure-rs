@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "-O",
+  "SIMPLE",
+  "--checks_only",
+  "-W",
+  "VERBOSE",
+  "--print_tree",
+  "--js",
+  "a.js"
+ ],
+ "origin": "as print-tree-checks-only-advanced, with SIMPLE and the type checks on",
+ "exit_code": 0,
+ "outputs": []
+}

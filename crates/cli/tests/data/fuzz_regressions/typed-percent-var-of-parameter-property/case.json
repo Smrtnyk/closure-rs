@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--js",
+  "a.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "the inferred type of n.b belongs to the scope of the parameter n, where the read of n.b does not look, because `var n = {b: x}` declares n.b in the scope of the function body",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

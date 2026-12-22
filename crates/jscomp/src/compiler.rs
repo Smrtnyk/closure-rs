@@ -284,13 +284,39 @@ pub struct Compiler {
     defer_json_presence: bool,
     deferred_json_presences: IndexMap<NodeId, closure_rhino::node::PresenceSummary>,
     /// Rust-only (performance divergence): defers `add_source_map_source_files` during
-    /// `compile_chunks` so input source maps decode on a background thread while parsing and
-    /// optimization run.
+    /// `compile_chunks`, as `sources_stay_unchanged` does for the command line runner, so that input
+    /// source maps decode on a background thread while parsing and optimization run.
     defer_input_source_maps: bool,
     /// Rust-only (performance divergence): see `set_sources_stay_unchanged`.
     sources_stay_unchanged: bool,
-    pending_source_map_files: Vec<Arc<crate::source_map_input::SourceMapInput>>,
+    /// See `source_map_read_error`.
+    source_map_read_error: Option<(
+        Arc<SourceFile>,
+        closure_rhino::java_lang::io_exception::IOException,
+    )>,
+    /// Rust-only (performance divergence): what `source_map` still has to be told, in Java's order,
+    /// while a helper thread decodes the input source maps in it (`ready_source_map`).
+    source_map_additions: std::sync::Mutex<Vec<SourceMapAddition>>,
+    /// Rust-only (performance divergence): the thread that decodes the input source maps of
+    /// `source_map_additions`, once started (`decode_input_maps_later`).
+    input_map_decoder: std::sync::Mutex<Option<std::sync::mpsc::Sender<Vec<InputMapToDecode>>>>,
+    /// Rust-only (performance divergence): see `may_decode_input_maps_later`.
+    has_input_map_decoder: std::sync::OnceLock<bool>,
 }
+
+/// Rust-only (performance divergence): a deferred call of `add_source_map_source_files` or
+/// `add_files_to_source_map`.
+enum SourceMapAddition {
+    InputMap(Arc<crate::source_map_input::SourceMapInput>),
+    Files(Vec<Arc<SourceFile>>),
+}
+
+/// Rust-only (performance divergence): an input source map with the one it replaces, if any
+/// (`add_input_source_map`).
+type InputMapToDecode = (
+    Arc<crate::source_map_input::SourceMapInput>,
+    Option<Arc<crate::source_map_input::SourceMapInput>>,
+);
 
 impl Compiler {
     // port: Compiler#Compiler()
@@ -427,7 +453,10 @@ impl Compiler {
             deferred_json_presences: IndexMap::<_, _>::default(),
             defer_input_source_maps: false,
             sources_stay_unchanged: false,
-            pending_source_map_files: Vec::new(),
+            source_map_read_error: None,
+            source_map_additions: std::sync::Mutex::default(),
+            input_map_decoder: std::sync::Mutex::default(),
+            has_input_map_decoder: std::sync::OnceLock::new(),
         }
     }
 
@@ -590,11 +619,35 @@ impl Compiler {
             chunk.add(CompilerInput::new_with_extern(source.clone(), false));
         }
         self.init_chunks(externs, vec![chunk], options);
-        self.add_files_to_source_map(sources);
+        self.source_map_read_error = self.add_files_to_source_map(sources).err();
+    }
+    /// The first of `sources`, given to `init`, that cannot be read for the `sourcesContent` of the
+    /// source map. Java throws a `RuntimeException` in `init` then ("Cannot read code of a source
+    /// map's source file."), which ends the run. If they are read later
+    /// (`set_sources_stay_unchanged`), this is known once there was an error: ask again after the
+    /// compilation.
+    pub fn source_map_read_error(
+        &mut self,
+        sources: &[Arc<SourceFile>],
+    ) -> Option<(
+        Arc<SourceFile>,
+        closure_rhino::java_lang::io_exception::IOException,
+    )> {
+        if self.sources_stay_unchanged
+            && self.has_errors()
+            && self.source_map.is_some()
+            && self.get_options().get_source_map_include_sources_content()
+        {
+            return sources
+                .iter()
+                .find_map(|source| Some((source.clone(), source.get_code().err()?)));
+        }
+        self.source_map_read_error.take()
     }
 
     // port: Compiler#getErrors
     pub fn get_errors(&self) -> Vec<JSError> {
+        self.flush_source_map_additions();
         self.report_queued_type_registry_errors_to_manager();
         self.error_manager
             .as_ref()
@@ -603,6 +656,7 @@ impl Compiler {
 
     // port: Compiler#getWarnings
     pub fn get_warnings(&self) -> Vec<JSError> {
+        self.flush_source_map_additions();
         self.report_queued_type_registry_errors_to_manager();
         self.error_manager
             .as_ref()
@@ -740,6 +794,9 @@ impl Compiler {
     /// Rust-only: the body of `Compiler#report`.
     fn report_now(&mut self, error: JSError) {
         self.reports_made += 1;
+        if self.typed_externs.capture.is_some() {
+            self.typed_externs.reported.push(error.get_type().key);
+        }
         let level = self.get_error_level(&error);
         if level.is_on() {
             self.init_compiler_options_if_testing();
@@ -840,6 +897,7 @@ impl Compiler {
 
     // port: Compiler#getWarningCount
     pub fn get_warning_count(&self) -> i32 {
+        self.flush_source_map_additions();
         self.report_queued_type_registry_errors_to_manager();
         self.error_manager
             .as_ref()
@@ -1155,6 +1213,16 @@ impl Compiler {
         source_map: crate::source_map_input::SourceMapInput,
     ) {
         let earlier = self.input_source_maps.lock().unwrap().get(name).cloned();
+        let source_map = match self.defer_input_source_map(source_map, earlier.as_ref()) {
+            Ok(deferred) => {
+                self.input_source_maps
+                    .lock()
+                    .unwrap()
+                    .put(name.into(), deferred);
+                return;
+            }
+            Err(source_map) => source_map,
+        };
         if let Some(earlier) = earlier {
             // With sources content both maps are decoded (the earlier one when the compiler
             // started, or on the background worker).
@@ -1170,8 +1238,94 @@ impl Compiler {
             .put(name.into(), source_map.clone());
         if self.get_options().get_source_map_include_sources_content() && self.source_map.is_some()
         {
+            self.flush_source_map_additions();
             self.add_source_map_source_files(&source_map);
         }
+    }
+    /// Rust-only (performance divergence): leaves a map whose sources Java adds to the source map
+    /// here to a helper thread (see `ready_source_map`), and with it the comparison with
+    /// `earlier`, the map it replaces. Gives the map back if that is not possible.
+    fn defer_input_source_map(
+        &self,
+        source_map: crate::source_map_input::SourceMapInput,
+        earlier: Option<&Arc<crate::source_map_input::SourceMapInput>>,
+    ) -> Result<Arc<crate::source_map_input::SourceMapInput>, crate::source_map_input::SourceMapInput>
+    {
+        if self.source_map.is_none()
+            || !self.get_options().get_source_map_include_sources_content()
+            || !self.get_options().get_apply_input_source_maps()
+            || !earlier.is_none_or(|earlier| earlier.can_be_decoded_later())
+            || !self.may_decode_input_maps_later(std::iter::once(&source_map))
+        {
+            return Err(source_map);
+        }
+        let source_map = Arc::new(source_map);
+        self.decode_input_maps_later(vec![(source_map.clone(), earlier.cloned())]);
+        self.source_map_additions
+            .lock()
+            .unwrap()
+            .push(SourceMapAddition::InputMap(source_map.clone()));
+        Ok(source_map)
+    }
+    /// Rust-only (performance divergence): whether `maps` may be decoded after Java does it, on a
+    /// helper thread. The text of a map and what the parser needs are then in memory together, so
+    /// that is done only for so much text that it is worth it, and not when types are checked: the
+    /// peak of the memory grew by 3%. `CLOSURE_RS_DEFER_INPUT_MAPS=off` decodes every map in place,
+    /// `all` defers maps of any size, with types too.
+    fn may_decode_input_maps_later<'m>(
+        &self,
+        maps: impl Iterator<Item = &'m crate::source_map_input::SourceMapInput> + Clone,
+    ) -> bool {
+        static MODE: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+            match std::env::var("CLOSURE_RS_DEFER_INPUT_MAPS").as_deref() {
+                Ok("off") => Some(false),
+                Ok("all") => Some(true),
+                _ => None,
+            }
+        });
+        *MODE != Some(false)
+            && (self.defer_input_source_maps || self.sources_stay_unchanged)
+            && maps.clone().all(|map| map.can_be_decoded_later())
+            && (self.defer_input_source_maps
+                || *MODE == Some(true)
+                || !self.source_map_additions.lock().unwrap().is_empty()
+                || !self.get_options().get_check_types()
+                    && maps.map(|map| map.size()).sum::<u64>() >= 1 << 20)
+            && *self
+                .has_input_map_decoder
+                .get_or_init(crate::parallel_parse::can_spawn_background_worker)
+    }
+    /// Rust-only (performance divergence): leaves the decoding of each map, and its comparison with
+    /// the map it replaces, to a helper thread. The thread ends when nothing more comes for a
+    /// moment, so that the memory it freed can be used by others; the next map starts another. A
+    /// map that no thread takes is decoded where it is first used.
+    fn decode_input_maps_later(&self, maps: Vec<InputMapToDecode>) {
+        let mut decoder = self.input_map_decoder.lock().unwrap();
+        let maps = match &*decoder {
+            Some(running) => match running.send(maps) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::SendError(maps)) => maps,
+            },
+            None => maps,
+        };
+        let (sender, more) = std::sync::mpsc::channel::<Vec<InputMapToDecode>>();
+        let started = std::thread::Builder::new()
+            .name("closure-sourcemap".into())
+            .spawn(move || {
+                // Not another program's load.
+                let _own = crate::parallel_parse::OwnHelpers::enter(1);
+                let mut next = Some(maps);
+                while let Some(maps) = next {
+                    for (map, earlier) in maps {
+                        if let Some(earlier) = earlier {
+                            map.adopt_decoded_from(&earlier, true);
+                        }
+                        map.predecode_into_cache();
+                    }
+                    next = more.recv_timeout(std::time::Duration::from_millis(2)).ok();
+                }
+            });
+        *decoder = started.ok().map(|_| sender);
     }
     // port: Compiler#getLifeCycleStage
     pub fn get_life_cycle_stage(&self) -> crate::abstract_compiler::LifeCycleStage {
@@ -1253,7 +1407,8 @@ impl Compiler {
             &format!("{SYNTHETIC_FILE_NAME_PREFIX}{filename}] "),
             js,
         ));
-        self.add_files_to_source_map(std::slice::from_ref(&source));
+        // Code in memory can be read.
+        let _ = self.add_files_to_source_map(std::slice::from_ref(&source));
         self.parse_code_helper(source)
     }
     // port: Compiler#getDefaultErrorReporter
@@ -1716,23 +1871,18 @@ impl Compiler {
                     .values()
                     .cloned()
                     .collect();
-                // Rust-only (performance divergence): during `compile_chunks`, pre-decode input
-                // source maps on a background thread and attach their `sourcesContent` before
-                // `generate_report` so parsing/optimization overlap with input map decoding.
-                if self.defer_input_source_maps
-                    && !maps.is_empty()
-                    && crate::parallel_parse::can_spawn_background_worker()
+                // Rust-only (performance divergence): decodes the maps on a helper thread while the
+                // compiler goes on, and adds their sources when somebody looks at the source map
+                // (`ready_source_map`).
+                self.source_map_additions.lock().unwrap().clear();
+                if !maps.is_empty()
+                    && self.may_decode_input_maps_later(maps.iter().map(|map| &**map))
                 {
-                    let bg_maps = maps.clone();
-                    // If it cannot be started, the maps are decoded where they are first used.
-                    let _ = std::thread::Builder::new()
-                        .name("closure-sourcemap".into())
-                        .spawn(move || {
-                            for map in bg_maps {
-                                map.predecode_into_cache();
-                            }
-                        });
-                    self.pending_source_map_files.extend(maps);
+                    self.decode_input_maps_later(
+                        maps.iter().map(|map| (map.clone(), None)).collect(),
+                    );
+                    *self.source_map_additions.lock().unwrap() =
+                        maps.into_iter().map(SourceMapAddition::InputMap).collect();
                 } else {
                     for map in maps {
                         self.add_source_map_source_files(&map);
@@ -1755,18 +1905,66 @@ impl Compiler {
             && self.get_options().get_source_map_include_sources_content()
     }
     // port: Compiler#addFilesToSourceMap
-    fn add_files_to_source_map(&self, files: &[Arc<SourceFile>]) {
-        if self.get_options().get_source_map_include_sources_content()
-            && let Some(map) = &self.source_map
+    /// The error is that of the first file that cannot be read.
+    fn add_files_to_source_map(
+        &self,
+        files: &[Arc<SourceFile>],
+    ) -> Result<
+        (),
+        (
+            Arc<SourceFile>,
+            closure_rhino::java_lang::io_exception::IOException,
+        ),
+    > {
+        if self.source_map.is_none() || !self.get_options().get_source_map_include_sources_content()
         {
+            return Ok(());
+        }
+        // Rust-only (performance divergence): after the additions that wait for an input map. Code
+        // that a file on disk gave can leave the memory before that, and another read could fail. So
+        // none of the files that wait can turn out to be unreadable (see `source_map_read_error`).
+        let mut additions = self.source_map_additions.lock().unwrap();
+        if !additions.is_empty()
+            && (self.sources_stay_unchanged
+                || files
+                    .iter()
+                    .all(|file| file.has_source_in_memory() && file.file_read().is_none()))
+        {
+            additions.push(SourceMapAddition::Files(files.to_vec()));
+            return Ok(());
+        }
+        drop(additions);
+        self.flush_source_map_additions();
+        self.add_files_to_source_map_now(files)
+    }
+    // port: Compiler#addFilesToSourceMap
+    /// The Java method's body.
+    fn add_files_to_source_map_now(
+        &self,
+        files: &[Arc<SourceFile>],
+    ) -> Result<
+        (),
+        (
+            Arc<SourceFile>,
+            closure_rhino::java_lang::io_exception::IOException,
+        ),
+    > {
+        let mut unreadable = Ok(());
+        if let Some(map) = &self.source_map {
             let mut map = map.lock().unwrap();
             for file in files {
-                // A file that cannot be read is reported when it is parsed.
-                if !self.sources_stay_unchanged
-                    && let Ok(code) = file.get_code()
-                {
-                    map.add_source_file(&file.get_name().into(), Some(&code));
-                    continue;
+                if !self.sources_stay_unchanged {
+                    match file.get_code() {
+                        Ok(code) => {
+                            map.add_source_file(&file.get_name().into(), Some(&code));
+                            continue;
+                        }
+                        // Java throws here. A caller that goes on gets the error from the parser.
+                        Err(error) if unreadable.is_ok() => {
+                            unreadable = Err((file.clone(), error));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 // Rust-only (performance divergence): Java reads every file's code here; it is
                 // read when a map that names the file is written, without retaining it in
@@ -1823,6 +2021,7 @@ impl Compiler {
                 }
             }
         }
+        unreadable
     }
     // port: Compiler#compile(SourceFile, SourceFile, CompilerOptions)
     pub fn compile_single(
@@ -1865,17 +2064,31 @@ impl Compiler {
             self.compile_initialized();
         }));
         self.defer_input_source_maps = false;
-        self.flush_pending_source_map_files();
         self.generate_report();
         if let Err(error) = result {
             std::panic::resume_unwind(error);
         }
         self.get_result()
     }
-    fn flush_pending_source_map_files(&mut self) {
-        let pending = std::mem::take(&mut self.pending_source_map_files);
-        for map in pending {
-            self.add_source_map_source_files(&map);
+    /// Rust-only (performance divergence): the source map, with everything added to it that Java
+    /// has added by now. Java decodes each input source map, and adds the sources it holds, as
+    /// soon as the compiler knows the map; here a helper thread decodes the maps and the additions
+    /// wait in `source_map_additions`, in Java's order, until somebody looks at the source map or at
+    /// the errors, among which a map that cannot be decoded belongs. That is only done for maps
+    /// (and files) whose text stays what it is until then.
+    fn ready_source_map(&self) -> Option<&Arc<std::sync::Mutex<crate::source_map::SourceMap>>> {
+        self.flush_source_map_additions();
+        self.source_map.as_ref()
+    }
+    fn flush_source_map_additions(&self) {
+        let additions = std::mem::take(&mut *self.source_map_additions.lock().unwrap());
+        for addition in additions {
+            match addition {
+                SourceMapAddition::InputMap(map) => self.add_source_map_source_files(&map),
+                SourceMapAddition::Files(files) => {
+                    let _ = self.add_files_to_source_map_now(&files);
+                }
+            }
         }
     }
     // The two Java convenience methods share this identical statement sequence.
@@ -1905,6 +2118,7 @@ impl Compiler {
         let tracer = self.new_tracer("generateReport");
         self.report_queued_type_registry_errors();
         // Reports queued outside a report generator: Java made them when they happened.
+        self.flush_source_map_additions();
         self.flush_source_map_errors();
         self.error_manager
             .as_ref()
@@ -2411,7 +2625,7 @@ impl Compiler {
             self.property_map.clone(),
             None,
             self.string_map.clone(),
-            self.source_map.clone(),
+            self.ready_source_map().cloned(),
             self.extern_exports.clone(),
             self.css_names.clone(),
             self.id_generator_map.clone(),
@@ -2723,7 +2937,7 @@ impl Compiler {
         let gather_source_map = self.get_options().should_gather_source_map_info();
         let script_mappings = self.append_printed_scripts(cb, tracker, printed, gather_source_map);
         if gather_source_map {
-            let mut map = self.source_map.as_ref().unwrap().lock().unwrap();
+            let mut map = self.ready_source_map().unwrap().lock().unwrap();
             Self::add_script_mappings(&self.ast, &mut map, script_mappings);
         }
     }
@@ -3057,7 +3271,7 @@ impl Compiler {
                 cb.append(";");
             }
             if compiler.get_options().should_gather_source_map_info() {
-                let mut map = compiler.source_map.as_ref().unwrap().lock().unwrap();
+                let mut map = compiler.ready_source_map().unwrap().lock().unwrap();
                 for mapping in source_and_mappings.mappings.unwrap() {
                     map.add_mapping(compiler, &mapping);
                 }
@@ -3237,7 +3451,7 @@ impl Compiler {
                         cb.append(";");
                     }
                     if gather_source_map {
-                        let mut map = compiler.source_map.as_ref().unwrap().lock().unwrap();
+                        let mut map = compiler.ready_source_map().unwrap().lock().unwrap();
                         for mapping in source_and_mappings.mappings.unwrap() {
                             map.add_mapping(compiler, &mapping);
                         }
@@ -4364,7 +4578,7 @@ impl Compiler {
     /// an input map then still has to report a decode error when first used (in the loop's order,
     /// on the compiler thread), or the map cannot be copied.
     fn ready_source_map_for_copies(&self) -> bool {
-        let Some(source_map) = &self.source_map else {
+        let Some(source_map) = self.ready_source_map() else {
             return false;
         };
         let input_maps: Vec<Arc<crate::source_map_input::SourceMapInput>> =
@@ -4406,7 +4620,7 @@ impl Compiler {
         jobs: &[ChunkOutputJob<'_>],
         prepared: &mut [PreparedChunkOutput],
     ) {
-        let source_map = self.source_map.as_ref().unwrap();
+        let source_map = self.ready_source_map().unwrap();
         // A chunk whose printing panicked is the last one prepared.
         let count = prepared
             .iter()
@@ -4469,7 +4683,7 @@ impl Compiler {
         prepared: &mut [PreparedChunkOutput],
         verify: bool,
     ) {
-        let source_map = self.source_map.as_ref().unwrap();
+        let source_map = self.ready_source_map().unwrap();
         let count = prepared
             .iter()
             .take_while(|chunk| chunk.print_panic.is_none())
@@ -4797,7 +5011,7 @@ impl Compiler {
         min_mappings: usize,
         verify: bool,
     ) {
-        let source_map = self.source_map.as_ref().unwrap();
+        let source_map = self.ready_source_map().unwrap();
         let count = prepared
             .iter()
             .take_while(|chunk| chunk.print_panic.is_none())
@@ -4837,7 +5051,7 @@ impl Compiler {
     /// Rust-only (performance divergence): like `ready_source_map_for_copies`, without resetting
     /// the single-binary compiler source map (which already holds its `sourcesContent` entries).
     fn ready_single_binary_source_map_for_copies(&self) -> bool {
-        let Some(source_map) = &self.source_map else {
+        let Some(source_map) = self.ready_source_map() else {
             return false;
         };
         let input_maps: Vec<Arc<crate::source_map_input::SourceMapInput>> =
@@ -5073,7 +5287,7 @@ impl Compiler {
             std::panic::resume_unwind(panic);
         }
         if prepared.source_map.is_none() && self.get_options().should_gather_source_map_info() {
-            let mut map = self.source_map.as_ref().unwrap().lock().unwrap();
+            let mut map = self.ready_source_map().unwrap().lock().unwrap();
             Self::add_script_mappings(
                 &self.ast,
                 &mut map,
@@ -5936,14 +6150,14 @@ impl Compiler {
     }
     // port: Compiler#getSourceMap
     pub fn get_source_map(&self) -> Option<Arc<std::sync::Mutex<crate::source_map::SourceMap>>> {
-        self.source_map.clone()
+        self.ready_source_map().cloned()
     }
     pub fn get_input_source_maps(&self) -> InputSourceMaps {
         self.input_source_maps.lock().unwrap().clone()
     }
     // port: Compiler#resetAndIntitializeSourceMap
     pub fn reset_and_intitialize_source_map(&self) {
-        let Some(map) = &self.source_map else {
+        let Some(map) = self.ready_source_map() else {
             return;
         };
         map.lock().unwrap().reset();
@@ -5971,7 +6185,8 @@ impl Compiler {
                     })
                     .map(|input| input.get_source_file_arc())
                     .collect();
-                self.add_files_to_source_map(&files);
+                // They were read before, or their errors reported.
+                let _ = self.add_files_to_source_map(&files);
             }
         }
     }
@@ -7362,7 +7577,8 @@ impl Compiler {
                 &format!("js/{resource_name}.js"),
             );
         let source = Arc::new(SourceFile::from_code(path, original_code));
-        self.add_files_to_source_map(std::slice::from_ref(&source));
+        // Code in memory can be read.
+        let _ = self.add_files_to_source_map(std::slice::from_ref(&source));
         self.parse_code_helper(source)
     }
 }
@@ -8521,5 +8737,55 @@ mod resolve_sibling_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod source_map_additions_tests {
+    use super::*;
+    use crate::source_map_input::SourceMapInput;
+
+    /// The sources that wait for an input map after `init` with `source`.
+    fn waiting(source: Arc<SourceFile>) -> Vec<Vec<Arc<SourceFile>>> {
+        let map =
+            r#"{"version": 3, "file": "a.js", "sources": ["a.ts"], "names": [], "mappings": ""}"#;
+        let map = SourceMapInput::new(Arc::new(SourceFile::from_code("a.js.map", map)));
+        let mut options = CompilerOptions::new();
+        options.set_source_map_output_path("out.map".into());
+        options.set_source_map_include_sources_content(true);
+        options.set_apply_input_source_maps(true);
+        options.set_input_source_maps([("a.js".to_owned(), Arc::new(map))].into_iter().collect());
+        let mut compiler = Compiler::new();
+        // As in `compile`, on a machine with threads to spare.
+        compiler.defer_input_source_maps = true;
+        compiler.has_input_map_decoder.set(true).unwrap();
+        compiler.init(&[], &[source], options);
+        let additions = std::mem::take(&mut *compiler.source_map_additions.lock().unwrap());
+        additions
+            .into_iter()
+            .filter_map(|addition| match addition {
+                SourceMapAddition::Files(files) => Some(files),
+                SourceMapAddition::InputMap(_) => None,
+            })
+            .collect()
+    }
+
+    /// The compiler drops the code of a file on disk after the parse, and by the time the map is
+    /// decoded the file may be gone: Java has read it in `init`.
+    #[test]
+    fn only_code_that_needs_no_file_waits_for_an_input_map() {
+        let preloaded = Arc::new(SourceFile::from_code("a.js", "alert(1);"));
+        preloaded.get_code().unwrap();
+        let files = waiting(preloaded.clone());
+        assert!(files.len() == 1 && files[0].len() == 1);
+        assert!(Arc::ptr_eq(&files[0][0], &preloaded));
+        let path = std::env::temp_dir().join(format!("closure-rs-sma-{}.js", std::process::id()));
+        std::fs::write(&path, "alert(1);").unwrap();
+        let on_disk = Arc::new(SourceFile::from_file(path.to_str().unwrap()));
+        on_disk.get_code().unwrap();
+        assert!(on_disk.has_source_in_memory());
+        let files = waiting(on_disk);
+        std::fs::remove_file(&path).unwrap();
+        assert!(files.is_empty());
     }
 }

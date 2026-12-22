@@ -47,8 +47,9 @@
 //! `CLOSURE_RS_EXTERN_RESOLUTION=off` always resolves them; `=verify` resolves them and compares
 //! what changed with the data. The log has a second line for this step.
 //!
-//! The last section holds what the type inference of the bundled externs changes
-//! (`extern_inference`); the log has a third line for it.
+//! The next section holds what the type inference of the bundled externs changes
+//! (`extern_inference`); the log has a third line for it. The last two hold what the type checks do
+//! with them (`extern_checks`).
 //!
 //! After a change to the type system, to typed scope creation or to the bundled externs, run
 //! `CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp
@@ -56,6 +57,7 @@
 //! while the data is stale. Data made from other extern snapshots is never used (the build
 //! script's fingerprint of the snapshots).
 
+use super::extern_checks::Checks;
 use super::extern_inference::Segment;
 use super::{AbstractScopeBuilder, DeferredAction, ScopeBuilderKind, Stage, TypedScopeCreator};
 use crate::abstract_compiler::AbstractCompiler;
@@ -98,7 +100,7 @@ use std::{
 /// The prepared data (`generate` writes it; a test checks that it is current).
 static DATA: &[u8] = include_bytes!("typed_externs.bin");
 
-const MAGIC: &[u8; 8] = b"CRSTXT04";
+const MAGIC: &[u8; 8] = b"CRSTXT06";
 
 include!(concat!(env!("OUT_DIR"), "/bundled_externs_fingerprint.rs"));
 
@@ -134,6 +136,16 @@ pub(crate) struct Control {
     pub(crate) inference: Option<String>,
     /// From the restore to that inference.
     pub(super) segment: Option<Box<Segment>>,
+    /// During a capture: the keys of the diagnostics reported so far.
+    pub(crate) reported: Vec<&'static str>,
+    /// Overrides `CLOSURE_RS_EXTERN_CHECKS` (see `extern_checks`).
+    pub(crate) checks_mode: Option<Mode>,
+    /// Tests: the state after the checks of the externs, when it is to be kept.
+    pub(crate) checked_state: Option<super::extern_checks::Checked>,
+    /// The outcomes of the checks of the bundled externs, as they are logged.
+    pub(crate) checked: Vec<String>,
+    /// From that inference to `CheckAccessControls`.
+    pub(super) checks: Option<Box<Checks>>,
     /// Tests: Some(None) to keep the registry's state after the types are resolved.
     pub(crate) resolved_state: Option<Option<Vec<String>>>,
     /// Tests: Some(None) to keep the state after the type inference of the global scope.
@@ -141,7 +153,7 @@ pub(crate) struct Control {
     /// The outcome of the last segment: "restored", "verified", "captured", or why the data did
     /// not apply.
     pub(crate) outcome: Option<String>,
-    /// When the outcome is "restored": the slots of the statements `DeclaredGlobalExternsOnWindow`
+    /// When the outcome is "restored" or "captured": the slots of the statements `DeclaredGlobalExternsOnWindow`
     /// appended to the bundled externs, which are the recorded ones.
     pub(crate) appended: (u32, u32),
     /// Tests: in verify mode, compare even where `check` refuses the data, and record a
@@ -210,6 +222,8 @@ pub(super) struct Data {
     shared: &'static [u8],
     resolution: &'static [u8],
     pub(super) inference: &'static [u8],
+    pub(super) checks: &'static [u8],
+    pub(super) constants: &'static [u8],
     recorded_layout: OnceLock<RecordedLayout>,
 }
 
@@ -239,7 +253,7 @@ impl Data {
         }
         let mut rest = &bytes[16..];
         let mut sections = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..10 {
             if rest.len() < 4 {
                 return None;
             }
@@ -259,6 +273,8 @@ impl Data {
             shared: sections[5],
             resolution: sections[6],
             inference: sections[7],
+            checks: sections[8],
+            constants: sections[9],
             recorded_layout: OnceLock::new(),
         })
     }
@@ -289,8 +305,8 @@ impl Data {
         })
     }
 
-    /// The data without the last two sections, which `add_section` appends: what the resolution of
-    /// the types and what the type inference of the bundled externs change.
+    /// The data without the last four sections, which `add_section` appends: what the resolution of
+    /// the types, the type inference of the bundled externs and their checks change.
     fn assemble(
         layout: &[u8],
         pre: &[u8],
@@ -538,7 +554,7 @@ impl Layout {
     fn compute_digests(&mut self, ast: &Ast) {
         let mut digest = Digest::default();
         {
-            let mut rel = |n: NodeId| self.rel(n);
+            let mut rel = self.rel_of_neighbours();
             // Rust-only (performance divergence): the nodes of a script range whose properties
             // are still the ones they were loaded with are not digested one by one (see
             // `Ast::prop_digest_range_since_load`).
@@ -552,7 +568,7 @@ impl Layout {
         let mut digest = Digest::default();
         let mut stack = Vec::new();
         {
-            let mut rel = |n: NodeId| self.rel(n);
+            let mut rel = self.rel_of_neighbours();
             for &suffix in &self.suffixes {
                 let mut statement = suffix;
                 while let Some(st) = statement {
@@ -564,6 +580,27 @@ impl Layout {
         }
         self.prop_digest = prop_digest;
         self.suffix_digest = digest.0;
+    }
+
+    /// None when a bundled script changed since it was loaded, or one of the appended statements
+    /// that are watched (`Ast::watch_generated_statements`) since it was made. Otherwise a digest
+    /// of the others: it changes when they do.
+    pub(super) fn unwatched_statements(&self, ast: &Ast) -> Option<u64> {
+        let mut digest = Digest::default();
+        let mut stack = Vec::new();
+        let mut rel = |n: NodeId| self.rel(n);
+        for (i, &script) in self.scripts.iter().enumerate() {
+            let usage = SnapshotUse::SyntaxNamesAndJsDoc;
+            let mut statement = ast
+                .parsed_script_record_with_generated::<BundledScript>(script, usage)?
+                .rest;
+            while let Some(st) = statement {
+                digest.feed(i as u64);
+                shape_digest(ast, st, &mut rel, &mut digest, &mut stack);
+                statement = st.get_next(ast);
+            }
+        }
+        Some(digest.0)
     }
 
     pub(super) fn ranges(&self) -> &[(u32, u32)] {
@@ -607,6 +644,22 @@ impl Layout {
         match self.node_ref(n) {
             Some((segment, offset)) => ((segment as u64) << 32) | u64::from(offset),
             None => u64::MAX,
+        }
+    }
+
+    /// `rel`, faster for a node in the segment of the last one.
+    fn rel_of_neighbours(&self) -> impl FnMut(NodeId) -> u64 {
+        let (mut segment, mut start, mut len) = (0, 0, 0);
+        move |n| {
+            let i = n.arena_index() as u32;
+            if i.wrapping_sub(start) >= len {
+                let Some((found, _)) = self.node_ref(n) else {
+                    return u64::MAX;
+                };
+                segment = found;
+                (start, len) = self.segments[found];
+            }
+            ((segment as u64) << 32) | u64::from(i - start)
         }
     }
 
@@ -1816,9 +1869,11 @@ fn watch_resolution(
 
 /// Keeps what `extern_inference` needs to know of the bundled externs.
 fn keep_segment(compiler: &mut AbstractCompiler, layout: Layout, synthetic: &Synthetic) {
+    let (start, len) = layout.block();
+    compiler.typed_externs.appended = (start, start + len);
     let arena = compiler.typed_scope_arena_mut();
     let vars = arena.vars.len();
-    arena.watch.set_externs(vars);
+    arena.watch.set_externs(vars, synthetic.global);
     compiler.typed_externs.segment = Some(Box::new(Segment {
         layout,
         global: synthetic.global,
@@ -2764,8 +2819,10 @@ impl ProgramRest {
         self.nodes / 8
     }
 
+    /// With those that the externs get later: 2,069 from the inference, about 130 from the
+    /// resolution and their declarations without a type.
     fn properties(&self) -> usize {
-        self.nodes / 16
+        self.nodes / 16 + 2_300
     }
 
     fn vars(&self) -> usize {
@@ -2798,8 +2855,6 @@ fn restore(
                 .clone()
         })
     };
-    let (start, len) = layout.block();
-    compiler.typed_externs.appended = (start, start + len);
     let count = read_new_nodes(&mut r, compiler);
     layout.set_new_nodes(count);
     let layout = &*layout;
@@ -3163,8 +3218,9 @@ mod tests {
         );
     }
 
-    /// `ExternTypes::may_match_differently` passes over the type of `Window`: a check of all extern
-    /// statements never asks whether it matches a structural interface.
+    /// `ExternTypes::may_match_differently` passes over the types of `Window` and of the global
+    /// `this`: a check of all extern statements never asks whether they match a structural
+    /// interface.
     #[cfg(debug_assertions)]
     #[test]
     fn extern_types_compared_structurally() {
@@ -3188,6 +3244,8 @@ mod tests {
             let compared = compiler.get_type_registry().take_structural_comparisons();
             assert!(!compared.is_empty());
             let reg = compiler.get_type_registry();
+            let global_this = reg.get_native_type(JSTypeNative::GLOBAL_THIS);
+            assert!(compared.iter().all(|&(subtype, _)| subtype != global_this));
             names.extend(compared.iter().map(|(subtype, _)| {
                 let ctor = subtype.get_constructor(reg);
                 ctor.and_then(|ctor| ctor.get_reference_name(reg))
@@ -3850,6 +3908,202 @@ mod tests {
             if outcome == "applied" {
                 let (_, outcome, _) = inferred(user_externs, source, Mode::Verify);
                 assert_eq!(outcome.as_deref(), Some("verified"), "{what}");
+            }
+        }
+    }
+
+    /// Compiles with the checks of the bundled externs in `mode`: also their outcomes and the
+    /// state they leave.
+    fn checked(user_externs: &str, source: &str, mode: Mode) -> (Output, Vec<String>, Vec<String>) {
+        let mut all_externs = externs();
+        if !user_externs.is_empty() {
+            let file = SourceFile::from_code("lane_externs.js", user_externs);
+            all_externs.push(Arc::new(file));
+        }
+        let mut options = options();
+        for group in [
+            &crate::diagnostic_groups::ACCESS_CONTROLS,
+            &crate::diagnostic_groups::CHECK_TYPES,
+            &crate::diagnostic_groups::CONSTANT_PROPERTY,
+        ] {
+            options.set_warning_level(Arc::clone(group), crate::check_level::CheckLevel::WARNING);
+        }
+        let (output, outcome, mut compiler) = run(all_externs, source, options, |control| {
+            control.mode = Some(Mode::Restore);
+            control.resolution_mode = Some(Mode::Restore);
+            control.inference_mode = Some(Mode::Restore);
+            control.checks_mode = Some(mode);
+            control.checked_state = Some(Default::default());
+        });
+        assert_eq!(outcome.as_deref(), Some("restored"), "{source}: {output:?}");
+        let control = std::mem::take(&mut compiler.typed_externs);
+        let state = control.checked_state.unwrap().state;
+        assert!(!state.is_empty(), "{source}: no state");
+        (output, control.checked, state)
+    }
+
+    /// Taking the checks of the bundled externs from the data leaves the state (types, JSDoc, node
+    /// types, constants) and the diagnostics of the ordinary checks, whether the data applies or
+    /// not.
+    #[test]
+    fn typed_externs_checks_leave_the_ordinary_state() {
+        const BOTH: &[&str] = &["checks applied", "access controls applied"];
+        const TYPES: &[&str] = &["checks applied", "access controls not applicable: "];
+        for (user_externs, source, expected) in [
+            ("", PROGRAM, BOTH),
+            // Constant and deprecated properties of the externs, and classes with `@struct`.
+            (
+                "",
+                "var set = new Set(); alert(set['size']); set.size = 2; Math.PI = 3;
+                 window.event.keyCode = 1; document.fonts.ready = null; Infinity = 1;
+                 class Lane extends Set { constructor() { super(); this.lane = 1; } } new Lane;",
+                BOTH,
+            ),
+            // The class that this one extends has `@struct`: asking for that leaves a note in the
+            // type, which counts as a change.
+            ("", "new CustomStateSet()['size'];", TYPES),
+            // The JSDoc of the program's class is no JSDoc of the class it extends.
+            (
+                "",
+                "/** @deprecated */ class Lane extends Array {} /** @final */ Lane.x = 1;
+                 Lane.x = 2; new Lane().push(1);",
+                BOTH,
+            ),
+            (
+                "/** @type {number} */ var laneNumber; /** @type {number} */ window.laneOther;",
+                "alert(laneNumber + window.laneNumber + window.laneOther);",
+                BOTH,
+            ),
+            // User externs that a check reports for.
+            (
+                "/** @constructor */ function Lane() {} /** @private */ Lane.prototype.p;
+                 /** @const {number} */ Lane.prototype.c; /** @deprecated */ Lane.prototype.d;",
+                "var l = new Lane; l.p = 1; l.c = 1; l.c = 2; alert(l.d);",
+                BOTH,
+            ),
+            // JSDoc of the program on properties and types of the externs.
+            (
+                "/** @private */ Element.prototype.id;",
+                "alert(document.body.id);",
+                &[],
+            ),
+            (
+                "/** @deprecated */ Element.prototype.laneOld;",
+                "alert(document.body.laneOld);",
+                &[],
+            ),
+            (
+                "",
+                "/** @const */ document.title = 'a'; document.title = 'b';",
+                &[],
+            ),
+            (
+                "",
+                "/** @private */ document.laneSecret = 1; alert(document.laneSecret);",
+                &[],
+            ),
+            ("", "/** @deprecated no */ window.alert; alert(1);", &[]),
+            (
+                "",
+                "/** @final @suppress {duplicate} */ window.Element = 1; Element = 2;",
+                &[],
+            ),
+            (
+                "/** @deprecated no @suppress {duplicate} */ window.alert = function(a) {};",
+                "alert(1);",
+                &[],
+            ),
+            // The stub declarations of the externs that get JSDoc.
+            (
+                "/** @type {function(string)} */ Window.prototype.openDialog;",
+                "window.openDialog('a');",
+                &[],
+            ),
+            (
+                "",
+                "/** @private */ Window.prototype.openDialog = function() {}; window.openDialog();",
+                &[],
+            ),
+            (
+                "",
+                "Window.prototype.openDialog = 1; window.openDialog;",
+                &[],
+            ),
+            // Properties that the inference defines.
+            ("", "window.addEventListener = 1; window.onload = 2;", BOTH),
+            (
+                "",
+                "/** @suppress {duplicate} @type {number} */ window.Element = 1; alert(Element);",
+                &[],
+            ),
+            // Names and types that the externs look up.
+            (
+                "",
+                "/** @suppress {duplicate} */ var opera = {postError: 1}; alert(opera);",
+                &[],
+            ),
+            (
+                "",
+                "/** @typedef {number} */ window.laneId; alert(window.laneId);",
+                BOTH,
+            ),
+            (
+                "",
+                "Symbol.prototype = Object.create(Function.prototype);",
+                &[],
+            ),
+            // A function that the checks go over later declares nothing global.
+            (
+                "",
+                "function f() { var opera = 1; let Element = 2; return opera + Element; } alert(f());",
+                BOTH,
+            ),
+            // Visibility of whole files.
+            (
+                "",
+                "/** @fileoverview @package */ var l = {}; /** @private */ l.a = 1; alert(l.a);",
+                TYPES,
+            ),
+            (
+                "/** @fileoverview @externs @package */ /** @constructor */ function Lane() {}",
+                "new Lane();",
+                &[],
+            ),
+        ] {
+            let what = format!("{user_externs} {source}");
+            let (output, outcomes, state) = checked(user_externs, source, Mode::Restore);
+            assert!(
+                expected.is_empty() || expected.len() == outcomes.len(),
+                "{what}: {outcomes:?}"
+            );
+            for (expected, outcome) in expected.iter().zip(&outcomes) {
+                assert!(outcome.starts_with(expected), "{what}: {outcomes:?}");
+            }
+            println!("{what}: {outcomes:?}");
+            let (ordinary, none, ordinary_state) = checked(user_externs, source, Mode::Off);
+            assert_eq!(none, Vec::<String>::new());
+            assert_eq!(output, ordinary, "{what}: {outcomes:?}");
+            let differences: Vec<_> = state
+                .iter()
+                .zip(&ordinary_state)
+                .filter(|(a, b)| a != b)
+                .collect();
+            assert!(
+                differences.is_empty() && state.len() == ordinary_state.len(),
+                "{what}: {} differences, such as {:#?}",
+                differences.len(),
+                &differences[..differences.len().min(5)]
+            );
+            let applied: Vec<&str> = outcomes
+                .iter()
+                .filter_map(|outcome| outcome.strip_suffix(" applied"))
+                .collect();
+            if !applied.is_empty() {
+                let (_, verified, _) = checked(user_externs, source, Mode::Verify);
+                for pass in applied {
+                    let expected = format!("{pass} verified");
+                    assert!(verified.contains(&expected), "{what}: {verified:?}");
+                }
             }
         }
     }

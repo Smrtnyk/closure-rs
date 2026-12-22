@@ -44,13 +44,17 @@ pub struct ExternIds {
     /// Resolving them made these.
     pub resolved_types: Range<u32>,
     pub resolved_properties: Range<u32>,
+    /// The first of the synthetic externs' properties and their number.
+    pub synthetic: (u32, u32),
+    /// Inferring the externs' statements made these.
+    pub inferred_properties: Range<u32>,
 }
 
 /// The registry before the inference of the bundled externs.
 pub struct InferenceBefore {
-    types: Vec<(Fields, Before)>,
-    properties: Vec<PropertyData>,
-    names: [usize; 3],
+    pub(super) types: Vec<(Fields, Before)>,
+    pub(super) properties: Vec<PropertyData>,
+    pub(super) names: [usize; 3],
 }
 
 /// A declared property the inference of the bundled externs defines.
@@ -76,7 +80,7 @@ impl JSTypeRegistry {
         self.extern_ids.as_deref()
     }
 
-    fn extern_inference_name_counts(&self) -> [usize; 3] {
+    pub(super) fn extern_inference_name_counts(&self) -> [usize; 3] {
         [
             self.scoped_name_table.len(),
             self.properties_of_supertypes_in_unions.len(),
@@ -140,9 +144,14 @@ impl JSTypeRegistry {
         Ok(additions)
     }
 
+    /// The number of properties made so far.
+    pub fn property_count(&self) -> u32 {
+        self.properties.len() as u32
+    }
+
     /// The names of the global types declared since the bundled externs were typed; None when a
     /// name of theirs got another type.
-    pub fn type_names_after_externs(&self) -> Option<impl Iterator<Item = &JsString>> {
+    pub fn type_names_after_externs(&self) -> Option<impl Iterator<Item = &JsString> + Clone> {
         let (count, replaced) = self.extern_type_names;
         let added = self.scoped_name_table.iter().skip(count);
         (!replaced).then(|| {

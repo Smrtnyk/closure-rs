@@ -224,7 +224,9 @@ impl Denormalize {
             .get_synthetic_block_start_marker()
             .is_none();
         let par_mode = *DENORMALIZE_PARALLEL_MODE;
-        if par_mode == DenormalizeParallelMode::Off {
+        if par_mode == DenormalizeParallelMode::Off
+            || compiler.get_change_tracker_ref().change_times_are_shown()
+        {
             self.process_serial(compiler, root, inline_vars);
             return;
         }

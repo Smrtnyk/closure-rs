@@ -51,7 +51,7 @@ use crate::{
     type_inference_pass::TypeInferencePass,
     type_validator::{self, TypeValidator},
     typed_scope::TypedScope,
-    typed_scope_creator::TypedScopeCreator,
+    typed_scope_creator::{TypedScopeCreator, extern_checks},
     warnings_guard::WarningsGuard,
 };
 use closure_jstype::{
@@ -518,10 +518,13 @@ struct BundledExternCheckState {
 }
 
 impl BundledExternCheckState {
-    /// None when every statement must be checked: the program changed a type of the externs in
+    /// An error when every statement must be checked: the program changed a type of the externs in
     /// another way than by adding properties.
-    fn for_externs(compiler: &mut AbstractCompiler, externs_root: NodeId) -> Option<Self> {
-        let typed_externs_restored = compiler.typed_externs.outcome.as_deref() == Some("restored");
+    fn for_externs(compiler: &mut AbstractCompiler, externs_root: NodeId) -> Result<Self, String> {
+        let typed_externs_restored = matches!(
+            compiler.typed_externs.outcome.as_deref(),
+            Some("restored" | "captured")
+        );
         let mut ranges: Vec<(u32, u32)> = Vec::new();
         if externs_root.is_root(compiler) {
             let mut child = externs_root.get_first_child(compiler);
@@ -569,7 +572,7 @@ impl BundledExternCheckState {
         if typed_externs_restored {
             state.extern_types = Some(extern_types?);
         }
-        Some(state)
+        Ok(state)
     }
 
     #[inline]
@@ -712,6 +715,11 @@ pub struct TypeCheck {
     /// Rust-only (performance divergence): state for the unchanged bundled browser externs
     /// fast path during `check(externs_root, true)`.
     bundled_extern_state: Option<BundledExternCheckState>,
+
+    /// Rust-only (performance divergence): the bundled scripts whose recorded types were taken
+    /// (`extern_checks`) and that the traversal of the externs has not passed yet, the next one
+    /// last.
+    recorded_externs: Vec<NodeId>,
 }
 
 impl TypeCheck {
@@ -757,6 +765,7 @@ impl TypeCheck {
             unknown_prop_cache_epoch: 0,
             ctor_nominal_info: Vec::new(),
             bundled_extern_state: None,
+            recorded_externs: Vec::new(),
         }
     }
 
@@ -902,9 +911,37 @@ impl TypeCheck {
                     self.run_traversal(compiler, node, top_scope);
                 }
                 SkipExternTypeCheckMode::On => {
-                    self.bundled_extern_state =
-                        BundledExternCheckState::for_externs(compiler, node);
-                    self.run_traversal(compiler, node, top_scope);
+                    let state = BundledExternCheckState::for_externs(compiler, node);
+                    let extern_types = match &state {
+                        Ok(state) => state.extern_types.as_ref().ok_or("no recorded types"),
+                        Err(reason) => Err(reason.as_str()),
+                    };
+                    // The only thing to report in the bundled externs is a strict missing property.
+                    let applies = !self.strict_missing_props_enabled;
+                    let plan = extern_checks::begin_type_check(compiler, extern_types, applies);
+                    self.bundled_extern_state = state.ok();
+                    match plan {
+                        extern_checks::Plan::Ordinary => {
+                            self.run_traversal(compiler, node, top_scope);
+                        }
+                        extern_checks::Plan::Recorded(scripts) => {
+                            self.recorded_externs = scripts.iter().rev().copied().collect();
+                            self.run_traversal(compiler, node, top_scope);
+                            assert!(self.recorded_externs.is_empty());
+                            self.bundled_extern_state = None;
+                            extern_checks::infer_jsdoc(compiler);
+                            self.infer_js_doc_info
+                                .as_mut()
+                                .unwrap()
+                                .process_other_externs(compiler, node, &scripts);
+                            return;
+                        }
+                        extern_checks::Plan::Watched(watched) => {
+                            self.bundled_extern_state = None;
+                            self.check_externs_watched(compiler, node, top_scope, watched);
+                            return;
+                        }
+                    }
                     self.bundled_extern_state = None;
                 }
                 SkipExternTypeCheckMode::Verify => {
@@ -974,6 +1011,44 @@ impl TypeCheck {
         self.scope_creator = scope_creator;
     }
 
+    /// Rust-only: checks all externs as Java does while `extern_checks` watches the effects.
+    fn check_externs_watched(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        externs_root: NodeId,
+        top_scope: TypedScope,
+        watched: Box<extern_checks::Watched>,
+    ) {
+        if watched.is_capture() {
+            // The data holds for all options that do not enable this one.
+            self.strict_missing_props_enabled = false;
+            self.possible_missing_props_enabled = true;
+            self.inexistent_props_enabled = true;
+            self.report_missing_properties = true;
+            self.report_unknown_types = true;
+        }
+        let mismatches = self.validator.get_mismatches().len();
+        self.run_traversal(compiler, externs_root, top_scope);
+        for mismatch in self.validator.get_mismatches().iter().skip(mismatches) {
+            // Those of the externs of the user are not in the data.
+            assert!(!watched.is_bundled(mismatch.location()));
+        }
+        let docs = watched.typed(compiler);
+        let last = watched.last_script();
+        let mut watched = Some(watched);
+        let mut script = externs_root.get_first_child(compiler);
+        while let Some(s) = script {
+            script = s.get_next(compiler);
+            let infer_js_doc_info = self.infer_js_doc_info.as_mut().unwrap();
+            infer_js_doc_info.process_as_java(compiler, s);
+            if s == last
+                && let Some(watched) = watched.take()
+            {
+                watched.documented(compiler, &docs);
+            }
+        }
+    }
+
     /// Rust-only (`CLOSURE_RS_SKIP_EXTERN_TYPECHECK=verify`): runs both the fast bundled-extern
     /// path and the full reference traversal, asserting identical diagnostics, type mismatches,
     /// and per-node `JSType`s across `externs_root`.
@@ -1002,7 +1077,8 @@ impl TypeCheck {
         compiler.set_error_manager(Box::new(BlackHoleErrorManager::new()));
         let fast_validator = Arc::new(TypeValidator::new(compiler));
         self.validator = Arc::clone(&fast_validator);
-        self.bundled_extern_state = BundledExternCheckState::for_externs(compiler, externs_root);
+        self.bundled_extern_state =
+            BundledExternCheckState::for_externs(compiler, externs_root).ok();
         self.run_traversal(compiler, externs_root, top_scope);
         self.bundled_extern_state = None;
 
@@ -1094,6 +1170,10 @@ impl TypeCheck {
         }
 
         if n.is_script(t) {
+            if self.recorded_externs.last() == Some(&n) {
+                self.recorded_externs.pop();
+                return false;
+            }
             if NodeUtil::is_from_type_summary(t, n) {
                 // Errors in type summary files are suppressed, so no use traversing them.
                 return false;

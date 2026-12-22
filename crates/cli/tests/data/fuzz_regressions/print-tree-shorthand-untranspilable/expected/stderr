@@ -1,0 +1,5 @@
+c.js:2:26: ERROR - [JSC_UNTRANSPILABLE] Cannot convert feature "RegExp flag 's'" to targeted output language. Feature requires at minimum ECMASCRIPT_2018. Consider targeting a more modern output.
+  2| window.sink(first, third, /a/s);
+                               ^^^^
+
+1 error(s), 0 warning(s)

@@ -1,0 +1,57 @@
+f0.js:2:0: WARNING - [JSC_USELESS_CODE] Suspicious code. This code lacks side-effects. Is there a bug?
+  2| Math.sin(1);
+     ^^^^^^^^^^^
+
+f0.js:3:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'isNaN' is not being used.
+  3| isNaN(1);
+     ^^^^^^^^
+
+f0.js:4:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'Array.prototype.slice' is not being used.
+  4| Array.prototype.slice();
+     ^^^^^^^^^^^^^^^^^^^^^^^
+
+f0.js:5:0: WARNING - [JSC_USELESS_CODE] Suspicious code. This code lacks side-effects. Is there a bug?
+  5| Array(3);
+     ^^^^^^^^
+
+f0.js:6:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'String.fromCharCode' is not being used.
+  6| String.fromCharCode(65);
+     ^^^^^^^^^^^^^^^^^^^^^^^
+
+f0.js:7:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'Object.keys' is not being used.
+  7| Object.keys({});
+     ^^^^^^^^^^^^^^^
+
+f0.js:8:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'parseInt' is not being used.
+  8| parseInt('1', 10);
+     ^^^^^^^^^^^^^^^^^
+
+f0.js:16:33: WARNING - [JSC_USELESS_CODE] Suspicious code. This code lacks side-effects. Is there a bug?
+  16| function shadowed(Math, isNaN) { Math.sin(2); isNaN(2); String(2); }
+                                       ^^^^^^^^^^^
+
+f0.js:16:56: WARNING - [JSC_USELESS_CODE] Suspicious code. This code lacks side-effects. Is there a bug?
+  16| function shadowed(Math, isNaN) { Math.sin(2); isNaN(2); String(2); }
+                                                              ^^^^^^^^^
+
+f1.js:1:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'own.assigned' is not being used.
+  1| own.assigned();
+     ^^^^^^^^^^^^^^
+
+f1.js:2:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'own.onFunction' is not being used.
+  2| own.onFunction();
+     ^^^^^^^^^^^^^^^^
+
+f1.js:4:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'own.named' is not being used.
+  4| own.named();
+     ^^^^^^^^^^^
+
+f1.js:6:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'declared' is not being used.
+  6| declared();
+     ^^^^^^^^^^
+
+f1.js:7:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the extern function call 'variable' is not being used.
+  7| variable();
+     ^^^^^^^^^^
+
+0 error(s), 14 warning(s)

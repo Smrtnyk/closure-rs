@@ -121,6 +121,155 @@ pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_WRITER2: &str = "com.google.javasc
 /// `AbstractCommandLineRunner.filenameToOutputStream` calling `java.io.FileOutputStream.<init>`.
 pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.filenameToOutputStream(AbstractCommandLineRunner.java:1933)";
 
+/// `AbstractCommandLineRunner.processResults` calling `createDefaultOutput` (call 1 of 3).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_AST: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1539)";
+
+/// `AbstractCommandLineRunner.processResults` calling `createDefaultOutput` (call 2 of 3).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_TREE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1553)";
+
+/// `AbstractCommandLineRunner.processResults` calling `createDefaultOutput` (call 3 of 3).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_PRINT_TREE_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1566)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputSourceMap`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_SOURCE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1588)";
+
+/// `AbstractCommandLineRunner.outputSourceMap` calling `fileNameToOutputWriter2`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_SOURCE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputSourceMap(AbstractCommandLineRunner.java:1972)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputChunkBinaryAndSourceMaps`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNKS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1591)";
+
+/// `AbstractCommandLineRunner.outputChunkBinaryAndSourceMaps` calling `fileNameToOutputWriter2`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNKS_SOURCE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputChunkBinaryAndSourceMaps(AbstractCommandLineRunner.java:1736)";
+
+/// `AbstractCommandLineRunner.outputChunkBinaryAndSourceMaps` calling `fileNameToLegacyOutputWriter`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNKS_CODE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputChunkBinaryAndSourceMaps(AbstractCommandLineRunner.java:1741)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputManifest` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_MANIFEST_ONLY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1575)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputManifest` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_MANIFEST: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1612)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputBundle` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_BUNDLE_ONLY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1576)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputBundle` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_BUNDLE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1613)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputChunkGraphJson` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNK_GRAPH_ONLY: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1577)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputChunkGraphJson` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_CHUNK_GRAPH: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1580)";
+
+/// `AbstractCommandLineRunner.outputManifest` calling `outputManifestOrBundle`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_MANIFEST: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputManifest(AbstractCommandLineRunner.java:2164)";
+
+/// `AbstractCommandLineRunner.outputBundle` calling `outputManifestOrBundle`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_BUNDLE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputBundle(AbstractCommandLineRunner.java:2168)";
+
+/// `AbstractCommandLineRunner.outputManifestOrBundle` calling `fileNameToOutputWriter2` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_MANIFEST_OR_BUNDLE_OF_CHUNK: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputManifestOrBundle(AbstractCommandLineRunner.java:2190)";
+
+/// `AbstractCommandLineRunner.outputManifestOrBundle` calling `fileNameToOutputWriter2` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_MANIFEST_OR_BUNDLE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputManifestOrBundle(AbstractCommandLineRunner.java:2200)";
+
+/// `AbstractCommandLineRunner.outputChunkGraphJson` calling `fileNameToOutputWriter2`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_CHUNK_GRAPH: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputChunkGraphJson(AbstractCommandLineRunner.java:2222)";
+
+/// `AbstractCommandLineRunner.processResults` calling `outputNameMaps`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_PROCESS_RESULTS_NAME_MAPS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.processResults(AbstractCommandLineRunner.java:1606)";
+
+/// `AbstractCommandLineRunner.outputNameMaps` calling `VariableMap.save` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_VARIABLE_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputNameMaps(AbstractCommandLineRunner.java:2077)";
+
+/// `AbstractCommandLineRunner.outputNameMaps` calling `VariableMap.save` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_PROPERTY_MAP: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.outputNameMaps(AbstractCommandLineRunner.java:2081)";
+
+/// `VariableMap.save` calling `com.google.common.io.Files.write`.
+pub const VARIABLE_MAP_SAVE_WRITE: &str =
+    "com.google.javascript.jscomp.VariableMap.save(VariableMap.java:80)";
+
+/// `AbstractCommandLineRunner.doRun` calling `Compiler.init`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_INIT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1306)";
+
+/// `Compiler.init` calling `JSChunk.add`.
+pub const COMPILER_INIT_ADD_INPUT: &str =
+    "com.google.javascript.jscomp.Compiler.init(Compiler.java:765)";
+
+/// `AbstractCommandLineRunner.createJsChunks` calling `JSChunk.add`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_JS_CHUNKS_ADD_INPUT: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createJsChunks(AbstractCommandLineRunner.java:941)";
+
+/// `AbstractCommandLineRunner.doRun` calling `createJsChunks`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_JS_CHUNKS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1291)";
+
+/// `JSChunk.add` calling `Preconditions.checkState`.
+pub const JS_CHUNK_ADD: &str = "com.google.javascript.jscomp.JSChunk.add(JSChunk.java:153)";
+
+/// `Compiler.init` calling `addFilesToSourceMap`.
+pub const COMPILER_INIT_ADD_FILES: &str =
+    "com.google.javascript.jscomp.Compiler.init(Compiler.java:771)";
+
+/// `Compiler.addFilesToSourceMap` calling `java.lang.RuntimeException.<init>`.
+pub const COMPILER_ADD_FILES_ERROR: &str =
+    "com.google.javascript.jscomp.Compiler.addFilesToSourceMap(Compiler.java:4245)";
+
+/// `Compiler.addFilesToSourceMap` calling `SourceFile.getCode`.
+pub const COMPILER_ADD_FILES_GET_CODE: &str =
+    "com.google.javascript.jscomp.Compiler.addFilesToSourceMap(Compiler.java:4243)";
+
+/// `SourceFile.getCode` calling `loadUncachedCode`.
+pub const SOURCE_FILE_GET_CODE: &str =
+    "com.google.javascript.jscomp.SourceFile.getCode(SourceFile.java:222)";
+
+/// `SourceFile$CodeLoader$OnDisk.loadUncachedCode` calling `java.nio.file.Files.readString`.
+pub const SOURCE_FILE_READ_STRING: &str = "com.google.javascript.jscomp.SourceFile$CodeLoader$OnDisk.loadUncachedCode(SourceFile.java:1002)";
+
+/// `SourceFile$CodeLoader$OnDisk.loadUncachedCode` calling `java.io.IOException.<init>`.
+pub const SOURCE_FILE_DECODE_ERROR: &str = "com.google.javascript.jscomp.SourceFile$CodeLoader$OnDisk.loadUncachedCode(SourceFile.java:1004)";
+
+/// `SourceFile.fromZipFile` calling `java.io.FileInputStream.<init>`.
+pub const SOURCE_FILE_FROM_ZIP_FILE: &str =
+    "com.google.javascript.jscomp.SourceFile.fromZipFile(SourceFile.java:514)";
+
+/// `AbstractCommandLineRunner.createInputs` calling `SourceFile.fromZipFile`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_FROM_ZIP_FILE: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createInputs(AbstractCommandLineRunner.java:635)";
+
+/// `AbstractCommandLineRunner.createInputs` calling `createInputs`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createInputs(AbstractCommandLineRunner.java:583)";
+
+/// `AbstractCommandLineRunner.createInputs` calling `createInputs`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_INPUTS_WITH_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createInputs(AbstractCommandLineRunner.java:599)";
+
+/// `AbstractCommandLineRunner.createSourceInputs` calling `createInputs` (call 1 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS_WITH_JSON: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createSourceInputs(AbstractCommandLineRunner.java:828)";
+
+/// `AbstractCommandLineRunner.createSourceInputs` calling `createInputs` (call 2 of 2).
+pub const ABSTRACT_COMMAND_LINE_RUNNER_CREATE_SOURCE_INPUTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.createSourceInputs(AbstractCommandLineRunner.java:830)";
+
+/// `AbstractCommandLineRunner.doRun` calling `createSourceInputs`.
+pub const ABSTRACT_COMMAND_LINE_RUNNER_DO_RUN_CREATE_SOURCE_INPUTS: &str = "com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1275)";
+
+/// `SourceFile$CodeLoader$AtZip.loadUncachedCode` calling `openUncachedReader`.
+pub const SOURCE_FILE_ZIP_READ: &str = "com.google.javascript.jscomp.SourceFile$CodeLoader$AtZip.loadUncachedCode(SourceFile.java:1047)";
+
+/// `SourceFile$CodeLoader$AtZip.openUncachedReader` calling `JSCompZipFileCache.getEntryStream`.
+pub const SOURCE_FILE_ZIP_OPEN: &str = "com.google.javascript.jscomp.SourceFile$CodeLoader$AtZip.openUncachedReader(SourceFile.java:1053)";
+
+/// `JSCompZipFileCache.getEntryStream` calling `getEntryStream`.
+pub const ZIP_FILE_CACHE_GET_ENTRY_STREAM: &str =
+    "com.google.javascript.jscomp.JSCompZipFileCache.getEntryStream(JSCompZipFileCache.java:49)";
+
+/// `JSCompZipFileCache$CachedZipFile.getEntryStream` calling `refreshIfNeeded`.
+pub const CACHED_ZIP_FILE_GET_ENTRY_STREAM: &str = "com.google.javascript.jscomp.JSCompZipFileCache$CachedZipFile.getEntryStream(JSCompZipFileCache.java:84)";
+
+/// `JSCompZipFileCache$CachedZipFile.refreshIfNeeded` calling `getLastModifiedTime`.
+pub const CACHED_ZIP_FILE_LAST_MODIFIED: &str = "com.google.javascript.jscomp.JSCompZipFileCache$CachedZipFile.refreshIfNeeded(JSCompZipFileCache.java:90)";
+
+/// `JSCompZipFileCache$CachedZipFile.refreshIfNeeded` calling `ZipFile.<init>`.
+pub const CACHED_ZIP_FILE_OPEN: &str = "com.google.javascript.jscomp.JSCompZipFileCache$CachedZipFile.refreshIfNeeded(JSCompZipFileCache.java:103)";
+
 /// `VariableMap.load` calling `com.google.common.io.Files.toByteArray`.
 pub const VARIABLE_MAP_LOAD_READ: &str =
     "com.google.javascript.jscomp.VariableMap.load(VariableMap.java:86)";

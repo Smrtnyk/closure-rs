@@ -5960,9 +5960,13 @@ impl InferenceTransfer<'_> {
                     if reg.has_closure_namespaces() || reg.has_this_qualified_type_root() {
                         true
                     } else {
+                        // The type of the slot `this`, as the lookup reads it: the slot keeps the type
+                        // it was made with, also when a class in a computed key got a new type since
+                        // (scope creation defines such a class twice).
                         let this_type = scope
                             .get_declaration_scope_linked()
-                            .get_type_of_this(compiler);
+                            .get_var(compiler, "this")
+                            .and_then(|var| var.get_type(compiler));
                         this_type.is_some_and(|t| {
                             let (reg, ast) = compiler.get_type_registry_and_ast();
                             // For 1-level `this.prop`, if `this_type` matches `obj_type` and

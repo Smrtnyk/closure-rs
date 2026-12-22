@@ -1,0 +1,33 @@
+a.js:6:0: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the 'getelem' operator is not being used.
+  6| new CustomStateSet()['size'];
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:6:0: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  6| new CustomStateSet()['size'];
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:6:21: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  6| new CustomStateSet()['size'];
+                          ^^^^^^
+
+b.js:1:23: WARNING - [JSC_DUP_VAR_DECLARATION] variable document.title redefined, original definition at a.js:2
+  1| /** @const */ document.title = 'c';
+                            ^^^^^
+
+b.js:2:15: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2| alert(document.laneSecret);
+                    ^^^^^^^^^^
+
+b.js:3:36: WARNING - [JSC_TYPE_MISMATCH] assignment to property Element of Window
+found   : number
+required: (typeof Element)
+  3| /** @final @suppress {duplicate} */ window.Element = 1;
+                                         ^^^^^^^^^^^^^^^^^^
+
+b.js:4:0: WARNING - [JSC_TYPE_MISMATCH] assignment
+found   : number
+required: (typeof Element)
+  4| Element = 2;
+     ^^^^^^^^^^^
+
+0 error(s), 7 warning(s), 90.5% typed

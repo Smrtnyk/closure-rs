@@ -1,0 +1,23 @@
+java.lang.RuntimeException: Cannot read code of a source map's source file.
+	at com.google.javascript.jscomp.Compiler.addFilesToSourceMap(Compiler.java:4245)
+	at com.google.javascript.jscomp.Compiler.init(Compiler.java:771)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.doRun(AbstractCommandLineRunner.java:1306)
+	at com.google.javascript.jscomp.AbstractCommandLineRunner.run(AbstractCommandLineRunner.java:541)
+	at com.google.javascript.jscomp.CommandLineRunner.main(CommandLineRunner.java:2241)
+Caused by: java.util.zip.ZipException: zip END header not found
+	at java.base/java.util.zip.ZipFile$Source.findEND(ZipFile.java:1649)
+	at java.base/java.util.zip.ZipFile$Source.initCEN(ZipFile.java:1657)
+	at java.base/java.util.zip.ZipFile$Source.<init>(ZipFile.java:1495)
+	at java.base/java.util.zip.ZipFile$Source.get(ZipFile.java:1458)
+	at java.base/java.util.zip.ZipFile$CleanableResource.<init>(ZipFile.java:724)
+	at java.base/java.util.zip.ZipFile.<init>(ZipFile.java:251)
+	at java.base/java.util.zip.ZipFile.<init>(ZipFile.java:180)
+	at java.base/java.util.zip.ZipFile.<init>(ZipFile.java:194)
+	at com.google.javascript.jscomp.JSCompZipFileCache$CachedZipFile.refreshIfNeeded(JSCompZipFileCache.java:103)
+	at com.google.javascript.jscomp.JSCompZipFileCache$CachedZipFile.getEntryStream(JSCompZipFileCache.java:84)
+	at com.google.javascript.jscomp.JSCompZipFileCache.getEntryStream(JSCompZipFileCache.java:49)
+	at com.google.javascript.jscomp.SourceFile$CodeLoader$AtZip.openUncachedReader(SourceFile.java:1053)
+	at com.google.javascript.jscomp.SourceFile$CodeLoader$AtZip.loadUncachedCode(SourceFile.java:1047)
+	at com.google.javascript.jscomp.SourceFile.getCode(SourceFile.java:222)
+	at com.google.javascript.jscomp.Compiler.addFilesToSourceMap(Compiler.java:4243)
+	... 4 more

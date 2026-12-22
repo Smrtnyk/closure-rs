@@ -2223,14 +2223,14 @@ impl<'a> JsDocInfoParser<'a> {
         } else {
             self.stream.get_interned_string()
         };
-        if ends_with_dot {
-            while self.match_token(JsDocToken::EOL) && type_name.ends_with(".") {
-                self.skip_eols();
-                if self.match_token(JsDocToken::STRING) {
-                    self.next();
-                    end_offset = self.stream.get_cursor();
-                    type_name = type_name.concat(&self.stream.get_string());
-                }
+        // The test for EOL comes first, as in Java: it reads the token after the name, whose
+        // position the caller's warnings report.
+        while self.match_token(JsDocToken::EOL) && type_name.ends_with(".") {
+            self.skip_eols();
+            if self.match_token(JsDocToken::STRING) {
+                self.next();
+                end_offset = self.stream.get_cursor();
+                type_name = type_name.concat(&self.stream.get_string());
             }
         }
         let n = self.new_string_node(ast, type_name);

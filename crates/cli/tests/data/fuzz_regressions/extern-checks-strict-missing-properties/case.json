@@ -1,0 +1,13 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--checks_only",
+  "--js=a.js",
+  "--jscomp_warning=strictMissingProperties",
+  "--jscomp_error=accessControls"
+ ],
+ "origin": "recorded checks of the bundled externs (typed_externs.bin): a strict missing property in the bundled externs is reported where it is enabled",
+ "exit_code": 0,
+ "outputs": []
+}

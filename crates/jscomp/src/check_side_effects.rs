@@ -82,6 +82,9 @@ pub struct CheckSideEffects {
     problem_nodes: Vec<NodeId>,
     // Java Set<String> may hold the null returned by NodeUtil.getName.
     no_side_effect_externs: IndexSet<Option<JsString>>,
+    /// Rust-only (performance divergence): more of `no_side_effect_externs`, from the bundled
+    /// externs; `is_no_side_effect_extern` adds them to the set when it is first asked.
+    no_side_effect_bundled_externs: Vec<&'static [&'static str]>,
     protect_side_effect_free_code: bool,
     /// Whether the synthetic extern for JSCOMPILER_PRESERVE has been injected
     preserve_function_injected: bool,
@@ -136,6 +139,7 @@ impl CheckSideEffects {
             report,
             problem_nodes: Vec::new(),
             no_side_effect_externs: IndexSet::<_>::default(),
+            no_side_effect_bundled_externs: Vec::new(),
             protect_side_effect_free_code,
             preserve_function_injected: false,
             saw_protector_name: false,
@@ -234,6 +238,7 @@ impl CheckSideEffects {
             report,
             problem_nodes: Vec::new(),
             no_side_effect_externs: IndexSet::<_>::default(),
+            no_side_effect_bundled_externs: Vec::new(),
             protect_side_effect_free_code,
             preserve_function_injected: false,
             saw_protector_name,
@@ -261,8 +266,7 @@ impl CheckSideEffects {
                     qname,
                     defined_in_src,
                 } => {
-                    if self.no_side_effect_externs.contains(&Some(qname.clone())) && !defined_in_src
-                    {
+                    if !defined_in_src && self.is_no_side_effect_extern(&qname) {
                         self.problem_nodes.push(n);
                         if self.report {
                             let msg = format!(
@@ -291,6 +295,14 @@ impl CheckSideEffects {
             Some(errors) => errors.push(error),
             None => compiler.report(error),
         }
+    }
+
+    fn is_no_side_effect_extern(&mut self, qname: &JsString) -> bool {
+        for names in std::mem::take(&mut self.no_side_effect_bundled_externs) {
+            self.no_side_effect_externs
+                .extend(names.iter().map(|&name| Some(JsString::from(name))));
+        }
+        self.no_side_effect_externs.contains(&Some(qname.clone()))
     }
 
     /// The traversal of the externs `process` makes before that of the code.
@@ -517,8 +529,8 @@ impl Callback for CheckSideEffects {
                         });
                     }
                 } else if let Some(qname) = qname
-                    && self.no_side_effect_externs.contains(&Some(qname.clone()))
                     && !is_defined_in_src
+                    && self.is_no_side_effect_extern(&qname)
                 {
                     self.problem_nodes.push(n);
                     if self.report {
@@ -767,6 +779,12 @@ impl Callback for StripProtection {
     }
 }
 
+/// Rust-only (performance divergence): `CLOSURE_RS_NO_SIDE_EFFECT_NAMES=off` visits the functions
+/// without side effects in the bundled externs instead of taking their names from the build.
+static NO_SIDE_EFFECT_NAMES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("CLOSURE_RS_NO_SIDE_EFFECT_NAMES").as_deref() != Ok("off")
+});
+
 /// Get fully qualified function names which are marked with @nosideeffects
 ///
 /// TODO(ChadKillingsworth) Add support for object literals
@@ -804,7 +822,16 @@ impl Callback for GetNoSideEffectExterns<'_> {
         // `window.X = Y.Z;` hold no function, and name JSCOMPILER_PRESERVE only if the script does.)
         let mut statement = script.get_first_child(t);
         let mut index = 0;
-        for &target in record.data.side_effect_statements {
+        // The build looked up the names of nearly all of these functions.
+        let targets = if *NO_SIDE_EFFECT_NAMES {
+            self.0
+                .no_side_effect_bundled_externs
+                .push(record.data.no_side_effect_functions);
+            record.data.other_side_effect_statements
+        } else {
+            record.data.side_effect_statements
+        };
+        for &target in targets {
             while index < target {
                 statement = statement.unwrap().get_next(t);
                 index += 1;
@@ -843,44 +870,71 @@ mod tests {
     use closure_rhino::static_source_file::StaticSourceFile;
     use std::sync::Arc;
 
+    /// The names collected from `file` with statements appended to it, and whether it is unchanged
+    /// since the build otherwise.
+    fn collect(file: SourceFile) -> (IndexSet<Option<JsString>>, bool, usize) {
+        let name = file.get_name().to_owned();
+        let mut compiler = Compiler::new();
+        let mut options = CompilerOptions::new();
+        options.set_language_in(LanguageMode::ECMASCRIPT_NEXT);
+        compiler.init(&[Arc::new(file)], &[], options);
+        compiler.parse_inputs();
+        let script = compiler.get_script_node(&name).unwrap();
+        let extra = compiler.parse_synthetic_code(
+            "appended",
+            "var JSCOMPILER_PRESERVE; /** @nosideeffects */ function appended() {}",
+        );
+        while let Some(stmt) = extra.get_first_child(&compiler) {
+            stmt.detach(&mut compiler);
+            script.add_child_to_back(&mut compiler, stmt);
+        }
+        let bundled = compiler
+            .parsed_script_record::<BundledScript>(script, SnapshotUse::SyntaxNamesAndJsDoc)
+            .is_some();
+        let mut check = CheckSideEffects::new(true, false);
+        let externs = compiler.get_externs_root().unwrap();
+        check.collect_no_side_effect_externs(&mut compiler, externs);
+        let from_build = check
+            .no_side_effect_bundled_externs
+            .iter()
+            .map(|names| names.len())
+            .sum();
+        // A script without the tag is not visited at all.
+        let visited = check.preserve_function_injected;
+        assert_eq!(
+            check.is_no_side_effect_extern(&"appended".into()),
+            visited,
+            "{name}"
+        );
+        (check.no_side_effect_externs, bundled, from_build)
+    }
+
     #[test]
     fn bundled_annotations_and_live_suffix_match_a_fresh_parse() {
-        fn collect(file: SourceFile, bundled: bool) -> Vec<Option<JsString>> {
+        let mut from_build = 0;
+        let mut others = 0;
+        for file in SourceFile::bundled_externs(Environment::BROWSER) {
             let name = file.get_name().to_owned();
-            let mut compiler = Compiler::new();
-            let mut options = CompilerOptions::new();
-            options.set_language_in(LanguageMode::ECMASCRIPT_NEXT);
-            compiler.init(&[Arc::new(file)], &[], options);
-            compiler.parse_inputs();
-            let script = compiler.get_script_node(&name).unwrap();
-            let extra = compiler.parse_synthetic_code(
-                "appended",
-                "var JSCOMPILER_PRESERVE; /** @nosideeffects */ function appended() {}",
-            );
-            while let Some(stmt) = extra.get_first_child(&compiler) {
-                stmt.detach(&mut compiler);
-                script.add_child_to_back(&mut compiler, stmt);
+            let Some(summary) = file.bundled_script_summary() else {
+                continue;
+            };
+            if summary.side_effect_statements.is_empty() {
+                assert!(summary.no_side_effect_functions.is_empty(), "{name}");
+                continue;
             }
-            let record = compiler
-                .parsed_script_record::<BundledScript>(script, SnapshotUse::SyntaxNamesAndJsDoc);
-            assert_eq!(record.is_some(), bundled);
-            let mut check = CheckSideEffects::new(true, false);
-            let externs = compiler.get_externs_root().unwrap();
-            check.collect_no_side_effect_externs(&mut compiler, externs);
-            assert!(check.preserve_function_injected);
-            assert!(check.no_side_effect_externs.len() > 1);
-            assert!(
-                check
-                    .no_side_effect_externs
-                    .contains(&Some("appended".into()))
-            );
-            check.no_side_effect_externs.into_iter().collect()
+            others += summary.other_side_effect_statements.len();
+            let fresh = SourceFile::from_code(&name, file.get_code().unwrap());
+            let file = SourceFile::bundled_externs(Environment::BROWSER)
+                .into_iter()
+                .find(|f| f.get_name() == name)
+                .unwrap();
+            let (names, bundled, count) = collect(file);
+            let (expected, fresh_is_bundled, none) = collect(fresh);
+            assert!(bundled && !fresh_is_bundled && none == 0, "{name}");
+            assert_eq!(names, expected, "{name}");
+            from_build += count;
         }
-        let file = SourceFile::bundled_externs(Environment::BROWSER)
-            .into_iter()
-            .find(|f| f.get_name().ends_with("/es3.js"))
-            .unwrap();
-        let fresh = SourceFile::from_code(file.get_name(), file.get_code().unwrap());
-        assert_eq!(collect(file, true), collect(fresh, false));
+        assert!(from_build > 500, "{from_build}");
+        assert!(others < 100, "{others}");
     }
 }

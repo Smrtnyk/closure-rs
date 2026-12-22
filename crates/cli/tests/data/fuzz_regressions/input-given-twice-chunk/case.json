@@ -1,0 +1,17 @@
+{
+ "argv": [
+  "--chunk",
+  "a:2",
+  "--chunk",
+  "b:1:a",
+  "--js",
+  "a.js",
+  "--js",
+  "a.js",
+  "--js",
+  "b.js"
+ ],
+ "origin": "reviewed by hand against Java: JSChunk.add throws an IllegalStateException",
+ "exit_code": 254,
+ "outputs": []
+}
