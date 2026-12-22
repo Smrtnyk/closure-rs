@@ -3698,13 +3698,56 @@ impl NodeId {
             .chunks(4096)
             .any(|masks| masks.iter().fold(0, |all, mask| all | mask) & bit != 0)
     }
+
+    /// The properties `validate_properties` checks.
+    const VALIDATED_MASK: u64 = (1u64 << Prop::IS_PARENTHESIZED as u8)
+        | (1u64 << Prop::ARROW_FN as u8)
+        | (1u64 << Prop::ASYNC_FN as u8)
+        | (1u64 << Prop::SYNTHETIC as u8)
+        | (1u64 << Prop::COLOR_FROM_CAST as u8)
+        | (1u64 << Prop::START_OF_OPT_CHAIN as u8)
+        | (1u64 << Prop::CONSTANT_VAR_FLAGS as u8)
+        | (1u64 << Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION as u8)
+        | (1u64 << Prop::CLOSURE_UNAWARE_SHADOW as u8)
+        | (1u64 << Prop::SCRIPT_JSDOC_TAGS as u8);
+
+    /// Rust-only (performance divergence): whether this is one of the most frequent expressions, a
+    /// name, property access, string, `this`, `true`, `false` or `null`, that AstValidator finds
+    /// nothing wrong with, apart from the object of the property access: it has the children and
+    /// the string that it must have, and no property that has to be validated (the flags of a
+    /// constant are valid at a name).
+    #[inline]
+    pub fn is_plainly_valid(self, ast: &Ast) -> bool {
+        const CONSTANT: u64 = 1u64 << Prop::CONSTANT_VAR_FLAGS as u8;
+        let index = self.arena_index();
+        let link = &ast.links[index];
+        let string = ast.strings[index];
+        let (valid, valid_props) = match link.token {
+            Token::NAME => (
+                link.first.is_none() && string.is_some_and(|s| !s.is_empty()),
+                CONSTANT,
+            ),
+            Token::GETPROP => (
+                string.is_some_and(|s| !s.is_empty())
+                    && link
+                        .first
+                        .is_some_and(|object| ast[L(object)].next.is_none()),
+                0,
+            ),
+            Token::STRINGLIT => (link.first.is_none() && string.is_some(), 0),
+            Token::THIS | Token::TRUE | Token::FALSE | Token::NULL => (link.first.is_none(), 0),
+            _ => (false, 0),
+        };
+        valid && ast.prop_masks[index] & PROP_BITS_MASK & Self::VALIDATED_MASK & !valid_props == 0
+    }
+
     // port: Node#validateProperties
     #[inline]
     pub fn validate_properties(self, ast: &Ast, consumer: impl FnMut(String)) {
         let present = ast.prop_masks[self.arena_index()] & PROP_BITS_MASK;
         // Rust-only (performance divergence): inline only the common empty
         // check. A ROOT must still reject any property, including unvalidated ones.
-        let bits = present & VALIDATED_MASK;
+        let bits = present & Self::VALIDATED_MASK;
         if bits != 0 || (present != 0 && self.is_root(ast)) {
             self.validate_property_bits(ast, bits, consumer);
         }

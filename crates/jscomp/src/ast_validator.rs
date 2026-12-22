@@ -790,7 +790,24 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
     }
 
     // port: AstValidator#validateExpression
-    fn validate_expression(&mut self, compiler: &mut C, n: NodeId) {
+    fn validate_expression(&mut self, compiler: &mut C, mut n: NodeId) {
+        // Rust-only (performance divergence): Java makes the calls below for every node. More than
+        // half of all expressions are names and property accesses with nothing to report.
+        if self.type_validation_mode == TypeInfoValidation::NONE
+            && !self.should_validate_required_inlinings
+        {
+            while n.is_plainly_valid(compiler) {
+                // Of these only GETPROP has a child.
+                let Some(object) = n.get_first_child(compiler) else {
+                    return;
+                };
+                if object.is_super(compiler) {
+                    self.validate_super(compiler, object);
+                    return;
+                }
+                n = object;
+            }
+        }
         self.validate_type_information(compiler, n);
         self.validate_required_inlinings(compiler, n);
 
@@ -1687,6 +1704,12 @@ impl<C: ValidatorTarget + ?Sized> ValidatorRunner<'_, C> {
 
     // port: AstValidator#validateName
     fn validate_name(&mut self, compiler: &mut C, n: NodeId) {
+        if self.type_validation_mode == TypeInfoValidation::NONE
+            && n.is_name(compiler)
+            && n.is_plainly_valid(compiler)
+        {
+            return;
+        }
         self.validate_node_type(compiler, Token::NAME, n);
         self.validate_non_empty_string(compiler, n);
         self.validate_properties(compiler, n);

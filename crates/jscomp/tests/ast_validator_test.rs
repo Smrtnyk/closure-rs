@@ -957,3 +957,75 @@ fn test_type_script_declarations() {
     t.set_test_source_location_for_tree(ambient_namespace);
     t.expect_valid(ambient_namespace, Check::STATEMENT);
 }
+
+/// Rust-only: the quick check of names, property accesses and other frequent expressions (which
+/// `shouldValidateRequiredInlinings` turns off) lets nothing pass that the checks one by one report.
+#[test]
+fn test_frequent_expressions_with_and_without_quick_check() {
+    let mut t = AstValidatorTest::set_up();
+    let ast = &mut t.ast;
+    let a = |ast: &mut Ast| IR::name(ast, "a");
+    let mut trees = Vec::new();
+    // Everything that can be wrong with one node, for each kind of node and as an object.
+    for token in [
+        Token::NAME,
+        Token::GETPROP,
+        Token::STRINGLIT,
+        Token::THIS,
+        Token::TRUE,
+        Token::NULL,
+    ] {
+        for string in [None, Some(""), Some("b")] {
+            for children in 0..3 {
+                for prop in [
+                    None,
+                    Some(Prop::IS_CONSTANT_NAME),
+                    Some(Prop::ARROW_FN),
+                    Some(Prop::START_OF_OPT_CHAIN),
+                    Some(Prop::SYNTHESIZED_UNFULFILLED_NAME_DECLARATION),
+                    Some(Prop::IS_PARENTHESIZED),
+                ] {
+                    let n = match string {
+                        Some(string) => ast.new_string_with_token(token, string),
+                        None => ast.new_node(token),
+                    };
+                    for _ in 0..children {
+                        let child = a(ast);
+                        n.add_child_to_back(ast, child);
+                    }
+                    if let Some(prop) = prop {
+                        n.put_boolean_prop(ast, prop, true);
+                    }
+                    if token == Token::GETPROP && children == 0 {
+                        continue; // Fails in both, as in Java.
+                    }
+                    trees.push(n.clone_tree(ast));
+                    trees.push(ast.new_node_with_child(Token::GETPROP, n));
+                    let object = n.clone_tree(ast);
+                    trees.push(IR::getprop(ast, object, "c"));
+                }
+            }
+        }
+    }
+    let mut with_messages = 0;
+    for &n in &trees {
+        let messages = [true, false].map(|required_inlinings| {
+            t.with_compiler(|compiler| {
+                let mut collector = MessageCollector {
+                    messages: Vec::new(),
+                };
+                AstValidator::new_with_handler(
+                    compiler,
+                    &mut collector,
+                    /* validateScriptFeatures= */ false,
+                    required_inlinings,
+                )
+                .validate_expression(compiler, n);
+                collector.messages
+            })
+        });
+        assert_eq!(messages[0], messages[1], "{}", n.to_string_tree(&t.ast));
+        with_messages += usize::from(!messages[0].is_empty());
+    }
+    assert!(with_messages > 100 && with_messages < trees.len() - 20);
+}
