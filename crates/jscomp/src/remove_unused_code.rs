@@ -1836,6 +1836,8 @@ impl RemoveUnusedCode {
             && !self.in_order
             // A reused pass keeps what earlier runs pinned, so it could not start again.
             && self.is_process_once
+            // The summaries report the changes in another order than Java.
+            && !compiler.get_change_tracker_ref().change_times_are_shown()
             && compiler.get_coding_convention().export_tests_are_pure()
             && !self.removal_log.as_ref().unwrap().is_logging()
             && !self.unremovable_log.as_ref().unwrap().is_logging();

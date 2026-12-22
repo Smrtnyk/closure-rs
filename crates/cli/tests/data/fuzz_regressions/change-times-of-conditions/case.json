@@ -1,0 +1,17 @@
+{
+ "argv": [
+  "-O",
+  "SIMPLE",
+  "--env",
+  "CUSTOM",
+  "--jscomp_off=*",
+  "--externs",
+  "ext.js",
+  "--js",
+  "in.js",
+  "--print_tree"
+ ],
+ "origin": "random programs with --print_tree against Java: conditions that are rewritten to what they were count as changes",
+ "exit_code": 0,
+ "outputs": []
+}

@@ -61,6 +61,17 @@ static MIN_COND_FAST_MODE: LazyLock<MinCondFastMode> =
         },
     );
 
+/// The mode for this compilation. Java reports a change for some conditions that it puts back as
+/// they were, so the ordinary path runs when the change times are printed.
+#[inline]
+fn min_cond_fast_mode(compiler: &AbstractCompiler) -> MinCondFastMode {
+    let mode = *MIN_COND_FAST_MODE;
+    if mode != MinCondFastMode::Off && compiler.get_change_tracker_ref().change_times_are_shown() {
+        return MinCondFastMode::Off;
+    }
+    mode
+}
+
 /// Rust-only (performance divergence): O(1) lookup table mirroring `NodeUtil::precedence` so
 /// `CostNode` and prescreening avoid cross-module jump-table calls on every condition node.
 /// Entries with `-1` fall back to `NodeUtil::precedence` (preserving its exact panic behavior).
@@ -931,7 +942,7 @@ impl PeepholeMinimizeConditions {
     // port: PeepholeMinimizeConditions#tryMinimizeExprResult
     fn try_minimize_expr_result(&self, compiler: &mut AbstractCompiler, n: NodeId) -> NodeId {
         let original_expr = n.get_first_child(compiler).unwrap();
-        let mode = *MIN_COND_FAST_MODE;
+        let mode = min_cond_fast_mode(compiler);
         if mode != MinCondFastMode::Off {
             let token = original_expr.get_token(compiler);
             let unchanged = if !is_minimizable_condition_root(token) {
@@ -1016,7 +1027,7 @@ impl PeepholeMinimizeConditions {
             }
         }
 
-        let mode = *MIN_COND_FAST_MODE;
+        let mode = min_cond_fast_mode(compiler);
         if mode != MinCondFastMode::Off {
             let token = original_cond.get_token(compiler);
             let unchanged = if !is_minimizable_condition_root(token) {
@@ -1074,7 +1085,7 @@ impl PeepholeMinimizeConditions {
         let then_branch = original_cond.get_next(compiler).unwrap();
         let else_branch = then_branch.get_next(compiler);
 
-        let mode = *MIN_COND_FAST_MODE;
+        let mode = min_cond_fast_mode(compiler);
         let cond_tok = original_cond.get_token(compiler);
         let minimizable_root = is_minimizable_condition_root(cond_tok);
         let mut computed_cost: Option<Option<(CostNode, CostNode)>> = None;
@@ -1743,7 +1754,7 @@ impl PeepholeMinimizeConditions {
     // port: PeepholeMinimizeConditions#tryMinimizeCondition
     fn try_minimize_condition(&self, compiler: &mut AbstractCompiler, n: NodeId) -> NodeId {
         let n = self.perform_condition_substitutions(compiler, n);
-        let mode = *MIN_COND_FAST_MODE;
+        let mode = min_cond_fast_mode(compiler);
         if mode != MinCondFastMode::Off {
             let token = n.get_token(compiler);
             let unchanged = if !is_minimizable_condition_root(token) {

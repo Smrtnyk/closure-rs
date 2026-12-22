@@ -1388,7 +1388,11 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   change scope in which these passes change several nodes is recorded as changed once, so the change
   stamp counts fewer steps than in Java. Its value is seen only as the `change_time` of nodes that
   `--print_tree` and `--print_tree_json` print: with these flags the passes work as in Java
-  (`ChangeTracker::set_change_times_are_shown`).
+  (`ChangeTracker::set_change_times_are_shown`). So do `peephole_minimize_conditions.rs`, whose cost
+  check spares the changes that Java reports for conditions it puts back as they were, and
+  `remove_unused_code.rs`, whose summaries report changes in another order. One order is not fixed
+  in Java either: the assignments to one unused property are removed in the order of a `HashSet` of
+  objects without `hashCode`, which depends on the JVM (`-XX:hashCode=2` gives the order here).
 - `cli/abstract_command_line_runner.rs` (`output_name_maps`, `open_together`): the two renaming
   reports are written at the same time, after both files were opened in Java's order, if they are
   two regular files (or new ones); else one after another, as in Java, which writes no property map
