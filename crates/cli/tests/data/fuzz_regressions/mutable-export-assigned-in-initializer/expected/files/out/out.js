@@ -1,0 +1,1 @@
+let b$$module$lib=1;function f$$module$lib(){return b$$module$lib=5}var module$lib={get b(){return b$$module$lib}};module$lib.f=f$$module$lib;window.ns=module$lib;f$$module$lib();window.b=b$$module$lib;var module$main={};
