@@ -5513,7 +5513,9 @@ impl Compiler {
         support_common_js_modules: bool,
     ) {
         use crate::compiler_input::ModuleType;
-        if !inputs.shift_remove(input) {
+        // Rust-only (performance divergence): the order of the working set is never looked at, and
+        // keeping it would move all of it at each removal.
+        if !inputs.swap_remove(input) {
             if was_imported_by_module && input.get_js_module_type() == ModuleType::NONE {
                 input.set_js_module_type(ModuleType::IMPORTED_SCRIPT);
             }

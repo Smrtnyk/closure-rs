@@ -25,13 +25,19 @@ use super::{
     module_resolver::{ModuleResolver, ModuleResolverBase},
 };
 use crate::check_level::CheckLevel;
-use closure_rhino::fast_hash::{IndexMap, IndexSet};
+use closure_rhino::fast_hash::{IndexMap, IndexSet, LookupMap};
 use closure_rhino::java_lang::string::split;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 pub struct NodeModuleResolver {
     pub(crate) base: ModuleResolverBase,
     package_json_main_entries: IndexMap<String, String>,
     node_modules_folders: Vec<String>,
+    /// Rust-only (performance divergence): what `internalResolveJsModule` found for the modules
+    /// that a script asked for, by script and module address. The dependency scan, the search for
+    /// modules, the module map and the rewriting of modules each resolve every import again, and
+    /// the result depends on nothing but the addresses and the fields above, which do not change.
+    /// An address that is not found is looked up each time.
+    resolved: Mutex<LookupMap<String, LookupMap<String, String>>>,
 }
 impl NodeModuleResolver {
     const FILE_EXTENSIONS_TO_SEARCH: [&'static str; 5] = ["", ".js", ".json", ".i.js", ".js.i.js"];
@@ -43,6 +49,11 @@ impl NodeModuleResolver {
     ) -> Vec<String> {
         let mut registry = IndexSet::<_>::default();
         for module_path in paths {
+            // Rust-only (performance divergence): only the parts before a `/node_modules/` are
+            // registered, and most paths have none.
+            if !module_path.contains("/node_modules/") {
+                continue;
+            }
             let mut path = module_path.as_str();
             for root in roots {
                 if let Some(tail) = path.strip_prefix(root) {
@@ -78,6 +89,7 @@ impl NodeModuleResolver {
             package_json_main_entries: entries
                 .map(Self::build_package_json_main_entries)
                 .unwrap_or_default(),
+            resolved: Mutex::default(),
         }
     }
     // port: NodeModuleResolver#buildPackageJsonMainEntries
@@ -97,8 +109,39 @@ impl NodeModuleResolver {
         }
         builder
     }
-    // port: NodeModuleResolver#internalResolveJsModule
+    /// `internalResolveJsModule`, once for each pair of addresses.
     fn internal_resolve_js_module(
+        &self,
+        script_address: &str,
+        module_address: &str,
+    ) -> Option<String> {
+        if let Some(address) = self
+            .resolved
+            .lock()
+            .unwrap()
+            .get(script_address)
+            .and_then(|modules| modules.get(module_address))
+        {
+            debug_assert_eq!(
+                Some(address),
+                self.internal_resolve_js_module_now(script_address, module_address)
+                    .as_ref()
+            );
+            return Some(address.clone());
+        }
+        let address = self.internal_resolve_js_module_now(script_address, module_address)?;
+        let mut resolved = self.resolved.lock().unwrap();
+        if !resolved.contains_key(script_address) {
+            resolved.insert(script_address.to_owned(), LookupMap::default());
+        }
+        resolved
+            .get_mut(script_address)
+            .unwrap()
+            .insert(module_address.to_owned(), address.clone());
+        Some(address)
+    }
+    // port: NodeModuleResolver#internalResolveJsModule
+    fn internal_resolve_js_module_now(
         &self,
         script_address: &str,
         module_address: &str,
