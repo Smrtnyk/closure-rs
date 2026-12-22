@@ -2430,13 +2430,7 @@ impl<'a> Pass2LocalWalker<'a> {
                 }
                 return Ok(());
             }
-            Token::WITH
-            | Token::DESTRUCTURING_LHS
-            | Token::ARRAY_PATTERN
-            | Token::OBJECT_PATTERN
-            | Token::IMPORT
-            | Token::EXPORT
-            | Token::MODULE_BODY => return Err(()),
+            Token::WITH | Token::IMPORT | Token::EXPORT | Token::MODULE_BODY => return Err(()),
             Token::CLASS => return self.walk_class(n),
             Token::CLASS_MEMBERS => return self.walk_class_members(n),
             Token::CALL => {
@@ -2488,13 +2482,13 @@ impl<'a> Pass2LocalWalker<'a> {
         let body = args.get_next(self.ast).unwrap();
         let mut slots: LookupMap<JsString, LocalDeclSlot> = LookupMap::default();
         let mut mask = self.current_const_mask();
-        let mut param = args.get_first_child(self.ast);
-        while let Some(p) = param {
-            if !p.is_name(self.ast) {
-                return Err(());
-            }
+        let mut supported = true;
+        NodeUtil::visit_lhs_nodes_in_node_readonly(self.ast, args, &mut |p| {
+            let decl_parent = p.get_parent(self.ast).unwrap();
             let name = p.get_string_ref(self.ast);
-            if *name != "arguments" && !slots.contains_key(name) {
+            if !p.is_name(self.ast) || (*name == "arguments" && decl_parent != args) {
+                supported = false;
+            } else if *name != "arguments" && !slots.contains_key(name) {
                 let is_const = compute_decl_is_const(self.ast, p, args);
                 if is_const {
                     mask |= 1u64 << (name.hash_code() & 63);
@@ -2503,13 +2497,15 @@ impl<'a> Pass2LocalWalker<'a> {
                     name.clone(),
                     LocalDeclSlot {
                         name_node: p,
-                        decl_parent: args,
+                        decl_parent,
                         is_param: true,
                         is_const,
                     },
                 );
             }
-            param = p.get_next(self.ast);
+        });
+        if !supported {
+            return Err(());
         }
         if !fn_name.get_string_ref(self.ast).is_empty()
             && NodeUtil::is_function_expression(self.ast, n)
@@ -2755,13 +2751,7 @@ impl<'a> Pass2LocalWalker<'a> {
                 }
                 return Ok(());
             }
-            Token::WITH
-            | Token::DESTRUCTURING_LHS
-            | Token::ARRAY_PATTERN
-            | Token::OBJECT_PATTERN
-            | Token::IMPORT
-            | Token::EXPORT
-            | Token::MODULE_BODY => return Err(()),
+            Token::WITH | Token::IMPORT | Token::EXPORT | Token::MODULE_BODY => return Err(()),
             Token::CLASS => return self.walk_class(n),
             Token::CLASS_MEMBERS => return self.walk_class_members(n),
             Token::CALL => {
@@ -2827,7 +2817,18 @@ fn scan_pass2_scope_decls(
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if !c.is_name(ast) {
-                        return Err(());
+                        declare_pass2_pattern_vars(
+                            ast,
+                            c,
+                            n,
+                            is_function_block,
+                            parent_fn_slots,
+                            slots,
+                            outer_vars.as_deref_mut(),
+                            const_mask,
+                        )?;
+                        child = c.get_next(ast);
+                        continue;
                     }
                     declare_pass2_var(
                         ast,
@@ -2851,7 +2852,18 @@ fn scan_pass2_scope_decls(
                 let mut child = n.get_first_child(ast);
                 while let Some(c) = child {
                     if !c.is_name(ast) {
-                        return Err(());
+                        declare_pass2_pattern_vars(
+                            ast,
+                            c,
+                            n,
+                            is_function_block,
+                            parent_fn_slots,
+                            slots,
+                            outer_vars.as_deref_mut(),
+                            const_mask,
+                        )?;
+                        child = c.get_next(ast);
+                        continue;
                     }
                     declare_pass2_var(
                         ast,
@@ -2930,7 +2942,16 @@ fn scan_pass2_scope_decls(
                         detached_vars,
                     )?;
                 } else if !catch_var.is_empty(ast) {
-                    return Err(());
+                    declare_pass2_pattern_vars(
+                        ast,
+                        n,
+                        n,
+                        is_function_block,
+                        parent_fn_slots,
+                        slots,
+                        outer_vars.as_deref_mut(),
+                        const_mask,
+                    )?;
                 }
             }
             let block = n.get_second_child(ast).unwrap();
@@ -2982,6 +3003,54 @@ fn scan_pass2_scope_decls(
         }
     }
     Ok(())
+}
+
+/// Declares the names of a destructuring pattern: those that `lhs`, a DESTRUCTURING_LHS or CATCH of
+/// the declaration `declaration`, assigns. A name that is declared already keeps its declaration, as
+/// `DuplicateDeclarationHandler` does nothing for a name in a pattern.
+#[allow(clippy::too_many_arguments)]
+fn declare_pass2_pattern_vars(
+    ast: &Ast,
+    lhs: NodeId,
+    declaration: NodeId,
+    is_function_block: bool,
+    parent_fn_slots: Option<&LookupMap<JsString, LocalDeclSlot>>,
+    slots: &mut LookupMap<JsString, LocalDeclSlot>,
+    mut outer_vars: Option<&mut LookupMap<JsString, bool>>,
+    const_mask: &mut u64,
+) -> Result<(), ()> {
+    let mut result = Ok(());
+    NodeUtil::visit_lhs_nodes_in_node_readonly(ast, lhs, &mut |name_node| {
+        if !name_node.is_name(ast) || name_node.get_string_ref(ast) == "arguments" {
+            result = Err(());
+            return;
+        }
+        let name = name_node.get_string_ref(ast);
+        let is_shadowed_param = is_function_block
+            && parent_fn_slots
+                .and_then(|slots| slots.get(name))
+                .is_some_and(|slot| slot.is_param);
+        if is_shadowed_param || slots.contains_key(name) {
+            return;
+        }
+        let is_const = compute_decl_is_const(ast, name_node, declaration);
+        if is_const {
+            *const_mask |= 1u64 << (name.hash_code() & 63);
+        }
+        if let Some(outer_vars) = outer_vars.as_deref_mut() {
+            outer_vars.insert(name.clone(), is_const);
+        }
+        slots.insert(
+            name.clone(),
+            LocalDeclSlot {
+                name_node,
+                decl_parent: name_node.get_parent(ast).unwrap(),
+                is_param: false,
+                is_const,
+            },
+        );
+    });
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
