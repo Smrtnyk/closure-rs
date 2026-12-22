@@ -3173,6 +3173,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   one with the same keys, and says if the values resolve to themselves; the names that the externs
   look up are sorted arrays that the few names of the program are searched in. The tables of the
   registry, of `JSTypeReconserializer` and of the disambiguation graph get their usual size at once.
+  `jscomp/serialization/color_pool.rs` (`runtime_has_name`): a runtime library type with 64 names or
+  more is asked for a name in a set, made at the first question.
 - `jscomp/head_start.rs`, `jscomp/compiler_executor.rs` (`run_on_waiting_thread`): the process's
   first thread only waits for the compiler thread. For a compilation with the browser externs
   (`SIMPLE` and `ADVANCED`) it prepares, with a few short-lived threads, what every such compilation

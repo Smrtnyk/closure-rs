@@ -422,9 +422,28 @@ struct PoolOwnProperties {
     ast_properties: LookupSet<JsString>,
     direct: Vec<DirectOwnProperties>,
     runtime: Option<(Arc<TypePool>, ShardStrings)>,
+    /// The names of the runtime library's definitions with many of them, made when first asked for.
+    many_runtime_names: Mutex<LookupMap<u32, LookupSet<JsString>>>,
 }
 
+/// From this number of names on a definition's names are looked up in a set.
+const MANY_NAMES: usize = 64;
+
 impl PoolOwnProperties {
+    fn runtime_has_name(&self, index: u32, name: &JsString) -> bool {
+        let Some((offsets, strings)) = self.runtime_names(index) else {
+            return false;
+        };
+        if offsets.len() < MANY_NAMES {
+            let is_name = |&offset: &i32| strings.with_string(offset, |other| other == name);
+            return offsets.iter().any(is_name);
+        }
+        let mut sets = self.many_runtime_names.lock().unwrap();
+        let names = sets
+            .entry(index)
+            .or_insert_with(|| offsets.iter().map(|&offset| strings.get(offset)).collect());
+        names.contains(name)
+    }
     /// The offsets of the names of the runtime library's definition, and its strings.
     fn runtime_names(&self, index: u32) -> Option<(&[i32], &ShardStrings)> {
         (index != NO_DEFINITION).then(|| {
@@ -466,13 +485,7 @@ impl OwnPropertySource for PoolOwnProperties {
             .iter()
             .any(|names| names.contains(name))
             && self.ast_properties.contains(name))
-            || self
-                .runtime_names(runtime)
-                .is_some_and(|(offsets, strings)| {
-                    let is_name =
-                        |&offset: &i32| strings.with_string(offset, |other| other == name);
-                    offsets.iter().any(is_name)
-                })
+            || self.runtime_has_name(runtime, name)
     }
     fn visit_own_properties(
         &self,
@@ -796,6 +809,7 @@ impl Builder {
             runtime: shards
                 .first()
                 .map(|shard| (Arc::clone(&shard.types), shard.strings.clone())),
+            many_runtime_names: Mutex::default(),
         });
         let mut rt_colors: Vec<Option<Color>> = vec![None; rt_len];
         let mut rt_state: Vec<u8> = vec![0; rt_len];

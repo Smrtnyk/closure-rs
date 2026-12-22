@@ -554,7 +554,7 @@ impl Layout {
     fn compute_digests(&mut self, ast: &Ast) {
         let mut digest = Digest::default();
         {
-            let mut rel = |n: NodeId| self.rel(n);
+            let mut rel = self.rel_of_neighbours();
             // Rust-only (performance divergence): the nodes of a script range whose properties
             // are still the ones they were loaded with are not digested one by one (see
             // `Ast::prop_digest_range_since_load`).
@@ -568,7 +568,7 @@ impl Layout {
         let mut digest = Digest::default();
         let mut stack = Vec::new();
         {
-            let mut rel = |n: NodeId| self.rel(n);
+            let mut rel = self.rel_of_neighbours();
             for &suffix in &self.suffixes {
                 let mut statement = suffix;
                 while let Some(st) = statement {
@@ -644,6 +644,22 @@ impl Layout {
         match self.node_ref(n) {
             Some((segment, offset)) => ((segment as u64) << 32) | u64::from(offset),
             None => u64::MAX,
+        }
+    }
+
+    /// `rel`, faster for a node in the segment of the last one.
+    fn rel_of_neighbours(&self) -> impl FnMut(NodeId) -> u64 {
+        let (mut segment, mut start, mut len) = (0, 0, 0);
+        move |n| {
+            let i = n.arena_index() as u32;
+            if i.wrapping_sub(start) >= len {
+                let Some((found, _)) = self.node_ref(n) else {
+                    return u64::MAX;
+                };
+                segment = found;
+                (start, len) = self.segments[found];
+            }
+            ((segment as u64) << 32) | u64::from(i - start)
         }
     }
 
