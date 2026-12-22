@@ -37,6 +37,7 @@ use crate::{
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
     es6_rename_type_references::{Es6RenameTypeReferences, RenameTable},
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     gather_getter_and_setter_properties::GatherGetterAndSetterProperties,
     js_error::JSError,
     module_renaming::{GlobalTypedScope, GlobalizedModuleName, ModuleRenaming},
@@ -61,7 +62,7 @@ use closure_rhino::{
     js_string::JsString,
     js_type_expression::JSTypeExpression,
     jsdoc_info::JSDocInfo,
-    node::{Ast, NodeId, WatchedName},
+    node::{Ast, NodeId, TokenSet, WatchedName},
     qualified_name::QualifiedName,
     token::Token,
 };
@@ -493,7 +494,7 @@ impl Es6RewriteModules {
 
         // Rename vars to not conflict in global scope.
         let mut renamer = RenameGlobalVars::new(self, this_module.clone(), script);
-        NodeTraversal::traverse(t.get_compiler(), script, &mut renamer);
+        NodeTraversal::traverse(t.get_compiler(), script, &mut Focused::new(&mut renamer));
         let saw_goog = renamer.saw_goog;
 
         // Rename the exports object to something we can reference later.
@@ -1711,6 +1712,30 @@ impl<'a> RenameGlobalVars<'a> {
             node.set_original_name(t, Some(name.clone()));
             t.report_code_change();
         }
+    }
+}
+
+impl FocusedCallback for RenameGlobalVars<'_> {
+    /// `visit` acts on the types in JSDoc and on the names in `candidate_names`, which
+    /// `shouldTraverse` collected at the script; it notes a `goog`.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static ALL: TokenSet = TokenSet::ALL;
+        script.skim_subtree(ast, &ALL, |n, token| {
+            let acts = (token == Token::NAME && {
+                let name = n.get_string_ref(ast);
+                self.is_candidate(name) || name == "goog"
+            }) || n
+                .get_jsdoc_info_ref(ast)
+                .is_some_and(|info| !info.get_type_nodes().is_empty());
+            if acts {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
+    }
+
+    fn results(&self, _t: &mut NodeTraversal<'_>) -> usize {
+        self.saw_goog.into()
     }
 }
 

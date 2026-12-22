@@ -23,6 +23,7 @@ use crate::{
     colors::standard_colors,
     compiler_pass::CompilerPass,
     diagnostic_type::DiagnosticType,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     js_error::JSError,
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
@@ -30,7 +31,11 @@ use crate::{
     transpilation_passes::TranspilationPasses,
 };
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::{check_argument, check_not_null, check_state, node::NodeId, token::Token};
+use closure_rhino::{
+    check_argument, check_not_null, check_state,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 
 // port: Es7RewriteExponentialOperator#TRANSPILE_EXPONENT_USING_BIGINT
 pub static TRANSPILE_EXPONENT_USING_BIGINT: DiagnosticType = DiagnosticType::error(
@@ -294,12 +299,23 @@ impl CompilerPass for Es7RewriteExponentialOperator {
     // port: Es7RewriteExponentialOperator#process
     fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
         check_state!(compiler.get_life_cycle_stage().is_normalized());
-        NodeTraversal::traverse(compiler, root, self);
+        // Rust-only (performance divergence): only the paths to `**` and `**=` are traversed.
+        NodeTraversal::traverse(compiler, root, &mut Focused::new(self));
         TranspilationPasses::maybe_mark_feature_as_transpiled_away(
             compiler,
             root,
             Feature::EXPONENT_OP,
         );
+    }
+}
+
+impl FocusedCallback for Es7RewriteExponentialOperator {
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static OPERATORS: TokenSet = TokenSet::of(&[Token::EXPONENT, Token::ASSIGN_EXPONENT]);
+        script.skim_subtree(ast, &OPERATORS, |n, _| {
+            marks.mark_path(ast, n);
+            true
+        });
     }
 }
 

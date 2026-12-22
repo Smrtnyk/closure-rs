@@ -219,6 +219,9 @@ impl<C> ExternsSkippingCallback<C> {
     pub fn new(callback: C) -> Self {
         Self { callback }
     }
+    pub(crate) fn callback(&self) -> &C {
+        &self.callback
+    }
 }
 impl<C: AbstractPostOrderCallbackInterface> Callback for ExternsSkippingCallback<C> {
     // port: NodeTraversal.ExternsSkippingCallback#shouldTraverse

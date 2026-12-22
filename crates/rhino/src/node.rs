@@ -49,9 +49,11 @@
 )]
 //! Rhino's Node API, with object identity represented by arena handles.
 mod range_conversion;
+mod skim;
 pub mod snapshot;
 mod snapshot_watch;
 pub mod typed_snapshot;
+pub use skim::TokenSet;
 pub use snapshot_watch::{ParsedNodes, ScriptRecord, SnapshotUse};
 
 use crate::fast_hash::IndexSet;

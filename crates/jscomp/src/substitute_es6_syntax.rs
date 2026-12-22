@@ -23,11 +23,17 @@
 use crate::{
     AbstractCompiler,
     compiler_pass::CompilerPass,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal},
     node_util::NodeUtil,
 };
 use closure_parsing::parser::feature_set::Feature;
-use closure_rhino::{check_argument, ir::IR, node::NodeId, token::Token};
+use closure_rhino::{
+    check_argument,
+    ir::IR,
+    node::{Ast, NodeId, TokenSet},
+    token::Token,
+};
 
 /// An optimization that does peephole optimizations of ES6 code.
 pub struct SubstituteEs6Syntax {
@@ -44,7 +50,8 @@ impl SubstituteEs6Syntax {
 
     // port: SubstituteEs6Syntax#process
     pub fn process(&mut self, compiler: &mut AbstractCompiler, _externs: NodeId, root: NodeId) {
-        NodeTraversal::traverse(compiler, root, self);
+        // Rust-only (performance divergence): only the paths to what `visit` changes are traversed.
+        NodeTraversal::traverse(compiler, root, &mut Focused::new(self));
     }
 
     /// If possible, replace functions of the form ()=>{ return x; } with ()=>x
@@ -83,6 +90,34 @@ impl Default for SubstituteEs6Syntax {
 impl CompilerPass for SubstituteEs6Syntax {
     fn process(&mut self, compiler: &mut AbstractCompiler, externs: NodeId, root: NodeId) {
         SubstituteEs6Syntax::process(self, compiler, externs, root);
+    }
+}
+
+impl FocusedCallback for SubstituteEs6Syntax {
+    /// The changes `visit` makes below a node do not change whether it acts on the node: they
+    /// replace the body of an inner arrow function by an expression and set a property.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TOKENS: TokenSet = TokenSet::of(&[Token::FUNCTION, Token::STRING_KEY]);
+        script.skim_subtree(ast, &TOKENS, |n, token| {
+            let acts = if token == Token::FUNCTION {
+                n.is_arrow_function(ast)
+                    && n.get_last_child(ast).is_none_or(|body| {
+                        body.is_block(ast)
+                            && body.has_one_child(ast)
+                            && body
+                                .get_first_child(ast)
+                                .is_some_and(|child| child.is_return(ast))
+                    })
+            } else {
+                n.get_first_child(ast).is_none_or(|first| {
+                    first.is_name(ast) && first.get_string_ref(ast) == n.get_string_ref(ast)
+                })
+            };
+            if acts {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
     }
 }
 

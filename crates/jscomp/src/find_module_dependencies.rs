@@ -35,13 +35,19 @@ use crate::{
     compiler_input::ModuleType,
     deps::dependency_info::Require,
     es6_rewrite_modules::Es6RewriteModules,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
     process_common_js_modules::ProcessCommonJSModules,
     scope::ScopeId,
 };
 use closure_rhino::fast_hash::IndexMap;
-use closure_rhino::{check_argument, node::NodeId, qualified_name::QualifiedName, token::Token};
+use closure_rhino::{
+    check_argument,
+    node::{Ast, NodeId, TokenSet},
+    qualified_name::QualifiedName,
+    token::Token,
+};
 use std::sync::LazyLock;
 
 // port: FindModuleDependencies#GOOG_MODULE
@@ -91,7 +97,13 @@ impl FindModuleDependencies {
             input.add_ordered_require((**Require::BASE).clone());
         }
 
-        NodeTraversal::traverse(compiler, root, self);
+        if self.supports_common_js_modules {
+            NodeTraversal::traverse(compiler, root, self);
+        } else {
+            // Rust-only (performance divergence): only the paths to import and export nodes and
+            // the `goog` calls are traversed.
+            NodeTraversal::traverse(compiler, root, &mut Focused::new(self));
+        }
 
         if self.module_type == ModuleType::ES6 {
             self.convert_to_es6_module(compiler, root, true);
@@ -221,6 +233,47 @@ impl Callback for FindGoogProvideOrGoogModule {
 
     // port: NodeTraversal.AbstractPreOrderCallback#visit
     fn visit(&mut self, _t: &mut NodeTraversal<'_>, _n: NodeId, _parent: Option<NodeId>) {}
+}
+
+impl FocusedCallback for FindModuleDependencies {
+    /// Where `visit` does something when CommonJS modules are not supported.
+    fn mark_script(&mut self, ast: &Ast, script: NodeId, marks: &mut PathMarks) {
+        static TOKENS: TokenSet = TokenSet::of(&[
+            Token::EXPR_RESULT,
+            Token::CALL,
+            Token::EXPORT,
+            Token::IMPORT,
+            Token::DYNAMIC_IMPORT,
+        ]);
+        check_argument!(!self.supports_common_js_modules);
+        script.skim_subtree(ast, &TOKENS, |n, token| {
+            let acts = match token {
+                Token::EXPR_RESULT => n.get_first_first_child(ast).is_some_and(|callee| {
+                    callee.is_get_prop(ast)
+                        && (GOOG_PROVIDE.matches(ast, callee) || GOOG_MODULE.matches(ast, callee))
+                }),
+                Token::CALL => {
+                    n.get_first_child(ast)
+                        .is_none_or(|callee| callee.is_get_prop(ast))
+                        && (NodeUtil::is_goog_require_call(ast, n)
+                            || NodeUtil::is_goog_require_dynamic_call(ast, n))
+                }
+                _ => true,
+            };
+            if acts {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
+    }
+
+    fn results(&self, t: &mut NodeTraversal<'_>) -> usize {
+        let input = t.get_input().unwrap();
+        self.module_type as usize
+            + input.get_known_requires().len()
+            + input.get_dynamic_requires().len()
+            + input.get_require_dynamic_imports().len()
+    }
 }
 
 impl Callback for FindModuleDependencies {

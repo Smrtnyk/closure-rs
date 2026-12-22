@@ -24,6 +24,7 @@ use crate::{
     AbstractCompiler,
     deps::module_loader::ModulePath,
     diagnostic_type::DiagnosticType,
+    focused_traversal::{Focused, FocusedCallback, PathMarks},
     js_error::JSError,
     modules::{
         binding::{Binding, CreatedBy},
@@ -43,7 +44,12 @@ use crate::{
     transpilation_util,
 };
 use closure_rhino::fast_hash::{IndexMap, IndexSet};
-use closure_rhino::{check_state, js_string::JsString, node::NodeId, token::Token};
+use closure_rhino::{
+    check_state,
+    js_string::JsString,
+    node::{NodeId, TokenSet},
+    token::Token,
+};
 use std::{
     collections::BTreeSet,
     sync::{Arc, LazyLock},
@@ -234,6 +240,32 @@ impl<'a> FindMutableExports<'a> {
     }
 }
 
+impl FocusedCallback for FindMutableExports<'_> {
+    /// Rust-only (performance divergence): `visit` acts on the assigned names of exports only.
+    fn mark_script(
+        &mut self,
+        ast: &closure_rhino::node::Ast,
+        script: NodeId,
+        marks: &mut PathMarks,
+    ) {
+        static NAMES: TokenSet = TokenSet::of(&[Token::NAME]);
+        script.skim_subtree(ast, &NAMES, |n, _| {
+            if self
+                .exports_by_local_name
+                .contains_key(n.get_string_ref(ast))
+                && NodeUtil::is_l_value(ast, n)
+            {
+                marks.mark_path(ast, n);
+            }
+            true
+        });
+    }
+
+    fn results(&self, _t: &mut NodeTraversal<'_>) -> usize {
+        self.exports_by_local_name.len()
+    }
+}
+
 impl Callback for FindMutableExports<'_> {
     // port: NodeTraversal.AbstractPostOrderCallback#shouldTraverse
     fn should_traverse(
@@ -401,7 +433,7 @@ impl UnresolvedModuleBuilder {
                     NodeTraversal::traverse(
                         compiler,
                         self.root,
-                        &mut FindMutableExports::new(&mut local_exports),
+                        &mut Focused::new(&mut FindMutableExports::new(&mut local_exports)),
                     );
                 }
                 FastMutableExportsMode::On => {
@@ -409,7 +441,7 @@ impl UnresolvedModuleBuilder {
                         NodeTraversal::traverse(
                             compiler,
                             self.root,
-                            &mut FindMutableExports::new(&mut local_exports),
+                            &mut Focused::new(&mut FindMutableExports::new(&mut local_exports)),
                         );
                     }
                 }
@@ -420,7 +452,7 @@ impl UnresolvedModuleBuilder {
                     NodeTraversal::traverse(
                         compiler,
                         self.root,
-                        &mut FindMutableExports::new(&mut expected),
+                        &mut Focused::new(&mut FindMutableExports::new(&mut expected)),
                     );
                     if may_mutate {
                         local_exports = expected;
