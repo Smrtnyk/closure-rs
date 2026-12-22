@@ -90,21 +90,21 @@ pub(crate) struct FlatContextualRenamer {
     entries: Vec<(JsString, Option<JsString>)>,
     frames: Vec<FlatFrame>,
     /// Rust-only (performance divergence): true if any source/extern reserved or declared name
-    /// contains `"$jscomp$"`. When false across all units, generated names `<name>$jscomp$<id>`
-    /// cannot collide with any declared name or each other.
-    has_separator_name: bool,
+    /// has the form of the generated names `<name>$jscomp$<id>` (`is_numbered_name`). When false
+    /// across all units, those cannot collide with any declared name or each other.
+    has_numbered_name: bool,
     /// Rust-only (performance divergence): count of generated `<name>$jscomp$<id>` names skipped
     /// from insertion into `name_usage` under `allocate_unique_id_no_sep`, keeping
     /// `name_usage_len()` exact.
     generated_count: usize,
     /// Rust-only (performance divergence): set once the caller has verified that NO reserved or
-    /// declared name anywhere in the remaining compilation contains `"$jscomp$"`, so even
+    /// declared name anywhere in the remaining compilation is an `is_numbered_name`, so even
     /// fallback `allocate_unique_name` calls skip inserting generated names into `name_usage`.
     no_separator_mode: bool,
     /// Rust-only (performance divergence): the generated names that are not in `name_usage` yet.
-    /// While no name with `"$jscomp$"` was reserved or declared, no lookup can ask for one, and
-    /// the next name generated from another one is new because its id is; so they are added to
-    /// the map only when such a name appears.
+    /// While no `is_numbered_name` was reserved or declared, no lookup can ask for one, and the
+    /// next name generated from another one is new because its id is; so they are added to the
+    /// map only when such a name appears.
     deferred_names: Vec<JsString>,
 }
 
@@ -114,7 +114,7 @@ impl FlatContextualRenamer {
             name_usage: LookupMap::default(),
             entries: Vec::new(),
             frames: Vec::new(),
-            has_separator_name: false,
+            has_numbered_name: false,
             generated_count: 0,
             no_separator_mode: false,
             deferred_names: Vec::new(),
@@ -122,8 +122,8 @@ impl FlatContextualRenamer {
     }
 
     #[inline]
-    pub(crate) fn has_separator_name(&self) -> bool {
-        self.has_separator_name
+    pub(crate) fn has_numbered_name(&self) -> bool {
+        self.has_numbered_name
     }
 
     #[inline]
@@ -294,8 +294,8 @@ impl FlatContextualRenamer {
     }
 
     #[cold]
-    fn note_separator_name(&mut self) {
-        self.has_separator_name = true;
+    fn note_numbered_name(&mut self) {
+        self.has_numbered_name = true;
         for name in std::mem::take(&mut self.deferred_names) {
             self.reserve_generated_name(&name);
         }
@@ -303,8 +303,8 @@ impl FlatContextualRenamer {
 
     #[inline]
     fn reserve_name(&mut self, name: &JsString) {
-        if contains_jscomp_separator(name) {
-            self.note_separator_name();
+        if is_numbered_name(name) {
+            self.note_numbered_name();
         }
         self.reserve_generated_name(name);
     }
@@ -322,8 +322,8 @@ impl FlatContextualRenamer {
 
     #[inline]
     fn increment_name_count(&mut self, name: &JsString) -> i32 {
-        if contains_jscomp_separator(name) {
-            self.note_separator_name();
+        if is_numbered_name(name) {
+            self.note_numbered_name();
         }
         if let Some(count) = self.name_usage.get_mut(name) {
             let old_count = *count;
@@ -346,7 +346,7 @@ impl FlatContextualRenamer {
             return None;
         }
         let mut unique_name = ContextualRenamer::get_unique_name(name, id);
-        if !self.has_separator_name {
+        if !self.has_numbered_name {
             self.deferred_names.push(unique_name.clone());
             return Some(unique_name);
         }
@@ -370,7 +370,7 @@ impl FlatContextualRenamer {
         name: &JsString,
         index: u16,
     ) -> Option<JsString> {
-        if self.no_separator_mode || self.has_separator_name {
+        if self.no_separator_mode || self.has_numbered_name {
             return self.allocate_unique_name(name);
         }
         let id = self.increment_name_count(name);
@@ -385,13 +385,13 @@ impl FlatContextualRenamer {
     }
 
     /// Rust-only (performance divergence): fast counter-only allocation when NO reserved or
-    /// declared name in the compilation contains `"$jscomp$"`. Since generated `<name>$jscomp$<id>`
-    /// names cannot collide with any declared name or each other, we avoid inserting generated
+    /// declared name in the compilation is an `is_numbered_name`. Since generated
+    /// `<name>$jscomp$<id>` names cannot collide with any declared name or each other, we avoid inserting generated
     /// strings into `name_usage` (keeping it compact) and defer string formatting/interning so it
     /// can run in parallel across worker threads.
     #[inline]
     pub(crate) fn allocate_unique_id_no_sep(&mut self, name: &JsString) -> i32 {
-        debug_assert!(!self.has_separator_name && !contains_jscomp_separator(name));
+        debug_assert!(!self.has_numbered_name && !is_numbered_name(name));
         let id = if let Some(count) = self.name_usage.get_mut(name) {
             let old_count = *count;
             *count = old_count + 1;
@@ -3202,18 +3202,23 @@ fn push_invert_stmt_chunks(
     true
 }
 
-/// Rust-only (performance divergence): fast check whether `s` contains `"$jscomp$"` at any
-/// position (including index 0).
+/// Rust-only (performance divergence): whether `s` ends with `"$jscomp$"` and digits, like the names
+/// that `ContextualRenamer::get_unique_name` makes. No other name can be the same as one of those,
+/// and two of those are the same only when they are made from the same name with the same id.
 #[inline]
-pub(crate) fn contains_jscomp_separator(s: &JsString) -> bool {
+pub(crate) fn is_numbered_name(s: &JsString) -> bool {
     let units = s.as_units();
-    if units.len() < 8 {
+    let is_digit = |unit: &u16| (b'0' as u16..=b'9' as u16).contains(unit);
+    if !units.last().is_some_and(is_digit) {
         return false;
     }
-    if !units.contains(&(b'$' as u16)) {
-        return false;
-    }
-    ContextualRenameInverter::index_of_separator(s) >= 0
+    let digits = units.iter().rev().take_while(|unit| is_digit(unit)).count();
+    let rest = &units[..units.len() - digits];
+    rest.len() >= ContextualRenamer::UNIQUE_ID_SEPARATOR.len()
+        && rest[rest.len() - ContextualRenamer::UNIQUE_ID_SEPARATOR.len()..]
+            .iter()
+            .copied()
+            .eq(ContextualRenamer::UNIQUE_ID_SEPARATOR.encode_utf16())
 }
 
 /// Fast check: returns `Some(idx)` iff `s` contains `"$jscomp$"` at index > 0.
@@ -4147,6 +4152,84 @@ fn unique_name_preserves_utf16_and_signed_decimal_suffix() {
             expected.extend(id.to_string().encode_utf16());
             let actual = ContextualRenamer::get_unique_name(&name, id);
             assert_eq!(actual.as_units(), expected);
+        }
+    }
+}
+
+#[test]
+fn numbered_names_are_those_a_renamer_can_make() {
+    for name in [
+        "a$jscomp$1",
+        "$jscomp$0",
+        "$jscomp$iter$2$jscomp$34",
+        "a$jscomp$007",
+    ] {
+        assert!(is_numbered_name(&name.into()), "{name}");
+    }
+    for name in [
+        "",
+        "1",
+        "a",
+        "a1",
+        "a$jscomp$",
+        "a$jscomp$1a",
+        "$jscomp$iter$2",
+        "x$jscomp$inline_3",
+        "jscomp$1",
+    ] {
+        assert!(!is_numbered_name(&name.into()), "{name}");
+    }
+}
+
+/// The names that are not reserved at once change nothing: the result is that of Java's loop
+/// over a multiset of all names.
+#[test]
+fn deferred_names_are_reserved_when_a_numbered_name_appears() {
+    fn expected(usage: &mut IndexMap<String, i32>, name: &str) -> Option<String> {
+        let mut add = |name: &str| {
+            let count = usage.entry(name.to_owned()).or_default();
+            *count += 1;
+            *count - 1
+        };
+        let mut id = add(name);
+        if id == 0 {
+            return None;
+        }
+        let mut unique = format!("{name}$jscomp${id}");
+        loop {
+            let count = add(&unique);
+            if count == 0 {
+                return Some(unique);
+            }
+            id = count;
+            unique = format!("{name}$jscomp${id}");
+        }
+    }
+    for names in [
+        &["a", "a", "a", "b", "$jscomp$iter$1", "$jscomp$iter$1", "a"][..],
+        &["a", "a", "a$jscomp$1", "a", "a$jscomp$1", "a"],
+        &["a$jscomp$2", "a", "a", "a", "a", "a$jscomp$2$jscomp$1"],
+        &[
+            "a",
+            "a",
+            "a",
+            "a$jscomp$2",
+            "a$jscomp$2$jscomp$1",
+            "a",
+            "a$jscomp$2",
+        ],
+    ] {
+        let mut renamer = FlatContextualRenamer::new();
+        let mut usage = IndexMap::default();
+        for name in names {
+            assert_eq!(
+                renamer
+                    .allocate_unique_name(&(*name).into())
+                    .map(|name| name.to_string()),
+                expected(&mut usage, name),
+                "{names:?} {name}"
+            );
+            assert_eq!(renamer.name_usage_len(), usage.len());
         }
     }
 }

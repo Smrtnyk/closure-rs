@@ -48,8 +48,7 @@ use crate::{
     compiler_input::CompilerInput,
     compiler_pass::CompilerPass,
     make_declared_names_unique::{
-        ContextualRenamer, FlatContextualRenamer, MakeDeclaredNamesUnique,
-        contains_jscomp_separator,
+        ContextualRenamer, FlatContextualRenamer, MakeDeclaredNamesUnique, is_numbered_name,
     },
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
@@ -3132,7 +3131,7 @@ struct Pass1UnitPlan {
     const_marks: Vec<NodeId>,
     structural_ops: Vec<Pass1StructuralOp>,
     had_direct_walk: bool,
-    has_separator_name: bool,
+    has_numbered_name: bool,
 }
 
 struct IifePass1Header {
@@ -3143,7 +3142,7 @@ struct IifePass1Header {
     needs_move_named_fns: bool,
     fn_decls: Vec<JsString>,
     body_decls: Vec<JsString>,
-    has_separator_name: bool,
+    has_numbered_name: bool,
     /// Visible local names inside `iife_body`: `0..fn_decls.len()` are `fn_scope`,
     /// `fn_decls.len()..` are `body_scope` (which shadows non-param `fn_name`).
     name_to_iife_slot: LookupMap<JsString, u32>,
@@ -4449,18 +4448,18 @@ fn build_iife_pass1_header(
         None,
     );
 
-    let mut has_separator_name = false;
+    let mut has_numbered_name = false;
     let mut name_to_iife_slot = LookupMap::with_capacity(fn_decls.len() + body_decls.len());
     for (idx, name) in fn_decls.iter().enumerate() {
-        if contains_jscomp_separator(name) {
-            has_separator_name = true;
+        if is_numbered_name(name) {
+            has_numbered_name = true;
         }
         name_to_iife_slot.insert(name.clone(), idx as u32);
     }
     let fn_len = fn_decls.len();
     for (idx, name) in body_decls.iter().enumerate() {
-        if contains_jscomp_separator(name) {
-            has_separator_name = true;
+        if is_numbered_name(name) {
+            has_numbered_name = true;
         }
         name_to_iife_slot.insert(name.clone(), (fn_len + idx) as u32);
     }
@@ -4499,7 +4498,7 @@ fn build_iife_pass1_header(
             needs_move_named_fns,
             fn_decls,
             body_decls,
-            has_separator_name,
+            has_numbered_name,
             name_to_iife_slot,
             last_unit_idx: 0,
         },
@@ -4574,8 +4573,8 @@ impl<'a> Pass1PreScanner<'a> {
             decl_len,
         });
         for name in decls {
-            if contains_jscomp_separator(name) {
-                self.plan.has_separator_name = true;
+            if is_numbered_name(name) {
+                self.plan.has_numbered_name = true;
             }
             let slot_id = self.plan.decls.len() as u32;
             self.plan.decls.push(name.clone());
@@ -4613,8 +4612,8 @@ impl<'a> Pass1PreScanner<'a> {
                 .events
                 .push(Pass1PlanEvent::DirectWalkStmt { stmt, parent });
             self.plan.had_direct_walk = true;
-            if !self.plan.has_separator_name && subtree_contains_jscomp_separator(self.ast, stmt) {
-                self.plan.has_separator_name = true;
+            if !self.plan.has_numbered_name && subtree_has_numbered_name(self.ast, stmt) {
+                self.plan.has_numbered_name = true;
             }
         }
     }
@@ -5552,15 +5551,15 @@ impl Normalize {
                         &units,
                         threads,
                     );
-                    let can_fast_alloc = !sim_renamer.has_separator_name()
-                        && !headers.iter().any(|h| h.has_separator_name)
+                    let can_fast_alloc = !sim_renamer.has_numbered_name()
+                        && !headers.iter().any(|h| h.has_numbered_name)
                         && !units
                             .iter()
                             .any(|u| matches!(u, Pass1WorkUnit::DirectScript { .. }))
                         && !plans
                             .iter()
                             .flatten()
-                            .any(|p| p.had_direct_walk || p.has_separator_name);
+                            .any(|p| p.had_direct_walk || p.has_numbered_name);
                     if can_fast_alloc {
                         let (iife_allocs, unit_slot_offsets, all_local_slots, gen_strings) =
                             allocate_pass1_names_no_sep(
@@ -5956,8 +5955,8 @@ fn run_pass1_prescan_workers(
                         .events
                         .push(Pass1PlanEvent::DirectWalkStmt { stmt: node, parent });
                     scanner.plan.had_direct_walk = true;
-                    if subtree_contains_jscomp_separator(ast, node) {
-                        scanner.plan.has_separator_name = true;
+                    if subtree_has_numbered_name(ast, node) {
+                        scanner.plan.has_numbered_name = true;
                     }
                 }
                 Some(scanner.plan)
@@ -6194,15 +6193,15 @@ fn apply_pass1_structural_ops(
     }
 }
 
-fn subtree_contains_jscomp_separator(ast: &Ast, n: NodeId) -> bool {
+fn subtree_has_numbered_name(ast: &Ast, n: NodeId) -> bool {
     if matches!(n.get_token(ast), Token::NAME | Token::IMPORT_STAR)
-        && contains_jscomp_separator(n.get_string_ref(ast))
+        && is_numbered_name(n.get_string_ref(ast))
     {
         return true;
     }
     let mut child = n.get_first_child(ast);
     while let Some(c) = child {
-        if subtree_contains_jscomp_separator(ast, c) {
+        if subtree_has_numbered_name(ast, c) {
             return true;
         }
         child = c.get_next(ast);
@@ -6211,7 +6210,8 @@ fn subtree_contains_jscomp_separator(ast: &Ast, n: NodeId) -> bool {
 }
 
 /// Rust-only (performance divergence): two-phase counter assignment + parallel `<name>$jscomp$<id>`
-/// formatting/interning when NO reserved or declared name in the compilation contains `"$jscomp$"`.
+/// formatting/interning when NO reserved or declared name in the compilation is an
+/// `is_numbered_name`.
 /// Phase 1 assigns exact pre-order counters without bloating `FlatContextualRenamer::name_usage`
 /// with generated strings (interleaving any rare non-IIFE `DirectWalkStmt` at its exact position);
 /// Phase 2 formats and interns the unique strings across worker threads.
@@ -6494,12 +6494,12 @@ fn replay_pass1_plans(
     mut plans: Vec<Option<Pass1UnitPlan>>,
     threads: usize,
 ) {
-    let can_fast_alloc = !renamer.has_separator_name()
-        && !headers.iter().any(|h| h.has_separator_name)
+    let can_fast_alloc = !renamer.has_numbered_name()
+        && !headers.iter().any(|h| h.has_numbered_name)
         && !units
             .iter()
             .any(|u| matches!(u, Pass1WorkUnit::DirectScript { .. }))
-        && !plans.iter().flatten().any(|p| p.has_separator_name)
+        && !plans.iter().flatten().any(|p| p.has_numbered_name)
         && !units.iter().enumerate().any(|(u_idx, u)| {
             matches!(u, Pass1WorkUnit::IifeBodySlice { .. })
                 && plans[u_idx].as_ref().is_some_and(|p| p.had_direct_walk)
