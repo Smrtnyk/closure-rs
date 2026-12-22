@@ -40,6 +40,7 @@
 use crate::abstract_compiler::AbstractCompiler;
 use crate::accessor_summary::AccessorSummary;
 use crate::ast_analyzer::{AstAnalyzer, TypedAstAnalyzerContext};
+use crate::check_unreachable_code::needs_no_graph;
 use crate::compiler_pass::CompilerPass;
 use crate::control_flow_analysis::ControlFlowAnalysis;
 use crate::control_flow_graph::ControlFlowGraph;
@@ -1681,6 +1682,276 @@ fn rhs_names_locally_visible(
     )
 }
 
+/// Rust-only (performance divergence): whether the analysis of `fn_node` can find anything to
+/// inline. Java builds the graph of every function with an assignment and analyzes it twice; most
+/// functions have no variable that could be inlined whatever the analyses find. A candidate takes
+/// a definition `find_definition_in_cfg_node` accepts (a declaration with a value, or an assignment
+/// that is a statement) whose value has no `forbidden_rhs_node` and no side effects, and a read of
+/// the same name outside of loops. Of the variables with such a definition, those are out that
+/// surely have two uses the definition reaches: nothing else writes the variable, two reads lie in
+/// later statements of the definition's own statement list, and `needs_no_graph` holds. A
+/// statement of a list is then entered only from the one before it, so that every statement after
+/// the definition is reached from it, and `has_single_use` finds two graph nodes or, when both
+/// reads belong to one, `count_uses_in_use_cfg_node_capped` finds two uses there.
+///
+/// Only asked for functions of `InlineAnalysis::DeferUses`, whose analysis for uses may be left
+/// out. `CLOSURE_RS_FSIV_SCREEN=off` analyzes every function; `CLOSURE_RS_FSIV_PARALLEL=verify`
+/// checks that nothing is inlined into those ruled out here.
+struct CandidateScreen<'a> {
+    ast: &'a Ast,
+    ast_analyzer: &'a AstAnalyzer,
+    names: Vec<ScreenedName<'a>>,
+    /// A bit for the hash of each name.
+    mask: u64,
+}
+
+struct ScreenedName<'a> {
+    name: &'a JsString,
+    /// The statement of its definition that is the child of a statement list.
+    definition: Option<NodeId>,
+    /// Whether the walk is past `definition` in its list.
+    after_definition: bool,
+    /// Writes, and names whose role is not looked into.
+    writes: u32,
+    reads_outside_loops: u32,
+    reads_after_definition: u32,
+}
+
+static USE_SCREEN: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("CLOSURE_RS_FSIV_SCREEN").as_deref() != Ok("off"));
+
+impl<'a> CandidateScreen<'a> {
+    fn may_have_candidate(ast: &'a Ast, ast_analyzer: &'a AstAnalyzer, fn_node: NodeId) -> bool {
+        let Some(body) = fn_node.get_last_child(ast) else {
+            return true;
+        };
+        let mut screen = Self {
+            ast,
+            ast_analyzer,
+            names: Vec::new(),
+            mask: 0,
+        };
+        if !screen.find_definitions(body) {
+            return true;
+        }
+        if screen.names.is_empty() {
+            return false;
+        }
+        screen.walk(body, false);
+        let mut two_uses = false;
+        for name in &screen.names {
+            if name.reads_outside_loops == 0 {
+                continue;
+            }
+            if name.writes != 1 || name.reads_after_definition < 2 {
+                return true;
+            }
+            two_uses = true;
+        }
+        two_uses && !needs_no_graph(ast, fn_node)
+    }
+
+    /// Finds the definitions that could be inlined in the statement `n` and the statements in it.
+    /// Returns false at a statement it does not know.
+    fn find_definitions(&mut self, n: NodeId) -> bool {
+        let ast = self.ast;
+        match n.get_token(ast) {
+            Token::BLOCK
+            | Token::IF
+            | Token::FOR
+            | Token::FOR_IN
+            | Token::FOR_OF
+            | Token::FOR_AWAIT_OF
+            | Token::WHILE
+            | Token::DO
+            | Token::SWITCH
+            | Token::SWITCH_BODY
+            | Token::CASE
+            | Token::DEFAULT_CASE
+            | Token::TRY
+            | Token::CATCH
+            | Token::LABEL
+            | Token::WITH => n.children(ast).all(|child| self.find_definitions(child)),
+            Token::VAR | Token::LET | Token::CONST => {
+                for name in n.children(ast) {
+                    if name.is_name(ast)
+                        && let Some(value) = name.get_last_child(ast)
+                    {
+                        self.add_definition(name, value, n);
+                    }
+                }
+                true
+            }
+            Token::EXPR_RESULT => {
+                if let Some(assign) = n.get_first_child(ast)
+                    && assign.is_assign(ast)
+                    && let Some(name) = assign.get_first_child(ast)
+                    && name.is_name(ast)
+                    && let Some(value) = assign.get_last_child(ast)
+                {
+                    self.add_definition(name, value, n);
+                }
+                true
+            }
+            Token::FUNCTION
+            | Token::RETURN
+            | Token::THROW
+            | Token::BREAK
+            | Token::CONTINUE
+            | Token::DEBUGGER
+            | Token::EMPTY => true,
+            // An expression, such as the condition of an `if`, has no statements in it but those
+            // of functions and classes.
+            _ => n
+                .get_parent(ast)
+                .is_some_and(|parent| !NodeUtil::is_statement_parent(ast, parent)),
+        }
+    }
+
+    fn add_definition(&mut self, name: NodeId, value: NodeId, statement: NodeId) {
+        let ast = self.ast;
+        if NodeUtil::has(ast, value, &Candidate::forbidden_rhs_node, &|ast, n| {
+            !n.is_function(ast)
+        }) {
+            return;
+        }
+        // The analysis leaves a value with types to the ordinary path.
+        if !(self.ast_analyzer.uses_types_for_local_optimization()
+            && subtree_has_uncolored_jstype(ast, value))
+            && self.ast_analyzer.may_have_side_effects(
+                &mut TypedAstAnalyzerContext {
+                    ast,
+                    type_registry: None,
+                },
+                value,
+            )
+        {
+            return;
+        }
+        let name = name.get_string_ref(ast);
+        let in_list = statement
+            .get_parent(ast)
+            .is_some_and(|parent| parent.is_block(ast));
+        self.mask |= Self::bit(name);
+        if let Some(known) = self.names.iter_mut().find(|known| known.name == name) {
+            // Two definitions.
+            known.definition = None;
+            return;
+        }
+        self.names.push(ScreenedName {
+            name,
+            definition: in_list.then_some(statement),
+            after_definition: false,
+            writes: 0,
+            reads_outside_loops: 0,
+            reads_after_definition: 0,
+        });
+    }
+
+    #[inline]
+    fn bit(name: &JsString) -> u64 {
+        1 << (name.hash_bits_u32() & 63)
+    }
+
+    /// Counts the reads and writes of the names in `n`, but not those in functions in it.
+    fn walk(&mut self, n: NodeId, in_loop: bool) {
+        let ast = self.ast;
+        let token = n.get_token(ast);
+        match token {
+            Token::NAME => {
+                if let Some(value) = n.get_first_child(ast) {
+                    self.walk(value, in_loop);
+                }
+                self.count(n, in_loop);
+            }
+            Token::FUNCTION => {
+                if let Some(name) = n.get_first_child(ast) {
+                    self.count(name, in_loop);
+                }
+            }
+            Token::BLOCK => {
+                let mut passed = false;
+                for statement in n.children(ast) {
+                    self.walk(statement, in_loop);
+                    if matches!(
+                        statement.get_token(ast),
+                        Token::VAR | Token::LET | Token::CONST | Token::EXPR_RESULT
+                    ) {
+                        for name in &mut self.names {
+                            if name.definition == Some(statement) {
+                                name.after_definition = true;
+                                passed = true;
+                            }
+                        }
+                    }
+                }
+                if passed {
+                    for name in &mut self.names {
+                        if name
+                            .definition
+                            .is_some_and(|statement| statement.get_parent(ast) == Some(n))
+                        {
+                            name.after_definition = false;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let in_loop = in_loop || NodeUtil::is_loop_structure(ast, n);
+                let mut child = n.get_first_child(ast);
+                while let Some(c) = child {
+                    self.walk(c, in_loop);
+                    child = c.get_next(ast);
+                }
+            }
+        }
+    }
+
+    fn count(&mut self, n: NodeId, in_loop: bool) {
+        let ast = self.ast;
+        let name = n.get_string_ref(ast);
+        if self.mask & Self::bit(name) == 0 {
+            return;
+        }
+        let Some(known) = self.names.iter_mut().find(|known| known.name == name) else {
+            return;
+        };
+        let parent = n.get_parent(ast).expect("a name in a function");
+        let parent_token = parent.get_token(ast);
+        let is_first = parent.get_first_child(ast) == Some(n);
+        match parent_token {
+            Token::VAR | Token::LET | Token::CONST => {
+                // A declaration without a value writes nothing, except as the head of a loop.
+                if n.has_children(ast)
+                    || !parent
+                        .get_parent(ast)
+                        .is_some_and(|list| list.is_block(ast))
+                {
+                    known.writes += 1;
+                }
+            }
+            Token::INC | Token::DEC | Token::CATCH | Token::PARAM_LIST => known.writes += 1,
+            _ if is_first && NodeUtil::is_assignment_op(ast, parent) => known.writes += 1,
+            _ => {
+                if !in_loop {
+                    known.reads_outside_loops += 1;
+                }
+                if (is_first
+                    && matches!(
+                        parent_token,
+                        Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF | Token::FUNCTION
+                    ))
+                    || NodeUtil::is_lhs_by_destructuring(ast, n)
+                {
+                    known.writes += 1;
+                } else if known.after_definition {
+                    known.reads_after_definition += 1;
+                }
+            }
+        }
+    }
+}
+
 fn analyze_function_readonly(
     ast: &Ast,
     convention: &dyn crate::coding_convention::CodingConvention,
@@ -1690,6 +1961,12 @@ fn analyze_function_readonly(
     body: NodeId,
     analysis: InlineAnalysis,
 ) -> FsivPlan {
+    if matches!(analysis, InlineAnalysis::DeferUses)
+        && *USE_SCREEN
+        && !CandidateScreen::may_have_candidate(ast, ast_analyzer, fn_node)
+    {
+        return FsivPlan::Clean;
+    }
     let vars = match FunctionVars::collect_for_fsiv(ast, fn_node) {
         Some(CollectedVars::Vars(vars)) => vars,
         Some(CollectedVars::TooManyVars) => return FsivPlan::TooManyVars,
@@ -2140,7 +2417,7 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                         < block_scope.get_var_count(compiler);
                     if too_many {
                         check_state!(
-                            matches!(plan, FsivPlan::TooManyVars | FsivPlan::NeedsSerial),
+                            !matches!(plan, FsivPlan::Apply(_)),
                             "CLOSURE_RS_FSIV_PARALLEL=verify: expected TooManyVars for %s",
                             fn_node.to_string(&compiler.ast)
                         );
@@ -3273,5 +3550,59 @@ mod tests {
             InlineAnalysis::for_body(&ast, body, usize::MAX),
             InlineAnalysis::Full
         ));
+    }
+
+    /// Whether something may be inlined in a function with this body.
+    fn may_have_candidate(body: &str) -> bool {
+        let mut compiler = crate::compiler::Compiler::new();
+        let script = compiler.parse_test_code(format!("function f(a, b) {{ {body} }}"));
+        let function = script.get_first_child(&compiler).unwrap();
+        let ast_analyzer = compiler.get_ast_analyzer();
+        CandidateScreen::may_have_candidate(&compiler, &ast_analyzer, function)
+    }
+
+    #[test]
+    fn screen_rules_out_functions_without_a_candidate() {
+        for body in [
+            "g(a)",
+            // The value has a side effect or is forbidden.
+            "var x = g(); return x",
+            "var x = a.b; return x",
+            "var x = [a]; return x",
+            // No read outside of a loop.
+            "var x = a; while (g()) h(x)",
+            // Two uses the only definition reaches.
+            "var x = a + 1; g(x); return x",
+            "var x; x = a + 1; if (x) g(x)",
+            "var x = a + 1; if (b) { g(x) } else { h(x) }",
+            "if (a) { var x = b + 1; g(x, x) }",
+        ] {
+            assert!(!may_have_candidate(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn screen_keeps_functions_with_a_candidate() {
+        for body in [
+            "var x = a + 1; return x",
+            // Another definition may leave this one a single use.
+            "var x = a + 1; g(x); x = b + 1; return x",
+            "var x = a + 1; g(x); x++; return x",
+            "var x = a + 1; g(x); [x] = b; return x",
+            "var x = a + 1; g(x); for (x in b) h(x);",
+            "x = a + 1; g(x); for (var x = b + 1; g(x);) h()",
+            // A read the definition does not reach.
+            "if (a) { var x = b + 1; g(x) } return x",
+            "g(x); var x = a + 1; return x",
+            // The graph may lack an edge.
+            "var x = a + 1; if (true) return x; return x",
+            "var x = a + 1; return; g(x, x)",
+            "var x = a + 1; try { g(x) } catch (e) { h(x) }",
+            "var x = a + 1; switch (b) { case 1: g(x); case 2: h(x) }",
+            // A statement `find_definitions` does not know.
+            "class C {} g(a)",
+        ] {
+            assert!(may_have_candidate(body), "{body}");
+        }
     }
 }
