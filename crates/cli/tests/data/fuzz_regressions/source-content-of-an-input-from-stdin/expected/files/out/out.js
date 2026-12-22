@@ -1,0 +1,1 @@
+window.only=1;

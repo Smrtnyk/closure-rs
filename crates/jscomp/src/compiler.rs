@@ -287,6 +287,8 @@ pub struct Compiler {
     /// `compile_chunks` so input source maps decode on a background thread while parsing and
     /// optimization run.
     defer_input_source_maps: bool,
+    /// Rust-only (performance divergence): see `set_sources_stay_unchanged`.
+    sources_stay_unchanged: bool,
     pending_source_map_files: Vec<Arc<crate::source_map_input::SourceMapInput>>,
 }
 
@@ -424,6 +426,7 @@ impl Compiler {
             defer_json_presence: false,
             deferred_json_presences: IndexMap::<_, _>::default(),
             defer_input_source_maps: false,
+            sources_stay_unchanged: false,
             pending_source_map_files: Vec::new(),
         }
     }
@@ -1738,6 +1741,19 @@ impl Compiler {
             }
         }
     }
+    /// Rust-only (performance divergence): `unchanged` promises that reading the code of any source
+    /// gives the same text until the last source map is written: each is a regular file, or in
+    /// memory, and no output is written to one of them before. The maps then read what they quote
+    /// of it when they are written, and else where Java reads it.
+    pub fn set_sources_stay_unchanged(&mut self, unchanged: bool) {
+        self.sources_stay_unchanged = unchanged;
+    }
+    /// Whether `add_files_to_source_map` reads files, so that when it runs matters.
+    fn source_map_reads_sources(&self) -> bool {
+        !self.sources_stay_unchanged
+            && self.source_map.is_some()
+            && self.get_options().get_source_map_include_sources_content()
+    }
     // port: Compiler#addFilesToSourceMap
     fn add_files_to_source_map(&self, files: &[Arc<SourceFile>]) {
         if self.get_options().get_source_map_include_sources_content()
@@ -1745,6 +1761,13 @@ impl Compiler {
         {
             let mut map = map.lock().unwrap();
             for file in files {
+                // A file that cannot be read is reported when it is parsed.
+                if !self.sources_stay_unchanged
+                    && let Ok(code) = file.get_code()
+                {
+                    map.add_source_file(&file.get_name().into(), Some(&code));
+                    continue;
+                }
                 // Rust-only (performance divergence): Java reads every file's code here; it is
                 // read when a map that names the file is written, without retaining it in
                 // `SourceFile::state.code`. For UTF-8 files on disk without in-memory code, read
@@ -4207,7 +4230,9 @@ impl Compiler {
         jobs: &[ChunkOutputJob<'_>],
         tracker: &mut crate::compiler_license_tracker::ChunkGraphAwareLicenseTracker,
     ) -> Option<Vec<PreparedChunkOutput>> {
-        if self.get_options().should_print_input_delimiter() {
+        // Java reads the sources again after it opened the files of the first chunk, one of which may
+        // be a source: the loop does it at that point.
+        if self.get_options().should_print_input_delimiter() || self.source_map_reads_sources() {
             return None;
         }
         let chunk_scripts: Vec<Vec<(i32, NodeId)>> = jobs

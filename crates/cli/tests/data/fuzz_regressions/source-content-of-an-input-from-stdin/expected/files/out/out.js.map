@@ -1,0 +1,9 @@
+{
+"version":3,
+"file":"out/out.js",
+"lineCount":1,
+"mappings":"AAAAA,MAAOC,KAAP,CAAc;",
+"sources":["/dev/stdin"],
+"sourcesContent":["window.only = 1;\n"],
+"names":["window","only"]
+}

@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "--js",
+  "/dev/stdin",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js",
+  "--create_source_map",
+  "out/out.js.map",
+  "--source_map_include_content"
+ ],
+ "stdin": "in.js",
+ "unix": true,
+ "origin": "What a pipe holds can be read once only, and sourcesContent was read again when the map was written (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js",
+  "out/out.js.map"
+ ]
+}

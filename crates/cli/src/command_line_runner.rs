@@ -3649,6 +3649,15 @@ impl CommandLineRunner {
             .map(Arc::new)
             .collect();
         let externs: Vec<_> = externs.into_iter().map(Arc::new).collect();
+        // Rust-only (performance divergence): see `Compiler::set_sources_stay_unchanged`. The names
+        // of the outputs of `--chunk=auto` are not known yet.
+        let unchanged = !create_common_js_modules
+            && self.base.sources_stay_unchanged(&options, &sources, &specs);
+        self.base
+            .compiler
+            .as_mut()
+            .unwrap()
+            .set_sources_stay_unchanged(unchanged);
         let mut chunks = None;
         if !specs.is_empty() {
             if !self.base.is_in_test_mode()

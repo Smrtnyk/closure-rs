@@ -1810,6 +1810,52 @@ impl<A, B> AbstractCommandLineRunner<A, B> {
         self.expand_command_line_path(options.get_source_map_output_path().unwrap(), for_chunk)
             .map(Some)
     }
+    /// Rust-only (performance divergence): whether the source maps of a run with the chunks `specs`
+    /// may read what they quote of `sources` when they are written
+    /// (`Compiler::set_sources_stay_unchanged`). What is written after the maps does not count: the
+    /// files of `processResults` that follow them, a saved state.
+    pub(crate) fn sources_stay_unchanged(
+        &mut self,
+        options: &CompilerOptions,
+        sources: &[Arc<SourceFile>],
+        specs: &[JsChunkSpec],
+    ) -> bool {
+        let config = &self.config;
+        // Debug logs have many names, and a saved compilation or a list of TypedASTs may bring other
+        // sources than `sources`.
+        if !options.get_source_map_include_sources_content()
+            || options.get_source_map_output_path().is_none()
+            || options.get_debug_log_directory().is_some()
+            || config.restored_compilation_stage != -1
+            || config.typed_ast_list_input_filename.is_some()
+            || self.is_in_test_mode()
+        {
+            return false;
+        }
+        let mut outputs = vec![
+            config.json_warnings_file.clone(),
+            config.js_output_file.clone(),
+            config.output_chunk_dependencies.clone().unwrap_or_default(),
+        ];
+        // A name that cannot be made is reported where the file would be written.
+        if specs.is_empty() {
+            let Ok(map) = self.expand_source_map_path(options, None) else {
+                return false;
+            };
+            outputs.extend(map);
+        }
+        for spec in specs {
+            let (Ok(code), Ok(map)) = (
+                self.get_chunk_output_file_name(&spec.name),
+                self.expand_source_map_path(options, Some(&spec.name)),
+            ) else {
+                return false;
+            };
+            outputs.push(code);
+            outputs.extend(map);
+        }
+        crate::unchanged_sources::stay_unchanged(sources, &outputs)
+    }
     // port: AbstractCommandLineRunner#openExternExportsStream
     pub fn open_extern_exports_stream(
         &self,

@@ -28,4 +28,5 @@ pub mod java_util_logging_level;
 pub mod jdk_globs;
 pub mod option_setup;
 pub mod out_of_scope;
+mod unchanged_sources;
 pub mod verifying_error_manager;
