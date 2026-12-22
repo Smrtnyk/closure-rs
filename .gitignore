@@ -6,6 +6,7 @@
 # Build outputs (cargo target directories at any level, work directories and reports, npm packs)
 /build/
 target/
+/gates/reports/
 dist/
 *.tgz
 # Downloaded corpus inputs (re-fetched and hash-verified by scripts)
