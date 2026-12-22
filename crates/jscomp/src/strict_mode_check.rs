@@ -50,7 +50,7 @@ use closure_jstype::prelude::*;
 use closure_regex::reg_exp_tree::RegExpTree;
 use closure_rhino::fast_hash::LookupSet;
 use closure_rhino::js_string::JsString;
-use closure_rhino::node::{Ast, NodeId};
+use closure_rhino::node::{Ast, NodeId, Prop, TokenSet};
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
 use std::sync::{Arc, LazyLock};
@@ -803,6 +803,25 @@ struct WorkerScopeFrame {
     start: usize,
     len: usize,
     bloom: u64,
+    /// The declared names once there are more than `FEW_NAMES`.
+    names: Option<LookupSet<JsString>>,
+}
+
+impl WorkerScopeFrame {
+    const FEW_NAMES: usize = 32;
+
+    /// Whether `name`, whose bit is `bit`, is declared in this scope. `entries` are those of the
+    /// stack.
+    #[inline]
+    fn declares(&self, entries: &[(JsString, NodeId)], name: &JsString, bit: u64) -> bool {
+        self.bloom & bit != 0
+            && match &self.names {
+                Some(names) => names.contains(name),
+                None => entries[self.start..self.start + self.len]
+                    .iter()
+                    .any(|(existing, _)| existing == name),
+            }
+    }
 }
 
 /// Rust-only (performance divergence): lazy read-only lexical/hoist scope tracker over `&Ast` for
@@ -861,6 +880,7 @@ impl WorkerScopeStack {
             start: 0,
             len: 0,
             bloom: 0,
+            names: None,
         });
     }
 
@@ -885,15 +905,18 @@ impl WorkerScopeStack {
         let name = name_node.get_string_ref(ast);
         let bit = name_bloom_bit(name);
         let frame = &mut self.frames[frame_idx];
-        if frame.bloom & bit != 0 {
-            let slice = &self.entries[frame.start..frame.start + frame.len];
-            if slice.iter().any(|(existing, _)| existing == name) {
-                return;
-            }
+        if frame.declares(&self.entries, name, bit) {
+            return;
         }
         frame.bloom |= bit;
         frame.len += 1;
         self.entries.push((name.clone(), name_node));
+        if let Some(names) = &mut frame.names {
+            names.insert(name.clone());
+        } else if frame.len > WorkerScopeFrame::FEW_NAMES {
+            let names = &self.entries[frame.start..frame.start + frame.len];
+            frame.names = Some(names.iter().map(|(name, _)| name.clone()).collect());
+        }
     }
 
     fn declare_lhs_in_frame(&mut self, ast: &Ast, frame_idx: usize, n: NodeId) {
@@ -1051,16 +1074,21 @@ impl WorkerScopeStack {
         {
             return true;
         }
-        if let Some(last) = self.frames.len().checked_sub(1) {
-            self.ensure_populated_through(ast, last);
-        }
+        // Any scope will do, so the declarations of an inner one are collected only if none around
+        // it has the name.
         let bit = name_bloom_bit(name);
-        for (frame, entries) in self.frames_inside_out() {
-            if frame.bloom & bit != 0 {
-                let slice = &entries[frame.start..frame.start + frame.len];
-                if slice.iter().any(|(existing, _)| existing == name) {
-                    return true;
-                }
+        if let Some(outer) = &self.outer {
+            let declares = |frame: &WorkerScopeFrame| frame.declares(&outer.entries, name, bit);
+            if outer.frames.iter().any(declares) {
+                return true;
+            }
+        }
+        for idx in 0..self.frames.len() {
+            if !self.frames[idx].populated {
+                self.populate_frame(ast, idx);
+            }
+            if self.frames[idx].declares(&self.entries, name, bit) {
+                return true;
             }
         }
         false
@@ -1073,11 +1101,11 @@ impl WorkerScopeStack {
         let imp = ImplicitVar::of(name);
         let bit = name_bloom_bit(name);
         for (frame, entries) in self.frames_inside_out() {
-            if frame.bloom & bit != 0 {
-                let slice = &entries[frame.start..frame.start + frame.len];
-                if let Some((_, node)) = slice.iter().find(|(existing, _)| existing == name) {
-                    return Some(*node);
-                }
+            if frame.declares(entries, name, bit) {
+                return entries[frame.start..frame.start + frame.len]
+                    .iter()
+                    .find(|(existing, _)| existing == name)
+                    .map(|&(_, node)| node);
             }
             if let Some(imp) = imp
                 && view_is_made_by_scope(ast, frame.root, imp)
@@ -1475,6 +1503,24 @@ struct ScriptCheckResult {
     global_reg_exp_properties_used: bool,
 }
 
+impl ScriptCheckResult {
+    /// How much was noted so far.
+    fn counts(&self) -> [usize; 10] {
+        [
+            self.leader_events.len(),
+            self.strict_errors.len(),
+            self.non_extern_errors.len(),
+            self.strict_gave_up.into(),
+            self.super_errors.len(),
+            self.side_effect_events.len(),
+            self.saw_protector_name.into(),
+            self.saw_j2cl_protector_name.into(),
+            self.regexp_errors.len(),
+            self.global_reg_exp_properties_used.into(),
+        ]
+    }
+}
+
 /// Rust-only (performance divergence): sibling statements of a large script that the walk of the
 /// script leaves to another worker, with the state of the walk where it stands.
 struct DeferredStatements {
@@ -1869,7 +1915,89 @@ impl<'a> ScriptWorker<'a> {
         }
     }
 
+    /// Rust-only (performance divergence): whether no check has anything to do or to note at `n`,
+    /// which goes for most nodes: one without JSDoc, whose token or name none of the checks looks
+    /// for, and whose value its parent uses. Java calls every check at every node. A build with
+    /// debug assertions still does, and compares.
+    #[inline]
+    fn is_quiet(&self, n: NodeId, parent: Option<NodeId>, token: Token) -> bool {
+        /// The tokens that `check_node` and what it calls look for, whatever the parent is, but for
+        /// those told apart below.
+        static LOOKED_FOR: TokenSet = TokenSet::of(&[
+            Token::ROOT,
+            Token::SCRIPT,
+            Token::MODULE_BODY,
+            // CheckJSDoc
+            Token::FUNCTION,
+            Token::ITER_REST,
+            Token::OBJECT_REST,
+            Token::DEFAULT_VALUE,
+            // Es6CheckModule, StrictModeCheck
+            Token::THIS,
+            Token::GETELEM,
+            Token::ASSIGN,
+            Token::DELPROP,
+            Token::OBJECTLIT,
+            Token::CLASS,
+            Token::WITH,
+            // CheckSuper
+            Token::SUPER,
+            Token::RETURN,
+            Token::MEMBER_FIELD_DEF,
+            Token::BLOCK,
+            // CheckRegExp
+            Token::REGEXP,
+        ]);
+        /// The parents that `NodeUtil::is_expression_result_used` tells apart.
+        static MAY_IGNORE_CHILD: TokenSet = TokenSet::of(&[
+            Token::BLOCK,
+            Token::EXPR_RESULT,
+            Token::CAST,
+            Token::HOOK,
+            Token::AND,
+            Token::OR,
+            Token::COALESCE,
+            Token::COMMA,
+            Token::FOR,
+        ]);
+        let ast = self.ctx.ast;
+        if LOOKED_FOR.contains(token)
+            || ast.node_has_any_prop(n, 1 << Prop::JSDOC_INFO as u8)
+            || parent.is_none_or(|parent| MAY_IGNORE_CHILD.contains(parent.get_token(ast)))
+        {
+            return false;
+        }
+        match token {
+            Token::NAME => {
+                let name = n.get_string_ref(ast);
+                // As long as "eval", "RegExp", "arguments" or a name of a protector function.
+                !matches!(name.length(), 4 | 6 | 9 | 15 | 19)
+                    && (self.module_imports_bloom == 0
+                        || self.module_imports_bloom & name_bloom_bit(name) == 0)
+            }
+            Token::GETPROP => {
+                // As long as "callee" and "caller"; the other property may be one of an import.
+                n.get_string_ref(ast).length() != 6
+                    && (self.module_imports_bloom == 0
+                        || !n.get_first_child(ast).unwrap().is_name(ast))
+            }
+            Token::CALL => !n.get_first_child(ast).unwrap().is_super(ast),
+            _ => true,
+        }
+    }
+
+    #[inline]
     fn visit_node(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
+        if !self.is_quiet(n, parent, token) {
+            self.check_node(n, parent, token);
+        } else if cfg!(debug_assertions) {
+            let before = self.result.counts();
+            self.check_node(n, parent, token);
+            assert_eq!(self.result.counts(), before, "{token} is not quiet");
+        }
+    }
+
+    fn check_node(&mut self, n: NodeId, parent: Option<NodeId>, token: Token) {
         let ast = self.ctx.ast;
 
         // 1. CheckJSDoc (leader callback #1)
@@ -2666,5 +2794,108 @@ impl StrictModeCheck {
         if let (Some(errors), Some(more)) = (&mut self.capture, non_extern.capture) {
             errors.extend(more);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::Compiler;
+    use closure_rhino::ir::IR;
+
+    // Rust-only: with few names in a scope and with more than `FEW_NAMES`.
+    #[test]
+    fn worker_scopes_of_any_size_find_their_names() {
+        for count in [0, 1, 31, 32, 33, 34, 100] {
+            let vars: String = (0..count)
+                .map(|i| format!("var v{i}; var v{i}; "))
+                .collect();
+            let mut compiler = Compiler::new();
+            let script = compiler.parse_test_code(format!(
+                "function f(p) {{ {vars} {{ let inner; let v0; }} var last; }}"
+            ));
+            let ast = &compiler.ast;
+            let function = script.get_first_child(ast).unwrap();
+            let body = function.get_last_child(ast).unwrap();
+            let last = body.get_last_child(ast).unwrap();
+            let block = last.get_previous(ast).unwrap();
+            let globals = LookupSet::from_iter([JsString::from("global")]);
+
+            let mut scopes = WorkerScopeStack::new(false);
+            for root in [function, body, block] {
+                scopes.push(root);
+            }
+            let is_declared = |scopes: &mut WorkerScopeStack, name: &str| {
+                scopes.is_declared(ast, &globals, &JsString::from(name))
+            };
+            // Found in the outermost scope, so that the inner ones are not looked at.
+            assert!(is_declared(&mut scopes, "p"));
+            assert_eq!(
+                scopes
+                    .frames
+                    .iter()
+                    .map(|f| f.populated)
+                    .collect::<Vec<_>>(),
+                [true, false, false]
+            );
+            for name in ["global", "last", "inner", "v0", "arguments"] {
+                assert!(is_declared(&mut scopes, name), "{name}");
+            }
+            for i in 0..count {
+                assert!(is_declared(&mut scopes, &format!("v{i}")));
+            }
+            for name in ["f", "w", "v", "v100"] {
+                assert!(!is_declared(&mut scopes, name), "{name}");
+            }
+            assert_eq!(scopes.frames[1].len, count + 1);
+            assert_eq!(
+                scopes.frames[1].names.is_some(),
+                count + 1 > WorkerScopeFrame::FEW_NAMES
+            );
+
+            // The innermost declaration, and of several in a scope the first.
+            let inner = scopes
+                .resolve_local_decl(ast, &JsString::from("v0"))
+                .unwrap();
+            assert_eq!(inner.get_grandparent(ast), Some(block));
+            scopes.pop();
+            assert!(!is_declared(&mut scopes, "inner"));
+            let mut var = body.get_first_child(ast);
+            for i in 0..count {
+                let decl = scopes.resolve_local_decl(ast, &JsString::from(format!("v{i}")));
+                assert_eq!(decl, var.unwrap().get_first_child(ast));
+                var = var.and_then(|var| var.get_next(ast)?.get_next(ast));
+            }
+            scopes.pop();
+            assert!(!is_declared(&mut scopes, "last"));
+            assert!(is_declared(&mut scopes, "p"));
+        }
+    }
+
+    // Rust-only: `visit_node` asserts that no check notes anything at a node called quiet.
+    #[test]
+    fn the_checks_note_what_they_look_for() {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code(
+            "function f(a) {
+               a, 1; a.b; arguments.callee; arguments.caller; x.callee; `t`; -a; a[0];
+               arguments = 1; eval = 2; delete a; with (a) {} var eval;
+               for (a.b; a.c; a.d) {} a && a.b; a ? a.b : a.c; f(a.b, a = a.c);
+               /** @const */ var c = JSCOMPILER_PRESERVE; $J2CL_PRESERVE$; return a;
+             }
+             var o = {x: 1, x: 2, get y() { return super.z; }, ...p, [q]: r};
+             class A { constructor() { super(); } }
+             class B extends A { constructor(...[r = 1]) { this.a; super(); } z = super.w; }
+             class C extends A { constructor() {} static { super.x; this.y; } }
+             super.x; super();",
+        );
+        let root = IR::root(&mut compiler, &[script]);
+        let noted = run_parallel_leading(&mut compiler, root, &[script], 1, CheckLevel::ERROR);
+        assert!(noted.strict_gave_up);
+        assert!(noted.strict_errors.len() > 3);
+        assert!(noted.non_extern_errors.len() > 2);
+        assert!(noted.super_errors.len() > 3);
+        assert!(noted.side_effect_events.len() > 5);
+        assert!(noted.saw_protector_name && noted.saw_j2cl_protector_name);
     }
 }
