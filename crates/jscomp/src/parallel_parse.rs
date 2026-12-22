@@ -39,6 +39,7 @@ use crate::{
 use closure_parsing::{config::Config, parser_runner::ParseResult, parser_runner::ParserRunner};
 use closure_rhino::{
     fast_hash::IndexMap,
+    helper_threads::{available_cpus, run_on_threads},
     js_string::JsString,
     node::{Ast, NodeId},
     static_source_file::{SourceKind, StaticSourceFile},
@@ -93,15 +94,6 @@ pub(crate) static PARALLEL_ANALYSIS: std::sync::LazyLock<ParallelAnalysisMode> =
 /// Rust-only (performance divergence): the source length, in UTF-16 units, from which
 /// `parallel_thread_count_for_long_pass` starts a thread.
 pub(crate) const LONG_PASS_MIN_CHARS: usize = 500_000;
-
-/// Rust-only (performance divergence): `std::thread::available_parallelism`, asked once per
-/// process (on Linux it reads the process's affinity and cgroup quota files each time, and the
-/// parallel sections ask before each pass).
-fn available_cpus() -> usize {
-    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CPUS
-        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
-}
 
 /// Rust-only (performance divergence): controls unified preparse (shared `JsString` / dependency
 /// info between `start_early` and `parse_inputs`, O(1) `ptr_eq`, and `start_early` on `PRUNE`).
@@ -323,7 +315,8 @@ fn long_pass_budget(work_chars: usize) -> (usize, usize) {
 /// Rust-only (performance divergence): executes `work(index, item)` across up to `threads` scoped
 /// worker threads with atomic work stealing and `COMPILER_STACK_SIZE` stacks, collecting `Some`
 /// results per worker. The calling thread participates as one worker so `threads` spawns only
-/// `threads - 1` OS threads. Falls back to inline execution when `threads < 2` or `items.len() < 2`.
+/// `threads - 1` OS threads, and does the work of those that cannot be started. Falls back to
+/// inline execution when `threads < 2` or `items.len() < 2`.
 pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
     thread_name: &str,
     threads: usize,
@@ -344,48 +337,30 @@ pub(crate) fn run_scoped_indexed<T: Sync, R: Send>(
         return vec![local];
     }
     let next = AtomicUsize::new(0);
-    let work_ref = &work;
-    std::thread::scope(|scope| {
-        let spawn_count = worker_count - 1;
-        let mut handles = Vec::with_capacity(spawn_count);
-        for _ in 0..spawn_count {
-            let next = &next;
-            let handle = std::thread::Builder::new()
-                .name(thread_name.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        if let Some(res) = work_ref(idx, item) {
-                            local.push((idx, res));
-                        }
-                    }
-                    local
-                })
-                .expect("spawn scoped worker");
-            handles.push(handle);
-        }
-        let mut caller_local = Vec::new();
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            if let Some(res) = work_ref(idx, item) {
-                caller_local.push((idx, res));
+    run_on_threads(
+        worker_count,
+        || worker_thread(thread_name),
+        || {
+            let mut local = Vec::new();
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                if let Some(res) = work(idx, item) {
+                    local.push((idx, res));
+                }
             }
-        }
-        let mut out = Vec::with_capacity(worker_count);
-        out.push(caller_local);
-        for h in handles {
-            out.push(h.join().expect("scoped worker panicked"));
-        }
-        out
-    })
+            local
+        },
+    )
+}
+
+/// A helper thread for work that recurses like the compiler thread's.
+pub(crate) fn worker_thread(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
 }
 
 /// Rust-only (performance divergence): executes `work(index, item)` across up to `threads` scoped
@@ -480,38 +455,19 @@ pub(crate) fn run_scoped_for_each<T: Sync>(
         return;
     }
     let next = AtomicUsize::new(0);
-    let work_ref = &work;
-    std::thread::scope(|scope| {
-        let spawn_count = worker_count - 1;
-        let mut handles = Vec::with_capacity(spawn_count);
-        for _ in 0..spawn_count {
-            let next = &next;
-            let handle = std::thread::Builder::new()
-                .name(thread_name.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        work_ref(idx, item);
-                    }
-                })
-                .expect("spawn scoped worker");
-            handles.push(handle);
-        }
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            work_ref(idx, item);
-        }
-        for h in handles {
-            h.join().expect("scoped worker panicked");
-        }
-    });
+    run_on_threads(
+        worker_count,
+        || worker_thread(thread_name),
+        || {
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                work(idx, item);
+            }
+        },
+    );
 }
 
 /// The parsing of a compilation's inputs on worker threads (`start` ... `finish`).
@@ -1045,11 +1001,7 @@ fn start_jobs(
     let workers = (0..threads.min(shared.jobs.len()))
         .filter_map(|_| {
             let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name(THREAD_NAME.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn(move || work(&shared))
-                .ok()
+            worker_thread(THREAD_NAME).spawn(move || work(&shared)).ok()
         })
         .collect();
     compiler.preparser = Some(Preparser {

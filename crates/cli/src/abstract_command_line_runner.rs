@@ -2334,12 +2334,11 @@ impl
             (Some((var_path, var_map)), Some((prop_path, prop_map))) => {
                 // Rust-only (performance divergence): write variable and property renaming reports
                 // concurrently; report any variable-map error first to match sequential order.
-                let (var_res, prop_res) = std::thread::scope(|scope| {
-                    let h = scope.spawn(|| prop_map.save(&prop_path));
-                    let v = var_map.save(&var_path);
-                    let p = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-                    (v, p)
-                });
+                let (prop_res, var_res) = closure_rhino::helper_threads::run_beside(
+                    std::thread::Builder::new(),
+                    || prop_map.save(&prop_path),
+                    || var_map.save(&var_path),
+                );
                 var_res.map_err(RunnerException::from)?;
                 prop_res.map_err(RunnerException::from)?;
             }
@@ -2862,18 +2861,27 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                 let legacy_charset = self.legacy_output_charset.unwrap_or(Charset::UTF_8);
                 let map_charset = self.output_charset2.unwrap_or(Charset::UTF_8);
                 let include_trailing_newline = self.config.include_trailing_newline;
-                let total_budget = std::thread::available_parallelism()
-                    .map_or(1, usize::from)
-                    .clamp(1, 8);
+                let total_budget = closure_rhino::helper_threads::available_cpus().clamp(1, 8);
                 let per_chunk_threads = (total_budget / open_tasks.len()).max(2).min(total_budget);
-                let results: Vec<
-                    Result<Result<(), RunnerException>, Box<dyn std::any::Any + Send>>,
-                > = std::thread::scope(|scope| {
-                    let handles: Vec<_> = open_tasks
-                        .into_iter()
-                        .map(|(js_file, map_file, wrapper, code, mut prepared_chunk)| {
+                let tasks: Vec<_> = open_tasks
+                    .into_iter()
+                    .map(|task| std::sync::Mutex::new(Some(task)))
+                    .collect();
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let mut results = closure_rhino::helper_threads::run_on_threads(
+                    if total_budget < 2 { 1 } else { tasks.len() },
+                    std::thread::Builder::new,
+                    || {
+                        let mut done = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(task) = tasks.get(idx) else {
+                                break;
+                            };
+                            let (js_file, map_file, wrapper, code, mut prepared_chunk) =
+                                task.lock().unwrap().take().unwrap();
                             prepared_chunk.set_source_map_threads(per_chunk_threads);
-                            scope.spawn(move || {
+                            let written =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                                     let mut js_out = crate::java_io::EncodedWriter::new(
                                         Box::new(std::io::BufWriter::with_capacity(
@@ -2970,17 +2978,18 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                                     use crate::java_io::OutputWriter as _;
                                     map_out.flush().map_err(RunnerException::from)?;
                                     map_out.close().map_err(RunnerException::from)?;
-                                    Ok(())
-                                }))
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                        .collect()
-                });
-                for res in results {
+                                    Ok::<(), RunnerException>(())
+                                }));
+                            done.push((idx, written));
+                        }
+                        done
+                    },
+                )
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+                results.sort_unstable_by_key(|&(idx, _)| idx);
+                for (_, res) in results {
                     match res {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => return Err(err),

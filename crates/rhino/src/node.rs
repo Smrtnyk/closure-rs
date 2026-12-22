@@ -1942,9 +1942,7 @@ impl Ast {
                 ) {
                     return 1;
                 }
-                std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(8)
+                crate::helper_threads::available_cpus().min(8)
             });
             cpus.min(work_items)
         }
@@ -2228,34 +2226,31 @@ impl Ast {
                         let scripts_ref: &[NodeId] = &uncached_children;
                         let next_idx = std::sync::atomic::AtomicUsize::new(0);
                         type ScriptSizeBatch = (Vec<(u32, u16, u8)>, Vec<(NodeId, u32)>);
-                        let results: Vec<ScriptSizeBatch> = std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(threads);
-                            for _ in 0..threads {
-                                let next_idx = &next_idx;
-                                handles.push(scope.spawn(move || {
-                                    let mut stack = Vec::new();
-                                    let mut small_out = Vec::new();
-                                    let mut large_out = Vec::new();
-                                    loop {
-                                        let i = next_idx
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        if i >= scripts_ref.len() {
-                                            break;
-                                        }
-                                        count_script_readonly(
-                                            links_ref,
-                                            large_ref,
-                                            scripts_ref[i],
-                                            &mut stack,
-                                            &mut small_out,
-                                            &mut large_out,
-                                        );
+                        let results: Vec<ScriptSizeBatch> = crate::helper_threads::run_on_threads(
+                            threads,
+                            std::thread::Builder::new,
+                            || {
+                                let mut stack = Vec::new();
+                                let mut small_out = Vec::new();
+                                let mut large_out = Vec::new();
+                                loop {
+                                    let i =
+                                        next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if i >= scripts_ref.len() {
+                                        break;
                                     }
-                                    (small_out, large_out)
-                                }));
-                            }
-                            handles.into_iter().map(|h| h.join().unwrap()).collect()
-                        });
+                                    count_script_readonly(
+                                        links_ref,
+                                        large_ref,
+                                        scripts_ref[i],
+                                        &mut stack,
+                                        &mut small_out,
+                                        &mut large_out,
+                                    );
+                                }
+                                (small_out, large_out)
+                            },
+                        );
                         for (small_out, large_out) in results {
                             for (idx, clamped, tokens) in small_out {
                                 self.links[idx as usize].set_subtree_size(clamped, tokens);

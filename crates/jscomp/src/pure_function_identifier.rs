@@ -6024,23 +6024,11 @@ impl PureFunctionIdentifier {
                 }
                 local
             };
-            let batches = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(threads - 1);
-                for t in 1..threads {
-                    handles.push(
-                        std::thread::Builder::new()
-                            .name(format!("pfi-body-{t}"))
-                            .spawn_scoped(s, run_loop)
-                            .expect("failed to spawn pfi-body worker"),
-                    );
-                }
-                let mut all = Vec::with_capacity(threads);
-                all.push(run_loop());
-                for h in handles {
-                    all.push(h.join().expect("pfi-body worker panicked"));
-                }
-                all
-            });
+            let batches = closure_rhino::helper_threads::run_on_threads(
+                threads,
+                || std::thread::Builder::new().name("pfi-body".into()),
+                run_loop,
+            );
             for batch in batches {
                 for res in batch {
                     match res {

@@ -2515,12 +2515,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
         }
 
         let accessors = accessor_summary.get_accessors();
-        let (merged_names, merged_props) = std::thread::scope(|scope| {
-            let names_handle = scope.spawn(move || merge_uncached_buckets(name_buckets, None));
-            let props = merge_uncached_buckets(prop_buckets, Some(accessors));
-            let names = names_handle.join().expect("optcalls name merge panicked");
-            (names, props)
-        });
+        let (merged_names, merged_props) = closure_rhino::helper_threads::run_beside(
+            std::thread::Builder::new(),
+            move || merge_uncached_buckets(name_buckets, None),
+            || merge_uncached_buckets(prop_buckets, Some(accessors)),
+        );
         references.names = merged_names;
         references.props = merged_props;
         if let Some(bundled) = bundled {
@@ -3005,21 +3004,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
                         local_props: rec_props.local_strings,
                     }
                 };
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(worker_count - 1);
-                    for _ in 1..worker_count {
-                        let h = std::thread::Builder::new()
-                            .name("closure-optcalls".into())
-                            .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                            .spawn_scoped(scope, run_worker)
-                            .expect("spawn optcalls worker");
-                        handles.push(h);
-                    }
-                    worker_results.push(run_worker());
-                    for h in handles {
-                        worker_results.push(h.join().expect("optcalls worker panicked"));
-                    }
-                });
+                worker_results.extend(closure_rhino::helper_threads::run_on_threads(
+                    worker_count,
+                    || crate::parallel_parse::worker_thread("closure-optcalls"),
+                    run_worker,
+                ));
             }
         }
 
@@ -3325,12 +3314,11 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             };
 
             if merge_threads >= 2 {
-                let ((n, nm), (p, pm)) = std::thread::scope(|scope| {
-                    let nh = scope.spawn(move || run_names(1));
-                    let p = run_props(merge_threads);
-                    let n = nh.join().expect("optcalls name merge panicked");
-                    (n, p)
-                });
+                let ((n, nm), (p, pm)) = closure_rhino::helper_threads::run_beside(
+                    std::thread::Builder::new(),
+                    move || run_names(1),
+                    || run_props(merge_threads),
+                );
                 (n, nm, p, pm)
             } else {
                 let (n, nm) = run_names(1);
@@ -3344,20 +3332,19 @@ impl<'a> ReferenceMapBuilder<'a, '_, '_> {
             let is_global_ref = &is_global_name;
             let is_not_acc_ref = &is_not_accessor_prop;
             if merge_threads >= 2 {
-                let ((n, nm), (p, pm)) = std::thread::scope(|scope| {
-                    let nh = scope.spawn(move || {
-                        full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, 1)
-                    });
-                    let p = full_merge_symbols(
-                        entries_ref,
-                        prop_uni_ref,
-                        is_not_acc_ref,
-                        true,
-                        merge_threads,
-                    );
-                    let n = nh.join().expect("optcalls full name merge panicked");
-                    (n, p)
-                });
+                let ((n, nm), (p, pm)) = closure_rhino::helper_threads::run_beside(
+                    std::thread::Builder::new(),
+                    || full_merge_symbols(entries_ref, name_uni_ref, is_global_ref, false, 1),
+                    || {
+                        full_merge_symbols(
+                            entries_ref,
+                            prop_uni_ref,
+                            is_not_acc_ref,
+                            true,
+                            merge_threads,
+                        )
+                    },
+                );
                 (n, nm, p, pm)
             } else {
                 let (n, nm) =

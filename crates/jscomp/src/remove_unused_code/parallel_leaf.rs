@@ -104,46 +104,21 @@ fn run_scoped_with_state<T: Sync, S, R: Send>(
         return vec![finish(state)];
     }
     let next = AtomicUsize::new(0);
-    let init_ref = &init_state;
-    let work_ref = &work;
-    let finish_ref = &finish;
-    std::thread::scope(|scope| {
-        let spawn_count = worker_count - 1;
-        let mut handles = Vec::with_capacity(spawn_count);
-        for _ in 0..spawn_count {
-            let next = &next;
-            let handle = std::thread::Builder::new()
-                .name(thread_name.into())
-                .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, move || {
-                    let mut state = init_ref();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(idx) else {
-                            break;
-                        };
-                        work_ref(&mut state, idx, item);
-                    }
-                    finish_ref(state)
-                })
-                .expect("spawn scoped worker");
-            handles.push(handle);
-        }
-        let mut caller_state = init_ref();
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            work_ref(&mut caller_state, idx, item);
-        }
-        let mut results = Vec::with_capacity(worker_count);
-        results.push(finish_ref(caller_state));
-        for handle in handles {
-            results.push(handle.join().expect("scoped worker panicked"));
-        }
-        results
-    })
+    closure_rhino::helper_threads::run_on_threads(
+        worker_count,
+        || crate::parallel_parse::worker_thread(thread_name),
+        || {
+            let mut state = init_state();
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(idx) else {
+                    break;
+                };
+                work(&mut state, idx, item);
+            }
+            finish(state)
+        },
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

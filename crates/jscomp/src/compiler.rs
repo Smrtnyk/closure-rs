@@ -1721,6 +1721,7 @@ impl Compiler {
                     && crate::parallel_parse::can_spawn_background_worker()
                 {
                     let bg_maps = maps.clone();
+                    // If it cannot be started, the maps are decoded where they are first used.
                     let _ = std::thread::Builder::new()
                         .name("closure-sourcemap".into())
                         .spawn(move || {
@@ -4229,20 +4230,11 @@ impl Compiler {
         let (printed, map_ready) = {
             let this = &*self;
             let (ast, options) = (&this.ast, this.get_options());
-            std::thread::scope(|scope| {
-                let printing = std::thread::Builder::new()
-                    .name("closure-codegen".into())
-                    .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                    .spawn_scoped(scope, || {
-                        Self::print_scripts_on_workers(ast, options, threads, &scripts, true)
-                    })
-                    .expect("spawn scoped worker");
-                let map_ready = gather_source_map && this.ready_source_map_for_copies();
-                let printed = printing
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                (printed, map_ready)
-            })
+            closure_rhino::helper_threads::run_beside(
+                crate::parallel_parse::worker_thread("closure-codegen"),
+                || Self::print_scripts_on_workers(ast, options, threads, &scripts, true),
+                || gather_source_map && this.ready_source_map_for_copies(),
+            )
         };
         let mut printed = printed.into_iter();
         let mut prepared = Vec::with_capacity(jobs.len());
@@ -4904,28 +4896,23 @@ impl Compiler {
                 let (held_code, script_mappings, map_ready) = if print_threads >= 2 {
                     let this = &*compiler;
                     let (ast, options) = (&this.ast, this.get_options());
-                    let (printed, map_ready) = std::thread::scope(|scope| {
-                        let printing = std::thread::Builder::new()
-                            .name("closure-codegen".into())
-                            .stack_size(crate::compiler_executor::COMPILER_STACK_SIZE)
-                            .spawn_scoped(scope, || {
-                                Self::print_scripts_on_workers(
-                                    ast,
-                                    options,
-                                    print_threads,
-                                    &scripts,
-                                    false,
-                                )
-                            })
-                            .expect("spawn scoped worker");
-                        let map_ready = build_parallel_source_map
-                            && gather_source_map
-                            && this.ready_single_binary_source_map_for_copies();
-                        let printed = printing
-                            .join()
-                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                        (printed, map_ready)
-                    });
+                    let (printed, map_ready) = closure_rhino::helper_threads::run_beside(
+                        crate::parallel_parse::worker_thread("closure-codegen"),
+                        || {
+                            Self::print_scripts_on_workers(
+                                ast,
+                                options,
+                                print_threads,
+                                &scripts,
+                                false,
+                            )
+                        },
+                        || {
+                            build_parallel_source_map
+                                && gather_source_map
+                                && this.ready_single_binary_source_map_for_copies()
+                        },
+                    );
                     let printed: Vec<PrintedScript> = printed
                         .into_iter()
                         .map(|p| p.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))

@@ -23,6 +23,7 @@ pub mod dtoa;
 pub mod error_reporter;
 pub mod fast_hash;
 pub mod hamt_pmap;
+pub mod helper_threads;
 pub mod input_id;
 pub mod ir;
 pub mod java_lang;

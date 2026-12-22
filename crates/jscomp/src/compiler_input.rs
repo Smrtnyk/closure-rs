@@ -887,10 +887,16 @@ impl CompilerInput {
                 let chunks_out: Vec<Vec<(usize, PrebuiltEntry)>> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
                     for chunk in remaining.chunks(chunk_size) {
-                        let loader = loader.clone();
-                        handles.push(scope.spawn(move || run_chunk(chunk, loader)));
+                        let on_thread = loader.clone();
+                        let handle = std::thread::Builder::new()
+                            .spawn_scoped(scope, move || run_chunk(chunk, on_thread));
+                        // This thread does the chunk of a thread that cannot be started.
+                        handles.push(handle.map_err(|_| run_chunk(chunk, loader.clone())));
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    handles
+                        .into_iter()
+                        .map(|chunk| chunk.map_or_else(|done| done, |h| h.join().unwrap()))
+                        .collect()
                 });
                 for chunk in chunks_out {
                     for (idx, entry) in chunk {

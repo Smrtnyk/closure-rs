@@ -27,6 +27,7 @@ use crate::{
     util::Util,
 };
 use closure_rhino::fast_hash::{IndexMap, LookupMap};
+use closure_rhino::helper_threads::{available_cpus, run_on_threads};
 use closure_rhino::js_string::JsString;
 const UNMAPPED: i32 = -1;
 use std::fmt::{self, Write};
@@ -487,9 +488,7 @@ impl SourceMapGeneratorV3 {
                     .and_then(Option::as_ref)
             })
             .collect();
-        let threads = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .clamp(1, 8);
+        let threads = available_cpus().clamp(1, 8);
         Self::write_sources_content_entries(out, &entries, threads)
     }
 
@@ -602,8 +601,9 @@ impl SourceMapGeneratorV3 {
             let mut write_res: Result<(), Result<fmt::Error, Box<dyn std::any::Any + Send>>> =
                 Ok(());
             std::thread::scope(|scope| {
+                let mut helpers = 0;
                 for _ in 0..workers {
-                    scope.spawn(|| {
+                    let helper = std::thread::Builder::new().spawn_scoped(scope, || {
                         loop {
                             let idx = {
                                 let mut guard = state.lock().unwrap();
@@ -637,9 +637,18 @@ impl SourceMapGeneratorV3 {
                             }
                         }
                     });
+                    match helper {
+                        Ok(_) => helpers += 1,
+                        // Another one would not start either.
+                        Err(_) => break,
+                    }
                 }
                 for write_idx in 0..total {
-                    let res = {
+                    let res = if helpers == 0 {
+                        // No helper could be started: this thread does their work too.
+                        Ok(entries[write_idx]
+                            .map(|content| Self::escape_source_content_to_string(content, verify)))
+                    } else {
                         let mut guard = state.lock().unwrap();
                         loop {
                             if let Some(res) = guard.slots[write_idx % window].take() {
@@ -2415,24 +2424,16 @@ impl SourceMapGeneratorV3 {
                 .map(|_| std::sync::Mutex::new(None))
                 .collect();
             let next_idx = AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= num_slices {
-                                break;
-                            }
-                            let slice = inputs[idx].lock().unwrap().take().unwrap();
-                            let blocks = encode_slice(
-                                slice,
-                                plans[idx],
-                                &source_remaps[idx],
-                                &name_remaps[idx],
-                            );
-                            *outputs[idx].lock().unwrap() = Some(blocks);
-                        }
-                    });
+            run_on_threads(workers, std::thread::Builder::new, || {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= num_slices {
+                        break;
+                    }
+                    let slice = inputs[idx].lock().unwrap().take().unwrap();
+                    let blocks =
+                        encode_slice(slice, plans[idx], &source_remaps[idx], &name_remaps[idx]);
+                    *outputs[idx].lock().unwrap() = Some(blocks);
                 }
             });
             outputs
