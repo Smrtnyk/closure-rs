@@ -1,0 +1,45 @@
+a.js:2:38: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. @lends tag incompatible with other annotations. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  2| /** @type {number} @lends {A.prototype} */ var q1 = 1;
+                                           ^
+
+a.js:3:39: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. @lends tag incompatible with other annotations. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  3| /** @type {number} @lends {A.prototype @const */ var q2 = 1;
+                                            ^
+
+a.js:3:39: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. expected closing } See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  3| /** @type {number} @lends {A.prototype @const */ var q2 = 1;
+                                            ^
+
+a.js:4:38: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. @lends tag incompatible with other annotations. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  4| /** @type {number} @lends A.prototype */ var q3 = 1;
+                                           ^
+
+a.js:6:23: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. @lends tag incompatible with other annotations. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  6|  *  @lends {A.prototype
+                            ^
+
+a.js:6:23: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. expected closing } See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  6|  *  @lends {A.prototype
+                            ^
+
+a.js:9:12: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. expected closing } See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+   9|  *  @lends {
+                  ^
+
+a.js:9:12: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. missing object name in @lends tag. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+   9|  *  @lends {
+                  ^
+
+a.js:15:45: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. @lends tag incompatible with other annotations. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  15| var q7 = /** @constructor @lends {A.prototype} */ ({a: 1});
+                                                   ^
+
+a.js:15:51: WARNING - [JSC_MISPLACED_ANNOTATION] Misplaced function annotation. This JSDoc is not attached to a function node. Are you missing parentheses?
+  15| var q7 = /** @constructor @lends {A.prototype} */ ({a: 1});
+                                                         ^^^^^^
+
+a.js:17:10: WARNING - [JSC_TYPE_PARSE_ERROR] Bad type annotation. @lends tag incompatible with other annotations. See https://github.com/google/closure-compiler/wiki/Annotating-JavaScript-for-the-Closure-Compiler for more information.
+  17|  @lends {A} text */ ({a: 1});
+                ^
+
+0 error(s), 11 warning(s), 100.0% typed
