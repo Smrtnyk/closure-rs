@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "like inline-object-literals-assigned-in-nested-function, with a function declaration (review of the performance work of 20261216.1.0, wrong in earlier releases since 20261201.1.0)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

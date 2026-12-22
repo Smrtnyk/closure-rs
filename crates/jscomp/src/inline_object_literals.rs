@@ -252,6 +252,12 @@ struct CandidateNames {
     /// nested function) at least one candidate `OBJECTLIT` assignment. A `FUNCTION` absent from
     /// this set cannot declare any inlinable object variable.
     candidate_fns: LookupSet<NodeId>,
+    /// Rust-only (performance divergence): for each function of `candidate_fns`, the names in it that
+    /// a candidate `OBJECTLIT` is assigned to without declaring them (`x = {}`), in the function
+    /// itself or in one nested in it. `after_exit_scope` asks it whether the function assigns an
+    /// object to a variable declared outside it. The traversal cannot tell: it does not visit the
+    /// `OBJECTLIT`s of a body whose reference sites are replayed.
+    assigned_names: LookupMap<NodeId, Vec<NodeId>>,
     /// Rust-only (performance divergence): hoisted global function declarations present in
     /// `candidate_fns`. When all of these are cached clean (or the list is empty), no hoisted
     /// global jump can split an object, so the full mutating run can use
@@ -851,6 +857,15 @@ impl CandidateNames {
                 if encl.is_empty() {
                     names.has_script_level_object_lit = true;
                 } else {
+                    if matches!(raw.target_kind, ObjLitTargetKind::AnyEnclosing) {
+                        for &fn_node in encl {
+                            names
+                                .assigned_names
+                                .entry(fn_node)
+                                .or_default()
+                                .push(raw.lhs);
+                        }
+                    }
                     let ast = &compiler.ast;
                     for &fn_node in encl {
                         if !names.candidate_fns.insert(fn_node) {
@@ -891,6 +906,15 @@ impl CandidateNames {
                 if encl.is_empty() {
                     names.has_script_level_object_lit = true;
                 } else {
+                    if matches!(raw.target_kind, ObjLitTargetKind::AnyEnclosing) {
+                        for &fn_node in encl {
+                            names
+                                .assigned_names
+                                .entry(fn_node)
+                                .or_default()
+                                .push(raw.lhs);
+                        }
+                    }
                     let ast = &compiler.ast;
                     for &fn_node in encl {
                         if !names.candidate_fns.insert(fn_node) {
@@ -2148,14 +2172,11 @@ struct ActiveScopeFrame {
 }
 
 /// Rust-only (performance divergence): frame pushed while traversing a `FUNCTION` to track
-/// whether any object literal split occurred inside it and whether any `OBJECTLIT` assignment
-/// inside it targeted a variable declared outside it.
+/// whether any object literal split occurred inside it.
 struct ActiveFnFrame {
     fn_node: NodeId,
     is_global_or_class_member: bool,
-    outer_depth: i32,
     did_split: bool,
-    has_outer_objlit: bool,
 }
 
 /// Builds up information about nodes in each scope. When exiting the scope, inspects all variables
@@ -2564,16 +2585,13 @@ impl Behavior for InliningBehavior {
                     .as_ref()
                     .is_none_or(|c| c.candidate_fns.contains(&n));
             if is_global_or_class_member || track_nested {
-                let outer_depth = t.get_scope().get_depth(t.get_compiler());
                 self.fn_stack.push(ActiveFnFrame {
                     fn_node: n,
                     is_global_or_class_member,
-                    outer_depth,
                     did_split: false,
-                    has_outer_objlit: false,
                 });
             }
-        } else if *NESTED_CLEAN_MODE != NestedCleanMode::Off
+        } else if *NESTED_CLEAN_MODE == NestedCleanMode::Verify
             && !self.fn_stack.is_empty()
             && n.is_object_lit(t)
             && let Some(p) = parent
@@ -2583,18 +2601,7 @@ impl Behavior for InliningBehavior {
         {
             let scope = t.get_scope();
             let var = scope.get_var_of_node(t.get_compiler(), lhs);
-            let target_depth = var.map_or(-1, |v| {
-                let compiler = t.get_compiler();
-                v.get_scope(compiler).get_depth(compiler)
-            });
-            for frame in &mut self.fn_stack {
-                if frame.outer_depth >= target_depth {
-                    frame.has_outer_objlit = true;
-                }
-            }
-            if *NESTED_CLEAN_MODE == NestedCleanMode::Verify
-                && let Some(names) = &self.candidates
-            {
+            if let Some(names) = &self.candidates {
                 let var_scope_root = var.map(|v| v.get_scope_root(t.get_compiler()));
                 let mut cur = parent;
                 while let Some(anc) = cur {
@@ -2739,8 +2746,18 @@ impl Behavior for InliningBehavior {
                     if *NESTED_CLEAN_MODE == NestedCleanMode::Verify
                         && let Some(names) = &self.candidates
                     {
-                        let mut cur = Some(scope_root);
-                        while let Some(anc) = cur {
+                        // Neither the scope nor an assignment of an object to the variable may
+                        // lie in such a function.
+                        let assigned = reference_info
+                            .references
+                            .iter()
+                            .filter(|r| r.get_parent(compiler).is_assign(compiler));
+                        let starts =
+                            std::iter::once(scope_root).chain(assigned.map(|r| r.get_node()));
+                        let ancestors = starts.flat_map(|start| {
+                            std::iter::successors(Some(start), |n| n.get_parent(compiler))
+                        });
+                        for anc in ancestors {
                             if anc.is_function(compiler)
                                 && names.verify_clean_local_fns.contains(&anc)
                             {
@@ -2752,7 +2769,6 @@ impl Behavior for InliningBehavior {
                                     scope_root.to_string(compiler)
                                 );
                             }
-                            cur = anc.get_parent(compiler);
                         }
                     }
                     if let Some((node, deferred)) = self.verify_regions.last() {
@@ -2832,13 +2848,12 @@ impl Behavior for InliningBehavior {
             && !frame.did_split
             && !(self.early_stop_on_split && self.found_split)
         {
-            let is_candidate_fn = self
-                .candidates
-                .as_ref()
-                .is_none_or(|c| c.candidate_fns.contains(&frame.fn_node));
             let cache_local = *NESTED_CLEAN_MODE != NestedCleanMode::Off
-                && !frame.has_outer_objlit
-                && is_candidate_fn;
+                && self
+                    .candidates
+                    .as_ref()
+                    .is_some_and(|c| c.candidate_fns.contains(&frame.fn_node))
+                && !self.may_assign_object_to_outer_variable(t, frame.fn_node);
             if frame.is_global_or_class_member || cache_local {
                 let compiler = t.get_compiler();
                 let stamp = SyntacticScopeCache::deep_function_stamp(compiler, frame.fn_node);
@@ -2860,6 +2875,32 @@ impl Behavior for InliningBehavior {
 }
 
 impl InliningBehavior {
+    /// Rust-only (performance divergence): whether a candidate `OBJECTLIT` in `fn_node`, whose scope
+    /// is being left, may be assigned to a variable declared outside the function: a variable that
+    /// is visible around the function has the name it is assigned to. Such a function must not be
+    /// kept in `clean_local_fns`, since that drops its `OBJECTLIT`s from the candidates, and with
+    /// them the variable, which a later run may split.
+    fn may_assign_object_to_outer_variable(
+        &self,
+        t: &mut NodeTraversal<'_>,
+        fn_node: NodeId,
+    ) -> bool {
+        let Some(assigned) = self
+            .candidates
+            .as_ref()
+            .and_then(|names| names.assigned_names.get(&fn_node))
+        else {
+            return false;
+        };
+        let scope = t.get_scope();
+        let compiler = t.get_compiler();
+        scope.get_parent(compiler).is_none_or(|outer| {
+            assigned
+                .iter()
+                .any(|&name| outer.get_var_of_node(compiler, name).is_some())
+        })
+    }
+
     /// Rust-only: records enclosing functions, top-level statement, and hoisted-global status of a
     /// scope that splits an object literal.
     fn record_split_location(&mut self, ast: &Ast, scope_root: NodeId) {
@@ -3439,6 +3480,9 @@ impl InliningBehavior {
 #[cfg(test)]
 mod candidate_tests {
     use super::*;
+    use crate::abstract_compiler::LifeCycleStage;
+    use crate::compiler::Compiler;
+    use crate::compiler_options::CompilerOptions;
 
     #[test]
     fn indexed_names_follow_attachment_token_changes_and_sibling_roots() {
@@ -3484,20 +3528,20 @@ mod candidate_tests {
         assert!(!names.to_resolve.contains(&JsString::from("hoisted")));
     }
 
-    fn run_iol_with_ids(js: &str) -> String {
-        use crate::abstract_compiler::LifeCycleStage;
-        use crate::compiler::Compiler;
-        use crate::compiler_options::CompilerOptions;
-
-        let mut compiler = Compiler::new();
+    fn normalized_roots(compiler: &mut Compiler, js: &str) -> (NodeId, NodeId) {
         compiler.init_options(CompilerOptions::new());
         let externs_script = compiler.parse_test_code("function use(x) {}");
         let js_script = compiler.parse_test_code(js);
-        let externs = IR::root(&mut compiler, &[externs_script]);
-        let root = IR::root(&mut compiler, &[js_script]);
-        let _scope_root = IR::root(&mut compiler, &[externs, root]);
+        let externs = IR::root(compiler, &[externs_script]);
+        let root = IR::root(compiler, &[js_script]);
+        let _scope_root = IR::root(compiler, &[externs, root]);
         compiler.set_life_cycle_stage(LifeCycleStage::NORMALIZED);
+        (externs, root)
+    }
 
+    fn run_iol_with_ids(js: &str) -> String {
+        let mut compiler = Compiler::new();
+        let (externs, root) = normalized_roots(&mut compiler, js);
         let mut pass = InlineObjectLiterals::new(compiler.get_unique_name_id_supplier());
         CompilerPass::process(&mut pass, &mut compiler, externs, root);
         compiler.to_source_for_node(root)
@@ -3522,6 +3566,38 @@ mod candidate_tests {
                 "unexpected split: {out}"
             );
         }
+    }
+
+    #[test]
+    fn object_assigned_to_an_outer_variable_is_split_in_a_later_run() {
+        // The dead read of `m` prevents the split in the first run. The nested function assigns an
+        // object to `m`, whether its body is traversed or replayed, so it is not kept as clean.
+        let mut compiler = Compiler::new();
+        let (externs, root) = normalized_roots(
+            &mut compiler,
+            "function f() { var m; use(m); use(function() { m = {x: 1}; }); use(m.x); } f();",
+        );
+        let run = |compiler: &mut Compiler| {
+            let mut pass = InlineObjectLiterals::new(compiler.get_unique_name_id_supplier());
+            CompilerPass::process(&mut pass, compiler, externs, root);
+            compiler.to_source_for_node(root)
+        };
+        assert!(run(&mut compiler).contains("m={x:1}"));
+        // Another run without a change has the reference sites of the body.
+        assert!(run(&mut compiler).contains("m={x:1}"));
+        let body = root
+            .get_first_child(&compiler)
+            .and_then(|script| script.get_first_child(&compiler))
+            .and_then(|function| function.get_last_child(&compiler))
+            .unwrap();
+        let dead_read = body.get_second_child(&compiler).unwrap();
+        compiler.report_change_to_enclosing_scope(dead_read);
+        dead_read.detach(&mut compiler.ast);
+        let out = run(&mut compiler);
+        assert!(
+            out.contains("JSCompiler_object_inline_x_0") && !out.contains("m={x:1}"),
+            "expected m to be split: {out}"
+        );
     }
 
     #[test]
