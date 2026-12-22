@@ -531,7 +531,126 @@ impl Assignments {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::Compiler;
+    use crate::{
+        compiler::Compiler,
+        control_flow_analysis::ControlFlowAnalysis,
+        function_vars::FunctionVars,
+        graph::{adjacency_graph::AdjacencyGraph, di_graph::DiGraphNode, graph_node::GraphNode},
+        live_variables_analysis::{NodeGenKill, PreparedLiveness},
+    };
+
+    struct Recorder<'a> {
+        gen_kill: NodeGenKill<'a>,
+        visited: Vec<(NodeId, NameSet, NameSet)>,
+    }
+
+    impl NodeReader for Recorder<'_> {
+        type Node = (NodeId, NameSet, NameSet);
+        const NESTED_FUNCTIONS: bool = true;
+
+        fn read(&mut self, ast: &Ast, root: NodeId, _in_loop_head: bool) -> Option<Self::Node> {
+            let (r#gen, kill) = self.gen_kill.of(ast, root)?;
+            Some((root, r#gen, kill))
+        }
+
+        fn live_before((_, r#gen, kill): Self::Node, after: NameSet) -> NameSet {
+            (after & !kill) | r#gen
+        }
+
+        fn visit(&mut self, _ast: &Ast, node: Self::Node, before: NameSet, after: NameSet) {
+            self.visited.push((node.0, before, after));
+        }
+    }
+
+    /// Compares the live variables of a function with this body with those of its graph. Returns
+    /// whether this module knows them.
+    fn agrees_with_graph(body: &str) -> bool {
+        let mut compiler = Compiler::new();
+        let script = compiler.parse_test_code(format!("function f(a, b, c) {{ {body} }}"));
+        let function = script.get_first_child(&compiler).unwrap();
+        let vars = FunctionVars::collect(&compiler, function).unwrap();
+        let escaped = vars.escaped(compiler.get_coding_convention());
+        let mut recorder = Recorder {
+            gen_kill: NodeGenKill::new(&compiler, function, &vars, &escaped, false).unwrap(),
+            visited: Vec::new(),
+        };
+        if visit_live_variables(&compiler, function, &mut recorder).is_none() {
+            assert!(recorder.visited.is_empty(), "{body}");
+            return false;
+        }
+        let cfg =
+            ControlFlowAnalysis::compute_cfg_readonly(&compiler, false, function, false, true);
+        let liveness = PreparedLiveness::run_for_function_vars(
+            &compiler, function, &vars, &escaped, cfg, false,
+        )
+        .unwrap();
+        let mut visited = 0;
+        for id in 0..liveness.cfg().get_node_count() {
+            let node = DiGraphNode(id);
+            let Some(n) = *node.get_value(liveness.cfg()) else {
+                continue;
+            };
+            let sets = (liveness.in_bits_u128(node), liveness.out_bits_u128(node));
+            let mut found = recorder.visited.iter().filter(|(root, ..)| *root == n);
+            if let Some(&(_, before, after)) = found.next() {
+                assert_eq!((before, after), sets, "{body}: {}", n.to_string(&compiler));
+                assert!(found.next().is_none(), "{body}");
+                visited += 1;
+            } else {
+                assert!(
+                    matches!(
+                        n.get_token(&compiler),
+                        Token::BLOCK
+                            | Token::EMPTY
+                            | Token::DEBUGGER
+                            | Token::BREAK
+                            | Token::CONTINUE
+                    ),
+                    "{body}: {}",
+                    n.to_string(&compiler)
+                );
+            }
+        }
+        assert_eq!(visited, recorder.visited.len(), "{body}");
+        true
+    }
+
+    #[test]
+    fn live_variables_are_those_of_the_graph() {
+        for body in [
+            "",
+            "var x = a; b(x); x = c; return x",
+            "if (a) { b = 1 } else if (c) { a = b; return a } else throw b; c = a; return b + c",
+            "if (a) return b; a = c; debugger; ; return a; c(a); a = b;",
+            "for (var i = 0, n = a.length; i < n; i++) { if (b) continue; if (c) break; b = i }",
+            "var x; while (a()) { b(x); while (x) { x = c; if (a) break; c = x } x = 1 } return c",
+            "var x = 1; do { b(x); if (c) continue; x = a; } while (x < b); return a + x",
+            "do { a = b; if (a) break; b = c } while (true); return c",
+            "for (;;) { if (a()) { b = 1; break } c = b; } return b + c",
+            "for (; true; a++) { for (;;) { if (b) break; if (c) return a } b = a }",
+            "while (true) { a = b; b = c }",
+            "if (0) { a = 1 } while (0) { b = 1 } return a + b",
+            "for (var k in a) { for (const v of b) { c = k; if (v) break } k = c } return c",
+            "for (a.x of b) { c(a) } for ([a, b] of c) { b(a) }",
+            "var {x, y: [z = a]} = b; [a, b = x] = [z, c]; return a && (b = 1) && b",
+            "function g() { return a } var h = () => b; a = h; return c",
+            "a ||= b; b &&= c; return a?.[b = c] ?? b",
+            "{ let x = a; { let y = x; b(y) } c = x } return c",
+        ] {
+            assert!(agrees_with_graph(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn functions_that_need_their_graph() {
+        for body in [
+            "try { a = 1 } catch (e) { b(e) } finally { c() } return a",
+            "switch (a) { case 1: b = 1; break; default: c = 1 } return b",
+            "l: for (;;) { for (;;) { a = b; break l } }",
+        ] {
+            assert!(!agrees_with_graph(body), "{body}");
+        }
+    }
 
     /// Whether a function with this body may have a dead assignment.
     fn may_have(body: &str) -> bool {
