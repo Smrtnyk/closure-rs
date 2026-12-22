@@ -2363,10 +2363,11 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `DevMode::OFF` (`CLOSURE_RS_PARALLEL_SRCINFO=off|verify`), and overlaps `PRUNE` builds `>= 200
   KiB`; input source maps use streaming `parse_fast_for_consumer` with `Gson` error fallback
   (`CLOSURE_RS_FAST_INPUT_SOURCEMAP=off|verify`); `ParallelV3` adds intra-script slicing,
-  single-binary `HeldCode::Narrow` streaming, and chunk parallel streaming (not if an output is a
-  pipe or two of them are the same file: Java writes one chunk after another,
-  `cli/tests/output_pipes_cli_test.rs`); `VariableMap::to_bytes` streams escaped UTF-8 directly;
-  `CommandLineRunner::walk_files` hoists `current_dir()`.
+  single-binary `HeldCode::Narrow` streaming, and chunk parallel streaming (32 chunks at a time, for
+  the limit on open files; if a file of them is a pipe, the same as another one or cannot be opened,
+  the rest is written one chunk after another as in Java, so that the chunks before an error are
+  complete, `cli/tests/output_pipes_cli_test.rs`); `VariableMap::to_bytes` streams escaped UTF-8
+  directly; `CommandLineRunner::walk_files` hoists `current_dir()`.
 - `jscomp/{code_generator,code_printer,code_consumer}.rs`,
   `jscomp/{convert_to_dotted_properties,collapse_variable_declarations,rename_labels,collapse_anonymous_functions,gather_raw_exports,inject_transpilation_runtime_libraries,process_closure_primitives,gather_getter_and_setter_properties,inline_properties}.rs`:
   `CodeGenerator<'a, C: CodeConsumer + ?Sized>` monomorphizes `CompactCodePrinter`,

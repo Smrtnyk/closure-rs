@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-//! Outputs that are named pipes, or links to one file. Java writes the chunks one after another,
-//! and it has read what a source map quotes of the sources before the reader of an output can
-//! change them.
+//! Outputs that are named pipes, or links to one file, or that cannot be opened. Java writes the
+//! chunks one after another, and it has read what a source map quotes of the sources before the
+//! reader of an output can change them.
 #![cfg(unix)]
 
 use std::fmt::Write as _;
@@ -168,5 +168,74 @@ fn a_source_map_quotes_the_source_that_the_reader_of_the_output_replaces() {
         map.contains(r#""sourcesContent":["window.b  =  2;\n"]"#),
         "{map}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chunks_before_a_file_that_cannot_be_opened_are_written() {
+    let dir = dir("chunk-unwritable");
+    write_chunk_inputs(&dir);
+    std::os::unix::fs::symlink("no-such-directory/c.js", dir.join("o-c.js")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_closure-rs"))
+        .args(["-O", "SIMPLE"])
+        .args(CHUNKS)
+        .current_dir(&dir)
+        .env("CLOSURE_RS_PARALLEL", "force")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(254), "{stderr}");
+    assert!(
+        stderr.contains("java.io.FileNotFoundException: ./o-c.js (No such file or directory)"),
+        "{stderr}"
+    );
+    for name in ["o-a.js", "o-a.js.map", "o-b.js", "o-b.js.map"] {
+        assert!(
+            std::fs::metadata(dir.join(name)).unwrap().len() > 100_000,
+            "{name}"
+        );
+    }
+    assert_eq!(std::fs::metadata(dir.join("o-c.js.map")).unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn many_chunks_do_not_need_many_descriptors() {
+    const COUNT: usize = 150;
+    let dir = dir("many-chunks");
+    let mut args = vec!["-O".to_owned(), "WHITESPACE_ONLY".to_owned()];
+    args.extend(["--chunk_output_path_prefix".to_owned(), "./o-".to_owned()]);
+    args.extend(["--create_source_map".to_owned(), "%outname%.map".to_owned()]);
+    for i in 0..COUNT {
+        std::fs::write(
+            dir.join(format!("f{i}.js")),
+            format!("window.f{i} = {i};\n"),
+        )
+        .unwrap();
+        let parent = if i == 0 {
+            String::new()
+        } else {
+            format!(":c{}", i - 1)
+        };
+        args.extend(["--js".to_owned(), format!("f{i}.js")]);
+        args.extend(["--chunk".to_owned(), format!("c{i}:1{parent}")]);
+    }
+    let output = Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 200 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_closure-rs"))
+        .args(args)
+        .current_dir(&dir)
+        .env("CLOSURE_RS_PARALLEL", "force")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for i in 0..COUNT {
+        let code = std::fs::read_to_string(dir.join(format!("o-c{i}.js"))).unwrap();
+        assert_eq!(code, format!("window.f{i}={i};\n"));
+        let map = std::fs::read_to_string(dir.join(format!("o-c{i}.js.map"))).unwrap();
+        assert!(map.contains(&format!("\"sources\":[\"f{i}.js\"]")), "{map}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

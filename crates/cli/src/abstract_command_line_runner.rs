@@ -2815,6 +2815,31 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
         }
         Ok(file)
     }
+    /// Rust-only (performance divergence): opens the map and the code file of each chunk of `specs`
+    /// (map path, code path, wrapper), in the order in which Java opens them, so that the chunks can
+    /// be written at the same time. None if that is not possible, and the caller then opens and
+    /// writes them one after another as Java does, which also reports the error of a file that
+    /// cannot be opened once the chunks before it are written. That is so for named pipes, too,
+    /// where opening one waits for a reader that may still wait for the end of the chunk before, and
+    /// for links to one file, in which Java leaves the chunk it wrote last.
+    fn open_chunk_files(
+        specs: &[(String, String, String)],
+    ) -> Option<Vec<(std::fs::File, std::fs::File)>> {
+        use crate::unchanged_sources::{are_distinct, is_regular_or_new};
+        if !specs
+            .iter()
+            .all(|(map, code, _)| is_regular_or_new(map) && is_regular_or_new(code))
+        {
+            return None;
+        }
+        let mut files = Vec::with_capacity(specs.len());
+        for (map, code, _) in specs {
+            let map = std::fs::File::create(map).ok()?;
+            Self::maybe_create_dirs_for_path(code);
+            files.push((map, std::fs::File::create(code).ok()?));
+        }
+        are_distinct(files.iter().flat_map(|(map, code)| [map, code])).then_some(files)
+    }
     // port: AbstractCommandLineRunner#outputChunkBinaryAndSourceMaps
     pub fn output_chunk_binary_and_source_maps(
         &mut self,
@@ -2843,13 +2868,12 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
             closure_jscomp::compiler_license_tracker::ChunkGraphAwareLicenseTracker::new(
                 self.compiler.as_ref().unwrap(),
             );
-        let mut prepared = self.prepare_chunk_outputs(chunks, &mut tracker);
+        let prepared = self.prepare_chunk_outputs(chunks, &mut tracker);
         // Rust-only (performance divergence): when writing >= 2 prepared chunks with per-chunk
-        // source maps to distinct files, open all files in exact sequential chunk order first (so
-        // any flag/path/create error fires identically to Java), then write `.js` and `.js.map`
-        // payloads concurrently across chunks. Not with named pipes, where opening one waits for a
-        // reader that may still wait for the end of the chunk before, nor with links to one file,
-        // of which Java leaves the chunk it wrote last.
+        // source maps to distinct files, open the files of some chunks (`open_chunk_files`), then
+        // write their `.js` and `.js.map` payloads concurrently. Chunks whose files cannot be opened
+        // together, and those after them, are written by the loop below, one after another as in Java.
+        let mut written_chunks = 0;
         let can_parallel_write = !self.is_output_in_json()
             && !self.is_in_test_mode()
             && Self::should_generate_map_per_chunk(options)
@@ -2857,6 +2881,7 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
             && prepared.as_ref().is_some_and(|p| {
                 p.len() >= 2 && p.iter().all(|c| c.has_source_map() && !c.has_print_panic())
             });
+        let mut prepared = prepared.map(Vec::into_iter);
         if can_parallel_write {
             let active_chunks: Vec<&JSChunk> = chunks
                 .iter()
@@ -2866,9 +2891,10 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
             let mut seen_paths = closure_rhino::fast_hash::LookupSet::default();
             let mut paths_distinct = true;
             for chunk in &active_chunks {
-                let map_path = self.expand_source_map_path(options, Some(&chunk.get_name()))?;
-                let filename = self.get_chunk_output_file_name(&chunk.get_name())?;
-                let Some(map_path) = map_path else {
+                let (Ok(Some(map_path)), Ok(filename)) = (
+                    self.expand_source_map_path(options, Some(&chunk.get_name())),
+                    self.get_chunk_output_file_name(&chunk.get_name()),
+                ) else {
                     paths_distinct = false;
                     break;
                 };
@@ -2879,48 +2905,20 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                 let wrapper = self.chunk_wrapper(chunk, &filename);
                 specs.push((map_path, filename, wrapper));
             }
-            let mut files = Vec::with_capacity(specs.len());
-            if paths_distinct
-                && specs.len() == active_chunks.len()
-                && specs.iter().all(|(map_path, filename, _)| {
-                    crate::unchanged_sources::is_regular_or_new(map_path)
-                        && crate::unchanged_sources::is_regular_or_new(filename)
-                })
-            {
-                for (map_path, filename, _) in &specs {
-                    let map_file = std::fs::File::create(map_path).map_err(|error| {
-                        RunnerException::from(std::io::Error::other(
-                            crate::java_io::file_not_found(error, map_path, true, true)
-                                .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM)
-                                .at(
-                                    crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_WRITER2,
-                                ),
-                        ))
-                    })?;
-                    Self::maybe_create_dirs_for_path(filename);
-                    let js_file = std::fs::File::create(filename).map_err(|error| {
-                        RunnerException::from(std::io::Error::other(
-                            crate::java_io::file_not_found(error, filename, true, true)
-                                .at(crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_OUTPUT_STREAM)
-                                .at(
-                                    crate::java_frames::ABSTRACT_COMMAND_LINE_RUNNER_LEGACY_OUTPUT_WRITER,
-                                ),
-                        ))
-                    })?;
-                    files.push((map_file, js_file));
-                }
-            }
-            if !files.is_empty()
-                && crate::unchanged_sources::are_distinct(
-                    files
-                        .iter()
-                        .flat_map(|(map_file, js_file)| [map_file, js_file]),
-                )
-            {
-                let open_tasks: Vec<_> = specs
+            let prepared = prepared.as_mut().unwrap();
+            let mut specs = specs.into_iter();
+            // Each chunk takes two of the descriptors a process may have (often 1024, or 256).
+            const MAX_CHUNKS_OPENED_AT_ONCE: usize = 32;
+            while paths_distinct && written_chunks < active_chunks.len() {
+                let batch: Vec<_> = specs.by_ref().take(MAX_CHUNKS_OPENED_AT_ONCE).collect();
+                let Some(files) = Self::open_chunk_files(&batch) else {
+                    break;
+                };
+                written_chunks += batch.len();
+                let open_tasks: Vec<_> = batch
                     .into_iter()
                     .zip(files)
-                    .zip(prepared.take().unwrap())
+                    .zip(prepared.by_ref())
                     .map(|(((_, _, wrapper), (map_file, js_file)), mut chunk)| {
                         let code = chunk.take_ready_code_bytes_or_js();
                         (js_file, map_file, wrapper, code, chunk)
@@ -3064,14 +3062,13 @@ impl AbstractCommandLineRunner<closure_jscomp::compiler::Compiler, CompilerOptio
                         Err(panic) => std::panic::resume_unwind(panic),
                     }
                 }
-                return Ok(None);
             }
         }
-        let mut prepared = prepared.map(Vec::into_iter);
-        for chunk in chunks {
-            if chunk.get_name() == JSChunk::WEAK_CHUNK_NAME {
-                continue;
-            }
+        let not_written = chunks
+            .iter()
+            .filter(|chunk| chunk.get_name() != JSChunk::WEAK_CHUNK_NAME)
+            .skip(written_chunks);
+        for chunk in not_written {
             if self.is_output_in_json() {
                 let file = self.create_json_file_from_chunk(chunk)?;
                 self.files_to_stream_out.push(file);
