@@ -450,6 +450,8 @@ struct CachedExternProto {
     proto_type: TypeId,
     proto_obj: TypeId,
     proto_has_templates: bool,
+    /// Whether a var `<root>.prototype.<something>` exists.
+    has_qvar: bool,
 }
 
 /// Rust-only (performance divergence): single-entry cache for consecutive `Foo.<prop>;` and
@@ -1089,9 +1091,10 @@ impl<'a> InferenceTransfer<'a> {
             return cached.as_ref();
         }
         let root_name = root_node.get_string(compiler);
-        if self.proto_qvar_roots.contains(&root_name) || ImplicitVar::of(&root_name).is_some() {
+        if ImplicitVar::of(&root_name).is_some() {
             return None;
         }
+        let has_qvar = self.proto_qvar_roots.contains(&root_name);
         let var = self.container_scope.get_var(compiler, &root_name)?;
         if var.is_type_inferred(compiler) || scope.may_have_simple_overlay_linked(&root_name) {
             return None;
@@ -1130,6 +1133,7 @@ impl<'a> InferenceTransfer<'a> {
             proto_type,
             proto_obj,
             proto_has_templates,
+            has_qvar,
         });
         cached.as_ref()
     }
@@ -1192,13 +1196,33 @@ impl<'a> InferenceTransfer<'a> {
         cached.as_ref()
     }
 
+    /// The type of the var declared for the qualified name `getprop` (looked up only if one may
+    /// exist), which comes before the type of the property; an inferred var does not.
+    fn declared_qvar_type(
+        &self,
+        compiler: &mut AbstractCompiler,
+        getprop: NodeId,
+        may_exist: bool,
+    ) -> Option<TypeId> {
+        if !may_exist {
+            return None;
+        }
+        let name = getprop.get_qualified_name(compiler)?;
+        let var = self.container_scope.get_var(compiler, name)?;
+        if var.is_type_inferred(compiler) {
+            return None;
+        }
+        var.get_type(compiler)
+    }
+
     /// Rust-only (performance divergence): fast-paths consecutive `Foo.prototype.<prop>;`,
     /// `Foo.prototype.<prop> = function(...) {};`, `Foo.<prop>;`, `window.<prop> = <prop>;`, and
     /// top-level `function Foo(...) {}` declarations in linear extern scripts by caching the
     /// resolved root/prototype pair and avoiding redundant qualified-name allocations and scope
     /// probes. The flow scope never holds a type of a qualified name here (they are not inferred
     /// in the global scope); a statement whose root (or assigned) name has a flow type takes the
-    /// ordinary path. Gated by `CLOSURE_RS_COW_FLOW_SCOPE`.
+    /// ordinary path. The type of a var declared for the qualified name comes first
+    /// (`declared_qvar_type`). Gated by `CLOSURE_RS_COW_FLOW_SCOPE`.
     fn traverse_linear_extern_statements(
         &mut self,
         compiler: &mut AbstractCompiler,
@@ -1229,12 +1253,14 @@ impl<'a> InferenceTransfer<'a> {
                         &output,
                     )
                 {
-                    let (root_ty, proto_ty, proto_obj, proto_has_templates) = (
+                    let (root_ty, proto_ty, proto_obj, proto_has_templates, has_qvar) = (
                         entry.root_type,
                         entry.proto_type,
                         entry.proto_obj,
                         entry.proto_has_templates,
+                        entry.has_qvar,
                     );
+                    let qvar_ty = self.declared_qvar_type(compiler, first, has_qvar);
                     let slot_ty = {
                         let (reg, ast) = compiler.get_type_registry_and_ast();
                         let prop_name = first.get_string_ref(ast);
@@ -1242,7 +1268,7 @@ impl<'a> InferenceTransfer<'a> {
                             proto_obj, reg, prop_name,
                         )
                         .and_then(|slot| {
-                            let ty = slot.get_type(reg);
+                            let ty = qvar_ty.unwrap_or_else(|| slot.get_type(reg));
                             if !ty.is_unknown_type(reg, ast)
                                 && !(proto_has_templates && ty.has_any_template_types(reg, ast))
                             {
@@ -1293,26 +1319,28 @@ impl<'a> InferenceTransfer<'a> {
                         root_node,
                         &output,
                     )
-                    && !entry.has_qvar
                 {
-                    let (root_ty, root_obj, root_has_templates) =
-                        (entry.root_type, entry.root_obj, entry.root_has_templates);
-                    let slot_ty = {
+                    let (root_ty, root_obj, root_has_templates, has_qvar) = (
+                        entry.root_type,
+                        entry.root_obj,
+                        entry.root_has_templates,
+                        entry.has_qvar,
+                    );
+                    let qvar_ty = self.declared_qvar_type(compiler, first, has_qvar);
+                    let (declare, slot_ty) = {
                         let (reg, ast) = compiler.get_type_registry_and_ast();
                         let prop_name = first.get_string_ref(ast);
-                        closure_jstype::object_type::get_own_slot_by_name_ref(
+                        let slot = closure_jstype::object_type::get_own_slot_by_name_ref(
                             root_obj, reg, prop_name,
+                        );
+                        let slot_ty = qvar_ty.or_else(|| slot.map(|slot| slot.get_type(reg)));
+                        (
+                            slot.is_none(),
+                            slot_ty.filter(|ty| {
+                                !ty.is_unknown_type(reg, ast)
+                                    && !(root_has_templates && ty.has_any_template_types(reg, ast))
+                            }),
                         )
-                        .and_then(|slot| {
-                            let ty = slot.get_type(reg);
-                            if !ty.is_unknown_type(reg, ast)
-                                && !(root_has_templates && ty.has_any_template_types(reg, ast))
-                            {
-                                Some(ty)
-                            } else {
-                                None
-                            }
-                        })
                     };
                     if let Some(prop_ty) = slot_ty {
                         if verify {
@@ -1335,6 +1363,11 @@ impl<'a> InferenceTransfer<'a> {
                         } else {
                             root_node.set_jstype(compiler, Some(root_ty));
                             first.set_jstype(compiler, Some(prop_ty));
+                            if declare {
+                                self.ensure_property_declared_helper(
+                                    compiler, first, root_obj, &output,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -1353,10 +1386,14 @@ impl<'a> InferenceTransfer<'a> {
                         root_node,
                         &output,
                     )
-                    && !entry.has_qvar
                 {
-                    let (root_ty, root_obj, root_has_templates) =
-                        (entry.root_type, entry.root_obj, entry.root_has_templates);
+                    let (root_ty, root_obj, root_has_templates, has_qvar) = (
+                        entry.root_type,
+                        entry.root_obj,
+                        entry.root_has_templates,
+                        entry.has_qvar,
+                    );
+                    let qvar_ty = self.declared_qvar_type(compiler, target, has_qvar);
                     let slot_ok = {
                         let (reg, ast) = compiler.get_type_registry_and_ast();
                         let prop_name = target.get_string_ref(ast);
@@ -1367,7 +1404,7 @@ impl<'a> InferenceTransfer<'a> {
                             if slot.is_type_inferred(reg) {
                                 return false;
                             }
-                            let ty = slot.get_type(reg);
+                            let ty = qvar_ty.unwrap_or_else(|| slot.get_type(reg));
                             !ty.is_unknown_type(reg, ast)
                                 && !ty.is_constructor(reg)
                                 && !(root_has_templates && ty.has_any_template_types(reg, ast))
@@ -1419,12 +1456,14 @@ impl<'a> InferenceTransfer<'a> {
                         &output,
                     )
                 {
-                    let (root_ty, proto_ty, proto_obj, proto_has_templates) = (
+                    let (root_ty, proto_ty, proto_obj, proto_has_templates, has_qvar) = (
                         entry.root_type,
                         entry.proto_type,
                         entry.proto_obj,
                         entry.proto_has_templates,
+                        entry.has_qvar,
                     );
+                    let qvar_ty = self.declared_qvar_type(compiler, target, has_qvar);
                     let slot_ty = {
                         let (reg, ast) = compiler.get_type_registry_and_ast();
                         let prop_name = target.get_string_ref(ast);
@@ -1435,7 +1474,7 @@ impl<'a> InferenceTransfer<'a> {
                             if slot.is_type_inferred(reg) {
                                 return None;
                             }
-                            let ty = slot.get_type(reg);
+                            let ty = qvar_ty.unwrap_or_else(|| slot.get_type(reg));
                             if !ty.is_unknown_type(reg, ast)
                                 && !ty.is_constructor(reg)
                                 && !(proto_has_templates && ty.has_any_template_types(reg, ast))
