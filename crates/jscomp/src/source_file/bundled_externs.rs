@@ -60,6 +60,12 @@ pub(crate) fn read_ahead() {
     }
 }
 
+/// Rust-only (performance divergence): interns the names that Normalize gives the parameters of the
+/// bundled externs, for `head_start`.
+pub(crate) fn prepare_parameter_names() {
+    RENAMED_PARAMS.prepare();
+}
+
 fn fast_extern_bundle() -> &'static closure_parsing::extern_snapshot::FastExternBundle {
     FAST_EXTERN_BUNDLE.get_or_init(parse_fast_extern_bundle)
 }

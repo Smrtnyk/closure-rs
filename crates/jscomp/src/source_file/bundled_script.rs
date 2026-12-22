@@ -25,6 +25,7 @@ use closure_rhino::{
     rhino_string_pool::RhinoStringPool,
     token::Token,
 };
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BundledScript {
@@ -140,17 +141,30 @@ pub(crate) struct RenamedParams {
     pub(crate) units: &'static [u16],
 }
 
+/// The names of the only `RenamedParams`, `RENAMED_PARAMS`, once `RenamedParams::prepare` has run.
+static INTERNED_PARAMS: OnceLock<Vec<JsString>> = OnceLock::new();
+
 impl RenamedParams {
     /// The interned name of parameter name `name` with `id`, when the table has it.
     pub(crate) fn get(&self, name: u16, id: i32) -> Option<JsString> {
         let name = usize::from(name);
         let index = self.starts[name] as usize + usize::try_from(id).ok()?.checked_sub(1)?;
-        (index < self.starts[name + 1] as usize).then(|| {
-            RhinoStringPool::add_or_get_static(
-                self.keys[index],
-                &self.units[self.ends[index] as usize..self.ends[index + 1] as usize],
-            )
+        (index < self.starts[name + 1] as usize).then(|| match INTERNED_PARAMS.get() {
+            Some(names) => names[index].clone(),
+            None => self.intern(index),
         })
+    }
+
+    fn intern(&self, index: usize) -> JsString {
+        RhinoStringPool::add_or_get_static(
+            self.keys[index],
+            &self.units[self.ends[index] as usize..self.ends[index + 1] as usize],
+        )
+    }
+
+    /// Interns all the names, for `head_start`: Normalize asks for nearly every one of them.
+    pub(super) fn prepare(&'static self) {
+        INTERNED_PARAMS.get_or_init(|| (0..self.keys.len()).map(|i| self.intern(i)).collect());
     }
 }
 

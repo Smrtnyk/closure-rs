@@ -153,6 +153,9 @@ fn tables(typed: bool) {
     crate::polyfill_usage_finder::Polyfills::from_jar_table();
     if typed {
         crate::serialization::runtime_libraries::prepare_types();
+    } else {
+        // Half a percent of the time with types, but there the peak memory of some programs grew.
+        crate::source_file::bundled_externs::prepare_parameter_names();
     }
 }
 
