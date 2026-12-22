@@ -94,7 +94,7 @@ use std::{
 /// The prepared data (`generate` writes it; a test checks that it is current).
 static DATA: &[u8] = include_bytes!("typed_externs.bin");
 
-const MAGIC: &[u8; 8] = b"CRSTXT02";
+const MAGIC: &[u8; 8] = b"CRSTXT03";
 
 include!(concat!(env!("OUT_DIR"), "/bundled_externs_fingerprint.rs"));
 
@@ -3440,7 +3440,21 @@ mod tests {
     /// What a program compiles to, how its extern types were resolved and the registry's state
     /// after that.
     fn resolved(source: &str, mode: Mode) -> (Output, Option<String>, Vec<String>) {
-        let (output, outcome, mut compiler) = run(externs(), source, options(), |control| {
+        resolved_with("", source, mode)
+    }
+
+    /// `resolved` with externs of the user.
+    fn resolved_with(
+        user_externs: &str,
+        source: &str,
+        mode: Mode,
+    ) -> (Output, Option<String>, Vec<String>) {
+        let mut all_externs = externs();
+        if !user_externs.is_empty() {
+            let file = SourceFile::from_code("lane_externs.js", user_externs);
+            all_externs.push(Arc::new(file));
+        }
+        let (output, outcome, mut compiler) = run(all_externs, source, options(), |control| {
             control.mode = Some(Mode::Restore);
             control.resolution_mode = Some(mode);
             control.resolved_state = Some(None);
@@ -3520,6 +3534,71 @@ mod tests {
                 differences.len(),
                 &differences[..differences.len().min(5)]
             );
+        }
+    }
+
+    /// Externs of the user give the type of `window` properties.
+    #[test]
+    fn typed_externs_resolution_with_user_externs() {
+        for (user_externs, source, expected) in [
+            (
+                "/** @constructor @param {*} a @param {*=} b */ function LaneCtor(a, b) {}
+                 /** @param {*} a @return {number} */ LaneCtor.laneScale = function(a) {};
+                 /** @type {string} */ var laneText;",
+                "new LaneCtor(laneText); alert(LaneCtor.laneScale(window.laneText));",
+                "applied",
+            ),
+            (
+                "/** @constructor */ function LaneBase() {}
+                 /** @constructor @extends {LaneBase} */ function LaneSub() {}
+                 /** @return {!LaneSub} */ LaneBase.prototype.make = function() {};",
+                "alert(new LaneBase().make());",
+                "applied",
+            ),
+            // Resolving the property's type comes to types of the externs that are not resolved
+            // yet (the bundled externs have this union).
+            (
+                "/** @type {string|undefined} */ var laneText;",
+                "alert(laneText);",
+                "not applicable: the program gives",
+            ),
+            (
+                "/** @type {!Element} */ var laneElement;",
+                "alert(laneElement);",
+                "not applicable: the program gives",
+            ),
+            (
+                "/** @constructor @extends {Element} */ function LaneElement() {}",
+                "alert(LaneElement);",
+                "not applicable: ",
+            ),
+            // A type of the externs has a property with this name.
+            (
+                "/** @type {string} */ var tagName;",
+                "alert(tagName);",
+                "not applicable: the externs have the added property tagName",
+            ),
+            // Looking a property up through a templatized type of the externs changes nothing.
+            (
+                "",
+                "class LaneList extends Array {
+                   /** @override */ concat(var_args) { return super.concat(var_args); }
+                   /** @override */ indexOf(a, b) { return 1; }
+                 }
+                 alert(new LaneList().concat([]));",
+                "applied",
+            ),
+        ] {
+            let (output, outcome, state) = resolved_with(user_externs, source, Mode::Restore);
+            let outcome = outcome.unwrap_or_default();
+            assert!(outcome.starts_with(expected), "{user_externs}: {outcome}");
+            let (ordinary, _, ordinary_state) = resolved_with(user_externs, source, Mode::Off);
+            assert_eq!(output, ordinary, "{user_externs}");
+            assert!(state == ordinary_state, "{user_externs}: the states differ");
+            if expected == "applied" {
+                let (_, outcome, _) = resolved_with(user_externs, source, Mode::Verify);
+                assert_eq!(outcome.as_deref(), Some("verified"), "{user_externs}");
+            }
         }
     }
 

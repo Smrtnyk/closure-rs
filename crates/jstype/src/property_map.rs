@@ -1125,9 +1125,12 @@ impl PropertyMap {
     ) {
         let old = reg.prototype_data(owner).properties.properties.get(&name);
         Self::inherit_string_property_jsdoc(reg, new, old);
-        reg.prototype_data_mut(owner)
-            .properties
-            .store_string_property(name, new, old);
+        let data = if reg.note_watched_addition(owner, &name, old) {
+            reg.prototype_data_mut_memo(owner)
+        } else {
+            reg.prototype_data_mut(owner)
+        };
+        data.properties.store_string_property(name, new, old);
     }
 
     // port: PropertyMap#values

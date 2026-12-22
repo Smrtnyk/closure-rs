@@ -433,16 +433,7 @@ pub(crate) fn prototype_data_mut(
     t: TypeId,
     reg: &mut JSTypeRegistry,
 ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
-    match &mut reg.data_mut(t).kind {
-        JSTypeKind::Enum(d) => &mut d.prototype,
-        JSTypeKind::Function(d) => &mut d.prototype,
-        JSTypeKind::InstanceObject(d) => &mut d.prototype,
-        JSTypeKind::No(d) => &mut d.no_object.function.prototype,
-        JSTypeKind::NoObject(d) => &mut d.function.prototype,
-        JSTypeKind::PrototypeObject(d) => d,
-        JSTypeKind::Record(d) => &mut d.prototype,
-        _ => panic!("ClassCastException"),
-    }
+    prototype_data_of_mut(&mut reg.data_mut(t).kind).expect("ClassCastException")
 }
 pub(crate) fn function_data(
     t: TypeId,

@@ -1131,6 +1131,16 @@ impl JSTypeRegistry {
     ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
         crate::js_type::prototype_data_mut(id, self)
     }
+    /// Rust-only (performance divergence): `prototype_data_mut` for a change noted otherwise (see
+    /// `resolution`).
+    #[inline]
+    pub(crate) fn prototype_data_mut_memo(
+        &mut self,
+        id: TypeId,
+    ) -> &mut crate::prototype_object_type::PrototypeObjectTypeData {
+        crate::js_type::prototype_data_of_mut(&mut self.data_mut_memo(id).kind)
+            .expect("ClassCastException")
+    }
     #[inline]
     pub(crate) fn function_data(&self, id: TypeId) -> &crate::function_type::FunctionTypeData {
         crate::js_type::function_data(id, self)

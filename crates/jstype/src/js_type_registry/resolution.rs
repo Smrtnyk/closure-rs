@@ -26,6 +26,12 @@
 //! the first change of a restored type or property that is not a memo of a pure computation
 //! (`ExternWatch`); `resolution_check` compares the names and vars. Types of the program keep the
 //! ids they have after an ordinary resolution, since the new types are made at the same point.
+//!
+//! Externs of the user give the type of `window` a property for each global they declare. Resolving
+//! that instance type resolves the property's type early, which makes no difference when that comes
+//! to primitive and native types and to types of the program that resolve to themselves
+//! (`resolves_alone`), and nothing else in the resolution asks for a property whose name no extern
+//! property and no type name has (`additions_are_harmless`).
 
 use super::{
     JSTypeRegistry,
@@ -67,6 +73,10 @@ pub(crate) struct ExternWatch {
     deferred: Option<u32>,
     /// The types the externs' deferred declarations changed.
     deferred_changes: Vec<(u32, TypeId)>,
+    /// The names of the properties they gave them.
+    deferred_names: Vec<JsString>,
+    /// The new properties the program gave watched types.
+    additions: Vec<(TypeId, JsString)>,
     change: Option<WatchedChange>,
 }
 
@@ -116,7 +126,7 @@ const FLAGS: u64 = 1 << 6;
 /// `Fields::flags` of a named type.
 const HAS_SCOPE: u8 = 1;
 const HAS_CONTINUATIONS: u8 = 2;
-/// `Fields::flags` of a templatized type: what using its replacer leaves there.
+/// What using the replacer of a templatized type leaves there (`replacer_flags`).
 const HAS_REPLACED: u8 = 1;
 const HAS_SEEN_TYPES: u8 = 2;
 
@@ -176,15 +186,7 @@ impl Fields {
             JSTypeKind::Record(d) => f.ids[2] = d.prototype.implicit_prototype_fallback,
             JSTypeKind::ProxyObject(d) => f.proxy(d),
             JSTypeKind::Template(d) => f.proxy(&d.proxy),
-            JSTypeKind::Templatized(d) => {
-                f.proxy(&d.proxy);
-                if d.replacer.has_made_replacement {
-                    f.flags |= HAS_REPLACED;
-                }
-                if d.replacer.seen_types.is_initialized() {
-                    f.flags |= HAS_SEEN_TYPES;
-                }
-            }
+            JSTypeKind::Templatized(d) => f.proxy(&d.proxy),
             JSTypeKind::Named(d) => {
                 f.proxy(&d.proxy);
                 if d.resolution_scope.is_some() {
@@ -313,15 +315,7 @@ fn read_fields(r: &mut Reader<'_>, d: &mut JSTypeData) {
         JSTypeKind::Record(d) => set(&mut d.prototype.implicit_prototype_fallback, ids[2]),
         JSTypeKind::ProxyObject(d) => proxy(d),
         JSTypeKind::Template(d) => proxy(&mut d.proxy),
-        JSTypeKind::Templatized(d) => {
-            proxy(&mut d.proxy);
-            if let Some(flags) = flags {
-                d.replacer.has_made_replacement = flags & HAS_REPLACED != 0;
-                if flags & HAS_SEEN_TYPES != 0 && !d.replacer.seen_types.is_initialized() {
-                    d.replacer.seen_types = SeenTypeCycleSet::from_snapshot(true, []);
-                }
-            }
-        }
+        JSTypeKind::Templatized(d) => proxy(&mut d.proxy),
         JSTypeKind::Named(d) => {
             proxy(&mut d.proxy);
             if let Some(flags) = flags {
@@ -343,6 +337,32 @@ fn read_fields(r: &mut Reader<'_>, d: &mut JSTypeData) {
             );
         }
         _ => {}
+    }
+}
+
+/// What using its replacer left in a templatized type. Nothing reads it (Java:
+/// `hasMadeReplacement` is asked of other replacers only), and the program may have used the
+/// replacer before, looking up a property.
+fn replacer_flags(d: &JSTypeData) -> u8 {
+    let JSTypeKind::Templatized(d) = &d.kind else {
+        return 0;
+    };
+    let mut flags = 0;
+    if d.replacer.has_made_replacement {
+        flags |= HAS_REPLACED;
+    }
+    if d.replacer.seen_types.is_initialized() {
+        flags |= HAS_SEEN_TYPES;
+    }
+    flags
+}
+
+fn add_replacer_flags(d: &mut JSTypeData, flags: u8) {
+    if let JSTypeKind::Templatized(d) = &mut d.kind {
+        d.replacer.has_made_replacement |= flags & HAS_REPLACED != 0;
+        if flags & HAS_SEEN_TYPES != 0 && !d.replacer.seen_types.is_initialized() {
+            d.replacer.seen_types = SeenTypeCycleSet::from_snapshot(true, []);
+        }
     }
 }
 
@@ -401,6 +421,9 @@ pub struct Captured {
     /// The names added to `properties_of_supertypes_in_unions` and
     /// `dropped_properties_of_unions` (the program may have added some before).
     names: [Vec<JsString>; 2],
+    /// The templatized types whose replacer was used, and `replacer_flags` (the program may have
+    /// used some before).
+    replaced: Vec<(u32, u8)>,
 }
 
 impl Captured {
@@ -418,6 +441,13 @@ impl Captured {
             for name in names {
                 w.js(name);
             }
+        }
+        w.u(self.replaced.len() as u64);
+        let mut last = 0;
+        for &(t, flags) in &self.replaced {
+            w.u(u64::from(t - last));
+            last = t;
+            w.u(u64::from(flags));
         }
         let memos = w.finish();
         let mut out = (self.changes.len() as u32).to_le_bytes().to_vec();
@@ -496,6 +526,35 @@ impl JSTypeRegistry {
         }
     }
 
+    /// Notes that a type gets a property, `old` being its property with this name. Returns whether
+    /// this is no other change of a watched type than a new property of the program.
+    #[inline]
+    pub(crate) fn note_watched_addition(
+        &mut self,
+        t: TypeId,
+        name: &JsString,
+        old: Option<PropertyId>,
+    ) -> bool {
+        t.0 < self.extern_watch.types && self.note_addition(t, name, old)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_addition(&mut self, t: TypeId, name: &JsString, old: Option<PropertyId>) -> bool {
+        let global_this = self.get_native_type_opt(JSTypeNative::GLOBAL_THIS);
+        let watch = &mut self.extern_watch;
+        if watch.deferred.is_some() {
+            watch.deferred_names.push(name.clone());
+            return false;
+        }
+        if global_this == Some(t) || old.is_some_and(|old| old.0 < watch.properties) {
+            return false;
+        }
+        watch.additions.push((t, name.clone()));
+        self.keep_extern_type(t);
+        true
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn note_watched_property(&mut self, p: PropertyId) {
@@ -531,6 +590,21 @@ impl JSTypeRegistry {
         })
     }
 
+    /// Whether `t` is a watched type that needs no resolution.
+    fn is_simple(&self, t: TypeId) -> bool {
+        t.0 < self.extern_watch.types
+            && matches!(
+                self.data(t).kind,
+                JSTypeKind::BigInt(_)
+                    | JSTypeKind::Boolean(_)
+                    | JSTypeKind::Null(_)
+                    | JSTypeKind::Number(_)
+                    | JSTypeKind::String(_)
+                    | JSTypeKind::Template(_)
+                    | JSTypeKind::Void(_)
+            )
+    }
+
     /// The types of the properties the function scopes of the externs gave a watched type. Resolving
     /// that type resolves them early, and they resolve to themselves whenever that is: they must
     /// be unions of types that need no resolution.
@@ -546,26 +620,124 @@ impl JSTypeRegistry {
                 if p.0 < watch.properties || t.0 < watch.types {
                     continue;
                 }
-                let simple = |t: &TypeId| {
-                    t.0 < watch.types
-                        && matches!(
-                            self.data(*t).kind,
-                            JSTypeKind::BigInt(_)
-                                | JSTypeKind::Boolean(_)
-                                | JSTypeKind::Null(_)
-                                | JSTypeKind::Number(_)
-                                | JSTypeKind::String(_)
-                                | JSTypeKind::Template(_)
-                                | JSTypeKind::Void(_)
-                        )
-                };
                 match &self.data(t).kind {
-                    JSTypeKind::Union(d) if d.alternates.iter().all(simple) => types.insert(t),
+                    JSTypeKind::Union(d) if d.alternates.iter().all(|&t| self.is_simple(t)) => {
+                        types.insert(t)
+                    }
                     _ => return Err(format!("a property of type {} differs", owner.0)),
                 };
             }
         }
         Ok(types)
+    }
+
+    /// `types_of_extern_scopes` and the types of the properties the program gave a watched type,
+    /// with those they lead to (`resolves_alone`).
+    fn types_resolved_early(&self) -> Result<IndexSet<TypeId>, String> {
+        let mut types = self.types_of_extern_scopes()?;
+        for (owner, name) in &self.extern_watch.additions {
+            let Some(p) = owner.get_property_map(self).properties.get(name) else {
+                return Err(format!("the program removes the property {name}"));
+            };
+            if !self.resolves_alone(self.property(p).type_, &mut types) {
+                return Err(format!(
+                    "the program gives an extern type the property {name}"
+                ));
+            }
+        }
+        Ok(types)
+    }
+
+    /// Whether resolving `t` has the same effect before, among and after the watched types: it
+    /// resolves types of the program to themselves (added to `types`), looks up no name, makes no
+    /// type and comes to watched types only that are resolved already, as the native ones are.
+    fn resolves_alone(&self, t: TypeId, types: &mut IndexSet<TypeId>) -> bool {
+        let mut pending = vec![t];
+        while let Some(t) = pending.pop() {
+            let data = self.data(t);
+            if data.resolve_result.is_some() || self.is_simple(t) || types.contains(&t) {
+                continue;
+            }
+            if t.0 < self.extern_watch.types {
+                return false;
+            }
+            types.insert(t);
+            // What `resolveInternal` of the kind resolves.
+            let object = match &data.kind {
+                JSTypeKind::Union(d) if d.alternates.iter().all(|&t| self.is_simple(t)) => continue,
+                JSTypeKind::Arrow(d) => {
+                    pending.push(d.return_type);
+                    pending.extend(d.parameter_list.iter().map(|p| p.get_jstype()));
+                    continue;
+                }
+                JSTypeKind::Function(d)
+                    if d.implemented_interfaces.is_empty() && d.extended_interfaces.is_empty() =>
+                {
+                    match d.prototype_slot {
+                        Some(slot) => pending.push(self.property(slot).type_),
+                        // Resolving its instance type makes the prototype.
+                        None if t.is_constructor(self) || t.is_interface(self) => return false,
+                        None => {}
+                    }
+                    pending.extend(d.call);
+                    pending.extend(d.type_of_this);
+                    &d.prototype
+                }
+                JSTypeKind::InstanceObject(d) => {
+                    pending.push(d.constructor);
+                    &d.prototype
+                }
+                JSTypeKind::PrototypeObject(d) => d,
+                _ => return false,
+            };
+            pending.extend(object.implicit_prototype_fallback);
+            pending.extend(
+                object
+                    .properties
+                    .values()
+                    .into_iter()
+                    .map(|p| self.property(p).type_),
+            );
+        }
+        true
+    }
+
+    /// Whether resolving the externs is the same without the properties the program gave their
+    /// types: they are properties of instances of nominal classes, whose properties equality,
+    /// hash codes and the structural tests with that type on the right do not look at; and nothing
+    /// looks one up: the names of structural types' and unions' properties are those of watched
+    /// properties, `resolution_check` compares the parts of type names, and
+    /// `types_resolved_early` that the instance type itself resolves them without an effect.
+    fn additions_are_harmless(&self) -> Result<(), String> {
+        let watch = &self.extern_watch;
+        if watch.additions.is_empty() {
+            return Ok(());
+        }
+        for (owner, name) in &watch.additions {
+            let nominal = matches!(self.data(*owner).kind, JSTypeKind::InstanceObject(_))
+                && owner.get_constructor(self).is_some_and(|constructor| {
+                    constructor.is_constructor(self) && constructor.has_reference_name(self)
+                });
+            if !nominal {
+                return Err(format!(
+                    "type {} got the property {name} ({})",
+                    owner.0,
+                    owner.get_display_name(self).unwrap_or_default()
+                ));
+            }
+        }
+        let known = self.properties[..watch.properties as usize]
+            .iter()
+            .filter_map(|p| match &p.name {
+                PropertyKey::String(name) => Some(name),
+                PropertyKey::Symbol(_) => None,
+            })
+            .chain(&watch.deferred_names)
+            .find(|known| watch.additions.iter().any(|(_, name)| name == *known));
+        if let Some(known) = known {
+            return Err(format!("the externs have the added property {known}"));
+        }
+        Ok(())
     }
 
     /// The functions that got the properties made since there were `start`, in order: resolution
@@ -602,30 +774,38 @@ impl JSTypeRegistry {
         ast: &Ast,
         slot: GlobalSlot<'_>,
     ) -> Result<Captured, String> {
+        if let Some((owner, name)) = self.extern_watch.additions.first() {
+            return Err(format!("type {} got the property {name}", owner.0));
+        }
+        self.capture_changes(ast, slot)
+    }
+
+    fn capture_changes(&mut self, ast: &Ast, slot: GlobalSlot<'_>) -> Result<Captured, String> {
         if let Some(change) = self.watched_change() {
             return Err(change);
         }
         self.extern_changes_stop();
-        self.resolve_and_capture(ast, slot, &mut Reports::default(), false)
+        let resolved_early = self.types_resolved_early()?;
+        self.resolve_and_capture(ast, slot, &mut Reports::default(), Some(resolved_early))
     }
 
-    /// `resolution_capture`. With `extended`, the program may have given the watched types
-    /// properties, whose types resolve with them. After an error the watched types may be in the
-    /// queue still.
+    /// `capture_changes` after the program changed watched types otherwise than
+    /// `types_resolved_early` allows, when that is None: other types may then resolve with them.
+    /// After an error the watched types may be in the queue still.
     fn resolve_and_capture(
         &mut self,
         ast: &Ast,
         slot: GlobalSlot<'_>,
         reports: &mut Reports,
-        extended: bool,
+        resolved_early: Option<IndexSet<TypeId>>,
     ) -> Result<Captured, String> {
-        let resolved_early = self.types_of_extern_scopes()?;
         let watch = std::mem::take(&mut self.extern_watch);
         let externs = watch.types as usize;
         let total = self.types.len();
         let property_total = self.properties.len();
         let registrations = self.property_registration_epoch;
         let before: Vec<Fields> = self.types.iter().map(Fields::of).collect();
+        let replaced_before: Vec<u8> = self.types[..externs].iter().map(replacer_flags).collect();
         let property_types: Vec<TypeId> = self.properties.iter().map(|p| p.type_).collect();
         let sets = [
             self.properties_of_supertypes_in_unions.len(),
@@ -719,7 +899,7 @@ impl JSTypeRegistry {
                     .find(|t| t.get_property_map(self).values().contains(&p));
                 match owner {
                     Some(owner) => Some(Ok((owner, p))),
-                    None if extended => None,
+                    None if resolved_early.is_none() => None,
                     None => Some(Err(format!(
                         "resolution changed the program's property {:?}",
                         self.property(p).name
@@ -742,17 +922,17 @@ impl JSTypeRegistry {
         let mut known = Vec::new();
         for (t, before) in before.iter().enumerate() {
             let after = Fields::of(&self.types[t]);
-            if t >= externs && extended {
-                break;
-            }
             if t >= externs {
-                let mut before = before.clone();
+                let Some(resolved_early) = &resolved_early else {
+                    break;
+                };
                 let id = TypeId(t as u32);
-                if resolved_early.contains(&id) && after.resolve_result == Some(id) {
-                    before.resolve_result = Some(id);
-                    before.flags = after.flags;
-                }
-                if before != after {
+                let changed = if resolved_early.contains(&id) {
+                    after.resolve_result.is_some_and(|result| result != id)
+                } else {
+                    *before != after
+                };
+                if changed {
                     return Err(format!("resolution changed type {t} of the program"));
                 }
                 continue;
@@ -833,10 +1013,19 @@ impl JSTypeRegistry {
             &self.dropped_properties_of_unions,
         ];
         let names = [0, 1].map(|k| names[k].iter().skip(sets[k]).cloned().collect());
+        let replaced = self.types[..externs]
+            .iter()
+            .map(replacer_flags)
+            .zip(replaced_before)
+            .enumerate()
+            .filter(|(_, (after, before))| after != before)
+            .map(|(t, (after, _))| (t as u32, after))
+            .collect();
         Ok(Captured {
             changes: w.finish(),
             known,
             names,
+            replaced,
         })
     }
 
@@ -872,7 +1061,8 @@ impl JSTypeRegistry {
         if deferred.next().is_some() {
             return Err("an extern stub changes another type".into());
         }
-        self.types_of_extern_scopes()?;
+        self.types_resolved_early()?;
+        self.additions_are_harmless()?;
         // Names are added to the table or get another type; none is removed or moved.
         let count = r.u();
         let mut index = 0;
@@ -896,9 +1086,18 @@ impl JSTypeRegistry {
             }
         }
         for _ in 0..r.u() {
+            // Every prefix of the type names looked up is here, so each part ends one of them.
             let name = r.js();
             if slot(self, &name) != read_slot(&mut r) {
                 return Err(format!("the program declares {name}"));
+            }
+            if !watch.additions.is_empty() {
+                let units = name.as_units();
+                let start = units.iter().rposition(|&c| c == u16::from(b'.'));
+                let part = name.substring(start.map_or(0, |dot| dot + 1), units.len());
+                if watch.additions.iter().any(|(_, added)| *added == part) {
+                    return Err(format!("a type name has the added property {part}"));
+                }
             }
         }
         let mut properties = Vec::new();
@@ -928,7 +1127,9 @@ impl JSTypeRegistry {
         }
         let (types, properties) = (self.types.len() as u32, self.properties.len() as u32);
         let mut reports = Reports::default();
-        let captured = self.resolve_and_capture(ast, slot, &mut reports, true);
+        let captured = self
+            .types_of_extern_scopes()
+            .and_then(|_| self.resolve_and_capture(ast, slot, &mut reports, None));
         self.extern_watch = ExternWatch::default();
         let mut reporter = self.get_error_reporter();
         for (is_error, message, file, line, column) in reports.0 {
@@ -1015,6 +1216,12 @@ impl JSTypeRegistry {
                 set.insert(m.js());
             }
         }
+        let mut t = 0;
+        for _ in 0..m.u() {
+            t += m.u() as usize;
+            add_replacer_flags(&mut self.types[t], m.u() as u8);
+        }
+        assert!(m.at_end(), "typed externs: trailing resolution memos");
         self.bump_prototype_mutation_epoch();
         self.bump_property_mutation_epoch();
         self.resolver.resolution_queue.drain(..watch.queue);
@@ -1036,7 +1243,7 @@ impl JSTypeRegistry {
             .iter()
             .map(|d| !object_data_opt(d).is_some_and(|o| o.unknown))
             .collect();
-        let captured = self.resolution_capture(ast, slot)?;
+        let captured = self.capture_changes(ast, slot)?;
         let (changes, memos) = split(data);
         if captured.changes != changes {
             return Err("the changes differ".into());
@@ -1066,6 +1273,22 @@ impl JSTypeRegistry {
             {
                 return Err("the names of properties of unions differ".into());
             }
+        }
+        let mut t = 0;
+        let mut replaced: IndexMap<u32, u8> = IndexMap::default();
+        for _ in 0..m.u() {
+            t += m.u() as u32;
+            replaced.insert(t, m.u() as u8);
+        }
+        if captured
+            .replaced
+            .iter()
+            .any(|(t, flags)| replaced.get(t) != Some(flags))
+            || replaced
+                .iter()
+                .any(|(&t, &flags)| replacer_flags(&self.types[t as usize]) & flags != flags)
+        {
+            return Err("the used replacers differ".into());
         }
         Ok(())
     }
