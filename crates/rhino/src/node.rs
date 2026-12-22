@@ -6275,19 +6275,23 @@ impl NodeId {
         matches!(ast.node_type_slot(self), Some(NodeType::Color(_)))
     }
     // port: Node#getJSType
+    #[inline]
     pub fn get_jstype(self, ast: &Ast) -> Option<TypeId> {
         match ast.node_type_slot(self) {
             None => None,
             Some(NodeType::JSType(t)) => Some(t),
-            Some(NodeType::Color(_)) => {
-                check_state!(
-                    false,
-                    "Cannot call getJSType() on a node with optimization Color: %s",
-                    self.to_string_with_options(ast, true, false, false)
-                );
-                unreachable!()
-            }
+            Some(NodeType::Color(_)) => self.fail_get_jstype_with_color(ast),
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn fail_get_jstype_with_color(self, ast: &Ast) -> ! {
+        check_state!(
+            false,
+            "Cannot call getJSType() on a node with optimization Color: %s",
+            self.to_string_with_options(ast, true, false, false)
+        );
+        unreachable!()
     }
     // port: Node#getJSTypeRequired
     pub fn get_jstype_required(self, ast: &Ast) -> TypeId {
