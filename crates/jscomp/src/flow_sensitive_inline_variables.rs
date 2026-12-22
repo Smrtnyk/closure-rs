@@ -2423,9 +2423,9 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                             &mut scope_creator,
                             all_vars.get_all_variables(),
                         );
-                        FunctionVars::collect(&compiler.ast, fn_node)
-                            .unwrap()
-                            .verify(
+                        // `CandidateScreen` settles functions that this gives up on.
+                        if let Some(vars) = FunctionVars::collect(&compiler.ast, fn_node) {
+                            vars.verify(
                                 compiler,
                                 &all_vars,
                                 Some((
@@ -2434,6 +2434,7 @@ impl CompilerPass for FlowSensitiveInlineVariables {
                                 )),
                                 &escaped,
                             );
+                        }
                     }
                     let too_many = live_variables_analysis::MAX_VARIABLES_TO_ANALYZE
                         < block_scope.get_var_count(compiler);
