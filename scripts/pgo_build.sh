@@ -11,7 +11,7 @@
 #     component llvm-tools);
 #  4. builds the release binary with the merged profile (-Cprofile-use), where
 #     `cargo build --release --locked --bin closure-rs [--target TRIPLE]` puts it;
-#  5. with --bolt (Linux only), lays that binary's machine code out again with LLVM BOLT: the
+#  5. with --bolt (Linux x64 only), lays that binary's machine code out again with LLVM BOLT: the
 #     training runs of a BOLT-instrumented copy count its branches, and the blocks and functions
 #     that run together are put next to each other. The tools come from $BOLT_BIN (a directory
 #     with llvm-bolt and merge-fdata; default: PATH) and $BOLT_RT (libbolt_rt_instr.a; default:
@@ -50,6 +50,8 @@ PROFDATA="${LLVM_PROFDATA:-$SYSROOT/lib/rustlib/$HOST/bin/llvm-profdata$EXE}"
 [ -x "$PROFDATA" ] || { echo "pgo_build.sh: llvm-profdata not found at $PROFDATA (rustup component add llvm-tools)" >&2; exit 2; }
 
 if [ -n "$BOLT" ]; then
+  # On arm64 a static musl binary has no dynamic section, and BOLT 22 cannot start its runtime there.
+  case "${TARGET:-$HOST}" in x86_64-*linux*) ;; *) echo "pgo_build.sh: --bolt is for Linux x64 only" >&2; exit 2 ;; esac
   LLVM_BOLT="$(command -v "${BOLT_BIN:+$BOLT_BIN/}llvm-bolt")" || { echo "pgo_build.sh: --bolt: llvm-bolt not found (BOLT_BIN)" >&2; exit 2; }
   MERGE_FDATA="$(command -v "${BOLT_BIN:+$BOLT_BIN/}merge-fdata")" || { echo "pgo_build.sh: --bolt: merge-fdata not found (BOLT_BIN)" >&2; exit 2; }
   BOLT_RT="${BOLT_RT:-$(dirname "$(readlink -f "$LLVM_BOLT")")/../lib/libbolt_rt_instr.a}"

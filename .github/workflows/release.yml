@@ -86,7 +86,7 @@ jobs:
             exe: closure-rs
             target: x86_64-unknown-linux-musl
             out: target/x86_64-unknown-linux-musl/release
-          - os: ubuntu-26.04-arm
+          - os: ubuntu-24.04-arm
             platform: linux
             arch: arm64
             exe: closure-rs
@@ -159,9 +159,11 @@ jobs:
         shell: bash
         run: rustup component add llvm-tools || echo "::warning::rustup could not add llvm-tools"
 
-      # BOLT, which lays the machine code of the Linux binaries out by the same training runs
+      # BOLT, which lays the machine code of the Linux x64 binary out by the same training runs. Not
+      # on arm64: Rust links a static binary without a dynamic section there, and BOLT 22 cannot
+      # start its instrumentation runtime in one, so it gets no profile.
       - name: BOLT
-        if: github.event_name == 'workflow_dispatch' && matrix.platform == 'linux'
+        if: github.event_name == 'workflow_dispatch' && matrix.platform == 'linux' && matrix.arch == 'x64'
         shell: bash
         run: |
           sudo apt-get install -y -q bolt-22 libbolt-22-dev
