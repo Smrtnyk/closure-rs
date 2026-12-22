@@ -2580,17 +2580,17 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   the types of the bundled externs resolve to is taken from the prepared data. Java's
   `JSTypeResolver.Closer#close` resolves every type in the order of creation; the restored types of
   the bundled externs come first, so their resolution reads only their own fields, the type names
-  and the global vars they mention. The data's last section holds what it changes in the canonical
-  compile: the changed fields, property types, the prototypes made for functions without one, the
-  new types, and the names added to the two sets of properties of unions. It is applied while the
-  resolver closes, before the rest of the queue, so the program's types keep the ids they have after
-  an ordinary resolution. It applies only when the externs were restored and no restored type or
-  property changed since (`ExternWatch`, noted by `data_mut` and `property_mut`; memos of pure
-  computations use `data_mut_memo`; the global this type is exempt, because no recorded name leads
-  through it and no extern union contains it), when the externs' own deferred stubs and function
-  scopes changed the same types as in the canonical compile, and when the type names and vars that
-  resolution looks up are the recorded ones. The generator refuses data when resolution reports
-  anything, does not find a name or refers to a type of the program.
+  and the global vars they mention. The data's last section but one holds what it changes in the
+  canonical compile: the changed fields, property types, the prototypes made for functions without
+  one, the new types, and the names added to the two sets of properties of unions. It is applied
+  while the resolver closes, before the rest of the queue, so the program's types keep the ids they
+  have after an ordinary resolution. It applies only when the externs were restored and no restored
+  type or property changed since (`ExternWatch`, noted by `data_mut` and `property_mut`; memos of
+  pure computations use `data_mut_memo`; the global this type is exempt, because no recorded name
+  leads through it and no extern union contains it), when the externs' own deferred stubs and
+  function scopes changed the same types as in the canonical compile, and when the type names and
+  vars that resolution looks up are the recorded ones. The generator refuses data when resolution
+  reports anything, does not find a name or refers to a type of the program.
   `CLOSURE_RS_EXTERN_RESOLUTION=off` resolves as Java does, `=verify` does so and compares the
   changes with the data; `CLOSURE_RS_TYPED_EXTERNS_LOG` also logs `resolution applied` or the reason
   it did not apply. The section is made and checked with the rest of the data
@@ -2956,6 +2956,124 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   written, and is merged at the position of the statements, so the diagnostics are in the order of
   the serial walk. `CLOSURE_RS_CHECKS_PARALLEL=off|verify` (`verify` makes runs of 200 units and
   compares every diagnostic with the serial traversal).
+- `jscomp/inline_variables.rs` (`InlineVarsCleanCache::clean_locals_only_global_fns`,
+  `kept_hoisted_hits`), `jscomp/reference_collector.rs`
+  (`try_skip_global_function_if_no_pending_hoist`, `hoisted_name_hits`),
+  `jscomp/reference_collector/function_body.rs` (`for_each_spelling`): Java's InlineVariables in
+  LOCALS_ONLY mode traverses every function of the global scope on every run. The port skips an
+  unchanged clean one unless something in it names a hoisted function that is still to be collected,
+  since the traversal would jump to that function there. The names of hoisted functions in a
+  function are now kept with it instead of being looked for on every run. They hold while its
+  full-subtree change stamp is the same and the hoisted names are among those they were looked for
+  with (a new name starts a new round). When there is no kept answer, the free references of the
+  function's clean entry list them, else a walk that takes the spellings of a block from its kept
+  sites and enters only the nodes these delegate. The names are still resolved from the scope around
+  the function on every run, so the decision is the same. `CLOSURE_RS_HOISTED_HITS=off` walks every
+  time, `=verify` compares the kept names with a new walk.
+- `jscomp/reference_collector/tree_screen.rs`, `leaf_screen.rs`, `clean_subtree.rs`,
+  `function_body.rs` (`PrecomputePlan::LeafScreen`), `jscomp/inline_variables.rs`
+  (`may_move_to_read`), `jscomp/node_iterators.rs` (`LocalVarMotion`): Java traverses every function
+  on every run of InlineVariables. The port finds functions clean without a traversal, now also
+  those that hold functions. Functions are screened bottom-up, each as soon as the functions in it
+  are done, on helper threads for a program of a million characters or more and on the compiler
+  thread otherwise. A function whose nested functions are all clean gets its references from the
+  sites of its body and the free references of the nested functions, put together in the order of
+  the traversal: children before a declared name, a function declaration's name before its body, and
+  at the first reference to a hoisted function the jump to it, below the block of the body. If
+  InlineVariables refuses each of its variables for these references alone, its scope exits change
+  nothing, and the free references left over are those its traversal would add to the scopes around
+  it. The refusals are those of `StandardVarExpert`; the `this` of the function is refused when a
+  nested function reads the variable (`isThisRebound`), a value read once when `canMoveModerately`
+  says so (the function then depends on the side-effect flags in it, as after a traversal), and an
+  alias of a variable of the whole function when it is assigned twice. A class, a catch clause,
+  destructuring, a default value with a name, a named function expression, a function declared in a
+  block, a block variable named outside its block, or a nested function that is not clean leaves the
+  function to the traversal. A result is used only while the function's full-subtree change stamp is
+  the same and the names that resolved to nothing still do. Later runs screen the changed functions
+  and those around them. A kept function with a jump inside also marks the functions around it,
+  whose references are then not taken as being in statement order. `CLOSURE_RS_CLEAN_TREES=off`
+  screens leaf functions alone, `CLOSURE_RS_CLEAN_SEEDS=off` screens nothing, and
+  `CLOSURE_RS_CLEAN_SUBTREES=verify` traverses every screened function and compares its free
+  references.
+- `jscomp/syntactic_scope_cache.rs` (`drain_changes_coarsely`, `coarse_round`, `stamp_of`,
+  `declaration_stamp_of`), `rhino/node/snapshot_watch.rs` (`Ast::sealed_snapshots`,
+  `watched_nodes_end`, `generated_nodes`), `normalize.rs`, `rename_vars.rs`: `record_changes`
+  follows every changed node up the tree to stamp its ancestors. After the first traversal of
+  `Normalize` and around `RenameVars` most local variables have new names, up to 842K changes in one
+  drain, and hardly a function is without one. At these three places a drain with at least 64
+  changes, and at least one for every 16 nodes that are not of the bundled externs, is a coarse
+  round: every node behind the last watched snapshot counts as changed in it (`coarse_round`, which
+  the readers of the structural stamps take the maximum with), without a walk. The stamps only ever
+  say that nothing changed, so a node in excess costs reuse and nothing else. No node may be missed:
+  a change in a watched snapshot or in the statements generated for it is followed up the tree as
+  ever, and any other changed node counts as changed itself, as do its ancestors unless one is a
+  node of a snapshot. `Ast::sealed_snapshots` gives the snapshots no other node can be below (no
+  change of structure, nothing appended but the unchanged generated statements); the nodes of all
+  other snapshots, and those between the snapshots, are stamped. `nodes_changed_since` and
+  `take_changed_functions` answer None across a coarse round, which their callers take as
+  "everything". Java has no such cache; the output does not depend on it.
+  `CLOSURE_RS_COARSE_CHANGE_ROUNDS=off` follows every change; `=verify` follows them after the round
+  and aborts the process when a stamp is missing.
+- `jscomp/typed_scope_creator/extern_inference.rs`, `jstype/js_type_registry/extern_inference.rs`,
+  `jscomp/{type_inference_pass,type_inference,control_flow_analysis,linked_flow_scope,typed_scope}.rs`,
+  `typed_externs.bin`: what `TypeInference` finds in the bundled externs is taken from the prepared
+  data. Java infers the types of their statements in every compile. The bundled scripts come first
+  in the control flow graph of the global scope, and their statements run once, in order, so what
+  they change depends only on the externs' own nodes, types and vars and on the names they look up.
+  The data's last section holds these changes in the canonical compile: the types of the nodes, the
+  properties the statements declare (`window.X = X;`, and those `addMissingInterfaceProperties`
+  adds), the flow types of inferred vars, and the types found not to be unknown (a memo). They are
+  made when the flow reaches the first bundled script, and the graph has no statements for these
+  scripts. They apply only when the externs were restored and resolved from the data, every var of
+  the externs is still declared (`VarWatch`) and has the recorded type, the program has given
+  properties only to the type of the global `this`, which no statement of the externs reads, or to
+  instances of named classes with names that no statement looks up, and the program declares no
+  global name that a statement looks up and the externs do not declare. The generator refuses data
+  when a statement has a token it does not know, reads an undeclared name or the type of the global
+  `this`, or changes anything else in the registry. `CLOSURE_RS_EXTERN_INFERENCE=off` infers as Java
+  does, `=verify` does so and compares the changes with the data; `CLOSURE_RS_TYPED_EXTERNS_LOG`
+  also logs `inference applied` or the reason it did not apply. The section is made and checked with
+  the rest of the data (`typed_externs_data_is_current`), and
+  `typed_externs_inference_leaves_the_ordinary_state` compares the registry, the vars, the node
+  types and the output after both ways.
+- `jscomp/head_start.rs`, `jscomp/compiler_executor.rs` (`run_on_waiting_thread`): the process's
+  first thread only waits for the compiler thread. For a compilation with the browser externs
+  (`SIMPLE` and `ADVANCED`) it prepares, with a few short-lived threads, what every such compilation
+  needs while the compiler thread still reads its options. Memory: the kernel clears a page at its
+  first use, so the threads touch the pages of one allocation (two with types) and free it before
+  the compiler reserves the node arena, which waits for that (`wait_for_memory`). Only programs
+  below 150 KB get this: larger ones are parsed on threads with memory of their own, and their peak
+  memory grew by 3 to 7%. Tables: the `OnceLock`s that are decoded from embedded data at their first
+  use. Whoever comes first makes a table, and what it holds does not depend on that. Nothing is
+  prepared on a busy machine or with one CPU; the compiler then does everything itself.
+  `CLOSURE_RS_HEAD_START=off` turns it off.
+- `rhino/node/snapshot.rs` (`Ahead`, `FastBundle::read_ahead`): half of the time of loading the
+  bundled externs went into their JSDoc infos and property lists. They depend on the arena only
+  through node ids, and a compilation loads all the scripts, in order, before anything else, so the
+  ids can be told beforehand: the head start's table thread reads the scripts for them.
+  `append_script` takes a script read ahead only if its first id, the source file's name and the
+  implicit template bound are the ones it was read for, and reads it itself otherwise or if nobody
+  has; it waits for a script that is being read. The bound that was made ahead becomes the arena's
+  when the script that introduces it is loaded. `build.rs` writes the names of the scripts on every
+  build. `CLOSURE_RS_FAST_EXTERN_LOAD=off|verify` (`verify` compares each node, JSDoc and property
+  list with the original snapshot); a unit test compares loads at the expected and at other places
+  of the arena, and another checks that a compiler takes every script read ahead.
+- `jscomp/compiler.rs` (`clear_js_type_registry`), `rhino/node/range_conversion.rs`
+  (`take_replaced_props`): Java leaves the type registry, the typed scopes and the JSDoc that the
+  conversion to optimization colors replaces to its garbage collector. They are dropped on the
+  thread that waits for the compiler thread (`CompilerExecutor::drop_on_waiting_thread`), or at once
+  if there is none, with one CPU or with `CLOSURE_RS_PARALLEL=off`. Their drop has no effect but to
+  free memory.
+- `jscomp/serialization/runtime_libraries.rs` (`prepare_types`): the string pool of the runtime
+  library's types interns a string at its first use. Disambiguation asks for the names of every
+  type's properties (about 8,000), so the thread that decodes the types ahead interns those too.
+- `jscomp/source_file/bundled_script.rs` (`RenamedParams::prepare`): the 4,300 names that Normalize
+  gives the parameters of the bundled externs are interned by the head start's table thread;
+  Normalize interns each itself while that has not happened. Only without types: with them it saved
+  half a percent, and the peak memory of some programs grew.
+- `jscomp/head_start.rs` (`FIRST_BLOCK`): 16 MiB. The first 32 MiB of mimalloc's arena must also
+  hold what the threads allocate meanwhile (about 5 MiB of JSDoc). What does not fit goes behind the
+  blocks, and the allocator prefers that place afterwards, so a larger block raises the peak memory.
 - `scripts/pgo_build.sh --bolt`, `.github/workflows/release.yml`: the released Linux x64 binary is
   laid out again by LLVM BOLT after the profile-guided build: the training compiles of an
   instrumented copy count its branches, and the blocks and functions that run together are put next
