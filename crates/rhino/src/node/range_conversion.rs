@@ -1,0 +1,221 @@
+/*
+ * Copyright 2026 The closure-rs Authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Rust-only (performance divergence): replaces the types and some properties of all nodes of a
+//! loaded script by position, without walking its tree (closure-jscomp's `ConvertTypesToColors`
+//! over the bundled externs).
+use super::{
+    Ast, INLINE_PROPS_MASK, NodeId, NodeType, ObjectProp, PROP_MASK_CONST_BITS, Prop, PropListItem,
+    PropValue, snapshot_watch,
+};
+use crate::check_state;
+use crate::{jsdoc_info::JSDocInfo, jstype::TypeId};
+use std::sync::Arc;
+
+impl Ast {
+    /// Gives each node in slots `[start, end)` that has a type the color in the slot
+    /// `color_slot_of` tells (see `color_slot_of`), or none.
+    pub fn replace_jstypes_in_range(
+        &mut self,
+        start: u32,
+        end: u32,
+        mut color_slot_of: impl FnMut(&mut Ast, TypeId) -> Option<u32>,
+    ) {
+        let mut types = std::mem::take(&mut self.types);
+        let end = (end as usize).min(types.len());
+        let start = (start as usize).min(end);
+        for (index, node_type) in types[start..end].iter_mut().enumerate() {
+            if let Some(NodeType::JSType(old)) = *node_type {
+                *node_type = color_slot_of(self, old).map(NodeType::Color);
+                if self.tracking_data_changes {
+                    self.record_data_change_now(NodeId::from_arena_index(start + index));
+                }
+            }
+        }
+        self.types = types;
+    }
+
+    /// Drops the JSDoc for which `drops_doc` holds from the nodes in slots `[start, end)`, those of
+    /// a loaded script, that have no other property kept in a list, and calls `convert` for each
+    /// other node there with a property in `mask`, which includes JSDoc. `convert` has to drop such
+    /// JSDoc too. For a node whose property list is one that its loader gave to several nodes and
+    /// that was converted before, the result is copied. So `convert` may change only properties
+    /// outside of `Prop::TYPE_BEFORE_CAST` that are kept in lists, in a way that depends only on the
+    /// list.
+    pub fn convert_props_in_range(
+        &mut self,
+        (start, end): (u32, u32),
+        mask: u64,
+        drops_doc: impl Fn(&JSDocInfo) -> bool,
+        mut convert: impl FnMut(&mut Ast, NodeId),
+    ) {
+        const DOC: u64 = 1 << Prop::JSDOC_INFO as u8;
+        check_state!(mask & DOC != 0);
+        let ranges = &mut self.snapshot_watches.ranges;
+        let position = ranges.partition_point(|range| range.end <= start);
+        let range = &mut ranges[position];
+        check_state!(range.start == start && range.end == end);
+        range.changes |= snapshot_watch::DOC;
+        let loaded = range.loaded.take();
+        let mut converted: Vec<Option<Arc<PropListItem>>> = Vec::new();
+        // Whether `converted` has the result for the list; it may be the empty list.
+        let mut is_converted: Vec<bool> = Vec::new();
+        if let Some(loaded) = &loaded {
+            converted.resize(loaded.lists.len(), None);
+            is_converted.resize(loaded.lists.len(), false);
+        }
+        for slot in start as usize..end as usize {
+            let present = self.prop_masks[slot];
+            if present & mask == 0 {
+                continue;
+            }
+            let n = NodeId::from_arena_index(slot);
+            if present & !(INLINE_PROPS_MASK | PROP_MASK_CONST_BITS) == DOC
+                && let Some(list) = &self.props[slot]
+                && list.next.is_none()
+                && let PropValue::Object(ObjectProp::JSDocInfo(info)) = &list.value
+                && drops_doc(info)
+            {
+                self.record_flag_change(n);
+                self.props[slot] = None;
+                self.prop_masks[slot] = present & !DOC;
+                continue;
+            }
+            let list = loaded.as_deref().and_then(|loaded| {
+                let list = usize::from(loaded.index[slot - start as usize]);
+                let as_loaded = matches!(
+                    (&loaded.lists[list].0, &self.props[slot]),
+                    (Some(a), Some(b)) if Arc::ptr_eq(a, b)
+                );
+                (as_loaded && present & (1 << Prop::TYPE_BEFORE_CAST as u8) == 0).then_some(list)
+            });
+            match list {
+                Some(list) if is_converted[list] => {
+                    self.record_flag_change(n);
+                    self.set_prop_list_preserving_inline(n, converted[list].clone());
+                }
+                Some(list) => {
+                    convert(self, n);
+                    converted[list] = self.props[slot].clone();
+                    is_converted[list] = true;
+                }
+                None => convert(self, n),
+            }
+        }
+        self.snapshot_watches.ranges[position].loaded = loaded;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::Token;
+
+    #[test]
+    fn types_in_a_range_become_colors() {
+        let mut ast = Ast::new();
+        let nodes: Vec<_> = (0..5).map(|_| ast.new_node(Token::EMPTY)).collect();
+        for (i, n) in nodes.iter().enumerate().skip(1) {
+            n.set_jstype(&mut ast, Some(TypeId(i as u32)));
+        }
+        let color = crate::jscomp_colors::standard_colors::STRING.clone();
+        ast.replace_jstypes_in_range(0, 3, |ast, old| {
+            (old == TypeId(1)).then(|| ast.color_slot_of(&color))
+        });
+        assert!(!nodes[0].has_color(&ast) && !nodes[0].has_jstype(&ast));
+        assert_eq!(nodes[1].get_color(&ast), Some(color));
+        assert!(!nodes[2].has_color(&ast) && !nodes[2].has_jstype(&ast));
+        assert_eq!(nodes[3].get_jstype(&ast), Some(TypeId(3)));
+        // The column of types may end before the range does.
+        ast.replace_jstypes_in_range(3, 100, |_, _| None);
+        assert!(!nodes[4].has_jstype(&ast));
+    }
+
+    #[test]
+    fn a_property_list_shared_by_loaded_nodes_is_converted_once() {
+        let mut ast = Ast::new();
+        let doc = || {
+            let mut doc = JSDocInfo::builder();
+            doc.record_no_side_effects();
+            doc.build()
+        };
+        let nodes: Vec<_> = (0..4).map(|_| ast.new_node(Token::EMPTY)).collect();
+        nodes[0].set_jsdoc_info(&mut ast, doc());
+        nodes[2].set_jsdoc_info(&mut ast, doc());
+        let shared = ast.props[0].clone();
+        ast.set_prop_list_preserving_inline(nodes[1], shared.clone());
+        nodes[1].put_boolean_prop(&mut ast, Prop::IS_PARENTHESIZED, true);
+        let mask = 1u64 << Prop::JSDOC_INFO as u8;
+        ast.snapshot_watches.pending_loaded = Some(Box::new(snapshot_watch::LoadedProps {
+            start: 0,
+            lists: vec![(None, 0), (shared, mask)],
+            // The list of the third node is no longer the loaded one.
+            index: vec![1, 1, 1, 0],
+            source_name: String::new(),
+        }));
+        ast.watch_parsed_nodes(0, nodes[3], &0u8);
+        let mut calls = Vec::new();
+        let keep = |_: &JSDocInfo| false;
+        ast.convert_props_in_range((0, 4), mask, keep, |ast, n| {
+            calls.push(n);
+            n.set_jsdoc_info(ast, None);
+        });
+        assert_eq!(calls, [nodes[0], nodes[2]]);
+        for n in &nodes {
+            assert!(n.get_jsdoc_info(&ast).is_none());
+            assert!(ast.props[n.arena_index()].is_none());
+        }
+        assert!(nodes[1].get_boolean_prop(&ast, Prop::IS_PARENTHESIZED));
+        assert_eq!(ast.loaded_prop_records(), 1);
+        assert!(
+            ast.parsed_script_record::<u8>(nodes[3], super::super::SnapshotUse::SyntaxAndJsDoc)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_dropped_doc_takes_no_other_property_along() {
+        let mut ast = Ast::new();
+        let nodes: Vec<_> = (0..4).map(|_| ast.new_node(Token::EMPTY)).collect();
+        for (i, n) in nodes.iter().enumerate() {
+            let mut doc = JSDocInfo::builder();
+            doc.record_no_side_effects();
+            if i == 3 {
+                doc.record_no_inline();
+            }
+            let doc = doc.build();
+            n.set_jsdoc_info(&mut ast, doc);
+        }
+        nodes[1].put_boolean_prop(&mut ast, Prop::IS_PARENTHESIZED, true);
+        nodes[2].set_typedef_type_prop(&mut ast, Some(TypeId(1)));
+        ast.watch_parsed_nodes(0, nodes[3], &0u8);
+        let mut calls = Vec::new();
+        ast.convert_props_in_range(
+            (0, 4),
+            1 << Prop::JSDOC_INFO as u8,
+            |doc| !doc.is_no_inline(),
+            |_, n| calls.push(n),
+        );
+        assert_eq!(calls, [nodes[2], nodes[3]]);
+        for n in &nodes[..2] {
+            assert!(n.get_jsdoc_info(&ast).is_none());
+            assert!(ast.props[n.arena_index()].is_none());
+        }
+        assert!(nodes[1].get_boolean_prop(&ast, Prop::IS_PARENTHESIZED));
+        assert_eq!(nodes[2].get_typedef_type_prop(&ast), Some(TypeId(1)));
+        assert!(nodes[2].get_jsdoc_info(&ast).is_some());
+    }
+}

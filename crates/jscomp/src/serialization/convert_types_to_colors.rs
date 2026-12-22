@@ -24,12 +24,13 @@ use super::serialize_types_to_pointers::SerializeTypesToPointers;
 use super::string_pool::StringPool;
 use crate::abstract_compiler::AbstractCompiler;
 use crate::compiler_pass::CompilerPass;
+use crate::source_file::bundled_script::BundledScript;
 use closure_rhino::check_state;
 use closure_rhino::fast_hash::{IndexMap, LookupMap};
 use closure_rhino::jscomp_colors::color::Color;
 use closure_rhino::jsdoc_info::{JSDocInfo, OptimizationTagsKey};
 use closure_rhino::jstype::TypeId;
-use closure_rhino::node::{Ast, NodeId, Prop};
+use closure_rhino::node::{Ast, NodeId, Prop, SnapshotUse};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -625,6 +626,46 @@ static DIRECT_COLOR_POOL: std::sync::LazyLock<MemoMode> =
 const SLOT_UNCACHED: u32 = u32::MAX;
 const SLOT_NONE: u32 = u32::MAX - 1;
 
+/// Rust-only (performance divergence): the slots of the nodes of a bundled script whose tree is the
+/// one that was loaded, and its first statement added since. Besides the nodes of the tree, only
+/// those of its JSDoc type expressions are in these slots: they have neither types nor properties
+/// that a reader of the converted tree could reach, so all can be converted alike.
+fn loaded_script_nodes(ast: &Ast, script: NodeId) -> Option<((u32, u32), Option<NodeId>)> {
+    let (_, added) = ast.parsed_script_record::<BundledScript>(script, SnapshotUse::Syntax)?;
+    Some((ast.parsed_script_range(script)?, added))
+}
+
+/// Rust-only (verification): what `RemoveTypesAndApplyColors` reads of a node.
+struct NodeBeforeConversion {
+    node: NodeId,
+    jstype: Option<TypeId>,
+    color: Option<Color>,
+    jsdoc: Option<Arc<JSDocInfo>>,
+    has_type_before_cast: bool,
+    is_color_from_type_cast: bool,
+    other_props: u64,
+}
+
+impl NodeBeforeConversion {
+    fn of(ast: &Ast, n: NodeId) -> Self {
+        Self {
+            node: n,
+            jstype: n.has_jstype(ast).then(|| n.get_jstype_required(ast)),
+            color: n.has_color(ast).then(|| n.get_color(ast).unwrap()),
+            jsdoc: n.get_jsdoc_info(ast),
+            has_type_before_cast: n.get_jstype_before_cast(ast).is_some(),
+            is_color_from_type_cast: n.is_color_from_type_cast(ast),
+            other_props: ast.prop_state(n).0 & !UNTYPED_RELEVANT_MASK,
+        }
+    }
+    fn collect(ast: &Ast, n: NodeId, into: &mut Vec<Self>) {
+        for child in n.children(ast) {
+            Self::collect(ast, child, into);
+        }
+        into.push(Self::of(ast, n));
+    }
+}
+
 /// port: ConvertTypesToColors.RemoveTypesAndApplyColors
 struct RemoveTypesAndApplyColors {
     // TypeId is an index in this compiler's type registry. Resolve the immutable shard
@@ -719,6 +760,11 @@ impl RemoveTypesAndApplyColors {
             n.set_jstype(ast, None);
             self.apply_color(ast, n, old_type);
         }
+        self.convert_props(ast, n);
+    }
+
+    #[inline]
+    fn convert_props(&mut self, ast: &mut Ast, n: NodeId) {
         if ast.node_has_any_prop(n, UNTYPED_RELEVANT_MASK) {
             let old_type_before_cast = ast.node_has_any_prop(n, 1 << Prop::TYPE_BEFORE_CAST as u8);
             if ast.node_has_any_prop(n, TYPE_DECL_MASK) {
@@ -747,13 +793,49 @@ impl RemoveTypesAndApplyColors {
     }
 
     fn traverse_fast(&mut self, ast: &mut Ast, n: NodeId) {
-        let mut child = n.get_first_child(ast);
+        let loaded = n
+            .is_script(ast)
+            .then(|| loaded_script_nodes(ast, n))
+            .flatten();
+        let mut child = match loaded {
+            Some((nodes, added)) => {
+                self.convert_loaded_nodes(ast, nodes);
+                added
+            }
+            None => n.get_first_child(ast),
+        };
         while let Some(c) = child {
             let next = c.get_next(ast);
             self.traverse_fast(ast, c);
             child = next;
         }
-        self.visit_fast(ast, n);
+        if loaded.is_none() {
+            self.visit_fast(ast, n);
+        }
+    }
+
+    /// Rust-only (performance divergence): `visit_fast` for the nodes in these slots
+    /// (`loaded_script_nodes`), by position.
+    fn convert_loaded_nodes(&mut self, ast: &mut Ast, (start, end): (u32, u32)) {
+        ast.replace_jstypes_in_range(start, end, |ast, old_type| {
+            let id = old_type.0 as usize;
+            let slot = self.slots.get_mut(id)?;
+            if *slot == SLOT_NONE {
+                return None;
+            }
+            if *slot == SLOT_UNCACHED || self.slot_memo_mode != MemoMode::On {
+                let found = ast.color_slot_of(self.colors[id].as_ref().unwrap());
+                assert!(*slot == SLOT_UNCACHED || *slot == found);
+                *slot = found;
+            }
+            Some(*slot)
+        });
+        ast.convert_props_in_range(
+            (start, end),
+            UNTYPED_RELEVANT_MASK,
+            |doc| doc.optimization_tags_key() == OptimizationTagsKey::Empty,
+            |ast, n| self.convert_props(ast, n),
+        );
     }
 
     fn traverse_verified(
@@ -762,28 +844,45 @@ impl RemoveTypesAndApplyColors {
         n: NodeId,
         ref_lookup: Option<(&ShardView, &[i32])>,
     ) {
+        if n.is_script(ast)
+            && let Some((nodes, added)) = loaded_script_nodes(ast, n)
+        {
+            let mut before = Vec::new();
+            let mut child = n.get_first_child(ast);
+            while child != added {
+                let c = child.unwrap();
+                NodeBeforeConversion::collect(ast, c, &mut before);
+                child = c.get_next(ast);
+            }
+            before.push(NodeBeforeConversion::of(ast, n));
+            self.convert_loaded_nodes(ast, nodes);
+            while let Some(c) = child {
+                child = c.get_next(ast);
+                self.traverse_verified(ast, c, ref_lookup);
+            }
+            for node in before {
+                self.check_converted(ast, &node, ref_lookup);
+            }
+            return;
+        }
         let mut child = n.get_first_child(ast);
         while let Some(c) = child {
             let next = c.get_next(ast);
             self.traverse_verified(ast, c, ref_lookup);
             child = next;
         }
-        let orig_type = if n.has_jstype(ast) {
-            n.get_jstype(ast)
-        } else {
-            None
-        };
-        let orig_type_before_cast = n.get_jstype_before_cast(ast);
-        let orig_jsdoc = n.get_jsdoc_info(ast);
-        let orig_color = if n.has_color(ast) {
-            n.get_color(ast)
-        } else {
-            None
-        };
-        let was_cast = n.is_color_from_type_cast(ast);
-
+        let before = NodeBeforeConversion::of(ast, n);
         self.visit_fast(ast, n);
+        self.check_converted(ast, &before, ref_lookup);
+    }
 
+    fn check_converted(
+        &self,
+        ast: &mut Ast,
+        before: &NodeBeforeConversion,
+        ref_lookup: Option<(&ShardView, &[i32])>,
+    ) {
+        let n = before.node;
         assert!(
             !n.has_jstype(ast),
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: jstype not cleared on {n:?}"
@@ -793,14 +892,15 @@ impl RemoveTypesAndApplyColors {
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: type decl props not cleared on {n:?}"
         );
         let ref_jsdoc =
-            JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, orig_jsdoc.as_deref());
+            JSDocSerializer::convert_jsdoc_info_for_optimizations(ast, before.jsdoc.as_deref());
         assert_opt_jsdoc_eq(
             n.get_jsdoc_info_ref(ast).map(Arc::as_ref),
             ref_jsdoc.as_deref(),
             "typed JSDoc",
             n,
         );
-        let expected_color = orig_type
+        let expected_color = before
+            .jstype
             .and_then(|id| {
                 let idx = id.0 as usize;
                 if let Some((ref_shard, seen_pointers)) = ref_lookup {
@@ -813,7 +913,7 @@ impl RemoveTypesAndApplyColors {
                     self.colors.get(idx).and_then(Clone::clone)
                 }
             })
-            .or(orig_color);
+            .or_else(|| before.color.clone());
         assert_eq!(
             n.get_color(ast),
             expected_color,
@@ -821,8 +921,17 @@ impl RemoveTypesAndApplyColors {
         );
         assert_eq!(
             n.is_color_from_type_cast(ast),
-            was_cast || orig_type_before_cast.is_some(),
+            before.is_color_from_type_cast || before.has_type_before_cast,
             "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: color_from_type_cast mismatch on {n:?}"
+        );
+        let mut unrelated = before.other_props;
+        if before.has_type_before_cast {
+            unrelated |= 1 << Prop::COLOR_FROM_CAST as u8;
+        }
+        assert_eq!(
+            ast.prop_state(n).0 & !UNTYPED_RELEVANT_MASK,
+            unrelated,
+            "CLOSURE_RS_FAST_TYPES_TO_COLORS=verify: other properties changed on {n:?}"
         );
     }
 

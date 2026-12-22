@@ -47,7 +47,7 @@ pub(super) struct Range {
     pub(super) root: NodeId,
     last_statement: Option<NodeId>,
     data: &'static (dyn Any + Send + Sync),
-    changes: u8,
+    pub(super) changes: u8,
     /// The properties the range's nodes were loaded with, when the loader recorded them.
     pub(super) loaded: Option<Box<LoadedProps>>,
 }
