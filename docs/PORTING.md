@@ -19,10 +19,10 @@ It is a faithful port, not a redesign: the Java code is ported as it is, the out
 identical, and the port does not "improve" the optimizer or its output. A difference from the Java
 compiler at the pinned commit is a porting defect.
 
-**Reference:** `github.com/google/closure-compiler` release `v20261214`, commit
-`256ac6ac716a7c66d12fef3824e082a70c586504` (2026-12-14), the release published on npm as
-`google-closure-compiler@20261214.0.0` (registry tag `v20261214` in `scripts/references.tsv`).
-`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261214` (gitignored);
+**Reference:** `github.com/google/closure-compiler` release `v20261216`, commit
+`9e36fe5ef8694f7c950084153bdb2b38abc4cc84` (2026-12-16), the release published on npm as
+`google-closure-compiler@20261216.0.0` (registry tag `v20261216` in `scripts/references.tsv`).
+`scripts/fetch_reference.sh` fetches it into `reference/closure-compiler-v20261216` (gitignored);
 `oracle/REFERENCE.md` describes how the reference jar is built. The pin moves only when the port
 is synced with upstream (§9), and only to an upstream release that is published on npm.
 
@@ -350,11 +350,11 @@ checkout it is run from (a branch for the sync, also a git worktree):
 
 ```sh
 python3 scripts/upstream_sync.py --list                    # the steps
-python3 scripts/upstream_sync.py v20261214 --dry-run       # what each step would do
-mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261214 \
+python3 scripts/upstream_sync.py v20261216 --dry-run       # what each step would do
+mkdir -p build/logs && setsid nohup python3 scripts/upstream_sync.py v20261216 \
   > build/logs/upstream-sync.log 2>&1 &                     # the whole sync, detached
-python3 scripts/upstream_sync.py v20261214 --from unit-record   # resume at a step
-python3 scripts/upstream_sync.py v20261214 --only flags,license-headers
+python3 scripts/upstream_sync.py v20261216 --from unit-record   # resume at a step
+python3 scripts/upstream_sync.py v20261216 --only flags,license-headers
 ```
 
 Every step first checks whether its result is already there and then only says so, so the command

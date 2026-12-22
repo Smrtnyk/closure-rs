@@ -2,8 +2,8 @@ closure-rs
 ==========
 
 closure-rs is a Rust port of the Closure Compiler (https://github.com/google/closure-compiler),
-translated from its Java sources at release v20261214, commit
-256ac6ac716a7c66d12fef3824e082a70c586504 (2026-12-14; npm google-closure-compiler 20261214.0.0).
+translated from its Java sources at release v20261216, commit
+9e36fe5ef8694f7c950084153bdb2b38abc4cc84 (2026-12-16; npm google-closure-compiler 20261216.0.0).
 It is an independent project and is not affiliated with, endorsed by, or published by Google.
 
 Besides Closure Compiler itself, closure-rs translates parts of the Java libraries Closure Compiler

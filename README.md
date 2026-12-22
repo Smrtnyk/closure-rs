@@ -14,10 +14,10 @@ its [documentation](https://developers.google.com/closure/compiler) and the offi
 ## Status
 
 closure-rs is stable and matches Closure Compiler release
-[`v20261214`](https://github.com/google/closure-compiler/tree/v20261214) (commit
-[`256ac6a`](https://github.com/google/closure-compiler/tree/256ac6ac716a7c66d12fef3824e082a70c586504)),
+[`v20261216`](https://github.com/google/closure-compiler/tree/v20261216) (commit
+[`9e36fe5`](https://github.com/google/closure-compiler/tree/9e36fe5ef8694f7c950084153bdb2b38abc4cc84)),
 published on npm as
-[`google-closure-compiler@20261214.0.0`](https://www.npmjs.com/package/google-closure-compiler/v/20261214.0.0).
+[`google-closure-compiler@20261216.0.0`](https://www.npmjs.com/package/google-closure-compiler/v/20261216.0.0).
 It follows upstream *releases*, not master commits: each sync moves it to a newer npm release
 ([Versioning](#versioning)). Its output is deterministic;
 [How the port is checked](#how-the-port-is-checked) describes how it is compared with the Java
@@ -116,14 +116,14 @@ from 131.1 MiB to 143.1 MiB (9.1%). Both versions produced identical output on a
 
 Versions are `<upstream>.<minor>.<patch>`:
 
-- **major:** the upstream release whose output closure-rs matches (`20261214` is
-  `google-closure-compiler@20261214.0.0`). A sync to a newer upstream release starts a new major
+- **major:** the upstream release whose output closure-rs matches (`20261216` is
+  `google-closure-compiler@20261216.0.0`). A sync to a newer upstream release starts a new major
   version at `.0.0`.
 - **minor:** releases that leave the output unchanged: speed, the npm wrapper, new platforms.
 - **patch:** fixes: a difference from the Java compiler, a crash, a bug in the npm wrapper.
 
-So a range such as `^20261214.0.0` stays on one upstream release. `latest` is the stable release;
-experimental builds are prereleases (for example `20261214.1.0-exp.1`) under the dist-tag `exp`.
+So a range such as `^20261216.0.0` stays on one upstream release. `latest` is the stable release;
+experimental builds are prereleases (for example `20261216.1.0-exp.1`) under the dist-tag `exp`.
 
 ## Bugs and issues
 

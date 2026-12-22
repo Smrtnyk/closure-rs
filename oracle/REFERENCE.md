@@ -2,19 +2,20 @@
 
 | Item | Value |
 |---|---|
-| Reference | google/closure-compiler release `v20261214` @ `256ac6ac716a7c66d12fef3824e082a70c586504` = npm `google-closure-compiler@20261214.0.0` (registry tag `v20261214` in `scripts/references.tsv`, the default; fetched with `scripts/fetch_reference.sh` into `reference/closure-compiler-v20261214`) |
+| Reference | google/closure-compiler release `v20261216` @ `9e36fe5ef8694f7c950084153bdb2b38abc4cc84` = npm `google-closure-compiler@20261216.0.0` (registry tag `v20261216` in `scripts/references.tsv`, the default; fetched with `scripts/fetch_reference.sh` into `reference/closure-compiler-v20261216`) |
 | Bazel | 8.0.0 (from the reference's `.bazelversion`), via bazelisk v1.29.0 (`tools/bin/bazelisk`) |
 | JDK | Temurin jdk-21.0.12.1+1 (`tools/jdk-21`); Bazel builds with its hermetic remote JDK |
 | Tools | `scripts/setup_tools.sh` installs bazelisk, the JDK and `tools/env.sh` under `tools/`, pinned by version and sha256 ("Toolchain" below) |
-| Uberjar | `build/reference-v20261214/closure-compiler.jar`, sha256 `fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32` |
-| Oracle | `build/oracle-v20261214/oracle.jar` |
+| Uberjar | `build/reference-v20261216/closure-compiler.jar`, sha256 `632834a42b364c1b10318958120ef63e5a8af12e74ec693c46c22f38031ca8dc` |
+| Oracle | `build/oracle-v20261216/oracle.jar` |
 | Bazel output_base | `~/.cache/bazel/_bazel_<user>/<hash>` (Bazel's default for the reference workspace; one per checkout) |
 
 Every reference stays installed alongside the newer ones (docs/PORTING.md §9):
 
 | Registry tag | Upstream | Checkout (under the main checkout) | Uberjar sha256 | Oracle |
 |---|---|---|---|---|
-| `v20261214` (default) | release `v20261214`, `256ac6ac716a7c66d12fef3824e082a70c586504`, npm `20261214.0.0` | `reference/closure-compiler-v20261214` | `build/reference-v20261214/closure-compiler.jar`, `fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32` | `build/oracle-v20261214/oracle.jar` |
+| `v20261216` (default) | release `v20261216`, `9e36fe5ef8694f7c950084153bdb2b38abc4cc84`, npm `20261216.0.0` | `reference/closure-compiler-v20261216` | `build/reference-v20261216/closure-compiler.jar`, `632834a42b364c1b10318958120ef63e5a8af12e74ec693c46c22f38031ca8dc` | `build/oracle-v20261216/oracle.jar` |
+| `v20261214` | release `v20261214`, `256ac6ac716a7c66d12fef3824e082a70c586504`, npm `20261214.0.0` | `reference/closure-compiler-v20261214` | `build/reference-v20261214/closure-compiler.jar`, `fd54261eb09ec4828ce4fff854da50f0a3bef45eb219c1b9f205a86c46ec7c32` | `build/oracle-v20261214/oracle.jar` |
 | `v20261208` | release `v20261208`, `ab8910a1643ac88c196a9f63e5a3ee0974eff610`, npm `20261208.0.0` | `reference/closure-compiler-v20261208` | `build/reference-v20261208/closure-compiler.jar`, `2e586bbf4ff3e6b5e4ea8967ef56ba7ffb92f7252332448969aa9e038bad8a35` | `build/oracle-v20261208/oracle.jar` |
 | `v20261201` | release `v20261201`, `89e9466d93386dd30793ecafb547fef221d09b0e`, npm `20261201.0.0` | `reference/closure-compiler-v20261201` | `build/reference-v20261201/closure-compiler.jar`, `241c57c4f51e525073e75e0d88b4c4181410d8a9ecf84206eb67953aa6e1091f` | `build/oracle-v20261201/oracle.jar` |
 | `v20261130` | release `v20261130`, `6915e903bdde4aa2144d1f549abcc633e22bdf85`, npm `20261130.0.0` | `reference/closure-compiler-v20261130` | `build/reference-v20261130/closure-compiler.jar`, `63bfd32dee7b1717ce7489a559bdd6c1b644c8920e2e9426b91fa16ab9d19600` | `build/oracle-v20261130/oracle.jar` |
@@ -89,10 +90,10 @@ compiling protoc from source.
 ## Oracle
 
 - **Build:** `oracle/build.sh` compiles `oracle/src` with JDK 21 (`--release 21`), using
-  the reference jar `$REF_JAR` (`build/reference-v20261214/closure-compiler.jar` for the default)
-  as the only classpath entry, into `$ORACLE_JAR` (`build/oracle-v20261214/oracle.jar`). It checks the reference
+  the reference jar `$REF_JAR` (`build/reference-v20261216/closure-compiler.jar` for the default)
+  as the only classpath entry, into `$ORACLE_JAR` (`build/oracle-v20261216/oracle.jar`). It checks the reference
   jar's sha256 against the registry first, and refuses a reference whose sha256 is not pinned.
-- **Run:** `java -cp build/oracle-v20261214/oracle.jar:build/reference-v20261214/closure-compiler.jar closurers.oracle.Main compile|request|server`
+- **Run:** `java -cp build/oracle-v20261216/oracle.jar:build/reference-v20261216/closure-compiler.jar closurers.oracle.Main compile|request|server`
   (another reference: `$ORACLE_JAR:$REF_JAR`). The oracle uses the jar `CommandLineRunner` was
   loaded from as its reference jar (`-Doracle.reference_jar=PATH` overrides).
   The protocol, the seam caveats and the identity checks are in `oracle/PROTOCOL.md`, the
