@@ -2521,8 +2521,8 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
 - `jscomp/parallel_parse.rs` checks the runnable thread count with one short read of
   `/proc/loadavg` when deciding how many workers to use.
 
-- `jscomp/node_util.rs` checks `arguments` with interned string equality and visits the
-  last child in the current stack frame. It still stops at non-arrow functions.
+- `jscomp/node_util.rs` checks `arguments` with interned string equality and skims for names and
+  functions. It still stops at non-arrow functions.
 - `jscomp/deps/js_file_regex_parser.rs` screens dependency keywords with a two-letter
   table before checking the full spelling. It shares the UTF-16 line scanner in
   `parsing/parser/line_number_scanner.rs` with only CR and LF enabled for BufferedReader.
@@ -2744,6 +2744,173 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   `Pattern::compile_on_use` compiles the default conformance path pattern when it is first matched;
   `Polyfills.fromTable` removes `.*\.prototype\.` without the regular expression unless the symbol
   has a line terminator.
+- `jscomp/deps/js_file_regex_parser/module_lines.rs`, `jscomp/deps/js_file_regex_parser.rs`,
+  `jscomp/deps/js_file_line_parser/lines.rs`: outside shortcut mode the dependency scan finds the
+  lines that begin with `import` or `export` once comments are stripped with bit masks over blocks
+  of 64 UTF-16 units, and parses only those (Java: strips and matches every line). A text that may
+  contain `goog.` after stripping and joining its lines, or that contains `@externs`, `@nocompile`
+  or `@provideGoog`, takes the loop over all lines (`CLOSURE_RS_FAST_DEP_SCAN=off|verify`).
+- `cli/java_io.rs`, `jscomp/compiler.rs` (`CodeBuilder::append`, `HeldCode::new`),
+  `jscomp/compiler_license_tracker.rs`, `sourcemap/util.rs`: printed code is counted, narrowed and
+  encoded in blocks, with runs of ASCII apart from other characters. The license trackers compare
+  the source file object of a node with the last one before they compare names. Escaping a string of
+  fewer than 64 units uses a 512-byte buffer instead of clearing 16 KB.
+- `jscomp/deps/node_module_resolver.rs`: keeps what `internalResolveJsModule` found, by script and
+  module address (Java resolves each import again in the dependency scan, the module map and the
+  module rewriting). The result depends only on the addresses and on fields that never change;
+  addresses that are not found are looked up each time. A debug assertion compares.
+- `jscomp/deps/module_names.rs` makes a JS identifier in one pass over the bytes instead of Java's
+  chained replacements. `jscomp/js_chunk_graph.rs` and `jscomp/compiler.rs` remove inputs from their
+  working sets with `swap_remove`, as the order of those sets is never looked at.
+- `jscomp/modules/es_module_processor.rs` (`may_have_mutable_local_export`): the pre-scan for
+  exports that a function or static block may assign reads the NAME nodes only and climbs to the
+  hoist scope from those that are exports (`CLOSURE_RS_FAST_MUTABLE_EXPORTS=off|verify`). It looks
+  below names too: an assignment in the initial value of another variable makes an export mutable.
+- `jscomp/reference_collector/function_body.rs`: `VariableReferenceCheck` analyses functions without
+  scope objects for every input, on the compiler thread if there is not enough code for several
+  (before: only from a million characters and with two threads or more). Bodies that delegate to
+  nested functions are still prepared in parallel for large inputs only
+  (`CLOSURE_RS_VRC_PARALLEL_LEAF=off|verify`).
+- `jscomp/strict_mode_check.rs` (`ScriptWorker::is_quiet`, `WorkerScopeFrame`): the worker of the
+  leading checks calls them only at nodes where one of them may do something: nodes with JSDoc, with
+  a token or a name (told by its length) that a check looks for, or whose parent may ignore their
+  value. A check added to the worker must add its tokens to `LOOKED_FOR`; builds with debug
+  assertions run the checks at every skipped node and assert that they note nothing. A scope with
+  more than 32 names finds them in a set, and scopes are searched from the outermost, so that inner
+  ones are filled only for names that no outer one has (`CLOSURE_RS_CHECKS_PARALLEL=off|verify`).
+- `jscomp/syntactic_scope_cache.rs` (`recorded_unchanged_since`), `peephole_optimizations_pass.rs`
+  (`FixpointRun::holds_with_mark`, `PrescreenCtx::existing_valid_stmt`),
+  `peephole_remove_dead_code.rs`: the marks of `PeepholeFixpoint` and the kept side effects of
+  statements and commas are valid while a node is unchanged since the `change_clock` they were made
+  at. They were compared with `cached_subtree_stamp_with_flags`, whose flag stamps have `flag_epoch`
+  in their high half, while the flag round of a clock has not: the epoch is at least 1 after the
+  first drain, so that no mark held once the flags of any node had changed, and later rounds and
+  runs walked nearly every statement again. All of them now ask `recorded_unchanged_since`, which
+  compares the resets (a new epoch is one), the structural round and the flag round, or no flag
+  round when no flag has changed since. (`CLOSURE_RS_PEEPHOLE_FIXPOINT=verify` checks what is
+  skipped, as before.)
+- `jscomp/peephole_optimizations_pass.rs` (`listed_tokens`, `PeepWalker::visit_listed`): Java
+  traverses every node in `postNormalizePeephole`, whose optimizations act on statement lists
+  (`ExploitAssigns`), LET and CONST (`OptimizeLetAndConstPeephole`) alone. A pass of no other
+  optimization collects the nodes with these tokens, a script (`NodeId::skim_visits`) or a change
+  scope (`list_nodes_of_scope`) at a time, in the order of the traversal, and visits them. The
+  visits do not change which nodes these are: `ExploitAssigns` moves an expression statement into a
+  later statement of the list it visits, whose nodes were all visited before the list, and the other
+  only changes the token of the node it visits. The first traversal needs a ROOT of scripts; any
+  other root is traversed. `CLOSURE_RS_PEEPHOLE_LISTED=off` traverses every node; `=verify` lists
+  the nodes again after the visits and checks that there is no new one.
+- `jscomp/flow_sensitive_inline_variables.rs` (`CandidateScreen`): Java builds the graph of every
+  function with an assignment and analyzes it twice. For the functions whose analysis for uses may
+  be left out anyway (`InlineAnalysis::DeferUses`) one walk first looks for a variable that could be
+  inlined: one with a declaration with a value or an assignment statement whose value has no node
+  `is_rhs_safe_to_inline` forbids and no side effects, and with a read outside of loops. A variable
+  is out again when it surely has two uses: nothing else writes it, two reads lie in later
+  statements of the statement list its definition is in, and `needs_no_graph` holds, so that a
+  statement of a list is entered from the one before it only and the definition reaches both reads.
+  A statement the walk does not know, a second write, a definition that is not in a BLOCK and types
+  without colors leave the function to the analysis. `CLOSURE_RS_FSIV_SCREEN=off` analyzes every
+  function; `CLOSURE_RS_FSIV_PARALLEL=verify` runs the serial analysis on those ruled out as well
+  and checks that it inlines nothing.
+- `jscomp/structured_liveness.rs` (`visit_live_variables`), `dead_assignments_elimination.rs`: Java
+  builds a control flow graph of every function `DeadAssignmentsElimination` looks at and iterates
+  `LiveVariablesAnalysis` over it until nothing changes, nearly always to find every assigned
+  variable live. In a function of expression statements, declarations, `if`, loops, unlabeled jumps,
+  `return` and `throw` the edges follow from the nesting of the statements. One walk lists what each
+  graph node reads and writes; one pass over the list from its end, two over the body of a loop,
+  finds what is live after each node (each node takes away and adds fixed sets, so a second round of
+  a loop finds the least fixed point the iteration ends with). `may_have_dead_assignment` asks this
+  with reads that are surely in the `gen` set and writes that may be in `kill`; only when some
+  assignment may be dead, or for `a = a`, are the scopes, the graph and the liveness computed as
+  before. `switch`, `try`, labels, `with`, synthetic blocks, a jump outside of a loop, nested
+  functions and classes, logical assignments, parameters with patterns or defaults, `arguments` and
+  more than 128 names give up. `CLOSURE_RS_DAE_STRUCTURED=off` never asks;
+  `CLOSURE_RS_DAE_PARALLEL=verify` checks that the serial pass removes nothing from the functions
+  left out.
+- `jscomp/make_declared_names_unique.rs` (`name_root`): `ContextualRenameInverter` remembers for a
+  variable to be renamed every variable its new name could shadow or be shadowed by, only to compare
+  their names with the new one. The new name is the part of the old one before its last `$jscomp$`,
+  or that with a `$jscomp$` and a number behind it, so that all of these are the same up to the
+  first `$jscomp` not at the start. The workers of the fast path compare a hash of this part and
+  leave out variables that have another one. `CLOSURE_RS_INVERT_RENAME_FAST=off` keeps all;
+  `=verify` compares the renames with those of the serial traversal.
+- `jscomp/coalesce_variable_names.rs` (`run_structured_coloring`), `live_variables_analysis.rs`
+  (`NodeGenKill`): `CoalesceVariableNames` marks the conflicts of its variables from the live
+  variables before and after each graph node. For functions `visit_live_variables` (above) knows the
+  edges of, they come from there, with the `gen` and `kill` sets of `compute_gen_kill_u128` for the
+  same nodes, so that the sets are the same as those of the graph. The nodes it does not visit
+  (`BLOCK`, `EMPTY`, `debugger`, `break`, `continue`) name no variable, and what is live around them
+  is live before the node that follows. A function in which `arguments` lets parameters escape needs
+  its graph. `CLOSURE_RS_COALESCE_STRUCTURED=off` builds every graph; `=verify` also builds it and
+  compares the colors.
+- `jscomp/disambiguate/{color_find_property_references,disambiguate_properties}.rs`,
+  `rhino/node/skim.rs` (`skim_postorder`), `rhino/jscomp_colors/color.rs`
+  (`Color::visit_own_properties`): the two walks for property references read only the tree links of
+  the other nodes, and the graph node of an extern receiver is found by its color's slot. The own
+  properties of a color are visited without collecting them into a set (Java: a set per color). A
+  property that nothing renames gets an entry only where a node of the graph that is built has it:
+  only there can it change the order in which types are visited, which picks the representatives of
+  the clusters and so the names (`CLOSURE_RS_FAST_DISAMBIGUATE=off|verify`).
+- `jscomp/serialization/convert_types_to_colors.rs` (`RemoveTypes::convert_loaded_nodes`),
+  `rhino/node/range_conversion.rs` (`DocConversion`): without type checking, too, the JSDoc of a
+  bundled script whose tree is the loaded one is simplified by the slots of its nodes (Java: a walk
+  over all externs); statements added since are walked. Nodes whose JSDoc keeps the same tags share
+  one property list, with and without types (`CLOSURE_RS_FAST_TYPES_TO_COLORS=off|verify`).
+- `jscomp/serialization/{convert_types_to_colors,serialize_types_to_pointers}.rs`
+  (`gather_and_convert`, `lower_gathered`), `rhino/node/range_conversion.rs`
+  (`replace_jstypes_in_postorder`, `PendingColors`): one walk gathers the types and property names
+  of the tree and stores the slots of the colors to come; the table of colors is filled when they
+  are known (Java: one walk to gather and one to convert). Nothing reads the types of nodes in
+  between. Trees with type summaries or closure-unaware code, whose parts the two walks do not both
+  visit, take the two walks (`CLOSURE_RS_ONE_COLOR_WALK=off|verify`).
+- `rhino/node/property_declaration.rs` (`Ast::new_property_declaration`),
+  `jscomp/declared_global_externs_on_window.rs`: the statements `window.x;` and `window.x = x;` for
+  the global names of the externs are appended to the columns of the arena at once, with the node
+  order, positions, original names and recorded changes that `IR` and `srcref_tree` give. Names that
+  are not as parsers make them, type aliases and externs without `var window` are built node by node
+  as before. A new column of `Ast` has to be added here as well.
+- `jscomp/inline_properties.rs` (`GatherCandidates::walk_unit`, `UnitPlace`): a top-level statement
+  whose log is not kept is walked over the tree links for the tokens `visit` acts on, in the order
+  of the traversal's visits (Java: a `NodeTraversal`, which tracks the scopes of every node).
+  Whether an assigned GETPROP is in the global hoist scope, and the function around it, are read
+  from the nodes between it and the statement. When the traversal may contain synthetic blocks, or
+  without the cache, the statement is traversed. `CLOSURE_RS_INLINE_PROPERTIES_CACHE=verify`
+  traverses and compares the log of this walk as well.
+-
+  `jscomp/{dead_property_assignment_elimination,function_argument_injector,function_injector,inline_functions,inline_simple_methods,node_util}.rs`:
+  the walks of a function that look for `arguments`, `eval`, inner functions, modified parameters or
+  property writes, and the signature walk of InlineSimpleMethods, read only the tree links of the
+  nodes they do not act on (`rhino/node/skim.rs`), in the order of Java's recursion.
+  `closure_coding_convention.rs` (`is_property_rename_function`) compares the length of the name
+  before the qualified name. The fast path of DeadPropertyAssignmentElimination lists a function
+  before the functions in its parameter list, as Java enters them.
+- `jstype/js_type_registry/resolution.rs` (`note_watched_addition`, `resolves_alone`,
+  `additions_are_harmless`), `jstype/property_map.rs` `put_prototype_string`,
+  `jstype/templatized_type.rs`, `jscomp/typed_scope_creator/typed_externs.rs`: the recorded
+  resolution of the bundled externs' types also applies when the program or an extern file of the
+  user gives an instance of an extern class a new property (a declared global is one of `window`'s
+  type). Java resolves the property's type while it resolves that instance type, before the other
+  types of the program; here it is resolved later, in its place in the queue. That is the same when
+  the type resolves to itself without looking up a name, making a type or reaching an extern type
+  that is not resolved yet: primitives, native types, and functions, classes and prototypes of the
+  program made of those, without interfaces. The owner must be an instance of a named constructor
+  and not the type of the global `this`, whose properties equality and hash codes do not look at,
+  and no extern property, deferred extern declaration or part of a type name may have the property's
+  name. Anything else takes the ordinary path. The state of a templatized type's replacer, which
+  looking up a property changes and nothing reads, is a memo of the data and no longer a change of
+  the type. `CLOSURE_RS_EXTERN_RESOLUTION=off|verify`. The data is regenerated as described for
+  `typed_externs.bin`.
+- `jscomp/node_traversal.rs` (`Callback::passes_over`, `traverse_below_passed`),
+  `jscomp/type_inference_pass.rs` `FirstScopeBuildingCallback`, `jscomp/typed_scope_creator.rs`
+  `AbstractScopeBuilder` and `FirstOrderFunctionAnalyzer`: a callback can say by a node's token and
+  its parent's that `shouldTraverse` returns true without an effect and `visit` does nothing; the
+  traversal then goes on with the node's children (Java: calls both at every node). Only tokens
+  without a handler that never create a scope are passed over, and only below a node that creates no
+  block scope. The first walk acts on entering scopes only; the scope builder does nothing at names,
+  properties and operators other than a property or element access that is a statement of its own;
+  the analyzer looks at statements, returns and assigned names, so names and properties are passed
+  over only below tokens that never assign to a child (`NEVER_ASSIGNS_CHILD`). Deferred actions
+  belong to statements, which are never passed over. `CLOSURE_RS_PASS_OVER=off` calls back at every
+  node; a unit test compares the types, scopes and warnings of both walks.
 - `.cargo/config.toml` `[env] CFLAGS`: options of mimalloc's C code. `MI_ENABLE_LARGE_PAGES=0`:
   blocks of more than 64 KiB are allocated one after the other instead of in a 4 MiB page per size
   class, so they share huge pages (18 to 30 MB less peak memory in the measured benchmark jobs, and

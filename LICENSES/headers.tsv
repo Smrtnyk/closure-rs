@@ -172,6 +172,7 @@ crates/jscomp/src/deps/js_file_line_parser.rs	821c3cd1f147c320	Apache-2.0	closur
 crates/jscomp/src/deps/js_file_line_parser/lines.rs	dd7982c1c836174b	Apache-2.0	closure:src/com/google/javascript/jscomp/deps/JsFileLineParser.java
 crates/jscomp/src/deps/js_file_line_parser/tests.rs	22d95f5db4667b82	Apache-2.0	closure:test/com/google/javascript/jscomp/deps/JsFileLineParserTest.java; closure:src/com/google/javascript/jscomp/deps/JsFileLineParser.java
 crates/jscomp/src/deps/js_file_regex_parser.rs	ff4f5add0ea56fac	Apache-2.0	closure:src/com/google/javascript/jscomp/deps/JsFileRegexParser.java; closure:src/com/google/javascript/jscomp/deps/JsFileLineParser.java
+crates/jscomp/src/deps/js_file_regex_parser/module_lines.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/deps/js_file_regex_parser/tests.rs	5effab051eac2eee	Apache-2.0	closure:test/com/google/javascript/jscomp/deps/JsFileRegexParserTest.java
 crates/jscomp/src/deps/mod.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/deps/module_loader.rs	689f21a15896d275	Apache-2.0	closure:src/com/google/javascript/jscomp/deps/ModuleLoader.java
@@ -552,6 +553,7 @@ crates/jscomp/src/statement_fusion.rs	deab9fe58c5f2669	Apache-2.0	closure:src/co
 crates/jscomp/src/strict_mode_check.rs	4b2a666d002ba68f	Apache-2.0	closure:src/com/google/javascript/jscomp/StrictModeCheck.java; closure:src/com/google/javascript/jscomp/NodeTraversal.java; closure:src/com/google/javascript/jscomp/CombinedCompilerPass.java
 crates/jscomp/src/strict_warnings_guard.rs	cb52b65f758eb520	Apache-2.0	closure:src/com/google/javascript/jscomp/StrictWarningsGuard.java
 crates/jscomp/src/strip_code.rs	5edde95f629530ed	Apache-2.0	closure:src/com/google/javascript/jscomp/StripCode.java
+crates/jscomp/src/structured_liveness.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jscomp/src/substitute_es6_syntax.rs	4b93ec4cc4a5baf2	Apache-2.0	closure:src/com/google/javascript/jscomp/SubstituteEs6Syntax.java; closure:src/com/google/javascript/jscomp/NodeTraversal.java
 crates/jscomp/src/suppress_doc_warnings_guard.rs	5e4485b22512829b	Apache-2.0	closure:src/com/google/javascript/jscomp/SuppressDocWarningsGuard.java
 crates/jscomp/src/symbol_table.rs	322fc2ba37b98b96	Apache-2.0	-
@@ -845,6 +847,7 @@ crates/jstype/src/js_type_class.rs	2a949fcf91a5d882	(MPL-1.1 OR GPL-2.0-or-later
 crates/jstype/src/js_type_iterations.rs	e76c57e4873cca6c	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeIterations.java
 crates/jstype/src/js_type_native.rs	de9447a1dbff7a64	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeNative.java
 crates/jstype/src/js_type_registry.rs	759854242b9c6d75	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeRegistry.java
+crates/jstype/src/js_type_registry/extern_changes.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/resolution.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_registry/snapshot.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/jstype/src/js_type_resolver.rs	e53fc3de61c7c206	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/jstype/JSTypeResolver.java
@@ -1141,6 +1144,7 @@ crates/rhino/src/jstype/mod.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/rhino/src/lib.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/rhino/src/msg.rs	1a13f33e57565eab	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/Msg.java
 crates/rhino/src/node.rs	c607e187a592f96b	(MPL-1.1 OR GPL-2.0-or-later)	closure:src/com/google/javascript/rhino/Node.java
+crates/rhino/src/node/property_declaration.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/rhino/src/node/range_conversion.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/rhino/src/node/skim.rs	322fc2ba37b98b96	Apache-2.0	-
 crates/rhino/src/node/snapshot.rs	322fc2ba37b98b96	Apache-2.0	-
