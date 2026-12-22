@@ -494,6 +494,12 @@ impl SubtreeTokens {
     fn of(token: Token) -> u8 {
         Self::GROUPS[token as usize]
     }
+    /// Whether the groups of the subtree were collected; if not, every group is possible.
+    #[inline]
+    pub fn is_known(self) -> bool {
+        // No group uses the highest bit.
+        self.0 & 0x80 == 0
+    }
     #[inline]
     pub fn may_have_function_or_class(self) -> bool {
         self.0 & Self::FUNCTION_OR_CLASS != 0
