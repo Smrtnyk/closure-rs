@@ -47,6 +47,14 @@ static WINDOW_EXTERNS_SUPPRESSIONS: LazyLock<IndexSet<JsString>> = LazyLock::new
         .collect()
 });
 
+/// What is assigned to the property that `DeclaredGlobalExternsOnWindow` adds for a name.
+enum NewValue {
+    None,
+    /// The name itself.
+    Name,
+    CloneOf(NodeId),
+}
+
 /// Rust-only (performance divergence): the JSDoc of the `window` properties for constructors and
 /// interfaces, by their annotations.
 #[derive(Default)]
@@ -149,75 +157,95 @@ impl DeclaredGlobalExternsOnWindow {
         docs: &mut ConstructorDocs,
     ) -> bool {
         let mut known_shape = true;
-        let name = node.get_string(ast);
         let old_jsdoc_info = NodeUtil::get_best_jsdoc_info(ast, node);
+        let is_constructor = old_jsdoc_info
+            .as_ref()
+            .is_some_and(|doc| doc.is_constructor_or_interface());
+        let is_enum = old_jsdoc_info
+            .as_ref()
+            .is_some_and(|doc| doc.has_enum_parameter_type());
 
-        let global_ref = if define_on_window {
-            IR::name(ast, WINDOW_JS_STRING.clone())
-        } else {
-            IR::this_node(ast)
+        let mut value = NewValue::None;
+        if is_constructor || is_enum {
+            value = NewValue::Name;
+        } else if let Some(old_jsdoc_info) = &old_jsdoc_info {
+            if NodeUtil::is_namespace_decl(ast, node) {
+                value = NewValue::Name;
+            } else if old_jsdoc_info.has_const_annotation()
+                // Type-aliasing definition
+                && let Some(rhs) = NodeUtil::get_r_value_of_l_value(ast, node)
+                && rhs.is_qualified_name(ast)
+            {
+                let mut root = rhs;
+                while root.is_get_prop(ast) {
+                    root = root.get_first_child(ast).unwrap();
+                }
+                known_shape = root.is_name(ast);
+                value = NewValue::CloneOf(rhs);
+            }
+        }
+
+        // Rust-only (performance divergence): the usual statements are made at once.
+        let made = match value {
+            NewValue::CloneOf(_) => None,
+            _ if !define_on_window => None,
+            _ => {
+                let is_assigned = matches!(value, NewValue::Name);
+                ast.new_property_declaration(&WINDOW_JS_STRING, node, is_assigned)
+            }
         };
-        let getprop = IR::getprop(ast, global_ref, name.clone());
-        let mut new_node = getprop;
+        let new_node = made.map_or_else(
+            || {
+                let name = node.get_string(ast);
+                let global_ref = if define_on_window {
+                    IR::name(ast, WINDOW_JS_STRING.clone())
+                } else {
+                    IR::this_node(ast)
+                };
+                let getprop = IR::getprop(ast, global_ref, name.clone());
+                let new_value = match value {
+                    NewValue::None => return getprop,
+                    NewValue::Name => IR::name(ast, name),
+                    NewValue::CloneOf(rhs) => rhs.clone_tree(ast),
+                };
+                IR::assign(ast, getprop, new_value)
+            },
+            |(_, expression)| expression,
+        );
 
-        if let Some(old_jsdoc_info) = &old_jsdoc_info
-            && old_jsdoc_info.is_constructor_or_interface()
-            && !old_jsdoc_info.has_enum_parameter_type()
-        {
+        if let Some(old_jsdoc_info) = old_jsdoc_info {
             // Rust-only (performance divergence): the new JSDoc of a constructor or interface
             // depends on three annotations, so its (immutable) JSDocInfo is shared.
-            let name_node = IR::name(ast, name.clone());
-            new_node = IR::assign(ast, getprop, name_node);
-            new_node.set_jsdoc_info(ast, docs.get(old_jsdoc_info));
-        } else if let Some(old_jsdoc_info) = old_jsdoc_info {
-            let mut builder: Builder;
-
-            if old_jsdoc_info.is_constructor_or_interface()
-                || old_jsdoc_info.has_enum_parameter_type()
-            {
-                let name_node = IR::name(ast, name.clone());
-                new_node = IR::assign(ast, getprop, name_node);
-
-                builder = Self::constructor_doc(&old_jsdoc_info);
-                if old_jsdoc_info.has_enum_parameter_type() {
-                    builder.record_enum_parameter_type(old_jsdoc_info.get_enum_parameter_type());
-                }
+            let jsdoc_info = if is_constructor && !is_enum {
+                docs.get(&old_jsdoc_info)
             } else {
-                if NodeUtil::is_namespace_decl(ast, node) {
-                    let name_node = IR::name(ast, name.clone());
-                    new_node = IR::assign(ast, getprop, name_node);
+                let mut builder = if is_enum {
+                    let mut builder = Self::constructor_doc(&old_jsdoc_info);
+                    builder.record_enum_parameter_type(old_jsdoc_info.get_enum_parameter_type());
+                    builder
                 } else {
-                    let rhs = NodeUtil::get_r_value_of_l_value(ast, node);
-                    // Type-aliasing definition
-                    if old_jsdoc_info.has_const_annotation()
-                        && let Some(rhs) = rhs
-                        && rhs.is_qualified_name(ast)
-                    {
-                        let mut root = rhs;
-                        while root.is_get_prop(ast) {
-                            root = root.get_first_child(ast).unwrap();
-                        }
-                        known_shape = root.is_name(ast);
-                        let rhs_clone = rhs.clone_tree(ast);
-                        new_node = IR::assign(ast, getprop, rhs_clone);
-                    }
-                }
-                builder = Builder::copy_from(&old_jsdoc_info);
-            }
-
-            // TODO(blickly): Remove these suppressions when all externs declarations on window are
-            // gone.
-            builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
-            let jsdoc_info = builder.build_once();
+                    Builder::copy_from(&old_jsdoc_info)
+                };
+                // TODO(blickly): Remove these suppressions when all externs declarations on window
+                // are gone.
+                builder.record_suppressions(&WINDOW_EXTERNS_SUPPRESSIONS);
+                builder.build_once()
+            };
             new_node.set_jsdoc_info(ast, jsdoc_info);
         }
 
-        new_node.srcref_tree(ast, node);
-        new_node.set_original_name(ast, Some(name));
+        if made.is_none() {
+            new_node.srcref_tree(ast, node);
+            let name = node.get_string(ast);
+            new_node.set_original_name(ast, Some(name));
+        }
         if preserve_detailed_source_info {
             new_node.make_non_indexable_recursive(ast);
         }
-        let expr_result = IR::expr_result(ast, new_node);
+        let expr_result = made.map_or_else(
+            || IR::expr_result(ast, new_node),
+            |(statement, _)| statement,
+        );
         node.get_grandparent(ast)
             .unwrap()
             .add_child_to_back(ast, expr_result);

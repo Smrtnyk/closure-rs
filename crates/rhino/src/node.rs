@@ -48,6 +48,7 @@
     clippy::question_mark
 )]
 //! Rhino's Node API, with object identity represented by arena handles.
+mod property_declaration;
 mod range_conversion;
 mod skim;
 pub mod snapshot;
