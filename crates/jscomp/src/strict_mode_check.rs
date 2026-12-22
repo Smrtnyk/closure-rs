@@ -53,7 +53,7 @@ use closure_rhino::js_string::JsString;
 use closure_rhino::node::{Ast, NodeId};
 use closure_rhino::token::Token;
 use closure_rhino::{check_argument, check_not_null, check_state};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 // port: StrictModeCheck#USE_OF_WITH
 pub static USE_OF_WITH: DiagnosticType = DiagnosticType::error(
@@ -796,6 +796,7 @@ fn name_bloom_bit(s: &JsString) -> u64 {
     1u64 << ((h ^ (h >> 32)) & 63)
 }
 
+#[derive(Clone)]
 struct WorkerScopeFrame {
     root: NodeId,
     populated: bool,
@@ -811,6 +812,8 @@ struct WorkerScopeStack {
     frames: Vec<WorkerScopeFrame>,
     entries: Vec<(JsString, NodeId)>,
     may_contain_synthetic_blocks: bool,
+    /// The scopes around deferred statements, all populated: `frames` are inside them.
+    outer: Option<Arc<WorkerScopeStack>>,
 }
 
 impl WorkerScopeStack {
@@ -819,7 +822,35 @@ impl WorkerScopeStack {
             frames: Vec::with_capacity(16),
             entries: Vec::with_capacity(64),
             may_contain_synthetic_blocks,
+            outer: None,
         }
+    }
+
+    /// The scopes as they are, populated, for the workers of statements in them.
+    fn share(&mut self, ast: &Ast) -> Option<Arc<Self>> {
+        debug_assert!(self.outer.is_none(), "deferred statements defer none");
+        let last = self.frames.len().checked_sub(1)?;
+        self.ensure_populated_through(ast, last);
+        Some(Arc::new(Self {
+            frames: self.frames.clone(),
+            entries: self.entries.clone(),
+            may_contain_synthetic_blocks: self.may_contain_synthetic_blocks,
+            outer: None,
+        }))
+    }
+
+    /// The frames from the innermost, each with the entries it points into.
+    fn frames_inside_out(
+        &self,
+    ) -> impl Iterator<Item = (&WorkerScopeFrame, &[(JsString, NodeId)])> {
+        let outer = self.outer.as_deref();
+        [Some(self), outer].into_iter().flatten().flat_map(|stack| {
+            stack
+                .frames
+                .iter()
+                .rev()
+                .map(|frame| (frame, stack.entries.as_slice()))
+        })
     }
 
     #[inline]
@@ -1015,21 +1046,18 @@ impl WorkerScopeStack {
         }
         if let Some(imp) = ImplicitVar::of(name)
             && self
-                .frames
-                .iter()
-                .rev()
-                .any(|f| view_is_made_by_scope(ast, f.root, imp))
+                .frames_inside_out()
+                .any(|(f, _)| view_is_made_by_scope(ast, f.root, imp))
         {
             return true;
         }
-        if self.frames.is_empty() {
-            return false;
+        if let Some(last) = self.frames.len().checked_sub(1) {
+            self.ensure_populated_through(ast, last);
         }
-        self.ensure_populated_through(ast, self.frames.len() - 1);
         let bit = name_bloom_bit(name);
-        for frame in self.frames.iter().rev() {
+        for (frame, entries) in self.frames_inside_out() {
             if frame.bloom & bit != 0 {
-                let slice = &self.entries[frame.start..frame.start + frame.len];
+                let slice = &entries[frame.start..frame.start + frame.len];
                 if slice.iter().any(|(existing, _)| existing == name) {
                     return true;
                 }
@@ -1039,15 +1067,14 @@ impl WorkerScopeStack {
     }
 
     fn resolve_local_decl(&mut self, ast: &Ast, name: &JsString) -> Option<NodeId> {
-        if self.frames.is_empty() {
-            return None;
+        if let Some(last) = self.frames.len().checked_sub(1) {
+            self.ensure_populated_through(ast, last);
         }
-        self.ensure_populated_through(ast, self.frames.len() - 1);
         let imp = ImplicitVar::of(name);
         let bit = name_bloom_bit(name);
-        for frame in self.frames.iter().rev() {
+        for (frame, entries) in self.frames_inside_out() {
             if frame.bloom & bit != 0 {
-                let slice = &self.entries[frame.start..frame.start + frame.len];
+                let slice = &entries[frame.start..frame.start + frame.len];
                 if let Some((_, node)) = slice.iter().find(|(existing, _)| existing == name) {
                     return Some(*node);
                 }
@@ -1434,6 +1461,7 @@ struct LeaderEvent {
     kind: LeaderEventKind,
 }
 
+#[derive(Default)]
 struct ScriptCheckResult {
     leader_events: Vec<LeaderEvent>,
     strict_errors: Vec<JSError>,
@@ -1445,6 +1473,27 @@ struct ScriptCheckResult {
     saw_j2cl_protector_name: bool,
     regexp_errors: Vec<JSError>,
     global_reg_exp_properties_used: bool,
+}
+
+/// Rust-only (performance divergence): sibling statements of a large script that the walk of the
+/// script leaves to another worker, with the state of the walk where it stands.
+struct DeferredStatements {
+    parent: NodeId,
+    first: NodeId,
+    count: usize,
+    chars: usize,
+    scopes: Option<Arc<WorkerScopeStack>>,
+    current_hoist_scope_root: Option<NodeId>,
+    super_context_node: NodeId,
+    module_imports: Arc<LookupSet<JsString>>,
+    module_imports_bloom: u64,
+}
+
+/// Rust-only (performance divergence): what the walk of one script found, in traversal order.
+enum CheckSegment {
+    Found(ScriptCheckResult),
+    /// What the worker of these statements finds belongs here.
+    Deferred(DeferredStatements),
 }
 
 struct ParallelChecksCtx<'a> {
@@ -1462,20 +1511,26 @@ struct ScriptWorker<'a> {
     ctx: &'a ParallelChecksCtx<'a>,
     scopes: WorkerScopeStack,
     current_hoist_scope_root: Option<NodeId>,
-    module_imports: LookupSet<JsString>,
+    module_imports: Arc<LookupSet<JsString>>,
     module_imports_bloom: u64,
     check_super: WorkerCheckSuper,
     jsdoc_errors_scratch: Vec<JSError>,
     jsdoc_rewrites_scratch: Vec<(NodeId, JsString)>,
     result: ScriptCheckResult,
+    /// The source length of the statement runs left to other workers (`usize::MAX`: none are).
+    deferred_run_chars: usize,
+    segments: Vec<CheckSegment>,
 }
 
 impl<'a> ScriptWorker<'a> {
+    /// Checks one script. With `deferred_run_chars`, runs of statements of that source length are
+    /// left as `CheckSegment::Deferred` for `run_statements`.
     fn run_script(
         ctx: &'a ParallelChecksCtx<'a>,
         root: NodeId,
         script: NodeId,
-    ) -> ScriptCheckResult {
+        deferred_run_chars: usize,
+    ) -> Vec<CheckSegment> {
         let mut module_imports = LookupSet::default();
         let mut module_imports_bloom = 0u64;
         if let Some(first) = script.get_first_child(ctx.ast)
@@ -1497,28 +1552,122 @@ impl<'a> ScriptWorker<'a> {
             ctx,
             scopes: WorkerScopeStack::new(ctx.may_contain_synthetic_blocks),
             current_hoist_scope_root: None,
-            module_imports,
+            module_imports: Arc::new(module_imports),
             module_imports_bloom,
             check_super: WorkerCheckSuper::new(root),
             jsdoc_errors_scratch: Vec::new(),
             jsdoc_rewrites_scratch: Vec::new(),
-            result: ScriptCheckResult {
-                leader_events: Vec::new(),
-                strict_errors: Vec::new(),
-                non_extern_errors: Vec::new(),
-                strict_gave_up: false,
-                super_errors: Vec::new(),
-                side_effect_events: Vec::new(),
-                saw_protector_name: false,
-                saw_j2cl_protector_name: false,
-                regexp_errors: Vec::new(),
-                global_reg_exp_properties_used: false,
-            },
+            result: ScriptCheckResult::default(),
+            deferred_run_chars,
+            segments: Vec::new(),
         };
         worker.walk_branch(script, Some(root));
         check_state!(worker.check_super.context_stack.len() == 1);
+        worker.finish_segment();
+        worker.segments
+    }
+
+    /// Checks statements that `run_script` deferred, in the state its walk had there.
+    fn run_statements(
+        ctx: &'a ParallelChecksCtx<'a>,
+        statements: &DeferredStatements,
+    ) -> ScriptCheckResult {
+        let mut scopes = WorkerScopeStack::new(ctx.may_contain_synthetic_blocks);
+        scopes.outer.clone_from(&statements.scopes);
+        let mut worker = Self {
+            ctx,
+            scopes,
+            current_hoist_scope_root: statements.current_hoist_scope_root,
+            module_imports: Arc::clone(&statements.module_imports),
+            module_imports_bloom: statements.module_imports_bloom,
+            check_super: WorkerCheckSuper::new(statements.super_context_node),
+            jsdoc_errors_scratch: Vec::new(),
+            jsdoc_rewrites_scratch: Vec::new(),
+            result: ScriptCheckResult::default(),
+            deferred_run_chars: usize::MAX,
+            segments: Vec::new(),
+        };
+        let mut next = Some(statements.first);
+        for _ in 0..statements.count {
+            let statement = next.expect("deferred statements are siblings");
+            worker.walk_branch(statement, Some(statements.parent));
+            next = statement.get_next(ctx.ast);
+        }
+        check_state!(worker.check_super.context_stack.len() == 1);
         worker.result.super_errors = worker.check_super.errors;
         worker.result
+    }
+
+    /// Ends the segment of what the walk found since the last deferred statements.
+    fn finish_segment(&mut self) {
+        let mut found = std::mem::take(&mut self.result);
+        found.super_errors = std::mem::take(&mut self.check_super.errors);
+        self.segments.push(CheckSegment::Found(found));
+    }
+
+    /// Walks the children of `n`, or defers them: all of the walk's state is then the scopes, the
+    /// hoist scope and the `super` context, and a `SuperNotAllowed` one records nothing.
+    fn walk_children(&mut self, n: NodeId) {
+        let ast = self.ctx.ast;
+        let mut child = n.get_first_child(ast);
+        let run_chars = self.deferred_run_chars;
+        if run_chars == usize::MAX
+            || !matches!(
+                n.get_token(ast),
+                Token::SCRIPT | Token::MODULE_BODY | Token::BLOCK
+            )
+            || (n.get_length(ast).max(0) as usize) < run_chars
+        {
+            while let Some(c) = child {
+                self.walk_branch(c, Some(n));
+                child = c.get_next(ast);
+            }
+            return;
+        }
+        let super_context =
+            &self.check_super.contexts[*self.check_super.context_stack.last().unwrap()];
+        let super_context_node = super_context.context_node;
+        let can_defer = matches!(super_context.kind, WorkerSuperContextKind::SuperNotAllowed);
+        let scopes = if can_defer {
+            self.scopes.share(ast)
+        } else {
+            None
+        };
+        let mut run: Option<DeferredStatements> = None;
+        while let Some(c) = child {
+            let chars = c.get_length(ast).max(0) as usize;
+            // A statement much longer than a run is walked here: it may hold blocks to defer.
+            if !can_defer || chars >= run_chars.saturating_mul(3) {
+                self.defer_statements(run.take());
+                self.walk_branch(c, Some(n));
+            } else {
+                let current = run.get_or_insert_with(|| DeferredStatements {
+                    parent: n,
+                    first: c,
+                    count: 0,
+                    chars: 0,
+                    scopes: scopes.clone(),
+                    current_hoist_scope_root: self.current_hoist_scope_root,
+                    super_context_node,
+                    module_imports: Arc::clone(&self.module_imports),
+                    module_imports_bloom: self.module_imports_bloom,
+                });
+                current.count += 1;
+                current.chars += chars;
+                if current.chars >= run_chars {
+                    self.defer_statements(run.take());
+                }
+            }
+            child = c.get_next(ast);
+        }
+        self.defer_statements(run);
+    }
+
+    fn defer_statements(&mut self, run: Option<DeferredStatements>) {
+        if let Some(run) = run {
+            self.finish_segment();
+            self.segments.push(CheckSegment::Deferred(run));
+        }
     }
 
     fn walk_branch(&mut self, n: NodeId, parent: Option<NodeId>) {
@@ -1551,11 +1700,7 @@ impl<'a> ScriptWorker<'a> {
             Token::MODULE_BODY => {
                 self.current_hoist_scope_root = Some(n);
                 self.scopes.push(n);
-                let mut child = n.get_first_child(ast);
-                while let Some(c) = child {
-                    self.walk_branch(c, Some(n));
-                    child = c.get_next(ast);
-                }
+                self.walk_children(n);
                 self.visit_node(n, parent, token);
                 self.scopes.pop();
                 self.current_hoist_scope_root = None;
@@ -1642,11 +1787,7 @@ impl<'a> ScriptWorker<'a> {
                 self.current_hoist_scope_root = Some(n);
             }
         }
-        let mut child = n.get_first_child(ast);
-        while let Some(c) = child {
-            self.walk_branch(c, Some(n));
-            child = c.get_next(ast);
-        }
+        self.walk_children(n);
         if creates_block_scope {
             self.scopes.pop();
             self.current_hoist_scope_root = prev_hoist;
@@ -2089,29 +2230,65 @@ fn run_parallel_leading(
         may_contain_synthetic_blocks,
     };
 
-    // Order scripts by descending length so large scripts start first while merging stays in
-    // strict script order `0..scripts.len()`.
-    let mut order: Vec<usize> = (0..scripts.len()).collect();
-    order.sort_by(|&a, &b| {
-        scripts[b]
-            .get_length(ctx.ast)
-            .cmp(&scripts[a].get_length(ctx.ast))
+    // Rust-only (performance divergence): a script much longer than a worker's share is walked
+    // here first, which leaves its statements as `CheckSegment::Deferred` to the workers.
+    enum CheckUnit {
+        Script(NodeId),
+        Statements(DeferredStatements),
+    }
+    let chars = |n: NodeId| n.get_length(ctx.ast).max(0) as usize;
+    let total_chars: usize = scripts.iter().map(|&s| chars(s)).sum();
+    let run_chars = match *CHECKS_PARALLEL_MODE {
+        crate::parallel_parse::ParallelAnalysisMode::Verify => 200,
+        _ if threads < 2 => usize::MAX,
+        _ => (total_chars / (threads * 5)).max(20_000),
+    };
+    // The units in script order: the ones found already hold their result.
+    let mut units: Vec<(usize, CheckUnit)> = Vec::new();
+    let mut found: Vec<Option<ScriptCheckResult>> = Vec::new();
+    for &script in scripts {
+        if chars(script) < run_chars.saturating_mul(2) {
+            units.push((found.len(), CheckUnit::Script(script)));
+            found.push(None);
+            continue;
+        }
+        for segment in ScriptWorker::run_script(&ctx, root, script, run_chars) {
+            match segment {
+                CheckSegment::Found(result) => found.push(Some(result)),
+                CheckSegment::Deferred(statements) => {
+                    units.push((found.len(), CheckUnit::Statements(statements)));
+                    found.push(None);
+                }
+            }
+        }
+    }
+    // Long units start first, while merging stays in script order.
+    units.sort_by_key(|(_, unit)| {
+        std::cmp::Reverse(match unit {
+            CheckUnit::Script(script) => chars(*script),
+            CheckUnit::Statements(statements) => statements.chars,
+        })
     });
 
     let batches = crate::parallel_parse::run_scoped_indexed(
         "closure-checks",
         threads,
-        &order,
-        |_, &script_idx| {
-            Some((
-                script_idx,
-                ScriptWorker::run_script(&ctx, root, scripts[script_idx]),
-            ))
+        &units,
+        |_, (position, unit)| {
+            let result = match unit {
+                CheckUnit::Script(script) => {
+                    match ScriptWorker::run_script(&ctx, root, *script, usize::MAX).pop() {
+                        Some(CheckSegment::Found(result)) => result,
+                        _ => unreachable!("an undeferred script is one segment"),
+                    }
+                }
+                CheckUnit::Statements(statements) => ScriptWorker::run_statements(&ctx, statements),
+            };
+            Some((*position, result))
         },
     );
-    let mut per_script: Vec<Option<ScriptCheckResult>> = (0..scripts.len()).map(|_| None).collect();
-    for (_, (script_idx, res)) in batches.into_iter().flatten() {
-        per_script[script_idx] = Some(res);
+    for (_, (position, result)) in batches.into_iter().flatten() {
+        found[position] = Some(result);
     }
 
     let mut merged = MergedParallelChecks {
@@ -2126,7 +2303,7 @@ fn run_parallel_leading(
         regexp_errors: Vec::new(),
         global_reg_exp_properties_used: false,
     };
-    for res in per_script.into_iter().flatten() {
+    for res in found.into_iter().flatten() {
         merged.leader_events.extend(res.leader_events);
         merged.strict_gave_up |= res.strict_gave_up;
         merged.strict_errors.extend(res.strict_errors);
@@ -2176,14 +2353,9 @@ fn try_traverse_leading_parallel(
             .map(|&s| s.get_length(&compiler.ast).max(0) as usize)
             .sum();
         // The workers read the tree alone, so that one of them on this thread also costs about half
-        // of the `Shared` traversal: they check every input that they can check.
-        crate::parallel_parse::parallel_thread_count_for_chars(
-            scripts.len(),
-            2,
-            script_chars,
-            500_000,
-            8,
-        )
+        // of the `Shared` traversal: they check every input that they can check. One script is work
+        // for several threads too: `run_parallel_leading` splits it.
+        crate::parallel_parse::parallel_thread_count_for_long_pass(usize::MAX, 2, script_chars)
     };
     Some(run_parallel_leading(
         compiler,
