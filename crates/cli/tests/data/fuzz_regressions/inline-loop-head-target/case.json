@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--externs",
+  "e.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0: MaybeReachingVariableUse#computeMayUse passes over the property a for-in or for-of assigns to, so a variable read there is inlined elsewhere",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

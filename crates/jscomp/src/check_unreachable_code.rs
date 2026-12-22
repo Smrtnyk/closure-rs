@@ -76,7 +76,9 @@ static SHORTCUT_MODE: LazyLock<ShortcutMode> =
 /// gives up on a statement after one that cannot complete, on a condition with a known boolean
 /// value (a branch is not followed), on a `for` without a condition, on a `for` whose increment
 /// follows only a body that cannot complete, and on `do`, `switch`, `try`, labels, `with`,
-/// labeled jumps and synthetic blocks, whose edges depend on more than this.
+/// labeled jumps and synthetic blocks, whose edges depend on more than this. It also gives up on a
+/// function in the head of a loop that is a graph node itself: such a node has no place in the
+/// order of the nodes, which Java stops at with an internal error.
 pub(crate) fn needs_no_graph(ast: &Ast, root: NodeId) -> bool {
     // Whether `n` can complete normally; None when unsure.
     fn statement(ast: &Ast, n: NodeId) -> Option<bool> {
@@ -134,7 +136,9 @@ pub(crate) fn needs_no_graph(ast: &Ast, root: NodeId) -> bool {
                 let condition = init.get_next(ast)?;
                 let increment = condition.get_next(ast)?;
                 let body = increment.get_next(ast)?;
-                if condition.is_empty(ast)
+                if init.is_function(ast)
+                    || increment.is_function(ast)
+                    || condition.is_empty(ast)
                     || NodeUtil::get_boolean_value(ast, condition) != Tri::UNKNOWN
                 {
                     return None;
@@ -145,6 +149,9 @@ pub(crate) fn needs_no_graph(ast: &Ast, root: NodeId) -> bool {
                 Some(true)
             }
             Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                if n.get_second_child(ast)?.is_function(ast) {
+                    return None;
+                }
                 statement(ast, n.get_last_child(ast)?)?;
                 Some(true)
             }

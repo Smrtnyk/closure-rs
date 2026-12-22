@@ -1689,7 +1689,10 @@ fn rhs_names_locally_visible(
 /// that is a statement) whose value has no `forbidden_rhs_node` and no side effects, and a read of
 /// the same name outside of loops. Of the variables with such a definition, those are out that
 /// surely have two uses the definition reaches: nothing else writes the variable, two reads lie in
-/// later statements of the definition's own statement list, and `needs_no_graph` holds. A
+/// later statements of the definition's own statement list, and `needs_no_graph` holds. Such a
+/// read does not count where `MaybeReachingVariableUse#computeMayUse` passes over it: in the
+/// second or a later variable of a declaration, which only the head of a `for` has, and in what a
+/// `for`-`in` or `for`-`of` assigns to, unless that is a pattern. A
 /// statement of a list is then entered only from the one before it, so that every statement after
 /// the definition is reached from it, and `has_single_use` finds two graph nodes or, when both
 /// reads belong to one, `count_uses_in_use_cfg_node_capped` finds two uses there.
@@ -1703,6 +1706,8 @@ struct CandidateScreen<'a> {
     names: Vec<ScreenedName<'a>>,
     /// A bit for the hash of each name.
     mask: u64,
+    /// Whether the walk is in a part of a loop's head whose reads the analysis passes over.
+    in_ignored_head: bool,
 }
 
 struct ScreenedName<'a> {
@@ -1730,6 +1735,7 @@ impl<'a> CandidateScreen<'a> {
             ast_analyzer,
             names: Vec::new(),
             mask: 0,
+            in_ignored_head: false,
         };
         if !screen.find_definitions(body) {
             return true;
@@ -1771,7 +1777,10 @@ impl<'a> CandidateScreen<'a> {
             | Token::TRY
             | Token::CATCH
             | Token::LABEL
-            | Token::WITH => n.children(ast).all(|child| self.find_definitions(child)),
+            | Token::WITH => n.children(ast).all(|child| {
+                !(child.is_function(ast) && NodeUtil::is_loop_structure(ast, n))
+                    && self.find_definitions(child)
+            }),
             Token::VAR | Token::LET | Token::CONST => {
                 for name in n.children(ast) {
                     if name.is_name(ast)
@@ -1898,11 +1907,24 @@ impl<'a> CandidateScreen<'a> {
             }
             _ => {
                 let in_loop = in_loop || NodeUtil::is_loop_structure(ast, n);
-                let mut child = n.get_first_child(ast);
+                let first = n.get_first_child(ast);
+                let ignored = self.in_ignored_head;
+                let mut child = first;
                 while let Some(c) = child {
+                    self.in_ignored_head = ignored
+                        || match token {
+                            Token::VAR | Token::LET | Token::CONST => Some(c) != first,
+                            Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
+                                Some(c) == first
+                                    && !c.is_destructuring_pattern(ast)
+                                    && !NodeUtil::is_name_declaration(ast, first)
+                            }
+                            _ => false,
+                        };
                     self.walk(c, in_loop);
                     child = c.get_next(ast);
                 }
+                self.in_ignored_head = ignored;
             }
         }
     }
@@ -1944,7 +1966,7 @@ impl<'a> CandidateScreen<'a> {
                     || NodeUtil::is_lhs_by_destructuring(ast, n)
                 {
                     known.writes += 1;
-                } else if known.after_definition {
+                } else if known.after_definition && !self.in_ignored_head {
                     known.reads_after_definition += 1;
                 }
             }
@@ -3576,6 +3598,9 @@ mod tests {
             "var x; x = a + 1; if (x) g(x)",
             "var x = a + 1; if (b) { g(x) } else { h(x) }",
             "if (a) { var x = b + 1; g(x, x) }",
+            "var x = a + 1; for (let i = x, j = 0; i < b; i++) j++; return x",
+            "var x = a + 1; g(x); for (var {y = x} of b) {}",
+            "var x = a + 1; g(x); for ([a[x]] of b) {}",
         ] {
             assert!(!may_have_candidate(body), "{body}");
         }
@@ -3599,6 +3624,14 @@ mod tests {
             "var x = a + 1; return; g(x, x)",
             "var x = a + 1; try { g(x) } catch (e) { h(x) }",
             "var x = a + 1; switch (b) { case 1: g(x); case 2: h(x) }",
+            // Reads the analysis passes over.
+            "var x = a + 1; for (let i = 0, j = x; i < b; i++) j++; return x",
+            "var x = a + 1; for (let i = 0, {j = x} = a; i < b; i++) g(j); return x",
+            "var x = a + 1; g(x); for (x.p in b) {}",
+            "var x = a + 1; g(x); for (a[x] of b) {}",
+            // Java ends with an error.
+            "var x = a + 1; g(x, x); for (var y in () => b) h(y)",
+            "for (var y in () => b) h(y)",
             // A statement `find_definitions` does not know.
             "class C {} g(a)",
         ] {

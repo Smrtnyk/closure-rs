@@ -1,0 +1,15 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "--externs",
+  "e.js",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0: a throw no edge leads to is no node of the control flow graph, so the variables in it do not conflict",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

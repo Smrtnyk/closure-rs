@@ -1500,12 +1500,15 @@ impl CoalesceVariableNames {
                     var_lookup,
                     name_bits,
                 );
-                if let Some(structured) = structured {
-                    assert!(
-                        structured == coloring,
+                if let Some(structured) = structured
+                    && structured != coloring
+                {
+                    // Not a panic, which would only leave the function to the serial path.
+                    eprintln!(
                         "CLOSURE_RS_COALESCE_STRUCTURED=verify: another coloring for {}",
                         fn_node.to_string(ast)
                     );
+                    std::process::abort();
                 }
                 coloring
             }

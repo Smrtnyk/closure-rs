@@ -1,0 +1,2 @@
+/** @externs */
+function g(a) {}

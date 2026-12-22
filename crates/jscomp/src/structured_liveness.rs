@@ -23,7 +23,8 @@
 //! the graph follow from the nesting of the statements: one walk lists what each graph node reads
 //! and writes, and a pass over that list from its end, twice over the body of a loop, finds what
 //! is live after each node. `throw` and calls have no edge but in a `try`, which is one of the
-//! statements this module gives up on. A `BLOCK`, an `EMPTY`, a `debugger`, a `break` and a
+//! statements this module gives up on. So a `throw` that no edge leads to is no node of the graph,
+//! while every other statement is one, reached or not. A `BLOCK`, an `EMPTY`, a `debugger`, a `break` and a
 //! `continue` are graph nodes too; they read and write nothing, and what is live before and after
 //! them is also live before the node that follows them.
 
@@ -71,6 +72,7 @@ pub(crate) fn visit_live_variables<R: NodeReader>(
         reader,
         steps: Vec::with_capacity(32),
         loops: 0,
+        breaks: false,
     };
     flow.statement(body)?;
     let live = flow.live_before(0, flow.steps.len(), 0, Jumps::default(), true);
@@ -117,66 +119,81 @@ struct Flow<'a, R: NodeReader> {
     steps: Vec<Step<R::Node>>,
     /// How many loops the walk is in.
     loops: u32,
+    /// Whether the walk found a `break` of the innermost loop.
+    breaks: bool,
 }
 
 impl<R: NodeReader> Flow<'_, R> {
-    /// Lists the steps of a statement; None, here and below, to give up.
-    fn statement(&mut self, n: NodeId) -> Option<()> {
+    /// Lists the steps of a statement. Returns whether an edge leads from it, or from a statement
+    /// in it, to the one that follows it; None, here and below, to give up.
+    fn statement(&mut self, n: NodeId) -> Option<bool> {
         let ast = self.ast;
         let token = n.get_token(ast);
-        match token {
+        let continues = match token {
             Token::BLOCK => {
                 if n.is_synthetic_block(ast) {
                     return None;
                 }
+                // The block has an edge to its first statement.
+                let mut continues = true;
                 for child in n.children(ast) {
-                    self.statement(child)?;
+                    if child.is_function(ast) {
+                        // Not a node of this function's graph.
+                        R::NESTED_FUNCTIONS.then_some(())?;
+                    } else if continues || !child.is_throw(ast) {
+                        continues = self.statement(child)?;
+                    }
                 }
+                continues
             }
-            Token::EMPTY | Token::DEBUGGER => {}
+            Token::EMPTY | Token::DEBUGGER => true,
             Token::EXPR_RESULT | Token::VAR | Token::LET | Token::CONST | Token::CLASS => {
                 self.node(n, false)?;
+                true
             }
-            // Not a node of this function's graph.
-            Token::FUNCTION => return R::NESTED_FUNCTIONS.then_some(()),
             Token::RETURN | Token::THROW => {
                 let node = self.reader.read(ast, n, false)?;
                 self.steps.push(Step::Exit(node));
+                false
             }
             Token::BREAK | Token::CONTINUE => {
                 if n.has_children(ast) || self.loops == 0 {
                     return None;
                 }
                 self.steps.push(if token == Token::BREAK {
+                    self.breaks = true;
                     Step::Break
                 } else {
                     Step::Continue
                 });
+                false
             }
             Token::IF => {
                 let condition = self.reader.read(ast, n, false)?;
                 let then_branch = n.get_second_child(ast)?;
                 let start = self.steps.len();
-                self.statement(then_branch)?;
+                let then_continues = self.statement(then_branch)?;
                 let then_end = self.steps.len();
-                if let Some(else_branch) = then_branch.get_next(ast) {
-                    self.statement(else_branch)?;
-                }
+                let else_continues = match then_branch.get_next(ast) {
+                    Some(else_branch) => self.statement(else_branch)?,
+                    None => true,
+                };
                 self.steps.push(Step::If {
                     condition,
                     then_steps: (then_end - start) as u32,
                     else_steps: (self.steps.len() - then_end) as u32,
                 });
+                then_continues || else_continues
             }
             Token::WHILE => {
                 let condition = n.get_first_child(ast)?;
                 let ends = !condition.is_true(ast);
-                self.loop_steps(n, condition.get_next(ast)?, None, ends, false)?;
+                self.loop_steps(n, condition.get_next(ast)?, None, ends, false)?
             }
             Token::DO => {
                 let body = n.get_first_child(ast)?;
                 let ends = !body.get_next(ast)?.is_true(ast);
-                self.loop_steps(n, body, None, ends, true)?;
+                self.loop_steps(n, body, None, ends, true)?
             }
             Token::FOR => {
                 let initializer = n.get_first_child(ast)?;
@@ -185,19 +202,24 @@ impl<R: NodeReader> Flow<'_, R> {
                 let ends = !condition.is_empty(ast) && !condition.is_true(ast);
                 self.node(initializer, true)?;
                 let body = increment.get_next(ast)?;
-                self.loop_steps(n, body, Some(increment), ends, false)?;
+                self.loop_steps(n, body, Some(increment), ends, false)?
             }
             Token::FOR_IN | Token::FOR_OF | Token::FOR_AWAIT_OF => {
                 let iterated = n.get_second_child(ast)?;
                 self.node(iterated, false)?;
-                self.loop_steps(n, iterated.get_next(ast)?, None, true, false)?;
+                self.loop_steps(n, iterated.get_next(ast)?, None, true, false)?
             }
             _ => return None,
-        }
-        Some(())
+        };
+        Some(continues)
     }
 
+    /// Lists a node of its own. As such a function has no place in the order of the graph's nodes,
+    /// which Java stops at.
     fn node(&mut self, n: NodeId, in_loop_head: bool) -> Option<()> {
+        if n.is_function(self.ast) {
+            return None;
+        }
         if !n.is_empty(self.ast) {
             let node = self.reader.read(self.ast, n, in_loop_head)?;
             self.steps.push(Step::Node(node));
@@ -205,6 +227,7 @@ impl<R: NodeReader> Flow<'_, R> {
         Some(())
     }
 
+    /// Lists the steps of the loop `n`, and returns what `statement` does.
     fn loop_steps(
         &mut self,
         n: NodeId,
@@ -212,11 +235,13 @@ impl<R: NodeReader> Flow<'_, R> {
         increment: Option<NodeId>,
         ends: bool,
         body_first: bool,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let head = self.reader.read(self.ast, n, false)?;
         let start = self.steps.len();
         self.loops += 1;
+        let outer_breaks = std::mem::replace(&mut self.breaks, false);
         self.statement(body)?;
+        let breaks = std::mem::replace(&mut self.breaks, outer_breaks);
         self.loops -= 1;
         let body_end = self.steps.len();
         if let Some(increment) = increment {
@@ -229,7 +254,7 @@ impl<R: NodeReader> Flow<'_, R> {
             body_steps: (body_end - start) as u32,
             increment_steps: (self.steps.len() - body_end) as u32,
         });
-        Some(())
+        Some(ends || breaks)
     }
 
     /// What is live before the steps from `start` to `end`, given what is live after them. With
@@ -636,6 +661,17 @@ mod tests {
             "function g() { return a } var h = () => b; a = h; return c",
             "a ||= b; b &&= c; return a?.[b = c] ?? b",
             "{ let x = a; { let y = x; b(y) } c = x } return c",
+            // Only a `throw` with an edge to it is a node of the graph.
+            "for (;;) { if (a()) return 1 } throw b + c",
+            "while (true) { while (a()) break } function g() {} throw b; throw c",
+            "for (;;) { if (a()) break } throw b + c",
+            "do { if (a) continue; c() } while (true); throw b",
+            "return a; throw b",
+            "return a; { throw b }",
+            "return a; if (b) throw c; else throw a",
+            "if (a) { return b } else { throw c } throw a; b(c); throw c",
+            "if (a) { return b } else { function g() {} } throw c",
+            "while (a) { if (b) { break } else { continue } throw c } throw b",
         ] {
             assert!(agrees_with_graph(body), "{body}");
         }
@@ -647,6 +683,8 @@ mod tests {
             "try { a = 1 } catch (e) { b(e) } finally { c() } return a",
             "switch (a) { case 1: b = 1; break; default: c = 1 } return b",
             "l: for (;;) { for (;;) { a = b; break l } }",
+            "for (var x in () => a) { b(x) }",
+            "for (function() {}; a; b()) {}",
         ] {
             assert!(!agrees_with_graph(body), "{body}");
         }
