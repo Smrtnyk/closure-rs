@@ -1044,8 +1044,7 @@ fn verify_direct_matches_reference(
     for ((dk, dv), (rk, rv)) in d_graph.iter().zip(r_graph.iter()) {
         assert_color_exact(dk, rk, "disambiguation_graph key");
         assert_eq!(
-            dv.iter().collect::<Vec<_>>(),
-            rv.iter().collect::<Vec<_>>(),
+            dv, rv,
             "CLOSURE_RS_DIRECT_COLOR_POOL=verify: disambiguation_graph value order mismatch"
         );
     }

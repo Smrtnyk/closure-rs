@@ -1105,26 +1105,6 @@ pub(crate) fn for_each_own_property_name(
     }
 }
 
-/// Rust-only (performance divergence): filtered counterpart to `for_each_own_property_name`.
-pub(crate) fn for_each_own_property_name_filtered(
-    t: TypeId,
-    reg: &JSTypeRegistry,
-    mut pred: impl FnMut(&JsString) -> bool,
-    mut visit: impl FnMut(&JsString),
-) {
-    let has_prototype = reg.function_data(t).prototype_slot.is_some();
-    let properties = &reg.prototype_data(t).properties;
-    if has_prototype {
-        let prototype = JsString::from("prototype");
-        if pred(&prototype) {
-            visit(&prototype);
-        }
-        properties
-            .for_each_own_property_name_filtered(|name| name != &prototype && pred(name), visit);
-    } else {
-        properties.for_each_own_property_name_filtered(pred, visit);
-    }
-}
 // port: FunctionType#setPrototypeBasedOn
 fn set_prototype_based_on_with_node(
     t: TypeId,

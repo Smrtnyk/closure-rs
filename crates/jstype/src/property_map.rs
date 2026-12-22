@@ -47,7 +47,7 @@ use std::{
 use crate::{
     TypeId,
     function_type::FunctionType,
-    js_type::JSType,
+    js_type::{JSType, JSTypeKind},
     js_type_registry::JSTypeRegistry,
     object_type::ObjectType,
     property::{OwnedProperty, Property, PropertyId, PropertyKey},
@@ -362,6 +362,76 @@ impl PropertyTable {
             }
         }
     }
+    /// Rust-only (performance divergence): visits own property names matching `pred` in Java
+    /// TreeMap (UTF-16 sorted) order, filtering before collecting and sorting so large extern
+    /// property maps avoid allocating and sorting filtered-out keys.
+    pub(crate) fn for_each_key_filtered(
+        &self,
+        mut pred: impl FnMut(&JsString) -> bool,
+        mut visit: impl FnMut(&JsString),
+    ) {
+        let len = self.len();
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
+            self.for_each_key(|k| {
+                if pred(k) {
+                    visit(k);
+                }
+            });
+            return;
+        }
+        const INLINE_CAP: usize = 16;
+        let mut inline: [Option<&JsString>; INLINE_CAP] = [None; INLINE_CAP];
+        let mut inline_len = 0usize;
+        let mut spill = Vec::new();
+        macro_rules! push_matched {
+            ($k:expr) => {{
+                let k = $k;
+                if pred(k) {
+                    if !spill.is_empty() {
+                        spill.push(property_sort_key(k));
+                    } else if inline_len < INLINE_CAP {
+                        inline[inline_len] = Some(k);
+                        inline_len += 1;
+                    } else {
+                        spill.reserve(INLINE_CAP * 2);
+                        for slot in &inline[..inline_len] {
+                            spill.push(property_sort_key(slot.unwrap()));
+                        }
+                        spill.push(property_sort_key(k));
+                    }
+                }
+            }};
+        }
+        match self {
+            Self::Empty => {}
+            Self::Small(s) => {
+                for (k, _) in s.entries[..s.len()].iter().flatten() {
+                    push_matched!(k);
+                }
+            }
+            Self::Large(l) => {
+                for k in &l.keys {
+                    push_matched!(k);
+                }
+            }
+        }
+        if !spill.is_empty() {
+            spill.sort_unstable();
+            for (_, name) in spill {
+                visit(name);
+            }
+        } else if inline_len == 1 {
+            visit(inline[0].unwrap());
+        } else if inline_len > 1 {
+            inline[..inline_len].sort_unstable_by(|a, b| a.unwrap().cmp(b.unwrap()));
+            for slot in &inline[..inline_len] {
+                visit(slot.unwrap());
+            }
+        }
+    }
     /// Returns `(start_index, last k entries)` in insertion order, or `None` if `self.len() < k`.
     pub(crate) fn tail_entries(&self, k: usize) -> Option<(usize, Vec<(JsString, PropertyId)>)> {
         let total = self.len();
@@ -423,6 +493,54 @@ impl PropertyTable {
             hash = hash.wrapping_add(key.hash_code());
         });
         hash
+    }
+}
+
+/// Rust-only (performance divergence): the own property names of an object type
+/// (`getOwnPropertyNames()`), readable without the registry. It shares the type's property table
+/// (copy-on-write), so taking it costs nothing per name.
+#[derive(Clone, Debug, Default)]
+pub struct OwnPropertyNames {
+    names: PropertyTable,
+    /// `FunctionType` keeps "prototype" in a slot of its own and lists it first.
+    prototype_slot: bool,
+}
+
+impl OwnPropertyNames {
+    // port: ObjectType#getOwnPropertyNames
+    pub fn of(t: TypeId, reg: &JSTypeRegistry) -> Self {
+        let kind = &reg.data(t).kind;
+        let prototype_slot = matches!(
+            kind,
+            JSTypeKind::Function(_) | JSTypeKind::NoObject(_) | JSTypeKind::No(_)
+        ) && reg.function_data(t).prototype_slot.is_some();
+        Self {
+            names: t.get_property_map(reg).properties.clone(),
+            prototype_slot,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        !self.prototype_slot && self.names.is_empty()
+    }
+    pub fn contains(&self, name: &JsString) -> bool {
+        (self.prototype_slot && name == "prototype") || self.names.get(name).is_some()
+    }
+    /// Visits the names that `pred` accepts, in Java's order, without sorting the others.
+    pub fn for_each_filtered(
+        &self,
+        mut pred: impl FnMut(&JsString) -> bool,
+        mut visit: impl FnMut(&JsString),
+    ) {
+        if self.prototype_slot {
+            let prototype = JsString::from("prototype");
+            if pred(&prototype) {
+                visit(&prototype);
+            }
+            self.names
+                .for_each_key_filtered(|name| name != &prototype && pred(name), visit);
+        } else {
+            self.names.for_each_key_filtered(pred, visit);
+        }
     }
 }
 
@@ -718,76 +836,6 @@ impl PropertyMap {
             sorted.sort_unstable();
             for name in sorted {
                 visit(name);
-            }
-        }
-    }
-    /// Rust-only (performance divergence): visits own property names matching `pred` in Java
-    /// TreeMap (UTF-16 sorted) order, filtering before collecting and sorting so large extern
-    /// property maps avoid allocating and sorting filtered-out keys.
-    pub(crate) fn for_each_own_property_name_filtered(
-        &self,
-        mut pred: impl FnMut(&JsString) -> bool,
-        mut visit: impl FnMut(&JsString),
-    ) {
-        let len = self.properties.len();
-        if len == 0 {
-            return;
-        }
-        if len == 1 {
-            self.properties.for_each_key(|k| {
-                if pred(k) {
-                    visit(k);
-                }
-            });
-            return;
-        }
-        const INLINE_CAP: usize = 16;
-        let mut inline: [Option<&JsString>; INLINE_CAP] = [None; INLINE_CAP];
-        let mut inline_len = 0usize;
-        let mut spill = Vec::new();
-        macro_rules! push_matched {
-            ($k:expr) => {{
-                let k = $k;
-                if pred(k) {
-                    if !spill.is_empty() {
-                        spill.push(property_sort_key(k));
-                    } else if inline_len < INLINE_CAP {
-                        inline[inline_len] = Some(k);
-                        inline_len += 1;
-                    } else {
-                        spill.reserve(INLINE_CAP * 2);
-                        for slot in &inline[..inline_len] {
-                            spill.push(property_sort_key(slot.unwrap()));
-                        }
-                        spill.push(property_sort_key(k));
-                    }
-                }
-            }};
-        }
-        match &self.properties {
-            PropertyTable::Empty => {}
-            PropertyTable::Small(s) => {
-                for (k, _) in s.entries[..s.len()].iter().flatten() {
-                    push_matched!(k);
-                }
-            }
-            PropertyTable::Large(l) => {
-                for k in &l.keys {
-                    push_matched!(k);
-                }
-            }
-        }
-        if !spill.is_empty() {
-            spill.sort_unstable();
-            for (_, name) in spill {
-                visit(name);
-            }
-        } else if inline_len == 1 {
-            visit(inline[0].unwrap());
-        } else if inline_len > 1 {
-            inline[..inline_len].sort_unstable_by(|a, b| a.unwrap().cmp(b.unwrap()));
-            for slot in &inline[..inline_len] {
-                visit(slot.unwrap());
             }
         }
     }
@@ -1136,7 +1184,7 @@ mod tests {
         for limit in [0, 1, 16, 17, names.len()] {
             let mut actual = Vec::new();
             let mut seen = 0;
-            map.for_each_own_property_name_filtered(
+            map.properties.for_each_key_filtered(
                 |name| {
                     assert_eq!(name, &names[seen]);
                     seen += 1;

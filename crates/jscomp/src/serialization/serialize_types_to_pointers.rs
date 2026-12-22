@@ -135,7 +135,7 @@ impl SerializeTypesToPointers {
         }
 
         let (color_pool, direct_colors) =
-            reconserializer.into_color_pool_direct(registry, ast, &properties, color_pool_builder);
+            reconserializer.into_color_pool_direct(registry, ast, properties, color_pool_builder);
         let mut colors_by_type_id = vec![None; seen_pointers.len()];
         for (idx, &pointer) in seen_pointers.iter().enumerate() {
             if pointer >= 0 {
@@ -177,7 +177,7 @@ impl SerializeTypesToPointers {
         }
 
         let (color_pool, direct_colors, (type_pool, color_ids, strings)) = reconserializer
-            .into_color_pool_direct_with_reference(registry, ast, &properties, color_pool_builder);
+            .into_color_pool_direct_with_reference(registry, ast, properties, color_pool_builder);
         let mut colors_by_type_id = vec![None; seen_pointers.len()];
         for (idx, &pointer) in seen_pointers.iter().enumerate() {
             if pointer >= 0 {

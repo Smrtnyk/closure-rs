@@ -45,6 +45,12 @@ mod runtime_libraries;
 #[allow(non_camel_case_types)]
 #[path = "src/serialization/source_file_proto.rs"]
 mod source_file_proto;
+#[allow(dead_code)]
+#[path = "src/serialization/type_pointers.rs"]
+mod type_pointers;
+#[allow(non_camel_case_types, clippy::upper_case_acronyms)] // Java protobuf enum names.
+#[path = "src/serialization/types_proto.rs"]
+mod types_proto;
 
 /// One record per top-level statement, including unrecognized statements to preserve positions.
 /// Also returns the parameter lists of candidate `PLAIN_STUB_NO_SCOPE` statements (by statement

@@ -17,61 +17,122 @@
 //   src/com/google/javascript/jscomp/colors/ColorRegistry.java.
 
 use super::{Color, ColorId, standard_colors};
-use crate::fast_hash::{IndexMap, IndexSet};
+use crate::fast_hash::{IndexMap, IndexSet, LookupMap};
 use crate::{check_not_null, check_state};
 use std::sync::LazyLock;
 
 pub struct ColorRegistry {
     native_colors: IndexMap<ColorId, Color>,
-    color_to_disambiguation_supertype_graph: IndexMap<Color, IndexSet<Color>>,
+    supertypes: SupertypeGraph,
     mismatch_locations: IndexMap<ColorId, IndexSet<String>>,
+}
+
+/// Rust-only (performance divergence): `colorToDisambiguationSupertypeGraph` in one table: the
+/// distinct supertypes of each subtype, in insertion order, one subtype after the other (Java: an
+/// `ImmutableSetMultimap`, a hash set per subtype).
+#[derive(Default)]
+pub struct SupertypeGraph {
+    subtypes: Vec<Color>,
+    /// The end in `supertypes` of the supertypes of each subtype.
+    ends: Vec<u32>,
+    supertypes: Vec<Color>,
+    positions: LookupMap<Color, u32>,
+}
+
+impl SupertypeGraph {
+    pub fn with_capacity(subtypes: usize, supertypes: usize) -> Self {
+        Self {
+            subtypes: Vec::with_capacity(subtypes),
+            ends: Vec::with_capacity(subtypes),
+            supertypes: Vec::with_capacity(supertypes),
+            positions: LookupMap::with_capacity(subtypes),
+        }
+    }
+
+    /// Adds `subtype`, which may not be in the graph yet, with its supertypes, of which there is at
+    /// least one. A repeated supertype is dropped.
+    pub fn add(&mut self, subtype: Color, supertypes: impl IntoIterator<Item = Color>) {
+        let start = self.supertypes.len();
+        for supertype in supertypes {
+            // Few types have more than a handful of immediate supertypes.
+            if !self.supertypes[start..].contains(&supertype) {
+                self.supertypes.push(supertype);
+            }
+        }
+        debug_assert!(self.supertypes.len() > start);
+        let end = u32::try_from(self.supertypes.len()).expect("fewer than 2^32 supertype edges");
+        let position = self.subtypes.len() as u32;
+        let previous = self.positions.insert(subtype.clone(), position);
+        assert!(previous.is_none(), "a subtype is added once");
+        self.subtypes.push(subtype);
+        self.ends.push(end);
+    }
+
+    fn range(&self, position: usize) -> std::ops::Range<usize> {
+        let start = position.checked_sub(1).map_or(0, |p| self.ends[p] as usize);
+        start..self.ends[position] as usize
+    }
+
+    fn get(&self, subtype: &Color) -> &[Color] {
+        match self.positions.get(subtype) {
+            Some(&position) => &self.supertypes[self.range(position as usize)],
+            None => &[],
+        }
+    }
 }
 
 // port: ColorRegistry#REQUIRED_IDS
 pub static REQUIRED_IDS: LazyLock<IndexSet<ColorId>> =
     LazyLock::new(|| standard_colors::STANDARD_OBJECT_IDS.clone());
-static EMPTY_SUPERTYPES: LazyLock<IndexSet<Color>> = LazyLock::new(IndexSet::<_>::default);
 
 impl ColorRegistry {
     // port: ColorRegistry#ColorRegistry
-    fn new(builder: &Builder) -> Self {
-        let result = Self {
-            native_colors: builder.native_colors.clone(),
-            color_to_disambiguation_supertype_graph: builder
-                .color_to_disambiguation_supertype_graph
-                .clone(),
-            mismatch_locations: builder.mismatch_locations.clone(),
-        };
+    fn new(
+        native_colors: IndexMap<ColorId, Color>,
+        supertypes: SupertypeGraph,
+        mismatch_locations: IndexMap<ColorId, IndexSet<String>>,
+    ) -> Self {
         check_state!(
-            result
-                .native_colors
-                .keys()
-                .copied()
-                .collect::<IndexSet<_>>()
-                == *REQUIRED_IDS
+            native_colors.len() == REQUIRED_IDS.len()
+                && native_colors.keys().all(|id| REQUIRED_IDS.contains(id))
         );
-        result
+        Self {
+            native_colors,
+            supertypes,
+            mismatch_locations,
+        }
     }
     // port: ColorRegistry#get
     pub fn get(&self, id: ColorId) -> Color {
         check_not_null!(self.native_colors.get(&id), "Missing Color for %s", id).clone()
     }
     // port: ColorRegistry#getDisambiguationSupertypes
-    pub fn get_disambiguation_supertypes(&self, x: &Color) -> &IndexSet<Color> {
-        self.color_to_disambiguation_supertype_graph
-            .get(x)
-            .unwrap_or(&EMPTY_SUPERTYPES)
+    pub fn get_disambiguation_supertypes(&self, x: &Color) -> &[Color] {
+        self.supertypes.get(x)
+    }
+    /// Rust-only: every color that is the supertype of another one, subtype by subtype (a color
+    /// is repeated for each of its subtypes).
+    pub fn all_disambiguation_supertypes(&self) -> &[Color] {
+        &self.supertypes.supertypes
     }
     // port: ColorRegistry#getMismatchLocationsForDebugging
     pub fn get_mismatch_locations_for_debugging(&self) -> &IndexMap<ColorId, IndexSet<String>> {
         &self.mismatch_locations
     }
-    /// Rust-only: the private fields `nativeColors` and `colorToDisambiguationSupertypeGraph`,
-    /// read by the unit-record replay's field dumps.
-    pub fn replay_fields(&self) -> (&IndexMap<ColorId, Color>, &IndexMap<Color, IndexSet<Color>>) {
+    /// Rust-only: the private fields `nativeColors` and `colorToDisambiguationSupertypeGraph` (each
+    /// subtype with its supertypes, in insertion order), read by the unit-record replay's field
+    /// dumps.
+    #[allow(clippy::type_complexity)]
+    pub fn replay_fields(&self) -> (&IndexMap<ColorId, Color>, Vec<(&Color, &[Color])>) {
+        let graph = &self.supertypes;
         (
             &self.native_colors,
-            &self.color_to_disambiguation_supertype_graph,
+            graph
+                .subtypes
+                .iter()
+                .enumerate()
+                .map(|(i, subtype)| (subtype, &graph.supertypes[graph.range(i)]))
+                .collect(),
         )
     }
     // port: ColorRegistry#builder
@@ -133,6 +194,136 @@ impl Builder {
     }
     // port: ColorRegistry.Builder#build
     pub fn build(&self) -> ColorRegistry {
-        ColorRegistry::new(self)
+        let edges = &self.color_to_disambiguation_supertype_graph;
+        let mut supertypes =
+            SupertypeGraph::with_capacity(edges.len(), edges.values().map(IndexSet::len).sum());
+        for (subtype, of_subtype) in edges {
+            supertypes.add(subtype.clone(), of_subtype.iter().cloned());
+        }
+        ColorRegistry::new(
+            self.native_colors.clone(),
+            supertypes,
+            self.mismatch_locations.clone(),
+        )
+    }
+    /// Rust-only (performance divergence): `build()` with the supertype edges in `supertypes`
+    /// (none may have been added one by one). The builder is left empty.
+    pub fn build_with_supertypes(&mut self, supertypes: SupertypeGraph) -> ColorRegistry {
+        check_state!(self.color_to_disambiguation_supertype_graph.is_empty());
+        ColorRegistry::new(
+            std::mem::take(&mut self.native_colors),
+            supertypes,
+            std::mem::take(&mut self.mismatch_locations),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js_string::JsString;
+    use crate::jscomp_colors::color::{OwnPropertySource, SingleColorFlags};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn class(name: &str) -> Color {
+        Color::single_builder()
+            .set_id(ColorId::from_ascii(name))
+            .build()
+    }
+
+    fn natives(builder: &mut Builder) {
+        for &id in REQUIRED_IDS.iter() {
+            builder.set_native_color(Color::single_builder().set_id(id).build());
+        }
+    }
+
+    #[test]
+    fn supertypes_keep_the_order_of_their_edges() {
+        let [a, b, c] = ["a", "b", "c"].map(class);
+        let mut one_by_one = ColorRegistry::builder();
+        natives(&mut one_by_one);
+        for (sub, sup) in [(&b, &a), (&a, &c), (&b, &c), (&b, &a)] {
+            one_by_one.add_disambiguation_edge(sub.clone(), sup.clone());
+        }
+        let mut at_once = ColorRegistry::builder();
+        natives(&mut at_once);
+        let mut graph = SupertypeGraph::with_capacity(2, 3);
+        graph.add(b.clone(), [a.clone(), c.clone(), a.clone()]);
+        graph.add(a.clone(), [c.clone()]);
+        for registry in [one_by_one.build(), at_once.build_with_supertypes(graph)] {
+            assert_eq!(
+                registry.get_disambiguation_supertypes(&b),
+                [a.clone(), c.clone()]
+            );
+            assert_eq!(
+                registry.get_disambiguation_supertypes(&a),
+                std::slice::from_ref(&c)
+            );
+            assert!(registry.get_disambiguation_supertypes(&c).is_empty());
+            assert_eq!(
+                registry.all_disambiguation_supertypes(),
+                [a.clone(), c.clone(), c.clone()]
+            );
+            let (native, graph) = registry.replay_fields();
+            assert_eq!(native.len(), REQUIRED_IDS.len());
+            assert_eq!(
+                graph,
+                [(&b, &[a.clone(), c.clone()][..]), (&a, &[c.clone()][..])]
+            );
+        }
+    }
+
+    #[test]
+    fn own_properties_are_collected_when_they_are_asked_for() {
+        struct Source(AtomicU32);
+        impl OwnPropertySource for Source {
+            fn own_properties(&self, (a, b): (u32, u32)) -> IndexSet<JsString> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                [format!("p{b}"), format!("p{a}")]
+                    .iter()
+                    .map(|name| JsString::from(name.as_str()))
+                    .collect()
+            }
+            fn has_own_property(&self, (a, b): (u32, u32), name: &JsString) -> bool {
+                [a, b].iter().any(|i| *name == format!("p{i}").as_str())
+            }
+        }
+        let source = Arc::new(Source(AtomicU32::new(0)));
+        let make = |name: &str, index| {
+            Color::single_with_lazy_own_properties(
+                ColorId::from_ascii(name),
+                IndexSet::default(),
+                IndexSet::default(),
+                SingleColorFlags {
+                    constructor: true,
+                    ..Default::default()
+                },
+                source.clone(),
+                index,
+            )
+        };
+        let [x, y] = [make("x", (2, 1)), make("y", (3, 1))];
+        let [p1, p2, p3] = ["p1", "p2", "p3"].map(JsString::from);
+        assert!(x.is_constructor() && !x.is_invalidating() && x != y);
+        let union = Color::create_union(&[x.clone(), y.clone()].into_iter().collect());
+        assert!(union.has_own_property(&p3) && !x.has_own_property(&p3));
+        assert_eq!(source.0.load(Ordering::Relaxed), 0);
+        let names =
+            |color: &Color| -> Vec<_> { color.get_own_properties().iter().cloned().collect() };
+        assert_eq!(names(&union), [p1.clone(), p2.clone(), p3.clone()]);
+        assert_eq!(names(&x), [p1.clone(), p2.clone()]);
+        assert_eq!(source.0.load(Ordering::Relaxed), 2);
+        assert!(x.has_own_property(&p2) && !x.has_own_property(&p3));
+        // A color built from the same fields is equal, one with other properties is not.
+        let built = |own: [&JsString; 2]| {
+            Color::single_builder()
+                .set_id(ColorId::from_ascii("x"))
+                .set_constructor(true)
+                .set_own_properties(own.into_iter().cloned().collect())
+                .build()
+        };
+        assert_eq!(x, built([&p2, &p1]));
+        assert_ne!(x, built([&p2, &p3]));
     }
 }

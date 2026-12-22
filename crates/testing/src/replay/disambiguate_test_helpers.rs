@@ -489,7 +489,9 @@ impl NativeObject for ColorRegistryDump {
             (
                 "colorToDisambiguationSupertypeGraph".to_string(),
                 native(ImmutableSetMultimapDump {
-                    empty: supertype_graph.values().all(IndexSet::is_empty),
+                    empty: supertype_graph
+                        .iter()
+                        .all(|(_, supertypes)| supertypes.is_empty()),
                 }),
             ),
             (

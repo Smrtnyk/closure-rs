@@ -183,7 +183,7 @@ fn registry_preserves_multimap_order_and_builder_snapshots() {
     }
     let supertypes = registry.get_disambiguation_supertypes(&subtype);
     assert_eq!(
-        supertypes.iter().cloned().collect::<Vec<_>>(),
+        supertypes.to_vec(),
         vec![sc::TOP_FUNCTION.clone(), sc::TOP_OBJECT.clone()]
     );
     assert!(

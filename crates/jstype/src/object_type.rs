@@ -894,25 +894,6 @@ pub fn for_each_own_property_name(t: TypeId, reg: &JSTypeRegistry, visit: impl F
     }
 }
 
-/// Rust-only (performance divergence): visits own property names matching `pred` in Java
-/// `getOwnPropertyNames()` order without allocating or sorting keys rejected by `pred`.
-pub fn for_each_own_property_name_filtered(
-    t: TypeId,
-    reg: &JSTypeRegistry,
-    pred: impl FnMut(&JsString) -> bool,
-    visit: impl FnMut(&JsString),
-) {
-    if matches!(
-        reg.data(t).kind,
-        JSTypeKind::Function(_) | JSTypeKind::NoObject(_) | JSTypeKind::No(_)
-    ) {
-        crate::function_type::for_each_own_property_name_filtered(t, reg, pred, visit);
-    } else {
-        t.get_property_map(reg)
-            .for_each_own_property_name_filtered(pred, visit);
-    }
-}
-
 // port: ObjectType#getPropertyMap
 pub fn get_property_map(t: TypeId, reg: &JSTypeRegistry) -> &PropertyMap {
     if matches!(reg.data(t).kind, JSTypeKind::EnumElement(_)) {

@@ -573,25 +573,18 @@ impl DisambiguateProperties {
         // Check whether any non-union non-invalidating supertype in the registry (which are the
         // only non-leaf nodes eligible for `register_own_declared_properties`) declares a
         // candidate property on a different color than its sole JS owner.
-        let (_, disambiguation_edges) = self.registry.replay_fields();
         let mut seen_supertypes: LookupSet<ColorId> = LookupSet::default();
-        for sups in disambiguation_edges.values() {
-            for sup in sups {
-                if sup.is_union() || sup.is_invalidating() {
-                    continue;
-                }
-                let sup_id = sup.get_id();
-                if !seen_supertypes.insert(sup_id) {
-                    continue;
-                }
-                let own = sup.get_own_properties();
-                if own.is_empty() {
-                    continue;
-                }
-                for &(name, owner_id) in &cand_list {
-                    if sup_id != owner_id && own.contains(name) {
-                        return false;
-                    }
+        for sup in self.registry.all_disambiguation_supertypes() {
+            if sup.is_union() || sup.is_invalidating() {
+                continue;
+            }
+            let sup_id = sup.get_id();
+            if !seen_supertypes.insert(sup_id) {
+                continue;
+            }
+            for &(name, owner_id) in &cand_list {
+                if sup_id != owner_id && sup.has_own_property(name) {
+                    return false;
                 }
             }
         }
@@ -1364,7 +1357,7 @@ pub(super) fn may_have_property_in_registry(
             .get_union_elements()
             .iter()
             .any(|element| may_have_property_in_registry(registry, seen, element, property_name))
-    } else if color.get_own_properties().contains(property_name) {
+    } else if color.has_own_property(property_name) {
         true
     } else {
         registry

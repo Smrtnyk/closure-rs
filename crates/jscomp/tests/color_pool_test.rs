@@ -91,7 +91,8 @@ fn assert_contains_exactly(actual: &IndexSet<Color>, expected: &[&Color]) {
 }
 
 fn supertypes(registry: &ColorRegistry, color: &Color) -> IndexSet<Color> {
-    registry.get_disambiguation_supertypes(color).clone()
+    let supertypes = registry.get_disambiguation_supertypes(color);
+    supertypes.iter().cloned().collect()
 }
 
 // port: ColorPoolTest#deserializesJavaScriptPrimitivesFromEmptyTypePool
