@@ -264,12 +264,10 @@ impl RenameVars {
                 .map(|&u| (u.get_length(&compiler.ast).max(64)) as u64)
                 .sum();
             let approx_batches = ((total_weight / 4096) as usize).max(1).min(units.len());
-            let threads = parallel_parse::parallel_thread_count_for_chars(
+            let threads = parallel_parse::parallel_thread_count_for_long_pass(
                 approx_batches,
                 1,
                 parallel_parse::root_source_chars(&compiler.ast, root),
-                500_000,
-                8,
             );
             let batches = pack_rename_vars_batches(&compiler.ast, &units, total_weight, threads);
             if mode == RenameVarsParallelMode::Verify {

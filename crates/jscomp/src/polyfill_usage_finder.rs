@@ -610,13 +610,8 @@ impl PolyfillUsageFinder {
             .iter()
             .map(|&s| s.get_length(compiler).max(0) as usize)
             .sum();
-        let threads = parallel_parse::parallel_thread_count_for_chars(
-            scripts.len(),
-            2,
-            script_chars,
-            750_000,
-            8,
-        );
+        let threads =
+            parallel_parse::parallel_thread_count_for_long_pass(scripts.len(), 2, script_chars);
         let ast: &Ast = compiler;
         let cc: &dyn CodingConvention = compiler.get_coding_convention();
         let polyfills = &self.polyfills;

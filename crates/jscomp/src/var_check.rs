@@ -31,7 +31,8 @@ use crate::js_error::JSError;
 use crate::node_traversal::{Callback, NodeTraversal, ScopedCallback};
 use crate::node_util::NodeUtil;
 use crate::parallel_parse::{
-    parallel_thread_count, parallel_thread_count_for_chars, root_source_chars, run_scoped_indexed,
+    parallel_thread_count, parallel_thread_count_for_long_pass, root_source_chars,
+    run_scoped_indexed,
 };
 use crate::scope::ScopeId;
 use crate::source_file::bundled_script::BundledScript;
@@ -776,13 +777,7 @@ impl VarCheck {
         let threads = if verify {
             parallel_thread_count(units.len(), 1, 8).max(1)
         } else {
-            parallel_thread_count_for_chars(
-                units.len(),
-                2,
-                root_source_chars(ast, root),
-                500_000,
-                8,
-            )
+            parallel_thread_count_for_long_pass(units.len(), 2, root_source_chars(ast, root))
         };
 
         let mut per_unit: Vec<Option<Vec<VarCheckEvent>>> =
@@ -1675,7 +1670,7 @@ fn try_parallel_validity_check(
     let threads = if force_parallel_verify {
         parallel_thread_count(units.len(), 1, 8).max(1)
     } else {
-        parallel_thread_count_for_chars(units.len(), 2, root_source_chars(ast, root), 500_000, 8)
+        parallel_thread_count_for_long_pass(units.len(), 2, root_source_chars(ast, root))
     };
     let ok = AtomicBool::new(true);
     let global_vars_ref = &global_vars;

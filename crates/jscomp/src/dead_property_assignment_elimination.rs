@@ -191,12 +191,10 @@ impl DeadPropertyAssignmentElimination {
                 .sum();
             let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
             {
-                crate::parallel_parse::parallel_thread_count_for_chars(
+                crate::parallel_parse::parallel_thread_count_for_long_pass(
                     bodies.len(),
                     64,
                     body_chars,
-                    500_000,
-                    8,
                 )
             } else {
                 1
@@ -239,12 +237,10 @@ impl DeadPropertyAssignmentElimination {
 
         let root_chars = crate::parallel_parse::root_source_chars(ast, js_root);
         let can_parallel = *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
-            && crate::parallel_parse::parallel_thread_count_for_chars(
+            && crate::parallel_parse::parallel_thread_count_for_long_pass(
                 usize::MAX,
                 2,
                 root_chars,
-                500_000,
-                8,
             ) > 1;
         if can_parallel {
             let raw_units = crate::parallel_parse::statement_units(ast, js_root);
@@ -252,12 +248,10 @@ impl DeadPropertyAssignmentElimination {
             for stmt in raw_units {
                 push_split_units(ast, stmt, 0, &mut units);
             }
-            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            let threads = crate::parallel_parse::parallel_thread_count_for_long_pass(
                 units.len(),
                 2,
                 root_chars,
-                500_000,
-                8,
             );
             if threads > 1 {
                 let max_items = units.len().div_ceil((threads * 8).max(1)).clamp(1, 256);

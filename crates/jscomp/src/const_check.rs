@@ -256,12 +256,10 @@ impl ConstCheck {
                 .iter()
                 .map(|&s| s.get_length(ast).max(0) as usize)
                 .sum();
-            let threads = parallel_parse::parallel_thread_count_for_chars(
+            let threads = parallel_parse::parallel_thread_count_for_long_pass(
                 root_scripts.len(),
                 2,
                 root_chars,
-                750_000,
-                8,
             );
             let buckets = parallel_parse::run_scoped_indexed(
                 "const-check",

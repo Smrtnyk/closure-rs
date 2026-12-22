@@ -30,7 +30,7 @@ use crate::{
     node_traversal::NodeTraversal,
     node_util::NodeUtil,
     parallel_parse::{
-        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+        parallel_thread_count, parallel_thread_count_for_long_pass, root_source_chars,
         run_scoped_indexed,
     },
     platform::Platform,
@@ -3353,7 +3353,7 @@ impl FixpointRun {
             parallel_thread_count(1024, 2, 8).max(1)
         } else {
             let est_items = changed_scope_nodes.map_or(1024, |n| n.len());
-            let t = parallel_thread_count_for_chars(est_items, 2, root_chars, 500_000, 8);
+            let t = parallel_thread_count_for_long_pass(est_items, 2, root_chars);
             if t < 2 {
                 // On 1 thread, a separate pre-screen pass would double-scan the AST.
                 return;

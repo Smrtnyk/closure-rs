@@ -90,6 +90,10 @@ pub(crate) static PARALLEL_ANALYSIS: std::sync::LazyLock<ParallelAnalysisMode> =
         },
     );
 
+/// Rust-only (performance divergence): the source length, in UTF-16 units, from which
+/// `parallel_thread_count_for_long_pass` starts a thread.
+pub(crate) const LONG_PASS_MIN_CHARS: usize = 500_000;
+
 /// Rust-only (performance divergence): `std::thread::available_parallelism`, asked once per
 /// process (on Linux it reads the process's affinity and cgroup quota files each time, and the
 /// parallel sections ask before each pass).
@@ -249,6 +253,35 @@ pub(crate) fn parallel_thread_count_for_chars(
         1
     } else {
         threads
+    }
+}
+
+/// Rust-only (performance divergence): `parallel_thread_count_for_chars` for the analyses that take
+/// longest for their input. They save a millisecond or more with one more thread for a program of
+/// `LONG_PASS_MIN_CHARS` (a library bundled in one file, say), while starting the thread costs 0.1 to
+/// 0.3 ms and the memory of a new allocator heap; other analyses save less than that there. A
+/// third thread waits for the volume that any analysis asks for.
+pub(crate) fn parallel_thread_count_for_long_pass(
+    work_items: usize,
+    min_items_per_thread: usize,
+    work_chars: usize,
+) -> usize {
+    let (min_chars_per_thread, max_threads) = long_pass_budget(work_chars);
+    parallel_thread_count_for_chars(
+        work_items,
+        min_items_per_thread,
+        work_chars,
+        min_chars_per_thread,
+        max_threads,
+    )
+}
+
+/// The source length per thread and the most threads for a long pass over `work_chars`.
+fn long_pass_budget(work_chars: usize) -> (usize, usize) {
+    if work_chars < 2 * LONG_PASS_MIN_CHARS {
+        (LONG_PASS_MIN_CHARS / 2, 2)
+    } else {
+        (LONG_PASS_MIN_CHARS, 8)
     }
 }
 
@@ -1352,6 +1385,26 @@ mod tests {
     use crate::dependency_options::DependencyOptions;
     use crate::module_identifier::ModuleIdentifier;
     use crate::source_file::SourceFile;
+
+    #[test]
+    fn a_long_pass_starts_one_thread_below_the_volume_that_any_analysis_asks_for() {
+        let threads = |chars: usize| {
+            let (per_thread, most) = long_pass_budget(chars);
+            // As `parallel_thread_count_for_chars` divides on a machine with many processors.
+            if chars < 2 * per_thread {
+                1
+            } else {
+                (chars / per_thread).min(most)
+            }
+        };
+        assert_eq!(threads(0), 1);
+        assert_eq!(threads(LONG_PASS_MIN_CHARS - 1), 1);
+        assert_eq!(threads(LONG_PASS_MIN_CHARS), 2);
+        assert_eq!(threads(999_999), 2);
+        assert_eq!(threads(1_000_000), 2);
+        assert_eq!(threads(1_500_000), 3);
+        assert_eq!(threads(10_000_000), 8);
+    }
 
     fn job(config: &Config, name: &str, text: &str) -> Job {
         let input = CompilerInput::new(SourceFile::from_code(name, text));

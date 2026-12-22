@@ -1094,15 +1094,13 @@ impl RemoveUnusedCode {
 
             let threads = if mode == ParallelPrefillMode::Verify {
                 parallel_thread_count(work_units.len(), 1, 8).max(1)
-            } else if total_chars < 1_000_000 {
+            } else if total_chars < crate::parallel_parse::LONG_PASS_MIN_CHARS {
                 1
             } else {
-                crate::parallel_parse::parallel_thread_count_for_chars(
+                crate::parallel_parse::parallel_thread_count_for_long_pass(
                     work_units.len(),
                     4,
                     total_chars,
-                    500_000,
-                    8,
                 )
             };
             if mode != ParallelPrefillMode::Verify && threads < 2 {

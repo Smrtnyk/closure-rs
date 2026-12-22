@@ -28,7 +28,7 @@ use crate::{
     node_traversal::{Callback, NodeTraversal, ScopedCallback},
     node_util::NodeUtil,
     parallel_parse::{
-        parallel_thread_count, parallel_thread_count_for_chars, root_source_chars,
+        parallel_thread_count, parallel_thread_count_for_long_pass, root_source_chars,
         run_scoped_indexed,
     },
     scope::ScopeId,
@@ -2850,7 +2850,7 @@ impl ContextualRenameInverter {
         let threads = if verify {
             parallel_thread_count(units.len(), 1, 8).max(1)
         } else {
-            parallel_thread_count_for_chars(units.len(), 2, total_chars, 500_000, 8)
+            parallel_thread_count_for_long_pass(units.len(), 2, total_chars)
         };
         let iife_headers_ref = &iife_headers;
         let fallback_ref = &fallback_script;

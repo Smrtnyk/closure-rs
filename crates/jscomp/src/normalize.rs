@@ -5329,7 +5329,7 @@ impl Normalize {
         // 3. Gate parallel pre-scan strictly on user-code size so small jobs stay serial on the
         // scope-free direct walker with zero thread spawns or intermediate plan allocations.
         let work_chars = root_source_chars(&compiler.ast, root);
-        if work_chars < 1_000_000 {
+        if work_chars < crate::parallel_parse::LONG_PASS_MIN_CHARS {
             let mut walker = Pass1DirectWalker::new(
                 &norm,
                 &mut renamer,
@@ -5409,7 +5409,8 @@ impl Normalize {
             }
         }
 
-        let threads = parallel_thread_count_for_chars(units.len(), 2, work_chars, 500_000, 8);
+        let threads =
+            crate::parallel_parse::parallel_thread_count_for_long_pass(units.len(), 2, work_chars);
         if threads < 2 || units.len() < 2 {
             let mut walker = Pass1DirectWalker::new(
                 &norm,

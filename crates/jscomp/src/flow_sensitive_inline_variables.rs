@@ -1243,13 +1243,8 @@ impl FlowSensitiveInlineVariables {
         let root_chars = crate::parallel_parse::root_source_chars(ast, root);
         if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off
             && root.is_root(ast)
-            && crate::parallel_parse::parallel_thread_count_for_chars(
-                usize::MAX,
-                2,
-                root_chars,
-                500_000,
-                8,
-            ) > 1
+            && crate::parallel_parse::parallel_thread_count_for_long_pass(usize::MAX, 2, root_chars)
+                > 1
         {
             let mut units = Vec::new();
             let mut script = root.get_first_child(ast);
@@ -1263,12 +1258,10 @@ impl FlowSensitiveInlineVariables {
                 }
                 script = s.get_next(ast);
             }
-            let threads = crate::parallel_parse::parallel_thread_count_for_chars(
+            let threads = crate::parallel_parse::parallel_thread_count_for_long_pass(
                 units.len(),
                 2,
                 root_chars,
-                500_000,
-                8,
             );
             if threads > 1 {
                 let runs: Vec<&[FsivWalkUnit]> = units
@@ -1418,13 +1411,7 @@ impl FlowSensitiveInlineVariables {
             })
             .sum();
         let threads = if *crate::parallel_parse::PARALLEL_ANALYSIS != ParallelAnalysisMode::Off {
-            crate::parallel_parse::parallel_thread_count_for_chars(
-                stale.len(),
-                2,
-                stale_chars,
-                500_000,
-                8,
-            )
+            crate::parallel_parse::parallel_thread_count_for_long_pass(stale.len(), 2, stale_chars)
         } else {
             1
         };
