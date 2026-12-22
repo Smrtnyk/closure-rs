@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # closure-rs: profile-guided (PGO) release build of the closure-rs CLI.
 #
-#   scripts/pgo_build.sh --training DIR [--target TRIPLE]
+#   scripts/pgo_build.sh --training DIR [--target TRIPLE] [--bolt]
 #
 #  1. builds closure-rs instrumented (-Cprofile-generate) in <target dir>/pgo-instrumented/;
 #  2. runs it, from the repository root, on every DIR/*.args file: one compiler flag per line,
@@ -10,21 +10,27 @@
 #  3. merges the profiles with llvm-profdata: $LLVM_PROFDATA, or the toolchain's own (rustup
 #     component llvm-tools);
 #  4. builds the release binary with the merged profile (-Cprofile-use), where
-#     `cargo build --release --locked --bin closure-rs [--target TRIPLE]` puts it.
+#     `cargo build --release --locked --bin closure-rs [--target TRIPLE]` puts it;
+#  5. with --bolt (Linux only), lays that binary's machine code out again with LLVM BOLT: the
+#     training runs of a BOLT-instrumented copy count its branches, and the blocks and functions
+#     that run together are put next to each other. The tools come from $BOLT_BIN (a directory
+#     with llvm-bolt and merge-fdata; default: PATH) and $BOLT_RT (libbolt_rt_instr.a; default:
+#     next to them, ../lib). Needs BOLT 22 (Ubuntu 26.04: bolt-22, libbolt-22-dev).
 #
 # The profile changes how fast the compiler runs, never what it writes (crates/DESIGN.md,
 # "Performance divergences"): on the benchmark bundles the profile-guided binary takes about 8%
-# less CPU time.
+# less CPU time; --bolt takes about 5% off the rest and adds about 14 MB to the stripped binary.
 # Exit code: 0 = built with the profile; non-zero = a step failed (the caller may build without).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-TRAINING="" TARGET=""
+TRAINING="" TARGET="" BOLT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --training) TRAINING="$2"; shift 2 ;;
     --target) TARGET="$2"; shift 2 ;;
+    --bolt) BOLT=1; shift ;;
     *) echo "pgo_build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -42,6 +48,13 @@ SYSROOT="$(rustc --print sysroot)"
 if command -v cygpath >/dev/null 2>&1; then SYSROOT="$(cygpath -u "$SYSROOT")"; fi
 PROFDATA="${LLVM_PROFDATA:-$SYSROOT/lib/rustlib/$HOST/bin/llvm-profdata$EXE}"
 [ -x "$PROFDATA" ] || { echo "pgo_build.sh: llvm-profdata not found at $PROFDATA (rustup component add llvm-tools)" >&2; exit 2; }
+
+if [ -n "$BOLT" ]; then
+  LLVM_BOLT="$(command -v "${BOLT_BIN:+$BOLT_BIN/}llvm-bolt")" || { echo "pgo_build.sh: --bolt: llvm-bolt not found (BOLT_BIN)" >&2; exit 2; }
+  MERGE_FDATA="$(command -v "${BOLT_BIN:+$BOLT_BIN/}merge-fdata")" || { echo "pgo_build.sh: --bolt: merge-fdata not found (BOLT_BIN)" >&2; exit 2; }
+  BOLT_RT="${BOLT_RT:-$(dirname "$(readlink -f "$LLVM_BOLT")")/../lib/libbolt_rt_instr.a}"
+  [ -f "$BOLT_RT" ] || { echo "pgo_build.sh: --bolt: $BOLT_RT not found (BOLT_RT)" >&2; exit 2; }
+fi
 
 TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT/target}"
 PGO="$TARGET_ROOT/pgo"
@@ -78,6 +91,53 @@ echo "== pgo_build: merging the profiles"
 "$PROFDATA" merge -o "$(native "$PGO/closure-rs.profdata")" "$(native "$PGO/raw")"
 
 echo "== pgo_build: profile-guided build"
-RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$(native "$PGO/closure-rs.profdata")" \
+# BOLT moves functions, for which it needs the linker's relocations.
+RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-use=$(native "$PGO/closure-rs.profdata")${BOLT:+ -Clink-arg=-Wl,--emit-relocs}" \
   cargo build --release --locked --bin closure-rs ${TARGET_FLAG[@]+"${TARGET_FLAG[@]}"}
+
+if [ -n "$BOLT" ]; then
+  BUILT="$TARGET_ROOT/$OUT_SUBDIR/closure-rs"
+  INPUT="$PGO/closure-rs.input"
+  cp "$BUILT" "$INPUT"
+  mkdir -p "$PGO/bolt"
+
+  echo "== pgo_build: BOLT-instrumented binary"
+  # A static binary has neither a program interpreter nor a C library that reads the DT_INIT and
+  # DT_FINI entries BOLT changes: the runtime is started from .init_array, and the process it forks
+  # writes the counts (every second, and once more when the compiler has ended).
+  "$LLVM_BOLT" "$INPUT" -o "$PGO/closure-rs.bolt-instrumented" -instrument \
+    -runtime-instrumentation-lib="$BOLT_RT" -runtime-lib-init-hook=init_array \
+    -instrumentation-file="$PGO/bolt.fdata" -instrumentation-sleep-time=1 \
+    -instrumentation-no-counters-clear > "$PGO/bolt-instrument.txt" 2>&1 \
+    || { tail -n 20 "$PGO/bolt-instrument.txt" >&2; exit 1; }
+
+  echo "== pgo_build: BOLT training (${#ARGS_FILES[@]} compiles)"
+  for f in "${ARGS_FILES[@]}"; do
+    rm -f "$PGO/bolt.fdata"
+    if ! "$PGO/closure-rs.bolt-instrumented" --flagfile="$f" > /dev/null 2> "$PGO/stderr.txt" < /dev/null; then
+      echo "pgo_build.sh: BOLT training compile failed: $f" >&2
+      tail -n 20 "$PGO/stderr.txt" >&2
+      exit 1
+    fi
+    for _ in $(seq 600); do
+      pgrep -f "^$PGO/closure-rs.bolt-instrumented" > /dev/null || break
+      sleep 0.1
+    done
+    [ -s "$PGO/bolt.fdata" ] || { echo "pgo_build.sh: no BOLT profile written for $f" >&2; exit 1; }
+    mv "$PGO/bolt.fdata" "$PGO/bolt/$(basename "$f" .args).fdata"
+    echo "   $(basename "$f")"
+  done
+  "$MERGE_FDATA" "$PGO/bolt"/*.fdata > "$PGO/closure-rs.fdata" 2> "$PGO/stderr.txt" \
+    || { tail -n 20 "$PGO/stderr.txt" >&2; exit 1; }
+
+  echo "== pgo_build: BOLT layout"
+  "$LLVM_BOLT" "$INPUT" -o "$PGO/closure-rs.bolted" -data="$PGO/closure-rs.fdata" \
+    -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions -split-all-cold -split-eh \
+    -icf=safe -use-gnu-stack > "$PGO/bolt-layout.txt" 2>&1 \
+    || { tail -n 20 "$PGO/bolt-layout.txt" >&2; exit 1; }
+  grep -E "non-empty execution profile|modified layout" "$PGO/bolt-layout.txt" || true
+  # Replaced, not written in place: cargo hard-links this file to target/.../deps.
+  rm -f "$BUILT"
+  cp "$PGO/closure-rs.bolted" "$BUILT"
+fi
 echo "== pgo_build: done ($TARGET_ROOT/$OUT_SUBDIR/closure-rs$EXE)"

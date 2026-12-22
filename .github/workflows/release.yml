@@ -79,13 +79,14 @@ jobs:
       matrix:
         include:
           # static: musl's C library and LLVM's libunwind are linked in, no system C library needed
-          - os: ubuntu-22.04
+          # Ubuntu 26.04: its archive has BOLT 22, which the release builds use (scripts/pgo_build.sh)
+          - os: ubuntu-26.04
             platform: linux
             arch: x64
             exe: closure-rs
             target: x86_64-unknown-linux-musl
             out: target/x86_64-unknown-linux-musl/release
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-26.04-arm
             platform: linux
             arch: arm64
             exe: closure-rs
@@ -158,6 +159,14 @@ jobs:
         shell: bash
         run: rustup component add llvm-tools || echo "::warning::rustup could not add llvm-tools"
 
+      # BOLT, which lays the machine code of the Linux binaries out by the same training runs
+      - name: BOLT
+        if: github.event_name == 'workflow_dispatch' && matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y -q bolt-22 libbolt-22-dev
+          echo "BOLT_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v8
         with:
           name: inputs
@@ -175,7 +184,8 @@ jobs:
         run: |
           if [ "$PGO" != true ]; then
             cargo build --release --locked --bin closure-rs ${TARGET:+--target "$TARGET"}
-          elif ! bash scripts/pgo_build.sh --training pgo-training ${TARGET:+--target "$TARGET"}; then
+          elif ! bash scripts/pgo_build.sh --training pgo-training ${TARGET:+--target "$TARGET"} \
+              ${BOLT_BIN:+--bolt}; then
             if [ "$PUBLISH" = true ]; then
               echo "::error::the profile-guided build failed; a publish run ships only profile-guided binaries"
               exit 1
