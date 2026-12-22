@@ -37,10 +37,12 @@ use crate::{compiler_executor::CompilerExecutor, parallel_parse};
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, mpsc};
 
-/// Most of what the smallest compilation with the browser externs allocates (at least 36 MiB). In
-/// the first 32 MiB of mimalloc's arena, which the allocator fills before it goes on, the rest is
-/// left to the threads that run meanwhile.
-const FIRST_BLOCK: usize = 21 << 20;
+/// Half of what the compiler thread of the smallest compilation with the browser externs allocates.
+/// In the first 32 MiB of mimalloc's arena, which the allocator fills before it goes on, the rest is
+/// left to the threads that run meanwhile: the externs' JSDoc alone takes about 5 MiB there. What
+/// does not fit goes behind the blocks, and the allocator then prefers that place, so that a larger
+/// block raises the peak memory.
+const FIRST_BLOCK: usize = 16 << 20;
 /// Most of what type checking a small program allocates beyond the first 32 MiB.
 const TYPED_BLOCK: usize = 20 << 20;
 /// Memory is only prepared for programs of fewer bytes, whose inputs are parsed on the compiler
