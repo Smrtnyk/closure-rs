@@ -215,7 +215,11 @@ impl PeepholeTranspilationsPass {
                     }
                 }
                 "Es6NormalizeShorthandProperties" => {
-                    if script_features.contains(Feature::SHORTHAND_OBJECT_PROPERTIES)
+                    // The feature stands for object literals only, but the keys of patterns are
+                    // marked as shorthand as well (seen in a tree that --print_tree prints after
+                    // an error of this pass).
+                    if (script_features.contains(Feature::SHORTHAND_OBJECT_PROPERTIES)
+                        || script_features.contains(Feature::OBJECT_DESTRUCTURING))
                         && compiler.has_seen_token(Token::STRING_KEY)
                     {
                         mask |= TokenMask::STRING_KEY;

@@ -1,0 +1,13 @@
+{
+ "argv": [
+  "-O",
+  "ADVANCED",
+  "--checks_only",
+  "--print_tree_json",
+  "--js",
+  "a.js"
+ ],
+ "origin": "as print-tree-checks-only-advanced, as JSON",
+ "exit_code": 0,
+ "outputs": []
+}

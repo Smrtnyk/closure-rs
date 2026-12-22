@@ -78,12 +78,12 @@
 // Ported from Closure Compiler (https://github.com/google/closure-compiler), commit 9e36fe5:
 //   src/com/google/javascript/rhino/Node.java, src/com/google/javascript/rhino/jstype/JSType.java.
 
-//! Rust-only: `Node#toString` / `Node#toStringTree` of nodes that carry JSTypes, in the
-//! compiler's own arena. In Java a JSType prints itself (`JSType#toString`); a Rust `TypeId` is a
-//! handle into the compiler's `JSTypeRegistry`, which rhino cannot reach, so these helpers hand
-//! rhino's registry-aware printers the compiler's registry. Nodes without JSTypes print exactly as
-//! with the plain rhino methods; colors print as before. (crates/testing's `node_printing` covers
-//! nodes of other arenas.)
+//! Rust-only: `Node#toString` / `Node#toStringTree` / `Node#appendJsonTree` of nodes that carry
+//! JSTypes, in the compiler's own arena. In Java a JSType prints itself (`JSType#toString`); a Rust
+//! `TypeId` is a handle into the compiler's `JSTypeRegistry`, which rhino cannot reach, so these
+//! helpers hand rhino's registry-aware printers the compiler's registry. Nodes without JSTypes
+//! print exactly as with the plain rhino methods; colors print as before. (crates/testing's
+//! `node_printing` covers nodes of other arenas.)
 
 use crate::compiler::Compiler;
 use closure_jstype::prelude::JSType;
@@ -147,5 +147,17 @@ pub fn to_string_tree(compiler: &mut Compiler, n: NodeId) -> String {
     with_type_printer(compiler, |ast, type_printer| match type_printer {
         Some(type_printer) => n.to_string_tree_with_types(ast, type_printer),
         None => n.to_string_tree(ast),
+    })
+}
+
+// port: Node#appendJsonTree
+/// `n.appendJsonTree(..)` with JSTypes printed through `compiler`'s registry.
+pub fn to_json_tree(compiler: &mut Compiler, n: NodeId) -> String {
+    with_type_printer(compiler, |ast, type_printer| {
+        let text = match type_printer {
+            Some(type_printer) => n.to_json_tree_with_types_utf16(ast, type_printer),
+            None => n.to_json_tree_utf16(ast),
+        };
+        closure_rhino::java_lang::charset::utf8_encoded_text(text.as_units())
     })
 }

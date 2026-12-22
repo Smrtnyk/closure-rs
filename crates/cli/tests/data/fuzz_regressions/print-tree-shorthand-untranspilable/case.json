@@ -1,0 +1,13 @@
+{
+ "argv": [
+  "-O",
+  "SIMPLE",
+  "--language_out=ECMASCRIPT5",
+  "--print_tree",
+  "--js",
+  "c.js"
+ ],
+ "origin": "the keys of an object pattern lose their shorthand mark also where the script stops at a feature that cannot be transpiled",
+ "exit_code": 0,
+ "outputs": []
+}

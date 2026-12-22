@@ -4562,10 +4562,10 @@ impl CommandLineRunner {
                 ));
                 return Ok(1);
             }
-            let mut text = String::new();
+            // With type checking and no optimizations the nodes still carry JSTypes, which only the
+            // compiler's registry can print.
             let root = compiler.get_js_root().unwrap();
-            root.append_string_tree(compiler, &mut text)
-                .map_err(RunnerException::from)?;
+            let mut text = closure_jscomp::node_printing::to_string_tree(compiler, root);
             text.push('\n');
             let mut out = self.base.create_default_output().map_err(|e| {
                 RunnerException::from(e)
@@ -4586,10 +4586,8 @@ impl CommandLineRunner {
                 ));
                 return Ok(1);
             }
-            let mut text = String::new();
             let root = compiler.get_js_root().unwrap();
-            root.append_json_tree(compiler, &mut text)
-                .map_err(RunnerException::from)?;
+            let text = closure_jscomp::node_printing::to_json_tree(compiler, root);
             let mut out = self
                 .base
                 .create_default_output()
