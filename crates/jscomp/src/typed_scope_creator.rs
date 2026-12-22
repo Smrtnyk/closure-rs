@@ -84,6 +84,7 @@ use closure_rhino::{
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(crate) mod extern_inference;
 mod typed_externs;
 pub(crate) use typed_externs::{Control as TypedExternsControl, close_type_resolver};
 

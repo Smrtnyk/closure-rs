@@ -189,7 +189,7 @@ impl Writer {
     }
 
     /// Leaves out the `count` types from `start`.
-    pub(super) fn set_type_norm(&mut self, start: u32, count: u32) {
+    pub fn set_type_norm(&mut self, start: u32, count: u32) {
         self.left_out_types = (start, count);
     }
 
@@ -204,7 +204,7 @@ impl Writer {
     }
 
     /// Whether something left out was referred to.
-    pub(super) fn bad_reference(&self) -> bool {
+    pub fn bad_reference(&self) -> bool {
         self.bad_reference
     }
 
@@ -584,7 +584,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Moves the types from `start` up by `count`.
-    pub(super) fn set_type_shift(&mut self, start: u32, count: u32) {
+    pub fn set_type_shift(&mut self, start: u32, count: u32) {
         self.type_shift = (start, count);
     }
 
@@ -2516,6 +2516,7 @@ impl JSTypeRegistry {
             noted_types: _,
             noted_properties: _,
             extern_changes: _,
+            extern_ids: _,
             #[cfg(debug_assertions)]
                 structural_comparisons: _,
             i_object_index_template_key,
@@ -4153,6 +4154,7 @@ impl JSTypeRegistry {
             noted_types: _,
             noted_properties: _,
             extern_changes: _,
+            extern_ids: _,
             #[cfg(debug_assertions)]
                 structural_comparisons: _,
             i_object_index_template_key,

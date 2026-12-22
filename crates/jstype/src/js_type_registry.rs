@@ -91,6 +91,7 @@ pub const OBJECT_ELEMENT_TEMPLATE: &str = "IOBJECT_VALUE";
 /// Rust-only: the `Set<String> forwardDeclaredTypes` Java's registry shares with its creator; the
 /// registry only asks `contains`.
 pub mod extern_changes;
+pub mod extern_inference;
 pub mod resolution;
 pub mod snapshot;
 
@@ -183,6 +184,9 @@ pub struct JSTypeRegistry {
     noted_types: u32,
     noted_properties: u32,
     extern_changes: Option<Box<extern_changes::ExternChanges>>,
+    /// Rust-only (performance divergence): the ids of the bundled externs' types while they are the
+    /// recorded ones (see `extern_inference`).
+    extern_ids: Option<Box<extern_inference::ExternIds>>,
     /// Rust-only: for a test, the types compared with structural interfaces.
     #[cfg(debug_assertions)]
     structural_comparisons: Option<IndexSet<(TypeId, TypeId)>>,
@@ -1230,6 +1234,7 @@ impl JSTypeRegistry {
             noted_types: 0,
             noted_properties: 0,
             extern_changes: None,
+            extern_ids: None,
             #[cfg(debug_assertions)]
             structural_comparisons: None,
             i_object_index_template_key: None,

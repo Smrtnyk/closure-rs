@@ -56,7 +56,7 @@ fn advanced_compile_restores_the_typed_externs() {
     let outcome = std::fs::read_to_string(&log).unwrap_or_default();
     assert_eq!(
         outcome.lines().collect::<Vec<_>>(),
-        ["restored", "resolution applied"],
+        ["restored", "resolution applied", "inference applied"],
         "the typed externs data did not apply to an ADVANCED compile of the CLI; if it is stale, \
          make it again with CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp \
          --lib typed_externs_data_is_current"
@@ -134,7 +134,10 @@ console.log(a, b, c, d, e, f, g, h, i, j, k);
             .current_dir(&dir)
             .stdin(Stdio::null());
         match mode {
-            Some(mode) => command.env("CLOSURE_RS_COW_FLOW_SCOPE", mode),
+            // The statements of the bundled externs too.
+            Some(mode) => command
+                .env("CLOSURE_RS_COW_FLOW_SCOPE", mode)
+                .env("CLOSURE_RS_EXTERN_INFERENCE", "off"),
             None => command.env_remove("CLOSURE_RS_COW_FLOW_SCOPE"),
         };
         let output = command.output().unwrap();

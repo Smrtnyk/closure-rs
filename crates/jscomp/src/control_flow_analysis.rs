@@ -257,8 +257,10 @@ impl ControlFlowAnalysis {
     pub(crate) fn global_inference_cfg(
         compiler: &mut AbstractCompiler,
         root: NodeId,
+        restored: &[NodeId],
     ) -> (ControlFlowGraph<NodeId>, Box<LinearScripts>) {
         let mut scripts = IndexMap::default();
+        let mut restored = restored.iter().peekable();
         'prefix: for section in root.children(compiler) {
             if !section.is_root(compiler) {
                 break;
@@ -266,6 +268,10 @@ impl ControlFlowAnalysis {
             for script in section.children(compiler) {
                 if !script.is_script(compiler) {
                     break 'prefix;
+                }
+                if restored.next_if_eq(&&script).is_some() {
+                    scripts.insert(script, Vec::new());
+                    continue;
                 }
                 let mut statements = Vec::new();
                 if let Some((facts, suffix)) = compiler
@@ -347,6 +353,11 @@ impl ControlFlowAnalysis {
                 }
             }
         }
+
+        check_state!(
+            restored.next().is_none(),
+            "the restored externs do not come first"
+        );
 
         let mut cfa = Self::new(
             &compiler.ast,
@@ -1387,7 +1398,8 @@ mod linear_function_tests {
             "y = 'later';".into(),
         ]);
         let root = IR::root(&mut compiler, &[externs, sources]);
-        let (compact, scripts) = ControlFlowAnalysis::global_inference_cfg(&mut compiler, root);
+        let (compact, scripts) =
+            ControlFlowAnalysis::global_inference_cfg(&mut compiler, root, &[]);
         let first_source = sources.get_first_child(&compiler).unwrap();
         assert_eq!(
             scripts.keys().copied().collect::<Vec<_>>(),

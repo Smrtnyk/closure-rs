@@ -60,18 +60,18 @@ pub(crate) struct ExternChanges {
     types: IndexMap<TypeId, Before>,
     properties: IndexMap<PropertyId, PropertyData>,
     /// The types that got properties and did not change otherwise.
-    extended: IndexSet<TypeId>,
+    pub(super) extended: IndexSet<TypeId>,
     /// What else changed first.
-    other: Option<String>,
+    pub(super) other: Option<String>,
 }
 
 #[derive(Debug)]
-struct Before {
+pub(super) struct Before {
     /// The type without its properties; None when it cannot be written.
-    data: Option<Vec<u8>>,
+    pub(super) data: Option<Vec<u8>>,
     /// Keeps the objects that `data` has the addresses of.
     _objects: IdentityEnv,
-    properties: Option<PropertyMap>,
+    pub(super) properties: Option<PropertyMap>,
 }
 
 /// The types of the bundled externs after everything that may change them before `TypeCheck`.
@@ -317,7 +317,7 @@ impl JSTypeRegistry {
         }
     }
 
-    fn extern_type_now(&mut self, t: TypeId) -> Before {
+    pub(super) fn extern_type_now(&mut self, t: TypeId) -> Before {
         let d = &mut self.types[t.0 as usize];
         let properties = crate::js_type::prototype_data_of_mut(&mut d.kind)
             .map(|d| std::mem::take(&mut d.properties));
@@ -348,7 +348,7 @@ impl JSTypeRegistry {
     }
 
     /// Moves the kept types to `extended` or notes that something else changed.
-    fn settle_extern_changes(&mut self) -> bool {
+    pub(super) fn settle_extern_changes(&mut self) -> bool {
         let Some(changes) = &mut self.extern_changes else {
             return false;
         };
@@ -392,7 +392,7 @@ impl JSTypeRegistry {
 }
 
 /// Whether `now` has more properties than `before`; None when it differs otherwise.
-fn added_properties(before: &PropertyMap, now: &PropertyMap) -> Option<bool> {
+pub(super) fn added_properties(before: &PropertyMap, now: &PropertyMap) -> Option<bool> {
     if before.parent_source != now.parent_source {
         return None;
     }
@@ -414,7 +414,7 @@ fn added_properties(before: &PropertyMap, now: &PropertyMap) -> Option<bool> {
     kept.then(|| new > old || now.properties.len() > before.properties.len())
 }
 
-fn same_property(a: &PropertyData, b: &PropertyData) -> bool {
+pub(super) fn same_property(a: &PropertyData, b: &PropertyData) -> bool {
     let same_name = match (&a.name, &b.name) {
         (PropertyKey::String(a), PropertyKey::String(b)) => a == b,
         (PropertyKey::Symbol(a), PropertyKey::Symbol(b)) => a == b,

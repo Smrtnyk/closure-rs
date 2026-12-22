@@ -47,12 +47,16 @@
 //! `CLOSURE_RS_EXTERN_RESOLUTION=off` always resolves them; `=verify` resolves them and compares
 //! what changed with the data. The log has a second line for this step.
 //!
+//! The last section holds what the type inference of the bundled externs changes
+//! (`extern_inference`); the log has a third line for it.
+//!
 //! After a change to the type system, to typed scope creation or to the bundled externs, run
 //! `CLOSURE_RS_REGENERATE_TYPED_EXTERNS=1 cargo test -p closure-jscomp
 //! typed_externs_data_is_current`; that test, and `typed_externs_verify_on_bundled_externs`, fail
 //! while the data is stale. Data made from other extern snapshots is never used (the build
 //! script's fingerprint of the snapshots).
 
+use super::extern_inference::Segment;
 use super::{AbstractScopeBuilder, DeferredAction, ScopeBuilderKind, Stage, TypedScopeCreator};
 use crate::abstract_compiler::AbstractCompiler;
 use crate::abstract_scope::{AbstractScopeData, ImplicitVar};
@@ -94,7 +98,7 @@ use std::{
 /// The prepared data (`generate` writes it; a test checks that it is current).
 static DATA: &[u8] = include_bytes!("typed_externs.bin");
 
-const MAGIC: &[u8; 8] = b"CRSTXT03";
+const MAGIC: &[u8; 8] = b"CRSTXT04";
 
 include!(concat!(env!("OUT_DIR"), "/bundled_externs_fingerprint.rs"));
 
@@ -123,8 +127,17 @@ pub(crate) struct Control {
     /// How the restored types were resolved: "applied", "verified", "captured", or why the data
     /// did not apply.
     pub(crate) resolution: Option<String>,
+    /// Overrides `CLOSURE_RS_EXTERN_INFERENCE` (see `extern_inference`).
+    pub(crate) inference_mode: Option<Mode>,
+    /// The outcome of the type inference of the bundled externs: "applied", "verified",
+    /// "captured", or why the data did not apply.
+    pub(crate) inference: Option<String>,
+    /// From the restore to that inference.
+    pub(super) segment: Option<Box<Segment>>,
     /// Tests: Some(None) to keep the registry's state after the types are resolved.
     pub(crate) resolved_state: Option<Option<Vec<String>>>,
+    /// Tests: Some(None) to keep the state after the type inference of the global scope.
+    pub(crate) inferred_state: Option<Option<Vec<String>>>,
     /// The outcome of the last segment: "restored", "verified", "captured", or why the data did
     /// not apply.
     pub(crate) outcome: Option<String>,
@@ -166,7 +179,7 @@ fn resolution_mode(compiler: &AbstractCompiler) -> Mode {
     )
 }
 
-fn log_outcome(outcome: &str) {
+pub(super) fn log_outcome(outcome: &str) {
     if let Some(path) = std::env::var_os("CLOSURE_RS_TYPED_EXTERNS_LOG") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -188,7 +201,7 @@ fn note_outcome(compiler: &mut AbstractCompiler, outcome: String) {
 // The data file.
 
 /// The parsed data: the sections of `typed_externs.bin`.
-struct Data {
+pub(super) struct Data {
     layout: &'static [u8],
     pre: &'static [u8],
     post: &'static [u8],
@@ -196,6 +209,7 @@ struct Data {
     queried: &'static [u8],
     shared: &'static [u8],
     resolution: &'static [u8],
+    pub(super) inference: &'static [u8],
     recorded_layout: OnceLock<RecordedLayout>,
 }
 
@@ -210,7 +224,7 @@ struct RecordedLayout {
 }
 
 impl Data {
-    fn get() -> Option<&'static Data> {
+    pub(super) fn get() -> Option<&'static Data> {
         static PARSED: OnceLock<Option<Data>> = OnceLock::new();
         PARSED.get_or_init(|| Self::parse(DATA)).as_ref()
     }
@@ -225,7 +239,7 @@ impl Data {
         }
         let mut rest = &bytes[16..];
         let mut sections = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..8 {
             if rest.len() < 4 {
                 return None;
             }
@@ -244,6 +258,7 @@ impl Data {
             queried: sections[4],
             shared: sections[5],
             resolution: sections[6],
+            inference: sections[7],
             recorded_layout: OnceLock::new(),
         })
     }
@@ -274,7 +289,8 @@ impl Data {
         })
     }
 
-    /// The data without the resolution section, which `add_resolution` appends.
+    /// The data without the last two sections, which `add_section` appends: what the resolution of
+    /// the types and what the type inference of the bundled externs change.
     fn assemble(
         layout: &[u8],
         pre: &[u8],
@@ -293,9 +309,9 @@ impl Data {
         out
     }
 
-    fn add_resolution(data: &mut Vec<u8>, resolution: &[u8]) {
-        data.extend_from_slice(&(resolution.len() as u32).to_le_bytes());
-        data.extend_from_slice(resolution);
+    pub(super) fn add_section(data: &mut Vec<u8>, section: &[u8]) {
+        data.extend_from_slice(&(section.len() as u32).to_le_bytes());
+        data.extend_from_slice(section);
     }
 }
 
@@ -309,8 +325,9 @@ const FIRST_RANGE: usize = ANCHORS;
 
 /// Where the bundled externs are in this compile's arena: the segments node references are
 /// relocated by, and the digests of the node state the segment reads.
-struct Layout {
-    scripts: Vec<NodeId>,
+#[derive(Debug)]
+pub(super) struct Layout {
+    pub(super) scripts: Vec<NodeId>,
     names: Vec<String>,
     /// The start and length of every segment: the anchors (length 0 when absent), the script
     /// ranges, the block, the made nodes.
@@ -549,11 +566,11 @@ impl Layout {
         self.suffix_digest = digest.0;
     }
 
-    fn ranges(&self) -> &[(u32, u32)] {
+    pub(super) fn ranges(&self) -> &[(u32, u32)] {
         &self.segments[FIRST_RANGE..FIRST_RANGE + self.scripts.len()]
     }
 
-    fn block(&self) -> (u32, u32) {
+    pub(super) fn block(&self) -> (u32, u32) {
         self.segments[FIRST_RANGE + self.scripts.len()]
     }
 
@@ -577,11 +594,11 @@ impl Layout {
     }
 
     /// The segment and offset of `n`, if it is in one.
-    fn node_ref(&self, n: NodeId) -> Option<(usize, u32)> {
+    pub(super) fn node_ref(&self, n: NodeId) -> Option<(usize, u32)> {
         find_segment(&self.segments, &self.by_start, n)
     }
 
-    fn node_at(&self, segment: usize, offset: u32) -> NodeId {
+    pub(super) fn node_at(&self, segment: usize, offset: u32) -> NodeId {
         NodeId::from_arena_index((self.segments[segment].0 + offset) as usize)
     }
 
@@ -1797,6 +1814,19 @@ fn watch_resolution(
         .resolution_watch_start(synthetic.entries.properties());
 }
 
+/// Keeps what `extern_inference` needs to know of the bundled externs.
+fn keep_segment(compiler: &mut AbstractCompiler, layout: Layout, synthetic: &Synthetic) {
+    let arena = compiler.typed_scope_arena_mut();
+    let vars = arena.vars.len();
+    arena.watch.set_externs(vars);
+    compiler.typed_externs.segment = Some(Box::new(Segment {
+        layout,
+        global: synthetic.global,
+        synthetic: (synthetic.var_start as usize, synthetic.vars.len()),
+        vars,
+    }));
+}
+
 /// `closer.close()` at the end of `TypeInferencePass`'s scope creation, taking what the bundled
 /// externs' types resolve to from the data when it applies (see the module comment).
 pub(crate) fn close_type_resolver(
@@ -1853,7 +1883,7 @@ pub(crate) fn close_type_resolver(
             "typed externs capture: resolution reports an error"
         );
         if let Some(Some(data)) = &mut compiler.typed_externs.capture {
-            Data::add_resolution(data, &changes);
+            Data::add_section(data, &changes);
         }
     }
     if let Some(outcome) = outcome {
@@ -1894,7 +1924,7 @@ struct Watch {
 /// The names the segment adds as index keys, global vars or global this properties, which a
 /// synthetic extern must not share unless the data's synthetic externs share it too (see
 /// `Data::shared`): their place depends on which came first.
-fn name_hash(name: &JsString) -> u32 {
+pub(super) fn name_hash(name: &JsString) -> u32 {
     let mut digest = Digest::default();
     digest.feed_units(name.as_units());
     digest.0 as u32
@@ -2053,7 +2083,8 @@ fn start(
             }
             note_outcome(compiler, "restored".into());
             watch_resolution(builder, compiler, &synthetic);
-            let scripts = layout.scripts;
+            let scripts = layout.scripts.clone();
+            keep_segment(compiler, layout, &synthetic);
             builder.typed_externs.stage = if scripts.len() == 1 {
                 SegmentStage::Done
             } else {
@@ -2958,6 +2989,7 @@ fn after_visit_watching(
         compiler.typed_externs.capture = Some(Some(data));
         note_outcome(compiler, "captured".into());
         watch_resolution(builder, compiler, &synthetic);
+        keep_segment(compiler, layout, &synthetic);
     } else {
         let data = Data::get().expect("verified data");
         if post != data.post {
@@ -2984,6 +3016,7 @@ fn after_visit_watching(
         if !compiler.typed_externs.force_verify {
             note_outcome(compiler, "verified".into());
             watch_resolution(builder, compiler, &synthetic);
+            keep_segment(compiler, layout, &synthetic);
         } else if compiler
             .typed_externs
             .outcome
@@ -3610,6 +3643,162 @@ mod tests {
         ] {
             let (_, outcome, _) = resolved(source, Mode::Verify);
             assert_eq!(outcome.as_deref(), Some("verified"), "{source}");
+        }
+    }
+
+    /// Compiles with the inference of the bundled externs in `mode`: also its outcome and the
+    /// state it leaves.
+    fn inferred(
+        user_externs: &str,
+        source: &str,
+        mode: Mode,
+    ) -> (Output, Option<String>, Vec<String>) {
+        let mut all_externs = externs();
+        if !user_externs.is_empty() {
+            let file = SourceFile::from_code("lane_externs.js", user_externs);
+            all_externs.push(Arc::new(file));
+        }
+        let (output, outcome, mut compiler) = run(all_externs, source, options(), |control| {
+            control.mode = Some(Mode::Restore);
+            control.resolution_mode = Some(Mode::Restore);
+            control.inference_mode = Some(mode);
+            control.inferred_state = Some(None);
+        });
+        assert_eq!(outcome.as_deref(), Some("restored"), "{source}: {output:?}");
+        let control = std::mem::take(&mut compiler.typed_externs);
+        (
+            output,
+            control.inference,
+            control.inferred_state.unwrap().unwrap(),
+        )
+    }
+
+    /// Taking the inference of the bundled externs from the data leaves the state (types, node
+    /// types, vars) of the ordinary inference, whether the data applies or not.
+    #[test]
+    fn typed_externs_inference_leaves_the_ordinary_state() {
+        for (user_externs, source, expected) in [
+            ("", PROGRAM, "applied"),
+            // Reads what the externs' statements give: `window` properties and inferred vars.
+            (
+                "",
+                "var lane = window.Element; new window.Event('x'); window.URL.lane = lane;
+                 window.laneX = window.onload; alert(window.opener, window['Map'], self.Intl);
+                 for (var k in window) { lane = window.HTMLElement; } alert(lane, k, navigator);",
+                "applied",
+            ),
+            (
+                "/** @type {number} */ var laneNumber; /** @type {number} */ window.laneOther;",
+                "alert(laneNumber + window.laneNumber + window.laneOther);",
+                "applied",
+            ),
+            // The assignments come after the externs.
+            (
+                "",
+                "/** @suppress {duplicate} @type {number} */ window.Element = 1; alert(Element);",
+                "applied",
+            ),
+            ("", "window.addEventListener = 1;", "applied"),
+            // A var of a qualified name gives the type of `document` no property.
+            (
+                "",
+                "/** @type {number} */ document.tagName = 1; alert(document.tagName);",
+                "applied",
+            ),
+            // The global `this` is not `window`.
+            (
+                "",
+                "/** @suppress {duplicate} */ this.Element = 3; alert(window.Element, this.Element);",
+                "applied",
+            ),
+            (
+                "",
+                "var e = 1, addEventListener2 = e; alert(window.e, this.e);",
+                "applied",
+            ),
+            (
+                "",
+                "/** @type {number} */ window.location.assign2 = 1;",
+                "applied",
+            ),
+            // An instance of a class.
+            (
+                "",
+                "/** @type {number} */ document.laneProbe = 1; alert(document.laneProbe);",
+                "",
+            ),
+            // The types are not the recorded ones.
+            (
+                "",
+                "/** @type {number} */ Element.prototype.laneProbe;",
+                "not applicable: the types did not resolve",
+            ),
+            (
+                "",
+                "/** @type {number} */ EventTarget.prototype.laneProbe = 1; window.laneProbe;",
+                "not applicable: the types did not resolve",
+            ),
+            // Vars.
+            (
+                "",
+                "/** @suppress {duplicate} */ var name = 1; alert(name);",
+                "",
+            ),
+            (
+                "",
+                "/** @suppress {duplicate} @type {number} */ var navigator = 1; alert(navigator);",
+                "applied",
+            ),
+            (
+                "",
+                "Symbol.prototype = Object.create(Function.prototype);",
+                "not applicable: the program declares an extern var",
+            ),
+            // The externs look the name up, and only the program declares it.
+            (
+                "",
+                "/** @const */ HTMLElement.prototype.title;",
+                "not applicable: the program declares a name the externs look up",
+            ),
+            (
+                "/** @const */ window.Element.prototype.id;",
+                "alert(window.Element.prototype.id);",
+                "applied",
+            ),
+            (
+                "/** @type {number} */ document.querySelector;",
+                "alert(document.querySelector);",
+                "not applicable: ",
+            ),
+            (
+                "/** @type {number} */ Element.prototype.onlane;",
+                "/** @type {string} */ window.location.lane = ''; alert(window.location.lane);",
+                "not applicable: ",
+            ),
+        ] {
+            let (output, outcome, state) = inferred(user_externs, source, Mode::Restore);
+            let outcome = outcome.unwrap_or_default();
+            let what = format!("{user_externs} {source}: {outcome}");
+            assert!(outcome.starts_with(expected), "{what}");
+            let (ordinary, none, ordinary_state) = inferred(user_externs, source, Mode::Off);
+            assert_eq!(none, None);
+            assert_eq!(output, ordinary, "{what}");
+            assert_eq!(state.len(), ordinary_state.len(), "{what}");
+            let differences: Vec<_> = state
+                .iter()
+                .zip(&ordinary_state)
+                .filter(|(a, b)| a != b)
+                .collect();
+            assert!(
+                differences.is_empty(),
+                "{what}: {} differences, such as {:#?}",
+                differences.len(),
+                &differences[..differences.len().min(5)]
+            );
+            if outcome == "applied" {
+                let (_, outcome, _) = inferred(user_externs, source, Mode::Verify);
+                assert_eq!(outcome.as_deref(), Some("verified"), "{what}");
+            }
         }
     }
 

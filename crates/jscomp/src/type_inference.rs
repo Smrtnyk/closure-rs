@@ -387,6 +387,9 @@ pub struct TypeInference<'a> {
     state: DataFlowAnalysisState<NodeId>,
     transfer: InferenceTransfer<'a>,
     pub(crate) linear_scripts: Option<Box<crate::control_flow_analysis::LinearScripts>>,
+    /// Rust-only (performance divergence): the bundled externs, when their inference comes from
+    /// prepared data or is compared with it.
+    pub(crate) externs: Option<crate::typed_scope_creator::extern_inference::ExternInference>,
 }
 
 type EnsuredInterfacePropsCache =
@@ -525,6 +528,7 @@ impl<'a> TypeInference<'a> {
         Self {
             state: DataFlowAnalysisState::new(cfg, true, true),
             linear_scripts: None,
+            externs: None,
             transfer: InferenceTransfer::new(
                 compiler,
                 reverse_interpreter,
@@ -3263,6 +3267,9 @@ impl DataFlowAnalysis<NodeId, FS> for TypeInference<'_> {
                 .and_then(|scripts| scripts.get(&node))
             && !same_scope(&output, &self.transfer.bottom_scope)
         {
+            if let Some(externs) = &self.externs {
+                output = externs.enter_script(compiler, node, output);
+            }
             // Rust-only (performance divergence): these unconditional statements all have
             // the script's global declaration scope. Its unbound vars were inferred on entry.
             if self.transfer.container_scope_is_global
@@ -3276,6 +3283,9 @@ impl DataFlowAnalysis<NodeId, FS> for TypeInference<'_> {
                 for &statement in statements {
                     output = self.transfer.traverse(compiler, statement, output);
                 }
+            }
+            if let Some(externs) = &mut self.externs {
+                externs.leave_script(compiler, node, &output);
             }
         }
         output

@@ -35,6 +35,7 @@
 
 use super::{
     JSTypeRegistry,
+    extern_inference::ExternIds,
     snapshot::{BlindEnv, NoEnv, Reader, Writer, read_type, write_template_map, write_type},
 };
 use crate::{
@@ -109,9 +110,9 @@ pub type GlobalSlot<'f> = &'f dyn Fn(&JSTypeRegistry, &JsString) -> SlotState;
 
 /// The fields of a type that resolving it, or a type referring to it, may change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Fields {
+pub(super) struct Fields {
     resolve_result: Option<TypeId>,
-    unknown: bool,
+    pub(super) unknown: bool,
     ids: [Option<TypeId>; 3],
     lists: [Vec<TypeId>; 2],
     flags: u8,
@@ -160,7 +161,7 @@ fn function_data_opt(d: &JSTypeData) -> Option<&FunctionTypeData> {
 }
 
 impl Fields {
-    fn of(d: &JSTypeData) -> Self {
+    pub(super) fn of(d: &JSTypeData) -> Self {
         let mut f = Self {
             resolve_result: d.resolve_result,
             unknown: object_data_opt(d).is_some_and(|o| o.unknown),
@@ -367,7 +368,7 @@ fn add_replacer_flags(d: &mut JSTypeData, flags: u8) {
 }
 
 /// Clears the memo of `isUnknownType` as finding the type known does.
-fn set_known(d: &mut JSTypeData) {
+pub(super) fn set_known(d: &mut JSTypeData) {
     crate::js_type::object_data_of_mut(&mut d.kind).unknown = false;
     d.unknown_state = crate::js_type::UNKNOWN_FALSE;
 }
@@ -483,6 +484,7 @@ impl JSTypeRegistry {
             synthetic,
             ..ExternWatch::default()
         };
+        self.extern_ids = None;
         self.extern_changes_start();
     }
 
@@ -1008,6 +1010,14 @@ impl JSTypeRegistry {
         if w.bad_reference() {
             return Err("resolution refers to the program".into());
         }
+        self.extern_ids = resolved_early.is_some().then(|| {
+            Box::new(ExternIds {
+                types: watch.types,
+                properties: watch.properties,
+                resolved_types: total as u32..self.types.len() as u32,
+                resolved_properties: property_total as u32..self.properties.len() as u32,
+            })
+        });
         let names = [
             &self.properties_of_supertypes_in_unions,
             &self.dropped_properties_of_unions,
@@ -1225,10 +1235,15 @@ impl JSTypeRegistry {
         self.bump_prototype_mutation_epoch();
         self.bump_property_mutation_epoch();
         self.resolver.resolution_queue.drain(..watch.queue);
-        self.extern_changes_after_resolution(
-            types..self.types.len() as u32,
-            properties_made..self.properties.len() as u32,
-        );
+        let resolved_types = types..self.types.len() as u32;
+        let resolved_properties = properties_made..self.properties.len() as u32;
+        self.extern_changes_after_resolution(resolved_types.clone(), resolved_properties.clone());
+        self.extern_ids = Some(Box::new(ExternIds {
+            types: externs,
+            properties: watch.properties,
+            resolved_types,
+            resolved_properties,
+        }));
     }
 
     /// Resolves the watched types and compares what that changes with `data`.

@@ -42,7 +42,10 @@ use crate::{
     source_file::declarations,
     type_inference::{AcyclicInferenceMode, TypeInference, acyclic_inference_mode},
     typed_scope::TypedScope,
-    typed_scope_creator::TypedScopeCreator,
+    typed_scope_creator::{
+        TypedScopeCreator,
+        extern_inference::{self, ExternInference},
+    },
 };
 use closure_jstype::{
     JSTypeNative, TypeId, js_type_registry::resolution::EXTERN_SCOPES, prelude::JSType,
@@ -489,9 +492,16 @@ impl TypeInferencePass {
                 }
             }
         }
+        let mut externs = None;
         let (cfg, linear_scripts) =
             if self.use_linear_flow && n.is_root(compiler) && n.get_parent(compiler).is_none() {
-                let (cfg, scripts) = ControlFlowAnalysis::global_inference_cfg(compiler, n);
+                // Rust-only (performance divergence): see `extern_inference`.
+                externs = extern_inference::begin(compiler, scope);
+                let restored = externs
+                    .as_ref()
+                    .map_or(&[][..], ExternInference::restored_scripts);
+                let (cfg, scripts) =
+                    ControlFlowAnalysis::global_inference_cfg(compiler, n, restored);
                 (cfg, Some(scripts))
             } else {
                 (Self::compute_cfg(compiler, n), None)
@@ -505,7 +515,11 @@ impl TypeInferencePass {
             &self.assertion_function_lookup,
         );
         type_inference.linear_scripts = linear_scripts;
+        type_inference.externs = externs;
         type_inference.analyze_indexed(compiler);
+        if n.get_parent(compiler).is_none() && compiler.typed_externs.inferred_state.is_some() {
+            extern_inference::keep_test_state(compiler, n);
+        }
 
         if let Some(step_count_histogram) = &self.step_count_histogram {
             let cfg = type_inference.get_cfg();
