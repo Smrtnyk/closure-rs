@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_off=undefinedVars"
+ ],
+ "origin": "two functions assign two properties, each with the only read of the other one after a dead branch is removed; RemoveUnusedCode must run again and remove both assignments (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

@@ -246,14 +246,6 @@ impl PinnedIdSet {
         self.set.clear();
     }
 
-    fn contains(&self, id: u32) -> bool {
-        if self.set.is_empty() {
-            self.vec.contains(&id)
-        } else {
-            self.set.contains_key(&id)
-        }
-    }
-
     #[inline]
     fn has_any_direct(&self) -> bool {
         self.direct_bits != 0 || !self.direct_extra.is_empty()
@@ -339,7 +331,6 @@ struct SharedCtx<'a> {
     polyfill_key_mask: u64,
     iterator_polyfill_bits: u128,
     polyfill_summary_refs: bool,
-    prop_universe: &'a IndexSet<JsString>,
     prop_lookup: &'a LookupMap<JsString, u32>,
     summaries: &'a LookupMap<NodeId, SummarySlot>,
     flags: u16,
@@ -373,7 +364,6 @@ struct PrecomputedLeaf {
     /// the enclosing [`PrecomputedBatch::new_props`] table (`id | NEW_PROP_BIT`).
     pinned_props: Box<[u32]>,
     required_pinned_props: Box<[u32]>,
-    pinned_required_props: Box<[u32]>,
 }
 
 struct PrecomputedBatch {
@@ -609,7 +599,6 @@ fn commit_precomputed_batches(
         for leaf in batch.leaves {
             let pinned_props = resolve_prop_ids(leaf.pinned_props, &remapped);
             let required_pinned_props = resolve_prop_ids(leaf.required_pinned_props, &remapped);
-            let pinned_required_props = resolve_prop_ids(leaf.pinned_required_props, &remapped);
             let has_req_non_removable_outer = leaf
                 .outer_vars
                 .iter()
@@ -637,7 +626,6 @@ fn commit_precomputed_batches(
                 outer_vars: leaf.outer_vars,
                 pinned_props,
                 required_pinned_props,
-                pinned_required_props,
                 staged: None,
             });
             compiler
@@ -1029,7 +1017,6 @@ impl RemoveUnusedCode {
                             0
                         },
                         polyfill_summary_refs: self.use_polyfill_summary_refs(),
-                        prop_universe: &compiler.remove_unused_code_cache.prop_universe,
                         prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
                         summaries: &compiler.remove_unused_code_cache.summaries,
                         flags,
@@ -1143,7 +1130,6 @@ impl RemoveUnusedCode {
                             0
                         },
                         polyfill_summary_refs: self.use_polyfill_summary_refs(),
-                        prop_universe: &compiler.remove_unused_code_cache.prop_universe,
                         prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
                         summaries: &compiler.remove_unused_code_cache.summaries,
                         flags,
@@ -1301,7 +1287,6 @@ impl RemoveUnusedCode {
                 0
             },
             polyfill_summary_refs: self.use_polyfill_summary_refs(),
-            prop_universe: &compiler.remove_unused_code_cache.prop_universe,
             prop_lookup: &compiler.remove_unused_code_cache.prop_lookup,
             summaries: &compiler.remove_unused_code_cache.summaries,
             flags,
@@ -1318,7 +1303,6 @@ impl RemoveUnusedCode {
         let saw_nested_polyfill = AtomicBool::new(false);
         let any_mismatch = AtomicBool::new(false);
         let covered = &clean.covered;
-        let clean_pinned = &clean.pinned;
         let empty_local: Vec<PrecomputedLeaf> = Vec::new();
         let empty_map: LookupMap<NodeId, usize> = LookupMap::default();
 
@@ -1369,9 +1353,7 @@ impl RemoveUnusedCode {
                     out.push((idx, CleanVerifyOutcome::Fallback(function)));
                     return;
                 };
-                if new_props.is_empty()
-                    && leaf_matches_clean_old(ctx.ast, ctx.prop_universe, clean_pinned, &leaf, old)
-                {
+                if new_props.is_empty() && leaf_matches_clean_old(ctx.ast, &leaf, old) {
                     out.push((idx, CleanVerifyOutcome::Matched(leaf)));
                 } else {
                     any_mismatch.store(true, Ordering::Relaxed);
@@ -1422,7 +1404,6 @@ impl RemoveUnusedCode {
                         outer_vars: leaf.outer_vars,
                         pinned_props: leaf.pinned_props,
                         required_pinned_props: leaf.required_pinned_props,
-                        pinned_required_props: leaf.pinned_required_props,
                         staged: None,
                     });
                     clean.covered.insert(leaf.function, Arc::clone(&summary));
@@ -1467,32 +1448,14 @@ fn function_has_standard_enclosing_scope(ast: &Ast, root: NodeId, function: Node
     false
 }
 
-fn leaf_matches_clean_old(
-    ast: &Ast,
-    prop_universe: &IndexSet<JsString>,
-    clean_pinned: &LookupSet<JsString>,
-    leaf: &PrecomputedLeaf,
-    old: &LeafFunctionSummary,
-) -> bool {
+/// Whether `leaf` contributes to a run what `old` did, which `contributes_unconditionally` (see
+/// `RemoveUnusedCode::verify_contribution`).
+fn leaf_matches_clean_old(ast: &Ast, leaf: &PrecomputedLeaf, old: &LeafFunctionSummary) -> bool {
     if leaf.name_non_local != old.name_non_local
         || leaf.required_used_polyfills != old.required_used_polyfills
         || leaf.outer_vars.len() != old.outer_vars.len()
         || leaf.pinned_props.len() != old.pinned_props.len()
-        || leaf.required_pinned_props.len() != old.required_pinned_props.len()
-    {
-        return false;
-    }
-    if !leaf
-        .required_pinned_props
-        .iter()
-        .all(|&id| id & NEW_PROP_BIT == 0 && clean_pinned.contains(&prop_universe[id as usize]))
-    {
-        return false;
-    }
-    if !old
-        .pinned_required_props
-        .iter()
-        .all(|id| leaf.pinned_required_props.contains(id))
+        || !leaf.required_pinned_props.is_empty()
     {
         return false;
     }
@@ -1503,20 +1466,6 @@ fn leaf_matches_clean_old(
         }
         if old_pinned.len() != leaf.pinned_props.len()
             || !leaf.pinned_props.iter().all(|id| old_pinned.contains(id))
-        {
-            return false;
-        }
-    }
-    if !leaf.required_pinned_props.is_empty() {
-        let mut old_req: LookupSet<u32> = LookupSet::with_capacity(old.required_pinned_props.len());
-        for &id in &old.required_pinned_props {
-            old_req.insert(id);
-        }
-        if old_req.len() != leaf.required_pinned_props.len()
-            || !leaf
-                .required_pinned_props
-                .iter()
-                .all(|id| old_req.contains(id))
         {
             return false;
         }
@@ -2248,7 +2197,6 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
             outer_vars,
             pinned_props,
             required_pinned_props,
-            pinned_required_props,
         ) = match nested {
             NestedSummaryRef::Local(leaf) => (
                 leaf.reads_flags,
@@ -2261,7 +2209,6 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 &leaf.outer_vars[..],
                 &leaf.pinned_props[..],
                 &leaf.required_pinned_props[..],
-                &leaf.pinned_required_props[..],
             ),
             NestedSummaryRef::Cached(s) => (
                 s.reads_flags,
@@ -2274,7 +2221,6 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
                 &s.outer_vars[..],
                 &s.pinned_props[..],
                 &s.required_pinned_props[..],
-                &s.pinned_required_props[..],
             ),
         };
         if reads_flags {
@@ -2320,7 +2266,7 @@ impl<'a, 'b, 'c> LeafSim<'a, 'b, 'c> {
             }
         }
         self.in_body = prev_in_body;
-        for &prop_id in pinned_props.iter().chain(pinned_required_props) {
+        for &prop_id in pinned_props {
             self.pin_prop_id(prop_id);
         }
         for &prop_id in required_pinned_props {
@@ -3438,12 +3384,6 @@ fn summarize_leaf<'a, 'c>(
             .collect()
     };
 
-    let pinned_required_props: Box<[u32]> = required_pinned_props
-        .iter()
-        .copied()
-        .filter(|&id| sim.scratch.pinned_props.contains(id))
-        .collect();
-
     Some(PrecomputedLeaf {
         function,
         stamp,
@@ -3467,7 +3407,6 @@ fn summarize_leaf<'a, 'c>(
             .collect(),
         pinned_props,
         required_pinned_props,
-        pinned_required_props,
     })
 }
 

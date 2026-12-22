@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "SIMPLE",
+  "--js_output_file",
+  "out/out.js",
+  "--jscomp_off=undefinedVars"
+ ],
+ "origin": "like unused-variable-read-in-its-assignment, for a local variable of an outer function at SIMPLE (review of the performance work of 20261216.1.0, wrong in earlier releases)",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}
