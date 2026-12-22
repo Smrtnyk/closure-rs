@@ -1,0 +1,107 @@
+a.js:1:0: WARNING - [JSC_TYPE_MISMATCH] cannot override prototype with non-object
+found   : null
+required: Object
+  1| Blob.prototype = null;
+     ^^^^^^^^^^^^^^^^^^^^^
+
+a.js:3:13: WARNING - [JSC_USELESS_CODE] Suspicious code. The result of the 'getprop' operator is not being used.
+  3| new Blob([]).size;
+                  ^^^^
+
+externs.zip//es6_collections.js:104:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property clear never defined on Number
+  104| Map.prototype.clear = function() {};
+                     ^^^^^
+
+externs.zip//es6_collections.js:110:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property delete never defined on Number
+  110| Map.prototype.delete = function(key) {};
+                     ^^^^^^
+
+externs.zip//es6_collections.js:117:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property entries never defined on Number
+  117| Map.prototype.entries = function() {};
+                     ^^^^^^^
+
+externs.zip//es6_collections.js:127:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property forEach never defined on Number
+  127| Map.prototype.forEach = function(callback, opt_thisArg) {};
+                     ^^^^^^^
+
+externs.zip//es6_collections.js:135:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property get never defined on Number
+  135| Map.prototype.get = function(key) {};
+                     ^^^
+
+externs.zip//es6_collections.js:145:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property getOrInsert never defined on Number
+  145| Map.prototype.getOrInsert = function(key, defaultValue) {};
+                     ^^^^^^^^^^^
+
+externs.zip//es6_collections.js:155:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property getOrInsertComputed never defined on Number
+  155| Map.prototype.getOrInsertComputed = function(key, callback) {};
+                     ^^^^^^^^^^^^^^^^^^^
+
+externs.zip//es6_collections.js:163:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property has never defined on Number
+  163| Map.prototype.has = function(key) {};
+                     ^^^
+
+externs.zip//es6_collections.js:170:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property keys never defined on Number
+  170| Map.prototype.keys = function() {};
+                     ^^^^
+
+externs.zip//es6_collections.js:179:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property set never defined on Number
+  179| Map.prototype.set = function(key, value) {};
+                     ^^^
+
+externs.zip//es6_collections.js:186:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property size never defined on Number
+  186| Map.prototype.size;
+                     ^^^^
+
+externs.zip//es6_collections.js:193:14: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property values never defined on Number
+  193| Map.prototype.values = function() {};
+                     ^^^^^^
+
+externs.zip//nonstandard_fileapi.js:32:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  32| Blob.prototype.webkitSlice = function(start, end, contentType) {};
+                     ^^^^^^^^^^^
+
+externs.zip//nonstandard_fileapi.js:43:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  43| Blob.prototype.mozSlice = function(start, end, contentType) {};
+                     ^^^^^^^^
+
+externs.zip//w3c_fileapi.js:46:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  46| Blob.prototype.size;
+                     ^^^^
+
+externs.zip//w3c_fileapi.js:52:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  52| Blob.prototype.type;
+                     ^^^^
+
+externs.zip//w3c_fileapi.js:62:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  62| Blob.prototype.slice = function(start, length, opt_contentType) {};
+                     ^^^^^
+
+externs.zip//w3c_fileapi.js:69:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  69| Blob.prototype.arrayBuffer = function() {};
+                     ^^^^^^^^^^^
+
+externs.zip//w3c_fileapi.js:76:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  76| Blob.prototype.bytes = function() {};
+                     ^^^^^
+
+externs.zip//w3c_fileapi.js:83:15: WARNING - [JSC_TYPE_MISMATCH] No properties on this expression
+found   : null
+required: Object
+  83| Blob.prototype.text = function() {};
+                     ^^^^
+
+0 error(s), 22 warning(s), 88.9% typed

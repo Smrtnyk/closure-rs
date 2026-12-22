@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--jscomp_warning=*",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0, wrong in earlier releases too: the program gives the prototype of a bundled class another type, which changes no type of the externs",
+ "exit_code": 0,
+ "outputs": [
+  "out/out.js"
+ ]
+}

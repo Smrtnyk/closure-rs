@@ -1,0 +1,16 @@
+{
+ "argv": [
+  "--js",
+  "a.js",
+  "-O",
+  "ADVANCED",
+  "--externs",
+  "e.js",
+  "--jscomp_error=strictMissingProperties",
+  "--js_output_file",
+  "out/out.js"
+ ],
+ "origin": "review of the performance work of 20261216.1.0, wrong in earlier releases too: an extern of the program gives the prototype of a bundled class another type",
+ "exit_code": 8,
+ "outputs": []
+}
