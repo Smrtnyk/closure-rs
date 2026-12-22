@@ -794,6 +794,9 @@ impl Compiler {
     /// Rust-only: the body of `Compiler#report`.
     fn report_now(&mut self, error: JSError) {
         self.reports_made += 1;
+        if self.typed_externs.capture.is_some() {
+            self.typed_externs.reported.push(error.get_type().key);
+        }
         let level = self.get_error_level(&error);
         if level.is_on() {
             self.init_compiler_options_if_testing();

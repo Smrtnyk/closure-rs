@@ -91,6 +91,7 @@ pub const OBJECT_ELEMENT_TEMPLATE: &str = "IOBJECT_VALUE";
 /// Rust-only: the `Set<String> forwardDeclaredTypes` Java's registry shares with its creator; the
 /// registry only asks `contains`.
 pub mod extern_changes;
+pub mod extern_checks;
 pub mod extern_inference;
 pub mod resolution;
 pub mod snapshot;

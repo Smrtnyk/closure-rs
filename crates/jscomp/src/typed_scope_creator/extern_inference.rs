@@ -41,7 +41,10 @@
 //! `CLOSURE_RS_EXTERN_INFERENCE=off` infers as Java does; `=verify` does so and compares what
 //! changed with the data. The section is made and checked with the rest of the data.
 
-use super::typed_externs::{Data, Layout, Mode, log_outcome, name_hash};
+use super::{
+    extern_checks,
+    typed_externs::{Data, Layout, Mode, log_outcome, name_hash},
+};
 use crate::{
     abstract_compiler::AbstractCompiler, linked_flow_scope::LinkedFlowScope,
     typed_scope::TypedScope, typed_var::TypedVar,
@@ -50,7 +53,7 @@ use closure_jstype::{
     TypeId,
     js_type::JSType,
     js_type_registry::{
-        extern_inference::{ExternIds, InferenceBefore},
+        extern_inference::{DefinedProperty, ExternIds, InferenceBefore},
         snapshot::{Reader, Writer},
     },
     object_type::ObjectType,
@@ -107,7 +110,7 @@ impl Segment {
     }
 
     /// The segments of the nodes that may get a type.
-    fn node_segments(&self) -> Vec<(u32, u32)> {
+    pub(super) fn node_segments(&self) -> Vec<(u32, u32)> {
         let mut segments = self.layout.ranges().to_vec();
         segments.push(self.layout.block());
         segments
@@ -195,10 +198,11 @@ impl ExternInference {
         flow: &LinkedFlowScope,
     ) {
         if self.scripts.last() == Some(&script)
-            && let Work::Watching(watching) = &self.work
+            && matches!(self.work, Work::Watching(_))
+            && let Work::Watching(watching) =
+                std::mem::replace(&mut self.work, Work::Restored(Vec::new()))
         {
             watching.finish(compiler, &self.scripts, flow);
-            self.work = Work::Restored(Vec::new());
             self.scripts.clear();
         }
     }
@@ -242,7 +246,9 @@ pub(crate) fn begin(
     }
     let parts = Parts::of(Data::get().expect("restored data").inference);
     let additions = compiler.get_type_registry().extern_inference_additions();
-    let checked = additions.and_then(|additions| check(compiler, &segment, &parts, &additions));
+    let mut names = NamesSeen::default();
+    let checked =
+        additions.and_then(|additions| check(compiler, &segment, &parts, additions, &mut names));
     match checked {
         Err(reason) => {
             note_outcome(compiler, format!("not applicable: {reason}"));
@@ -250,10 +256,12 @@ pub(crate) fn begin(
         }
         Ok(_) if mode == Mode::Verify => Some(watch(compiler, segment, false)),
         Ok(changes) => {
-            let slots = apply(compiler, &segment, changes, parts.known);
+            let (slots, owners) = apply(compiler, &segment, changes, parts.known);
             note_outcome(compiler, "applied".into());
+            let scripts = segment.layout.scripts.clone();
+            extern_checks::inferred(compiler, segment, owners, names, None);
             Some(ExternInference {
-                scripts: segment.layout.scripts,
+                scripts,
                 work: Work::Restored(slots),
             })
         }
@@ -278,7 +286,7 @@ fn watch(compiler: &mut AbstractCompiler, segment: Box<Segment>, capture: bool) 
     }
 }
 
-fn node_types(ast: &Ast, segment: &Segment) -> Vec<Option<TypeId>> {
+pub(super) fn node_types(ast: &Ast, segment: &Segment) -> Vec<Option<TypeId>> {
     segment
         .node_segments()
         .into_iter()
@@ -289,14 +297,14 @@ fn node_types(ast: &Ast, segment: &Segment) -> Vec<Option<TypeId>> {
 
 /// The section's parts, each after its length: the vars and the changes, the names looked up, and
 /// the types found to be known.
-struct Parts<'d> {
-    changes: &'d [u8],
-    names: &'d [u8],
+pub(super) struct Parts<'d> {
+    pub(super) changes: &'d [u8],
+    pub(super) names: &'d [u8],
     known: &'d [u8],
 }
 
 impl<'d> Parts<'d> {
-    fn of(data: &'d [u8]) -> Self {
+    pub(super) fn of(data: &'d [u8]) -> Self {
         let mut rest = data;
         let mut next = || {
             let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
@@ -322,7 +330,7 @@ impl<'d> Parts<'d> {
 }
 
 /// A reader of `bytes` that moves the types resolution made to their ids in this compile.
-fn reader<'d>(bytes: &'d [u8], ids: &ExternIds) -> Reader<'d> {
+pub(super) fn reader<'d>(bytes: &'d [u8], ids: &ExternIds) -> Reader<'d> {
     let mut r = Reader::new(bytes);
     r.set_type_shift(ids.types, ids.resolved_types.start - ids.types);
     r
@@ -335,39 +343,82 @@ fn check<'d>(
     compiler: &AbstractCompiler,
     segment: &Segment,
     parts: &Parts<'d>,
-    additions: &[(JsString, Option<NodeId>)],
+    additions: Vec<(JsString, Option<NodeId>)>,
+    seen: &mut NamesSeen,
 ) -> Result<Reader<'d>, String> {
     let registry = compiler
         .type_registry_if_present()
         .ok_or_else(|| "no type registry".to_string())?;
     let ids = registry.extern_ids().ok_or("no recorded types")?;
+    // The externs' own deferred declarations made the additions with nodes in the externs.
+    let additions = additions
+        .into_iter()
+        .filter(|(_, node)| node.is_none_or(|node| segment.layout.node_ref(node).is_none()))
+        .map(|(name, _)| name)
+        .collect();
+    check_names(compiler, segment, parts.names, additions, seen)?;
+    let mut r = reader(parts.changes, ids);
+    check_vars(compiler, segment, &mut r)?;
+    Ok(r)
+}
+
+/// The names that `check_names` found not to be looked up by the externs.
+#[derive(Debug, Default)]
+pub(super) struct NamesSeen {
+    /// The hashes of the names of properties, sorted.
+    properties: Vec<u32>,
+    /// The number of declarations in the global scope, type names and Closure namespaces.
+    declared: [usize; 3],
+}
+
+/// Whether the program declares a name that the externs look up, or gives one of their types a
+/// property with such a name (`additions`). `names`: the names, `seen`: those checked before.
+pub(super) fn check_names(
+    compiler: &AbstractCompiler,
+    segment: &Segment,
+    names: &[u8],
+    additions: Vec<JsString>,
+    seen: &mut NamesSeen,
+) -> Result<(), String> {
+    let registry = compiler
+        .type_registry_if_present()
+        .ok_or_else(|| "no type registry".to_string())?;
     let arena = compiler.typed_scope_arena();
     if arena.watch.declared_externs() != Some(segment.vars) {
         return Err("the program declares an extern var".into());
     }
-    // The names that must not be declared or be properties. The externs' own deferred
-    // declarations made the additions with nodes in the externs.
-    let mut properties: Vec<u32> = additions
-        .iter()
-        .filter(|(_, node)| node.is_none_or(|node| segment.layout.node_ref(node).is_none()))
-        .map(|(name, _)| name_hash(name))
-        .collect();
+    let mut properties: Vec<u32> = additions.iter().map(name_hash).collect();
+    properties.sort_unstable();
+    properties.dedup();
     let vars = &arena.scopes[segment.global.index()].abstract_scope.vars;
+    let types = registry
+        .type_names_after_externs()
+        .ok_or("the program declares a type of the externs again")?;
+    let declared = [
+        arena.watch.global_declarations(),
+        types.clone().count(),
+        registry.closure_namespace_names().count(),
+    ];
+    if seen.declared == declared
+        && properties
+            .iter()
+            .all(|hash| seen.properties.binary_search(hash).is_ok())
+    {
+        return Ok(());
+    }
     // The program's vars were made after those of the externs, and so were the vars of the externs'
     // own deferred declarations.
     let in_externs = |var: TypedVar| {
         let node = arena.vars[var.index()].abstract_var.name_node;
         node.is_some_and(|node| segment.layout.node_ref(node).is_some())
     };
-    let mut names: Vec<u32> = vars
+    let mut declarations: Vec<u32> = vars
         .iter()
         .filter(|&(_, &var)| var.index() >= segment.vars && !in_externs(var))
         .map(|(name, _)| name_hash(name))
         .collect();
-    let types = registry
-        .type_names_after_externs()
-        .ok_or("the program declares a type of the externs again")?;
-    names.extend(types.map(name_hash));
+    declarations.extend(types.map(name_hash));
+    declarations.sort_unstable();
     for namespace in registry.closure_namespace_names() {
         let units = namespace.as_units();
         let end = units.iter().position(|&c| c == u16::from(b'.'));
@@ -379,12 +430,12 @@ fn check<'d>(
             return Err(format!("the Closure namespace {namespace}"));
         }
     }
-    let mut r = Reader::new(parts.names);
+    // The names that must not be properties or be declared.
+    let mut r = Reader::new(names);
     for (what, targets) in [
-        ("gives an extern type", &mut properties),
-        ("declares", &mut names),
+        ("gives an extern type", &properties),
+        ("declares", &declarations),
     ] {
-        targets.sort_unstable();
         let mut hash = 0u32;
         let mut next = 0;
         for _ in 0..r.u() {
@@ -397,12 +448,25 @@ fn check<'d>(
             }
         }
     }
-    let mut r = reader(parts.changes, ids);
+    *seen = NamesSeen {
+        properties,
+        declared,
+    };
+    Ok(())
+}
+
+/// Whether the vars of the externs have the recorded types, which `r` starts with.
+pub(super) fn check_vars(
+    compiler: &AbstractCompiler,
+    segment: &Segment,
+    r: &mut Reader<'_>,
+) -> Result<(), String> {
     if r.u() != segment.var_slots().count() as u64 {
         return Err("other extern vars".into());
     }
+    let vars = &compiler.typed_scope_arena().vars;
     for slot in segment.var_slots() {
-        let var = &arena.vars[slot];
+        let var = &vars[slot];
         let inferred = r.b();
         if r.oty() != var.type_ || inferred != var.type_inferred {
             return Err(format!(
@@ -411,17 +475,19 @@ fn check<'d>(
             ));
         }
     }
-    Ok(r)
+    Ok(())
 }
 
-/// Makes the changes, `r` being after the vars. Returns the flow types of inferred vars.
+/// Makes the changes, `r` being after the vars. Returns the flow types of inferred vars and the
+/// types that got a property, one for each.
 fn apply(
     compiler: &mut AbstractCompiler,
     segment: &Segment,
     mut r: Reader<'_>,
     known: &[u8],
-) -> Vec<(TypedVar, TypeId)> {
+) -> (Vec<(TypedVar, TypeId)>, Vec<TypeId>) {
     let ids = compiler.get_type_registry().extern_ids().unwrap().clone();
+    let mut owners = Vec::new();
     {
         let ast: &mut Ast = compiler;
         for (start, _) in segment.node_segments() {
@@ -434,8 +500,12 @@ fn apply(
     }
     {
         let (registry, ast) = compiler.get_type_registry_and_ast();
-        for _ in 0..r.u() {
+        let first = registry.property_count();
+        let count = r.u();
+        owners.reserve(count as usize);
+        for _ in 0..count {
             let owner = r.ty();
+            owners.push(owner);
             let type_ = r.ty();
             let (name, node) = match r.u() {
                 0 => (r.js(), None),
@@ -447,6 +517,13 @@ fn apply(
             let defined = owner.define_declared_property(registry, ast, name, type_, node);
             assert!(defined, "extern inference: a property is declared already");
         }
+        let end = registry.property_count();
+        assert_eq!(
+            u64::from(end - first),
+            count,
+            "extern inference: properties"
+        );
+        registry.extern_changes_after_inference(first..end);
     }
     let slots = (0..r.u())
         .map(|_| {
@@ -460,12 +537,12 @@ fn apply(
     compiler
         .get_type_registry()
         .extern_inference_set_known((0..count).map(|_| r.ty()));
-    slots
+    (slots, owners)
 }
 
 impl Watching {
     /// Compares what changed with the data or adds it there.
-    fn finish(&self, compiler: &mut AbstractCompiler, scripts: &[NodeId], flow: &LinkedFlowScope) {
+    fn finish(self, compiler: &mut AbstractCompiler, scripts: &[NodeId], flow: &LinkedFlowScope) {
         let failure = |what: String| -> ! {
             panic!(
                 "extern inference {}: {what}",
@@ -570,6 +647,7 @@ impl Watching {
                 Data::add_section(data, &section);
             }
             note_outcome(compiler, "captured".into());
+            self.inferred(compiler, &changes.defined, Some(section));
             return;
         }
         let parts = Parts::of(Data::get().expect("restored data").inference);
@@ -584,6 +662,22 @@ impl Watching {
             failure(format!("type {} is not known in the data", t.0));
         }
         note_outcome(compiler, "verified".into());
+        self.inferred(compiler, &changes.defined, None);
+    }
+
+    /// The inference left the recorded state.
+    fn inferred(
+        self,
+        compiler: &mut AbstractCompiler,
+        defined: &[DefinedProperty],
+        captured: Option<Vec<u8>>,
+    ) {
+        let registry = compiler.get_type_registry();
+        let end = registry.property_count();
+        registry.extern_changes_after_inference(end - defined.len() as u32..end);
+        let owners = defined.iter().map(|property| property.owner).collect();
+        let names = NamesSeen::default();
+        extern_checks::inferred(compiler, self.segment, owners, names, captured);
     }
 }
 

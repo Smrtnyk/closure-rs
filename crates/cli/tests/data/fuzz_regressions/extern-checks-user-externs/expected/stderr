@@ -1,0 +1,70 @@
+a.js:2:2: WARNING - [JSC_BAD_PRIVATE_PROPERTY_ACCESS] Access to private property secret of Lane not allowed here.
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old, l['size']);
+       ^^^^^^
+
+a.js:2:16: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property fixed assigned a value more than once
+Initialized at x.js:3:38
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old, l['size']);
+                     ^^^^^
+
+a.js:2:29: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property fixed assigned a value more than once
+Initialized at a.js:2:16
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old, l['size']);
+                                  ^^^^^
+
+a.js:2:40: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 2 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old, l['size']);
+                                             ^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:2:48: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old, l['size']);
+                                                     ^^^
+
+a.js:2:55: WARNING - [JSC_ILLEGAL_PROPERTY_ACCESS] Cannot do '[]' access on a struct
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old, l['size']);
+                                                            ^^^^^^
+
+a.js:3:5: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property PI assigned a value more than once
+Initialized at externs.zip//es3.js:1469:5
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+          ^^
+
+a.js:3:20: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property MAX_VALUE assigned a value more than once
+Initialized at externs.zip//es3.js:1186:7
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+                         ^^^^^^^^^
+
+a.js:3:44: WARNING - [JSC_TYPE_MISMATCH] assignment to property ready of FontFaceSet
+found   : null
+required: Promise<FontFaceSet>
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:3:73: WARNING - [JSC_CONSTANT_REASSIGNED_VALUE_ERROR] constant Infinity assigned a value more than once.
+Original definition at externs.zip//es3.js:253
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+                                                                              ^^^^^^^^^^^^
+
+a.js:5:0: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 3 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
+  5| alert(new Sub().lane, window.event.keyCode, window.laneText - 1);
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:5:16: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  5| alert(new Sub().lane, window.event.keyCode, window.laneText - 1);
+                     ^^^^
+
+a.js:5:29: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  5| alert(new Sub().lane, window.event.keyCode, window.laneText - 1);
+                                  ^^^^^
+
+a.js:5:35: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  5| alert(new Sub().lane, window.event.keyCode, window.laneText - 1);
+                                        ^^^^^^^
+
+x.js:6:22: WARNING - [JSC_TYPE_MISMATCH] assignment to property laneText of Window
+found   : number
+required: string
+  6| /** @type {string} */ window.laneText = 1;
+                           ^^^^^^^^^^^^^^^^^^^
+
+0 error(s), 15 warning(s), 90.0% typed

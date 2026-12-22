@@ -787,9 +787,17 @@ impl JSTypeRegistry {
         if let Some(change) = self.watched_change() {
             return Err(change);
         }
-        self.extern_changes_stop();
+        if !self.extern_changes_before_resolution() {
+            self.extern_changes_stop();
+        }
         let resolved_early = self.types_resolved_early()?;
-        self.resolve_and_capture(ast, slot, &mut Reports::default(), Some(resolved_early))
+        let mut reports = Reports::default();
+        let captured = self.resolve_and_capture(ast, slot, &mut reports, Some(resolved_early))?;
+        if let Some(ids) = self.extern_ids.as_deref() {
+            let made = (ids.resolved_types.clone(), ids.resolved_properties.clone());
+            self.extern_changes_after_resolution(made.0, made.1);
+        }
+        Ok(captured)
     }
 
     /// `capture_changes` after the program changed watched types otherwise than
@@ -1017,6 +1025,8 @@ impl JSTypeRegistry {
                 properties: watch.properties,
                 resolved_types: total as u32..self.types.len() as u32,
                 resolved_properties: property_total as u32..self.properties.len() as u32,
+                synthetic: watch.synthetic,
+                inferred_properties: 0..0,
             })
         });
         let names = [
@@ -1244,6 +1254,8 @@ impl JSTypeRegistry {
             properties: watch.properties,
             resolved_types,
             resolved_properties,
+            synthetic: watch.synthetic,
+            inferred_properties: 0..0,
         }));
     }
 

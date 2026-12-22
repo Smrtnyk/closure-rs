@@ -1,0 +1,72 @@
+a.js:2:2: WARNING - [JSC_BAD_PRIVATE_PROPERTY_ACCESS] Access to private property secret of Lane not allowed here.
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old);
+       ^^^^^^
+
+a.js:2:16: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property fixed assigned a value more than once
+Initialized at x.js:3:38
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old);
+                     ^^^^^
+
+a.js:2:29: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property fixed assigned a value more than once
+Initialized at a.js:2:16
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old);
+                                  ^^^^^
+
+a.js:2:48: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2| l.secret = 1; l.fixed = 1; l.fixed = 2; alert(l.old);
+                                                     ^^^
+
+a.js:3:5: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property PI assigned a value more than once
+Initialized at externs.zip//es3.js:1469:5
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+          ^^
+
+a.js:3:20: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property MAX_VALUE assigned a value more than once
+Initialized at externs.zip//es3.js:1186:7
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+                         ^^^^^^^^^
+
+a.js:3:44: WARNING - [JSC_TYPE_MISMATCH] assignment to property ready of FontFaceSet
+found   : null
+required: Promise<FontFaceSet>
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:3:73: WARNING - [JSC_CONSTANT_REASSIGNED_VALUE_ERROR] constant Infinity assigned a value more than once.
+Original definition at externs.zip//es3.js:253
+  3| Math.PI = 3; Number.MAX_VALUE = laneNumber; document.fonts.ready = null; Infinity = 1;
+                                                                              ^^^^^^^^^^^^
+
+a.js:5:16: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  5| alert(new Sub().lane); alert(window.event.keyCode);
+                     ^^^^
+
+a.js:5:36: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  5| alert(new Sub().lane); alert(window.event.keyCode);
+                                         ^^^^^
+
+a.js:5:42: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  5| alert(new Sub().lane); alert(window.event.keyCode);
+                                               ^^^^^^^
+
+b.js:1:23: WARNING - [JSC_DUP_VAR_DECLARATION] variable document.title redefined, original definition at a.js:6
+  1| /** @const */ document.title = 'c';
+                            ^^^^^
+
+b.js:2:15: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2| alert(document.laneSecret);
+                    ^^^^^^^^^^
+
+b.js:3:36: WARNING - [JSC_TYPE_MISMATCH] assignment to property Element of Window
+found   : number
+required: (typeof Element)
+  3| /** @final @suppress {duplicate} */ window.Element = 1;
+                                         ^^^^^^^^^^^^^^^^^^
+
+b.js:4:0: WARNING - [JSC_TYPE_MISMATCH] assignment
+found   : number
+required: (typeof Element)
+  4| Element = 2;
+     ^^^^^^^^^^^
+
+0 error(s), 15 warning(s), 90.4% typed

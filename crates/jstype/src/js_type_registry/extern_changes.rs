@@ -36,6 +36,7 @@ use super::{
 use crate::{
     TypeId,
     js_type::{JSType, JSTypeKind, TypeValidator},
+    js_type_native::JSTypeNative,
     object_type::ObjectType,
     property::{PropertyData, PropertyId, PropertyKey},
     property_map::PropertyMap,
@@ -57,6 +58,8 @@ pub(crate) struct ExternChanges {
     restored: (u32, u32),
     /// The ids of those that the resolution of the restored types made.
     resolved: (Range<u32>, Range<u32>),
+    /// The ids of the properties that the inference of the externs defined.
+    inferred: Range<u32>,
     types: IndexMap<TypeId, Before>,
     properties: IndexMap<PropertyId, PropertyData>,
     /// The types that got properties and did not change otherwise.
@@ -85,6 +88,11 @@ pub struct ExternTypes {
 }
 
 impl ExternTypes {
+    /// The types that got properties the externs do not give them.
+    pub fn extended(&self) -> &IndexSet<TypeId> {
+        &self.extended
+    }
+
     /// Whether `t` is a type of the bundled externs. The program may have given it properties.
     #[inline]
     pub fn contains(&self, t: TypeId) -> bool {
@@ -99,15 +107,16 @@ impl ExternTypes {
 
     /// Whether the new properties may change which types of the externs match a structural
     /// interface of theirs. `TypeCheck` compares few types of the bundled externs with such an
-    /// interface, and never the type of `Window`, which gets most of the properties
-    /// (`type_check::tests::extern_types_compared_structurally`).
+    /// interface, and never the type of `Window` or of the global `this`, which get most of the
+    /// properties (test `extern_types_compared_structurally`).
     fn may_match_differently(
         &self,
         reg: &JSTypeRegistry,
         in_externs: &dyn Fn(NodeId) -> bool,
     ) -> bool {
+        let global_this = reg.get_native_type(JSTypeNative::GLOBAL_THIS);
         let mut added: IndexSet<JsString> = IndexSet::default();
-        for &t in &self.extended {
+        for &t in self.extended.iter().filter(|&&t| t != global_this) {
             if t.is_function_prototype_type(reg) || t.is_function_type(reg) {
                 let function = if t.is_function_type(reg) {
                     Some(t)
@@ -157,7 +166,7 @@ impl ExternTypes {
 
 /// Whether a type `t` of the externs has the property `p` in every compile that changes no
 /// interface of `t`: the externs declare it, or the compiler derived it from them.
-fn is_from_externs(
+pub(super) fn is_from_externs(
     reg: &JSTypeRegistry,
     t: TypeId,
     p: PropertyId,
@@ -267,19 +276,52 @@ impl JSTypeRegistry {
         }
     }
 
-    /// Stops noting and returns what the changes left of the externs' types, or None when the
+    /// Notes changes of the `properties` that the inference of the externs has just defined, too.
+    pub fn extern_changes_after_inference(&mut self, properties: Range<u32>) {
+        if let Some(changes) = &mut self.extern_changes {
+            self.noted_properties = self.noted_properties.max(properties.end);
+            changes.inferred = properties.clone();
+        }
+        if let Some(ids) = &mut self.extern_ids {
+            ids.inferred_properties = properties;
+        }
+    }
+
+    /// Starts noting again, after `extern_changes_take`: the types of the externs are as recorded
+    /// but for properties that do not matter.
+    pub fn extern_changes_restart(&mut self) {
+        let Some(ids) = self.extern_ids.as_deref() else {
+            return;
+        };
+        self.noted_types = ids.types.max(ids.resolved_types.end);
+        self.noted_properties = ids
+            .properties
+            .max(ids.resolved_properties.end)
+            .max(ids.inferred_properties.end);
+        self.extern_changes = Some(Box::new(ExternChanges {
+            restored: (ids.types, ids.properties),
+            resolved: (ids.resolved_types.clone(), ids.resolved_properties.clone()),
+            inferred: ids.inferred_properties.clone(),
+            ..ExternChanges::default()
+        }));
+    }
+
+    /// Stops noting and returns what the changes left of the externs' types, or why not when the
     /// program did more than adding properties that matter to nobody but the types that have them.
     /// `in_externs` tells the nodes of the externs: properties appear in their types without the
     /// program, too.
     pub fn extern_changes_take(
         &mut self,
         in_externs: &dyn Fn(NodeId) -> bool,
-    ) -> Option<ExternTypes> {
+    ) -> Result<ExternTypes, String> {
         (self.noted_types, self.noted_properties) = (0, 0);
         self.settle_extern_changes();
-        let changes = self.extern_changes.take()?;
-        if changes.other.is_some() {
-            return None;
+        let changes = self
+            .extern_changes
+            .take()
+            .ok_or("changes of the types are not noted")?;
+        if let Some(other) = changes.other {
+            return Err(other);
         }
         let mut types = ExternTypes {
             restored: changes.restored.0,
@@ -290,7 +332,10 @@ impl JSTypeRegistry {
             !t.get_property_map(self)
                 .all_own_properties(|p| is_from_externs(self, t, p, in_externs))
         });
-        (!types.may_match_differently(self, in_externs)).then_some(types)
+        match types.may_match_differently(self, in_externs) {
+            true => Err("a new property matters to a structural interface".into()),
+            false => Ok(types),
+        }
     }
 
     /// Keeps what a type was before its first change.
@@ -315,7 +360,10 @@ impl JSTypeRegistry {
         let Some(changes) = &mut self.extern_changes else {
             return;
         };
-        if p.0 < changes.restored.1 || changes.resolved.1.contains(&p.0) {
+        if p.0 < changes.restored.1
+            || changes.resolved.1.contains(&p.0)
+            || changes.inferred.contains(&p.0)
+        {
             changes
                 .properties
                 .entry(p)

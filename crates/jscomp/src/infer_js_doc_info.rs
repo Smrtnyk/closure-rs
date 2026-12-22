@@ -574,6 +574,32 @@ impl InferJSDocInfo {
         }
     }
 
+    /// Rust-only (performance divergence): `process` for the externs but the bundled `scripts`,
+    /// whose JSDoc `extern_checks` has put on the types.
+    pub(crate) fn process_other_externs(
+        &mut self,
+        compiler: &mut AbstractCompiler,
+        externs: NodeId,
+        scripts: &[NodeId],
+    ) {
+        self.last_receiver = None;
+        let mut recorded = scripts.iter().copied().peekable();
+        let mut script = externs.get_first_child(compiler);
+        while let Some(s) = script {
+            script = s.get_next(compiler);
+            if recorded.next_if_eq(&s).is_none() {
+                self.traverse(compiler, s, Some(externs), None);
+            }
+        }
+    }
+
+    /// Rust-only: `process` for one script, as Java does it.
+    pub(crate) fn process_as_java(&mut self, compiler: &mut AbstractCompiler, script: NodeId) {
+        self.last_receiver = None;
+        let parent = script.get_parent(compiler);
+        self.traverse(compiler, script, parent, None);
+    }
+
     /// Rust-only (performance divergence): fast walk over `externs` using verified `BundledScript`
     /// statement summaries to skip non-JSDoc subtrees (parameter lists, empty stubs, inner
     /// `GETPROP` chains, and literals).

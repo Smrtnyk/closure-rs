@@ -2651,8 +2651,9 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   properties (another prototype, supertype, interface or property type, an extern declared again),
   every statement is checked. So is it when a type with a new property is a structural interface, or
   when a structural interface of the externs has a property of that name, since types that did not
-  change may then match others; the type of `Window` is exempt, because no check compares it with a
-  structural interface (test `extern_types_compared_structurally`). Otherwise only the statements
+  change may then match others; the types of `Window` and of the global `this` are exempt, because no check of an
+  extern statement compares them with a structural interface (test
+  `extern_types_compared_structurally`). Otherwise only the statements
   about types with new properties and their subtypes are checked, and those whose names do not have
   the types the externs give them (`has_bundled_types`): `Blob.prototype = null` or `/** @suppress
   {duplicate} */ var PointerEvent = MouseEvent` in a program changes the type of a name and no type.
@@ -2668,7 +2669,7 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   the types of the bundled externs resolve to is taken from the prepared data. Java's
   `JSTypeResolver.Closer#close` resolves every type in the order of creation; the restored types of
   the bundled externs come first, so their resolution reads only their own fields, the type names
-  and the global vars they mention. The data's last section but one holds what it changes in the
+  and the global vars they mention. A section of the data holds what it changes in the
   canonical compile: the changed fields, property types, the prototypes made for functions without
   one, the new types, and the names added to the two sets of properties of unions. It is applied
   while the resolver closes, before the rest of the queue, so the program's types keep the ids they
@@ -3112,7 +3113,7 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   data. Java infers the types of their statements in every compile. The bundled scripts come first
   in the control flow graph of the global scope, and their statements run once, in order, so what
   they change depends only on the externs' own nodes, types and vars and on the names they look up.
-  The data's last section holds these changes in the canonical compile: the types of the nodes, the
+  A section of the data holds these changes in the canonical compile: the types of the nodes, the
   properties the statements declare (`window.X = X;`, and those `addMissingInterfaceProperties`
   adds), the flow types of inferred vars, and the types found not to be unknown (a memo). They are
   made when the flow reaches the first bundled script, and the graph has no statements for these
@@ -3138,6 +3139,32 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   section is made and checked with the rest of the data (`typed_externs_data_is_current`), and
   `typed_externs_inference_leaves_the_ordinary_state` compares the registry, the vars, the node
   types and the output after both ways.
+- `jscomp/typed_scope_creator/extern_checks.rs`, `jstype/js_type_registry/extern_checks.rs`,
+  `jscomp/{type_check,infer_js_doc_info,check_access_controls}.rs`, `typed_externs.bin`: what
+  `TypeCheck`, `InferJSDocInfo` and `CheckAccessControls` do with the bundled externs is taken from
+  the prepared data. Java checks every statement of the externs in every compile. The passes report
+  nothing there, except a strict missing property when that is enabled (then `TypeCheck` goes over
+  them as before). Two sections of the data hold what they leave: the node types that `TypeCheck`
+  sets and the JSDoc that `InferJSDocInfo` puts on types and properties, and the initialized
+  constant properties that `CheckAccessControls` notes. The JSDoc is put there when `InferJSDocInfo`
+  has its turn, since Java's `TypeCheck` of the user's externs does not see it yet. The data applies
+  only when the recorded inference applied, no node of a bundled script and no statement appended to
+  one changed since, every var of the externs has the recorded type, the properties that the
+  inference defined still belong to the same types, the types changed only by new properties of the
+  global `this` (which no expression of the externs reads) and of instances of named classes, with
+  names that the externs do not look up and that no structural interface has, and the program
+  declares no name that the externs look up. The properties that the externs declare without a type
+  (`Window.prototype.openDialog;`) are made after those of the program, so they are found by their
+  owner and node; another declaration of one refuses the data. For `CheckAccessControls` the types
+  must also be unchanged after `TypeCheck` and `InferJSDocInfo` went over the program (JSDoc on a
+  type or property of the externs is a change), and no file may have a default visibility. The
+  generator enables every other report of the passes and refuses data when one is made, when a pass
+  changes a type or property (memos aside), or when an expression reads the type of the global
+  `this`. `CLOSURE_RS_EXTERN_CHECKS=off` checks as before, `=verify` checks as Java does and compares
+  the effects with the data; `CLOSURE_RS_TYPED_EXTERNS_LOG` logs `checks applied` and `access
+  controls applied` or the reason. Test `typed_externs_checks_leave_the_ordinary_state` compares the
+  types, JSDoc, node types, constants and diagnostics after both ways; golden cases
+  `cli/tests/data/fuzz_regressions/extern-checks-*`.
 - `jscomp/head_start.rs`, `jscomp/compiler_executor.rs` (`run_on_waiting_thread`): the process's
   first thread only waits for the compiler thread. For a compilation with the browser externs
   (`SIMPLE` and `ADVANCED`) it prepares, with a few short-lived threads, what every such compilation

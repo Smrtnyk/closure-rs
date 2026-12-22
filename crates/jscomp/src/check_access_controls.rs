@@ -33,6 +33,7 @@ use crate::node_util::NodeUtil;
 use crate::scope::Scope;
 use crate::source_file::declarations;
 use crate::thread_safe_delegating_error_manager::ThreadSafeDelegatingErrorManager;
+use crate::typed_scope_creator::extern_checks::{self, ConstantInit};
 use crate::var::Var;
 use closure_jstype::prelude::*;
 use closure_rhino::fast_hash::LookupMap;
@@ -305,6 +306,19 @@ impl ConstPropertyTable {
         self.verify_log = Some(Vec::new());
     }
 
+    /// Rust-only: the entries in the order they were made (`enable_verify_log`).
+    fn recorded_constants(&self) -> Vec<(ConstantInit, JsString)> {
+        let entry = |(type_, name, node, annotation): &(u32, JsString, usize, Constancy)| {
+            let constant = ConstantInit {
+                type_: TypeId(*type_),
+                node: NodeId::from_arena_index(*node),
+                is_final: *annotation == Constancy::FINAL,
+            };
+            (constant, name.clone())
+        };
+        self.verify_log.iter().flatten().map(entry).collect()
+    }
+
     /// Rust-only (verification): deterministic sorted snapshot of recorded constant declarations.
     fn snapshot_entries(&self) -> Vec<(u32, JsString, usize, Constancy)> {
         let mut out = self.verify_log.clone().unwrap_or_default();
@@ -359,6 +373,13 @@ pub struct CheckAccessControls {
     /// Rust-only (performance divergence): memoized `(closest_hoist_scope_root, result)` for
     /// `can_access_deprecated_types` when `deprecation_depth == 0`.
     hoist_scope_deprecated_cache: Option<(NodeId, bool)>,
+    /// Rust-only (performance divergence): the bundled scripts whose recorded constants were taken
+    /// (`extern_checks`) and that the traversal of the externs has not passed yet, the next one
+    /// last.
+    recorded_externs: Vec<NodeId>,
+    /// Rust-only: the last bundled script, and the entries of `const_property_inits` after it,
+    /// while `extern_checks` watches the pass.
+    watched_externs: Option<(NodeId, Vec<(ConstantInit, JsString)>)>,
 }
 
 /// The registry and the arena it reads, split-borrowed from the compiler.
@@ -389,6 +410,29 @@ impl CheckAccessControls {
             safe_global_names: LookupMap::default(),
             cached_extern_global_scope: None,
             hoist_scope_deprecated_cache: None,
+            recorded_externs: Vec::new(),
+            watched_externs: None,
+        }
+    }
+
+    /// Rust-only (performance divergence): notes the constant properties of the bundled externs.
+    fn record_constants(&mut self, compiler: &mut AbstractCompiler, constants: Vec<ConstantInit>) {
+        let (reg, ast) = types(compiler);
+        for ConstantInit {
+            type_,
+            node,
+            is_final,
+        } in constants
+        {
+            let annotation = if is_final {
+                Constancy::FINAL
+            } else {
+                Constancy::OTHER_CONSTANT
+            };
+            let name = node.get_string_ref(ast);
+            let value = ConstantDeclaration::new(node, annotation);
+            self.const_property_inits
+                .row_put_if_absent(reg, ast, type_, name, value);
         }
     }
 
@@ -2467,8 +2511,36 @@ impl CompilerPass for CheckAccessControls {
             return;
         }
 
-        self.reset_traversal_state(*FAST_ACCESS_CONTROLS_MODE != FastAccessControlsMode::Off);
-        NodeTraversal::traverse(compiler, externs, self);
+        let fast_active = *FAST_ACCESS_CONTROLS_MODE != FastAccessControlsMode::Off;
+        self.reset_traversal_state(fast_active);
+        if compiler.typed_externs.checked_state.is_some() {
+            self.const_property_inits.enable_verify_log();
+        }
+        let applies = fast_active && !self.has_non_inherited_file_visibility;
+        match extern_checks::begin_access_controls(compiler, applies) {
+            (extern_checks::Plan::Ordinary, _) => {
+                NodeTraversal::traverse(compiler, externs, self);
+            }
+            (extern_checks::Plan::Recorded(scripts), constants) => {
+                self.record_constants(compiler, constants);
+                self.recorded_externs = scripts.into_iter().rev().collect();
+                NodeTraversal::traverse(compiler, externs, self);
+                assert!(self.recorded_externs.is_empty());
+            }
+            (extern_checks::Plan::Watched(watched), _) => {
+                self.fast_active = false;
+                self.const_property_inits.enable_verify_log();
+                self.watched_externs = Some((watched.last_script(), Vec::new()));
+                NodeTraversal::traverse(compiler, externs, self);
+                let (_, constants) = self.watched_externs.take().unwrap();
+                watched.access_checked(compiler, &constants);
+                self.fast_active = fast_active;
+            }
+        }
+        if compiler.typed_externs.checked_state.is_some() {
+            let constants = format!("{:?}", self.const_property_inits.snapshot_entries());
+            extern_checks::keep_test_state(compiler, externs, &constants);
+        }
         self.cached_extern_global_scope = None;
         NodeTraversal::traverse(compiler, root, self);
     }
@@ -2481,6 +2553,10 @@ impl Callback for CheckAccessControls {
         script: NodeId,
         parent: Option<NodeId>,
     ) -> bool {
+        if self.recorded_externs.last() == Some(&script) {
+            self.recorded_externs.pop();
+            return false;
+        }
         if self.fast_active
             && script.is_from_externs(t)
             && !self.has_non_inherited_file_visibility
@@ -2558,6 +2634,11 @@ impl Callback for CheckAccessControls {
 
     // port: CheckAccessControls#visit
     fn visit(&mut self, traversal: &mut NodeTraversal<'_>, node: NodeId, parent: Option<NodeId>) {
+        if let Some((last, constants)) = &mut self.watched_externs
+            && *last == node
+        {
+            *constants = self.const_property_inits.recorded_constants();
+        }
         if self.fast_active {
             let token = node.get_token(traversal);
             let is_extends = parent.is_some_and(|p| {

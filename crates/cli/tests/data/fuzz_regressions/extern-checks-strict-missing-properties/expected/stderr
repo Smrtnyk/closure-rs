@@ -1,0 +1,18 @@
+a.js:1:7: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property lane never defined on Window
+  1| window.lane = document.nothingHere; google.x = 1;
+            ^^^^
+
+a.js:1:23: WARNING - [JSC_INEXISTENT_PROPERTY] Property nothingHere never defined on HTMLDocument
+  1| window.lane = document.nothingHere; google.x = 1;
+                            ^^^^^^^^^^^
+
+a.js:2:27: WARNING - [JSC_STRICT_INEXISTENT_PROPERTY] Property e never defined on Window
+  2| /** @constructor */ window.e = function() { /** @private @const */ this.p = 1; };
+                                ^
+
+a.js:3:15: WARNING - [JSC_CONSTANT_PROPERTY_REASSIGNED_VALUE] constant property p assigned a value more than once
+Initialized at a.js:2:72
+  3| new window.e().p = 2;
+                    ^
+
+0 error(s), 4 warning(s), 84.6% typed
