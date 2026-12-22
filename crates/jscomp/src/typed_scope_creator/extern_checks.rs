@@ -34,7 +34,8 @@
 //!   properties to the type of the global `this`, which no expression of the externs reads,
 //!   and to instances of nominal classes, with names that the externs do not look up, and none of these
 //!   matters to a structural interface (`extern_changes_take`, `extern_check_additions`);
-//! * the program declares no name that the externs look up (`extern_inference::check_names`).
+//! * the program declares no name that the externs look up, except by the inference of a qualified
+//!   name (`extern_inference::check_names`).
 //!
 //! For `CheckAccessControls` this must still hold after `TypeCheck` and `InferJSDocInfo` went over
 //! the program: JSDoc that the program puts on a type or property of the externs is a change.
@@ -173,7 +174,14 @@ fn check(
         .ok_or_else(|| "no type registry".to_string())?;
     let ids = registry.extern_ids().ok_or("no recorded types")?;
     check_vars(compiler, segment, &mut reader(parts.changes, ids))?;
-    check_names(compiler, segment, parts.names, additions, &mut checks.names)?;
+    check_names(
+        compiler,
+        segment,
+        parts.names,
+        additions,
+        &mut checks.names,
+        true,
+    )?;
     if !registry.has_inferred_properties(checks.owners.iter().copied()) {
         return Err("the program changes a property of window".into());
     }

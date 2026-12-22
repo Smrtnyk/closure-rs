@@ -3153,7 +3153,9 @@ named by crate and file: `jstype/property_map.rs` is `crates/jstype/src/property
   inference defined still belong to the same types, the types changed only by new properties of the
   global `this` (which no expression of the externs reads) and of instances of named classes, with
   names that the externs do not look up and that no structural interface has, and the program
-  declares no name that the externs look up. The properties that the externs declare without a type
+  declares no name that the externs look up (a qualified name that the inference of a function of
+  the program declares, as for `Date.prototype.toISOString ? a : b`, may be one: only the check of an
+  assignment looks it up, which then compares no types, and in the externs it finds nothing). The properties that the externs declare without a type
   (`Window.prototype.openDialog;`) are made after those of the program, so they are found by their
   owner and node; another declaration of one refuses the data. For `CheckAccessControls` the types
   must also be unchanged after `TypeCheck` and `InferJSDocInfo` went over the program (JSDoc on a

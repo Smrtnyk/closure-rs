@@ -356,7 +356,7 @@ fn check<'d>(
         .filter(|(_, node)| node.is_none_or(|node| segment.layout.node_ref(node).is_none()))
         .map(|(name, _)| name)
         .collect();
-    check_names(compiler, segment, parts.names, additions, seen)?;
+    check_names(compiler, segment, parts.names, additions, seen, false)?;
     let mut r = reader(parts.changes, ids);
     check_vars(compiler, segment, &mut r)?;
     Ok(r)
@@ -373,12 +373,17 @@ pub(super) struct NamesSeen {
 
 /// Whether the program declares a name that the externs look up, or gives one of their types a
 /// property with such a name (`additions`). `names`: the names, `seen`: those checked before.
+/// `inferred`: the externs' types are inferred. A qualified name that the inference of the program
+/// declares (`FlowScope::infer_qualified_slot`, as for `Date.prototype.toISOString ? a : b` in a
+/// function) does not matter then: only `TypeCheck::check_can_assign_to_with_scope` looks one up, and
+/// there a var with an inferred type only leaves out a comparison of types that finds nothing.
 pub(super) fn check_names(
     compiler: &AbstractCompiler,
     segment: &Segment,
     names: &[u8],
     additions: Vec<JsString>,
     seen: &mut NamesSeen,
+    inferred: bool,
 ) -> Result<(), String> {
     let registry = compiler
         .type_registry_if_present()
@@ -412,9 +417,13 @@ pub(super) fn check_names(
         let node = arena.vars[var.index()].abstract_var.name_node;
         node.is_some_and(|node| segment.layout.node_ref(node).is_some())
     };
+    let qualified = |name: &JsString| name.as_units().contains(&u16::from(b'.'));
     let mut declarations: Vec<u32> = vars
         .iter()
         .filter(|&(_, &var)| var.index() >= segment.vars && !in_externs(var))
+        .filter(|&(name, &var)| {
+            !(inferred && arena.vars[var.index()].type_inferred && qualified(name))
+        })
         .map(|(name, _)| name_hash(name))
         .collect();
     declarations.extend(types.map(name_hash));

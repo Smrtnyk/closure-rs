@@ -1,0 +1,39 @@
+a.js:2:9: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2|   return Date.prototype.toISOString ? a : function(d) { return 'b' + d; };
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+a.js:2:38: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2|   return Date.prototype.toISOString ? a : function(d) { return 'b' + d; };
+                                           ^
+
+a.js:2:69: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  2|   return Date.prototype.toISOString ? a : function(d) { return 'b' + d; };
+                                                                          ^
+
+a.js:12:13: WARNING - [JSC_UNKNOWN_EXPR_TYPE] could not determine the type of this expression
+  12|   if (old != a && Promise.prototype.then instanceof Function) return Promise.prototype.then;
+                   ^
+
+a.js:13:50: WARNING - [JSC_TYPE_MISMATCH] initializing variable
+found   : function(this:Promise, (function(this:undefined, TYPE): VALUE|null)=, (function(this:undefined, *): *|null)=): RESULT
+required: number
+  13|   /** @type {number} */ var n = Promise.prototype.then;
+                                                        ^^^^
+
+b.js:4:49: WARNING - [JSC_TYPE_MISMATCH] initializing variable
+found   : function(this:Date): string
+required: number
+  4| /** @type {number} */ var wrong = Date.prototype.toISOString;
+                                                      ^^^^^^^^^^^
+
+b.js:5:0: WARNING - [JSC_WRONG_ARGUMENT_COUNT] Function alert: called with 2 argument(s). Function requires at least 1 argument(s) and no more than 1 argument(s).
+  5| alert(wrong, Date.prototype.toISOString - 1);
+     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+b.js:5:28: WARNING - [JSC_TYPE_MISMATCH] left operand
+found   : function(this:Date): string
+required: number
+  5| alert(wrong, Date.prototype.toISOString - 1);
+                                 ^^^^^^^^^^^
+
+0 error(s), 8 warning(s), 94.7% typed
